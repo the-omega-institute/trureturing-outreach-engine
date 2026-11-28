@@ -488,11 +488,17 @@ def _delete_remote_draft(mailbox, remote_id):
     return graph.request('/me/messages/'+quote(remote_id, safe=''), 'DELETE')
 
 
-def _revision_recipient_preflight(packet, root):
+def _recipient_refusals(check, kind):
+    # A collaboration-only refusal never blocks a reply in an existing
+    # conversation; first contacts honour every active refusal.
+    return check['reply_refusal_ids'] if kind=='reply' else check['refusal_ids']
+
+
+def _revision_recipient_preflight(packet, root, kind='firstcontact'):
     for recipient in packet['to']+packet['cc']:
         check=preflight(recipient, root=root)
         require(check['registered'], 'Mail recipient is not registered in table 1')
-        require(not check['refusal_ids'], 'Recipient has an active table-3 boundary')
+        require(not _recipient_refusals(check, kind), 'Recipient has an active table-3 boundary')
 
 
 @recording.mail_registration
@@ -515,7 +521,7 @@ def _revision_preflight(mailbox, row, packet, config, root, old_remote_id):
             raise
         policy=mailbox.preflight(packet, request)
     _register_reply_evidence(policy, root)
-    _revision_recipient_preflight(packet, root)
+    _revision_recipient_preflight(packet, root, row['kind'])
     return policy
 
 
@@ -706,7 +712,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
         return ledger.tasks.get(row['id'])
     # A recovered replacement can predate today's contact/refusal tables.
     # Recheck immediately before the deletion checkpoint on every attempt.
-    _revision_recipient_preflight(new_packet, root)
+    _revision_recipient_preflight(new_packet, root, row['kind'])
     current=ledger.tasks.get(row['id']);data=dict(current['data'])
     intent={**intent, 'new_remote_id':new_remote_id, 'phase':'delete-intent'}
     ledger.tasks.update(row['id'], current['revision'], current['state'],
@@ -937,7 +943,7 @@ def advance(ledger, config, root, mailbox=None):
                         check=preflight(recipient,root=root)
                         require(check['registered'],'Mail recipient is not registered in table 1')
                         if route=='awaiting-mailbox':
-                            require(not check['refusal_ids'],'Recipient has an active table-3 boundary')
+                            require(not _recipient_refusals(check,row['kind']),'Recipient has an active table-3 boundary')
                         if row['kind']=='firstcontact':
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
                     data.pop('last_error',None)

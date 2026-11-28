@@ -60,7 +60,7 @@ def gate(request, root, resolved=None):
                     [m.get('from', {}), *m.get('toRecipients', []), *m.get('ccRecipients', [])]} - {''}
     for a in participants:
         check = preflight(a, root=root, new_outreach=False)
-        require(not check['refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
+        require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
     owner_participant_gate(participants, root)
     record = request['inputs'].get('thread_record')
     if record is None:
@@ -74,10 +74,10 @@ def gate(request, root, resolved=None):
             if not person.get('email'):
                 continue
             check = preflight(person['email'], person.get('name', ''), root, new_outreach=False)
-            require(not check['refusal_ids'], 'Historical thread blocked by active table-3 refusal: ' + person['email'])
+            require(not check['reply_refusal_ids'], 'Historical thread blocked by active table-3 refusal: ' + person['email'])
         for a in row.get('mail_match', {}).get('emails', []):
             check = preflight(a, root=root, new_outreach=False)
-            require(not check['refusal_ids'], 'Historical thread blocked by active table-3 refusal: ' + a)
+            require(not check['reply_refusal_ids'], 'Historical thread blocked by active table-3 refusal: ' + a)
     owner_gate(request, root)
 
 
@@ -340,7 +340,7 @@ def resolve(row, mailbox, ledger, root):
     actual = addresses(thread)
     for a in addresses(all_messages):
         check = preflight(a, root=root, new_outreach=False)
-        require(not check['refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
+        require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
     actual_owners = {p['id'] for p in people(root) if actual & set(p['emails'])}
     if not inbound:
         require(actual_owners <= {row['request']['owner'], *inputs.get('owner_ids', [])},

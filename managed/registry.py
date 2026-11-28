@@ -252,6 +252,18 @@ def current_summary(person, detail):
     return max(candidates, key=lambda c: c[0])[1] if candidates else ''
 
 
+# Refusals whose recorded scope only declines collaboration stop new outreach and
+# invitations to that person; they never stop answering a message in an existing
+# conversation (owner decision, 2026-11-28). Every other scope, including a missing
+# or free-text scope, keeps blocking replies.
+COLLABORATION_ONLY_REFUSAL_SCOPES = frozenset({'new-outreach-and-collaboration-invitations',
+                                               'collaboration-invitations'})
+
+
+def refusal_blocks_replies(item):
+    return item.get('scope') not in COLLABORATION_ONLY_REFUSAL_SCOPES
+
+
 def preflight(address, name='', root=ROOT, new_outreach=True):
     address = email(address)
     persons = people(root)
@@ -273,6 +285,7 @@ def preflight(address, name='', root=ROOT, new_outreach=True):
     return {'allowed': not reasons, 'email': address, 'contact_id': person['id'] if person else None,
             'registered': person is not None, 'reasons': reasons,
             'refusal_ids': [r['id'] for r in matches],
+            'reply_refusal_ids': [r['id'] for r in matches if refusal_blocks_replies(r)],
             'scope': 'registry-preflight-only; mailbox freshness, workflow review and sending authority remain separate'}
 
 

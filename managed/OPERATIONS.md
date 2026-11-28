@@ -328,3 +328,15 @@ created. Example for a later version:
 gh workflow run methodology-publish.yml -f commit=<sha> -f version=2 \
   -f version_label=v1.1 -f previous_version=1 -f previous_zenodo_record_id=<id> -f mode=dry-run
 ```
+
+## Refusal scope in replies
+
+A table-3 refusal whose `scope` is `new-outreach-and-collaboration-invitations` or
+`collaboration-invitations` stops new first contacts and collaboration invitations
+to that person. It does not stop a reply in an existing conversation: replies to
+another participant (with the refuser kept on reply-all when copied) and replies to
+the refuser's own later message pass the conversation gate and the reply recipient
+checks. Every other scope, including `all-further-contact`, a missing scope or free
+text, keeps blocking replies. First contacts honour every active refusal.
+`registry.preflight` reports both `refusal_ids` (all active matches) and
+`reply_refusal_ids` (matches that block replies).

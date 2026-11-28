@@ -1802,6 +1802,55 @@ class AutomationTests(unittest.TestCase):
         automation.paper_gate(req,self.root)
 
 
+    def test_collaboration_only_refusal_blocks_new_outreach_but_not_replies(self):
+        from managed.registry import preflight
+        from managed.thread_staging import gate
+        request={'owner':'contact-a','inputs':{'thread':[
+            {'from':{'emailAddress':{'address':'colleague@example.invalid'}},
+             'toRecipients':[{'emailAddress':{'address':'owner@example.invalid'}}],
+             'ccRecipients':[{'emailAddress':{'address':'author@example.invalid'}}]}]}}
+        for scope in ('new-outreach-and-collaboration-invitations','collaboration-invitations'):
+            with self.subTest(scope=scope):
+                self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example','scope':scope,
+                            'emails':['author@example.invalid'],'active':True}]})
+                check=preflight('author@example.invalid',root=self.root)
+                self.assertEqual(check['refusal_ids'],['refusal-a'])
+                self.assertEqual(check['reply_refusal_ids'],[])
+                self.assertFalse(preflight('author@example.invalid',root=self.root)['allowed'])
+                gate(request,self.root)
+        self.tables('refusals',{'refusals':[]})
+
+    def test_refusal_without_collaboration_only_scope_still_blocks_replies(self):
+        from managed.registry import preflight
+        from managed.thread_staging import gate
+        request={'owner':'contact-a','inputs':{'thread':[
+            {'from':{'emailAddress':{'address':'author@example.invalid'}},'toRecipients':[],'ccRecipients':[]}]}}
+        for scope in ('all-further-contact',None,'Declines to continue; asks us to stop writing.'):
+            with self.subTest(scope=scope):
+                item={'id':'refusal-a','name':'Professor Example','emails':['author@example.invalid'],'active':True}
+                if scope is not None:item['scope']=scope
+                self.tables('refusals',{'refusals':[item]})
+                check=preflight('author@example.invalid',root=self.root,new_outreach=False)
+                self.assertEqual(check['reply_refusal_ids'],['refusal-a'])
+                with self.assertRaisesRegex(Exception,'active table-3 refusal: author@example.invalid'):
+                    gate(request,self.root)
+        self.tables('refusals',{'refusals':[]})
+
+    def test_recipient_refusal_check_follows_kind(self):
+        from managed.delivery import _revision_recipient_preflight
+        packet={'to':['author@example.invalid'],'cc':[]}
+        self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
+                    'scope':'collaboration-invitations','emails':['author@example.invalid'],'active':True}]})
+        _revision_recipient_preflight(packet,self.root,'reply')
+        with self.assertRaisesRegex(Exception,'active table-3 boundary'):
+            _revision_recipient_preflight(packet,self.root,'firstcontact')
+        self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
+                    'scope':'all-further-contact','emails':['author@example.invalid'],'active':True}]})
+        with self.assertRaisesRegex(Exception,'active table-3 boundary'):
+            _revision_recipient_preflight(packet,self.root,'reply')
+        self.tables('refusals',{'refusals':[]})
+
+
 class LiveMailboxRulesTests(unittest.TestCase):
     def setUp(self):
         self.graph=unittest.mock.Mock()

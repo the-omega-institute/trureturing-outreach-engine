@@ -341,7 +341,7 @@ impl Triage {
         }
         array(&self.tables["refusals"]["refusals"])
             .iter()
-            .filter(|v| truth(&v["active"]))
+            .filter(|v| truth(&v["active"]) && v["allows_replies"] != Value::Bool(true))
             .any(|r| {
                 array(&r["emails"]).iter().any(|a| addresses.contains(s(a)))
                     || (!sender_name.is_empty() && name_key(sender_name) == name_key(s(&r["name"])))

@@ -325,8 +325,7 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
     };
     for a in participants {
         require(
-            !crate::registry::preflight(&a, "", &env.tables, &persons)?
-                .contains(&"table-3-refusal-or-stop-boundary".into()),
+            !crate::registry::reply_refusal(&a, "", &env.tables, &persons)?,
             format!("Current conversation has an active table-3 refusal: {a}"),
         )?;
         require(
@@ -353,13 +352,12 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
             for p in std::iter::once(&r["correspondent"]).chain(array(&r["co_correspondents"])) {
                 if truth(&p["email"]) {
                     require(
-                        !crate::registry::preflight(
+                        !crate::registry::reply_refusal(
                             s(&p["email"]),
                             s(&p["name"]),
                             &env.tables,
                             &persons,
-                        )?
-                        .contains(&"table-3-refusal-or-stop-boundary".into()),
+                        )?,
                         format!(
                             "Historical thread blocked by active table-3 refusal: {}",
                             s(&p["email"])
@@ -369,8 +367,7 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
             }
             for a in array(&r["mail_match"]["emails"]) {
                 require(
-                    !crate::registry::preflight(s(a), "", &env.tables, &persons)?
-                        .contains(&"table-3-refusal-or-stop-boundary".into()),
+                    !crate::registry::reply_refusal(s(a), "", &env.tables, &persons)?,
                     format!(
                         "Historical thread blocked by active table-3 refusal: {}",
                         s(a)

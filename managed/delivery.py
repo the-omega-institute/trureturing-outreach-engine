@@ -120,6 +120,8 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
         return True
     if blocker.startswith('Current conversation has an active table-3 refusal: '):
         return True
+    if blocker==REFUSAL_INVITATION_BLOCKER:
+        return True
     if blocker.startswith('Mathesis was already introduced to this correspondent'):
         return True
     if (blocker.startswith('A newer incoming message from ')
@@ -488,11 +490,30 @@ def _delete_remote_draft(mailbox, remote_id):
     return graph.request('/me/messages/'+quote(remote_id, safe=''), 'DELETE')
 
 
-def _revision_recipient_preflight(packet, root):
+REFUSAL_INVITATION_BLOCKER='A recipient declined collaboration; remove the Mathesis invitation'
+
+
+def _recipient_refusals(check, kind):
+    # A reviewed collaboration-only refusal (allows_replies) never blocks a reply
+    # in an existing conversation; first contacts honour every active refusal.
+    return check['reply_refusal_ids'] if kind=='reply' else check['refusal_ids']
+
+
+def _refusal_invitation_guard(packet, checks, kind):
+    # Someone who declined collaboration may still be answered, but never invited.
+    from .mailbox import MATHESIS_MARKER, own_text
+    if kind=='reply' and any(c['refusal_ids'] for c in checks):
+        require(MATHESIS_MARKER not in own_text(packet.get('body') or '').casefold(), REFUSAL_INVITATION_BLOCKER)
+
+
+def _revision_recipient_preflight(packet, root, kind='firstcontact'):
+    checks=[]
     for recipient in packet['to']+packet['cc']:
         check=preflight(recipient, root=root)
         require(check['registered'], 'Mail recipient is not registered in table 1')
-        require(not check['refusal_ids'], 'Recipient has an active table-3 boundary')
+        require(not _recipient_refusals(check, kind), 'Recipient has an active table-3 boundary')
+        checks.append(check)
+    _refusal_invitation_guard(packet, checks, kind)
 
 
 @recording.mail_registration
@@ -515,7 +536,7 @@ def _revision_preflight(mailbox, row, packet, config, root, old_remote_id):
             raise
         policy=mailbox.preflight(packet, request)
     _register_reply_evidence(policy, root)
-    _revision_recipient_preflight(packet, root)
+    _revision_recipient_preflight(packet, root, row['kind'])
     return policy
 
 
@@ -706,7 +727,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
         return ledger.tasks.get(row['id'])
     # A recovered replacement can predate today's contact/refusal tables.
     # Recheck immediately before the deletion checkpoint on every attempt.
-    _revision_recipient_preflight(new_packet, root)
+    _revision_recipient_preflight(new_packet, root, row['kind'])
     current=ledger.tasks.get(row['id']);data=dict(current['data'])
     intent={**intent, 'new_remote_id':new_remote_id, 'phase':'delete-intent'}
     ledger.tasks.update(row['id'], current['revision'], current['state'],
@@ -932,14 +953,15 @@ def advance(ledger, config, root, mailbox=None):
                     if exception:
                         data['recipient_exception']=exception
                         row=tasks.update(row['id'],row['revision'],row['state'],data)
-                    recipient_keys=[]
+                    recipient_keys=[];recipient_checks=[]
                     for recipient in packet['to']+packet['cc']:
-                        check=preflight(recipient,root=root)
+                        check=preflight(recipient,root=root);recipient_checks.append(check)
                         require(check['registered'],'Mail recipient is not registered in table 1')
                         if route=='awaiting-mailbox':
-                            require(not check['refusal_ids'],'Recipient has an active table-3 boundary')
+                            require(not _recipient_refusals(check,row['kind']),'Recipient has an active table-3 boundary')
                         if row['kind']=='firstcontact':
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
+                    _refusal_invitation_guard(packet,recipient_checks,row['kind'])
                     data.pop('last_error',None)
                     data.pop('stale_draft_conflict',None)
                     if route=='owner-draft':

@@ -556,9 +556,7 @@ fn preflight(
         result => result?,
     };
     register(registry, tables, &policy)?;
-    for a in array(&p["to"]).iter().chain(array(&p["cc"])) {
-        recipient(tables, s(a), true)?;
-    }
+    revision_recipients(tables, p, s(&row["kind"]))?;
     Ok(policy)
 }
 fn find(box_: &mut impl Mailbox, key: &str, at: f64) -> StageResult<Value> {
@@ -760,12 +758,8 @@ pub(super) fn revision(
     if let Err(e) = verify(box_, &observed, &new_packet, &new_receipt, true) {
         return revision_error(r, ports, id, &error_text(&e));
     }
-    for a in array(&new_packet["to"])
-        .iter()
-        .chain(array(&new_packet["cc"]))
-    {
-        recipient(tables, s(a), true)?;
-    }
+    let kind = s(&r.task(id)?["kind"]).to_owned();
+    revision_recipients(tables, &new_packet, &kind)?;
     let current = r.task(id)?;
     intent["new_remote_id"] = string(&new_id);
     intent["phase"] = string("delete-intent");

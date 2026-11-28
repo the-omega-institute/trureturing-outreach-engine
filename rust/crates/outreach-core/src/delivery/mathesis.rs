@@ -1,7 +1,7 @@
 //! Mailbox policy shared with a future Graph adapter. Only the author's own
 //! text counts, and correspondence in another conversation counts as well.
 use super::*;
-fn own_text(text: &str) -> &str {
+pub(crate) fn own_text(text: &str) -> &str {
     let quoted=crate::regex(r"(?m)^(?:From: |-----Original Message|_{20,}|On .{1,240} wrote:|Le .{1,240} a écrit|În .{1,240} a scris:|Am .{1,240} schrieb|El .{1,240} escribió)").expect("constant regex");
     quoted.find(text).map_or(text, |m| &text[..m.start()])
 }

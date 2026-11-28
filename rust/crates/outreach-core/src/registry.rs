@@ -239,6 +239,25 @@ fn contacted(person: &Value) -> bool {
     }
     false
 }
+/// A refusal blocks replies in an existing conversation unless the operator
+/// recorded `allows_replies: true` after reviewing that the person only declined
+/// a collaboration (owner decision 2026-11-28). Mirrors Python `reply_refusal_ids`.
+pub fn reply_refusal(email: &str, name: &str, tables: &Value, persons: &[Value]) -> Result<bool> {
+    let email = self::email(&string(email))?;
+    let person = persons
+        .iter()
+        .find(|p| array(&p["emails"]).iter().any(|a| s(a) == email));
+    let aliases: BTreeSet<_> = person
+        .map(|p| array(&p["emails"]).iter().map(s).collect())
+        .unwrap_or_else(|| BTreeSet::from([email.as_str()]));
+    Ok(array(&tables["refusals"]["refusals"]).iter().any(|r| {
+        truth(&r["active"])
+            && r["allows_replies"] != Value::Bool(true)
+            && (array(&r["emails"]).iter().any(|e| aliases.contains(s(e)))
+                || (!name.is_empty() && name_key(s(&r["name"])) == name_key(name)))
+    }))
+}
+
 pub fn preflight(
     email: &str,
     name: &str,
@@ -295,4 +314,44 @@ pub fn preflight(
         reasons.push("excluded-region-mainland-china".into());
     }
     Ok(reasons)
+}
+
+#[cfg(test)]
+mod reply_refusal_tests {
+    use super::*;
+    fn tables(item_fields: &str) -> Value {
+        outreach_canon::parse(&format!(
+            r#"{{"refusals": {{"refusals": [{{"id": "r", "active": true, "name": "Professor Example",
+                "emails": ["author@example.invalid"]{item_fields}}}]}}}}"#
+        ))
+        .unwrap()
+    }
+    #[test]
+    fn only_reviewed_refusals_allow_replies() {
+        let persons: Vec<Value> = vec![];
+        for (fields, blocks) in [
+            (
+                r#", "allows_replies": true, "scope": "new-outreach-and-collaboration-invitations""#,
+                false,
+            ),
+            (
+                r#", "scope": "new-outreach-and-collaboration-invitations""#,
+                true,
+            ),
+            (r#", "scope": "all-further-contact""#, true),
+            (r#", "allows_replies": "yes""#, true),
+            ("", true),
+        ] {
+            let tables = tables(fields);
+            assert_eq!(
+                reply_refusal("author@example.invalid", "", &tables, &persons).unwrap(),
+                blocks
+            );
+            assert!(
+                preflight("author@example.invalid", "", &tables, &persons)
+                    .unwrap()
+                    .contains(&"table-3-refusal-or-stop-boundary".to_string())
+            );
+        }
+    }
 }

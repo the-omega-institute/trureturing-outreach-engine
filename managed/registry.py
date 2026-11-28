@@ -99,7 +99,7 @@ def register_mail_thread_contacts(contacts, root=ROOT, apply=True):
         if address in known:
             continue
         check = preflight(address, contact['name'], root, new_outreach=False)
-        require(check['allowed'], 'Table 3 blocks mail-thread registration')
+        require(not check['reply_refusal_ids'], 'Table 3 blocks mail-thread registration')
         if apply:
             register(address, contact['name'], root=root, mail_thread=contact['evidence'])
         known.add(address)
@@ -252,6 +252,15 @@ def current_summary(person, detail):
     return max(candidates, key=lambda c: c[0])[1] if candidates else ''
 
 
+# A refusal blocks replies in an existing conversation unless the operator has
+# reviewed the person's own words and recorded `allows_replies: true` (they only
+# declined a collaboration). New outreach and invitations honour every active
+# refusal. Owner decision 2026-11-28: declining a collaboration is not a request
+# to stop correspondence. Scope labels are not evidence (many are import defaults).
+def refusal_blocks_replies(item):
+    return item.get('allows_replies') is not True
+
+
 def preflight(address, name='', root=ROOT, new_outreach=True):
     address = email(address)
     persons = people(root)
@@ -273,6 +282,7 @@ def preflight(address, name='', root=ROOT, new_outreach=True):
     return {'allowed': not reasons, 'email': address, 'contact_id': person['id'] if person else None,
             'registered': person is not None, 'reasons': reasons,
             'refusal_ids': [r['id'] for r in matches],
+            'reply_refusal_ids': [r['id'] for r in matches if refusal_blocks_replies(r)],
             'scope': 'registry-preflight-only; mailbox freshness, workflow review and sending authority remain separate'}
 
 
@@ -314,7 +324,10 @@ def register(address, name, topic='', workspace='', root=ROOT, problem_ids=None,
              title=None, title_evidence='', evidence='', affiliation='', mail_thread=None):
     address = email(address)
     check = preflight(address, name, root, new_outreach=False)
-    require(check['allowed'], 'Table 3 blocks new outreach registration; retain incoming facts through record-event/refuse instead')
+    # A participant registered from an existing mail thread follows the reply
+    # rule (reviewed allows_replies); every other registration honours all refusals.
+    blocked = check['reply_refusal_ids'] if mail_thread is not None else check['reasons']
+    require(not blocked, 'Table 3 blocks new outreach registration; retain incoming facts through record-event/refuse instead')
     rows = read(root, 'contacts')
     current = next((r for r in rows['contacts'] if r['email'] == address), None)
     person = next((p for p in people(root) if address in p['emails']), None)

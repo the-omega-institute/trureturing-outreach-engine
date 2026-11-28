@@ -295,6 +295,7 @@ fn terminal(
     ]
     .contains(&text.as_str())
         || text.starts_with("Current conversation has an active table-3 refusal: ")
+        || text == REFUSAL_INVITATION_BLOCKER
         || text.starts_with("Mathesis was already introduced to this correspondent")
         || (text.starts_with("A newer incoming message from ")
             && text.ends_with(" in another conversation requires a new reply/review"))
@@ -400,7 +401,9 @@ fn conflicts(
         ),
     ]))
 }
-fn recipient(tables: &Value, a: &str, automatic: bool) -> StageResult<Value> {
+const REFUSAL_INVITATION_BLOCKER: &str =
+    "A recipient declined collaboration; remove the Mathesis invitation";
+fn recipient(tables: &Value, a: &str, automatic: bool, kind: &str) -> StageResult<(Value, bool)> {
     let people = crate::registry::people(tables)?;
     let person = people.iter().find(|p| {
         array(&p["emails"])
@@ -411,13 +414,40 @@ fn recipient(tables: &Value, a: &str, automatic: bool) -> StageResult<Value> {
         person.is_some(),
         "Mail recipient is not registered in table 1",
     )?;
-    let blocked = crate::registry::preflight(a, "", tables, &people)?
+    let refused = crate::registry::preflight(a, "", tables, &people)?
         .iter()
         .any(|x| x == "table-3-refusal-or-stop-boundary");
+    // A reviewed collaboration-only refusal never blocks a reply; first
+    // contacts honour every active refusal (mirrors Python _recipient_refusals).
+    let blocked = if kind == "reply" {
+        crate::registry::reply_refusal(a, "", tables, &people)?
+    } else {
+        refused
+    };
     if automatic {
         check(!blocked, "Recipient has an active table-3 boundary")?;
     }
-    Ok(person.map(|p| p["id"].clone()).unwrap_or(Value::Null))
+    Ok((
+        person.map(|p| p["id"].clone()).unwrap_or(Value::Null),
+        refused,
+    ))
+}
+/// Revision recipient checks: mirror Python `_revision_recipient_preflight`
+/// (reviewed collaboration-only refusals never block a reply; invitations to a
+/// refuser are refused).
+fn revision_recipients(tables: &Value, packet: &Value, kind: &str) -> StageResult<()> {
+    let mut any_refused = false;
+    for a in array(&packet["to"]).iter().chain(array(&packet["cc"])) {
+        let (_, refused) = recipient(tables, s(a), true, kind)?;
+        any_refused |= refused;
+    }
+    if kind == "reply" && any_refused {
+        check(
+            !casefold(mathesis::own_text(s(&packet["body"]))).contains("mathesis-omega-research"),
+            REFUSAL_INVITATION_BLOCKER,
+        )?;
+    }
+    Ok(())
 }
 fn register(
     registry: &mut impl MailRegistry,
@@ -779,14 +809,25 @@ pub fn advance(
                 row = r.task(id)?;
             }
             let mut keys = vec![];
+            let mut any_refused = false;
             for a in array(&p["to"]).iter().chain(array(&p["cc"])) {
-                let contact = recipient(&tables, s(a), route == "awaiting-mailbox")?;
+                let (contact, refused) =
+                    recipient(&tables, s(a), route == "awaiting-mailbox", s(&row["kind"]))?;
+                any_refused |= refused;
                 if row["kind"] == "firstcontact" {
                     keys.push(digest(&Value::Array(vec![
                         string("firstcontact-scholar"),
                         contact,
                     ]))?);
                 }
+            }
+            if row["kind"] == "reply" && any_refused {
+                // Someone who declined collaboration may be answered, never invited.
+                check(
+                    !casefold(mathesis::own_text(s(&p["body"])))
+                        .contains("mathesis-omega-research"),
+                    REFUSAL_INVITATION_BLOCKER,
+                )?;
             }
             remove(&mut data, "last_error");
             remove(&mut data, "stale_draft_conflict");

@@ -329,14 +329,19 @@ gh workflow run methodology-publish.yml -f commit=<sha> -f version=2 \
   -f version_label=v1.1 -f previous_version=1 -f previous_zenodo_record_id=<id> -f mode=dry-run
 ```
 
-## Refusal scope in replies
+## Refusal records and replies
 
-A table-3 refusal whose `scope` is `new-outreach-and-collaboration-invitations` or
-`collaboration-invitations` stops new first contacts and collaboration invitations
-to that person. It does not stop a reply in an existing conversation: replies to
-another participant (with the refuser kept on reply-all when copied) and replies to
-the refuser's own later message pass the conversation gate and the reply recipient
-checks. Every other scope, including `all-further-contact`, a missing scope or free
-text, keeps blocking replies. First contacts honour every active refusal.
-`registry.preflight` reports both `refusal_ids` (all active matches) and
-`reply_refusal_ids` (matches that block replies).
+A table-3 refusal stops new first contacts and collaboration invitations to that
+person. It stops replies in an existing conversation unless the operator has read
+the person's own words and recorded `"allows_replies": true` on the record (they
+only declined a collaboration and did not ask to stop correspondence). Scope labels
+are not evidence: many records carry the import default
+`new-outreach-and-collaboration-invitations`. With `allows_replies: true`, intake
+classification, the conversation gate, mail-thread registration and the reply
+recipient checks let a reply through, both to another participant (the refuser stays
+on reply-all) and to the refuser's own later message; such a reply must not carry the
+Mathesis invitation (`A recipient declined collaboration; remove the Mathesis
+invitation`, held for review). First contacts honour every active refusal.
+`registry.preflight` reports `refusal_ids` (all active matches) and
+`reply_refusal_ids` (matches that block replies); the Rust mirror uses
+`registry::reply_refusal`.

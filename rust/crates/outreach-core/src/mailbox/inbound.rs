@@ -162,8 +162,7 @@ pub fn resolve(
     let persons = crate::registry::people(&r.environment.tables)?;
     for a in contacts(&all, &account) {
         check(
-            !crate::registry::preflight(&a, "", &r.environment.tables, &persons)?
-                .contains(&"table-3-refusal-or-stop-boundary".into()),
+            !crate::registry::reply_refusal(&a, "", &r.environment.tables, &persons)?,
             &format!("Current conversation has an active table-3 refusal: {a}"),
         )?;
     }

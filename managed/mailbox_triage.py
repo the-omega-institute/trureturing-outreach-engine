@@ -7,7 +7,7 @@ import re
 
 from .mailbox import GraphMailbox, address, _message_headers, _header_message_ids
 from .mail_domains import home_domains, matches_domain
-from .registry import activity, date_order, name_key, people, read
+from .registry import activity, date_order, name_key, people, read, refusal_blocks_replies
 
 
 REPLY_PREFIX = re.compile(r'^\s*(?:(?:re|fw|fwd|aw|回复|答复)\s*[:：]\s*)+', re.I)
@@ -148,7 +148,9 @@ class Triage:
         self.written = defaultdict(list)
         self.names = defaultdict(set)
         self.manuscripts = defaultdict(set)
-        self.refusals = [r for r in read(root, 'refusals')['refusals'] if r['active']]
+        # Only refusals that block replies stop intake; reviewed collaboration-only
+        # refusals (allows_replies) leave the conversation answerable (2026-11-28).
+        self.refusals = [r for r in read(root, 'refusals')['refusals'] if r['active'] and refusal_blocks_replies(r)]
         for person in self.persons:
             self.names[name_tokens(person['name'])].add(person['id'])
             history = activity(person)

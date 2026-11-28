@@ -1802,52 +1802,70 @@ class AutomationTests(unittest.TestCase):
         automation.paper_gate(req,self.root)
 
 
-    def test_collaboration_only_refusal_blocks_new_outreach_but_not_replies(self):
+    def refusal(self, **fields):
+        item={'id':'refusal-a','name':'Professor Example','emails':['author@example.invalid'],'active':True,**fields}
+        self.tables('refusals',{'refusals':[item]})
+
+    def test_reviewed_collaboration_refusal_blocks_new_outreach_but_not_replies(self):
         from managed.registry import preflight
         from managed.thread_staging import gate
         request={'owner':'contact-a','inputs':{'thread':[
             {'from':{'emailAddress':{'address':'colleague@example.invalid'}},
              'toRecipients':[{'emailAddress':{'address':'owner@example.invalid'}}],
              'ccRecipients':[{'emailAddress':{'address':'author@example.invalid'}}]}]}}
-        for scope in ('new-outreach-and-collaboration-invitations','collaboration-invitations'):
-            with self.subTest(scope=scope):
-                self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example','scope':scope,
-                            'emails':['author@example.invalid'],'active':True}]})
-                check=preflight('author@example.invalid',root=self.root)
-                self.assertEqual(check['refusal_ids'],['refusal-a'])
-                self.assertEqual(check['reply_refusal_ids'],[])
-                self.assertFalse(preflight('author@example.invalid',root=self.root)['allowed'])
-                gate(request,self.root)
+        self.refusal(scope='new-outreach-and-collaboration-invitations',allows_replies=True)
+        check=preflight('author@example.invalid',root=self.root)
+        self.assertEqual(check['refusal_ids'],['refusal-a'])
+        self.assertEqual(check['reply_refusal_ids'],[])
+        self.assertFalse(check['allowed'])
+        gate(request,self.root)
+        # The refuser's own later message is answered too.
+        gate({'owner':'contact-a','inputs':{'thread':[{'from':{'emailAddress':{'address':'author@example.invalid'}},
+              'toRecipients':[],'ccRecipients':[]}]}},self.root)
         self.tables('refusals',{'refusals':[]})
 
-    def test_refusal_without_collaboration_only_scope_still_blocks_replies(self):
+    def test_unreviewed_refusals_still_block_replies_whatever_their_scope_label(self):
         from managed.registry import preflight
         from managed.thread_staging import gate
         request={'owner':'contact-a','inputs':{'thread':[
             {'from':{'emailAddress':{'address':'author@example.invalid'}},'toRecipients':[],'ccRecipients':[]}]}}
-        for scope in ('all-further-contact',None,'Declines to continue; asks us to stop writing.'):
-            with self.subTest(scope=scope):
-                item={'id':'refusal-a','name':'Professor Example','emails':['author@example.invalid'],'active':True}
-                if scope is not None:item['scope']=scope
-                self.tables('refusals',{'refusals':[item]})
+        for fields in ({'scope':'new-outreach-and-collaboration-invitations'},{'scope':'collaboration-invitations'},
+                       {'scope':'all-further-contact'},{},{'scope':'all-further-contact','allows_replies':'yes'},
+                       {'allows_replies':False}):
+            with self.subTest(fields=fields):
+                self.refusal(**fields)
                 check=preflight('author@example.invalid',root=self.root,new_outreach=False)
                 self.assertEqual(check['reply_refusal_ids'],['refusal-a'])
                 with self.assertRaisesRegex(Exception,'active table-3 refusal: author@example.invalid'):
                     gate(request,self.root)
         self.tables('refusals',{'refusals':[]})
 
-    def test_recipient_refusal_check_follows_kind(self):
-        from managed.delivery import _revision_recipient_preflight
-        packet={'to':['author@example.invalid'],'cc':[]}
-        self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
-                    'scope':'collaboration-invitations','emails':['author@example.invalid'],'active':True}]})
+    def test_recipient_refusal_check_follows_kind_and_forbids_invitations(self):
+        from managed.delivery import _revision_recipient_preflight, REFUSAL_INVITATION_BLOCKER
+        packet={'to':['author@example.invalid'],'cc':[],'body':'Dear Professor Example,\n\nThe proof is attached.'}
+        self.refusal(allows_replies=True)
         _revision_recipient_preflight(packet,self.root,'reply')
         with self.assertRaisesRegex(Exception,'active table-3 boundary'):
             _revision_recipient_preflight(packet,self.root,'firstcontact')
-        self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
-                    'scope':'all-further-contact','emails':['author@example.invalid'],'active':True}]})
+        invited={**packet,'body':packet['body']+'\n\nTry https://mathesis-omega-research.apps.chrono-ai.fun/ .'}
+        with self.assertRaises(Exception) as caught:
+            _revision_recipient_preflight(invited,self.root,'reply')
+        self.assertEqual(str(caught.exception),REFUSAL_INVITATION_BLOCKER)
+        self.refusal()
         with self.assertRaisesRegex(Exception,'active table-3 boundary'):
             _revision_recipient_preflight(packet,self.root,'reply')
+        self.tables('refusals',{'refusals':[]})
+
+    def test_mail_thread_registration_follows_reviewed_refusals(self):
+        from managed.registry import register_mail_thread_contacts
+        contact={'email':'colleague@example.invalid','name':'Doctor Colleague','evidence':{'source':'test'}}
+        self.tables('refusals',{'refusals':[{'id':'refusal-b','name':'Doctor Colleague','emails':['colleague@example.invalid'],
+                    'active':True,'allows_replies':True}]})
+        self.assertEqual(register_mail_thread_contacts([contact],root=self.root,apply=False),['colleague@example.invalid'])
+        self.tables('refusals',{'refusals':[{'id':'refusal-b','name':'Doctor Colleague','emails':['colleague@example.invalid'],
+                    'active':True}]})
+        with self.assertRaisesRegex(Exception,'Table 3 blocks mail-thread registration'):
+            register_mail_thread_contacts([contact],root=self.root,apply=False)
         self.tables('refusals',{'refusals':[]})
 
 

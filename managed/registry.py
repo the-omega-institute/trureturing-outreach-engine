@@ -99,7 +99,7 @@ def register_mail_thread_contacts(contacts, root=ROOT, apply=True):
         if address in known:
             continue
         check = preflight(address, contact['name'], root, new_outreach=False)
-        require(check['allowed'], 'Table 3 blocks mail-thread registration')
+        require(not check['reply_refusal_ids'], 'Table 3 blocks mail-thread registration')
         if apply:
             register(address, contact['name'], root=root, mail_thread=contact['evidence'])
         known.add(address)
@@ -252,16 +252,13 @@ def current_summary(person, detail):
     return max(candidates, key=lambda c: c[0])[1] if candidates else ''
 
 
-# Refusals whose recorded scope only declines collaboration stop new outreach and
-# invitations to that person; they never stop answering a message in an existing
-# conversation (owner decision, 2026-11-28). Every other scope, including a missing
-# or free-text scope, keeps blocking replies.
-COLLABORATION_ONLY_REFUSAL_SCOPES = frozenset({'new-outreach-and-collaboration-invitations',
-                                               'collaboration-invitations'})
-
-
+# A refusal blocks replies in an existing conversation unless the operator has
+# reviewed the person's own words and recorded `allows_replies: true` (they only
+# declined a collaboration). New outreach and invitations honour every active
+# refusal. Owner decision 2026-11-28: declining a collaboration is not a request
+# to stop correspondence. Scope labels are not evidence (many are import defaults).
 def refusal_blocks_replies(item):
-    return item.get('scope') not in COLLABORATION_ONLY_REFUSAL_SCOPES
+    return item.get('allows_replies') is not True
 
 
 def preflight(address, name='', root=ROOT, new_outreach=True):

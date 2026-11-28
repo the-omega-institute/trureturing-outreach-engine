@@ -1858,14 +1858,21 @@ class AutomationTests(unittest.TestCase):
 
     def test_mail_thread_registration_follows_reviewed_refusals(self):
         from managed.registry import register_mail_thread_contacts
-        contact={'email':'colleague@example.invalid','name':'Doctor Colleague','evidence':{'source':'test'}}
+        contact={'email':'colleague@example.invalid','name':'Doctor Colleague','evidence':{'message_id':'<incoming@example.invalid>','thread_id':'thread-1','field':'ccRecipients'}}
         self.tables('refusals',{'refusals':[{'id':'refusal-b','name':'Doctor Colleague','emails':['colleague@example.invalid'],
                     'active':True,'allows_replies':True}]})
         self.assertEqual(register_mail_thread_contacts([contact],root=self.root,apply=False),['colleague@example.invalid'])
-        self.tables('refusals',{'refusals':[{'id':'refusal-b','name':'Doctor Colleague','emails':['colleague@example.invalid'],
+        self.assertEqual(register_mail_thread_contacts([contact],root=self.root,apply=True),['colleague@example.invalid'])
+        from managed.registry import people, register
+        self.assertIn('colleague@example.invalid',{a for p in people(self.root) for a in p['emails']})
+        # An ordinary (non-thread) registration still honours every refusal.
+        with self.assertRaisesRegex(Exception,'Table 3 blocks new outreach registration'):
+            register('second@example.invalid','Doctor Colleague',root=self.root)
+        other={'email':'third@example.invalid','name':'Doctor Third','evidence':contact['evidence']}
+        self.tables('refusals',{'refusals':[{'id':'refusal-c','name':'Doctor Third','emails':['third@example.invalid'],
                     'active':True}]})
         with self.assertRaisesRegex(Exception,'Table 3 blocks mail-thread registration'):
-            register_mail_thread_contacts([contact],root=self.root,apply=False)
+            register_mail_thread_contacts([other],root=self.root,apply=False)
         self.tables('refusals',{'refusals':[]})
 
 

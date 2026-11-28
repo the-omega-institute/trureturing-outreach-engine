@@ -324,7 +324,10 @@ def register(address, name, topic='', workspace='', root=ROOT, problem_ids=None,
              title=None, title_evidence='', evidence='', affiliation='', mail_thread=None):
     address = email(address)
     check = preflight(address, name, root, new_outreach=False)
-    require(check['allowed'], 'Table 3 blocks new outreach registration; retain incoming facts through record-event/refuse instead')
+    # A participant registered from an existing mail thread follows the reply
+    # rule (reviewed allows_replies); every other registration honours all refusals.
+    blocked = check['reply_refusal_ids'] if mail_thread is not None else check['reasons']
+    require(not blocked, 'Table 3 blocks new outreach registration; retain incoming facts through record-event/refuse instead')
     rows = read(root, 'contacts')
     current = next((r for r in rows['contacts'] if r['email'] == address), None)
     person = next((p for p in people(root) if address in p['emails']), None)

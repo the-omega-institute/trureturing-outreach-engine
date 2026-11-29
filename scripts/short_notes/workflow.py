@@ -491,11 +491,16 @@ class Zenodo:
                 raise ZenodoHTTPError(method, code) from None
 
 
+# A misconfigured budget must not turn one discovery into an unbounded traversal.
+MAX_DISCOVERY_PAGES_CEILING = 200
+
+
 def validate_discovery_max_pages(value):
     if value is None:
         value = MAX_DISCOVERY_PAGES
-    if type(value) is not int or value < 1:
-        raise ValueError('Discovery page budget must be a positive integer')
+    if type(value) is not int or not 1 <= value <= MAX_DISCOVERY_PAGES_CEILING:
+        raise ValueError('Discovery page budget must be a positive integer no larger than '
+                         f'{MAX_DISCOVERY_PAGES_CEILING}')
     return value
 
 
@@ -578,7 +583,8 @@ def discovery_canary(zenodo, states):
                 except Exception:
                     continue
                 if (isinstance(record, dict) and str(record.get('id')) == str(entry['record_id'])
-                        and record.get('submitted') is True and isinstance(record.get('metadata'), dict)
+                        and record.get('submitted') is True and record.get('state') == 'done'
+                        and isinstance(record.get('metadata'), dict)
                         and isinstance(record['metadata'].get('keywords'), list)
                         and keyword in record['metadata']['keywords']):
                     return str(entry['record_id']), keyword
@@ -714,7 +720,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
 
     def contains_canary(rows):
         return canary is not None and any(
-            str(row['id']) == canary[0] and row['submitted']
+            str(row['id']) == canary[0] and row['submitted'] and row.get('state') == 'done'
             and isinstance(row['metadata'].get('keywords'), list)
             and canary[1] in row['metadata']['keywords'] for row in rows)
 

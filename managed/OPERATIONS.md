@@ -190,7 +190,8 @@ it is retried at most once a day with no end until the listings reconcile or an
 operator dispatches `recover_record`. Identity, verification and ambiguity
 conflicts stay terminal.
 Discovery page and skip counts describe the selected inventory; validation probe
-reads are not added to those counters. Public drain output stays count-only; it
+reads are not added to those counters unless a probe is reused as the target's
+published listing. Public drain output stays count-only; it
 includes no keyword, note ID or query-form index.
 
 Two spaced inventories reduce the chance of missing delayed indexing or a row

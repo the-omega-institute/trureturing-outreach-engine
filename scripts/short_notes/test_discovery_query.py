@@ -352,6 +352,32 @@ class DiscoveryQueryTests(unittest.TestCase):
                          [['draft'], ['draft'], ['published'], ['published']])
         self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
 
+    def test_canary_with_pending_edits_never_hides_published_target(self):
+        # A published canary opened for editing appears in the filtered draft listing with
+        # state 'inprogress'; that observation must not stand in for the published listing.
+        first, second = '2026-02-01T00:00:00+00:00', '2026-02-01T01:00:00+00:00'
+        for passed in (0, None):
+            with self.subTest(passed=passed):
+                self.setUp()
+                self.stage()
+                canary = {**copy.deepcopy(self.zenodo.records[1]), 'state': 'inprogress'}
+                target = self.published_candidate(self.target, self.folder, 2)
+                def listing(query):
+                    if query['page'] != ['1']:
+                        return []
+                    return copy.deepcopy([canary] if query['status'] == ['draft'] else [canary, target])
+                self.query_index(passed=passed, target_rows=[], fallback=listing)
+                for stamp in (first, second):
+                    with patch.object(w, 'now', return_value=stamp):
+                        try:
+                            self.run_discovery()
+                        except (RuntimeError, TimeoutError):
+                            pass
+                entry = self.receipt()
+                self.assertEqual(entry['record_id'], 2)
+                self.assertNotIn('discovery_empty_at', entry)
+                self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+
     def test_full_fallback_completes_more_than_twenty_pages_per_listing(self):
         self.stage(canary=False)
         def large(query):
@@ -368,6 +394,14 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()['discovery']['pages'], 52)
         self.assertIn('discovery_empty_at', self.receipt())
         self.assertTrue(all(query['size'] == ['100'] for query in self.listings()))
+
+    def test_page_budget_rejects_values_outside_the_ceiling(self):
+        self.assertEqual(w.validate_discovery_max_pages(None), w.MAX_DISCOVERY_PAGES)
+        self.assertEqual(w.validate_discovery_max_pages(w.MAX_DISCOVERY_PAGES_CEILING),
+                         w.MAX_DISCOVERY_PAGES_CEILING)
+        for value in (0, -1, w.MAX_DISCOVERY_PAGES_CEILING + 1, 4000, True, '40'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                w.validate_discovery_max_pages(value)
 
     def test_full_fallback_page_budget_is_configurable(self):
         self.stage(canary=False)

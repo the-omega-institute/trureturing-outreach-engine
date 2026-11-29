@@ -76,7 +76,7 @@ class FakeZenodo:
                 self.records[new['id']] = new
                 record['links']['latest_draft'] = new['links']['latest_draft']
             elif method == 'POST' and parts[-1] == 'publish':
-                record.update(submitted=True, doi=f"10.5281/zenodo.{record['id']}", conceptdoi='10.5281/zenodo.100')
+                record.update(submitted=True, state='done', doi=f"10.5281/zenodo.{record['id']}", conceptdoi='10.5281/zenodo.100')
                 record['metadata']['publication_date'] = '2026-10-28'
         if self.fail_after == (method, path):
             self.fail_after = None

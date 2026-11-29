@@ -738,7 +738,7 @@ def save_pointer(save):
 
 MAILBOX_FEATURES = ('submit_tracked', 'drafts_for', 'recipient_history', 'message', 'sent_items',
     'drafts_folder_id', 'deleted_items_folder_id', 'verify_owner', 'matches', 'own_draft',
-    'thread', 'find', 'messages', 'create_draft', 'delete_draft', 'move_draft_to_deleted')
+    'thread', 'conversation_messages', 'find', 'messages', 'create_draft', 'delete_draft', 'move_draft_to_deleted')
 POOL_FIELDS = ('correspondence', 'max_sandboxes', 'agents_per_sandbox', 'reserve_review_slots',
     'group_limits', 'kind_groups', 'idle_seconds', 'entries', 'failed', 'available',
     'observed', 'attempted', 'errors', 'agent_cleanup_remaining')

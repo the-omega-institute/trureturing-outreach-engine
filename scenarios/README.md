@@ -13,9 +13,9 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,233 scenarios from 551 mapped tests** (548 original converted tests
-and three independent-review scenario groups). Python runs all 2,233;
-Rust matches all **2,233**, including mailbox intake, staged inbound hydration,
+There are **2,274 scenarios from 560 mapped tests** (557 original converted tests
+and three independent-review scenario groups). Python runs all 2,274;
+Rust matches all **2,274**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
@@ -36,7 +36,7 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_automation` | 73 | 173 |
 | `test_owner_sent` | 37 | 54 |
 | `test_draft_revision` | 22 | 53 |
-| `test_stale_owner_draft` | 17 | 39 |
+| `test_stale_owner_draft` | 26 | 80 |
 | `test_thread_staging` | 34 | 61 |
 | `test_thread_recipients` | 5 | 5 |
 | `test_reviewer_edit` | 1 | 5 |
@@ -151,12 +151,21 @@ or stale-draft recovery run independently in Rust. Contact registration/renderin
 stays at the registry service boundary, with its evidence input checked and its
 resulting files compared.
 
-Stale owner-draft conflicts are rechecked before workflow gates and retry delays.
-The recorded ID and conversation inventory must both establish that the old
-unsent draft has left Drafts before the hold clears. Absence, Deleted Items,
-sent messages, read errors, disagreeing reads, pause and the existing unchanged
-draft retirement rule have Python/Rust parity coverage. Clearing the hold records
-evidence and permits normal workflow re-review; it does not authorize a mail write.
+Stale owner-draft reconciliation runs every tick before workflow gates; full
+delivery retains its normal backoff while a conflict remains. Repeated ticks
+with an edited draft keep task revisions, event counts and ledger saves constant.
+The by-ID read can independently keep a Drafts hold even when the conversation
+inventory lacks that draft. Contradictory reads are tested in both directions:
+Drafts by ID versus outside-Drafts/sent in the listing, and vice versa.
+
+Hard deletion requires a by-ID 403/404 and a complete, fully paginated all-folder
+conversation inventory lacking that immutable ID. A later-page ID in any folder,
+failed pagination, incomplete inventory or uncertain read keeps the conflict
+with a stable operator blocking marker and ordinary backoff. Python/Rust parity
+also covers Deleted Items versus other folders, sent Internet-Message-ID evidence,
+pause, bounded resolution history and the existing unchanged-draft retirement
+rule. Clearing the hold removes its stale error and permits normal workflow
+re-review; it does not authorize a mail write.
 
 The native test
 `test_owner_draft_receipts_intents_and_stale_conflicts_are_not_terminal` deliberately

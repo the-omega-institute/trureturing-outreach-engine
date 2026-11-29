@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 
-from managed import automation, control, delivery, mailbox
+from managed import automation, control, delivery, mailbox, recheck
 from managed.queue import digest
 from managed.tasks import owner_draft_rebindable
 from test_reply_threading import DraftGraph
@@ -28,6 +28,9 @@ class StaleDraftGraph(DraftGraph):
                 'lastModifiedDateTime': '2026-11-01T06:00:00Z'}
 
     def request(self, path, method='GET', body=None):
+        if path == '/me/mailFolders/deleteditems?$select=id':
+            self.calls.append((path, method, body))
+            return {'id': 'deleted-folder'}
         if path == '/me/mailFolders/drafts?$select=id':
             self.calls.append((path, method, body))
             return {'id': 'drafts-folder'}
@@ -131,13 +134,19 @@ class StaleOwnerDraftTests(unittest.TestCase):
 
     def test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate(self):
         original = self.conflict()
-        with patch('managed.control.workflow', return_value='c' * 64):
+        events = self.ledger.tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0]
+        with patch.object(self.ledger, 'save', wraps=self.ledger.save) as save, \
+                patch('managed.control.workflow', return_value='c' * 64):
             for _ in range(2):
                 self.graph.calls.clear()
                 self.tick()
                 row = self.ledger.tasks.get('reply-new')
                 self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
                 self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+                self.assertEqual(row['revision'], original['revision'])
+                self.assertEqual(self.ledger.tasks.db.execute(
+                    'SELECT COUNT(*) FROM task_events').fetchone()[0], events)
+                save.assert_not_called()
                 self.assertFalse(owner_draft_rebindable(row, 'c' * 64))
                 self.assertEqual(self.work()['owner_draft_exceptions'][0]['blocker'], 'stale-user-draft')
                 self.assertTrue(any(path.startswith('/me/messages/' + self.old_id + '?')
@@ -157,19 +166,24 @@ class StaleOwnerDraftTests(unittest.TestCase):
             self.tick()
             row = self.ledger.tasks.get('reply-new')
             self.assertNotIn('stale_draft_conflict', row['data'])
-            evidence = row['data']['stale_draft_conflict_resolved']
+            evidence = row['data']['stale_draft_conflict_resolved'][-1]
             self.assertEqual(evidence['remote_id'], self.old_id)
             self.assertEqual(evidence['task_ids'], ['reply-old', 'reply-new'])
             self.assertIsInstance(evidence['at'], (int, float))
             self.assertEqual(evidence['observation'], {
-                'absent': 'absent', 'deleteditems': 'outside-drafts', 'sentitems': 'not-draft'}[destination])
+                'absent': 'hard-deleted', 'deleteditems': 'outside-drafts', 'sentitems': 'not-draft'}[destination])
             self.assertEqual(evidence['parentFolderId'], {
                 'absent': None, 'deleteditems': 'deleted-folder', 'sentitems': 'sent-folder'}[destination])
+            self.assertNotIn('Stale user draft', row['data'].get('last_error', ''))
+            if destination == 'deleteditems':
+                self.assertEqual(evidence['folder'], 'deleteditems')
+            elif destination == 'sentitems':
+                self.assertEqual(evidence['internetMessageId'], '<' + self.old_id + '>')
             self.assertTrue(owner_draft_rebindable(row, 'c' * 64))
             snapshot = self.work()
             self.assertEqual(snapshot['owner_drafts'][0]['blocker'], 'workflow-changed')
             self.assertIsNone(snapshot['owner_drafts'][0]['stale_draft_conflict'])
-            self.assertEqual(snapshot['owner_drafts'][0]['stale_draft_conflict_resolved'], evidence)
+            self.assertEqual(snapshot['owner_drafts'][0]['stale_draft_conflict_resolved'], [evidence])
             self.assertEqual(len(snapshot['owner_draft_rebind']), 1)
             self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
             self.assertEqual(len(self.graph.mimes), 1, 'Recovery cannot bypass workflow re-review')
@@ -184,7 +198,7 @@ class StaleOwnerDraftTests(unittest.TestCase):
         row = self.ledger.tasks.get('reply-new')
         self.assertEqual(row['request'], original['request'])
         self.assertEqual(row['data']['result'], original['data']['result'])
-        self.assertEqual(row['data']['stale_draft_conflict_resolved'], evidence)
+        self.assertEqual(row['data']['stale_draft_conflict_resolved'], [evidence])
         if destination == 'sentitems':
             self.assertNotIn('draft_receipt', row['data'])
             self.assertIn('Actual Sent changed', row['data']['last_error'])
@@ -204,45 +218,178 @@ class StaleOwnerDraftTests(unittest.TestCase):
     def test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save(self):
         self.recover_after_workflow_change('sentitems')
 
+    def assert_conflict(self, original):
+        row = self.ledger.tasks.get('reply-new')
+        conflict = row['data']['stale_draft_conflict']
+        self.assertEqual(conflict['remote_id'], original['data']['stale_draft_conflict']['remote_id'])
+        self.assertEqual(conflict['task_ids'], original['data']['stale_draft_conflict']['task_ids'])
+        self.assertTrue(conflict['blocked_reason'])
+        self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+        self.assertFalse(owner_draft_rebindable(row, 'c' * 64))
+        self.assertEqual(row['data']['last_error'], original['data']['last_error'])
+        self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+        return row
+
     def test_conflict_read_errors_never_clear_the_hold(self):
         original = self.conflict()
+        # The filtered thread lacks the draft throughout. For 403, the complete
+        # all-folder read must also succeed before absence can be established.
         for method, error in [
             ('message', HTTPError('fixture:message', status, 'Read failed', {}, None))
             for status in (403, 429, 500)
         ] + [('message', TimeoutError('Synthetic read timeout')),
-             ('thread', HTTPError('fixture:thread', 503, 'Read failed', {}, None))]:
-            with self.subTest(method=method, error=type(error).__name__), \
+             ('conversation_messages', HTTPError('fixture:thread', 503, 'Read failed', {}, None))]:
+            with self.subTest(method=method, error=str(error)), \
                     patch('managed.control.workflow', return_value='c' * 64), \
+                    patch.object(self.box, 'thread', return_value=[]), \
+                    patch.object(self.box, 'conversation_messages', side_effect=TimeoutError('Incomplete listing')), \
                     patch.object(self.box, method, side_effect=error):
                 self.tick()
-                row = self.ledger.tasks.get('reply-new')
-                self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
-                self.assertNotIn('stale_draft_conflict_resolved', row['data'])
-                self.assertFalse(owner_draft_rebindable(row, 'c' * 64))
+                row = self.assert_conflict(original)
+                events = self.ledger.tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0]
+                with patch.object(self.ledger, 'save', wraps=self.ledger.save) as save:
+                    self.tick()
+                    self.assertEqual(self.ledger.tasks.get(row['id'])['revision'], row['revision'])
+                    self.assertEqual(self.ledger.tasks.db.execute(
+                        'SELECT COUNT(*) FROM task_events').fetchone()[0], events)
+                    save.assert_not_called()
         self.assertEqual(len(self.graph.mimes), 1)
-        self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+
+    def test_by_id_draft_keeps_hold_when_conversation_lacks_it(self):
+        original = self.conflict()
+        with patch.object(self.box, 'thread', return_value=[]), \
+                patch.object(self.box, 'conversation_messages', return_value=[]), \
+                patch.object(self.box, 'message', wraps=self.box.message) as message:
+            self.tick()
+            message.assert_called_once_with(self.old_id)
+        row = self.assert_conflict(original)
+        self.assertEqual(row['revision'], original['revision'])
+
+    def test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation(self):
+        original = self.conflict()
+        for status in (429, 500):
+            with self.subTest(status=status), \
+                    patch.object(self.box, 'conversation_messages', return_value=[]), \
+                    patch.object(self.box, 'message', side_effect=HTTPError(
+                        'fixture:message', status, 'Read failed', {}, None)):
+                self.tick()
+                self.assert_conflict(original)
 
     def test_conflict_folder_read_error_does_not_establish_absence(self):
         original = self.conflict()
         draft = self.graph.drafts.pop(self.old_id)
         self.graph.deleted[self.old_id] = {**draft, 'parentFolderId': 'deleted-folder'}
-        with patch.object(self.box, 'thread', return_value=[]), \
+        with patch.object(self.box, 'conversation_messages', return_value=[]), \
                 patch.object(self.box, 'drafts_folder_id', side_effect=TimeoutError('Folder read failed')):
             self.tick()
-        row = self.ledger.tasks.get('reply-new')
-        self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
-        self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+        self.assert_conflict(original)
         self.assertEqual(len(self.graph.mimes), 1)
+
+    def test_disagreeing_reads_in_either_direction_preserve_draft(self):
+        original = self.conflict()
+        draft = copy.deepcopy(self.graph.drafts[self.old_id])
+        outside = {**draft, 'parentFolderId': 'deleted-folder'}
+        sent = {**draft, 'isDraft': False, 'parentFolderId': 'sent-folder'}
+        for by_id, listed in [(draft, outside), (draft, sent), (outside, draft), (sent, draft)]:
+            with self.subTest(by_id=by_id['parentFolderId'], listed=listed['parentFolderId']), \
+                    patch.object(self.box, 'message', return_value=by_id), \
+                    patch.object(self.box, 'conversation_messages', return_value=[listed]):
+                self.tick()
+                self.assert_conflict(original)
 
     def test_missing_id_read_does_not_override_conversation_draft(self):
         original = self.conflict()
+        draft = copy.deepcopy(self.graph.drafts[self.old_id])
+        for status in (403, 404):
+            for listed in [draft, {**draft, 'parentFolderId': 'deleted-folder'}, {**draft, 'isDraft': False}]:
+                with self.subTest(status=status, listed=listed), \
+                        patch.object(self.box, 'message', side_effect=HTTPError(
+                            'fixture:message', status, 'Not found', {}, None)), \
+                        patch.object(self.box, 'conversation_messages', return_value=[listed]):
+                    self.tick({**self.config, 'paused': True})
+                    self.assert_conflict(original)
+
+    def paginated_conflict(self, status, tail):
+        original = self.conflict()
+        # Run the real pagination implementation against offline Graph pages.
+        def page(path, method='GET', body=None):
+            self.graph.calls.append((path, method, body))
+            if path == '/synthetic-next':
+                if isinstance(tail, Exception):
+                    raise tail
+                return {'value': tail}
+            self.assertTrue(path.startswith('/me/messages?'))
+            return {'value': [self.graph.inbound],
+                    '@odata.nextLink': mailbox.Graph.BASE + '/synthetic-next'}
         with patch.object(self.box, 'message', side_effect=HTTPError(
-                'fixture:message', 404, 'Not found', {}, None)):
+                'fixture:message', status, 'Not found', {}, None)), \
+                patch.object(self.graph, 'BASE', mailbox.Graph.BASE, create=True), \
+                patch.object(self.graph, 'request', side_effect=page), \
+                patch.object(self.graph, 'pages', side_effect=lambda path: mailbox.Graph.pages(self.graph, path)):
             self.tick({**self.config, 'paused': True})
-        row = self.ledger.tasks.get('reply-new')
-        self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
-        self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+        self.assertEqual(sum(path == '/synthetic-next' for path, _, _ in self.graph.calls), 1)
         self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+        return original, self.ledger.tasks.get('reply-new')
+
+    def test_hard_deleted_403_requires_complete_paginated_absence(self):
+        original, row = self.paginated_conflict(403, [])
+        self.assertNotIn('stale_draft_conflict', row['data'])
+        evidence = row['data']['stale_draft_conflict_resolved'][-1]
+        self.assertEqual(evidence['reason'], 'hard-deleted')
+        self.assertEqual(evidence['by_id_status'], 403)
+        self.assertEqual(evidence['remote_id'], self.old_id)
+        self.assertIsInstance(evidence['at'], (int, float))
+        self.assertNotIn('last_error', row['data'])
+        self.assertEqual(row['data']['review'], original['data']['review'])
+
+    def test_hard_deleted_404_requires_complete_paginated_absence(self):
+        _, row = self.paginated_conflict(404, [])
+        self.assertEqual(row['data']['stale_draft_conflict_resolved'][-1]['by_id_status'], 404)
+
+    def test_id_on_later_page_in_any_folder_prevents_hard_deleted_clear(self):
+        # Even an isDraft=true row excluded by thread() vetoes hard deletion.
+        original, _ = self.paginated_conflict(403, [{'id': self.old_id, 'isDraft': True,
+                                                    'parentFolderId': 'deleted-folder'}])
+        self.assert_conflict(original)
+
+    def test_failed_later_page_prevents_hard_deleted_clear(self):
+        original, _ = self.paginated_conflict(403, HTTPError('fixture:next', 500, 'Read failed', {}, None))
+        self.assert_conflict(original)
+
+    def test_incomplete_or_unavailable_inventory_keeps_forbidden_id_blocked(self):
+        original = self.conflict()
+        for inventory in (None, {}, [None], [{'isDraft': False}]):
+            with self.subTest(inventory=inventory), \
+                    patch.object(self.box, 'message', side_effect=HTTPError(
+                        'fixture:message', 403, 'Forbidden', {}, None)), \
+                    patch.object(self.box, 'conversation_messages', return_value=inventory):
+                self.tick()
+                self.assert_conflict(original)
+        with patch.object(self.box, 'conversation_messages', None):
+            self.tick()
+            self.assert_conflict(original)
+
+    def test_outside_drafts_records_other_folder_and_resolution_history(self):
+        original = self.conflict()
+        draft = self.graph.drafts.pop(self.old_id)
+        legacy = {'remote_id': 'earlier-draft', 'observation': 'outside-drafts', 'at': 1}
+        row = self.ledger.tasks.get('reply-new')
+        self.ledger.tasks.update(row['id'], row['revision'], row['state'], {
+            **row['data'], 'stale_draft_conflict_resolved': legacy})
+        self.graph.deleted[self.old_id] = {**draft, 'parentFolderId': 'archive-folder'}
+        for index in range(6):
+            self.tick({**self.config, 'paused': True})
+            row = self.ledger.tasks.get('reply-new')
+            history = row['data']['stale_draft_conflict_resolved']
+            self.assertEqual(history[-1]['folder'], 'other')
+            self.assertEqual(history[-1]['lastModifiedDateTime'], draft['lastModifiedDateTime'])
+            if len(history) == 2:
+                self.assertEqual(history[0], legacy)
+            self.assertLessEqual(len(history), 5)
+            if index < 5:
+                self.ledger.tasks.update(row['id'], row['revision'], row['state'], {
+                    **row['data'], 'stale_draft_conflict': original['data']['stale_draft_conflict']})
+        self.assertEqual(len(history), 5)
 
     def test_resolution_during_pause_is_read_only_and_preserves_stale_review(self):
         original = self.conflict()
@@ -260,11 +407,15 @@ class StaleOwnerDraftTests(unittest.TestCase):
     def test_conflict_can_still_use_unchanged_draft_retirement_with_evidence(self):
         self.conflict()
         self.graph.drafts[self.old_id]['body']['content'] = self.old_packet['body']
-        self.tick()
+        # Retirement remains gated by the ordinary delivery retry deadline.
+        retry_at = recheck.next_at(self.ledger.tasks, 'owner-draft', 'reply-new',
+                                  delivery._owner_draft_recheck_binding(self.ledger.tasks.get('reply-new')))
+        with patch.object(self.ledger.tasks, 'clock', return_value=retry_at + 1):
+            self.tick()
         self.assert_replaced()
         row = self.ledger.tasks.get('reply-new')
         self.assertNotIn('stale_draft_conflict', row['data'])
-        self.assertEqual(row['data']['stale_draft_conflict_resolved']['observation'], 'outside-drafts')
+        self.assertEqual(row['data']['stale_draft_conflict_resolved'][-1]['observation'], 'outside-drafts')
 
     def assert_replaced(self):
         old, new = (self.ledger.tasks.get(name) for name in ('reply-old', 'reply-new'))

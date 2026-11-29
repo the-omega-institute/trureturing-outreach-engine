@@ -28,6 +28,7 @@ pub enum MailboxFeature {
     Matches,
     OwnDraft,
     Thread,
+    ConversationMessages,
     Find,
     Messages,
     CreateDraft,
@@ -48,6 +49,7 @@ impl MailboxFeature {
             Self::Matches => "matches",
             Self::OwnDraft => "own_draft",
             Self::Thread => "thread",
+            Self::ConversationMessages => "conversation_messages",
             Self::Find => "find",
             Self::Messages => "messages",
             Self::CreateDraft => "create_draft",
@@ -77,6 +79,8 @@ pub enum MailboxRead {
     DraftsFor(String),
     RecipientHistory(String),
     Thread(String),
+    /// Complete, fully paginated conversation inventory across all folders.
+    ConversationMessages(String),
     Message(String),
     SentItems(Option<f64>),
     DraftsFolder,
@@ -585,18 +589,24 @@ pub fn advance(
                     if terminal_error(&e) {
                         return Err(e);
                     }
-                    let current = r.task(id)?;
-                    let mut d = current["data"].clone();
                     let text = error_text(&e);
-                    d["last_error"] = string(if text.is_empty() {
+                    let text = if text.is_empty() {
                         s(&e.summary["type"]).to_owned()
                     } else {
                         text.chars().take(300).collect()
-                    });
-                    r.update(&current, s(&current["state"]), d)?;
-                    ports.save(&r.tables)?;
+                    };
+                    drafts::block_conflict(
+                        r,
+                        ports,
+                        &r.task(id)?,
+                        &format!("reconciliation-read-failed: {text}"),
+                        true,
+                    )?;
                     continue;
                 }
+            }
+            if truth(&data["stale_draft_conflict"]) && !due(r, "owner-draft", id, &binding(&row))? {
+                continue;
             }
         }
         if row["state"] == "owner-draft"
@@ -815,13 +825,10 @@ pub fn advance(
                     return Ok(());
                 }
                 row = drafts::retire_stale(r, box_, registry, ports, &row, &p, &mut tables)?;
-                if truth(&row["data"]["stale_draft_conflict"]) {
-                    row = drafts::reconcile_conflict(r, box_, ports, &row)?;
-                    check(
-                        !truth(&row["data"]["stale_draft_conflict"]),
-                        "Stale user draft remains unresolved; preserve the draft",
-                    )?;
-                }
+                check(
+                    !truth(&row["data"]["stale_draft_conflict"]),
+                    "Stale user draft remains unresolved; preserve the draft",
+                )?;
                 data = row["data"].clone();
             }
             let mut request = row["request"].clone();

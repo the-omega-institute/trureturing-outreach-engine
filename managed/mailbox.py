@@ -720,10 +720,18 @@ class GraphMailbox:
         _, link = sent_subject_match(message, persons, account, candidates)
         return link
 
-    def thread(self, conversation):
+    def conversation_messages(self, conversation):
+        """Complete, fully paginated conversation inventory across all folders.
+
+        Unlike thread(), this preserves drafts outside Drafts so an absent ID
+        can be corroborated without mistaking a filtered row for a deletion.
+        """
         query={'$filter':"conversationId eq '"+conversation.replace("'","''")+"'",'$top':'100',
                '$select':'id,internetMessageId,conversationId,from,toRecipients,ccRecipients,subject,body,receivedDateTime,sentDateTime,isDraft,hasAttachments,internetMessageHeaders,parentFolderId'}
-        rows=self.graph.pages('/me/messages?'+urlencode(query))
+        return self.graph.pages('/me/messages?'+urlencode(query))
+
+    def thread(self, conversation):
+        rows=self.conversation_messages(conversation)
         # Moving to Deleted Items retains isDraft=true and /me/messages still
         # lists it. Only a draft still in Drafts may block a new reply.
         if any(m.get('isDraft') and m.get('parentFolderId') for m in rows):

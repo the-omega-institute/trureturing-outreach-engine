@@ -95,11 +95,33 @@ gh release download short-note-alpha --repo "$OUTREACH_DATA_REPO" \
 The hosted workflow holds the Zenodo credential and performs recovery itself;
 the operator needs no Zenodo access or account inspection. A `creating` receipt
 without `record_id` triggers an account-owned deposition inventory using
-`GET /deposit/depositions`, `status=draft`, `all_versions=true`, and at most 100
-records per page. Numbered pagination shares a fixed 20-page budget across draft
-and published inventories. The deposit listing is backed by Zenodo's search
-index. Pagination ends only on an empty page, including when the server caps
-page size or returns a short page; reaching the budget is incomplete. Candidates
+`GET /deposit/depositions`, `all_versions=true`, `sort=mostrecent`, and at most
+100 records per page. Each discovery run first seeks a canary in the same
+retained private release store: a published version with a known `record_id` at
+the same Zenodo API destination. A fresh GET must confirm that ID, its submitted
+state and its note keyword in the metadata. The worker then tries these `q`
+forms, in order, for the canary's keyword: `keywords:"<kw>"`,
+`metadata.keywords:"<kw>"`, `metadata.subjects.subject:"<kw>"`, and `"<kw>"`.
+The first complete probe returning that published ID and keyword validates the
+form for this run. The inventory uses that form with this note's exact
+`trureturing-note:<id>` keyword, omitting `status` to cover both states. Query
+validation is never cached between runs. Rows returned outside the full note
+identity are counted as `skipped_identity` and ignored; identity matches seen
+even in unsuccessful canary probes remain candidates and fence creation.
+
+If no canary exists or no form passes, discovery falls back to full traversal:
+`status=draft` first, then `status=published`. Each listing has its own budget,
+defaulting to 40 pages of 100. Set `SHORT_NOTE_DISCOVERY_MAX_PAGES` to a positive
+integer to change the per-listing budget (also used for query inventories and
+each canary probe). A complete draft traversal that contains any submitted row
+shows that the status filter was not applied and covers both statuses; the
+published listing is then omitted. An empty unvalidated query never supplies an
+empty observation; only the complete fallback can do so.
+
+The deposit listing is backed by Zenodo's search index. Pagination ends only on
+an empty page, including when the server caps page size or returns a short page;
+reaching the budget is incomplete. Duplicate IDs within a traversal, malformed
+rows and read errors keep discovery incomplete and retryable. Candidates
 must carry the exact `trureturing-note:<id>` keyword and match the exact metadata
 revision, normalized title and ordered creator names. Exactly one matching draft
 is saved as `record_id` with `phase=uploading`, then follows the existing upload, metadata,
@@ -113,7 +135,8 @@ stops without creating or publishing. With zero drafts, recovery inventories
 checksum checks before its publication receipt is recorded, without a create or
 publish call. Ambiguous or mismatched published records need attention.
 
-One complete traversal with no matching draft or publication saves
+One canary-validated complete query inventory or complete full traversal with
+no matching draft or publication saves
 `discovery_empty_at` and records `needs_attention` without a Zenodo write. Only a
 second complete empty traversal in a later run, at least one threshold after
 that saved observation, can allow one replacement create. The later creation
@@ -141,7 +164,8 @@ classified by their actual state and deduplicated across both listings; a
 matching published record is fully verified before adoption, and a matching
 published record together with a matching draft stops as `ambiguous`. Adoption
 of a concept's direct `latest_draft` waits until both listings are reconciled.
-The private receipt keeps `discovery.reason` (`running` with `previous_reason`
+The private receipt keeps the chosen `discovery.query_form_index` (zero based)
+when narrowing is validated, and `discovery.reason` (`running` with `previous_reason`
 while an attempt is in progress). Incomplete, unreadable, malformed, empty and
 too-young observations stay retryable: scheduled drains revisit them with
 exponential backoff from the threshold, capped at one day, for at most six
@@ -152,6 +176,9 @@ publication was seen and the listing stayed incomplete) has no attempt limit:
 it is retried at most once a day with no end until the listings reconcile or an
 operator dispatches `recover_record`. Identity, verification and ambiguity
 conflicts stay terminal.
+Discovery page and skip counts describe the selected inventory; validation probe
+reads are not added to those counters. Public drain output stays count-only; it
+includes no keyword, note ID or query-form index.
 
 Two spaced inventories reduce the chance of missing delayed indexing or a row
 skipped by changing offset pagination. They cannot prove absence: a committed

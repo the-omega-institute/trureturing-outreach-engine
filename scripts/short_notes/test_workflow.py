@@ -444,8 +444,8 @@ class WorkflowTests(unittest.TestCase):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         entry = self.saved['versions']['1']
         self.assertEqual(entry['phase'], 'needs_attention')
-        self.assertEqual(entry['discovery'], {'draft_candidates': 0, 'published_candidates': 0, 'pages': 4,
-                                              'skipped_submitted': 2, 'reason': 'empty'})
+        self.assertEqual(entry['discovery'], {'draft_candidates': 0, 'published_candidates': 0, 'pages': 2,
+                                              'skipped_submitted': 1, 'skipped_identity': 1, 'reason': 'empty'})
         self.assertTrue(entry['discovery_pending'])
         self.assertIn('discovery_empty_at', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
@@ -782,6 +782,10 @@ class WorkflowTests(unittest.TestCase):
                     listings = {'draft': [], 'published': []}
                     listings[published_status].append(published)
                     listings[draft_status].append(draft)
+                    if published_status == 'draft' and draft_status == 'published':
+                        # A draft filter observed returning submitted records
+                        # represents the full listing, including this draft.
+                        listings['draft'].append(draft)
                     self.discovery_listings(listings['draft'], listings['published'])
                     with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
                         w.publish(package, folder, state, self.save, self.zenodo, discover=True)
@@ -972,7 +976,7 @@ class WorkflowTests(unittest.TestCase):
                          [(['draft'], ['1']), (['draft'], ['2']), (['draft'], ['3']), (['published'], ['1'])])
         self.assertTrue(all(row['all_versions'] == ['true'] for row in listings))
 
-    def test_discovery_page_cap_is_shared_with_published_inventory(self):
+    def test_discovery_page_cap_is_independent_for_published_inventory(self):
         package, folder = self.package()
         state = self.fence(package)
         def full_inventory(method, path, data=None):
@@ -988,8 +992,8 @@ class WorkflowTests(unittest.TestCase):
         self.zenodo.request = full_inventory
         with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
-        self.assertEqual(len(self.zenodo.calls), w.MAX_DISCOVERY_PAGES)
-        self.assertEqual(self.saved['versions']['1']['discovery']['pages'], w.MAX_DISCOVERY_PAGES)
+        self.assertEqual(len(self.zenodo.calls), w.MAX_DISCOVERY_PAGES + 1)
+        self.assertEqual(self.saved['versions']['1']['discovery']['pages'], w.MAX_DISCOVERY_PAGES + 1)
         self.assertNotIn('creation_retry_attempted_at', self.saved['versions']['1'])
 
     def test_one_draft_at_the_page_cap_cannot_establish_uniqueness(self):

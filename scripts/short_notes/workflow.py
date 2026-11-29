@@ -37,7 +37,10 @@ MAX_FILE = 30 * 1024 * 1024
 MAX_FEED_BYTES = 8 * 1024 * 1024
 MAX_INDEX_BYTES = 16 * 1024 * 1024
 DEPOSITION_PAGE_SIZE = 100
-MAX_DISCOVERY_PAGES = 20
+MAX_DISCOVERY_PAGES = 40
+DISCOVERY_PAGES_ENV = 'SHORT_NOTE_DISCOVERY_MAX_PAGES'
+DISCOVERY_QUERY_FORMS = ('keywords:"{}"', 'metadata.keywords:"{}"',
+                         'metadata.subjects.subject:"{}"', '"{}"')
 MAX_DISCOVERY_ATTEMPTS = 6
 MAX_DISCOVERY_BACKOFF_SECONDS = 24 * 3600
 RETRYABLE_DISCOVERY_REASONS = {'page_cap', 'duplicate', 'read_error', 'malformed',
@@ -487,17 +490,32 @@ class Zenodo:
                 raise ZenodoHTTPError(method, code) from None
 
 
-def deposition_inventory(zenodo, status, page_budget, note):
+def discovery_page_budget():
+    value = os.environ.get(DISCOVERY_PAGES_ENV)
+    if value is None:
+        return MAX_DISCOVERY_PAGES
+    if not re.fullmatch(r'[0-9]+', value) or int(value) < 1:
+        raise ValueError('Discovery page budget must be a positive integer')
+    return int(value)
+
+
+def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
     """Enumerate the indexed owned deposit listing, ending only on an empty page.
 
     A complete traversal is an observation of the search index, not proof that
     an unindexed deposit does not exist. A page cap never establishes absence.
     """
     records, seen = [], set()
-    diagnostic = {'pages': 0, 'skipped_submitted': 0, 'reason': None}
+    diagnostic = {'pages': 0, 'skipped_submitted': 0, 'skipped_identity': 0,
+                  'contains_submitted': False, 'reason': None}
     for page in range(1, page_budget + 1):
-        query = urlencode({'status': status, 'size': DEPOSITION_PAGE_SIZE,
-                           'page': page, 'all_versions': 'true', 'sort': 'mostrecent'})
+        parameters = {'size': DEPOSITION_PAGE_SIZE, 'page': page,
+                      'all_versions': 'true', 'sort': 'mostrecent'}
+        if status is not None:
+            parameters['status'] = status
+        if q is not None:
+            parameters['q'] = q
+        query = urlencode(parameters)
         diagnostic['pages'] = page
         try:
             rows = zenodo.request('GET', '/deposit/depositions?' + query)
@@ -518,11 +536,14 @@ def deposition_inventory(zenodo, status, page_budget, note):
                 diagnostic['reason'] = 'duplicate'
                 return records, diagnostic
             seen.add(identity)
+            diagnostic['contains_submitted'] |= row['submitted']
+            matches = remote_note_identity(row['metadata'], note)
+            if not matches:
+                diagnostic['skipped_identity'] += 1
             # Search status can disagree with submitted, including publications
             # with pending edits. Retain matching identities for reconciliation
             # by actual status; only unrelated opposite-status rows are skipped.
-            if (row['submitted'] != (status == 'published')
-                    and not remote_note_identity(row['metadata'], note)):
+            if (status is not None and row['submitted'] != (status == 'published') and not matches):
                 diagnostic['skipped_submitted'] += 1
                 continue
             records.append(row)
@@ -530,6 +551,39 @@ def deposition_inventory(zenodo, status, page_budget, note):
             return records, diagnostic
     diagnostic['reason'] = 'page_cap'
     return records, diagnostic
+
+
+def discovery_canary(zenodo, states):
+    """Use a retained publication handle, with a fresh identity/keyword readback.
+
+    Missing, unreadable or incompatible receipts disable narrowing. No query
+    support is cached across attempts, accounts or production/sandbox endpoints.
+    """
+    try:
+        for state in states():
+            if (not isinstance(state, dict) or state.get('zenodo_api') != zenodo.base
+                    or not isinstance(state.get('id'), str) or not SLUG.fullmatch(state['id'])
+                    or not isinstance(state.get('versions'), dict)):
+                continue
+            keyword = 'trureturing-note:' + state['id']
+            for entry in state['versions'].values():
+                if (not isinstance(entry, dict) or not entry.get('publication')
+                        or not re.fullmatch(r'[1-9][0-9]*', str(entry.get('record_id', '')))):
+                    continue
+                try:
+                    record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
+                except Exception:
+                    continue
+                if (isinstance(record, dict) and str(record.get('id')) == str(entry['record_id'])
+                        and record.get('submitted') is True and isinstance(record.get('metadata'), dict)
+                        and isinstance(record['metadata'].get('keywords'), list)
+                        and keyword in record['metadata']['keywords']):
+                    return str(entry['record_id']), keyword
+    except Exception:
+        # An unavailable retained store cannot validate a query. The ordinary
+        # full inventory still has to complete before it can establish absence.
+        pass
+    return None
 
 
 def zenodo_name(name):
@@ -599,15 +653,17 @@ def check_remote_metadata(record, note):
 
 
 def discover_creation(note, package, directory, state, entry, previous, save, zenodo,
-                      recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS):
+                      recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, *, retained_states=None):
     """Reconcile a lost create by inventory; authorize at most one recovery POST."""
     counts = {'draft_candidates': 0, 'published_candidates': 0, 'pages': 0, 'skipped_submitted': 0}
+    private = {}
+    page_budget = discovery_page_budget()
     candidates = {'draft': {}, 'published': {}}
 
     validate_recovery_seconds(recovery_seconds)
 
     def attention(reason, *, keep_empty=False):
-        entry.update(phase='needs_attention', discovery={**counts, 'reason': reason})
+        entry.update(phase='needs_attention', discovery={**counts, **private, 'reason': reason})
         if reason in RETRYABLE_DISCOVERY_REASONS:
             entry['discovery_pending'] = True
         else:
@@ -617,10 +673,15 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         save(state)
         raise RuntimeError('Zenodo recovery needs_attention: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
 
-    def inventory(status, budget):
-        rows, diagnostic = deposition_inventory(zenodo, status, budget, note)
-        counts['pages'] += diagnostic['pages']
-        counts['skipped_submitted'] += diagnostic['skipped_submitted']
+    def observe(rows, diagnostic, *, count_pages=True):
+        # Public discovery counts describe the selected inventory. Canary
+        # probes are validation reads and stay private; their matching rows are
+        # still retained so an unusual index response can fence creation.
+        if count_pages:
+            counts['pages'] += diagnostic['pages']
+            counts['skipped_submitted'] += diagnostic['skipped_submitted']
+        if count_pages and diagnostic['skipped_identity']:
+            counts['skipped_identity'] = counts.get('skipped_identity', 0) + diagnostic['skipped_identity']
         for row in rows:
             if remote_note_identity(row['metadata'], note):
                 actual_status = 'published' if row['submitted'] else 'draft'
@@ -629,6 +690,10 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             counts[kind + '_candidates'] = len(matches)
         if sum(len(matches) for matches in candidates.values()) > 1:
             attention('ambiguous')
+
+    def inventory(status, *, q=None):
+        rows, diagnostic = deposition_inventory(zenodo, status, page_budget, note, q=q)
+        observe(rows, diagnostic)
         if diagnostic['reason']:
             # A prior published version plus a directly verified latest draft
             # has a stronger recovery handle than the search index. Keep the
@@ -640,6 +705,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
                                       and diagnostic['reason'] in {
                                           'page_cap', 'duplicate', 'read_error', 'malformed'})
             attention('newversion_waiting_inventory' if waiting_for_inventory else diagnostic['reason'])
+        return diagnostic
 
     def read_record(path, expected_id=None):
         try:
@@ -713,8 +779,34 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             direct_draft = record
             candidates['draft'][str(record['id'])] = record
 
-    inventory('draft', MAX_DISCOVERY_PAGES)
-    inventory('published', MAX_DISCOVERY_PAGES - counts['pages'])
+    # Query syntax is undocumented for the legacy API. Validate the same form
+    # against a known publication on every attempt before trusting an empty
+    # narrowed inventory. Probes also retain target identities: even a failed
+    # probe can reveal an existing deposit and must fence another creation.
+    canary = discovery_canary(zenodo, retained_states or (lambda: [state]))
+    query = None
+    if canary is not None:
+        canary_id, keyword = canary
+        for index, form in enumerate(DISCOVERY_QUERY_FORMS):
+            rows, diagnostic = deposition_inventory(zenodo, None, page_budget, note, q=form.format(keyword))
+            observe(rows, diagnostic, count_pages=False)
+            if diagnostic['reason'] is None and any(
+                    str(row['id']) == canary_id and row['submitted']
+                    and isinstance(row['metadata'].get('keywords'), list)
+                    and keyword in row['metadata']['keywords'] for row in rows):
+                private['query_form_index'] = index
+                query = form.format('trureturing-note:' + note['id'])
+                break
+    if query is not None:
+        # Omit status so this inventory covers drafts and publications. A
+        # complete result still needs every local identity and package check.
+        inventory(None, q=query)
+    else:
+        diagnostic = inventory('draft')
+        # An observed submitted row proves the draft filter was not applied.
+        # Its complete all-state traversal already covers published records.
+        if not diagnostic['contains_submitted']:
+            inventory('published')
     if candidates['published']:
         candidate = next(iter(candidates['published'].values()))
         record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'])
@@ -770,7 +862,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
                 or (current - empty).total_seconds() < recovery_seconds):
             attention('too_young', keep_empty=True)
         entry.pop('discovery_pending', None)
-        entry.update(phase='creating', discovery=counts, creation_retry_attempted_at=stamp,
+        entry.update(phase='creating', discovery={**counts, **private}, creation_retry_attempted_at=stamp,
                      discovery_attempts=0)
         entry.pop('discovery_attempted_at', None)
         # This durable marker consumes the single retry BEFORE the POST.
@@ -779,7 +871,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         return None
     entry.pop('discovery_pending', None)
     entry.pop('discovery_empty_at', None)
-    entry.update(record_id=record['id'], phase='uploading', discovery=counts)
+    entry.update(record_id=record['id'], phase='uploading', discovery={**counts, **private})
     save(state)
     return record
 
@@ -803,7 +895,7 @@ def create_deposition(metadata, state, entry, previous, save, zenodo):
 
 
 def publish(package, directory, state, save, zenodo, recover_record=None, reuse_draft_from=None, reserve_only=False,
-            *, discover=False, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS):
+            *, discover=False, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, retained_states=None):
     """Save remote identity before upload/publish; never blindly repeat creation."""
     validate_recovery_seconds(recovery_seconds)
     note = verify_package(package, directory)
@@ -867,7 +959,8 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
             create_deposition(metadata, state, entry, previous, save, zenodo)
     elif not entry.get('record_id'):
         if discover and recover_record is None and reuse_draft_from is None:
-            record = discover_creation(note, package, directory, state, entry, previous, save, zenodo, recovery_seconds)
+            record = discover_creation(note, package, directory, state, entry, previous, save, zenodo, recovery_seconds,
+                                       retained_states=retained_states)
             if record is None:
                 create_deposition(metadata, state, entry, previous, save, zenodo)
         elif recover_record is None:
@@ -1066,6 +1159,16 @@ def operate(action, note_id, revision, gh, zenodo=None, paper=None, recover_reco
         def save(value):
             gh.save_state(tag, value)
 
+        def retained_states():
+            yield state
+            for retained in gh.list_releases():
+                retained_tag = retained.get('tag_name', '')
+                if retained_tag.startswith('short-note-') and retained_tag != tag:
+                    try:
+                        yield release_state(retained, retained_tag.removeprefix('short-note-'))
+                    except (ValueError, KeyError, TypeError):
+                        continue
+
         if action in ('publish', 'reserve'):
             if revision is None or revision < 1:
                 raise ValueError('Select a positive note revision')
@@ -1077,7 +1180,8 @@ def operate(action, note_id, revision, gh, zenodo=None, paper=None, recover_reco
                     raise ValueError('Invalid package asset name')
                 gh.download(tag, name, temp)
             state = publish(package, temp, state, save, zenodo, recover_record, reuse_draft_from,
-                            reserve_only=action == 'reserve', discover=discover, recovery_seconds=recovery_seconds)
+                            reserve_only=action == 'reserve', discover=discover, recovery_seconds=recovery_seconds,
+                            retained_states=retained_states)
             if action == 'reserve':
                 return state
         elif action == 'promote':

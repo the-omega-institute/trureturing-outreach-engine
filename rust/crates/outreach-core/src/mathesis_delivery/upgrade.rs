@@ -132,19 +132,32 @@ pub(super) fn upgrade(
     gates::parent(&row["request"], replay.rows("tasks"), replay.environment)?;
     let artifacts = array(&row["data"]["result"]["artifacts"]);
     let names: std::collections::BTreeSet<_> = artifacts.iter().map(|a| s(&a["name"])).collect();
-    let (metadata, files) = if names.contains("handoff.json") {
+    let handoff = names.contains("handoff.json");
+    let (metadata, files) = if handoff {
         let manifest = read_json(port, row, "handoff.json")?;
         check(
             manifest["schema_version"] == "outreach-mathesis-handoff.v1"
                 && manifest["private_correspondence_included"] == false,
             "Select a scientific-only handoff",
         )?;
+        check(
+            manifest["files"].is_object(),
+            "handoff.json files must contain a member/hash object",
+        )?;
         (manifest["source_note"].clone(), manifest["files"].clone())
     } else {
         let re = crate::regex(r"^note-v[1-9][0-9]*\.json$")?;
         let manifests: Vec<_> = names.iter().filter(|n| re.is_match(n)).collect();
         if manifests.is_empty() {
-            (read_json(port, row, "metadata.json")?, Value::Null)
+            (
+                crate::shortnote_package::reviewed_metadata(&read_json(
+                    port,
+                    row,
+                    "metadata.json",
+                )?)?
+                .0,
+                Value::Null,
+            )
         } else {
             check(
                 manifests.len() == 1,
@@ -175,6 +188,8 @@ pub(super) fn upgrade(
             s(&pdfs[0]["name"]).to_owned(),
             s(&sources[0]["name"]).to_owned(),
         )
+    } else if handoff {
+        crate::shortnote_package::handoff_pair(&row["data"]["result"]["artifacts"], &files)?
     } else {
         let pdf = format!("note-v{}.pdf", crate::py_str(&metadata["revision"]));
         let source = format!("source-v{}.zip", crate::py_str(&metadata["revision"]));
@@ -190,7 +205,7 @@ pub(super) fn upgrade(
         let source = checked_artifact(port, row, &artifact(row, name)?)?;
         check(
             files.is_null() || files[name] == sha256(&source.bytes),
-            "The handoff package differs",
+            &format!("The handoff package differs: sha256 mismatch for member {name}"),
         )?;
     }
     // The package's scientific bytes remain the exact PASS artifacts; the

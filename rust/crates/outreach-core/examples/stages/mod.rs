@@ -56,6 +56,7 @@ impl p::ShortNoteService for Notes {
             files,
             source,
             has_lean,
+            diagnostic: response.get("diagnostic").cloned().unwrap_or(object([])),
         })
     }
 }

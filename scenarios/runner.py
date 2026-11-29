@@ -189,7 +189,7 @@ def execute(case, *, capture=False):
                     path = decode(data, prepared)
                     (prepared / name).write_bytes(path.read_bytes())
                     if name == response['source']: (Path(directory) / name).write_bytes(path.read_bytes())
-                return response['metadata'], prepared, response['source']
+                return response['metadata'], prepared, response['source'], response.get('diagnostic', {})
             stack.enter_context(patch.object(publication, 'package', package))
             def boundary(module, method, args_key):
                 function = getattr(module, method)

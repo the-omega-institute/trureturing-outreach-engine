@@ -647,8 +647,9 @@ def package_read(function):
         def read(task_id, result_hash):
             nonlocal result
             result = function(row, directory, releases.target if isinstance(releases, _StageAdapter) else releases)
-            metadata, prepared, source = result
+            metadata, prepared, source, diagnostic = result
             return {'metadata': metadata, 'source': source,
+                    **({'diagnostic': diagnostic} if diagnostic else {}),
                     'files': {p.name: p for p in sorted(Path(prepared).iterdir())}}
         _capture('shortnote', 'package', read, (row['id'], hashlib.sha256(canonical(row['data']['result']).encode()).hexdigest()), {})
         return result

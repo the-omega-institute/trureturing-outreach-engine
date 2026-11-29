@@ -13,16 +13,16 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,293 scenarios from 565 mapped tests** (562 original converted tests
-and three independent-review scenario groups). Python runs all 2,293;
-Rust matches all **2,293**, including mailbox intake, staged inbound hydration,
+There are **2,313 scenarios from 576 mapped tests** (573 original converted tests
+and three independent-review scenario groups). Python runs all 2,313;
+Rust matches all **2,313**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
 | --- | ---: | ---: |
 | `test_mathesis_delivery.DeliveryTests` | 17 | 34 |
 | `test_pre_reviewed.PreReviewedTests` | 13 | 21 |
-| `test_publication.PublicationTests` | 48 | 142 |
+| `test_publication.PublicationTests` | 59 | 162 |
 | `test_sent_events.SentEventsTests` | 28 | 39 |
 | `test_mailbox_triage.TriageTests` | 46 | 64 |
 | `test_bounces` | 7 | 10 |
@@ -43,7 +43,9 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_engine_split.MathesisOnceTest` | 2 | 5 |
 | Independent-review regressions | 3 | 49 |
 
-The publication count includes one new equal-priority arrival-order regression.
+The publication cases include legacy metadata projection, role-selected handoff members,
+canonical publication names, terminal package diagnostics, revised-result recovery and
+transient download retries, alongside the equal-priority arrival-order regression.
 Original tests remain, including assertions about restart recovery and operator
 views. Seven publication tests retain native coverage: the six coordinator or
 Mathesis multi-pass scheduling tests and

@@ -505,7 +505,7 @@
       "kwargs": {},
       "error": {
         "type": "GateError",
-        "message": "The package file is not an unambiguous reviewed artifact"
+        "message": "handoff.json: expected exactly one source-archive artifact; found []"
       }
     },
     {
@@ -513,7 +513,7 @@
       "method": "record",
       "args": [
         "mathesis-1",
-        "pending"
+        "invalid-package"
       ],
       "kwargs": {},
       "result": null
@@ -528,7 +528,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "9bf8c8b632bf5a329c6b6e7288d63af2ad81498c67fa2be7af96a506b22684ca"
+        "digest": "50d19a73788d71d81bd4579c5cdc73cdbd1d15b0336325a966097311eaa6d24c"
       }
     }
   ],
@@ -591,16 +591,7 @@
       "primary_key": [
         "key"
       ],
-      "rows": [
-        {
-          "key": "recheck:publication:mathesis-1",
-          "payload": {
-            "binding": "c948d6ad3cf10fe97d0d4e85a3522362291105310ce9dfcce49b37363b9ecea6",
-            "checked_at": 1999999900.0,
-            "next_at": 2000001700.0
-          }
-        }
-      ]
+      "rows": []
     },
     "sqlite_sequence": {
       "columns": [
@@ -727,10 +718,10 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "GateError",
               "last_error": "GateError",
-              "next_retry_at": 2000001700.0,
-              "phase": "pending",
-              "reason": "The package file is not an unambiguous reviewed artifact",
+              "phase": "invalid-package",
+              "reason": "handoff.json: expected exactly one source-archive artifact; found []",
               "result_hash": "7d2aad1c9d86ee7b496af769b45e10cde09847e34e144006404751cdd006fbbf",
+              "retryable": false,
               "step": "package"
             },
             "result": {

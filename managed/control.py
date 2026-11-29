@@ -1547,7 +1547,7 @@ def artifact_key(releases,a):
 
 
 def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=None,checkpoint=None,
-                     tick=None,unit_deadline=None):
+                     tick=None,unit_deadline=None,shortnote=False):
     from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
     reference=packet_artifact(result)
     import threading
@@ -1599,12 +1599,17 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
             releases.run('release','download',a['release_tag'],'--repo',releases.repo,'--pattern',a['name'],'--dir',str(dest))
             require(path.stat().st_size==a['bytes'] and hashlib.sha256(path.read_bytes()).hexdigest()==a['sha256'],'Artifact readback failed')
             observations.put((key,'verified'))
+            if shortnote and result['outcome']=='completed' and a['name']=='metadata.json':
+                from .publication import reviewed_metadata
+                reviewed_metadata(json.loads(path.read_text(encoding='utf-8')))
             if a is reference:
                 # Parse only the preserved, checksum-verified Release readback.
                 return json.loads(path.read_text(encoding='utf-8'))
         return None
     artifacts=result['artifacts']
-    remaining=[a for a in artifacts if a is reference or progress.get(artifact_key(releases,a))!='verified']
+    remaining=[a for a in artifacts if a is reference or
+               (shortnote and result['outcome']=='completed' and a['name']=='metadata.json') or
+               progress.get(artifact_key(releases,a))!='verified']
     if tick and reference is not None:
         # Read the packet on the final pass so its parsed contents stay local.
         remaining=[a for a in remaining if a is not reference]+[reference]
@@ -3358,7 +3363,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             preserving_hold_artifacts=result['outcome']=='hold' and bool(result['artifacts'])
                             complete=verify_artifacts(result,ledger.releases,folder,cma,data['agent_id'],
                                 progress=progress,checkpoint=checkpoint_artifacts,tick=tick,
-                                unit_deadline=result_started+unit_seconds if tick else None)
+                                unit_deadline=result_started+unit_seconds if tick else None,
+                                shortnote=row['kind']=='shortnote')
                             if not complete:
                                 if tick.clock()>=tick.limit():
                                     tick.allow('advance',row['id'])

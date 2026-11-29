@@ -159,8 +159,9 @@ def main():
                 original_package, original_render = publication.package, registry.render
                 def package(row, directory, releases):
                     def read(task_id, result_hash):
-                        metadata, prepared, source = original_package(row, directory, old_remote)
-                        return {'metadata': metadata, 'source': source, 'files': {
+                        metadata, prepared, source, diagnostic = original_package(row, directory, old_remote)
+                        return {'metadata': metadata, 'source': source,
+                                **({'diagnostic': diagnostic} if diagnostic else {}), 'files': {
                             f.name: encode(f) for f in sorted(Path(prepared).iterdir())}}
                     response = capture.call('shortnote', 'package', read, (row['id'], __import__('managed.queue', fromlist=['digest']).digest(row['data']['result'])), {})
                     prepared = Path(directory) / 'prepared'; prepared.mkdir(exist_ok=True)
@@ -169,7 +170,7 @@ def main():
                         path = decode(data, prepared)
                         if name == response['source']:
                             (Path(directory) / name).write_bytes(path.read_bytes())
-                    return response['metadata'], prepared, response['source']
+                    return response['metadata'], prepared, response['source'], response.get('diagnostic', {})
                 def render(*a, **kw):
                     contacts = registry.read(root, 'contacts')
                     def perform(value):

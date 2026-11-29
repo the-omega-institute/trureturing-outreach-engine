@@ -3535,5 +3535,47 @@
   "test_stale_owner_draft.StaleOwnerDraftTests.test_forbidden_id_rechecks_drafts_once_when_conversation_changed": [
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_rechecks_drafts_once_when_conversation_changed-1",
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_rechecks_drafts_once_when_conversation_changed-2"
+  ],
+  "test_publication.PublicationTests.test_handoff_note_pdf_is_published_with_canonical_name": [
+    "publication-handoff_note_pdf_is_published_with_canonical_name-1"
+  ],
+  "test_publication.PublicationTests.test_legacy_metadata_rejects_missing_key_without_retry": [
+    "publication-legacy_metadata_rejects_missing_key_without_retry-1",
+    "publication-legacy_metadata_rejects_missing_key_without_retry-2"
+  ],
+  "test_publication.PublicationTests.test_handoff_hash_mismatch_is_terminal": [
+    "publication-handoff_hash_mismatch_is_terminal-1",
+    "publication-handoff_hash_mismatch_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_invalid_package_can_resume_with_a_new_reviewed_result": [
+    "publication-invalid_package_can_resume_with_a_new_reviewed_result-1",
+    "publication-invalid_package_can_resume_with_a_new_reviewed_result-2",
+    "publication-invalid_package_can_resume_with_a_new_reviewed_result-3"
+  ],
+  "test_publication.PublicationTests.test_legacy_metadata_projects_evidence_keys_and_preserves_public_values": [
+    "publication-legacy_metadata_projects_evidence_keys_and_preserves_public_values-1"
+  ],
+  "test_publication.PublicationTests.test_handoff_two_pdfs_are_terminal": [
+    "publication-handoff_two_pdfs_are_terminal-1",
+    "publication-handoff_two_pdfs_are_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_handoff_missing_member_is_precisely_diagnosed": [
+    "publication-handoff_missing_member_is_precisely_diagnosed-1",
+    "publication-handoff_missing_member_is_precisely_diagnosed-2"
+  ],
+  "test_publication.PublicationTests.test_legacy_metadata_rejects_unknown_key_without_retry": [
+    "publication-legacy_metadata_rejects_unknown_key_without_retry-1",
+    "publication-legacy_metadata_rejects_unknown_key_without_retry-2"
+  ],
+  "test_publication.PublicationTests.test_note_manifest_metadata_still_rejects_evidence_fields": [
+    "publication-note_manifest_metadata_still_rejects_evidence_fields-1",
+    "publication-note_manifest_metadata_still_rejects_evidence_fields-2"
+  ],
+  "test_publication.PublicationTests.test_package_transport_failure_remains_retryable": [
+    "publication-package_transport_failure_remains_retryable-1",
+    "publication-package_transport_failure_remains_retryable-2"
+  ],
+  "test_publication.PublicationTests.test_handoff_extra_members_are_ignored": [
+    "publication-handoff_extra_members_are_ignored-1"
   ]
 }

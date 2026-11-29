@@ -126,6 +126,147 @@ class PublicationTests(unittest.TestCase):
         p.advance(self.ledger, self.config, self.root, self.folder, self.gh, 'secret')
         (self.root / 'tables/publications.json').write_text(json.dumps(self.gh.catalog))
 
+    def review_artifacts(self, row, artifacts):
+        data = copy.deepcopy(row['data'])
+        data['result']['artifacts'] = artifacts
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'awaiting-review', data)
+        review = {'binding': self.ledger.tasks.review_binding(row), 'reviewer': 'local-claude-loop',
+                  'verdict': 'PASS', 'reason': 'Review the changed synthetic artifacts', 'evidence_ref': 'test:review'}
+        return self.ledger.tasks.verdict(control.sign_review(review, 'secret'), 'secret')
+
+    def legacy_metadata(self, metadata):
+        row = self.prepared('note-1', kind='shortnote', handoff=False)
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'note-v1.json']
+        artifacts.append(self.artifact(row, 'metadata.json', p.notes.w.encode(metadata), 'evidence'))
+        return self.review_artifacts(row, artifacts)
+
+    def change_handoff(self, *, extras=False, pdf_name=None, bad_hash=False, two_pdfs=False):
+        row = self.prepared()
+        artifacts = copy.deepcopy(row['data']['result']['artifacts'])
+        tag = 'outreach-task-' + row['id']
+        handoff = json.loads(self.remote.files[tag, 'handoff.json'])
+        if pdf_name:
+            raw = self.remote.files[tag, 'note-v1.pdf']
+            artifacts = [a for a in artifacts if a['name'] != 'note-v1.pdf']
+            artifacts.append(self.artifact(row, pdf_name, raw, 'note-pdf'))
+            handoff['files'][pdf_name] = handoff['files'].pop('note-v1.pdf')
+        if extras:
+            handoff['files'].update({'note.tex': '1' * 64, 'metadata.json': '2' * 64,
+                                     'verify.py': '3' * 64, 'README.md': '4' * 64})
+        if bad_hash:
+            handoff['files']['source-v1.zip'] = '0' * 64
+        if two_pdfs:
+            artifacts.append(self.artifact(row, 'other.pdf', b'%PDF-1.4\nOther', 'note-pdf'))
+            handoff['files']['other.pdf'] = artifacts[-1]['sha256']
+        artifacts = [a for a in artifacts if a['name'] != 'handoff.json']
+        artifacts.append(self.artifact(row, 'handoff.json', p.notes.w.encode(handoff), 'handoff'))
+        return self.review_artifacts(row, artifacts)
+
+    def assert_invalid_package(self, name, reason):
+        self.run_publication()
+        row = self.row(name)
+        loop = row['data']['publication_loop']
+        self.assertEqual((loop['phase'], loop['step'], loop['retryable']), ('invalid-package', 'package', False))
+        self.assertIn(reason, loop['reason'])
+        self.assertNotIn('next_retry_at', loop)
+        self.assertIsNone(p.recheck.next_at(self.ledger.tasks, 'publication', name,
+                                          [loop['result_hash'], loop['decision_hash']]))
+        self.assertFalse(self.gh.releases)
+        with patch.object(self.ledger.tasks, 'clock', return_value=self.ledger.tasks.clock() + 7 * 86400):
+            self.run_publication()
+        self.assertEqual(self.row(name), row)
+
+    def test_legacy_metadata_projects_evidence_keys_and_preserves_public_values(self):
+        metadata = {**self.metadata, 'title': '  A Unicode theorem: α e\u0301  ',
+                    'abstract': 'Line one.\nLine two.  '}
+        reviewed = {**metadata, **{key: {'evidence': ['synthetic']} for key in p.EVIDENCE_METADATA_FIELDS}}
+        row = self.legacy_metadata(reviewed)
+        original = copy.deepcopy(row['data']['result'])
+        self.run_publication()
+        loop = self.row('note-1')['data']['publication_loop']
+        self.assertEqual(loop['phase'], 'queued')
+        self.assertEqual(loop['dropped_metadata_keys'], sorted(p.EVIDENCE_METADATA_FIELDS))
+        manifest = json.loads(self.gh.releases['short-note-alpha']['note-v1.json'])
+        for key in p.notes.w.METADATA_FIELDS:
+            self.assertEqual(p.notes.w.encode(manifest['metadata'][key]), p.notes.w.encode(reviewed[key]))
+        self.assertEqual(manifest['metadata'], metadata)
+        self.assertEqual(self.row('note-1')['data']['result'], original)
+        for name in manifest['files']:
+            self.assertEqual(self.gh.releases['short-note-alpha'][name],
+                             self.remote.files['outreach-task-note-1', name])
+
+    def test_legacy_metadata_rejects_unknown_key_without_retry(self):
+        self.legacy_metadata({**self.metadata, 'unreviewed_field': 'synthetic'})
+        self.assert_invalid_package('note-1', "unknown fields ['unreviewed_field']")
+
+    def test_legacy_metadata_rejects_missing_key_without_retry(self):
+        metadata = dict(self.metadata); metadata.pop('title')
+        self.legacy_metadata(metadata)
+        self.assert_invalid_package('note-1', "missing fields ['title']")
+
+    def test_handoff_extra_members_are_ignored(self):
+        self.change_handoff(extras=True)
+        self.run_publication()
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+        self.assertEqual({name for name in self.gh.releases['short-note-alpha']
+                          if not name.startswith('request-')},
+                         {'note-v1.json', 'note-v1.pdf', 'source-v1.zip'})
+
+    def test_handoff_note_pdf_is_published_with_canonical_name(self):
+        self.change_handoff(pdf_name='note.pdf', extras=True)
+        self.run_publication()
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+        self.assertEqual(self.gh.releases['short-note-alpha']['note-v1.pdf'],
+                         self.remote.files['outreach-task-mathesis-1', 'note.pdf'])
+        self.assertEqual(self.row()['data']['mathesis_delivery']['envelope']['pdf']['name'], 'note.pdf')
+
+    def test_handoff_hash_mismatch_is_terminal(self):
+        self.change_handoff(bad_hash=True)
+        self.assert_invalid_package('mathesis-1', 'sha256 mismatch for member source-v1.zip')
+
+    def test_handoff_two_pdfs_are_terminal(self):
+        self.change_handoff(two_pdfs=True)
+        self.assert_invalid_package('mathesis-1', "expected exactly one note-pdf artifact; found ['note-v1.pdf', 'other.pdf']")
+
+    def test_handoff_missing_member_is_precisely_diagnosed(self):
+        row = self.prepared()
+        tag = 'outreach-task-' + row['id']
+        manifest = json.loads(self.remote.files[tag, 'handoff.json'])
+        manifest['files'].pop('source-v1.zip')
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'handoff.json']
+        artifacts.append(self.artifact(row, 'handoff.json', p.notes.w.encode(manifest), 'handoff'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('mathesis-1', 'missing source-archive member source-v1.zip')
+
+    def test_note_manifest_metadata_still_rejects_evidence_fields(self):
+        row = self.prepared('note-1', kind='shortnote', handoff=False)
+        tag = 'outreach-task-' + row['id']
+        manifest = json.loads(self.remote.files[tag, 'note-v1.json'])
+        manifest['metadata']['finite_checks'] = []
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'note-v1.json']
+        artifacts.append(self.artifact(row, 'note-v1.json', p.notes.w.encode(manifest), 'evidence'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('note-1', 'Unexpected or missing fields')
+
+    def test_invalid_package_can_resume_with_a_new_reviewed_result(self):
+        row = self.legacy_metadata({**self.metadata, 'unknown': True})
+        self.assert_invalid_package('note-1', "unknown fields ['unknown']")
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'metadata.json']
+        artifacts.append(self.artifact(row, 'metadata.json', p.notes.w.encode(self.metadata), 'evidence'))
+        self.review_artifacts(self.row('note-1'), artifacts)
+        self.run_publication()
+        self.assertEqual(self.row('note-1')['data']['publication_loop']['phase'], 'queued')
+
+    def test_package_transport_failure_remains_retryable(self):
+        self.prepared()
+        with patch.object(self.remote, 'run', side_effect=TimeoutError('Temporary download failure')):
+            self.run_publication()
+        loop = self.row()['data']['publication_loop']
+        self.assertEqual((loop['phase'], loop['step']), ('pending', 'package'))
+        with patch.object(self.ledger.tasks, 'clock', return_value=loop['next_retry_at']):
+            self.run_publication()
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+
     def row(self, name='mathesis-1'):
         return self.ledger.tasks.get(name)
 
@@ -913,7 +1054,7 @@ class PublicationTests(unittest.TestCase):
         row = self.ledger.tasks.update(row['id'], row['revision'], row['state'], original)
         self.remote.files['outreach-task-mathesis-1', 'source-v1.zip'] += b'changed'
         self.run_publication(); self.assertFalse(self.gh.releases)
-        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'pending')
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'invalid-package')
 
     def test_pause_disabled_kind_and_missing_decision_prevent_writes(self):
         self.prepared()

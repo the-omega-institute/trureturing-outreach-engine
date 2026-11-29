@@ -1061,6 +1061,15 @@ impl<'a> Replay<'a> {
                 a["bytes"].as_u64() == Some(raw.len() as u64) && a["sha256"] == sha256(&raw),
                 "Artifact readback failed",
             )?;
+            if row["kind"] == "shortnote"
+                && v["result"]["outcome"] == "completed"
+                && a["name"] == "metadata.json"
+            {
+                let metadata = outreach_canon::parse(
+                    std::str::from_utf8(&raw).map_err(|e| Error::new(e.to_string()))?,
+                )?;
+                crate::shortnote_package::reviewed_metadata(&metadata)?;
+            }
         }
         let mut data = candidate["data"].clone();
         data["result"] = v["result"].clone();

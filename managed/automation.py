@@ -244,7 +244,10 @@ def parent_gate(request, tasks):
         if link['purpose'] == note_revisions.PURPOSE:
             note_revisions.parent_gate(request, tasks, parent)
             return  # A sent reply is durable evidence, including after a workflow change.
-        if link['purpose'] == 'independent-submission':
+        if link['purpose'] == 'holding-restage':
+            from .reply_holding import parent_gate as holding_parent_gate
+            holding_parent_gate(request, parent)
+        elif link['purpose'] == 'independent-submission':
             require(request['kind'] == 'submission' and parent['state'] in REVIEWED
                     and parent['data'].get('review', {}).get('verdict') == 'PASS',
                     'Independent classification needs the exact Claude PASS')
@@ -738,6 +741,7 @@ def guard_continuable(row):
 def work(tasks, root, config=None):
     """The user-started Claude loop consumes one complete actionable inventory."""
     from .daily_local import status as daily_status
+    from .reply_holding import counts as holding_counts, owner_escalations
     from .author_contacts import pending as pending_authors
     from .sandbox_pool import summary as pool_summary
     from .pipeline import note_coverage_overlap
@@ -978,6 +982,8 @@ def work(tasks, root, config=None):
             'consecutive_failures': delivery.get('consecutive_failures'), 'next_retry_at': retry_at,
         })
     return {'lanes': lane_summary(rows, config, correspondence),
+            'reply_holding':holding_counts(tasks),
+            'holding_escalations':owner_escalations(tasks),
             'mailbox_account': mailbox.get('account') or config.get('mailbox', {}).get('account'),
             'correspondence_note_queue': queued_notes,
             'shortnote_archive_only': [{'task_id':r['id'], 'owner':r['owner'],

@@ -469,6 +469,7 @@ class Tasks:
             return {key:field(column,f'{path}.{key}') for key in
                     ('result_id','problem_id','id','result_ids','problem_ids')}
         inputs=ids('request','inputs')
+        inputs['kind_tag']=field('request','inputs.kind_tag')
         inputs.update({key:field('request','inputs.'+key) for key in ('owner_ids','reply_origin_task_id')})
         inputs['mailbox_observation']=obj({'email':"COALESCE("+field('request','inputs.mailbox_observation.email')+",'')"})
         inputs['pipeline']=obj({**ids('request','inputs.pipeline'),

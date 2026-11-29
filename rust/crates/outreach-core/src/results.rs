@@ -264,6 +264,84 @@ pub fn routing(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()>
     }
     Ok(())
 }
+/// Read-only validation of the Python coordinator's reviewed judgment contract.
+/// Scheduling and applying these actions remain Python-only hosted stages.
+pub fn triage_actions(result: &Value, row: &Value) -> Result<()> {
+    let entries = array(&row["request"]["inputs"]["holding_entries"]);
+    let actions = &result["triage_actions"];
+    require(
+        actions.is_array() && array(actions).len() == entries.len(),
+        "Triage needs exactly one action per entry",
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut questions = Vec::new();
+    for action in array(actions) {
+        require(action.is_object(), "Invalid triage action")?;
+        let key = action["entry_id"].as_str();
+        let entry = entries.iter().find(|e| e["entry_id"].as_str() == key);
+        require(
+            key.is_some() && entry.is_some() && seen.insert(key),
+            "Unknown or duplicate triage entry",
+        )?;
+        match s(&action["action"]) {
+            "restage" => {
+                require(
+                    keys(
+                        action,
+                        &["entry_id", "action", "instructions", "artifacts"],
+                        &[],
+                    ) && nonempty(&action["instructions"]),
+                    "Restage needs concrete instructions",
+                )?;
+                let preserved = &entry.unwrap()["artifacts"];
+                require(
+                    action["artifacts"].is_array()
+                        && array(&action["artifacts"])
+                            .iter()
+                            .all(|a| array(preserved).iter().any(|p| python_eq(a, p))),
+                    "Triage may only reuse exact preserved artifacts",
+                )?;
+            }
+            "ask_owner" => {
+                require(
+                    keys(action, &["entry_id", "action", "question", "brief"], &[])
+                        && nonempty(&action["brief"]),
+                    "Ask-owner needs one question and a brief",
+                )?;
+                questions.push(action["question"].clone());
+            }
+            _ => {
+                require(
+                    action["action"] == "keep"
+                        && keys(action, &["entry_id", "action", "reason"], &[])
+                        && nonempty(&action["reason"]),
+                    "Keep needs a reason",
+                )?;
+            }
+        }
+    }
+    let route = &result["routing"];
+    require(
+        route["mail"] == "none"
+            && route["independent_submission"].is_null()
+            && result["packet"].is_null(),
+        "Triage has no mail or submission authority",
+    )?;
+    require(
+        python_eq(&route["questions"], &Value::Array(questions.clone())),
+        "Triage questions must match the per-entry actions",
+    )?;
+    require(
+        result["outcome"]
+            == if questions.is_empty() {
+                "completed"
+            } else {
+                "needs-decision"
+            },
+        "Triage action outcome mismatch",
+    )
+}
+
 pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()> {
     let fields = [
         "schema_version",
@@ -275,6 +353,10 @@ pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()
     ];
     let mut optional = vec!["routing", "self_audit", "headline"];
     let kind = s(&row["kind"]);
+    let triage = kind == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
+    if triage {
+        optional.push("triage_actions");
+    }
     if ["shortnote", "research"].contains(&kind) {
         optional.extend(["author_contacts", "author_contacts_reason"]);
     }
@@ -472,6 +554,9 @@ pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()
         }
     }
     routing(result, row, env)?;
+    if triage {
+        triage_actions(result, row)?;
+    }
     if let Some(b) = result.get("owner_brief") {
         require(
             ["reply", "firstcontact", "research"].contains(&kind),

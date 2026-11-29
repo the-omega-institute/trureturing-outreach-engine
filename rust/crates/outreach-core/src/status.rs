@@ -12,6 +12,7 @@ pub struct StatusInput {
     pub pool_operator_checks: Value,
     pub task_cleanup_checks: Vec<Value>,
     pub old_questions: i64,
+    pub reply_holding: Value,
 }
 pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     if env.config.get("paused").is_none() {
@@ -96,6 +97,30 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     Ok(object([
         ("schema_version", 1.into()),
         ("paused", env.config["paused"].clone()),
+        (
+            "reply_holding",
+            object(
+                [
+                    "stalled_conversations",
+                    "pool_entries",
+                    "uncovered_messages",
+                    "uncovered_gated_messages",
+                    "triage_tasks_staged",
+                    "escalations_staged",
+                    "owner_visible_escalations",
+                ]
+                .map(|key| {
+                    (
+                        key,
+                        input.reply_holding["counts"][key]
+                            .clone()
+                            .as_i64()
+                            .unwrap_or(0)
+                            .into(),
+                    )
+                }),
+            ),
+        ),
         ("counts", input.counts.clone()),
         ("counts_by_kind", input.counts_by_kind),
         ("lanes", lanes::summary(&input.rows, env)?),

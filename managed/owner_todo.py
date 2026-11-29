@@ -194,13 +194,34 @@ def owner_todo(work, root, now=None) -> dict:
         row, _, _ = row_for(task, decision=True)
         age = waiting(item, 'opened_at')
         for question in questions:
+            holding = None
+            inputs = (task.get('request') or {}).get('inputs') or {}
+            if inputs.get('kind_tag') == 'triage':
+                action = next((action for action in result.get('triage_actions', [])
+                               if action.get('action') == 'ask_owner' and
+                               action['question']['id'] == question.get('id')), None)
+                if action:
+                    entry = next((entry for entry in inputs.get('holding_entries', [])
+                                  if entry['entry_id'] == action['entry_id']), None)
+                    if entry:
+                        holding = {**entry, 'brief': action['brief']}
+                        source = {**task, 'owner': entry.get('owner'),
+                                  'request': {'owner': entry.get('owner'), 'inputs': entry.get('source_inputs', {})}}
+                        row, _, _ = row_for(source, decision=True)
             quote = question.get('source_quote')
             content = question['question'] + ('\n“' + quote + '”' if quote else '')
             reason = _decision_reason(question)
             date_label = '登记的最近来信日期' if row.get('incoming_date_source') == 'registry' else '来信日期'
+            detail = ''
+            if holding:
+                incoming = timestamp(holding.get('received_at'))
+                stalled_age = int((now - incoming).total_seconds()) if incoming else int(holding['age_hours'] * 3600)
+                detail = ('，关联任务：' + (holding.get('task_id') or '未覆盖来信') + '，来信' + age_note(stalled_age)
+                          + '，搁置原因：' + holding['hold_reason'] + '，' + holding['brief'])
             view['questions'].append({**row, 'question_id': question.get('id'),
+                **({'source_task_id': holding['task_id'], 'correspondent_age_seconds': stalled_age} if holding else {}),
                 'content': content, 'source_quote': quote, 'age_seconds': age, 'reason': reason,
-                'notes': age_note(age) + '，' + reason + '，' + date_label + '：' + (row['incoming_date'] or '未知')})
+                'notes': age_note(age) + '，' + reason + '，' + date_label + '：' + (row['incoming_date'] or '未知') + detail})
 
     holds = sorted(work.get('mailbox_retry_exhausted', []), key=lambda item: item['since'])
     for item in holds:
@@ -209,6 +230,13 @@ def owner_todo(work, root, now=None) -> dict:
         age = waiting(item, 'since')
         view['operator_check']['rows'].append({
             **row, 'age_seconds': age, 'attempts': item['attempts'],
+            'content': item['reason'], 'notes': age_note(age)})
+
+    for item in work.get('holding_escalations', []):
+        task = {**tasks.get(item['task_id'], {}), **item}
+        row, _, _ = row_for(task, decision=True)
+        age = int(item['age_hours'] * 3600)
+        view['operator_check']['rows'].append({**row, 'age_seconds': age,
             'content': item['reason'], 'notes': age_note(age)})
 
     drafts, old_drafts = [], []

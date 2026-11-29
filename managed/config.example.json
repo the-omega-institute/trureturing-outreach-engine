@@ -8,6 +8,19 @@
   "prompt_max_characters": 120000,
   "kind_quota": "equal",
   "followup_lane": true,
+  "holding_pool": {
+    "stall_hours": 48,
+    "lookback_days": 21,
+    "uncovered_hours": 12,
+    "max_tasks_per_tick": 200,
+    "max_messages": 2000,
+    "max_entries": 500
+  },
+  "triage": {
+    "enabled": true,
+    "hour_utc": 1,
+    "max_items": 15
+  },
   "sandbox_pool": {
     "max_sandboxes": 4,
     "agents_per_sandbox": 6,

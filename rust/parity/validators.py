@@ -10,6 +10,7 @@ from managed.tasks import validate_request
 from managed.queue import validate_packet
 from managed.note_closure import validate_gaps
 from managed.mailbox import instant
+from managed.reply_holding import validate_actions
 
 
 def main():
@@ -27,6 +28,26 @@ def main():
                 'text': 'Synthetic text', 'media': [], 'evidence_fingerprint': 'c' * 64}]
     cases = [('request', r) for r in requests] + [('packet', p) for p in packets]
     values = [None, True, False, 0, 1, 1.0, -1, 10**100, '', ' \x1c\n', 'synthetic', [], {}, ['synthetic'], ['a', 'a']]
+    entry = {'entry_id': 'synthetic-entry', 'artifacts': [{'name': 'checkpoint.txt', 'bytes': 4}]}
+    triage_row = {'request': {'inputs': {'holding_entries': [entry]}}}
+    judgment = {'outcome': 'completed', 'packet': None,
+                'routing': {'mail': 'none', 'questions': [], 'independent_submission': None},
+                'triage_actions': [{'entry_id': entry['entry_id'], 'action': 'keep', 'reason': 'A decline needs no reply'}]}
+    triage_cases = [copy.deepcopy(judgment)]
+    triage_cases.append({**judgment, 'triage_actions': [
+        {'entry_id': entry['entry_id'], 'action': 'restage', 'instructions': 'Complete the checked argument', 'artifacts': entry['artifacts']}]})
+    question = {'id': 'synthetic-choice', 'question': '是否提供权限？', 'source_quote': 'Please check.', 'evidence_ref': '<synthetic@example.invalid>'}
+    triage_cases.append({**judgment, 'outcome': 'needs-decision',
+        'routing': {**judgment['routing'], 'questions': [question]}, 'triage_actions': [
+            {'entry_id': entry['entry_id'], 'action': 'ask_owner', 'question': question, 'brief': '请确认访问权限。'}]})
+    for base in triage_cases[:]:
+        for field in ('triage_actions', 'outcome', 'packet', 'routing'):
+            for value in values:
+                triage_cases.append({**base, field: value})
+        for field in ('entry_id', 'action', 'reason', 'artifacts', 'instructions', 'question', 'brief'):
+            for value in values:
+                triage_cases.append({**base, 'triage_actions': [{**base['triage_actions'][0], field: value}]})
+    cases += [('triage', {'result': value, 'row': triage_row}) for value in triage_cases]
     for family, bases in [('request', requests), ('packet', packets)]:
         for n in range(1800):
             v = copy.deepcopy(rng.choice(bases))
@@ -88,7 +109,10 @@ def main():
                 expected.append({'ok': False, 'micros': None})
             continue
         try:
-            {'request': validate_request, 'packet': validate_packet, 'gaps': validate_gaps}[family](value)
+            if family == 'triage':
+                validate_actions(value['result'], value['row'])
+            else:
+                {'request': validate_request, 'packet': validate_packet, 'gaps': validate_gaps}[family](value)
             expected.append({'ok': True})
         except (ValueError, KeyError, TypeError) as exc:
             expected.append({'ok': False, 'error': str(exc)})

@@ -20,6 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("request") => validation::request(&input["value"]),
             Some("packet") => validation::packet(&input["value"]),
             Some("gaps") => validation::gaps(&input["value"]),
+            Some("triage") => outreach_core::results::triage_actions(
+                &input["value"]["result"],
+                &input["value"]["row"],
+            ),
             _ => Err(outreach_canon::Error::new("Unknown fixture family")),
         };
         let v = match result {

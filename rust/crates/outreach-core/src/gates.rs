@@ -141,6 +141,35 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
         ]
         .contains(&s(&p["state"]));
         match s(&link["purpose"]) {
+            "holding-restage" => {
+                require(
+                    request["kind"] == "reply"
+                        && p["kind"] == "research"
+                        && p["request"]["inputs"]["kind_tag"] == "triage"
+                        && p["data"]["triage_applied"] == true
+                        && crate::transitions::review_current(p, &(env.workflow)("research")?)?,
+                    "Holding continuation needs the exact current triage PASS",
+                )?;
+                let inputs = &request["inputs"];
+                let action = array(&p["data"]["result"]["triage_actions"])
+                    .iter()
+                    .find(|a| {
+                        a["entry_id"] == inputs["holding_entry_id"] && a["action"] == "restage"
+                    });
+                let entry = array(&p["request"]["inputs"]["holding_entries"])
+                    .iter()
+                    .find(|e| e["entry_id"] == inputs["holding_entry_id"]);
+                require(
+                    action.zip(entry).is_some_and(|(a, e)| {
+                        outreach_canon::python_eq(&inputs["checkpoint_artifacts"], &a["artifacts"])
+                            && outreach_canon::python_eq(
+                                &inputs["previous_result"],
+                                &e["previous_result"],
+                            )
+                    }),
+                    "Holding continuation must preserve its reviewed action and source",
+                )?;
+            }
             "merge-sent-revision" => {
                 let links = &request["inputs"]["note_sources"];
                 require(

@@ -45,6 +45,79 @@ For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.
 
+## Daily judgment over held replies
+
+The hosted coordinator rebuilds a private reply holding pool on each tick. It
+reuses the existing Inbox listing and conversation readbacks, Sent recording,
+and reply-task mailbox history; this pass makes no additional mailbox calls.
+An unanswered latest correspondent message enters after
+`holding_pool.stall_hours` (default 48) when the latest reply task is held,
+has failed after recovery, or returned no-reply for an earlier incoming message.
+Any task still in flight in that conversation suppresses pooling. Automated,
+postmaster, no-reply and our own senders are ignored. A deliberate no-reply
+judgment for the same message stays closed. Refusal and paused-line holds enter
+as judgment context, with the gate attached; they cannot be restaged through an
+active gate. Owner-controlled people or participants and owner placeholder
+drafts never enter the pool.
+
+The uncovered-message safety net reuses that same observed Inbox listing. It
+considers unreferenced incoming messages within `holding_pool.lookback_days`
+(default 21), after `holding_pool.uncovered_hours` (default 12). It applies the
+same participant, owner, refusal and placeholder boundaries, counts gated
+messages, and puts an eligible conversation's latest incoming message into the
+pool. It does not bypass intake or stage mail automatically.
+
+At or after `triage.hour_utc` (default 01:00 UTC), once per UTC date, a nonempty
+pool stages one research request tagged `kind_tag=triage`, using reply-lane
+capacity and the ordinary CMA lifecycle. `triage.max_items` (default 15) selects
+the oldest entries first. An outstanding judgment task prevents overlapping
+daily passes. Each private entry contains the source task, conversation, age,
+gate/hold reason, previous result, checkpoint references and available mailbox
+evidence. Large entry lists use the existing verified private input offload.
+The Agent writes no mail. It returns one `restage`, `ask_owner` or `keep` action
+for every entry, under the contract in its immutable request. The ordinary
+independent reviewer receives a judgment-specific rubric and reviews the exact
+actions, conversation evidence and preserved artifacts.
+
+Only an exact current PASS permits applying actions. The coordinator rechecks
+the latest incoming message, source result, in-flight work and current gates.
+`restage` uses inbound staging/hydration and retains the prior result, selected
+checkpoint references and owner answers. Its fixed engine instruction asks for
+completed work with available inputs, a request for a genuinely required item,
+and no promises of unfinished work. The continuation still requires its own
+review and all existing delivery/routing gates; owner-routed letters go to
+the owner's Drafts. `ask_owner` uses the existing reviewed question surface,
+including its source task, correspondent wait, hold reason and brief. Actual
+owner answers use the existing decision/continuation path and receive another
+review before any restage. `keep` records its reason until a new incoming
+message arrives. A restaged continuation that holds or fails again creates one
+entry in the existing owner operator-check section and is never restaged again
+for that message. Per-message action records and immutable requests are written
+atomically; a lost snapshot save replays the original handle. Continuations retain
+the exact triage PASS as their parent authorization, rechecked at admission,
+result acceptance and delivery; revoking or changing that judgment stops them.
+
+`holding_pool.max_tasks_per_tick` (default 200) bounds task-data inspection with
+a persisted rotating cursor. Retained task evidence may predate the Inbox
+lookback, so old held replies remain eligible. `max_messages` (default 2000)
+bounds cached observations, preserving the latest message of each conversation
+before older context; `max_entries` (default 500) bounds the pool. These bounds
+limit the inventory to retained evidence; increase them if the installation's
+active conversation volume requires it. The pass also observes a dedicated
+10-second cooperative tick slice. `paused`, disabled automation,
+`triage.enabled=false`, or disabled reply/research kinds prevent scheduling;
+pause and disabled triage also prevent action application.
+
+`status` and the public tick summary expose only integer `reply_holding`
+counters: stalled conversations, pool entries, uncovered messages, gated
+uncovered messages, triage tasks staged, restaged continuations and owner-visible
+escalations. The first four are current inventory counts; staging counters are
+cumulative, and owner-visible escalations count recorded questions and repeat
+holds. Conversation content and action details remain in the private ledger
+and `work`/owner todo views. The scheduling/application stage is Python-only;
+Rust mirrors the read-only status, reply-lane projection and judgment validator.
+Existing Python/Rust scenario fixtures remain unchanged.
+
 ## Recover one short-note Zenodo publication
 
 Use **Coordinator → Run workflow → action=notes** on a revision containing the

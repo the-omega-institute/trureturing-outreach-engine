@@ -322,7 +322,10 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         } else {
             row["data"]["pool_lane"] == "correspondence"
         };
-        let lane = if is_correspondence {
+        let triage = kind == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
+        let lane = if triage {
+            "reply"
+        } else if is_correspondence {
             "correspondence"
         } else if truth(&config["followup_lane"])
             && note(row)
@@ -334,7 +337,7 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         };
         let group = if state == TaskState::Queued {
             groups
-                .get(if correspondence.contains(s(&row["id"])) {
+                .get(if triage || correspondence.contains(s(&row["id"])) {
                     "reply"
                 } else {
                     kind
@@ -344,7 +347,7 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
             row["data"]["pool_group"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or_else(|| groups.get(kind).copied())
+                .or_else(|| groups.get(if triage { "reply" } else { kind }).copied())
         };
         if state.active() {
             *active.entry((group, lane)).or_default() += 1;

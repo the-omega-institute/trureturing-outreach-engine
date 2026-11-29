@@ -1370,7 +1370,7 @@ def _has_registry_history(person):
 
 
 @recording.stage_frame('intake')
-def intake(ledger, config, root, mailbox, revision=None, now=None):
+def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=None):
     """Actual Inbox -> one immutable reply task per current incoming message."""
     if mailbox is None or config['paused'] or not config['kinds'].get('reply'):return
     from pathlib import Path
@@ -1394,6 +1394,8 @@ def intake(ledger, config, root, mailbox, revision=None, now=None):
             datetime.fromisoformat(cutoff.replace('Z','+00:00')), 'Mailbox cursor is in the future')
     incoming=mailbox.messages('inbox',{'$filter':'receivedDateTime ge '+since+' and receivedDateTime le '+cutoff})
     incoming=[*previous.get('unmapped',[]),*incoming]
+    if observe is not None:
+        observe(incoming)
     persons=people(root)
     snapshot=_adapter_method(mailbox,'sent_snapshot')
     triage=Triage(root,config,(),account,snapshot() if snapshot else (),persons=persons)
@@ -1697,6 +1699,8 @@ def intake(ledger, config, root, mailbox, revision=None, now=None):
                 remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
                 continue
             attachment_holds.pop(conversation,None)
+            if observe is not None:
+                observe(thread, complete_thread=True)
             actual=[m for m in thread if not m.get('isDraft') and in_window(m) and
                     address(m.get('from',{})) != account and not _delivery_failure(m)
                     and not _machine_sender(address(m.get('from',{}))) and not excluded(m)]

@@ -51,7 +51,7 @@ class FakeZenodo:
             query = parse_qs(parsed.query)
             size, page = int(query['size'][0]), int(query['page'][0])
             rows = [row for row in self.records.values()
-                    if row['submitted'] == (query['status'][0] == 'published')]
+                    if 'status' not in query or row['submitted'] == (query['status'][0] == 'published')]
             result = rows[(page - 1) * size:page * size]
         elif parts[0] == 'files' and method == 'PUT':
             record = self.records[int(parts[1])]
@@ -444,8 +444,8 @@ class WorkflowTests(unittest.TestCase):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         entry = self.saved['versions']['1']
         self.assertEqual(entry['phase'], 'needs_attention')
-        self.assertEqual(entry['discovery'], {'draft_candidates': 0, 'published_candidates': 0, 'pages': 2,
-                                              'skipped_submitted': 1, 'skipped_identity': 1, 'reason': 'empty'})
+        self.assertEqual(entry['discovery'], {'draft_candidates': 0, 'published_candidates': 0, 'pages': 4,
+                                              'skipped_submitted': 2, 'reason': 'empty'})
         self.assertTrue(entry['discovery_pending'])
         self.assertIn('discovery_empty_at', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
@@ -479,7 +479,6 @@ class WorkflowTests(unittest.TestCase):
                 state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
                 row = {'id': 1, 'metadata': w.zenodo_metadata(package['metadata']), 'submitted': False}
                 def broken(method, path, data=None):
-                    self.assertEqual(method, 'GET')
                     self.zenodo.calls.append((method, path))
                     page = int(parse_qs(urlsplit(path).query)['page'][0])
                     if page == 1:
@@ -504,13 +503,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn('creation_retry_attempted_at', entry)
                 self.assertNotIn('reason', str(raised.exception))
                 self.assertNotIn('Synthetic private detail', str(raised.exception))
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     def test_duplicate_skipped_rows_still_fence_creation(self):
         package, folder = self.package()
         state = self.fence(package)
         row = {'id': 1, 'metadata': {}, 'submitted': True}
         def drifting(method, path, data=None):
-            self.assertEqual(method, 'GET')
+            self.zenodo.calls.append((method, path))
             return [row]
         self.zenodo.request = drifting
         with self.assertRaises(RuntimeError):
@@ -519,6 +519,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(entry['discovery']['reason'], 'duplicate')
         self.assertTrue(entry['discovery_pending'])
         self.assertNotIn('creation_retry_attempted_at', entry)
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     def test_ambiguity_is_terminal_even_when_inventory_is_incomplete(self):
         package, folder = self.package()
@@ -591,15 +592,18 @@ class WorkflowTests(unittest.TestCase):
         state = self.fence(package)
         self.zenodo.record(1, w.zenodo_metadata(package['metadata']))
         original = self.zenodo.request
+        before_writes = []
         def checked(method, path, data=None):
             if method != 'GET':
-                self.assertEqual(self.saved['versions']['1']['record_id'], 1)
+                before_writes.append(copy.deepcopy(self.saved['versions']['1']))
             return original(method, path, data)
         self.zenodo.request = checked
         result = w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         self.assertEqual(result['versions']['1']['phase'], 'published')
         self.assertEqual(result['versions']['1']['record_id'], 1)
         self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+        self.assertTrue(before_writes)
+        self.assertTrue(all(entry.get('record_id') == 1 for entry in before_writes))
 
     def test_discovery_matches_normalized_title_and_ordered_creator_names(self):
         package, folder = self.package(title='An “example” – café’s theorem',
@@ -652,15 +656,18 @@ class WorkflowTests(unittest.TestCase):
         state = self.fence(package)
         state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
         original = self.zenodo.request
+        before_creates = []
         def lost_create(method, path, data=None):
             if method == 'POST' and path == '/deposit/depositions':
-                self.assertIn('creation_retry_attempted_at', self.saved['versions']['1'])
+                before_creates.append(copy.deepcopy(self.saved['versions']['1']))
                 self.zenodo.calls.append((method, path))
                 raise TimeoutError('Synthetic uncertain response')
             return original(method, path, data)
         self.zenodo.request = lost_create
         with self.assertRaises(TimeoutError):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+        self.assertEqual(len(before_creates), 1)
+        self.assertIn('creation_retry_attempted_at', before_creates[0])
         with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
             w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo, discover=True)
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
@@ -782,10 +789,6 @@ class WorkflowTests(unittest.TestCase):
                     listings = {'draft': [], 'published': []}
                     listings[published_status].append(published)
                     listings[draft_status].append(draft)
-                    if published_status == 'draft' and draft_status == 'published':
-                        # A draft filter observed returning submitted records
-                        # represents the full listing, including this draft.
-                        listings['draft'].append(draft)
                     self.discovery_listings(listings['draft'], listings['published'])
                     with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
                         w.publish(package, folder, state, self.save, self.zenodo, discover=True)
@@ -980,13 +983,11 @@ class WorkflowTests(unittest.TestCase):
         package, folder = self.package()
         state = self.fence(package)
         def full_inventory(method, path, data=None):
-            self.assertEqual(method, 'GET')
             self.zenodo.calls.append((method, path))
             query = parse_qs(urlsplit(path).query)
             if query['status'] == ['draft']:
                 return []
             page, size = int(query['page'][0]), int(query['size'][0])
-            self.assertLessEqual(size, 100)
             return [{'id': page * size + i, 'metadata': w.zenodo_metadata(metadata(2)), 'submitted': True}
                     for i in range(size)]
         self.zenodo.request = full_inventory
@@ -995,6 +996,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.zenodo.calls), w.MAX_DISCOVERY_PAGES + 1)
         self.assertEqual(self.saved['versions']['1']['discovery']['pages'], w.MAX_DISCOVERY_PAGES + 1)
         self.assertNotIn('creation_retry_attempted_at', self.saved['versions']['1'])
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+        self.assertTrue(all(int(parse_qs(urlsplit(path).query)['size'][0]) <= 100
+                            for method, path in self.zenodo.calls))
 
     def test_one_draft_at_the_page_cap_cannot_establish_uniqueness(self):
         package, folder = self.package()
@@ -1014,7 +1018,6 @@ class WorkflowTests(unittest.TestCase):
                 self.zenodo = FakeZenodo()
                 state = self.fence(package)
                 def inventory(method, path, data=None):
-                    self.assertEqual(method, 'GET')
                     self.zenodo.calls.append((method, path))
                     if failure == 'http':
                         raise w.ZenodoHTTPError('GET', 503)
@@ -1025,6 +1028,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaises((ValueError, RuntimeError)):
                     w.publish(package, folder, state, self.save, self.zenodo, discover=True)
                 self.assertNotIn('creation_retry_attempted_at', self.saved['versions']['1'])
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     def test_uncertain_newversion_with_inherited_metadata_does_not_create_again(self):
         self.deliver()

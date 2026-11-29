@@ -1,7 +1,6 @@
 """Synthetic query canaries and account-sized recovery inventories."""
 import copy
 from datetime import datetime, timedelta, timezone
-import os
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -38,9 +37,9 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.gh.save_state(w.tag_for(self.target['metadata']['id']), self.fence(self.target))
         self.zenodo.calls.clear()
 
-    def run_discovery(self):
+    def run_discovery(self, **options):
         return w.operate('publish', self.target['metadata']['id'], 1, self.gh,
-                         self.zenodo, discover=True)
+                         self.zenodo, discover=True, **options)
 
     def receipt(self):
         return w.release_state(self.gh.release(w.tag_for(self.target['metadata']['id'])),
@@ -62,11 +61,10 @@ class DiscoveryQueryTests(unittest.TestCase):
                         rows = ([self.zenodo.records[1]] if passed is not None and
                                 query['q'][0] == canary_query[passed] else list(probe_rows))
                     else:
-                        self.assertIsNotNone(passed, 'target query requires a passing canary')
-                        self.assertEqual(query['q'], [FORMS[passed].format(
-                            'trureturing-note:' + self.target['metadata']['id'])])
-                        self.assertNotIn('status', query, 'query inventory must cover both statuses')
-                        rows = list(target_rows)
+                        rows = (list(target_rows.get(query.get('status', [''])[0], []))
+                                if isinstance(target_rows, dict) else
+                                [row for row in target_rows if 'status' not in query or
+                                 row['submitted'] == (query['status'] == ['published'])])
                     return copy.deepcopy(rows[(page - 1) * size:page * size])
                 if fallback is not None:
                     self.zenodo.calls.append((method, path))
@@ -90,7 +88,10 @@ class DiscoveryQueryTests(unittest.TestCase):
                 probes = [query['q'][0] for query in self.listings() if query['page'] == ['1']]
                 self.assertEqual(probes, [form.format('trureturing-note:query-canary')
                                           for form in FORMS[:index + 1]] +
-                                 [FORMS[index].format('trureturing-note:' + self.target['metadata']['id'])])
+                                 [FORMS[index].format('trureturing-note:' + self.target['metadata']['id'])] * 2)
+                target_query = FORMS[index].format('trureturing-note:' + self.target['metadata']['id'])
+                self.assertEqual([query['status'] for query in self.listings() if query['q'] == [target_query]],
+                                 [['draft'], ['published']])
                 self.assertNotIn('query_form', str(raised.exception))
                 self.assertNotIn(self.target['metadata']['id'], str(raised.exception))
                 self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
@@ -118,6 +119,92 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertIn('discovery_empty_at', self.receipt())
         self.assertTrue(all('q' not in query for query in self.listings()))
         self.assertEqual([q['status'] for q in self.listings()], [['draft'], ['published']])
+
+    def test_rejected_probe_is_read_error_and_next_form_can_pass(self):
+        for code in (400, 422):
+            with self.subTest(code=code):
+                self.zenodo = FakeZenodo()
+                self.stage()
+                self.query_index(passed=1)
+                original = self.zenodo.request
+                rejected = FORMS[0].format('trureturing-note:query-canary')
+                def reject(method, path, data=None):
+                    query = parse_qs(urlsplit(path).query)
+                    if query.get('q') == [rejected]:
+                        self.zenodo.calls.append((method, path))
+                        raise w.ZenodoHTTPError(method, code)
+                    return original(method, path, data)
+                self.zenodo.request = reject
+                rows, diagnostic = w.deposition_inventory(
+                    self.zenodo, 'published', 3, self.target['metadata'], q=rejected)
+                self.assertEqual((rows, diagnostic['reason']), ([], 'read_error'))
+                self.zenodo.calls.clear()
+                with self.assertRaises(RuntimeError):
+                    self.run_discovery()
+                self.assertEqual(self.receipt()['discovery']['query_form_index'], 1)
+                self.assertIn('discovery_empty_at', self.receipt())
+                self.assertEqual([q['q'][0] for q in self.listings()[:2]],
+                                 [rejected, FORMS[1].format('trureturing-note:query-canary')])
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    def test_probe_page_cap_cannot_validate_an_account_sized_query(self):
+        self.stage()
+        original = self.zenodo.request
+        def broad(method, path, data=None):
+            query = parse_qs(urlsplit(path).query)
+            if 'q' in query:
+                self.zenodo.calls.append((method, path))
+                page = int(query['page'][0])
+                return ([copy.deepcopy(self.zenodo.records[1])] if page == 4 else
+                        [{'id': 100 + page, 'metadata': {}, 'submitted': True}])
+            if query:
+                self.zenodo.calls.append((method, path))
+                return []
+            return original(method, path, data)
+        self.zenodo.request = broad
+        with self.assertRaises(RuntimeError):
+            self.run_discovery()
+        probes = [q for q in self.listings() if 'q' in q]
+        self.assertEqual(len(probes), 4 * 3)
+        self.assertEqual(max(int(q['page'][0]) for q in probes), 3)
+        self.assertNotIn('query_form_index', self.receipt()['discovery'])
+        self.assertEqual(self.receipt()['discovery']['reason'], 'empty')
+        self.assertEqual(self.receipt()['discovery']['pages'], 2)
+        self.assertEqual([q['status'] for q in self.listings() if 'q' not in q],
+                         [['draft'], ['published']])
+
+    def test_canary_on_probe_page_two_is_validated_after_empty_page_three(self):
+        self.stage()
+        self.query_index()
+        original = self.zenodo.request
+        canary_query = FORMS[0].format('trureturing-note:query-canary')
+        def second_page(method, path, data=None):
+            query = parse_qs(urlsplit(path).query)
+            if query.get('q') == [canary_query]:
+                self.zenodo.calls.append((method, path))
+                return {1: [{'id': 9, 'metadata': {}, 'submitted': True}],
+                        2: [copy.deepcopy(self.zenodo.records[1])]}.get(int(query['page'][0]), [])
+            return original(method, path, data)
+        self.zenodo.request = second_page
+        with self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['discovery']['query_form_index'], 0)
+        self.assertEqual(self.receipt()['discovery']['pages'], 2)
+        self.assertEqual([q['page'] for q in self.listings() if q['q'] == [canary_query]],
+                         [['1'], ['2'], ['3']])
+
+    def test_canary_readback_is_bounded_across_retained_versions(self):
+        self.stage()
+        state = w.release_state(self.gh.release(w.tag_for('query-canary')), 'query-canary')
+        state['versions'] = {str(i): {'publication': True, 'record_id': i} for i in range(1, 9)}
+        self.gh.save_state(w.tag_for('query-canary'), state)
+        self.zenodo.records[1]['metadata']['keywords'] = []
+        with self.assertRaises(RuntimeError):
+            self.run_discovery()
+        readbacks = [path for method, path in self.zenodo.calls if '?' not in path]
+        self.assertEqual(readbacks, ['/deposit/depositions/1', '/deposit/depositions/2',
+                                    '/deposit/depositions/3'])
+        self.assertTrue(all('q' not in q for q in self.listings()))
 
     def test_canary_requires_published_readback_with_retained_id_and_keyword(self):
         for failure in ('keyword', 'id', 'submitted', 'destination', 'read_error'):
@@ -202,6 +289,17 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()['record_id'], 2)
         self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
 
+    def test_narrowed_skip_counters_count_each_unrelated_row_once(self):
+        self.stage()
+        self.query_index(target_rows={'draft': [
+            {'id': 2, 'metadata': {}, 'submitted': True},
+            {'id': 3, 'metadata': {}, 'submitted': False}]})
+        with self.assertRaises(RuntimeError):
+            self.run_discovery()
+        diagnostic = self.receipt()['discovery']
+        self.assertEqual((diagnostic['skipped_submitted'], diagnostic['skipped_identity']), (1, 1))
+        self.assertIn('discovery_empty_at', self.receipt())
+
     def test_canary_is_revalidated_in_each_run_before_an_empty_observation(self):
         self.stage()
         self.query_index()
@@ -218,26 +316,46 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(len([q for q in self.listings() if 'q' in q]), 4)
 
     def test_full_unfiltered_draft_traversal_covers_both_statuses(self):
-        self.stage(canary=False)
-        rows = [self.zenodo.record(i, w.zenodo_metadata(metadata(2))) for i in range(1, 4)]
-        rows[0]['submitted'] = True
+        self.stage()
+        rows = [self.zenodo.records[1]] + [
+            self.zenodo.record(i, w.zenodo_metadata(metadata(2))) for i in range(2, 4)]
         def unfiltered(query):
-            self.assertEqual(query['status'], ['draft'])
             page = int(query['page'][0])
             return [copy.deepcopy(rows[page - 1])] if page <= 3 else []
         self.query_index(passed=None, fallback=unfiltered)
-        with patch.object(w, 'MAX_DISCOVERY_PAGES', 4), self.assertRaises(RuntimeError):
-            self.run_discovery()
+        with self.assertRaises(RuntimeError):
+            self.run_discovery(discovery_max_pages=4)
         self.assertEqual(self.receipt()['discovery']['reason'], 'empty')
         self.assertEqual(self.receipt()['discovery']['pages'], 4)
         self.assertIn('discovery_empty_at', self.receipt())
-        self.assertEqual(len(self.listings()), 4)
+        full = [query for query in self.listings() if 'q' not in query]
+        self.assertEqual(len(full), 4)
+        self.assertTrue(all(query['status'] == ['draft'] for query in full))
+
+    def test_unrelated_publication_with_edits_does_not_hide_draft_in_published_listing(self):
+        self.stage()
+        unrelated = self.published_candidate(self.target, self.folder, 2)
+        unrelated['metadata'] = w.zenodo_metadata(metadata(2))
+        draft = self.zenodo.record(3, w.zenodo_metadata(self.target['metadata']))
+        def filtered(query):
+            if query['page'] != ['1']:
+                return []
+            return copy.deepcopy([unrelated] if query['status'] == ['draft'] else [draft])
+        self.query_index(passed=None, fallback=filtered)
+        self.run_discovery()
+        entry = self.receipt()
+        self.assertEqual((entry['record_id'], entry['phase']), (3, 'published'))
+        self.assertNotIn('discovery_empty_at', entry)
+        self.assertNotIn('creation_retry_attempted_at', entry)
+        self.assertEqual(entry['discovery']['skipped_submitted'], 1)
+        self.assertEqual([q['status'] for q in self.listings() if 'q' not in q],
+                         [['draft'], ['draft'], ['published'], ['published']])
+        self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
 
     def test_full_fallback_completes_more_than_twenty_pages_per_listing(self):
         self.stage(canary=False)
         def large(query):
             page = int(query['page'][0])
-            self.assertEqual(query['size'], ['100'])
             if page == 26:
                 return []
             base = 10000 if query['status'] == ['published'] else 0
@@ -249,13 +367,14 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()['discovery']['reason'], 'empty')
         self.assertEqual(self.receipt()['discovery']['pages'], 52)
         self.assertIn('discovery_empty_at', self.receipt())
+        self.assertTrue(all(query['size'] == ['100'] for query in self.listings()))
 
     def test_full_fallback_page_budget_is_configurable(self):
         self.stage(canary=False)
         self.query_index(passed=None, fallback=lambda query: [
             {'id': int(query['page'][0]), 'metadata': {}, 'submitted': False}])
-        with patch.dict(os.environ, {'SHORT_NOTE_DISCOVERY_MAX_PAGES': '3'}), self.assertRaises(RuntimeError):
-            self.run_discovery()
+        with self.assertRaises(RuntimeError):
+            self.run_discovery(discovery_max_pages=3)
         self.assertEqual(self.receipt()['discovery']['reason'], 'page_cap')
         self.assertEqual(self.receipt()['discovery']['pages'], 3)
         self.assertNotIn('discovery_empty_at', self.receipt())
@@ -279,15 +398,125 @@ class DiscoveryQueryTests(unittest.TestCase):
             with patch.object(w, 'now', return_value=stamp), self.assertRaises(RuntimeError):
                 self.run_discovery()
             self.assertNotIn('creation_retry_attempted_at', self.receipt())
+        self.assertTrue(all('q' in q for q in self.listings()))
         self.zenodo.fail_after = ('POST', '/deposit/depositions')
         with patch.object(w, 'now', return_value='2026-02-01T01:00:00+00:00'), self.assertRaises(TimeoutError):
             self.run_discovery()
+        full = [q for q in self.listings() if 'q' not in q]
+        self.assertEqual([q['status'] for q in full], [['draft'], ['published'], ['published']])
         marker = self.receipt()['creation_retry_attempted_at']
         with patch.object(w, 'now', return_value='2026-02-02T01:00:00+00:00'), self.assertRaises(RuntimeError):
             self.run_discovery()
         self.assertEqual(self.receipt()['creation_retry_attempted_at'], marker)
         self.assertEqual(self.receipt()['discovery']['reason'], 'retry_consumed')
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+        self.assertEqual([q for q in self.listings() if 'q' not in q], full)
+
+    def test_second_empty_observation_finds_draft_omitted_by_both_narrowed_queries(self):
+        self.stage()
+        self.query_index()
+        with patch.object(w, 'now', return_value='2026-02-01T00:00:00+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        draft = self.zenodo.record(2, w.zenodo_metadata(self.target['metadata']))
+        self.zenodo.calls.clear()
+        with patch.object(w, 'now', return_value='2026-02-01T01:00:00+00:00'):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['record_id'], draft['id'])
+        self.assertNotIn('discovery_empty_at', self.receipt())
+        self.assertNotIn('creation_retry_attempted_at', self.receipt())
+        self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+        full = [q for q in self.listings() if 'q' not in q]
+        self.assertEqual([q['status'] for q in full],
+                         [['draft'], ['draft'], ['published'], ['published']])
+
+    def test_second_empty_observation_requires_complete_full_inventory(self):
+        self.stage()
+        self.query_index()
+        with patch.object(w, 'now', return_value='2026-02-01T00:00:00+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.zenodo.request = FakeZenodo.request.__get__(self.zenodo)
+        def broken_full(query):
+            return {'malformed': []}
+        self.query_index(fallback=broken_full)
+        with patch.object(w, 'now', return_value='2026-02-01T01:00:00+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['discovery']['reason'], 'malformed')
+        self.assertTrue(self.receipt()['discovery_pending'])
+        self.assertNotIn('discovery_empty_at', self.receipt())
+        self.assertNotIn('creation_retry_attempted_at', self.receipt())
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    def stage_lost_newversion(self):
+        self.stage(canary=False)
+        state = w.publish(self.target, self.folder, None, self.save, self.zenodo)
+        self.target, self.folder = self.package(2)
+        w.stage(self.folder, self.gh)
+        self.zenodo.fail_after = ('POST', '/deposit/depositions/1/actions/newversion')
+        with self.assertRaises(TimeoutError):
+            w.publish(self.target, self.folder, state, self.save, self.zenodo)
+        self.gh.save_state(w.tag_for(self.target['metadata']['id']), self.saved)
+        self.zenodo.calls.clear()
+
+    def test_narrowed_newversion_reuses_own_canary_probe_and_adopts_direct_draft(self):
+        self.stage_lost_newversion()
+        w.operate('publish', self.target['metadata']['id'], 2, self.gh, self.zenodo, discover=True)
+        entry = w.release_state(self.gh.release(w.tag_for(self.target['metadata']['id'])),
+                                self.target['metadata']['id'])['versions']['2']
+        self.assertEqual((entry['phase'], entry['record_id']), ('published', 2))
+        self.assertEqual(entry['discovery']['query_form_index'], 0)
+        self.assertEqual(entry['discovery']['pages'], 4)
+        self.assertEqual([(q['status'], q['page']) for q in self.listings()],
+                         [(['published'], ['1']), (['published'], ['2']),
+                          (['draft'], ['1']), (['draft'], ['2'])])
+        self.assertTrue(all('q' in q for q in self.listings()))
+        self.assertFalse(any('newversion' in path or path == '/deposit/depositions'
+                             for method, path in self.zenodo.calls if method == 'POST'))
+
+    def test_narrowed_newversion_publication_must_retain_prior_concept(self):
+        for same_concept in (False, True):
+            with self.subTest(same_concept=same_concept):
+                self.zenodo = FakeZenodo()
+                self.stage_lost_newversion()
+                record = self.published_candidate(self.target, self.folder, 2)
+                self.zenodo.records[1]['links']['latest_draft'] = '/deposit/depositions/1'
+                if not same_concept:
+                    record['conceptdoi'] = '10.5281/zenodo.200'
+                if same_concept:
+                    w.operate('publish', self.target['metadata']['id'], 2, self.gh, self.zenodo, discover=True)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        w.operate('publish', self.target['metadata']['id'], 2, self.gh, self.zenodo, discover=True)
+                entry = w.release_state(self.gh.release(w.tag_for(self.target['metadata']['id'])),
+                                        self.target['metadata']['id'])['versions']['2']
+                self.assertEqual(entry['discovery']['query_form_index'], 0)
+                if same_concept:
+                    self.assertEqual((entry['record_id'], entry['phase']), (2, 'published'))
+                else:
+                    self.assertEqual(entry['discovery']['reason'], 'identity_mismatch')
+                    self.assertNotIn('record_id', entry)
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    def test_narrowed_newversion_waits_for_complete_inventory_without_writes(self):
+        self.stage_lost_newversion()
+        original = self.zenodo.request
+        def incomplete(method, path, data=None):
+            query = parse_qs(urlsplit(path).query)
+            if query.get('status') == ['draft']:
+                self.zenodo.calls.append((method, path))
+                raise TimeoutError('synthetic incomplete draft inventory')
+            return original(method, path, data)
+        self.zenodo.request = incomplete
+        with self.assertRaises(RuntimeError):
+            w.operate('publish', self.target['metadata']['id'], 2, self.gh, self.zenodo, discover=True)
+        entry = w.release_state(self.gh.release(w.tag_for(self.target['metadata']['id'])),
+                                self.target['metadata']['id'])['versions']['2']
+        self.assertEqual(entry['discovery']['query_form_index'], 0)
+        self.assertEqual(entry['discovery']['reason'], 'newversion_waiting_inventory')
+        self.assertTrue(entry['discovery_pending'])
+        self.assertNotIn('record_id', entry)
+        self.assertNotIn('discovery_empty_at', entry)
+        self.assertTrue(all('q' in q for q in self.listings()))
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     def test_narrowed_mixed_status_matches_remain_terminal_ambiguous(self):
         self.stage()
@@ -333,11 +562,11 @@ class DiscoveryQueryTests(unittest.TestCase):
 
     def test_invalid_page_budget_rejects_without_reading_or_writing_zenodo(self):
         self.stage(canary=False)
-        for value in ('0', '-1', '', '1.5', 'private-value'):
-            with self.subTest(value=value), patch.dict(os.environ, {'SHORT_NOTE_DISCOVERY_MAX_PAGES': value}):
+        for value in (0, -1, '', 1.5, 'private-value', True):
+            with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, 'positive integer') as raised:
-                    self.run_discovery()
-                self.assertNotIn(value if value else 'empty', str(raised.exception))
+                    self.run_discovery(discovery_max_pages=value)
+                self.assertNotIn(str(value) if value else 'empty', str(raised.exception))
         self.assertEqual(self.zenodo.calls, [])
 
     def test_scheduled_drain_keeps_validated_query_and_identity_private(self):

@@ -98,25 +98,34 @@ without `record_id` triggers an account-owned deposition inventory using
 `GET /deposit/depositions`, `all_versions=true`, `sort=mostrecent`, and at most
 100 records per page. Each discovery run first seeks a canary in the same
 retained private release store: a published version with a known `record_id` at
-the same Zenodo API destination. A fresh GET must confirm that ID, its submitted
-state and its note keyword in the metadata. The worker then tries these `q`
+the same Zenodo API destination, trying at most three retained published versions.
+A fresh GET must confirm that ID, its submitted state and its note keyword in
+the metadata. The worker then tries these `q`
 forms, in order, for the canary's keyword: `keywords:"<kw>"`,
 `metadata.keywords:"<kw>"`, `metadata.subjects.subject:"<kw>"`, and `"<kw>"`.
-The first complete probe returning that published ID and keyword validates the
-form for this run. The inventory uses that form with this note's exact
-`trureturing-note:<id>` keyword, omitting `status` to cover both states. Query
-validation is never cached between runs. Rows returned outside the full note
-identity are counted as `skipped_identity` and ignored; identity matches seen
+Each probe uses `status=published`, has a separate three-page cap, and must end
+on an empty page. A capped probe never validates narrowing. The first complete
+probe returning that published ID and keyword validates the form for this run.
+The inventory uses that form with this note's exact `trureturing-note:<id>`
+keyword separately with `status=draft` and `status=published`. If the canary is
+this note's earlier version and its query is identical, reuse the complete probe
+as the published listing. Query validation is never cached between runs.
+Rows returned outside the full note
+identity are counted as `skipped_identity` and ignored unless already counted
+as `skipped_submitted`; each row contributes to at most one skip counter. Full
+inventories count only `skipped_submitted`. Identity matches seen
 even in unsuccessful canary probes remain candidates and fence creation.
 
 If no canary exists or no form passes, discovery falls back to full traversal:
 `status=draft` first, then `status=published`. Each listing has its own budget,
 defaulting to 40 pages of 100. Set `SHORT_NOTE_DISCOVERY_MAX_PAGES` to a positive
-integer to change the per-listing budget (also used for query inventories and
-each canary probe). A complete draft traversal that contains any submitted row
-shows that the status filter was not applied and covers both statuses; the
-published listing is then omitted. An empty unvalidated query never supplies an
-empty observation; only the complete fallback can do so.
+integer to change the per-listing budget for full and narrowed inventories. The
+service parses this setting and passes it to the worker. Published records with
+pending edits can legitimately appear in a filtered draft listing. Only the
+verified canary itself appearing in a complete draft traversal establishes
+coverage of both states and permits omitting the published listing. Otherwise
+the published listing keeps its own budget. An empty unvalidated query never
+supplies an empty observation; only the complete fallback can do so.
 
 The deposit listing is backed by Zenodo's search index. Pagination ends only on
 an empty page, including when the server caps page size or returns a short page;
@@ -135,12 +144,16 @@ stops without creating or publishing. With zero drafts, recovery inventories
 checksum checks before its publication receipt is recorded, without a create or
 publish call. Ambiguous or mismatched published records need attention.
 
-One canary-validated complete query inventory or complete full traversal with
-no matching draft or publication saves
-`discovery_empty_at` and records `needs_attention` without a Zenodo write. Only a
-second complete empty traversal in a later run, at least one threshold after
-that saved observation, can allow one replacement create. The later creation
-attempt must also be at least one threshold old. Manual per-note dispatch and
+An empty observation from two complete narrowed status listings using a form
+validated against a published canary, or from a complete full traversal, saves
+`discovery_empty_at` and records `needs_attention` without a Zenodo write. Only
+a second empty observation in a later run, at least one threshold after that
+saved observation, can allow one replacement create. This creation-authorising
+observation must include a complete full traversal: the published canary does
+not prove that the same query matches drafts. When narrowed listings are empty,
+the extra full traversal runs once both clocks permit creation. Any candidates
+it finds still fence creation. The later creation attempt must also be at least
+one threshold old. Manual per-note dispatch and
 `retry_failed` enforce both clocks immediately before creation; they can adopt
 and verify an existing candidate immediately. Incomplete, inconsistent or
 ambiguous inventories discard the earlier empty observation. Before the POST,

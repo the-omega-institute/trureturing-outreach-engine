@@ -40,6 +40,7 @@ REQUEST_PREFIX = 'request-'
 FEED_CACHE_ASSET = 'pages-feed-cache.json'
 FEED_CACHE_ENV = 'OUTREACH_FEED_CACHE'
 CREATION_RECOVERY_ENV = 'SHORT_NOTE_CREATION_RECOVERY_SECONDS'
+DISCOVERY_PAGES_ENV = 'SHORT_NOTE_DISCOVERY_MAX_PAGES'
 DEFAULT_CREATION_RECOVERY_SECONDS = w.DEFAULT_CREATION_RECOVERY_SECONDS
 
 
@@ -727,10 +728,12 @@ def synchronize_if_changed(catalog, gh, pages, submissions=None, *, cache, relea
 
 
 def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_seconds=900, submissions=None,
-          *, cache=None, fetch=None, only_request=None, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS):
+          *, cache=None, fetch=None, only_request=None, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS,
+          discovery_max_pages=None):
     if not 1 <= limit <= 100 or budget_seconds <= 0:
         raise ValueError('Select a batch limit of 1..100 and a positive time budget')
     w.validate_recovery_seconds(recovery_seconds)
+    discovery_max_pages = w.validate_discovery_max_pages(discovery_max_pages)
     releases = note_releases(catalog, gh)
     planned = [row for row in queue(catalog, gh, retry_failed, releases=releases,
                                    recovery_seconds=recovery_seconds) if row['eligible']]
@@ -762,7 +765,7 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
                 w.operate(request['action'], row['id'], request.get('revision'), gh, zenodo,
                           request.get('publication'), request.get('recover_record'),
                           reuse_draft_from=request.get('reuse_draft_from'), discover=True,
-                          recovery_seconds=recovery_seconds)
+                          recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages)
             mark_delivery(gh, row, 'archived')
             accepted.append(row)
         except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
@@ -1121,6 +1124,7 @@ def parse_args(argv=None):
         if name == 'drain':
             cmd.add_argument('--limit', type=int, default=10)
             cmd.add_argument('--creation-recovery-seconds', type=int)
+            cmd.add_argument('--discovery-max-pages', type=int)
     commands.add_parser('project')
     commands.add_parser('handoff')
     commands.add_parser('coverage')
@@ -1157,6 +1161,7 @@ def execute(args):
              w.GitHub(w.PAGES) if os.environ.get('GITHUB_ACTIONS') != 'true' else None)
     zenodo = w.Zenodo(os.environ['ZENODO_TOKEN']) if os.environ.get('ZENODO_TOKEN') else None
     recovery_seconds = DEFAULT_CREATION_RECOVERY_SECONDS
+    discovery_max_pages = w.MAX_DISCOVERY_PAGES
     if args.command in ('publish', 'promote', 'drain'):
         value = getattr(args, 'creation_recovery_seconds', None)
         if value is None:
@@ -1167,6 +1172,14 @@ def execute(args):
                     raise ValueError('Expected integer seconds')
                 value = int(value)
             recovery_seconds = w.validate_recovery_seconds(value)
+            value = getattr(args, 'discovery_max_pages', None)
+            if value is None:
+                value = os.environ.get(DISCOVERY_PAGES_ENV, str(w.MAX_DISCOVERY_PAGES))
+            if isinstance(value, str):
+                if not re.fullmatch(r'[0-9]+', value):
+                    raise ValueError('Expected integer pages')
+                value = int(value)
+            discovery_max_pages = w.validate_discovery_max_pages(value)
         except ValueError:
             # Reject unsafe configuration without a traceback or external
             # effects. Never echo the variable value at the public boundary.
@@ -1221,10 +1234,11 @@ def execute(args):
         if args.command != 'enqueue':
             result = drain(catalog, gh, zenodo, pages, getattr(args, 'limit', 10),
                            True, submissions=submission_board, only_request=request_name(request),
-                           recovery_seconds=recovery_seconds)
+                           recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages)
     elif args.command == 'drain':
         result = drain(catalog, gh, zenodo, pages, args.limit, args.retry_failed,
-                       submissions=submission_board, cache=cache, recovery_seconds=recovery_seconds)
+                       submissions=submission_board, cache=cache, recovery_seconds=recovery_seconds,
+                       discovery_max_pages=discovery_max_pages)
     elif args.command == 'queue':
         result = [{k: v for k, v in row.items() if k not in ('operation', 'order')}
                   for row in queue(catalog, gh, args.retry_failed)]

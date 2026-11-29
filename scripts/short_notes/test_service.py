@@ -825,6 +825,46 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.state()['versions']['1']['phase'], 'published')
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
+    def test_invalid_discovery_page_environment_reports_attention_without_effects(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        for value in ('0', '-1', '1.5', 'invalid', 'true', ''):
+            with self.subTest(value=value):
+                code, result, public = self.ci(SHORT_NOTE_DISCOVERY_MAX_PAGES=value)
+                self.assertEqual(code, 0)
+                self.assertEqual((result['processed'], result['failed']), (0, []))
+                self.assertEqual(self.zenodo.calls, [])
+                self.assertEqual(result['needs_attention'], [{'status': 'needs_attention'}])
+                self.assertEqual(public[-1], '::warning::notes needs_attention=1')
+                self.assertEqual(public, ['notes processed=0 failed=0 remaining=1 needs_attention=1',
+                                          '::warning::notes needs_attention=1'])
+
+    def test_discovery_page_environment_reaches_scheduled_and_manual_discovery(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        self.assertEqual(self.ci()[0], 1)
+        self.age_creation(3601)
+        original = self.zenodo.request
+        def full(method, path, data=None):
+            query = parse_qs(urlsplit(path).query)
+            if query:
+                self.zenodo.calls.append((method, path))
+                return [{'id': int(query['page'][0]), 'metadata': {}, 'submitted': False}]
+            return original(method, path, data)
+        self.zenodo.request = full
+        for dispatch in (None, {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1'}):
+            with self.subTest(dispatch=dispatch):
+                self.zenodo.calls.clear()
+                code, result, public = self.ci(dispatch=dispatch, SHORT_NOTE_DISCOVERY_MAX_PAGES='3')
+                entry = self.state()['versions']['1']
+                self.assertEqual((code, result['processed']), (1, 0))
+                self.assertEqual(entry['discovery']['reason'], 'page_cap')
+                self.assertEqual(entry['discovery']['pages'], 3)
+                self.assertEqual(len(self.zenodo.calls), 3)
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+                self.assertNotIn('discovery_empty_at', entry)
+
     def test_scheduled_drain_recovers_stale_creation_without_retry_failed(self):
         self.catalog = catalog('alpha')
         self.enqueue()

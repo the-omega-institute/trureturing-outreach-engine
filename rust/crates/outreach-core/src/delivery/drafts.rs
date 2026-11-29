@@ -34,6 +34,64 @@ fn live_draft(box_: &mut impl Mailbox, id: &str, after: bool) -> StageResult<Val
     }
     Ok(draft)
 }
+pub(super) fn reconcile_conflict(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    ports: &mut impl DeliveryPorts,
+    row: &Value,
+) -> StageResult<Value> {
+    // Read-only recovery must precede review/workflow gates. Both the exact ID
+    // and the conversation's Drafts inventory must establish that it is gone.
+    let conflict = &row["data"]["stale_draft_conflict"];
+    let p = packet(row);
+    if !conflict.is_object()
+        || !p.is_object()
+        || !truth(&p["thread_id"])
+        || !box_.supports(MailboxFeature::Message)
+        || !box_.supports(MailboxFeature::Thread)
+    {
+        return Ok(row.clone());
+    }
+    let id = s(&conflict["remote_id"]);
+    let draft = remote(box_, id)?;
+    let rows = box_.observe(MailboxRead::Thread(s(&p["thread_id"]).into()))?;
+    check(
+        rows.is_array(),
+        "Stale draft conversation read is incomplete",
+    )?;
+    if array(&rows)
+        .iter()
+        .any(|m| m["id"] == id && m["isDraft"] != false)
+    {
+        return Ok(row.clone());
+    }
+    let parent = &draft["parentFolderId"];
+    let observation = if draft.is_null() {
+        "absent"
+    } else if draft["isDraft"] == false {
+        "not-draft"
+    } else {
+        if !truth(parent) || !box_.supports(MailboxFeature::DraftsFolder) {
+            return Ok(row.clone());
+        }
+        let folder = box_.observe(MailboxRead::DraftsFolder)?;
+        if !truth(&folder) || *parent == folder {
+            return Ok(row.clone());
+        }
+        "outside-drafts"
+    };
+    let mut evidence = conflict.clone();
+    evidence["observation"] = string(observation);
+    evidence["parentFolderId"] = parent.clone();
+    evidence["at"] = r.clock_value.clone();
+    let mut data = row["data"].clone();
+    remove(&mut data, "stale_draft_conflict");
+    data["stale_draft_conflict_resolved"] = evidence;
+    r.update(row, s(&row["state"]), data)?;
+    r.clear_state(&format!("recheck:owner-draft:{}", s(&row["id"])))?;
+    ports.save(&r.tables)?;
+    Ok(r.task(&row["id"])?)
+}
 fn header_ids(message: &Value) -> BTreeSet<String> {
     let mut headers = std::collections::BTreeMap::new();
     for h in array(&message["internetMessageHeaders"]) {

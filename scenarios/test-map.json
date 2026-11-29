@@ -3403,5 +3403,49 @@
     "intake-review-round4-match-sent-no-bases-IncompleteRead",
     "delivery-review-round4-folder-lookup-no-bases-unknown",
     "pool-review-round4-health-no-bases-unknown"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_absent_conflict_allows_workflow_rebind_and_save": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_absent_conflict_allows_workflow_rebind_and_save-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_absent_conflict_allows_workflow_rebind_and_save-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_absent_conflict_allows_workflow_rebind_and_save-3"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_conflict_can_still_use_unchanged_draft_retirement_with_evidence": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_can_still_use_unchanged_draft_retirement_with_evidence-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_can_still_use_unchanged_draft_retirement_with_evidence-2"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_conflict_folder_read_error_does_not_establish_absence": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_folder_read_error_does_not_establish_absence-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_folder_read_error_does_not_establish_absence-2"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate-3"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_conflict_read_errors_never_clear_the_hold": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-3",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-4",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-5",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_conflict_read_errors_never_clear_the_hold-6"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_deleted_items_conflict_allows_workflow_rebind_and_save": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_deleted_items_conflict_allows_workflow_rebind_and_save-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_deleted_items_conflict_allows_workflow_rebind_and_save-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_deleted_items_conflict_allows_workflow_rebind_and_save-3"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_missing_id_read_does_not_override_conversation_draft": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_missing_id_read_does_not_override_conversation_draft-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_missing_id_read_does_not_override_conversation_draft-2"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_resolution_during_pause_is_read_only_and_preserves_stale_review": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_resolution_during_pause_is_read_only_and_preserves_stale_review-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_resolution_during_pause_is_read_only_and_preserves_stale_review-2"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save-3"
   ]
 }

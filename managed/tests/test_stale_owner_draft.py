@@ -5,10 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 
 from managed import automation, control, delivery, mailbox
 from managed.queue import digest
+from managed.tasks import owner_draft_rebindable
 from test_reply_threading import DraftGraph
 from test_tasks import Releases, request
 
@@ -113,6 +115,156 @@ class StaleOwnerDraftTests(unittest.TestCase):
 
     def tick(self, config=None):
         delivery.advance(self.ledger, config or self.config, self.root, self.box)
+
+    def conflict(self):
+        self.approve()
+        self.graph.drafts[self.old_id]['body']['content'] = 'Owner edited the older draft.'
+        self.tick()
+        row = self.ledger.tasks.get('reply-new')
+        self.assertEqual(row['data']['stale_draft_conflict']['remote_id'], self.old_id)
+        self.graph.calls.clear()
+        return row
+
+    def work(self):
+        with patch('managed.daily_local.status', return_value={}):
+            return automation.work(self.ledger.tasks, self.root)
+
+    def test_conflict_in_drafts_is_rechecked_each_tick_before_workflow_gate(self):
+        original = self.conflict()
+        with patch('managed.control.workflow', return_value='c' * 64):
+            for _ in range(2):
+                self.graph.calls.clear()
+                self.tick()
+                row = self.ledger.tasks.get('reply-new')
+                self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
+                self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+                self.assertFalse(owner_draft_rebindable(row, 'c' * 64))
+                self.assertEqual(self.work()['owner_draft_exceptions'][0]['blocker'], 'stale-user-draft')
+                self.assertTrue(any(path.startswith('/me/messages/' + self.old_id + '?')
+                                    for path, _, _ in self.graph.calls))
+                self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+        self.assertEqual(len(self.graph.mimes), 1)
+
+    def recover_after_workflow_change(self, destination):
+        original = self.conflict()
+        draft = self.graph.drafts.pop(self.old_id)
+        if destination == 'deleteditems':
+            self.graph.deleted[self.old_id] = {**draft, 'parentFolderId': 'deleted-folder'}
+        elif destination == 'sentitems':
+            self.graph.sent[self.old_id] = {**draft, 'isDraft': False, 'parentFolderId': 'sent-folder',
+                                            'sentDateTime': '2026-11-02T07:00:00Z'}
+        with patch('managed.control.workflow', return_value='c' * 64):
+            self.tick()
+            row = self.ledger.tasks.get('reply-new')
+            self.assertNotIn('stale_draft_conflict', row['data'])
+            evidence = row['data']['stale_draft_conflict_resolved']
+            self.assertEqual(evidence['remote_id'], self.old_id)
+            self.assertEqual(evidence['task_ids'], ['reply-old', 'reply-new'])
+            self.assertIsInstance(evidence['at'], (int, float))
+            self.assertEqual(evidence['observation'], {
+                'absent': 'absent', 'deleteditems': 'outside-drafts', 'sentitems': 'not-draft'}[destination])
+            self.assertEqual(evidence['parentFolderId'], {
+                'absent': None, 'deleteditems': 'deleted-folder', 'sentitems': 'sent-folder'}[destination])
+            self.assertTrue(owner_draft_rebindable(row, 'c' * 64))
+            snapshot = self.work()
+            self.assertEqual(snapshot['owner_drafts'][0]['blocker'], 'workflow-changed')
+            self.assertIsNone(snapshot['owner_drafts'][0]['stale_draft_conflict'])
+            self.assertEqual(snapshot['owner_drafts'][0]['stale_draft_conflict_resolved'], evidence)
+            self.assertEqual(len(snapshot['owner_draft_rebind']), 1)
+            self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+            self.assertEqual(len(self.graph.mimes), 1, 'Recovery cannot bypass workflow re-review')
+            item = snapshot['owner_draft_rebind'][0]
+            review = control.sign_review({
+                'binding': item['binding'], 'rebind_workflow_hash': item['rebind_workflow_hash'],
+                'reviewer': 'local-claude-loop', 'verdict': 'PASS',
+                'reason': 'Checked the exact synthetic packet against the current workflow.',
+                'evidence_ref': 'fixture:rebind'}, 'stale-draft-secret', kind='reply')
+            self.ledger.tasks.verdict(review, 'stale-draft-secret')
+            self.tick()
+        row = self.ledger.tasks.get('reply-new')
+        self.assertEqual(row['request'], original['request'])
+        self.assertEqual(row['data']['result'], original['data']['result'])
+        self.assertEqual(row['data']['stale_draft_conflict_resolved'], evidence)
+        if destination == 'sentitems':
+            self.assertNotIn('draft_receipt', row['data'])
+            self.assertIn('Actual Sent changed', row['data']['last_error'])
+            self.assertEqual(len(self.graph.mimes), 1)
+        else:
+            self.assertEqual(row['data']['draft_receipt']['content_hash'], digest(self.packet))
+            self.assertEqual(len(self.graph.mimes), 2)
+        self.assertFalse([call for call in self.graph.calls
+                          if call[1] == 'DELETE' or call[0].endswith(('/move', '/send'))])
+
+    def test_absent_conflict_allows_workflow_rebind_and_save(self):
+        self.recover_after_workflow_change('absent')
+
+    def test_deleted_items_conflict_allows_workflow_rebind_and_save(self):
+        self.recover_after_workflow_change('deleteditems')
+
+    def test_sent_conflict_allows_rebind_but_new_sent_still_blocks_save(self):
+        self.recover_after_workflow_change('sentitems')
+
+    def test_conflict_read_errors_never_clear_the_hold(self):
+        original = self.conflict()
+        for method, error in [
+            ('message', HTTPError('fixture:message', status, 'Read failed', {}, None))
+            for status in (403, 429, 500)
+        ] + [('message', TimeoutError('Synthetic read timeout')),
+             ('thread', HTTPError('fixture:thread', 503, 'Read failed', {}, None))]:
+            with self.subTest(method=method, error=type(error).__name__), \
+                    patch('managed.control.workflow', return_value='c' * 64), \
+                    patch.object(self.box, method, side_effect=error):
+                self.tick()
+                row = self.ledger.tasks.get('reply-new')
+                self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
+                self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+                self.assertFalse(owner_draft_rebindable(row, 'c' * 64))
+        self.assertEqual(len(self.graph.mimes), 1)
+        self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+
+    def test_conflict_folder_read_error_does_not_establish_absence(self):
+        original = self.conflict()
+        draft = self.graph.drafts.pop(self.old_id)
+        self.graph.deleted[self.old_id] = {**draft, 'parentFolderId': 'deleted-folder'}
+        with patch.object(self.box, 'thread', return_value=[]), \
+                patch.object(self.box, 'drafts_folder_id', side_effect=TimeoutError('Folder read failed')):
+            self.tick()
+        row = self.ledger.tasks.get('reply-new')
+        self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
+        self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+        self.assertEqual(len(self.graph.mimes), 1)
+
+    def test_missing_id_read_does_not_override_conversation_draft(self):
+        original = self.conflict()
+        with patch.object(self.box, 'message', side_effect=HTTPError(
+                'fixture:message', 404, 'Not found', {}, None)):
+            self.tick({**self.config, 'paused': True})
+        row = self.ledger.tasks.get('reply-new')
+        self.assertEqual(row['data']['stale_draft_conflict'], original['data']['stale_draft_conflict'])
+        self.assertNotIn('stale_draft_conflict_resolved', row['data'])
+        self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+
+    def test_resolution_during_pause_is_read_only_and_preserves_stale_review(self):
+        original = self.conflict()
+        self.graph.drafts.pop(self.old_id)
+        with patch('managed.control.workflow', return_value='c' * 64):
+            self.tick({**self.config, 'paused': True})
+            row = self.ledger.tasks.get('reply-new')
+            self.assertNotIn('stale_draft_conflict', row['data'])
+            self.assertTrue(owner_draft_rebindable(row, 'c' * 64))
+        self.assertEqual(row['data']['review'], original['data']['review'])
+        self.assertEqual(row['data']['result'], original['data']['result'])
+        self.assertEqual(len(self.graph.mimes), 1)
+        self.assertFalse([call for call in self.graph.calls if call[1] != 'GET'])
+
+    def test_conflict_can_still_use_unchanged_draft_retirement_with_evidence(self):
+        self.conflict()
+        self.graph.drafts[self.old_id]['body']['content'] = self.old_packet['body']
+        self.tick()
+        self.assert_replaced()
+        row = self.ledger.tasks.get('reply-new')
+        self.assertNotIn('stale_draft_conflict', row['data'])
+        self.assertEqual(row['data']['stale_draft_conflict_resolved']['observation'], 'outside-drafts')
 
     def assert_replaced(self):
         old, new = (self.ledger.tasks.get(name) for name in ('reply-old', 'reply-new'))

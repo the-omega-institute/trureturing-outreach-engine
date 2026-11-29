@@ -897,6 +897,7 @@ def work(tasks, root, config=None):
                              'sent_receipt':data.get('sent_receipt'),
                              'review_current':current, 'blocker':blocker,
                              'stale_draft_conflict':data.get('stale_draft_conflict'),
+                             'stale_draft_conflict_resolved':data.get('stale_draft_conflict_resolved'),
                              'last_error':data.get('last_error')})
     questions = []
     open_questions = {task_id: opened for task_id, opened, _ in tasks.owner_questions(correspondence_only=False)}

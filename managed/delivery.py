@@ -223,6 +223,48 @@ def _read_live_draft(mailbox, remote_id, after_delete=False):
     return draft
 
 
+def _reconcile_stale_draft_conflict(ledger, mailbox, row):
+    """Release a stale-draft hold only after two successful mailbox reads.
+
+    This observation precedes workflow/review gates and never writes to Graph.
+    The exact ID read and the conversation listing must agree that the recorded
+    draft is no longer an unsent message in Drafts. Uncertain reads keep the hold.
+    """
+    conflict = row['data']['stale_draft_conflict']
+    packet = row['data'].get('packet_override') or row['data'].get('result', {}).get('packet')
+    if not (isinstance(conflict, dict) and isinstance(packet, dict) and packet.get('thread_id')
+            and callable(getattr(mailbox, 'message', None))
+            and callable(getattr(mailbox, 'thread', None))):
+        return row
+    remote_id = conflict.get('remote_id')
+    draft = _read_remote_draft(mailbox, remote_id)
+    rows = mailbox.thread(packet['thread_id'])  # Adapter excludes drafts outside Drafts.
+    require(isinstance(rows, list), 'Stale draft conversation read is incomplete')
+    if any(m.get('id') == remote_id and m.get('isDraft') is not False for m in rows):
+        return row
+    parent = draft.get('parentFolderId') if draft is not None else None
+    if draft is None:
+        observation = 'absent'
+    elif draft.get('isDraft') is False:
+        observation = 'not-draft'
+    else:
+        folder = getattr(mailbox, 'drafts_folder_id', None)
+        if not parent or not callable(folder):
+            return row
+        drafts_folder = folder()
+        if not drafts_folder or parent == drafts_folder:
+            return row
+        observation = 'outside-drafts'
+    data = dict(row['data'])
+    data.pop('stale_draft_conflict')
+    data['stale_draft_conflict_resolved'] = {
+        **conflict, 'observation': observation, 'parentFolderId': parent, 'at': ledger.tasks.clock()}
+    row = ledger.tasks.update(row['id'], row['revision'], row['state'], data)
+    recheck.clear(ledger.tasks, 'owner-draft', row['id'])
+    ledger.save()
+    return row
+
+
 def _owner_draft_since(row):
     """Use the saved draft's time, retaining a stable bound across later ticks."""
     from .mailbox import instant
@@ -809,10 +851,23 @@ def advance(ledger, config, root, mailbox=None):
         # Recheck before admission to units(): a deferred row must not consume
         # a delivery budget unit merely to be skipped in the loop body.
         rows=[r for r in rows
-              if group(r) != 0 or recheck.due(tasks, 'owner-draft', r['id'],
+              if group(r) != 0 or r['data'].get('stale_draft_conflict')
+              or recheck.due(tasks, 'owner-draft', r['id'],
                                               _owner_draft_recheck_binding(r))]
         for original in units(ledger,'delivery',rows,timed=False,preserve_order=True):
             row=tasks.get(original['id']);data=dict(row['data'])
+            if row['state']=='owner-draft' and data.get('stale_draft_conflict'):
+                try:
+                    with unit(ledger,'delivery',row['id'],'stale-draft-conflict') as ready:
+                        if not ready:continue
+                        row=_reconcile_stale_draft_conflict(ledger, mailbox, row)
+                    data=dict(row['data'])
+                except Exception as exc:
+                    current=tasks.get(row['id'])
+                    tasks.update(row['id'], current['revision'], current['state'],
+                                 {**current['data'], 'last_error':(str(exc) or type(exc).__name__)[:300]})
+                    ledger.save()
+                    continue
             if row['state']=='owner-draft' and data.get('draft_receipt') and not config['paused'] \
                     and config['kinds'].get(row['kind']):
                 binding=[data['draft_receipt'],data.get('packet_override') or data.get('result',{}).get('packet'),
@@ -942,6 +997,10 @@ def advance(ledger, config, root, mailbox=None):
                     if route=='owner-draft':
                         if not allowed(ledger,'delivery',row['id']):continue
                         row=_retire_stale_owner_draft(ledger,mailbox,row,packet,config,root)
+                        if row['data'].get('stale_draft_conflict'):
+                            row=_reconcile_stale_draft_conflict(ledger,mailbox,row)
+                            require(not row['data'].get('stale_draft_conflict'),
+                                    'Stale user draft remains unresolved; preserve the draft')
                         data=dict(row['data'])
                     checking_delivery=True
                     policy=mailbox.preflight(packet,{**row['request'],'inputs':effective_inputs(row)})
@@ -963,7 +1022,6 @@ def advance(ledger, config, root, mailbox=None):
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
                     _refusal_invitation_guard(packet,recipient_checks,row['kind'])
                     data.pop('last_error',None)
-                    data.pop('stale_draft_conflict',None)
                     if route=='owner-draft':
                         intent=data.get('draft_intent')
                         if intent is None or expired_intent is not None:

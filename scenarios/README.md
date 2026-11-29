@@ -13,9 +13,9 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,207 scenarios from 542 mapped tests** (539 original converted tests
-and three independent-review scenario groups). Python runs all 2,207;
-Rust matches all **2,207**, including mailbox intake, staged inbound hydration,
+There are **2,233 scenarios from 551 mapped tests** (548 original converted tests
+and three independent-review scenario groups). Python runs all 2,233;
+Rust matches all **2,233**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
@@ -36,7 +36,7 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_automation` | 73 | 173 |
 | `test_owner_sent` | 37 | 54 |
 | `test_draft_revision` | 22 | 53 |
-| `test_stale_owner_draft` | 8 | 13 |
+| `test_stale_owner_draft` | 17 | 39 |
 | `test_thread_staging` | 34 | 61 |
 | `test_thread_recipients` | 5 | 5 |
 | `test_reviewer_edit` | 1 | 5 |
@@ -150,6 +150,13 @@ introduction in a different conversation. Owner-sent matching and draft revision
 or stale-draft recovery run independently in Rust. Contact registration/rendering
 stays at the registry service boundary, with its evidence input checked and its
 resulting files compared.
+
+Stale owner-draft conflicts are rechecked before workflow gates and retry delays.
+The recorded ID and conversation inventory must both establish that the old
+unsent draft has left Drafts before the hold clears. Absence, Deleted Items,
+sent messages, read errors, disagreeing reads, pause and the existing unchanged
+draft retirement rule have Python/Rust parity coverage. Clearing the hold records
+evidence and permits normal workflow re-review; it does not authorize a mail write.
 
 The native test
 `test_owner_draft_receipts_intents_and_stale_conflicts_are_not_terminal` deliberately

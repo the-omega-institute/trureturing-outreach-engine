@@ -558,7 +558,10 @@ pub fn advance(
     });
     let mut admitted = vec![];
     for row in rows {
-        if group(&row) != 0 || due(r, "owner-draft", &row["id"], &binding(&row))? {
+        if group(&row) != 0
+            || truth(&row["data"]["stale_draft_conflict"])
+            || due(r, "owner-draft", &row["id"], &binding(&row))?
+        {
             admitted.push(row);
         }
     }
@@ -569,6 +572,33 @@ pub fn advance(
         }
         let mut row = r.task(id)?;
         let mut data = row["data"].clone();
+        if row["state"] == "owner-draft" && truth(&data["stale_draft_conflict"]) {
+            if !ports.allow("delivery", s(id)) {
+                continue;
+            }
+            match drafts::reconcile_conflict(r, box_, ports, &row) {
+                Ok(updated) => {
+                    row = updated;
+                    data = row["data"].clone();
+                }
+                Err(e) => {
+                    if terminal_error(&e) {
+                        return Err(e);
+                    }
+                    let current = r.task(id)?;
+                    let mut d = current["data"].clone();
+                    let text = error_text(&e);
+                    d["last_error"] = string(if text.is_empty() {
+                        s(&e.summary["type"]).to_owned()
+                    } else {
+                        text.chars().take(300).collect()
+                    });
+                    r.update(&current, s(&current["state"]), d)?;
+                    ports.save(&r.tables)?;
+                    continue;
+                }
+            }
+        }
         if row["state"] == "owner-draft"
             && truth(&data["draft_receipt"])
             && !truth(&config["paused"])
@@ -785,6 +815,13 @@ pub fn advance(
                     return Ok(());
                 }
                 row = drafts::retire_stale(r, box_, registry, ports, &row, &p, &mut tables)?;
+                if truth(&row["data"]["stale_draft_conflict"]) {
+                    row = drafts::reconcile_conflict(r, box_, ports, &row)?;
+                    check(
+                        !truth(&row["data"]["stale_draft_conflict"]),
+                        "Stale user draft remains unresolved; preserve the draft",
+                    )?;
+                }
                 data = row["data"].clone();
             }
             let mut request = row["request"].clone();
@@ -830,7 +867,6 @@ pub fn advance(
                 )?;
             }
             remove(&mut data, "last_error");
-            remove(&mut data, "stale_draft_conflict");
             if route == "owner-draft" {
                 let mut intent = data["draft_intent"].clone();
                 let recovery = !intent.is_null() && expired_intent.is_null();

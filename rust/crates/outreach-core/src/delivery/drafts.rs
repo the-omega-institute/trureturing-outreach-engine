@@ -924,8 +924,10 @@ fn verify_stale(
     let created = &draft["createdDateTime"];
     let modified = &draft["lastModifiedDateTime"];
     if truth(created) && truth(modified) {
+        let created = gates::stamp(created);
+        let modified = gates::stamp(modified);
         check(
-            stamp(created) == stamp(modified),
+            created.is_some() && modified.is_some() && created == modified,
             "Stale draft was modified after creation",
         )?;
     } else {

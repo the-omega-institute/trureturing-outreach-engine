@@ -73,7 +73,7 @@ def group_config(config, kinds):
 
 def task_group(row, kind_groups, correspondence):
     if row['kind'] == 'research' and row['request']['inputs'].get('kind_tag') == 'triage':
-        return row['data'].get('pool_group') or kind_groups.get('reply')
+        return (row['data'].get('pool_group') if row['state'] != 'queued' else None) or kind_groups.get('reply')
     if row['state'] == 'queued':
         return kind_groups.get('reply' if row['id'] in correspondence else row['kind'])
     return row['data'].get('pool_group') or kind_groups.get(row['kind'])

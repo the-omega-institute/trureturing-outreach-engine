@@ -170,6 +170,7 @@ def generate(folder):
         ('shortnote', 'queued', {'owner_ids': ['contact-b']}, {}),
         ('shortnote', 'approved', {'pipeline': {'scenario': 3}}, {}),
         ('research', 'queued', {'kind_tag': 'triage'}, {}),
+        ('research', 'queued', {'kind_tag': 'triage'}, {'pool_group': 'notes'}),
         ('research', 'running', {'kind_tag': 'triage'}, {'pool_group': 'correspondents'}),
         ('research', 'awaiting-review', {'kind_tag': 'triage'}, {'result': {'outcome': 'completed', 'report': 'Synthetic judgment', 'packet': None}}),
     ]):
@@ -236,9 +237,13 @@ def generate(folder):
     row['data']['review']['reviewer'] = 'hosted-cma-review'
     fixtures.append(('hosted-review', root, *build(root, [row], {'tasks':[row]})))
     # Holding-restage parent authorization is a read gate in both implementations.
-    for variant in ('pass', 'revoked', 'changed-artifacts'):
+    for variant in ('pass', 'revoked', 'changed-artifacts', 'referenced', 'changed-reference'):
         root = folder / ('holding-' + variant); base(root)
         previous = {'outcome': 'hold', 'report': 'Synthetic missing input', 'artifacts': []}
+        if variant in {'referenced', 'changed-reference'}:
+            previous = {'offloaded': True, 'release_tag': 'synthetic-holding-evidence',
+                        'asset': 'synthetic.json', 'bytes': 123, 'sha256': 'c' * 64,
+                        'field': 'synthetic-entry.previous_result'}
         entry = {'entry_id': 'synthetic-entry', 'previous_result': previous, 'artifacts': []}
         parent = request('triage-parent', kind='research')
         parent['inputs'] = {'kind_tag': 'triage', 'holding_entries': [entry]}
@@ -251,6 +256,8 @@ def generate(folder):
         child['inputs'] = {'automation_parent': {'task_id': parent['id'], 'result_hash': digest(result), 'purpose': 'holding-restage'},
                            'holding_entry_id': entry['entry_id'], 'previous_result': previous,
                            'checkpoint_artifacts': [] if variant != 'changed-artifacts' else [{'name': 'synthetic.txt'}]}
+        if variant == 'changed-reference':
+            child['inputs']['previous_result'] = {**previous, 'sha256': 'd' * 64}
         rows = [{'id': parent['id'], 'kind': 'research', 'request': parent,
                  'state': 'handoff-ready' if variant != 'revoked' else 'held',
                  'data': {'result': result, 'review': review, 'triage_applied': True}},

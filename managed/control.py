@@ -3635,7 +3635,7 @@ def finished(tick,name):
 def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     from .independent_review import advance as review_independently, enabled as hosted_review_enabled
     from .draft_status import refresh as refresh_draft_status
-    from .mailbox import configured, intake
+    from .mailbox import configured, intake, _adapter_method
     from .pipeline import reconcile
     from .automation import migrate_home_recipients, reconcile as continue_work
     from .delivery import advance as deliver
@@ -3710,7 +3710,9 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                     except Exception as exc:
                         connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
     with phase(ledger,'reply-holding'),finished(tick,'reply-holding'):
-        reply_holding.isolate(ledger,reply_holding.reconcile,ledger,config,ROOT,revision=revision)
+        snapshot = _adapter_method(mailbox, 'sent_snapshot') if mailbox is not None else None
+        reply_holding.isolate(ledger,reply_holding.reconcile,ledger,config,ROOT,revision=revision,
+                              sent=snapshot or ())
     # Clear a pipeline deferral recorded before reconciliation had its own slice.
     setup_pending=tick.pending.get('setup',[])
     if 'pipeline' in setup_pending:setup_pending.remove('pipeline')

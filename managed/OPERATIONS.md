@@ -54,6 +54,11 @@ SQL selects held, failed and no-reply reply tasks; the latest reply task in each
 conversation is judged from its own resolved thread inputs and mailbox history.
 A deliberate no-reply for the same inbound stays closed, as does a pending
 recovery or a conversation with in-flight reply work.
+In-flight states are queued, provisioning, admitting, running, admission-unknown,
+provision-unknown, credit-wait, bounced, awaiting-review, approved,
+awaiting-mailbox, owner-draft, awaiting-user and decision-recorded. A revising
+row counts only while it has no continuation_id. Once a continuation exists,
+that parent is historical; judge the newest task in its continuation chain.
 
 The safety net reads intake's persisted `mailbox.unmapped` and `mailbox.no_task`
 metadata. It uses the intake classification gates, including editorial/service
@@ -82,10 +87,15 @@ is the authority for whether that date was scheduled; clearing holding state
 cannot recreate a daily request with different inputs. `triage.max_items`
 (default 15) selects oldest entries from at most `holding_pool.max_entries`
 (default 500). An outstanding triage prevents overlapping daily tasks.
+Disabled triage skips the holding-pool scan entirely. Global pause and disabled
+automation also defer this phase without changing decisions.
 
-The immutable triage request contains the selected source conversations, prior
-results and exact artifact references. Large inputs use the existing private
-verified offload. The Agent returns exactly one `restage`, `ask_owner` or `keep`
+The immutable triage request references complete source conversations, prior
+results, mailbox histories and source inputs in a private Release asset by name,
+byte count and SHA-256. Both Agent and reviewer must verify and read those fields
+completely. Held triages and continuations retain the same references, without a
+second embedded copy. Exact artifact references remain in each entry.
+The Agent returns exactly one `restage`, `ask_owner` or `keep`
 action per entry, with no mail or submission authority. Both local and hosted
 independent reviewers receive the judgment-specific rubric. Only a PASS bound
 to that parent's exact task ID and result hash authorizes its actions; a later
@@ -94,11 +104,16 @@ restaged reply still passes its own current workflow, review, mailbox and
 delivery gates. Revoking or changing the parent's verdict/result stops it.
 
 The application pass reuses the same inventory. Source-result changes and newer
-inbound messages invalidate old actions. A restage blocked by a refusal or pause
-records a keep decision, preventing daily re-triage of the same message.
+inbound messages invalidate old actions. A restage blocked by a refusal, paused
+historical line or missing historical record records a keep decision, preventing
+daily re-triage of the same message. Temporarily disabling the reply kind or
+pausing the coordinator defers application without recording a decision;
+re-enabling it applies the still-current approved action.
 Successful restaging and its per-message decision share one transaction and a
 stable immutable handle. The reply retains the reviewed prior result, selected
-artifacts and only the owner answer to that entry's question. Answered triage
+artifacts and only the owner answers to that entry's questions across all rounds.
+Filtered answer context is unsigned; the original signed envelope remains in
+the decision ledger. Answered triage
 revisions and guard continuations follow the parent chain back to the original
 user-answer link. A repeated hold/failure creates one operator escalation and
 never restages the same message again. Newer Sent evidence clears that
@@ -112,6 +127,13 @@ does not set the rotation's exhausted flag or replace its resume handle.
 Public status contains counters only. Holding exceptions, including the Inbox
 listing, thread readback and Sent observer callbacks, record a connector error
 with only the exception type and allow the enclosing operation to continue.
+Conversations and triage applications are isolated individually. An application
+exception rolls back that task's actions and children, marks the triage held with
+only triage_application_error's exception type, and releases the next daily slot.
+Other conversations and triages continue; any isolated exception sets
+phase_incomplete=1. Intake's already-loaded Sent snapshot supplies the same
+classification context without extra mailbox calls. A sender who also appears
+among their own recipients remains a human inbound.
 Scheduling and application remain Python-only; Rust mirrors the changed
 read/validation contracts, including review rubrics and parent authorization.
 

@@ -48,7 +48,9 @@ pub(super) fn block_conflict(
     } else {
         None
     };
-    let changed = row["data"]["stale_draft_conflict"]["blocked_reason"] != reason;
+    let previous = &row["data"]["stale_draft_conflict"]["blocked_reason"];
+    // A transient read failure adds no evidence that changes an existing hold.
+    let changed = previous != reason && !(backoff && truth(previous));
     let mut row = row.clone();
     if changed {
         let mut data = row["data"].clone();
@@ -73,6 +75,7 @@ fn resolve_conflict(
     evidence: Value,
 ) -> StageResult<Value> {
     let mut record = row["data"]["stale_draft_conflict"].clone();
+    remove(&mut record, "blocked_reason");
     for (key, value) in evidence.as_object().expect("evidence object") {
         record[key] = value.clone();
     }
@@ -154,6 +157,22 @@ pub(super) fn reconcile_conflict(
                 "draft-id-unreadable-conversation-present",
                 false,
             );
+        }
+        if missing_status == Some(403) {
+            if !box_.supports(MailboxFeature::Messages) {
+                return block_conflict(r, ports, row, "drafts-folder-read-unavailable", false);
+            }
+            let drafts = box_.observe(MailboxRead::Messages("drafts".into()))?;
+            check(
+                drafts.is_array()
+                    && array(&drafts)
+                        .iter()
+                        .all(|m| m.is_object() && truth(&m["id"])),
+                "Stale draft Drafts folder read is incomplete",
+            )?;
+            if array(&drafts).iter().any(|m| m["id"] == id) {
+                return block_conflict(r, ports, row, "draft-still-in-drafts", false);
+            }
         }
         return resolve_conflict(
             r,

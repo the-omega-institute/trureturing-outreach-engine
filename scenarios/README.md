@@ -13,9 +13,9 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,274 scenarios from 560 mapped tests** (557 original converted tests
-and three independent-review scenario groups). Python runs all 2,274;
-Rust matches all **2,274**, including mailbox intake, staged inbound hydration,
+There are **2,293 scenarios from 565 mapped tests** (562 original converted tests
+and three independent-review scenario groups). Python runs all 2,293;
+Rust matches all **2,293**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
@@ -36,7 +36,7 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_automation` | 73 | 173 |
 | `test_owner_sent` | 37 | 54 |
 | `test_draft_revision` | 22 | 53 |
-| `test_stale_owner_draft` | 26 | 80 |
+| `test_stale_owner_draft` | 31 | 99 |
 | `test_thread_staging` | 34 | 61 |
 | `test_thread_recipients` | 5 | 5 |
 | `test_reviewer_edit` | 1 | 5 |
@@ -166,6 +166,15 @@ also covers Deleted Items versus other folders, sent Internet-Message-ID evidenc
 pause, bounded resolution history and the existing unchanged-draft retirement
 rule. Clearing the hold removes its stale error and permits normal workflow
 re-review; it does not authorize a mail write.
+
+A due retry cannot save another draft while the recorded conflict remains, even
+when the owner's edit changes its conversation ID. Transient read failures retain
+an existing `blocked_reason`, so alternating successful and failing observations
+within backoff produce no task, event or ledger writes. Timeout and URL errors
+keep the hold even with a complete empty conversation inventory. A by-ID 403
+also requires one complete Drafts-folder read without the immutable ID. Resolution
+history drops the obsolete blocking marker, and a failed resolution save preserves
+its original error without recreating a conflict whose ID is missing.
 
 The native test
 `test_owner_draft_receipts_intents_and_stale_conflicts_are_not_terminal` deliberately

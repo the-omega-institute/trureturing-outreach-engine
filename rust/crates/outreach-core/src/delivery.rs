@@ -589,6 +589,11 @@ pub fn advance(
                     if terminal_error(&e) {
                         return Err(e);
                     }
+                    let current = r.task(id)?;
+                    if !truth(&current["data"]["stale_draft_conflict"]) {
+                        // Resolution already updated the task; preserve the save error.
+                        return Err(e);
+                    }
                     let text = error_text(&e);
                     let text = if text.is_empty() {
                         s(&e.summary["type"]).to_owned()
@@ -598,7 +603,7 @@ pub fn advance(
                     drafts::block_conflict(
                         r,
                         ports,
-                        &r.task(id)?,
+                        &current,
                         &format!("reconciliation-read-failed: {text}"),
                         true,
                     )?;

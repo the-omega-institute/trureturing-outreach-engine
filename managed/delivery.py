@@ -227,7 +227,9 @@ def _block_stale_draft_conflict(ledger, row, reason, *, defer=False):
     """Persist changed uncertainty once, preserving the existing retry deadline."""
     tasks = ledger.tasks
     retry_at = recheck.next_at(tasks, 'owner-draft', row['id'], _owner_draft_recheck_binding(row))
-    changed = row['data']['stale_draft_conflict'].get('blocked_reason') != reason
+    previous = row['data']['stale_draft_conflict'].get('blocked_reason')
+    # A transient read failure adds no evidence that changes an existing hold.
+    changed = previous != reason and not (defer and previous)
     if changed:
         data = dict(row['data'])
         data['stale_draft_conflict'] = {**data['stale_draft_conflict'], 'blocked_reason': reason}
@@ -244,6 +246,7 @@ def _block_stale_draft_conflict(ledger, row, reason, *, defer=False):
 def _resolve_stale_draft_conflict(ledger, row, evidence):
     data = dict(row['data'])
     conflict = data.pop('stale_draft_conflict')
+    conflict = {key: value for key, value in conflict.items() if key != 'blocked_reason'}
     history = data.get('stale_draft_conflict_resolved', [])
     if isinstance(history, dict):  # Retain evidence written by the earlier engine.
         history = [history]
@@ -290,6 +293,15 @@ def _reconcile_stale_draft_conflict(ledger, mailbox, row):
     if draft is None:
         if listed:
             return _block_stale_draft_conflict(ledger, row, 'draft-id-unreadable-conversation-present')
+        if missing_status == 403:
+            messages = getattr(mailbox, 'messages', None)
+            if not callable(messages):
+                return _block_stale_draft_conflict(ledger, row, 'drafts-folder-read-unavailable')
+            drafts = messages('drafts')
+            require(isinstance(drafts, list) and all(isinstance(m, dict) and m.get('id') for m in drafts),
+                    'Stale draft Drafts folder read is incomplete')
+            if any(m['id'] == remote_id for m in drafts):
+                return _block_stale_draft_conflict(ledger, row, 'draft-still-in-drafts')
         return _resolve_stale_draft_conflict(ledger, row, {
             'observation': 'hard-deleted', 'reason': 'hard-deleted',
             'by_id_status': missing_status, 'parentFolderId': None})
@@ -917,6 +929,8 @@ def advance(ledger, config, root, mailbox=None):
                     data=dict(row['data'])
                 except Exception as exc:
                     current=tasks.get(row['id'])
+                    if not current['data'].get('stale_draft_conflict'):
+                        raise  # Resolution already updated the task; preserve the save error.
                     _block_stale_draft_conflict(ledger, current,
                         'reconciliation-read-failed: '+(str(exc) or type(exc).__name__)[:300], defer=True)
                     continue

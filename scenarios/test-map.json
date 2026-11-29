@@ -3465,7 +3465,9 @@
   "test_stale_owner_draft.StaleOwnerDraftTests.test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation": [
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-1",
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-2",
-    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-3"
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-3",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-4",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_by_id_retryable_errors_keep_hold_with_complete_empty_conversation-5"
   ],
   "test_stale_owner_draft.StaleOwnerDraftTests.test_disagreeing_reads_in_either_direction_preserve_draft": [
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_disagreeing_reads_in_either_direction_preserve_draft-1",
@@ -3506,5 +3508,32 @@
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_outside_drafts_records_other_folder_and_resolution_history-5",
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_outside_drafts_records_other_folder_and_resolution_history-6",
     "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_outside_drafts_records_other_folder_and_resolution_history-7"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_alternating_read_failures_preserve_reason_and_backoff_without_writes": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_alternating_read_failures_preserve_reason_and_backoff_without_writes-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_alternating_read_failures_preserve_reason_and_backoff_without_writes-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_alternating_read_failures_preserve_reason_and_backoff_without_writes-3",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_alternating_read_failures_preserve_reason_and_backoff_without_writes-4",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_alternating_read_failures_preserve_reason_and_backoff_without_writes-5"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_due_conflict_with_changed_conversation_cannot_save_another_draft": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_due_conflict_with_changed_conversation_cannot_save_another_draft-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_due_conflict_with_changed_conversation_cannot_save_another_draft-2"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_resolution_save_failure_preserves_original_error_and_does_not_recreate_conflict": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_resolution_save_failure_preserves_original_error_and_does_not_recreate_conflict-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_resolution_save_failure_preserves_original_error_and_does_not_recreate_conflict-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_resolution_save_failure_preserves_original_error_and_does_not_recreate_conflict-3"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_forbidden_id_needs_complete_available_drafts_recheck": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_needs_complete_available_drafts_recheck-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_needs_complete_available_drafts_recheck-2",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_needs_complete_available_drafts_recheck-3",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_needs_complete_available_drafts_recheck-4",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_needs_complete_available_drafts_recheck-5"
+  ],
+  "test_stale_owner_draft.StaleOwnerDraftTests.test_forbidden_id_rechecks_drafts_once_when_conversation_changed": [
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_rechecks_drafts_once_when_conversation_changed-1",
+    "delivery-test_stale_owner_draft-StaleOwnerDraftTests-test_forbidden_id_rechecks_drafts_once_when_conversation_changed-2"
   ]
 }

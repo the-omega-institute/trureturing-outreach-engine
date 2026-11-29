@@ -107,4 +107,5 @@ jobs:
           OUTREACH_NOTE_REQUEST: ${{ secrets.OUTREACH_NOTE_REQUEST }}
           NOTE_ACTION: drain
           SHORT_NOTE_CREATION_RECOVERY_SECONDS: ${{ vars.SHORT_NOTE_CREATION_RECOVERY_SECONDS || '3600' }}
+          SHORT_NOTE_DISCOVERY_MAX_PAGES: ${{ vars.SHORT_NOTE_DISCOVERY_MAX_PAGES || '40' }}
         run: python3 -m managed.hosted notes

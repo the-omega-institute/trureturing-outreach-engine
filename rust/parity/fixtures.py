@@ -171,6 +171,7 @@ def generate(folder):
         ('shortnote', 'approved', {'pipeline': {'scenario': 3}}, {}),
         ('research', 'queued', {'kind_tag': 'triage'}, {}),
         ('research', 'running', {'kind_tag': 'triage'}, {'pool_group': 'correspondents'}),
+        ('research', 'awaiting-review', {'kind_tag': 'triage'}, {'result': {'outcome': 'completed', 'report': 'Synthetic judgment', 'packet': None}}),
     ]):
         req = request(f'group-{n}', owner='contact-a', kind=kind); req['inputs'] = inputs
         rows.append({'id': req['id'], 'kind': kind, 'request': req, 'state': state, 'data': data})
@@ -187,12 +188,20 @@ def generate(folder):
     try:
         tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({'counts': {
             'stalled_conversations': 7, 'pool_entries': 5, 'uncovered_messages': 2, 'uncovered_gated_messages': 3,
-            'triage_tasks_staged': 1, 'escalations_staged': 2, 'owner_visible_escalations': 1},
+            'triage_tasks_staged': 1, 'escalations_staged': 2, 'owner_visible_escalations': 1, 'phase_incomplete': 1},
             'pool': [{'hold_reason': 'Synthetic private context excluded from public counts'}]})))
         for n, result_id in enumerate(['problem-a', 'unregistered']):
             tasks.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)', (result_id, str(n), '{}', 0, 'group-6'))
     finally: tasks.close()
     fixtures.append(('groups', root, path, work))
+
+    root = folder / 'holding-incomplete'; base(root)
+    path, work = build(root, [])
+    tasks = Tasks(path)
+    try:
+        tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({'counts': {'phase_incomplete': 1}})))
+    finally: tasks.close()
+    fixtures.append(('holding-incomplete', root, path, work))
 
     # Verdict boundaries, contiguous cleanup revisions and changed-result holds.
     root = folder / 'binding'; base(root)

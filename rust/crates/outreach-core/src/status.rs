@@ -108,15 +108,28 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
                     "triage_tasks_staged",
                     "escalations_staged",
                     "owner_visible_escalations",
+                    "phase_incomplete",
                 ]
                 .map(|key| {
                     (
                         key,
-                        input.reply_holding["counts"][key]
-                            .clone()
-                            .as_i64()
-                            .unwrap_or(0)
-                            .into(),
+                        if [
+                            "stalled_conversations",
+                            "pool_entries",
+                            "uncovered_messages",
+                            "uncovered_gated_messages",
+                        ]
+                        .contains(&key)
+                            && truth(&input.reply_holding["counts"]["phase_incomplete"])
+                            && input.reply_holding["counts"].get(key).is_none()
+                        {
+                            Value::Null
+                        } else {
+                            input.reply_holding["counts"][key]
+                                .as_i64()
+                                .unwrap_or(0)
+                                .into()
+                        },
                     )
                 }),
             ),

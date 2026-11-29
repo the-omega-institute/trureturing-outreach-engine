@@ -1369,6 +1369,28 @@ def _has_registry_history(person):
     return bool(detail['threads'] or any(e.get('kind') == 'sent' for e in detail['events']))
 
 
+def inbound_excluded(message, triage, *, editorial=False):
+    """The shared intake classification gates for reply-worthy inbound mail."""
+    from .mailbox_triage import EDITORIAL_CONFIRMATION, bulk_reason, category
+    if editorial and EDITORIAL_CONFIRMATION.search(message.get('subject') or ''):
+        details = triage.classify(message, intake_reason='')
+        if details['category'] == 'editorial-action':
+            return details
+    headers = _message_headers(message)
+    if bulk_reason(address(message.get('from', {})), headers):
+        details = triage.classify(message)
+        if details['category'] in {'bulk', 'editorial-info', 'editorial-action', 'service-notice'}:
+            return details
+    if headers.get('auto-submitted', 'no').split(';', 1)[0].strip().casefold() != 'no':
+        return category('bulk', 'Auto-Submitted header')
+
+
+def observe_safely(ledger, observe, messages, **evidence):
+    if observe is not None:
+        from .reply_holding import isolate
+        isolate(ledger, observe, messages, **evidence)
+
+
 @recording.stage_frame('intake')
 def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=None):
     """Actual Inbox -> one immutable reply task per current incoming message."""
@@ -1394,8 +1416,7 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             datetime.fromisoformat(cutoff.replace('Z','+00:00')), 'Mailbox cursor is in the future')
     incoming=mailbox.messages('inbox',{'$filter':'receivedDateTime ge '+since+' and receivedDateTime le '+cutoff})
     incoming=[*previous.get('unmapped',[]),*incoming]
-    if observe is not None:
-        observe(incoming)
+    observe_safely(ledger, observe, incoming)
     persons=people(root)
     snapshot=_adapter_method(mailbox,'sent_snapshot')
     triage=Triage(root,config,(),account,snapshot() if snapshot else (),persons=persons)
@@ -1536,14 +1557,7 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         else:remember_notice(item)
 
     def excluded(message):
-        headers = _message_headers(message)
-        reason = bulk_reason(address(message.get('from',{})), headers)
-        if reason:
-            details = triage.classify(message)
-            if details['category'] in {'bulk', 'editorial-info', 'editorial-action', 'service-notice'}:
-                return details
-        if headers.get('auto-submitted', 'no').split(';',1)[0].strip().casefold() != 'no':
-            return category('bulk', 'Auto-Submitted header')
+        return inbound_excluded(message, triage)
     from .tick import unit
     tick=getattr(ledger,'tick',None)
     deferred=tick.previous.get('mailbox-intake',[]) if tick else []
@@ -1699,8 +1713,7 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
                 remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
                 continue
             attachment_holds.pop(conversation,None)
-            if observe is not None:
-                observe(thread, complete_thread=True)
+            observe_safely(ledger, observe, thread, complete_thread=True)
             actual=[m for m in thread if not m.get('isDraft') and in_window(m) and
                     address(m.get('from',{})) != account and not _delivery_failure(m)
                     and not _machine_sender(address(m.get('from',{}))) and not excluded(m)]

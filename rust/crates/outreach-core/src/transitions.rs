@@ -405,7 +405,13 @@ pub fn decision(row: &Value, envelope: &Value, secret: &[u8], now: f64) -> Resul
         envelope["result_hash"] == digest(&row["data"]["result"])?,
         "Decision targets an obsolete result",
     )?;
-    let questions = &row["data"]["result"]["routing"]["questions"];
+    let questions = Value::Array(
+        array(&row["data"]["result"]["routing"]["questions"])
+            .iter()
+            .filter(|q| !array(&row["data"]["resolved_holding_questions"]).contains(&q["id"]))
+            .cloned()
+            .collect(),
+    );
     require(
         row["data"].is_object(),
         "Invalid task data: expected an object",
@@ -413,7 +419,7 @@ pub fn decision(row: &Value, envelope: &Value, secret: &[u8], now: f64) -> Resul
     let mut data = row["data"].clone();
     let state = if envelope.get("action").is_some() {
         require(
-            ["reply", "research"].contains(&s(&row["kind"])) && truth(questions),
+            ["reply", "research"].contains(&s(&row["kind"])) && truth(&questions),
             "Question closure requires open reply or research questions",
         )?;
         data["user_question_closed"] = object([
@@ -437,7 +443,7 @@ pub fn decision(row: &Value, envelope: &Value, secret: &[u8], now: f64) -> Resul
                 !o.is_empty()
                     && o.values().all(nonempty)
                     && o.keys().map(String::as_str).collect::<BTreeSet<_>>()
-                        == array(questions).iter().map(|q| s(&q["id"])).collect()
+                        == array(&questions).iter().map(|q| s(&q["id"])).collect()
             }),
             "Answer every current question with the actual user response",
         )?;

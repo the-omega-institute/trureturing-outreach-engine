@@ -17,6 +17,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let result = match input["family"].as_str() {
+            Some("parent") => {
+                let workflow = |_: &str| {
+                    Err(outreach_canon::Error::new(
+                        "Parent must not query current workflow",
+                    ))
+                };
+                let env = outreach_core::Environment {
+                    config: object([]),
+                    tables: object([]),
+                    workflow: &workflow,
+                };
+                outreach_core::gates::parent(
+                    &input["value"]["request"],
+                    outreach_core::array(&input["value"]["rows"]),
+                    &env,
+                )
+            }
             Some("request") => validation::request(&input["value"]),
             Some("packet") => validation::packet(&input["value"]),
             Some("gaps") => validation::gaps(&input["value"]),

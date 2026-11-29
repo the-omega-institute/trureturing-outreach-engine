@@ -147,8 +147,11 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                         && p["kind"] == "research"
                         && p["request"]["inputs"]["kind_tag"] == "triage"
                         && p["data"]["triage_applied"] == true
-                        && crate::transitions::review_current(p, &(env.workflow)("research")?)?,
-                    "Holding continuation needs the exact current triage PASS",
+                        && p["data"]["review"]["verdict"] == "PASS"
+                        && p["data"]["review"]["binding"]["task_id"] == p["id"]
+                        && p["data"]["review"]["binding"]["result_hash"]
+                            == digest(&p["data"]["result"])?,
+                    "Holding continuation needs the exact triage PASS",
                 )?;
                 let inputs = &request["inputs"];
                 let action = array(&p["data"]["result"]["triage_actions"])

@@ -61,7 +61,7 @@ def fixture(root):
     review = {'binding': tasks.review_binding(row), 'reviewer': 'local-claude-loop', 'verdict': 'PASS',
               'reason': 'Synthetic checked proof π', 'evidence_ref': 'synthetic:proof'}
     q = {'id': 'q1', 'question': 'Synthetic choice?', 'source_quote': 'Actual synthetic question', 'evidence_ref': 'synthetic:incoming'}
-    row = add('decision', 'reply', 'awaiting-user', {'result': {**research, 'routing': {'questions': [q]}}})
+    row = add('decision', 'reply', 'awaiting-user', {'result': {**research, 'routing': {'questions': [q, {**q, 'id': 'sent-question'}]}}, 'resolved_holding_questions': ['sent-question']})
     decision = {'schema_version': 1, 'task_id': row['id'], 'result_hash': digest(row['data']['result']),
                 'evidence_ref': 'synthetic:answer', 'reviewer': 'local-claude-loop', 'answers': {'q1': 'Synthetic actual answer'}}
     close = {k: v for k, v in decision.items() if k != 'answers'}

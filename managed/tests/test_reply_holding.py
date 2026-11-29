@@ -1,10 +1,13 @@
 """Offline regressions for the daily holding-pool judgment pass; synthetic mail only."""
 import copy
+from contextlib import ExitStack
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -39,7 +42,8 @@ class HoldingTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / 'tables').mkdir()
         self.write('contacts', {'contacts': [
-            {'id': 'contact-a', 'name': 'Professor Synthetic', 'email': 'author@example.invalid'},
+            {'id': 'contact-a', 'name': 'Professor Synthetic', 'email': 'author@example.invalid',
+             'hub': {'events': [{'kind': 'sent', 'at': '2026-10-01T00:00:00Z'}]}},
             {'id': 'contact-b', 'name': 'Dr. Example', 'email': 'other@example.invalid'}]})
         for name, value in [('refusals', {'refusals': []}), ('threads', {'lines': []}),
                             ('decisions', {}), ('submissions', {'papers': []}),
@@ -51,11 +55,27 @@ class HoldingTests(unittest.TestCase):
         self.addCleanup(self.ledger.tasks.close)
         self.ledger.tasks.clock = lambda: NOW.timestamp()
         self.cfg = test_config()
-        self.cfg['triage'] = {'hour_utc': 1, 'max_items': 15}
+        self.cfg['triage'] = {'enabled': True, 'hour_utc': 1, 'max_items': 15}
         self.message = incoming()
 
     def write(self, name, value):
         (self.root / 'tables' / (name + '.json')).write_text(json.dumps(value))
+
+    def observe(self, messages, **kwargs):
+        """Persist the metadata intake owns, then observe Sent watermarks only."""
+        tasks = self.ledger.tasks
+        mailbox_state = self.holding._read(tasks, 'mailbox', {'unmapped': [], 'no_task': {}})
+        known = {m['internetMessageId']: m for m in mailbox_state['unmapped']}
+        for message in messages:
+            if message.get('isDraft'):
+                self.holding._write(tasks, 'owner-draft-observations', {'synthetic-draft': {
+                    'draft_conversation': message['conversationId'], 'draft_status': 'present',
+                    'has_placeholder': True}})
+            elif mailbox.address(message.get('from', {})) != 'owner@example.invalid':
+                known[message['internetMessageId']] = {k: v for k, v in message.items() if k != 'body'}
+        mailbox_state['unmapped'] = list(known.values())
+        self.holding._write(tasks, 'mailbox', mailbox_state)
+        self.holding.observe(self.ledger, messages, self.cfg, now=NOW, **kwargs)
 
     def add(self, identity='held-reply', message=None, state='held', outcome='hold', reason='Missing source file', owner='contact-a', **inputs):
         message = message or self.message
@@ -143,6 +163,15 @@ class HoldingTests(unittest.TestCase):
         self.tick(now=NOW + timedelta(days=2))
         self.assertEqual(len(self.ledger.tasks.all()), 3)
 
+    def test_application_reuses_inventory_without_decoding_all_tasks(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        with patch.object(self.ledger.tasks, 'all', side_effect=AssertionError('Second ledger scan')):
+            self.tick()
+        self.assertEqual(self.ledger.tasks.all()[-1]['kind'], 'reply')
+
     def test_restage_held_again_has_one_owner_entry_and_no_third_stage(self):
         self.add()
         self.tick()
@@ -152,7 +181,7 @@ class HoldingTests(unittest.TestCase):
         child = self.ledger.tasks.all()[-1]
         self.ledger.tasks.update(child['id'], child['revision'], 'held', {
             'result': {**child['data'].get('result', {}), 'outcome': 'hold', 'report': 'Account access requires a person'},
-            'reason': 'Account access requires a person'})
+            'reason': 'Account access requires a person', 'thread_inputs': {'thread': [self.message]}})
         self.tick(now=NOW + timedelta(days=2))
         self.tick(now=NOW + timedelta(days=3))
         items = self.holding.owner_escalations(self.ledger.tasks)
@@ -172,7 +201,7 @@ class HoldingTests(unittest.TestCase):
         self.tick(now=NOW + timedelta(days=1))
         self.assertEqual(len(self.triages()), 1)
         newer = incoming('newer', age=50)
-        self.holding.observe(self.ledger, [newer], self.cfg, now=NOW)
+        self.observe([newer])
         self.tick(now=NOW + timedelta(days=2))
         self.assertEqual(len(self.triages()), 2)
 
@@ -200,14 +229,29 @@ class HoldingTests(unittest.TestCase):
 
     def test_new_message_after_no_reply_is_pooled_but_sent_answer_is_not(self):
         self.add(state='no-reply', outcome='no-reply', message=incoming('old', age=120))
-        self.holding.observe(self.ledger, [self.message], self.cfg, now=NOW)
+        self.observe([self.message])
         self.tick()
         self.assertEqual(len(self.triages()), 1)
         sent = {**incoming('sent', age=24), 'from': addr('owner@example.invalid'),
                 'sentDateTime': (NOW - timedelta(hours=24)).isoformat()}
-        self.holding.observe(self.ledger, [sent], self.cfg, now=NOW)
+        self.observe([sent])
         self.tick()
         self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 0)
+
+    def test_inflight_unhydrated_message_reference_suppresses(self):
+        self.add()
+        from managed.thread_staging import build_inbound_request
+        value = build_inbound_request(self.message['internetMessageId'], 'contact-a', 'Read the inbound', self.root, 'b'*40)
+        self.ledger.tasks.add(value)
+        self.tick()
+        self.assertEqual(self.triages(), [])
+
+    def test_no_task_current_inbound_does_not_reopen_held_task(self):
+        self.add()
+        self.holding._write(self.ledger.tasks, 'mailbox', {'unmapped': [], 'no_task': {'synthetic': {
+            'internetMessageId': self.message['internetMessageId'], 'reason': 'answered by a later Sent Items message in this conversation'}}})
+        self.tick()
+        self.assertEqual(self.triages(), [])
 
     def test_inflight_in_same_conversation_suppresses(self):
         self.add()
@@ -242,7 +286,7 @@ class HoldingTests(unittest.TestCase):
         self.assertEqual(len(self.triages()), 0)
 
     def test_uncovered_safety_net_uses_observed_listing_and_runs_once_after_review(self):
-        self.holding.observe(self.ledger, [incoming(age=13)], self.cfg, now=NOW)
+        self.observe([incoming(age=13)])
         self.tick()
         triage, = self.triages()
         self.assertIsNone(triage['request']['inputs']['holding_entries'][0]['task_id'])
@@ -255,11 +299,11 @@ class HoldingTests(unittest.TestCase):
         self.add(state='no-reply', outcome='no-reply')
         gated = incoming('gated', 'gated', sender='other@example.invalid')
         self.write('decisions', {'owner_controlled_threads': ['Dr. Example']})
-        self.holding.observe(self.ledger, [gated, self.message, incoming('auto', 'auto', sender='no-reply@example.invalid'),
-                                          incoming('young', 'young', age=11), incoming('old', 'old', age=22*24)], self.cfg, now=NOW)
+        self.observe([gated, self.message, incoming('auto', 'auto', sender='no-reply@example.invalid'),
+                                          incoming('young', 'young', age=11), incoming('old', 'old', age=22*24)])
         self.tick()
         self.assertEqual(len(self.triages()), 0)
-        self.assertEqual(self.holding.counts(self.ledger.tasks)['uncovered_gated_messages'], 1)
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['uncovered_gated_messages'], 0)
 
     def test_daily_hour_empty_skip_and_oldest_first_bounded_input(self):
         self.tick()
@@ -299,7 +343,9 @@ class HoldingTests(unittest.TestCase):
 
     def test_sent_and_inbound_from_mailbox_history_supply_detection(self):
         row = self.add(thread=[])
-        history = {'messages': [{**self.message, 'date': self.message['receivedDateTime'], 'direction': 'incoming'}],
+        history = {'messages': [{'id': 'remote-in', 'internetMessageId': self.message['internetMessageId'],
+                   'conversationId': 'conversation', 'date': self.message['receivedDateTime'], 'direction': 'incoming',
+                   'participants': ['author@example.invalid', 'owner@example.invalid'], 'recipients': ['owner@example.invalid']}],
                    'latest_sent': {}, 'drafts': [], 'drafts_complete': True}
         self.ledger.tasks.update(row['id'], row['revision'], 'held', {**row['data'], 'mailbox_history': history})
         self.tick()
@@ -326,7 +372,7 @@ class HoldingTests(unittest.TestCase):
     def test_unbracketed_message_id_is_covered(self):
         message = {**self.message, 'internetMessageId': 'in@example.invalid'}
         self.add(message=message, state='no-reply', outcome='no-reply')
-        self.holding.observe(self.ledger, [self.message], self.cfg, now=NOW)
+        self.observe([self.message])
         self.tick()
         self.assertEqual(self.triages(), [])
 
@@ -335,7 +381,7 @@ class HoldingTests(unittest.TestCase):
         self.tick()
         triage, = self.triages()
         self.finish(triage, [self.action(triage)])
-        self.holding.observe(self.ledger, [incoming('newer', age=1)], self.cfg, now=NOW)
+        self.observe([incoming('newer', age=1)])
         self.tick()
         self.assertEqual(len(self.ledger.tasks.all()), 2)
 
@@ -373,12 +419,10 @@ class HoldingTests(unittest.TestCase):
         self.assertEqual(len(self.ledger.tasks.all()), 3)
         self.assertEqual(self.holding.counts(self.ledger.tasks)['escalations_staged'], 1)
 
-    def test_task_scan_rotates_and_holds_old_evidence_beyond_lookback(self):
-        self.cfg['holding_pool'] = {'max_tasks_per_tick': 1}
+    def test_one_pass_keeps_old_held_evidence_beyond_lookback(self):
         for index in range(3):
             self.add('old-' + str(index), incoming(str(index), str(index), age=30*24+index))
-        for _ in range(4):
-            self.tick()
+        self.tick()
         self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 3)
 
     def test_owner_route_context_survives_restage(self):
@@ -437,7 +481,7 @@ class HoldingTests(unittest.TestCase):
         successor = copy.deepcopy(original['request'])
         successor['id'] += '-repin'
         held = self.ledger.tasks.add(successor)
-        self.ledger.tasks.update(held['id'], held['revision'], 'held', {'reason': 'Owner decision required'})
+        self.ledger.tasks.update(held['id'], held['revision'], 'held', {'reason': 'Owner decision required', 'thread_inputs': {'thread': [self.message]}})
         self.ledger.tasks.update(original['id'], original['revision'], 'superseded', {'successor': held['id']})
         self.tick()
         entry, = self.holding.owner_escalations(self.ledger.tasks)
@@ -445,7 +489,7 @@ class HoldingTests(unittest.TestCase):
 
     def test_gated_uncovered_count_includes_each_message_in_one_conversation(self):
         self.write('decisions', {'owner_controlled_threads': ['Professor Synthetic']})
-        self.holding.observe(self.ledger, [self.message, incoming('older', age=90)], self.cfg, now=NOW)
+        self.observe([self.message, incoming('older', age=90)])
         self.tick()
         self.assertEqual(self.holding.counts(self.ledger.tasks)['uncovered_gated_messages'], 2)
 
@@ -497,22 +541,17 @@ class HoldingTests(unittest.TestCase):
     def test_uncovered_owner_placeholder_from_existing_thread_readback_is_excluded(self):
         draft = {**incoming('draft'), 'isDraft': True, 'from': addr('owner@example.invalid'),
                  'body': {'contentType': 'text', 'content': '[placeholder: owner choice]'}}
-        self.holding.observe(self.ledger, [self.message, draft], self.cfg, now=NOW)
+        self.observe([self.message, draft])
         self.tick()
         self.assertEqual(self.triages(), [])
         self.assertEqual(self.holding.counts(self.ledger.tasks)['uncovered_gated_messages'], 1)
 
-    def test_latest_task_participants_are_rechecked_without_waiting_for_scan_rotation(self):
-        self.cfg['holding_pool']['max_tasks_per_tick'] = 1
+    def test_latest_task_participants_are_rechecked_in_same_pass(self):
         self.add('first')
         self.tick(now=NOW.replace(hour=0))
         message = {**self.message, 'ccRecipients': [addr('other@example.invalid')]}
         self.add('newer', message)
         self.write('decisions', {'owner_controlled_threads': ['Dr. Example']})
-        # Keep the bounded history scan on the older task for this tick.
-        saved = self.holding._read(self.ledger.tasks, self.holding.KEY)
-        saved['scan_cursor'] = 0
-        self.holding._write(self.ledger.tasks, self.holding.KEY, saved)
         self.tick()
         self.assertEqual(self.triages(), [])
 
@@ -533,15 +572,66 @@ class HoldingTests(unittest.TestCase):
         self.tick()
         triage, = self.triages()
         reviewed = self.finish(triage, [self.action(triage)])
-        saved = self.holding._read(self.ledger.tasks, self.holding.KEY)
-        pool = self.holding._pool
-        def partial(*args, **kwargs):
-            pool(*args, **kwargs)
-            return False
-        with patch.object(self.holding, '_pool', side_effect=partial):
-            self.holding._apply(self.ledger, saved, self.cfg, self.root, 'b' * 40, NOW)
+        with patch.object(self.holding, '_pool', return_value=None):
+            self.tick()
         self.assertNotIn('triage_applied', self.ledger.tasks.get(reviewed['id'])['data'])
         self.assertEqual(len(self.ledger.tasks.all()), 2)
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['phase_incomplete'], 1)
+
+    def test_intake_observer_failures_are_type_only_and_intake_continues(self):
+        test = self
+        class Box:
+            settings = {'reconciled': True, 'live_since': '2026-10-01T00:00:00Z'}
+            def verify_owner(self): return 'owner@example.invalid'
+            def messages(self, folder, query): return [copy.deepcopy(test.message)]
+            def research_thread(self, conversation): return [copy.deepcopy(test.message)]
+        with patch.object(self.holding, 'observe', side_effect=LookupError('<sensitive@example.invalid>')) as observe:
+            mailbox.intake(self.ledger, self.cfg, self.root, Box(), revision='b'*40, now=NOW,
+                observe=lambda messages, **kwargs: self.holding.observe(self.ledger, messages, self.cfg, **kwargs))
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(len(self.ledger.tasks.all()), 1)
+        self.assertEqual(self.ledger.connector_errors, [
+            {'connector': 'reply-holding', 'error': 'LookupError'},
+            {'connector': 'reply-holding', 'error': 'LookupError'}])
+        self.assertNotIn('sensitive', json.dumps(self.ledger.connector_errors))
+
+    def run_coordinator_tick(self):
+        from managed.tick import Tick
+        tick = Tick(seconds=600)
+        tick.bind(self.ledger)
+        with ExitStack() as stack:
+            stack.enter_context(patch('managed.control.ROOT', self.root))
+            stack.enter_context(patch('managed.control.CMA', return_value=SimpleNamespace()))
+            stack.enter_context(patch.object(self.ledger, 'ingest', return_value=[]))
+            stack.enter_context(patch.object(self.remote, 'prune_snapshots', create=True))
+            stack.enter_context(patch.object(self.remote, 'prune_ingested', create=True))
+            for target in ('managed.control.migrate_workflows', 'managed.control.refresh_oracle_capacity',
+                           'managed.mailbox.configured', 'managed.pipeline.reconcile',
+                           'managed.control.advance', 'managed.automation.reconcile', 'managed.delivery.advance',
+                           'managed.mathesis_delivery.advance', 'managed.publication.advance',
+                           'managed.formalization_requests.advance', 'managed.prior_work_issues.advance',
+                           'managed.draft_status.refresh'):
+                stack.enter_context(patch(target, return_value=None))
+            stack.enter_context(patch('managed.sent_events.advance', return_value={}))
+            stack.enter_context(patch('managed.control.source_head', return_value='b'*40))
+            self.cfg['triage']['hour_utc'] = 0
+            return control.run_tick(self.ledger, self.cfg, self.root, tick)
+
+    def test_run_tick_stages_and_applies_reviewed_triage(self):
+        self.add()
+        self.run_coordinator_tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.run_coordinator_tick()
+        self.assertEqual(self.ledger.tasks.all()[-1]['kind'], 'reply')
+        self.assertTrue(self.ledger.tasks.get(triage['id'])['data']['triage_applied'])
+
+    def test_run_tick_holding_error_is_isolated_and_type_only(self):
+        with patch.object(self.holding, 'reconcile', side_effect=RuntimeError('<sensitive@example.invalid>')):
+            _, errors = self.run_coordinator_tick()
+        self.assertIn({'connector': 'reply-holding', 'error': 'RuntimeError'}, errors)
+        self.assertNotIn('sensitive', json.dumps(errors))
+        self.assertIsNotNone(self.holding._read(self.ledger.tasks, 'connector_errors'))
 
     def test_existing_intake_reads_are_observed_without_additional_mailbox_calls(self):
         self.add()
@@ -576,7 +666,7 @@ class HoldingTests(unittest.TestCase):
         parent = self.ledger.tasks.get(triage['id'])
         data = {**parent['data'], 'review': {**parent['data']['review'], 'verdict': 'HOLD'}}
         self.ledger.tasks.update(parent['id'], parent['revision'], 'held', data)
-        with self.assertRaisesRegex(ValueError, 'exact current triage PASS'):
+        with self.assertRaisesRegex(ValueError, 'exact triage PASS'):
             automation.parent_gate(child['request'], self.ledger.tasks)
 
     def test_synthetic_inbound_owner_can_restage_through_normal_classification(self):
@@ -586,6 +676,353 @@ class HoldingTests(unittest.TestCase):
         self.finish(triage, [self.action(triage)])
         self.tick()
         self.assertEqual(self.ledger.tasks.all()[-1]['kind'], 'reply')
+
+
+    def test_default_triage_is_opt_in(self):
+        self.assertFalse(self.holding.settings({})[1]['enabled'])
+        self.cfg.pop('triage', None)
+        self.add()
+        self.tick()
+        self.assertEqual(self.triages(), [])
+
+    def test_first_observation_migrates_cached_sent_before_discarding_old_archive(self):
+        self.add()
+        sent = {**incoming('sent', age=24), 'from': addr('owner@example.invalid')}
+        self.holding._write(self.ledger.tasks, self.holding.KEY, {'messages': {'synthetic': sent},
+            'pool': [{'task_id': 'held-reply', 'message_id': self.message['internetMessageId'], 'thread': [self.message]}]})
+        self.holding.observe(self.ledger, [], self.cfg, now=NOW)
+        self.tick(now=NOW + timedelta(days=30))
+        self.assertEqual(self.triages(), [])
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        self.assertNotIn('messages', state)
+        self.assertNotIn('body', json.dumps(state))
+
+    def test_no_second_message_archive_and_sent_watermark_never_expires(self):
+        self.add()
+        sent = {**incoming('sent', age=24), 'from': addr('owner@example.invalid')}
+        self.observe([self.message, sent])
+        self.tick(now=NOW + timedelta(days=30))
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        self.assertNotIn('messages', state)
+        self.assertNotIn('body', json.dumps(state))
+        self.assertEqual(self.triages(), [])
+
+    def test_production_participants_history_and_latest_sent_conversation(self):
+        row = self.add(thread=[])
+        history = {'messages': [{'id': 'remote-in', 'internetMessageId': self.message['internetMessageId'],
+                    'conversationId': 'conversation', 'date': self.message['receivedDateTime'],
+                    'direction': 'incoming', 'participants': ['author@example.invalid', 'owner@example.invalid'],
+                    'recipients': ['owner@example.invalid'], 'body_excerpt': 'Please check the lemma.'}],
+                   'latest_sent': {}, 'drafts': []}
+        self.ledger.tasks.update(row['id'], row['revision'], 'held', {**row['data'], 'mailbox_history': history})
+        self.tick()
+        self.assertEqual(len(self.triages()), 1)
+
+    def test_production_latest_sent_only_answers_its_own_conversation(self):
+        row = self.add()
+        sent = {'internetMessageId': '<sent@example.invalid>', 'date': (NOW - timedelta(hours=1)).isoformat(),
+                'conversationId': 'other-conversation', 'to': ['author@example.invalid'], 'cc': []}
+        history = {'messages': [], 'drafts': [], 'latest_sent': {'author@example.invalid': sent}}
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'held', {**row['data'], 'mailbox_history': history})
+        self.tick()
+        self.assertEqual(len(self.triages()), 1)
+        sent['conversationId'] = 'conversation'
+        self.ledger.tasks.update(row['id'], row['revision'], 'held', {**row['data'], 'mailbox_history': history})
+        self.tick(now=NOW + timedelta(days=30))
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 0)
+
+    def test_legacy_daily_task_id_without_day_field_survives_state_loss(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        request = copy.deepcopy(triage['request'])
+        request['inputs'].pop('triage_day')
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=?, request_hash=? WHERE id=?',
+            (json.dumps(request), digest(request), triage['id']))
+        self.finish(self.ledger.tasks.get(triage['id']), [self.action(triage, 'keep')])
+        self.tick()
+        self.ledger.tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (self.holding.KEY,))
+        self.add('another', incoming('another', 'another'))
+        self.tick()
+        self.assertEqual(len(self.triages()), 1)
+
+    def test_clearing_pool_state_cannot_restage_daily_task(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage, 'keep')])
+        self.tick()
+        self.ledger.tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (self.holding.KEY,))
+        self.add('another', incoming('another', 'another'))
+        self.tick()
+        self.assertEqual(len(self.triages()), 1)
+
+    def test_held_parent_authority_survives_research_workflow_change(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        with patch('managed.control.workflow', return_value='f' * 64):
+            self.tick()
+            child = self.ledger.tasks.all()[-1]
+            self.assertEqual(child['kind'], 'reply')
+            automation.parent_gate(child['request'], self.ledger.tasks)
+
+    def test_blocked_restage_records_keep_and_second_day_is_quiet(self):
+        self.add()
+        self.write('refusals', {'refusals': [{'id': 'refusal', 'active': True,
+                    'emails': ['author@example.invalid'], 'name': 'Professor Synthetic', 'scope': 'contact'}]})
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.tick()
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.triages()), 1)
+        decision = self.holding._read(self.ledger.tasks, self.holding.ACTION + self.action(triage)['entry_id'])
+        self.assertEqual(decision['action'], 'keep')
+
+    def test_slice_incomplete_preserves_counts_and_rotation(self):
+        from managed.tick import Tick
+        self.add()
+        self.tick(now=NOW.replace(hour=0))
+        tick = Tick(seconds=60, clock=lambda: 100)
+        tick.bind(self.ledger)
+        tick.current = 'reply-holding'
+        tick.reserve('reply-holding', 0, dedicated=True, hold=False)
+        tick.resume = 'delivery'
+        self.tick()
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 1)
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['phase_incomplete'], 1)
+        self.assertFalse(tick.exhausted)
+        self.assertEqual(tick.resume, 'delivery')
+
+    def test_first_incomplete_inventory_reports_unknown_instead_of_zero(self):
+        from managed.tick import Tick
+        self.add()
+        tick = Tick(seconds=60, clock=lambda: 100)
+        tick.bind(self.ledger)
+        tick.current = 'reply-holding'
+        tick.reserve('reply-holding', 0, dedicated=True, hold=False)
+        self.tick()
+        counts = self.holding.counts(self.ledger.tasks)
+        self.assertEqual(counts['phase_incomplete'], 1)
+        self.assertIsNone(counts['stalled_conversations'])
+
+    def test_pool_is_single_pass_and_2000_tasks_fit_slice(self):
+        base = self.add()
+        self.ledger.tasks.db.execute('DELETE FROM tasks')
+        with self.ledger.tasks.tx():
+            for index in range(2000):
+                req = copy.deepcopy(base['request'])
+                req['id'] = 'scale-' + str(index)
+                message = incoming('scale-' + str(index // 4), 'c-' + str(index // 4))
+                req['inputs'].update(thread_id=message['conversationId'],
+                    latest_inbound_message_id=message['internetMessageId'], thread=[message])
+                self.ledger.tasks.db.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,1,?,?)',
+                    (req['id'], json.dumps(req), digest(req), req['owner'], 'reply', 'held',
+                     json.dumps(base['data']), NOW.timestamp()))
+        start = time.monotonic()
+        with patch.object(self.holding, '_pool', wraps=self.holding._pool) as pool:
+            self.tick()
+            self.assertEqual(pool.call_count, 1)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 500)
+
+    def test_missing_mailbox_account_is_not_human_evidence(self):
+        self.add()
+        self.cfg['mailbox'].pop('account', None)
+        self.tick()
+        self.assertEqual(self.triages(), [])
+
+    def test_add_validates_even_inside_transaction(self):
+        with self.ledger.tasks.tx():
+            with self.assertRaisesRegex(ValueError, 'Pin the workflow source commit'):
+                self.ledger.tasks._add({'schema_version': 1, 'id': 'invalid-request', 'owner': 'contact-a',
+                    'kind': 'reply', 'source_revision': 'bad', 'workflow_hash': 'c'*64, 'inputs': {}})
+
+    def test_newer_sent_clears_owner_escalation(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.tick()
+        child = self.ledger.tasks.all()[-1]
+        self.ledger.tasks.update(child['id'], child['revision'], 'held', {'reason': 'Need access', 'thread_inputs': {'thread': [self.message]}})
+        self.tick()
+        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
+        sent = {**incoming('sent', age=1), 'from': addr('owner@example.invalid')}
+        self.observe([sent])
+        self.tick()
+        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['owner_visible_escalations'], 0)
+
+    def test_sent_before_review_application_clears_its_owner_question(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage, 'ask_owner')])
+        self.observe([{**incoming('sent', age=1), 'from': addr('owner@example.invalid')}])
+        self.tick()
+        self.assertEqual(list(self.ledger.tasks.owner_questions()), [])
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['owner_visible_escalations'], 0)
+
+    def test_sent_closes_only_its_own_question_then_clears_all_questions(self):
+        self.add('a')
+        self.add('b', incoming('b', 'conversation-b'))
+        self.tick()
+        triage, = self.triages()
+        actions = []
+        for index, entry in enumerate(triage['request']['inputs']['holding_entries']):
+            actions.append({'entry_id': entry['entry_id'], 'action': 'ask_owner', 'brief': '请确认。',
+                'question': {'id': 'q-' + str(index), 'question': '是否提供权限？',
+                    'source_quote': 'Please check.', 'evidence_ref': entry['message_id']}})
+        self.finish(triage, actions)
+        self.tick()
+        entries = triage['request']['inputs']['holding_entries']
+        for index, entry in enumerate(entries):
+            sent = {**incoming('sent-' + str(index), entry['conversation'], age=1), 'from': addr('owner@example.invalid')}
+            self.observe([sent])
+            self.tick()
+            row = self.ledger.tasks.get(triage['id'])
+            self.assertEqual(row['data'].get('resolved_holding_questions'), ['q-' + str(i) for i in range(index + 1)])
+            self.assertEqual(len(self.ledger.tasks.owner_questions()), 1 - index)
+            view = automation.work(self.ledger.tasks, self.root, self.cfg)
+            questions = [q for item in view['user_questions'] for q in item['questions']]
+            self.assertEqual([q['id'] for q in questions], ['q-1'] if index == 0 else [])
+        self.assertEqual(row['state'], 'answered-by-mail')
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['owner_visible_escalations'], 0)
+
+    def test_local_reviewer_receives_judgment_rubric(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)], passed=False)
+        review = next(item for item in self.ledger.tasks.reviews() if item['binding']['task_id'] == triage['id'])
+        self.assertEqual(review['holding_triage']['review'], self.holding.REVIEW_INSTRUCTION)
+
+
+
+    def test_answered_triage_revision_and_guard_keep_applying_actions(self):
+        for purpose in ('revision', 'guard-continuation'):
+            with self.subTest(purpose=purpose):
+                message = incoming(purpose, purpose)
+                self.add(purpose, message)
+                self.tick(now=NOW + timedelta(days=len(self.triages())))
+                triage = self.triages()[-1]
+                question = self.action(triage, 'ask_owner')
+                self.finish(triage, [question])
+                self.tick()
+                row = self.ledger.tasks.get(triage['id'])
+                self.ledger.tasks.update(row['id'], row['revision'], 'decision-recorded', {
+                    **row['data'], 'user_decision': {'answers': [{'id': 'access-choice', 'answer': 'Use the input'}]}})
+                automation.reconcile(self.ledger, self.cfg, self.root, revision='b'*40)
+                answered = self.ledger.tasks.all()[-1]
+                continuation = copy.deepcopy(answered['request'])
+                continuation['id'] += '-continued'
+                continuation['inputs']['automation_parent'] = {'task_id': answered['id'],
+                    'result_hash': digest(answered['data'].get('result')), 'purpose': purpose}
+                self.ledger.tasks.add(continuation)
+                self.ledger.tasks.update(answered['id'], answered['revision'], 'revising', {
+                    **answered['data'], 'continuation_id': continuation['id']})
+                child = self.ledger.tasks.get(continuation['id'])
+                self.finish(child, [self.action(child)])
+                self.tick()
+                self.assertEqual(self.ledger.tasks.all()[-1]['kind'], 'reply')
+
+    def test_each_restage_only_inherits_its_own_owner_answer(self):
+        self.add('a')
+        self.add('b', incoming('b', 'conversation-b'), owner='contact-b')
+        self.tick()
+        triage, = self.triages()
+        actions = []
+        for index, entry in enumerate(triage['request']['inputs']['holding_entries']):
+            actions.append({'entry_id': entry['entry_id'], 'action': 'ask_owner', 'brief': '请确认。',
+                'question': {'id': 'q-' + str(index), 'question': '是否提供权限？',
+                    'source_quote': 'Please check the lemma.', 'evidence_ref': entry['message_id']}})
+        self.finish(triage, actions)
+        self.tick()
+        parent = self.ledger.tasks.get(triage['id'])
+        self.ledger.tasks.update(parent['id'], parent['revision'], 'decision-recorded', {
+            **parent['data'], 'user_decision': {'answers': [
+                {'id': 'q-0', 'answer': 'Only for the first conversation'},
+                {'id': 'q-1', 'answer': 'Only for the second conversation'}]}})
+        automation.reconcile(self.ledger, self.cfg, self.root, revision='b'*40)
+        answered = self.ledger.tasks.all()[-1]
+        restages = [{'entry_id': entry['entry_id'], 'action': 'restage',
+            'instructions': 'Use the completed argument.', 'artifacts': entry['artifacts']}
+            for entry in answered['request']['inputs']['holding_entries']]
+        self.finish(answered, restages)
+        self.tick()
+        children = [row for row in self.ledger.tasks.all() if row['request']['inputs'].get('holding_entry_id')]
+        self.assertEqual(len(children), 2)
+        for child in children:
+            index = next(i for i, action in enumerate(actions) if action['entry_id'] == child['request']['inputs']['holding_entry_id'])
+            self.assertEqual(child['request']['inputs']['user_answers'][0]['answers'],
+                [{'id': 'q-' + str(index), 'answer': 'Only for the ' + ('first' if index == 0 else 'second') + ' conversation'}])
+
+    def test_safety_net_obeys_persisted_intake_decisions_and_all_task_coverage(self):
+        messages = [incoming('unregistered', 'unregistered', sender='stranger@example.invalid'),
+                    incoming('attachments', 'attachments'), incoming('no-task', 'no-task'),
+                    incoming('research-covered', 'research-covered'), incoming('auto-reply', 'auto-reply'),
+                    incoming('editorial', 'editorial', sender='support@journal.example.invalid'),
+                    incoming('service', 'service', sender='support@service.example.invalid')]
+        self.cfg['mailbox'].update(editorial_domains=['journal.example.invalid'],
+                                   service_attention_domains=['service.example.invalid'])
+        messages[0]['intake_reason'] = mailbox.UNREGISTERED
+        messages[1]['intake_reason'] = mailbox.UNSUPPORTED_ATTACHMENTS
+        messages[4]['internetMessageHeaders'] = [{'name': 'Auto-Submitted', 'value': 'auto-replied'}]
+        messages[5]['subject'] = 'Confirm authorship for the submission'
+        self.observe(messages)
+        state = self.holding._read(self.ledger.tasks, 'mailbox')
+        state['no_task'] = {'synthetic': {'internetMessageId': messages[2]['internetMessageId']}}
+        self.holding._write(self.ledger.tasks, 'mailbox', state)
+        req = {'schema_version': 1, 'id': 'covering-research', 'kind': 'research', 'owner': 'contact-a',
+            'source_revision': 'b'*40, 'workflow_hash': control.workflow('research'),
+            'inputs': {'thread_ref': {'internetMessageIds': [messages[3]['internetMessageId']]}}}
+        self.ledger.tasks.add(req)
+        self.tick()
+        self.assertEqual(self.triages(), [])
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['uncovered_messages'], 0)
+
+    def test_auto_submitted_on_registered_held_task_stays_excluded(self):
+        message = {**self.message, 'internetMessageHeaders': [{'name': 'Auto-Submitted', 'value': 'auto-replied'}]}
+        self.add(message=message)
+        self.tick()
+        self.assertEqual(self.triages(), [])
+
+    def test_paused_restage_is_recorded_through_second_day(self):
+        record = {'id': 'historical-line', 'stage': 'paused', 'correspondent': {'email': 'author@example.invalid'}}
+        self.write('threads', {'lines': [record]})
+        self.add(thread_record=record)
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.tick()
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.triages()), 1)
+        decision = self.holding._read(self.ledger.tasks, self.holding.ACTION + self.action(triage)['entry_id'])
+        self.assertEqual(decision['action'], 'keep')
+
+    def test_allowed_reply_refusal_restages_and_delivery_removes_invitation(self):
+        self.write('refusals', {'refusals': [{'id': 'refusal', 'active': True,
+            'emails': ['author@example.invalid'], 'name': 'Professor Synthetic',
+            'scope': 'collaboration-invitations', 'allows_replies': True}]})
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.tick()
+        child = self.ledger.tasks.all()[-1]
+        self.assertEqual(child['kind'], 'reply')
+        # Delivery's existing #43 gate strips the introduction permission from
+        # the fresh thread evidence; a proposed invitation is rejected.
+        from managed.delivery import _revision_recipient_preflight, REFUSAL_INVITATION_BLOCKER
+        packet = {'to': ['author@example.invalid'], 'cc': [],
+                  'body': 'The checked argument is attached. Try https://mathesis-omega-research.apps.chrono-ai.fun/ .'}
+        with self.assertRaisesRegex(ValueError, REFUSAL_INVITATION_BLOCKER):
+            _revision_recipient_preflight(packet, self.root, 'reply')
+        packet['body'] = 'The checked argument is attached.'
+        _revision_recipient_preflight(packet, self.root, 'reply')
 
 
 use_example_config()

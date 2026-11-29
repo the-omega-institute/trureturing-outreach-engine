@@ -3710,7 +3710,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                     except Exception as exc:
                         connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
     with phase(ledger,'reply-holding'),finished(tick,'reply-holding'):
-        reply_holding.reconcile(ledger,config,ROOT,revision=revision)
+        reply_holding.isolate(ledger,reply_holding.reconcile,ledger,config,ROOT,revision=revision)
     # Clear a pipeline deferral recorded before reconciliation had its own slice.
     setup_pending=tick.pending.get('setup',[])
     if 'pipeline' in setup_pending:setup_pending.remove('pipeline')

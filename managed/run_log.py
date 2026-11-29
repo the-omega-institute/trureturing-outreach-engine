@@ -73,7 +73,7 @@ def register_secret(value):
 def phase_timing(name, seconds, count):
     emit = OUTPUT.get()
     if emit is not None and name in {
-        'restore', 'ingest', 'oracle-capacity', 'mailbox-intake', 'pipeline',
+        'restore', 'ingest', 'oracle-capacity', 'mailbox-intake', 'reply-holding', 'pipeline',
         'credit-recovery', 'execution-recovery', 'pool-health', 'pool-idle',
         'approved', 'advance', 'firstcontact-history', 'automation', 'delivery',
         'sent-events', 'mathesis', 'mathesis-delivery', 'formalization-requests', 'prior-work-issues',

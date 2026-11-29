@@ -10,12 +10,10 @@ from datetime import datetime, timezone
 import json
 import math
 
-from .mailbox import address, instant, _machine_sender, _message_headers
-from .mailbox_triage import bulk_reason
-from .queue import canonical, digest, require, GateError
-from .tasks import ACTIVE, review_current
+from .mailbox import address, instant, _machine_sender
+from .queue import canonical, digest, require
+from .tasks import ACTIVE
 from .thread_staging import effective_inputs, normalize_message_id
-from .tick import allowed
 
 
 KEY = 'reply_holding'
@@ -53,16 +51,22 @@ REVIEW_INSTRUCTION = (
     'actions; any later letter requires its own independent review and fresh mailbox checks.')
 
 
+def review_context(row):
+    if row['kind'] == 'research' and row['request']['inputs'].get('kind_tag') == 'triage':
+        return {'holding_triage': {'judgment': TRIAGE_INSTRUCTION, 'review': REVIEW_INSTRUCTION}}
+    return {}
+
+
 def settings(config):
     pool = {'stall_hours': 48, 'lookback_days': 21, 'uncovered_hours': 12,
-            'max_tasks_per_tick': 200, 'max_messages': 2000, 'max_entries': 500,
+            'max_entries': 500,
             **config.get('holding_pool', {})}
-    triage = {'enabled': True, 'hour_utc': 1, 'max_items': 15, **config.get('triage', {})}
+    triage = {'enabled': False, 'hour_utc': 1, 'max_items': 15, **config.get('triage', {})}
     for key in ('stall_hours', 'lookback_days', 'uncovered_hours'):
         value = pool[key]
         require(type(value) in (int, float) and math.isfinite(value) and value > 0,
                 'Invalid holding pool age bound')
-    for key, maximum in (('max_tasks_per_tick', 2000), ('max_messages', 10000), ('max_entries', 2000)):
+    for key, maximum in (('max_entries', 2000),):
         require(type(pool[key]) is int and 1 <= pool[key] <= maximum, 'Invalid holding pool work bound')
     require(type(triage['enabled']) is bool, 'Invalid triage enabled flag')
     require(type(triage['hour_utc']) is int and 0 <= triage['hour_utc'] <= 23, 'Invalid triage UTC hour')
@@ -81,15 +85,18 @@ def _write(tasks, key, value):
 
 def counts(tasks):
     state = _read(tasks, KEY, {})
-    return {key: int(state.get('counts', {}).get(key, 0)) for key in (
+    saved = state.get('counts', {})
+    inventory = {'stalled_conversations', 'pool_entries', 'uncovered_messages', 'uncovered_gated_messages'}
+    return {key: (None if key in inventory and saved.get('phase_incomplete') and key not in saved
+                  else int(saved.get(key, 0))) for key in (
         'stalled_conversations', 'pool_entries', 'uncovered_messages', 'uncovered_gated_messages',
-        'triage_tasks_staged', 'escalations_staged', 'owner_visible_escalations')}
+        'triage_tasks_staged', 'escalations_staged', 'owner_visible_escalations', 'phase_incomplete')}
 
 
 def owner_escalations(tasks):
     return [json.loads(row[0])['owner_escalation'] for row in tasks.db.execute(
         "SELECT payload FROM pipeline_state WHERE key LIKE ? AND "
-        "json_type(payload,'$.owner_escalation')='object' ORDER BY key", (ACTION + '%',))]
+        "json_type(payload,'$.owner_escalation')='object' AND coalesce(json_extract(payload,'$.resolved'),0)=0 ORDER BY key", (ACTION + '%',))]
 
 
 def _stamp(message):
@@ -100,171 +107,175 @@ def _stamp(message):
         return None
 
 
-def _merge(state, messages, config, now, *, task_evidence=False):
-    pool, _ = settings(config)
-    account = config.get('mailbox', {}).get('account', '').casefold()
-    cached = state.setdefault('messages', {})
+def isolate(ledger, callback, *args, **kwargs):
+    """Holding maintenance must never interrupt intake, Sent recording or a tick."""
+    try:
+        return callback(*args, **kwargs)
+    except Exception as exc:
+        ledger.connector_errors.append({'connector': 'reply-holding', 'error': type(exc).__name__})
+        return None
+
+
+def _ready(ledger):
+    # This optional dedicated phase must not set Tick.exhausted: rotation owns
+    # that flag and its resume handle. Keep our own explicit incomplete status.
+    tick = getattr(ledger, 'tick', None)
+    return tick is None or tick.clock() < tick.limit()
+
+
+def _sent(state, messages, account, now):
+    latest = state.setdefault('latest_sent', {})
+    if not account:
+        return
     for message in messages:
-        conversation = message.get('conversationId')
-        identity = normalize_message_id(message.get('internetMessageId'))
-        cache_key = identity or ('draft:' + digest([conversation, message['id']])
-                                 if message.get('isDraft') and message.get('id') else None)
-        stamp = _stamp(message)
-        if not conversation or not cache_key or stamp is None or stamp > now.timestamp():
-            continue
-        # Intake history is a safety net, not a second unbounded mailbox archive.
-        if not task_evidence and not message.get('isDraft') and now.timestamp() - stamp > pool['lookback_days'] * 86400:
-            continue
-        value = copy.deepcopy(message)
-        if value.get('direction') == 'outgoing' and not address(value.get('from', {})):
-            value['from'] = {'emailAddress': {'address': account}}
-        if value.get('direction') == 'incoming' and not address(value.get('from', {})):
-            correspondents = [a for a in value.get('addresses', []) if a != account]
-            if len(correspondents) == 1:
-                value['from'] = {'emailAddress': {'address': correspondents[0]}}
-        if identity:
-            value['internetMessageId'] = identity
-        old = cached.get(cache_key, {})
-        cached[cache_key] = {**old, **value, '_task_evidence': task_evidence or old.get('_task_evidence', False)}
-    cached = {key: value for key, value in cached.items() if value.get('_task_evidence') or value.get('isDraft') or
-              now.timestamp() - _stamp(value) <= pool['lookback_days'] * 86400}
-    # Keep at least the latest message per conversation before older context.
-    ordered = sorted(cached, key=lambda key: (_stamp(cached[key]), key), reverse=True)
-    latest, context, seen = [], [], set()
-    for key in ordered:
-        conversation = cached[key]['conversationId']
-        (context if conversation in seen else latest).append(key)
-        seen.add(conversation)
-    state['messages'] = {key: cached[key] for key in (latest + context)[:pool['max_messages']]}
+        conversation, stamp = message.get('conversationId'), _stamp(message)
+        if (conversation and stamp is not None and stamp <= now.timestamp() and not message.get('isDraft') and
+                (message.get('direction') == 'outgoing' or address(message.get('from', {})) == account)):
+            latest[conversation] = max(latest.get(conversation, 0), stamp)
 
 
 def observe(ledger, messages, config, *, now=None, complete_thread=False):
-    """Reuse a successful intake listing/readback; never call a mailbox adapter."""
-    now = now or datetime.now(timezone.utc)
+    """Retain only a monotone conversation -> Sent time watermark, without bodies."""
     state = _read(ledger.tasks, KEY, {})
-    if complete_thread:
-        conversations = {message.get('conversationId') for message in messages} - {None}
-        state['messages'] = {key: message for key, message in state.get('messages', {}).items()
-                             if not message.get('isDraft') or message.get('conversationId') not in conversations}
-    _merge(state, messages, config, now)
+    _sent(state, [*state.pop('messages', {}).values(), *messages],
+          config.get('mailbox', {}).get('account', '').casefold(),
+          now or datetime.now(timezone.utc))
+    # Migrate the former message archive on the first observation or reconcile.
+    state.pop('scan_cursor', None)
+    state['pool'] = [{key: entry.get(key) for key in ('entry_id', 'message_id', 'conversation', 'task_id')}
+                     for entry in state.get('pool', [])]
     _write(ledger.tasks, KEY, state)
 
 
-def _scan(ledger, state, config, now):
-    limit = settings(config)[0]['max_tasks_per_tick']
-    cursor = state.get('scan_cursor', 0)
-    selected = list(ledger.tasks.db.execute(
-        "SELECT rowid,id FROM tasks WHERE kind='reply' AND rowid>? ORDER BY rowid LIMIT ?", (cursor, limit)))
-    if not selected and cursor:
-        selected = list(ledger.tasks.db.execute(
-            "SELECT rowid,id FROM tasks WHERE kind='reply' ORDER BY rowid LIMIT ?", (limit,)))
-    for seq, task_id in selected:
-        if not allowed(ledger, 'reply-holding', 'scan-' + task_id):
-            break
-        row = ledger.tasks.get(task_id)
-        inputs = effective_inputs(row)
-        history = row['data'].get('mailbox_history') or {}
-        messages = [*inputs.get('thread', []), *history.get('messages', []),
-                    *history.get('latest_sent', {}).values()]
-        observation = inputs.get('mailbox_observation') or {}
-        if observation.get('at') and inputs.get('thread_id'):
-            messages.append({'conversationId': inputs['thread_id'],
-                             'internetMessageId': inputs.get('latest_inbound_message_id'),
-                             'receivedDateTime': observation['at'],
-                             'from': {'emailAddress': {'address': observation.get('email', '')}}})
-        receipt = row['data'].get('sent_receipt') or {}
-        if receipt.get('at') and inputs.get('thread_id'):
-            at = receipt['at']
-            if type(at) in (int, float):
-                at = datetime.fromtimestamp(at, timezone.utc).isoformat()
-            messages.append({'conversationId': inputs['thread_id'],
-                             'internetMessageId': receipt.get('internetMessageId'), 'sentDateTime': at,
-                             'from': {'emailAddress': {'address': config.get('mailbox', {}).get('account', '')}}})
-        _merge(state, messages, config, now, task_evidence=True)
-        state['scan_cursor'] = seq
+def _index(ledger, state, config, now):
+    """One projection over every task: all kinds cover, replies own conversations.
+
+    Large results and resolved threads stay in SQLite until the latest terminal
+    reply of a conversation is actually needed. No per-message task-table scan.
+    """
+    latest, busy, covered, inflight_messages = {}, {}, {}, set()
+    account = config.get('mailbox', {}).get('account', '').casefold()
+    for row in ledger.tasks.db.execute("""
+        SELECT id,kind,state,
+          json_extract(request,'$.inputs.thread_id','$.inputs.latest_inbound_message_id',
+                               '$.inputs.thread_ref.internetMessageIds') AS refs,
+          json_extract(data,'$.thread_inputs.thread_id','$.thread_inputs.latest_inbound_message_id',
+                            '$.result.packet.thread_id','$.result.packet.latest_inbound_message_id',
+                            '$.sent_receipt','$.mailbox_history.latest_sent') AS evidence
+        FROM tasks ORDER BY rowid
+    """):
+        if not _ready(ledger):
+            return None
+        conversation, identity, ids = json.loads(row['refs'])
+        resolved_conversation, resolved_identity, packet_conversation, packet_identity, receipt, sent = json.loads(row['evidence'])
+        for value in [identity, resolved_identity, packet_identity, *(ids or [])]:
+            if value := normalize_message_id(value):
+                covered[value] = row['id']
+                if row['kind'] == 'reply' and row['state'] in IN_FLIGHT:
+                    inflight_messages.add(value)
+        if row['kind'] != 'reply':
+            continue
+        conversations = {conversation, resolved_conversation, packet_conversation} - {None, ''}
+        for conversation in conversations:
+            latest[conversation] = {'id': row['id'], 'state': row['state']}
+            if row['state'] in IN_FLIGHT:
+                busy[conversation] = row['id']
+            if receipt and receipt.get('at'):
+                at = receipt['at']
+                if type(at) in (int, float):
+                    at = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                _sent(state, [{'conversationId': conversation, 'date': at, 'direction': 'outgoing'}], account, now)
+        _sent(state, [dict(message, direction='outgoing') for message in (sent or {}).values()], account, now)
+    return {'latest': latest, 'busy': busy, 'covered': covered, 'inflight_messages': inflight_messages}
 
 
-def _human(message, account):
+def _human(message, account, triage):
+    from .mailbox import inbound_excluded, _delivery_failure
     sender = address(message.get('from', {}))
-    return bool(sender and sender != account and not message.get('isDraft') and
-                not _machine_sender(sender) and not bulk_reason(sender, _message_headers(message)))
+    return bool(account and sender and sender != account and not message.get('isDraft') and
+                not _machine_sender(sender) and not _delivery_failure(message) and not inbound_excluded(message, triage, editorial=True))
 
 
-def _matching(tasks, conversation, identity):
-    # Include every task state: no-reply and failed still reference their inbound.
-    marks = ','.join('?' for _ in IN_FLIGHT)
-    return list(tasks.db.execute(f"""
-        SELECT id,state,MAX(state IN ({marks})) OVER () AS busy FROM tasks WHERE kind='reply' AND (
-          json_extract(request,'$.inputs.thread_id')=? OR
-          json_extract(data,'$.thread_inputs.thread_id')=? OR
-          json_extract(data,'$.result.packet.thread_id')=? OR
-          trim(json_extract(request,'$.inputs.latest_inbound_message_id'),'<> ')=? OR
-          trim(json_extract(data,'$.thread_inputs.latest_inbound_message_id'),'<> ')=? OR
-          EXISTS(SELECT 1 FROM json_each(request,'$.inputs.thread_ref.internetMessageIds') WHERE trim(value,'<> ')=?))
-        ORDER BY rowid DESC LIMIT 1
-    """, (*sorted(IN_FLIGHT), conversation, conversation, conversation, *([identity.strip('<> ')] * 3))))
+def _history_message(message, account):
+    """resolve_reply writes participants, recipients and direction, not from."""
+    value = dict(message)
+    if not address(value.get('from', {})):
+        others = set(value.get('participants', [])) - {account, *value.get('recipients', [])}
+        sender = account if value.get('direction') == 'outgoing' else next(iter(others)) if len(others) == 1 else ''
+        value['from'] = {'emailAddress': {'address': sender}}
+    if not value.get('receivedDateTime'):
+        value['receivedDateTime'] = value.get('date')
+    value.setdefault('toRecipients', [{'emailAddress': {'address': a}} for a in value.get('recipients', [])])
+    return value
 
 
-def _covered(tasks, identity):
-    return tasks.db.execute("""
-        SELECT 1 FROM tasks WHERE kind='reply' AND (
-          trim(json_extract(request,'$.inputs.latest_inbound_message_id'),'<> ')=? OR
-          trim(json_extract(data,'$.thread_inputs.latest_inbound_message_id'),'<> ')=? OR
-          trim(json_extract(data,'$.result.packet.latest_inbound_message_id'),'<> ')=? OR
-          EXISTS(SELECT 1 FROM json_each(request,'$.inputs.thread_ref.internetMessageIds') WHERE trim(value,'<> ')=?)) LIMIT 1
-    """, (identity.strip('<> '),) * 4).fetchone() is not None
-
-
-def _boundaries(root, row, thread, tasks):
-    """Use the same owner and conversation gates as inbound staging."""
-    from .automation import owner_gate, owner_participant_gate
-    from .draft_status import PLACEHOLDER
-    from .thread_staging import gate
+def _boundary_view(root, tasks, triage):
+    """Snapshot registry/owner gates once for this serialized phase."""
+    from pathlib import Path
     from .draft_status import inventory
-    from .registry import people
+    from .registry import name_key
+    path = Path(root) / 'tables/decisions.json'
+    names = {name.casefold() for name in json.loads(path.read_text()).get('owner_controlled_threads', [])} if path.exists() else set()
+    controlled_addresses, controlled_owners = set(), set()
+    for person in triage.persons:
+        if person['name'].casefold() in names or any(
+                r.get('owner_controlled') or r.get('hub', {}).get('owner_controlled') for r in person['records']):
+            controlled_addresses.update(person['emails'])
+            controlled_owners.update({person['id'], *(r['id'] for r in person['records'])})
+    refused = {email for refusal in triage.refusals for email in refusal['emails']}
+    for person in triage.persons:
+        if refused.intersection(person['emails']):
+            refused.update(person['emails'])
+    path = Path(root) / 'tables/threads.json'
+    records = {record['id']: record for record in json.loads(path.read_text())['lines']} if path.exists() else {}
+    return {'controlled_addresses': controlled_addresses, 'controlled_owners': controlled_owners,
+            'refused': refused, 'refused_names': {name_key(r['name']) for r in triage.refusals},
+            'records': records, 'drafts': list(inventory(tasks).values())}
+
+
+def _boundaries(row, thread, view):
+    """Evaluate the existing staging boundaries against one private snapshot."""
+    from .draft_status import PLACEHOLDER
     from .firstcontact_history import _body_text
-    participants = {address(value) for message in thread for value in
+    from .registry import name_key
+    inputs = effective_inputs(row) if row else {}
+    context = inputs.get('prior_context', [])
+    threads = [thread]
+    if isinstance(context, list):
+        threads += [c['thread'] for c in context if isinstance(c, dict) and 'thread' in c]
+        threads.append([c for c in context if isinstance(c, dict) and 'thread' not in c])
+    participants = {address(value) for messages in threads for message in messages for value in
                     [message.get('from', {}), *message.get('toRecipients', []), *message.get('ccRecipients', [])]} - {''}
-    request = row['request'] if row else {'owner': 'holding-pool', 'inputs': {}}
-    owners = {request['owner'], *request['inputs'].get('owner_ids', [])}
-    # Intake enforces these record flags even when decisions.json is absent.
-    for person in people(root):
-        if (participants.intersection(person['emails']) or
-                owners.intersection({person['id'], *(record['id'] for record in person['records'])})):
-            if any(record.get('owner_controlled') or record.get('hub', {}).get('owner_controlled')
-                   for record in person['records']):
-                return 'excluded', 'Owner-controlled conversation'
-    try:
-        owner_gate(request, root)
-        owner_participant_gate(participants, root)
-    except GateError as exc:
-        return 'excluded', str(exc)
+    owners = {(row or {}).get('owner'), *inputs.get('owner_ids', [])}
+    if participants.intersection(view['controlled_addresses']) or owners.intersection(view['controlled_owners']):
+        return 'excluded', 'Owner-controlled conversation'
     conversations = {message.get('conversationId') for message in thread} - {None}
     if any(message.get('isDraft') and PLACEHOLDER.search(_body_text(
-            message.get('body', {}).get('content') or message.get('bodyPreview') or '',
+            message.get('body', {}).get('content') or message.get('bodyPreview') or message.get('body_excerpt') or '',
             message.get('body', {}).get('contentType', '').casefold() == 'html')) for message in thread):
         return 'excluded', 'Owner placeholder draft'
     if any(value.get('has_placeholder') and value.get('draft_status') == 'present' and
-           value.get('draft_conversation') in conversations for value in inventory(tasks).values()):
+           value.get('draft_conversation') in conversations for value in view['drafts']):
         return 'excluded', 'Owner placeholder draft'
-    if row:
-        data = row['data']
-        drafts = (data.get('mailbox_history') or {}).get('drafts', [])
-        if (data.get('has_placeholder') or data.get('draft_observation', {}).get('has_placeholder') or
-                any(PLACEHOLDER.search(draft.get('body_excerpt') or '') for draft in drafts)):
-            return 'excluded', 'Owner placeholder draft'
-    snapshot = {**(effective_inputs(row) if row else {}), 'thread': thread}
-    try:
-        gate(request, root, resolved=snapshot)
-    except GateError as exc:
-        if str(exc).startswith('Owner-controlled'):
-            return 'excluded', str(exc)
-        return 'gated', str(exc)
-    record = snapshot.get('thread_record')
+    data = (row or {}).get('data', {})
+    if (data.get('has_placeholder') or data.get('draft_observation', {}).get('has_placeholder') or
+            any(PLACEHOLDER.search(draft.get('body_excerpt') or '') for draft in (data.get('mailbox_history') or {}).get('drafts', []))):
+        return 'excluded', 'Owner placeholder draft'
+    if participants.intersection(view['refused']):
+        return 'gated', 'Current conversation has an active table-3 refusal'
+    record = inputs.get('thread_record')
     if record:
-        from .thread_staging import thread_record
-        if any(item.get('stage', '').casefold() == 'paused' for item in (record, thread_record(root, record['id']))):
-            return 'gated', 'Historical thread is paused'
+        require(record['id'] in view['records'], 'Unknown historical thread')
+        for item in (record, view['records'][record['id']]):
+            stage = item.get('stage', '').casefold()
+            if stage in {'closed', 'declined', 'stopped', 'cancelled', 'paused'}:
+                return 'gated', 'Historical thread is ' + stage
+            for person in [item.get('correspondent', {}), *item.get('co_correspondents', [])]:
+                if person.get('email') and (person['email'].strip().casefold() in view['refused'] or
+                        name_key(person.get('name', '')) in view['refused_names']):
+                    return 'gated', 'Historical thread blocked by active table-3 refusal'
+            if set(item.get('mail_match', {}).get('emails', [])).intersection(view['refused']):
+                return 'gated', 'Historical thread blocked by active table-3 refusal'
     return 'open', ''
 
 
@@ -281,111 +292,156 @@ def _continuation(tasks, task_id):
     return None
 
 
-def _pool(ledger, state, config, root, now, *, answer_parent=None):
+def _close_question(tasks, decision):
+    """Close only this conversation's owner question, preserving result binding."""
+    if decision.get('action') != 'ask_owner' or not decision.get('question_id'):
+        return
+    row = tasks.get(decision['triage_task_id'])
+    if row['state'] != 'awaiting-user':
+        return
+    closed = sorted({*row['data'].get('resolved_holding_questions', []), decision['question_id']})
+    questions = row['data']['result']['routing']['questions']
+    all_closed = all(question['id'] in closed for question in questions)
+    data = {**row['data'], 'resolved_holding_questions': closed}
+    if all_closed:
+        data['user_question_closed'] = {'reason': 'answered-by-mail',
+            'evidence': {'source': 'holding-sent-watermark', 'conversation_id': decision['conversation']}}
+    tasks.update(row['id'], row['revision'], 'answered-by-mail' if all_closed else row['state'], data)
+
+
+def _pool(ledger, state, config, root, now):
+    from .mailbox_triage import Triage
+    from .mailbox import (UNREGISTERED, UNSUPPORTED_ATTACHMENTS, UNRESOLVABLE_INBOUND,
+                          _has_registry_history)
     pool, _ = settings(config)
     tasks = ledger.tasks
     account = config.get('mailbox', {}).get('account', '').casefold()
+    # Recover old cached Sent observations once, then discard the archive.
+    _sent(state, state.pop('messages', {}).values(), account, now)
+    state.pop('scan_cursor', None)
+    state['pool'] = [{key: entry.get(key) for key in ('entry_id', 'message_id', 'conversation', 'task_id')}
+                     for entry in state.get('pool', [])]
+    index = _index(ledger, state, config, now)
+    if index is None:
+        return None
+    mailbox = _read(tasks, 'mailbox', {})
+    triage = Triage(root, config, (), account)
+    boundaries = _boundary_view(root, tasks, triage)
     conversations = {}
-    for message in state.get('messages', {}).values():
-        conversations.setdefault(message['conversationId'], []).append(message)
+    no_task = {normalize_message_id(item.get('internetMessageId')) for item in mailbox.get('no_task', {}).values()}
+    for message in mailbox.get('unmapped', []):
+        conversation = message.get('conversationId')
+        if conversation:
+            conversations.setdefault(conversation, []).append(message)
+    # SQL selects terminal reply tasks; each is judged from its own effective
+    # thread inputs, never from another task's merged conversation snapshot.
+    candidates = {row['id'] for row in tasks.db.execute(
+        "SELECT id FROM tasks WHERE kind='reply' AND state IN ('held','failed','no-reply')")}
+    for conversation, reference in index['latest'].items():
+        if reference['id'] in candidates:
+            conversations.setdefault(conversation, [])
+    decisions = {key[len(ACTION):]: json.loads(payload) for key, payload in tasks.db.execute(
+        'SELECT key,payload FROM pipeline_state WHERE key LIKE ?', (ACTION + '%',))}
     entries, stalled, uncovered, gated = [], 0, 0, 0
-    complete = True
-    for conversation, thread in conversations.items():
-        if not allowed(ledger, 'reply-holding', digest(conversation)):
-            complete = False
-            break
-        inbound = [message for message in thread if _human(message, account)]
+    for conversation, observed in conversations.items():
+        if not _ready(ledger):
+            return None
+        if conversation in index['busy']:
+            continue
+        reference = index['latest'].get(conversation)
+        row = tasks.get(reference['id']) if reference and reference['id'] in candidates else None
+        inputs = effective_inputs(row) if row else {}
+        history = (row or {}).get('data', {}).get('mailbox_history') or {}
+        thread = [*[_history_message(m, account) for m in history.get('messages', [])
+                    if m.get('conversationId') == conversation], *inputs.get('thread', []), *observed]
+        combined = {}
+        for message in thread:
+            key = normalize_message_id(message.get('internetMessageId')) or message.get('id')
+            if key and message.get('conversationId') == conversation and _stamp(message) is not None:
+                combined[key] = {**combined.get(key, {}), **message}
+        thread = list(combined.values())
+        _sent(state, thread, account, now)
+        inbound = [message for message in thread if _human(message, account, triage) and
+                   normalize_message_id(message.get('internetMessageId')) and _stamp(message) <= now.timestamp()]
         if not inbound:
             continue
-        latest = max(inbound, key=lambda message: (_stamp(message), message['internetMessageId']))
-        identity = latest['internetMessageId']
-        matching = _matching(tasks, conversation, identity)
-        row = tasks.get(matching[0]['id']) if matching else None
-        if row:
-            # The rotating history scan must not delay fresh participant/answer checks.
-            combined = {normalize_message_id(message.get('internetMessageId')) or message.get('id'): message for message in thread}
-            for message in effective_inputs(row).get('thread', []):
-                identity_key = normalize_message_id(message.get('internetMessageId'))
-                if (message.get('conversationId') == conversation and _stamp(message) is not None and
-                        (identity_key or message.get('isDraft'))):
-                    combined[identity_key or message.get('id')] = message
-            thread = list(combined.values())
-            inbound = [message for message in thread if _human(message, account)]
-            if not inbound:
-                continue
-            latest = max(inbound, key=lambda message: (_stamp(message), message['internetMessageId']))
-            if latest['internetMessageId'] != identity:
-                identity = normalize_message_id(latest['internetMessageId'])
-                matching = _matching(tasks, conversation, identity)
-                row = tasks.get(matching[0]['id']) if matching else None
-        age = (now.timestamp() - _stamp(latest)) / 3600
-        sent = [_stamp(message) for message in thread if not message.get('isDraft') and
-                (address(message.get('from', {})) == account or message.get('direction') == 'outgoing')]
-        if sent and max(sent) >= _stamp(latest):
+        latest = max(inbound, key=lambda m: (_stamp(m), m['internetMessageId']))
+        identity = normalize_message_id(latest['internetMessageId'])
+        if identity in no_task or identity in index['inflight_messages']:
             continue
-        boundary, gate = _boundaries(root, row, thread, tasks)
-        covered = _covered(tasks, identity)
-        safety_net = not covered and pool['uncovered_hours'] <= age <= pool['lookback_days'] * 24
-        for message in inbound:
+        age = (now.timestamp() - _stamp(latest)) / 3600
+        if state.get('latest_sent', {}).get(conversation, 0) >= _stamp(latest):
+            continue
+        boundary, gate = _boundaries(row, thread, boundaries)
+        def eligible(message):
+            mid = normalize_message_id(message.get('internetMessageId'))
+            reason = message.get('intake_reason')
+            if (mid in index['covered'] or mid in no_task or reason in
+                    {UNREGISTERED, UNSUPPORTED_ATTACHMENTS, *UNRESOLVABLE_INBOUND} or message.get('attachment_issues')):
+                return False
+            # Intake retained these rows before establishing a registered Sent
+            # relationship. Classification alone cannot grant that authority.
+            person = triage.by_address.get(address(message.get('from', {})))
+            linked = (message.get('category') == 'linked-reply' and
+                      message.get('category_reason') == 'Linked to our Sent message' and
+                      message.get('contact_id') in triage.by_id)
+            if not linked and not (person and (_has_registry_history(person) or conversation in state.get('latest_sent', {}))):
+                return False
             message_age = (now.timestamp() - _stamp(message)) / 3600
-            if (pool['uncovered_hours'] <= message_age <= pool['lookback_days'] * 24 and
-                    not _covered(tasks, message['internetMessageId'])):
-                if boundary != 'open':
-                    gated += 1
-                else:
-                    uncovered += 1
-        if boundary == 'excluded':
+            return pool['uncovered_hours'] <= message_age <= min(pool['lookback_days'] * 24, 14 * 24)
+        for message in inbound:
+            if eligible(message):
+                if boundary == 'open': uncovered += 1
+                else: gated += 1
+        if boundary == 'excluded' or conversation in index['busy']:
             continue
         result = (row or {}).get('data', {}).get('result') or {}
-        previous_id = normalize_message_id(effective_inputs(row).get('latest_inbound_message_id')) if row else None
+        previous_id = normalize_message_id(inputs.get('latest_inbound_message_id'))
         recovering = (row or {}).get('data', {}).get('recovery', {}).get('status') in {
             'retry-scheduled', 'retrying', 'lookup-pending'}
-        same_no_reply = result.get('outcome') == 'no-reply' and previous_id == identity
-        terminal = row and not recovering and not same_no_reply and (row['state'] in {'held', 'failed'} or
-                           (row['state'] == 'no-reply' and previous_id != identity))
-        is_stalled = bool(age >= pool['stall_hours'] and terminal)
-        if matching and matching[0]['busy']:
+        terminal = row and not recovering and not (result.get('outcome') == 'no-reply' and previous_id == identity)
+        is_stalled = bool(terminal and age >= pool['stall_hours'])
+        if is_stalled: stalled += 1
+        if not is_stalled and not (eligible(latest) and boundary == 'open'):
             continue
-        if is_stalled:
-            stalled += 1
-        if not is_stalled and not (safety_net and boundary == 'open'):
+        key = digest(identity)
+        decision = decisions.get(key, {})
+        if decision.get('action') == 'restage' and not decision.get('owner_escalation'):
+            child = _continuation(tasks, decision['task_id'])
+            if child and child['state'] in {'held', 'failed'}:
+                reason = child['data'].get('reason') or (child['data'].get('result') or {}).get('report') or 'Recovery exhausted'
+                decision['owner_escalation'] = {'task_id': child['id'], 'age_hours': round(age, 2),
+                    'reason': reason, 'since': now.isoformat(), 'entry_id': key}
+                _write(tasks, ACTION + key, decision)
+        if decision and decision.get('action') != 'ask_owner':
             continue
-        entry_id = digest(identity)
-        decision = _read(tasks, ACTION + entry_id, {})
-        answered_question = (decision.get('action') == 'ask_owner' and answer_parent is not None and
-                             decision.get('triage_task_id') == answer_parent)
-        if decision and not answered_question:
-            if decision['action'] == 'restage' and not decision.get('owner_escalation'):
-                child = _continuation(tasks, decision['task_id'])
-                if child and child['state'] in {'held', 'failed'}:
-                    reason = child['data'].get('reason') or (child['data'].get('result') or {}).get('report') or 'Recovery exhausted'
-                    decision['owner_escalation'] = {'task_id': child['id'], 'age_hours': round(age, 2),
-                        'reason': reason, 'since': now.isoformat(), 'entry_id': entry_id}
-                    _write(tasks, ACTION + entry_id, decision)
-            continue
-        inputs = effective_inputs(row) if row else {}
         if row and row['data'].get('carried_user_answers'):
             inputs['user_answers'] = [*inputs.get('user_answers', []), *row['data']['carried_user_answers']]
-        source_inputs = {key: inputs[key] for key in (
-            'owner_ids', 'user_decision_ever', 'user_answers', 'user_decisions', 'thread_record',
-            'prior_context', 'mailbox_observation', 'thread_id', 'latest_inbound_message_id',
-            'checkpoint_artifacts') if key in inputs}
-        entry = {'entry_id': entry_id, 'message_id': identity, 'conversation': conversation,
-                 'task_id': row['id'] if row else None, 'owner': row['owner'] if row else None,
-                 'age_hours': round(age, 2), 'received_at': latest.get('receivedDateTime') or latest.get('date'),
-                 'hold_reason': (row or {}).get('data', {}).get('reason') or result.get('report') or 'Uncovered incoming message',
-                 'gate': gate, 'artifacts': result.get('artifacts', []), 'previous_result': result or None,
-                 'thread': thread, 'mailbox_history': (row or {}).get('data', {}).get('mailbox_history'),
-                 'source_inputs': source_inputs, 'source_hash': digest(result)}
+        source = {k: inputs[k] for k in ('owner_ids', 'user_decision_ever', 'user_answers', 'user_decisions',
+            'thread_record', 'prior_context', 'mailbox_observation', 'thread_id', 'latest_inbound_message_id',
+            'checkpoint_artifacts') if k in inputs}
+        artifacts = list(result.get('artifacts', []))
         for artifact in inputs.get('checkpoint_artifacts', []):
-            if artifact not in entry['artifacts']:
-                entry['artifacts'] = [*entry['artifacts'], artifact]
-        entries.append(entry)
+            if artifact not in artifacts: artifacts.append(artifact)
+        entries.append({'entry_id': key, 'message_id': identity, 'conversation': conversation,
+            'task_id': row['id'] if row else None, 'owner': row['owner'] if row else None,
+            'age_hours': round(age, 2), 'received_at': latest.get('receivedDateTime') or latest.get('date'),
+            'hold_reason': (row or {}).get('data', {}).get('reason') or result.get('report') or 'Uncovered incoming message',
+            'gate': gate, 'artifacts': artifacts, 'previous_result': result or None,
+            'thread': thread, 'mailbox_history': history or None, 'source_inputs': source,
+            'source_hash': digest(result), 'decision': decision})
+    # A newer Sent retires questions and repeat-hold escalations permanently.
+    for key, decision in decisions.items():
+        sent = state.get('latest_sent', {}).get(decision.get('conversation'), 0)
+        if sent > decision.get('inbound_at', float('inf')) and not decision.get('resolved'):
+            _close_question(tasks, decision)
+            decision['resolved'] = True
+            decision.pop('owner_escalation', None)
+            _write(tasks, ACTION + key, decision)
     entries.sort(key=lambda entry: (-entry['age_hours'], entry['entry_id']))
-    state['pool'] = entries[:pool['max_entries']]
-    state['counts'] = {**counts(tasks), 'stalled_conversations': stalled, 'pool_entries': len(state['pool']),
-                       'uncovered_messages': uncovered, 'uncovered_gated_messages': gated}
-    return complete
+    state['counts'] = {**counts(tasks), 'stalled_conversations': stalled,
+                      'uncovered_messages': uncovered, 'uncovered_gated_messages': gated, 'phase_incomplete': 0}
+    return entries
 
 
 def validate_actions(result, row):
@@ -421,11 +477,10 @@ def validate_actions(result, row):
 
 
 def parent_gate(request, parent):
-    from .control import workflow
     require(request['kind'] == 'reply' and parent['kind'] == 'research' and
             parent['request']['inputs'].get('kind_tag') == 'triage' and
-            parent['data'].get('triage_applied') is True and review_current(parent, workflow('research')),
-            'Holding continuation needs the exact current triage PASS')
+            parent['data'].get('triage_applied') is True and _passed(parent),
+            'Holding continuation needs the exact triage PASS')
     inputs = request['inputs']
     key = inputs.get('holding_entry_id')
     action = next((action for action in parent['data']['result']['triage_actions']
@@ -437,75 +492,121 @@ def parent_gate(request, parent):
             'Holding continuation must preserve its reviewed action and source')
 
 
-def _apply(ledger, state, config, root, revision, now):
-    from .control import workflow
+def _passed(row):
+    review = row['data'].get('review') or {}
+    binding = review.get('binding') or {}
+    return (review.get('verdict') == 'PASS' and binding.get('task_id') == row['id'] and
+            binding.get('result_hash') == digest(row['data'].get('result')))
+
+
+def _answer_parent(row, tasks):
+    seen = set()
+    while row['id'] not in seen:
+        seen.add(row['id'])
+        link = row['request']['inputs'].get('automation_parent') or {}
+        if link.get('purpose') == 'user-answer':
+            return link['task_id']
+        if link.get('purpose') not in {'revision', 'guard-continuation'}:
+            return None
+        row = tasks.get(link['task_id'])
+    return None
+
+
+def _own_answers(answers, question_id):
+    selected = []
+    for answer in answers:
+        values = answer.get('answers')
+        if isinstance(values, list):
+            values = [item for item in values if item.get('id') == question_id]
+        elif isinstance(values, dict):
+            values = {key: value for key, value in values.items() if key == question_id}
+        else:
+            continue
+        if values:
+            selected.append({**answer, 'answers': values})
+    return selected
+
+
+def _apply(ledger, entries, config, root, revision, now):
     from .pipeline import request
-    from .thread_staging import build_inbound_request, require_uncovered_inbound
+    from .thread_staging import build_inbound_request
     from .automation import parent_gate
     from .registry import people
     tasks = ledger.tasks
+    current = {entry['entry_id']: entry for entry in entries}
     selected = list(tasks.db.execute("""
         SELECT id FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
           AND json_extract(data,'$.triage_applied') IS NULL
-          AND state IN ('approved','awaiting-user','handoff-ready','verified') ORDER BY rowid LIMIT ?
-    """, (settings(config)[0]['max_tasks_per_tick'],)))
+          AND state IN ('approved','awaiting-user','handoff-ready','verified') ORDER BY rowid
+    """))
+    registered = {person['id'] for person in people(root)}
     for task_id, in selected:
-        if not allowed(ledger, 'reply-holding', task_id):
-            break
+        if not _ready(ledger): return False
         row = tasks.get(task_id)
-        if not review_current(row, workflow('research')):
-            continue
+        if not _passed(row): continue
         result = row['data']['result']
         validate_actions(result, row)
         parent_gate(row['request'], tasks)
-        parent = row['request']['inputs'].get('automation_parent') or {}
-        answer_parent = parent.get('task_id') if parent.get('purpose') == 'user-answer' else None
-        # Rebuild boundaries and current inbound identities immediately before effects.
-        if not _pool(ledger, state, config, root, now, answer_parent=answer_parent):
-            break
-        current = {entry['entry_id']: entry for entry in state['pool']}
-        entries = {entry['entry_id']: entry for entry in row['request']['inputs']['holding_entries']}
+        answer_parent = _answer_parent(row, tasks)
+        frozen = {entry['entry_id']: entry for entry in row['request']['inputs']['holding_entries']}
+        closed = set(row['data'].get('resolved_holding_questions', []))
         with tasks.tx():
             for action in result['triage_actions']:
                 key = action['entry_id']
                 entry = current.get(key)
-                frozen = entries[key]
-                if not entry or entry['task_id'] != frozen['task_id'] or entry['source_hash'] != frozen['source_hash']:
+                if not entry or entry['task_id'] != frozen[key]['task_id'] or entry['source_hash'] != frozen[key]['source_hash']:
+                    if action['action'] == 'ask_owner': closed.add(action['question']['id'])
+                    continue
+                previous = entry['decision']
+                if previous and not (previous.get('action') == 'ask_owner' and previous.get('triage_task_id') == answer_parent):
+                    if action['action'] == 'ask_owner': closed.add(action['question']['id'])
                     continue
                 verdict = action['action']
                 decision = {'action': verdict, 'triage_task_id': row['id'], 'task_id': entry['task_id'],
+                            'conversation': entry['conversation'], 'inbound_at': instant(entry['received_at']).timestamp(),
                             'reason': action.get('reason') or action.get('brief') or action.get('instructions')}
                 if verdict == 'restage':
                     if entry['gate'] or not config.get('kinds', {}).get('reply'):
-                        continue
-                    instructions = (f'The correspondent has waited {entry["age_hours"] / 24:.1f} days. '
-                                    + INSTRUCTION + '\nReviewed triage instructions: ' + action['instructions'])
-                    source = entry['source_inputs']
-                    registered = {person['id'] for person in people(root)}
-                    owner = entry['owner'] if entry['owner'] in registered else next(
-                        (owner for owner in source.get('owner_ids', []) if owner in registered), None)
-                    value = build_inbound_request(entry['message_id'], owner, instructions, root, revision)
-                    inputs = value['inputs']
-                    inputs.update(thread_id=entry['conversation'], holding_entry_id=key,
-                                  previous_result=entry['previous_result'], checkpoint_artifacts=action['artifacts'],
-                                  automation_parent={'task_id': row['id'], 'result_hash': digest(result),
-                                                     'purpose': 'holding-restage'},
-                                  user_decision_ever=bool(source.get('user_decision_ever')),
-                                  user_answers=[*source.get('user_answers', []),
-                                                *row['request']['inputs'].get('user_answers', [])])
-                    for field in ('thread_record', 'prior_context', 'user_decisions'):
-                        if field in source:
-                            inputs[field] = copy.deepcopy(source[field])
-                    # A stable per-message identity survives repins, retries and daily task changes.
-                    value = request('reply', {'holding_message': key}, value['owner'], inputs, revision)
-                    require_uncovered_inbound(value, tasks)
-                    tasks._add(value)
-                    decision['task_id'] = value['id']
+                        decision.update(action='keep', reason=entry['gate'] or 'Reply kind is disabled')
+                    else:
+                        instructions = (f'The correspondent has waited {entry["age_hours"] / 24:.1f} days. '
+                                        + INSTRUCTION + '\nReviewed triage instructions: ' + action['instructions'])
+                        source = entry['source_inputs']
+                        owner = entry['owner'] if entry['owner'] in registered else next(
+                            (owner for owner in source.get('owner_ids', []) if owner in registered), None)
+                        value = build_inbound_request(entry['message_id'], owner, instructions, root, revision)
+                        inputs = value['inputs']
+                        inputs.update(thread_id=entry['conversation'], holding_entry_id=key,
+                                      previous_result=entry['previous_result'], checkpoint_artifacts=action['artifacts'],
+                                      automation_parent={'task_id': row['id'], 'result_hash': digest(result),
+                                                         'purpose': 'holding-restage'},
+                                      user_decision_ever=bool(source.get('user_decision_ever')),
+                                      user_answers=[*source.get('user_answers', []), *_own_answers(
+                                          row['request']['inputs'].get('user_answers', []), previous.get('question_id'))])
+                        for field in ('thread_record', 'prior_context', 'user_decisions'):
+                            if field in source: inputs[field] = copy.deepcopy(source[field])
+                        value = request('reply', {'holding_message': key}, value['owner'], inputs, revision)
+                        # The shared pass checked all in-flight conversations. In
+                        # this serialized transaction, register the new child in
+                        # that same view before another action can use it.
+                        tasks._add(value)
+                        decision['task_id'] = value['id']
                 elif verdict == 'ask_owner':
                     decision['question_id'] = action['question']['id']
                 _write(tasks, ACTION + key, decision)
-            tasks._update(row['id'], row['revision'], row['state'], {**row['data'], 'triage_applied': True})
+                entry['decision'] = decision
+            data = {**row['data'], 'triage_applied': True}
+            state = row['state']
+            if closed:
+                data['resolved_holding_questions'] = sorted(closed)
+                questions = result['routing']['questions']
+                if questions and all(question['id'] in closed for question in questions):
+                    state = 'question-closed'
+                    data['user_question_closed'] = {'reason': 'triage source no longer current',
+                                                   'evidence': {'source': 'holding-inventory'}}
+            tasks._update(row['id'], row['revision'], state, data)
         ledger.save()
+    return True
 
 
 def reconcile(ledger, config, root, *, revision=None, now=None):
@@ -515,40 +616,51 @@ def reconcile(ledger, config, root, *, revision=None, now=None):
     now = now or datetime.now(timezone.utc)
     pool, triage = settings(config)
     state = _read(tasks, KEY, {})
-    _scan(ledger, state, config, now)
-    _pool(ledger, state, config, root, now)
+    entries = _pool(ledger, state, config, root, now)
+    if entries is None:
+        state.setdefault('counts', {})['phase_incomplete'] = 1
+        _write(tasks, KEY, state)
+        ledger.save()
+        return counts(tasks)
     enabled = (not config['paused'] and config.get('automation', {}).get('enabled') and triage['enabled'])
     if enabled:
         revision = revision or source_head()
-        _apply(ledger, state, config, root, revision, now)
-        _pool(ledger, state, config, root, now)
+        if not _apply(ledger, entries, config, root, revision, now):
+            state['counts']['phase_incomplete'] = 1
+        if not _ready(ledger):
+            state['counts']['phase_incomplete'] = 1
         day = now.astimezone(timezone.utc).date().isoformat()
+        scheduled = tasks.db.execute("""
+            SELECT 1 FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
+              AND (json_extract(request,'$.inputs.triage_day')=? OR id=?) LIMIT 1
+        """, (day, 'research-' + digest({'kind_tag': 'triage', 'day': day})[:32])).fetchone()
         active = tasks.db.execute("""
             SELECT 1 FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
               AND state IN ('queued','provisioning','admitting','running','admission-unknown','provision-unknown',
                             'credit-wait','bounced','awaiting-review','approved')
               AND json_extract(data,'$.triage_applied') IS NULL LIMIT 1
         """).fetchone()
-        if (state['pool'] and now.astimezone(timezone.utc).hour >= triage['hour_utc'] and
-                state.get('last_day') != day and not active and config.get('kinds', {}).get('research') and
-                config.get('kinds', {}).get('reply') and allowed(ledger, 'reply-holding', 'daily-triage')):
-            entries = state['pool'][:triage['max_items']]
+        pending = [entry for entry in entries if not entry['decision']][:pool['max_entries']]
+        if (pending and now.hour >= triage['hour_utc'] and not scheduled and not active and
+                config.get('kinds', {}).get('research') and config.get('kinds', {}).get('reply') and _ready(ledger)):
+            selected = [{k: v for k, v in entry.items() if k != 'decision'} for entry in pending[:triage['max_items']]]
             value = request('research', {'kind_tag': 'triage', 'day': day}, 'holding-pool-triage',
-                            {'automation_contract': 1, 'kind_tag': 'triage', 'holding_entries': entries,
-                             'instructions': TRIAGE_INSTRUCTION}, revision)
-            with tasks.tx():
-                tasks._add(value)
-                state['last_day'] = day
-                _write(tasks, KEY, state)
+                            {'automation_contract': 1, 'kind_tag': 'triage', 'triage_day': day,
+                             'holding_entries': selected, 'instructions': TRIAGE_INSTRUCTION}, revision)
+            with tasks.tx(): tasks._add(value)
             ledger.save()
-    # Public summaries contain only these counters; details stay in the ledger/work view.
+    # Pool state carries references only. Full evidence belongs to source tasks
+    # and the immutable reviewed request, never a second mutable thread cache.
+    pending = [entry for entry in entries if not entry['decision']][:pool['max_entries']]
+    state['pool'] = [{key: entry[key] for key in ('entry_id', 'message_id', 'conversation', 'task_id')} for entry in pending]
     restaged, owner_visible = tasks.db.execute("""
         SELECT coalesce(sum(json_extract(payload,'$.action')='restage'),0),
-               coalesce(sum(json_extract(payload,'$.action')='ask_owner' OR
-                            json_type(payload,'$.owner_escalation')='object'),0)
+               coalesce(sum((json_extract(payload,'$.action')='ask_owner' OR
+                            json_type(payload,'$.owner_escalation')='object') AND
+                            coalesce(json_extract(payload,'$.resolved'),0)=0),0)
         FROM pipeline_state WHERE key LIKE ?
     """, (ACTION + '%',)).fetchone()
-    state['counts'].update(
+    state['counts'].update(pool_entries=len(pending),
         triage_tasks_staged=tasks.db.execute("SELECT count(*) FROM tasks WHERE kind='research' "
             "AND json_extract(request,'$.inputs.kind_tag')='triage'").fetchone()[0],
         escalations_staged=restaged, owner_visible_escalations=owner_visible)

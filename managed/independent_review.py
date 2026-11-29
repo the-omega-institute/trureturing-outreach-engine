@@ -60,9 +60,8 @@ def context(row, config):
     # This includes every policy/identity value supplied to the reviewer, even
     # those outside the task's established workflow hash formula.
     result = {'identity': config.get('identity', {}), 'review_contracts': contracts(row['kind'])}
-    if row['kind'] == 'research' and row['request']['inputs'].get('kind_tag') == 'triage':
-        from .reply_holding import TRIAGE_INSTRUCTION, REVIEW_INSTRUCTION
-        result['holding_triage'] = {'judgment': TRIAGE_INSTRUCTION, 'review': REVIEW_INSTRUCTION}
+    from .reply_holding import review_context
+    result.update(review_context(row))
     return result
 
 

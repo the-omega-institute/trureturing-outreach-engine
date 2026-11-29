@@ -531,7 +531,7 @@
       "method": "record",
       "args": [
         "mathesis-1",
-        "invalid-package"
+        "pending"
       ],
       "kwargs": {},
       "result": null
@@ -546,7 +546,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "cdb06677f22f9ee96fc8bd38900ddeb258662c7fd875be5bcd86edfa2b4ccc8f"
+        "digest": "01f1f1debf3143aa711a018ae0956cbf7e02d2714cfc3f684b773cdf3a9f41d3"
       }
     }
   ],
@@ -609,7 +609,16 @@
       "primary_key": [
         "key"
       ],
-      "rows": []
+      "rows": [
+        {
+          "key": "recheck:publication:mathesis-1",
+          "payload": {
+            "binding": "b079d6438142d408c2363300711a37a4b49189a31afaac5588571ec015b5409f",
+            "checked_at": 1999999900.0,
+            "next_at": 2000001700.0
+          }
+        }
+      ]
     },
     "sqlite_sequence": {
       "columns": [
@@ -746,10 +755,10 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "GateError",
               "last_error": "GateError",
-              "phase": "invalid-package",
+              "next_retry_at": 2000001700.0,
+              "phase": "pending",
               "reason": "The preserved artifact differs from the exact PASS",
               "result_hash": "2174625d20ffe379f6713f32232e0408ee4fa029d929ae5a1ba711133cefc944",
-              "retryable": false,
               "step": "package"
             },
             "result": {

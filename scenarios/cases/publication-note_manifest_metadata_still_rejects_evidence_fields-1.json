@@ -542,7 +542,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "ValueError",
+        "type": "InvalidPackage",
         "message": "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic"
       }
     },
@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "db5d4ce1bc48144cf8e11ac97397750efc702dfc201ea8a5b31e5c90b367891e"
+        "digest": "b4fa24c5b3e5637d374a5459f3086e1753631253e65ddca6a891964da5946958"
       }
     }
   ],
@@ -780,8 +780,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "ValueError",
-              "last_error": "ValueError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic",
               "result_hash": "2b47350d306ea8e3ed1d383a4202a344ef4c36d9c078da8e977233a0f38cc1fb",

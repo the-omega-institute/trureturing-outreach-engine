@@ -498,8 +498,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "metadata.json: missing fields []; unknown fields ['unknown']",
               "result_hash": "adaeccb2fe57bfda17b90e443596194bd8be7545ecf30983be855890fa1b3338",
@@ -659,7 +660,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 2,
-        "digest": "ca42c5cd27d81e37d863ca881e1cc9c83f7754e25e872ac672582bb5d65de0a7"
+        "digest": "f50eb151aa0e9c6b88d3dd45dc21f67cfbe008fa284dbc1f827335dfb8080265"
       }
     },
     {
@@ -868,7 +869,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 3,
-        "digest": "18a587fb8cb00b5c666f9395b21f3df224d3d5dc33808126db93301ce86f5c48"
+        "digest": "ba39ca6cd85562df7b1869216775a83835b4913ee0e873e4d8fa6565880fac8b"
       }
     }
   ],

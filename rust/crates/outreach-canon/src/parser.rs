@@ -208,9 +208,14 @@ impl Parser<'_> {
 /// Unpaired surrogates and nonfinite floats cannot produce canonical UTF-8 bytes
 /// and are rejected even if a later duplicate key would overwrite them.
 pub fn parse(input: &str) -> Result<Value> {
-    parse_mode(input, false)
+    parse_mode(input, false, false)
 }
-fn parse_mode(input: &str, ingestion: bool) -> Result<Value> {
+/// Parse reviewed documents without silently replacing duplicate object keys.
+pub fn parse_unique(input: &str) -> Result<Value> {
+    parse_mode(input, false, true)
+}
+
+fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
     let mut parser = Parser {
         input,
         pos: 0,
@@ -267,6 +272,9 @@ fn parse_mode(input: &str, ingestion: bool) -> Result<Value> {
                 }
             }
             Some(Frame::Object(fields, key)) => {
+                if unique && fields.contains_key(key.as_str()) {
+                    return Err(Error::new(format!("Duplicate JSON key: {key}")));
+                }
                 fields.insert(std::mem::take(key), value);
                 parser.whitespace();
                 if parser.consume(b'}') {
@@ -313,5 +321,19 @@ pub fn decode_input(raw: &[u8]) -> Result<Value> {
         Error::new(format!("'utf-8' codec can't decode {location}: {reason}"))
     })?;
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    parse_mode(&text, true)
+    parse_mode(&text, true, false)
+}
+
+#[cfg(test)]
+mod unique_tests {
+    #[test]
+    fn reviewed_keys_are_unique_after_unescaping_at_every_depth() {
+        for raw in [
+            r#"{"revision":1,"revision":1}"#,
+            r#"{"creators":[{"name":"Author","na\u006de":"Other"}]}"#,
+        ] {
+            assert!(super::parse_unique(raw).is_err());
+            assert!(super::parse(raw).is_ok());
+        }
+    }
 }

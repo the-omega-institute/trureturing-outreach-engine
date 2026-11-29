@@ -67,6 +67,7 @@ SELECTION = {
      name[5:] for name in dir(__import__('test_publication').PublicationTests)
      if name.startswith('test_') and name not in {
          'test_registration_uses_current_table_sha_and_preserves_existing_pause',
+         'test_package_rule_relaxation_retries_terminal_row_without_ledger_edits',
          'test_tick_delivers_existing_then_publishes_then_delivers_new_selections',
          'test_ready_delivery_precedes_publication_that_overruns_the_tick',
          'test_delivery_selected_late_in_a_tick_still_goes_out_that_tick',

@@ -537,7 +537,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "GateError",
+        "type": "InvalidPackage",
         "message": "handoff.json: missing source-archive member source-v1.zip"
       }
     },
@@ -561,7 +561,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "ec89d316db5ef990da50fd1b42ca147a35a11f135cd30a40f8712b2cb23f20f7"
+        "digest": "d539997473eb49c0181766b9f696b35cedabecf183e8306137786ac1f412f401"
       }
     }
   ],
@@ -775,8 +775,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "handoff.json: missing source-archive member source-v1.zip",
               "result_hash": "7e91cd9750c802a0e2ac2a8fef72b58be7b217bcbd756713b4c9b0315f594b31",

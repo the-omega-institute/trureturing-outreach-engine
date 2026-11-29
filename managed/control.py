@@ -1564,6 +1564,12 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
     def can_start(delay=0):
         return not tick or tick.clock()+delay<start_deadline
 
+    from .publication import uses_legacy_metadata, reviewed_json, reviewed_metadata
+    check_metadata=shortnote and result['outcome']=='completed' and uses_legacy_metadata(result)
+    def validate_metadata(a,raw):
+        if check_metadata and a['name']=='metadata.json':
+            reviewed_metadata(reviewed_json(raw))
+
     def flush():
         # Worker threads only report observations. SQLite and snapshot writes
         # belong to the coordinator thread, including when another file failed.
@@ -1591,6 +1597,8 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
                 require(cma is not None and bool(agent_id),'Agent file delivery needs its original Agent')
                 raw=read_agent_artifact(cma,agent_id,a,lock,can_start)
                 if raw is None or not within_unit():return deferred
+                # Invalid bytes must never occupy an immutable Release name.
+                validate_metadata(a,raw)
                 path.write_bytes(raw)
                 releases.preserve_task(path,a['release_tag'])
                 observations.put((key,'preserved'))
@@ -1599,16 +1607,14 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
             releases.run('release','download',a['release_tag'],'--repo',releases.repo,'--pattern',a['name'],'--dir',str(dest))
             require(path.stat().st_size==a['bytes'] and hashlib.sha256(path.read_bytes()).hexdigest()==a['sha256'],'Artifact readback failed')
             observations.put((key,'verified'))
-            if shortnote and result['outcome']=='completed' and a['name']=='metadata.json':
-                from .publication import reviewed_metadata
-                reviewed_metadata(json.loads(path.read_text(encoding='utf-8')))
+            validate_metadata(a,path.read_bytes())
             if a is reference:
                 # Parse only the preserved, checksum-verified Release readback.
                 return json.loads(path.read_text(encoding='utf-8'))
         return None
     artifacts=result['artifacts']
     remaining=[a for a in artifacts if a is reference or
-               (shortnote and result['outcome']=='completed' and a['name']=='metadata.json') or
+               (check_metadata and a['name']=='metadata.json') or
                progress.get(artifact_key(releases,a))!='verified']
     if tick and reference is not None:
         # Read the packet on the final pass so its parsed contents stay local.

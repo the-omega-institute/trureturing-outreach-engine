@@ -29,7 +29,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
 
     def result(self, metadata):
         artifacts = []
-        files = [('metadata.json', publication.notes.w.encode(metadata), 'evidence'),
+        files = [('metadata.json', metadata if isinstance(metadata, bytes) else publication.notes.w.encode(metadata), 'evidence'),
                  ('note.tex', b'Synthetic source', 'note-tex'), ('note.pdf', b'%PDF-Synthetic', 'note-pdf')]
         for name, raw, role in files:
             sha = hashlib.sha256(raw).hexdigest()
@@ -66,11 +66,13 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertEqual(row['state'], 'held')
         self.assertIn(reason, row['data']['repair_error'])
         self.assertFalse(self.ledger.tasks.reviews())
+        self.assertNotIn(('outreach-task-note-1', 'metadata.json'), self.remote.files)
         row = self.tick(cma)
         self.assertEqual(row['state'], 'awaiting-review')
         self.assertEqual(row['data']['repair_attempts'], 1)
         self.assertIn(reason, row['data']['repairs'][0]['prompt'])
         self.assertEqual(len(cma.creates), 1)
+        self.assertEqual(json.loads(self.remote.files['outreach-task-note-1', 'metadata.json']), self.metadata)
 
     def test_unknown_metadata_key_returns_to_same_agent_for_revision(self):
         self.check_repair({**self.metadata, 'unknown': True}, "unknown fields ['unknown']")
@@ -78,6 +80,29 @@ class MetadataAcceptanceTests(unittest.TestCase):
     def test_missing_metadata_key_returns_to_same_agent_for_revision(self):
         metadata = copy.deepcopy(self.metadata); metadata.pop('title')
         self.check_repair(metadata, "missing fields ['title']")
+
+    def test_duplicate_metadata_key_can_be_repaired_before_preservation(self):
+        raw = publication.notes.w.encode(self.metadata).rstrip()[:-1] + b', "revision": 1}'
+        self.check_repair(raw, 'Duplicate JSON key: revision')
+
+    def test_nested_duplicate_metadata_key_can_be_repaired(self):
+        raw = publication.notes.w.encode(self.metadata).replace(
+            b'"Example Author"', b'"Example Author", "name": "Other Author"')
+        self.check_repair(raw, 'Duplicate JSON key: name')
+
+    def test_manifest_precedence_skips_unused_legacy_metadata(self):
+        for name in ('note-v1.json', 'handoff.json'):
+            with self.subTest(name=name):
+                result = self.result(b'{"unused": true}')
+                raw = b'{}'
+                self.raw[hashlib.sha256(raw).hexdigest()] = raw
+                result['artifacts'].append({**result['artifacts'][0], 'name': name,
+                    'agent_path': 'deliverables/' + name, 'bytes': len(raw),
+                    'sha256': hashlib.sha256(raw).hexdigest()})
+                cma = RepairCMA(result)
+                cma.artifact = lambda agent, name, size, sha: self.raw[sha]
+                self.assertTrue(control.verify_artifacts(
+                    result, self.remote, self.root, cma, 'synthetic-agent', shortnote=True))
 
     def test_cached_readback_does_not_bypass_metadata_validation(self):
         result = self.result({**self.metadata, 'unknown': True})

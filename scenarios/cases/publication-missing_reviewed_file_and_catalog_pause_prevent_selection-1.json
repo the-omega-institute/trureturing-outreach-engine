@@ -504,7 +504,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "GateError",
+        "type": "InvalidPackage",
         "message": "handoff.json: expected exactly one source-archive artifact; found []"
       }
     },
@@ -528,7 +528,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "50d19a73788d71d81bd4579c5cdc73cdbd1d15b0336325a966097311eaa6d24c"
+        "digest": "92a31caf05e1a6b5a5fa08cb99e4371ee581c51468464ef8b65ec11b6ad9e568"
       }
     }
   ],
@@ -716,8 +716,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one source-archive artifact; found []",
               "result_hash": "7d2aad1c9d86ee7b496af769b45e10cde09847e34e144006404751cdd006fbbf",

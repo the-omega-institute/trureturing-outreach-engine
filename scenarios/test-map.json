@@ -455,7 +455,9 @@
   ],
   "test_publication.PublicationTests.test_stale_pass_changed_release_and_unreviewed_package_never_publish": [
     "publication-stale_pass_changed_release_and_unreviewed_package_never_publish-1",
-    "publication-stale_pass_changed_release_and_unreviewed_package_never_publish-2"
+    "publication-stale_pass_changed_release_and_unreviewed_package_never_publish-2",
+    "publication-stale_pass_changed_release_and_unreviewed_package_never_publish-3",
+    "publication-stale_pass_changed_release_and_unreviewed_package_never_publish-4"
   ],
   "test_publication.PublicationTests.test_two_mathesis_children_of_a_queued_source_note_take_one_delivery": [
     "publication-two_mathesis_children_of_a_queued_source_note_take_one_delivery-1",
@@ -3577,5 +3579,35 @@
   ],
   "test_publication.PublicationTests.test_handoff_extra_members_are_ignored": [
     "publication-handoff_extra_members_are_ignored-1"
+  ],
+  "test_publication.PublicationTests.test_duplicate_reviewed_metadata_keys_are_terminal": [
+    "publication-duplicate_reviewed_metadata_keys_are_terminal-1",
+    "publication-duplicate_reviewed_metadata_keys_are_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_package_rule_relaxation_retries_terminal_row_without_ledger_edits": [],
+  "test_publication.PublicationTests.test_array_manifest_is_terminal": [
+    "publication-array_manifest_is_terminal-1",
+    "publication-array_manifest_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_terminal_package_with_old_or_missing_rule_version_is_rechecked": [
+    "publication-terminal_package_with_old_or_missing_rule_version_is_rechecked-1",
+    "publication-terminal_package_with_old_or_missing_rule_version_is_rechecked-2",
+    "publication-terminal_package_with_old_or_missing_rule_version_is_rechecked-3"
+  ],
+  "test_publication.PublicationTests.test_note_manifest_missing_metadata_is_terminal": [
+    "publication-note_manifest_missing_metadata_is_terminal-1",
+    "publication-note_manifest_missing_metadata_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_invalid_source_zip_is_terminal": [
+    "publication-invalid_source_zip_is_terminal-1",
+    "publication-invalid_source_zip_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_handoff_revision_filename_mismatch_is_terminal": [
+    "publication-handoff_revision_filename_mismatch_is_terminal-1",
+    "publication-handoff_revision_filename_mismatch_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_legacy_revision_filename_mismatch_is_terminal": [
+    "publication-legacy_revision_filename_mismatch_is_terminal-1",
+    "publication-legacy_revision_filename_mismatch_is_terminal-2"
   ]
 }

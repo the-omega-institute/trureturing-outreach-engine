@@ -42,6 +42,7 @@ python3.12 check_live_sql.py
 python3.12 parity/compare.py
 python3.12 parity/validators.py
 python3.12 parity/signing_ingest.py
+python3.12 parity/shortnote_acceptance.py
 python3.12 parity/builders.py
 cargo run --locked -p outreach-cli -- --help
 ```

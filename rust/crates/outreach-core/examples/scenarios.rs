@@ -151,7 +151,7 @@ impl Script {
                         }
                     }
                 }
-            } else if ["ValueError", "GateError"]
+            } else if ["ValueError", "GateError", "InvalidPackage"]
                 .iter()
                 .any(|k| error["type"] == *k)
             {

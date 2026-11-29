@@ -488,8 +488,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one source-archive artifact; found []",
               "result_hash": "7d2aad1c9d86ee7b496af769b45e10cde09847e34e144006404751cdd006fbbf",
@@ -707,7 +708,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 2,
-        "digest": "9c7e963214c4385d8dc9c6b78040b036289f1e4f7d17189a560b439ab508770c"
+        "digest": "9b423b04b41ccd90b5669a8744bcd509913ae613b7dd5dffc0c415f6eb2b32bf"
       }
     },
     {
@@ -762,7 +763,7 @@
       "result": false,
       "saved_snapshot": {
         "generation": 2,
-        "digest": "9c7e963214c4385d8dc9c6b78040b036289f1e4f7d17189a560b439ab508770c"
+        "digest": "9b423b04b41ccd90b5669a8744bcd509913ae613b7dd5dffc0c415f6eb2b32bf"
       }
     }
   ],
@@ -1031,8 +1032,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one source-archive artifact; found []",
               "result_hash": "7d2aad1c9d86ee7b496af769b45e10cde09847e34e144006404751cdd006fbbf",

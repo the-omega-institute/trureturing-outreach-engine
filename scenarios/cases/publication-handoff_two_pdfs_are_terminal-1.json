@@ -544,7 +544,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "GateError",
+        "type": "InvalidPackage",
         "message": "handoff.json: expected exactly one note-pdf artifact; found ['note-v1.pdf', 'other.pdf']"
       }
     },
@@ -568,7 +568,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "4ace4e94c1a5288fc275dd7e8f2ba7a1949deda4836fe35d4a013b605f1c5796"
+        "digest": "529b4fea3db820ac953bc8956ede3b41cb41b564ec611cd915bb53759cc837dc"
       }
     }
   ],
@@ -782,8 +782,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one note-pdf artifact; found ['note-v1.pdf', 'other.pdf']",
               "result_hash": "7b739e837a6708422220a1835d3322a282753a469e17cbbac4b631dad43f9b46",

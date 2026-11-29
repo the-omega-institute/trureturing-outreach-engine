@@ -1,6 +1,8 @@
 //! Standing-decision publication. Scientific package validation is supplied by a
 //! short-note service; this core owns eligibility, retries, duplicate selection,
 //! persisted write barriers and signed Mathesis ingestion.
+const PACKAGE_RULE_VERSION: i64 = 2;
+
 use crate::mathesis_delivery::{DeliveryPorts, Persisted, SourceFile, StageError, StageResult};
 use crate::{array, casefold, fallback, gates, ingest::Replay, object, s, string, truth};
 use outreach_canon::{SerializeOptions, Value, digest, dumps, parse, sha256};
@@ -738,6 +740,7 @@ pub fn advance(
         if old["phase"] == "invalid-package"
             && old["result_hash"] == rh
             && old["decision_hash"] == dh
+            && old["package_rule_version"] == PACKAGE_RULE_VERSION
         {
             continue;
         }
@@ -947,7 +950,7 @@ pub fn advance(
                 };
                 let delay = [1800.0, 7200.0, 28800.0, 86400.0][(failures.clamp(1, 4) - 1) as usize];
                 let next = replay.now + delay;
-                let terminal = step == "package" && error.is_a("ValueError");
+                let terminal = step == "package" && error.is_a("InvalidPackage");
                 if terminal {
                     replay.clear_state(&format!("recheck:publication:{}", s(&row["id"])))?;
                 } else {
@@ -982,6 +985,7 @@ pub fn advance(
                 state["consecutive_failures"] = failures.into();
                 if terminal {
                     state["retryable"] = false.into();
+                    state["package_rule_version"] = PACKAGE_RULE_VERSION.into();
                 } else {
                     state["next_retry_at"] = if let Some(now) = replay.clock_value.as_i64() {
                         (now + delay as i64).into()

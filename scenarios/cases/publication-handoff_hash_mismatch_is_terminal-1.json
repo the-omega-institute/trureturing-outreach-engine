@@ -537,7 +537,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "GateError",
+        "type": "InvalidPackage",
         "message": "The handoff package differs: sha256 mismatch for member source-v1.zip"
       }
     },
@@ -561,7 +561,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "20aaed0c9237719c5b551e257979766f99fe647576a036ad5c921cf1236a10e5"
+        "digest": "b89e165f15f9bd26229c08dd4dbf991dbd453775fcc0d7470e08e40e595b13a3"
       }
     }
   ],
@@ -775,8 +775,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "The handoff package differs: sha256 mismatch for member source-v1.zip",
               "result_hash": "76d07ecfd72faab04defd0126c6b4a229886db1e972a457fc3c72b7b99c24777",

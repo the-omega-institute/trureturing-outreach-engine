@@ -1064,8 +1064,9 @@ impl<'a> Replay<'a> {
             if row["kind"] == "shortnote"
                 && v["result"]["outcome"] == "completed"
                 && a["name"] == "metadata.json"
+                && crate::shortnote_package::uses_legacy_metadata(&v["result"])?
             {
-                let metadata = outreach_canon::parse(
+                let metadata = outreach_canon::parse_unique(
                     std::str::from_utf8(&raw).map_err(|e| Error::new(e.to_string()))?,
                 )?;
                 crate::shortnote_package::reviewed_metadata(&metadata)?;

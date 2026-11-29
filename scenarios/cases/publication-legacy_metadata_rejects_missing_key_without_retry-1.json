@@ -542,7 +542,7 @@
       ],
       "kwargs": {},
       "error": {
-        "type": "GateError",
+        "type": "InvalidPackage",
         "message": "metadata.json: missing fields ['title']; unknown fields []"
       }
     },
@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "461d6dd3c556f54cd9678954780a1559a5818b8f628e9fdf5cbc7599fbe20b3b"
+        "digest": "d58b94e124c4bff29784336ff92846453aeb626a4c65571ad3d4fd7aeebf5a2f"
       }
     }
   ],
@@ -780,8 +780,9 @@
               "consecutive_failures": 1,
               "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
               "decision_ref": "test:standing-decision",
-              "diagnostic": "GateError",
-              "last_error": "GateError",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
               "phase": "invalid-package",
               "reason": "metadata.json: missing fields ['title']; unknown fields []",
               "result_hash": "5a339d6074db9fa2f00ce8665c17f6f1ed3e270d118c3dd9c6a528389b1bb142",

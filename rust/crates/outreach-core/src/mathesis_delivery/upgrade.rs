@@ -1,6 +1,6 @@
 use super::*;
 use crate::{array, fallback};
-use outreach_canon::parse;
+use outreach_canon::parse_unique;
 fn artifact(row: &Value, name: &str) -> StageResult<Value> {
     array(&row["data"]["result"]["artifacts"])
         .iter()
@@ -13,7 +13,7 @@ fn artifact(row: &Value, name: &str) -> StageResult<Value> {
 }
 fn read_json(port: &mut impl DeliveryPorts, row: &Value, name: &str) -> StageResult<Value> {
     let source = checked_artifact(port, row, &artifact(row, name)?)?;
-    Ok(parse(
+    Ok(parse_unique(
         std::str::from_utf8(&source.bytes)
             .map_err(|e| outreach_canon::Error::new(e.to_string()))?,
     )?)
@@ -135,14 +135,11 @@ pub(super) fn upgrade(
     let handoff = names.contains("handoff.json");
     let (metadata, files) = if handoff {
         let manifest = read_json(port, row, "handoff.json")?;
+        check(manifest.is_object(), "handoff.json must contain an object")?;
         check(
             manifest["schema_version"] == "outreach-mathesis-handoff.v1"
                 && manifest["private_correspondence_included"] == false,
             "Select a scientific-only handoff",
-        )?;
-        check(
-            manifest["files"].is_object(),
-            "handoff.json files must contain a member/hash object",
         )?;
         (manifest["source_note"].clone(), manifest["files"].clone())
     } else {
@@ -165,13 +162,28 @@ pub(super) fn upgrade(
             )?;
             let manifest = read_json(port, row, manifests[0])?;
             check(
+                manifest.is_object(),
+                &format!("{} must contain an object", manifests[0]),
+            )?;
+            check(
                 manifest["schema_version"] == "short-note.v1",
                 "Invalid reviewed note manifest",
+            )?;
+            check(
+                manifest.get("metadata").is_some() && manifest.get("files").is_some(),
+                &format!("{} must include metadata and files", manifests[0]),
+            )?;
+            check(
+                manifest["files"].is_object(),
+                &format!("{} files must contain a member/hash object", manifests[0]),
             )?;
             (manifest["metadata"].clone(), manifest["files"].clone())
         }
     };
-    let (pdf_name, source_name) = if files.is_null() {
+    crate::shortnote_package::validate_metadata(&metadata)?;
+    let (pdf_name, source_name) = if handoff {
+        crate::shortnote_package::handoff_pair(&row["data"]["result"]["artifacts"], &files)?
+    } else if files.is_null() {
         let pdfs: Vec<_> = artifacts
             .iter()
             .filter(|a| a["role"] == "note-pdf")
@@ -188,8 +200,6 @@ pub(super) fn upgrade(
             s(&pdfs[0]["name"]).to_owned(),
             s(&sources[0]["name"]).to_owned(),
         )
-    } else if handoff {
-        crate::shortnote_package::handoff_pair(&row["data"]["result"]["artifacts"], &files)?
     } else {
         let pdf = format!("note-v{}.pdf", crate::py_str(&metadata["revision"]));
         let source = format!("source-v{}.zip", crate::py_str(&metadata["revision"]));
@@ -202,10 +212,27 @@ pub(super) fn upgrade(
         (pdf, source)
     };
     for name in [&pdf_name, &source_name] {
+        let revision = crate::regex(r"^(?:note-v([0-9]+)\.pdf|source-v([0-9]+)\.zip)$")?;
+        if let Some(capture) = revision.captures(name) {
+            let number = capture
+                .get(1)
+                .or_else(|| capture.get(2))
+                .map_or("", |m| m.as_str());
+            check(
+                number.trim_start_matches('0') == crate::py_str(&metadata["revision"]),
+                &format!(
+                    "{name} does not match metadata revision {}",
+                    crate::py_str(&metadata["revision"])
+                ),
+            )?;
+        }
         let source = checked_artifact(port, row, &artifact(row, name)?)?;
         check(
             files.is_null() || files[name] == sha256(&source.bytes),
-            &format!("The handoff package differs: sha256 mismatch for member {name}"),
+            &format!(
+                "The {} package differs: sha256 mismatch for member {name}",
+                if handoff { "handoff" } else { "reviewed note" }
+            ),
         )?;
     }
     // The package's scientific bytes remain the exact PASS artifacts; the

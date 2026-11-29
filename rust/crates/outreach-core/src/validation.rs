@@ -518,7 +518,7 @@ pub fn gaps(v: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn public_https(url: &str) -> Result<()> {
+pub(crate) fn public_https(url: &str) -> Result<()> {
     let url = url.trim_start_matches(|c: char| c <= '\u{20}');
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err(Error::new("Use a public HTTPS source URL"));

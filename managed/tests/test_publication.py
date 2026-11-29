@@ -168,6 +168,7 @@ class PublicationTests(unittest.TestCase):
         loop = row['data']['publication_loop']
         self.assertEqual((loop['phase'], loop['step'], loop['retryable']), ('invalid-package', 'package', False))
         self.assertIn(reason, loop['reason'])
+        self.assertEqual(loop['package_rule_version'], p.PACKAGE_RULE_VERSION)
         self.assertNotIn('next_retry_at', loop)
         self.assertIsNone(p.recheck.next_at(self.ledger.tasks, 'publication', name,
                                           [loop['result_hash'], loop['decision_hash']]))
@@ -203,6 +204,71 @@ class PublicationTests(unittest.TestCase):
         metadata = dict(self.metadata); metadata.pop('title')
         self.legacy_metadata(metadata)
         self.assert_invalid_package('note-1', "missing fields ['title']")
+
+    def test_package_rule_relaxation_retries_terminal_row_without_ledger_edits(self):
+        self.legacy_metadata({**self.metadata, 'future_evidence': []})
+        self.assert_invalid_package('note-1', "unknown fields ['future_evidence']")
+        with patch.object(p, 'PACKAGE_RULE_VERSION', p.PACKAGE_RULE_VERSION + 1), patch.object(
+                p, 'EVIDENCE_METADATA_FIELDS', p.EVIDENCE_METADATA_FIELDS | {'future_evidence'}):
+            self.run_publication()
+        self.assertEqual(self.row('note-1')['data']['publication_loop']['phase'], 'queued')
+
+    def test_terminal_package_with_old_or_missing_rule_version_is_rechecked(self):
+        self.legacy_metadata({**self.metadata, 'unknown': True})
+        self.run_publication()
+        for version in (p.PACKAGE_RULE_VERSION - 1, None):
+            row = self.row('note-1')
+            data = copy.deepcopy(row['data'])
+            if version is None:
+                data['publication_loop'].pop('package_rule_version')
+            else:
+                data['publication_loop']['package_rule_version'] = version
+            old = self.ledger.tasks.update(row['id'], row['revision'], row['state'], data)
+            self.run_publication()
+            current = self.row('note-1')
+            self.assertGreater(current['revision'], old['revision'])
+            self.assertEqual(current['data']['publication_loop']['package_rule_version'], p.PACKAGE_RULE_VERSION)
+
+    def test_note_manifest_missing_metadata_is_terminal(self):
+        row = self.prepared('note-1', kind='shortnote', handoff=False)
+        tag = 'outreach-task-note-1'
+        manifest = json.loads(self.remote.files[tag, 'note-v1.json'])
+        manifest.pop('metadata')
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'note-v1.json']
+        artifacts.append(self.artifact(row, 'note-v1.json', p.notes.w.encode(manifest), 'evidence'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('note-1', 'note-v1.json must include metadata and files')
+
+    def test_array_manifest_is_terminal(self):
+        row = self.prepared()
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'handoff.json']
+        artifacts.append(self.artifact(row, 'handoff.json', b'[]', 'handoff'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('mathesis-1', 'handoff.json must contain an object')
+
+    def test_invalid_source_zip_is_terminal(self):
+        row = self.legacy_metadata(self.metadata)
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'source-v1.zip']
+        artifacts.append(self.artifact(row, 'source-v1.zip', b'Invalid ZIP', 'source-archive'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('note-1', 'File is not a zip file')
+
+    def test_handoff_revision_filename_mismatch_is_terminal(self):
+        self.change_handoff(pdf_name='note-v2.pdf')
+        self.assert_invalid_package('mathesis-1', 'note-v2.pdf does not match metadata revision 1')
+
+    def test_legacy_revision_filename_mismatch_is_terminal(self):
+        self.legacy_metadata({**self.metadata, 'revision': 2})
+        self.assert_invalid_package('note-1', 'note-v1.pdf does not match metadata revision 2')
+
+    def test_duplicate_reviewed_metadata_keys_are_terminal(self):
+        row = self.prepared('note-1', kind='shortnote', handoff=False)
+        tag = 'outreach-task-note-1'
+        raw = self.remote.files[tag, 'note-v1.json'].rstrip()[:-1] + b', "metadata": {}}'
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'note-v1.json']
+        artifacts.append(self.artifact(row, 'note-v1.json', raw, 'evidence'))
+        self.review_artifacts(row, artifacts)
+        self.assert_invalid_package('note-1', 'Duplicate JSON key: metadata')
 
     def test_handoff_extra_members_are_ignored(self):
         self.change_handoff(extras=True)
@@ -1052,9 +1118,20 @@ class PublicationTests(unittest.TestCase):
         row = self.ledger.tasks.update(row['id'], row['revision'], row['state'], changed)
         self.run_publication(); self.assertFalse(self.gh.releases)
         row = self.ledger.tasks.update(row['id'], row['revision'], row['state'], original)
-        self.remote.files['outreach-task-mathesis-1', 'source-v1.zip'] += b'changed'
+        key = ('outreach-task-mathesis-1', 'source-v1.zip')
+        raw = self.remote.files[key]
+        self.remote.files[key] += b'changed'
         self.run_publication(); self.assertFalse(self.gh.releases)
-        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'invalid-package')
+        loop = self.row()['data']['publication_loop']
+        self.assertEqual(loop['phase'], 'pending')
+        self.assertNotIn('package_rule_version', loop)
+        self.assertIn('The preserved artifact differs from the exact PASS', loop['reason'])
+        self.remote.files[key] = raw
+        self.run_publication()
+        self.assertEqual(self.row()['data']['publication_loop'], loop)
+        with patch.object(self.ledger.tasks, 'clock', return_value=loop['next_retry_at']):
+            self.run_publication()
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
 
     def test_pause_disabled_kind_and_missing_decision_prevent_writes(self):
         self.prepared()

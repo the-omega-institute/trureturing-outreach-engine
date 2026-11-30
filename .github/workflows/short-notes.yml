@@ -69,10 +69,9 @@ jobs:
       - name: Prepare data
         run: python3 -m managed.hosted checkout
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
-        with:
-          toolchain: 1.95.0
       - name: Build native delivery outcome control
-        run: cargo build --locked --release --manifest-path rust/Cargo.toml --bin outreach-delivery-outcome
+        working-directory: rust
+        run: cargo build --locked --release --bin outreach-delivery-outcome --bin outreach-creation-recovery
       - name: Process queue
         env:
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}

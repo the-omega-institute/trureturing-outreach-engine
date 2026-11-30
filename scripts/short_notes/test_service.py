@@ -1060,6 +1060,33 @@ class ServiceTests(unittest.TestCase):
             entry['requested_at'] = (current - timedelta(seconds=3599)).isoformat()
             self.assertFalse(s.stale_creation(entry, 3600))
 
+    def test_empty_inventory_clock_resumes_after_exhausted_old_reads_without_duplicate_creation(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        self.assertEqual(self.ci()[0], 1)
+        self.age_creation(3601)
+        state = self.state()
+        entry = state['versions']['1']
+        entry.update(phase='needs_attention', discovery_pending=True, discovery_attempts=8,
+                     discovery_attempted_at=datetime.now(timezone.utc).isoformat(),
+                     discovery_empty_at=datetime.now(timezone.utc).isoformat(),
+                     discovery={'reason': 'too_young', 'draft_candidates': 0,
+                                'published_candidates': 0, 'pages': 2})
+        self.gh.save_state(w.tag_for('alpha'), state)
+        calls = list(self.zenodo.calls)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        self.assertEqual(self.zenodo.calls, calls, 'grace-period wakes must not query or create')
+        state = self.state()
+        state['versions']['1']['discovery_empty_at'] = (
+            datetime.now(timezone.utc) - timedelta(seconds=3601)).isoformat()
+        self.gh.save_state(w.tag_for('alpha'), state)
+        self.assertEqual(self.ci()[1]['processed'], 1)
+        self.assertEqual(self.state()['versions']['1']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+        self.ci()
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
     def test_scheduled_discovery_stops_reads_at_attempt_bound(self):
         self.catalog = catalog('alpha')
         self.enqueue()

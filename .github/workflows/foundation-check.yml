@@ -20,11 +20,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run tests
-        run: python3 -m managed.hosted foundation
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
         with:
           components: rustfmt, clippy
+      - name: Build native creation-recovery admission
+        working-directory: rust
+        run: cargo build --locked --release --bin outreach-creation-recovery
+      - name: Run tests
+        run: python3 -m managed.hosted foundation
       - name: Validate platform queues and the registered writer graph in Rust
         run: |
           cargo fmt --check --manifest-path tools/workflow-check/Cargo.toml

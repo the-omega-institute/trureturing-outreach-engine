@@ -21,3 +21,7 @@ workspace = true
 [[bin]]
 name = "outreach-delivery-outcome"
 path = "src/delivery_outcome.rs"
+
+[[bin]]
+name = "outreach-creation-recovery"
+path = "src/creation_recovery.rs"

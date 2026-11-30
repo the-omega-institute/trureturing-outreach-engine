@@ -38,6 +38,8 @@ def main():
     triage_cases = [copy.deepcopy(judgment)]
     triage_cases.append({**judgment, 'triage_actions': [
         {'entry_id': entry['entry_id'], 'action': 'restage', 'instructions': 'Complete the checked argument', 'artifacts': entry['artifacts']}]})
+    triage_cases.append({**judgment, 'triage_actions': [
+        {'entry_id': entry['entry_id'], 'action': 'escalate', 'reason': 'Owner must review the stalled conversation'}]})
     question = {'id': 'synthetic-choice', 'question': '是否提供权限？', 'source_quote': 'Please check.', 'evidence_ref': '<synthetic@example.invalid>'}
     triage_cases.append({**judgment, 'outcome': 'needs-decision',
         'routing': {**judgment['routing'], 'questions': [question]}, 'triage_actions': [

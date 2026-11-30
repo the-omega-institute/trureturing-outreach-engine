@@ -13,6 +13,7 @@ from .registry import activity, people
 SECTIONS = (
     ('confirmations', '只有你能操作的确认'),
     ('questions', '需要你决定的问题'),
+    ('escalations', '搁置来信需要你处理'),
     ('drafts', '草稿箱待你发送'),
     ('owner_controlled', '你自己掌握的来信'),
     ('old_drafts', '很久未回（低优先级）'),
@@ -194,43 +195,13 @@ def owner_todo(work, root, now=None) -> dict:
         row, _, _ = row_for(task, decision=True)
         age = waiting(item, 'opened_at')
         for question in questions:
-            holding = None
-            inputs = (task.get('request') or {}).get('inputs') or {}
-            if inputs.get('kind_tag') == 'triage':
-                action = next((action for action in result.get('triage_actions', [])
-                               if action.get('action') == 'ask_owner' and
-                               action['question']['id'] == question.get('id')), None)
-                if action:
-                    entry = next((entry for entry in inputs.get('holding_entries', [])
-                                  if entry['entry_id'] == action['entry_id']), None)
-                    if entry:
-                        holding = {**entry, 'brief': action['brief']}
-                        source_inputs = entry.get('source_inputs', {})
-                        # Large triage sources are Release references. Keep the
-                        # sender/date/thread projection inline so this view can
-                        # still identify the correspondent without downloading
-                        # private evidence.
-                        if isinstance(source_inputs, dict) and source_inputs.get('offloaded'):
-                            source_inputs = {}
-                        source_inputs = {**source_inputs, **{key: entry[key] for key in
-                                         ('mailbox_observation', 'thread_id') if key in entry}}
-                        source = {**task, 'owner': entry.get('owner'),
-                                  'request': {'owner': entry.get('owner'), 'inputs': source_inputs}}
-                        row, _, _ = row_for(source, decision=True)
             quote = question.get('source_quote')
             content = question['question'] + ('\n“' + quote + '”' if quote else '')
             reason = _decision_reason(question)
             date_label = '登记的最近来信日期' if row.get('incoming_date_source') == 'registry' else '来信日期'
-            detail = ''
-            if holding:
-                incoming = timestamp(holding.get('received_at'))
-                stalled_age = int((now - incoming).total_seconds()) if incoming else int(holding['age_hours'] * 3600)
-                detail = ('，关联任务：' + (holding.get('task_id') or '未覆盖来信') + '，来信' + age_note(stalled_age)
-                          + '，搁置原因：' + holding['hold_reason'] + '，' + holding['brief'])
             view['questions'].append({**row, 'question_id': question.get('id'),
-                **({'source_task_id': holding['task_id'], 'correspondent_age_seconds': stalled_age} if holding else {}),
                 'content': content, 'source_quote': quote, 'age_seconds': age, 'reason': reason,
-                'notes': age_note(age) + '，' + reason + '，' + date_label + '：' + (row['incoming_date'] or '未知') + detail})
+                'notes': age_note(age) + '，' + reason + '，' + date_label + '：' + (row['incoming_date'] or '未知')})
 
     holds = sorted(work.get('mailbox_retry_exhausted', []), key=lambda item: item['since'])
     for item in holds:
@@ -245,14 +216,12 @@ def owner_todo(work, root, now=None) -> dict:
         task = {**tasks.get(item['task_id'], {}), **item}
         row, _, _ = row_for(task, decision=True)
         age = int(item['age_hours'] * 3600)
-        answers = []
-        for answer in item.get('user_answers', []):
-            values = answer['answers']
-            answers.extend(values.items() if isinstance(values, dict) else
-                           ((value['id'], value['answer']) for value in values))
-        content = '\n'.join([item['reason'], *(f'{key}: {value}' for key, value in answers)])
-        view['operator_check']['rows'].append({**row, 'age_seconds': age,
-            'content': content, 'notes': age_note(age)})
+        row = {**row, 'age_seconds': age, 'content': item['reason'],
+               'conversation': item['conversation'], 'message_id': item['message_id'],
+               'notes': age_note(age) + '，来信日期：' + (row['incoming_date'] or '未知') +
+                        '，会话：' + item['conversation'] + '，Message-ID：' + item['message_id']}
+        view['escalations'].append(row)
+        view['operator_check']['rows'].append(row)
 
     drafts, old_drafts = [], []
     for task in draft_tasks.values():

@@ -95,7 +95,7 @@ results, mailbox histories and source inputs in a private Release asset by name,
 byte count and SHA-256. Both Agent and reviewer must verify and read those fields
 completely. Held triages and continuations retain the same references, without a
 second embedded copy. Exact artifact references remain in each entry.
-The Agent returns exactly one `restage`, `ask_owner` or `keep`
+The Agent returns exactly one `restage`, `keep` or `escalate`
 action per entry, with no mail or submission authority. Both local and hosted
 independent reviewers receive the judgment-specific rubric. Only a PASS bound
 to that parent's exact task ID and result hash authorizes its actions; a later
@@ -111,14 +111,20 @@ pausing the coordinator defers application without recording a decision;
 re-enabling it applies the still-current approved action.
 Successful restaging and its per-message decision share one transaction and a
 stable immutable handle. The reply retains the reviewed prior result, selected
-artifacts and only the owner answers to that entry's questions across all rounds.
-Filtered answer context is unsigned; the original signed envelope remains in
-the decision ledger. Answered triage
-revisions and guard continuations follow the parent chain back to the original
-user-answer link. A repeated hold/failure creates one operator escalation and
-never restages the same message again. Newer Sent evidence clears that
-conversation's escalation and owner question, including individual questions
-in a batch; other conversations' questions remain open.
+artifacts and its own existing reply context. Triage never asks user questions.
+Only the restaged reply uses the existing needs-decision, awaiting-user, decide
+and answer-continuation workflow. An open question in any reply task, including
+a decision-recorded task, protects that whole conversation from daily triage.
+A repeated reply hold/failure creates one operator escalation and never restages
+the same message again. An explicit `escalate` action creates the same todo with
+its reason, sender, incoming date, conversation and message identity in the
+owner todo section `搁置来信需要你处理`. Escalations
+persist across new inbound and source changes; only newer Sent in that
+conversation or an owner resolution clears them. In a serialized owner/operator
+session, call `reply_holding.resolve_escalation(tasks, entry_id, reason)` and save
+the ledger to record that resolution. This authorizes no mail or retry.
+Legacy triage questions migrate once to owner escalations, retaining their
+original immutable requests, results and decision evidence for owner review.
 
 This optional phase has a dedicated 10-second cooperative slice. It preserves
 prior inventory counters on incomplete work and reports `phase_incomplete=1`;
@@ -136,30 +142,15 @@ one transaction. Failed observations defer only that item for at most three
 attempts; transient application errors (including SQLite `OperationalError`)
 retry up to three times. An exhausted slice rolls back only the current item,
 with at most three rollbacks before holding it. Every held item and held triage
-has a reason; application diagnostics retain only the exception type. Awaiting-user
-questions remain visible and retryable beyond these bounds, and a conversation
-with an open question cannot enter another daily triage, including for newer
-inbound. Handoff-ready and verified triages retain their states because they do
-not occupy the daily slot.
-Holding an answered item or triage returns its entries to judgment. Each owner
-answer is selected by (conversation, asking task, entry, question ID) from the
-asking task's own decision along the validated parent chain. Reusing a question
-ID in another entry or asking task grants no access to that answer. Carried
-answers merge all unresolved retry and ask-owner decisions of the same
-conversation and the real source task inputs, including when the frozen input
-is an offloaded reference. A skipped stale entry releases its answers too; newer
-inbound in the same conversation carries them into its next judgment. Entry IDs
-bind both conversation and Message-ID; duplicate IDs in a triage are rejected.
-Healthy siblings keep their committed actions. An approved triage with held
-items releases the daily slot once its other items settle. An answered bounced
-continuation beyond its revision limit also releases the slot and returns its
-answers as retry context. An invalid immutable answer chain records
-triage_answer_release_error once, shown as its work() follow-up reason; later
-sweeps do not repeat that broken-chain error. Other conversations and triages
-continue; any isolated exception sets phase_incomplete=1. Intake's already-loaded
-Sent snapshot supplies the same
-classification context without extra mailbox calls. A sender who also appears
-among their own recipients remains a human inbound.
+has a reason; application diagnostics retain only the exception type. An
+unchanged restage that exhausts these bounds on two daily judgments escalates
+to the owner and stops further daily attempts. Entry IDs bind conversation and
+Message-ID; duplicate IDs in a triage are rejected. Healthy siblings keep their
+committed actions. An approved triage with held items releases the daily slot
+once its other items settle. Other conversations and triages continue; any
+isolated exception sets phase_incomplete=1. Intake's already-loaded Sent
+snapshot supplies the same classification context without extra mailbox calls.
+A sender who also appears among their own recipients remains a human inbound.
 Scheduling and application remain Python-only; Rust mirrors the changed
 read/validation contracts, including review rubrics and parent authorization.
 

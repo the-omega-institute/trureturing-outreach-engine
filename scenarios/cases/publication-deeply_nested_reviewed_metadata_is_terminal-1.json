@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "2e2a6f9008e48a261ed36f781b728f60d9cc01d15ba4f0efffd73473aa3eea40"
+        "digest": "5fe61c8219da927b2a5e2cda98c4bb3457751412b03302ae6de00559c8edbfd2"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "maximum recursion depth exceeded while decoding a JSON array from a unicode string",
               "result_hash": "ca717c81a850995222f75858a081d077c238c57cb9f6bbb5fbbf258b21d56d30",

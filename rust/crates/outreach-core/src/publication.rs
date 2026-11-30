@@ -1,7 +1,7 @@
 //! Standing-decision publication. Scientific package validation is supplied by a
 //! short-note service; this core owns eligibility, retries, duplicate selection,
 //! persisted write barriers and signed Mathesis ingestion.
-const PACKAGE_RULE_VERSION: i64 = 2;
+const PACKAGE_RULE_VERSION: i64 = 3;
 
 use crate::mathesis_delivery::{DeliveryPorts, Persisted, SourceFile, StageError, StageResult};
 use crate::{array, casefold, fallback, gates, ingest::Replay, object, s, string, truth};
@@ -39,6 +39,8 @@ pub trait ShortNoteService {
     /// dropped_metadata_keys in diagnostic. Handoffs select one note-pdf and one
     /// source-archive ZIP by role, verify their manifest hashes and ignore evidence
     /// members. Prepare canonical immutable filenames without repacking source.
+    /// A short note with one PDF and one non-ZIP source archive awaits its
+    /// Mathesis handoff with GateError; malformed packages use InvalidPackage.
     fn package(&mut self, row: &Value) -> StageResult<Package>;
     /// Replay only: inject a recorded failure at a pure operation boundary.
     /// Production implementations return Ok; outputs never drive core decisions.

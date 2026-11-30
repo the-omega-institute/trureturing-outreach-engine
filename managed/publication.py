@@ -29,7 +29,7 @@ import service as notes
 
 FAILURE_BACKOFF = (recheck.RECHECK_SECONDS, 2 * 3600, 8 * 3600, 24 * 3600)
 MAX_FIRST_FAILURES_PER_TICK = 2
-PACKAGE_RULE_VERSION = 2
+PACKAGE_RULE_VERSION = 3
 EVIDENCE_METADATA_FIELDS = frozenset({
     'finite_checks', 'formal_declarations', 'posing_locator', 'posing_source_url', 'written_proofs',
 })
@@ -387,7 +387,12 @@ def package(row, directory, releases):
     elif files is None:
         artifacts = row['data']['result']['artifacts']
         pdfs = [a['name'] for a in artifacts if a['role'] == 'note-pdf']
-        sources = [a['name'] for a in artifacts if a['role'] == 'source-archive' and a['name'].endswith('.zip')]
+        archives = [a['name'] for a in artifacts if a['role'] == 'source-archive']
+        sources = [name for name in archives if name.endswith('.zip')]
+        # A short note can await its Mathesis descendant's reviewed ZIP repack.
+        require(not (row['kind'] == 'shortnote' and len(pdfs) == len(archives) == 1
+                     and pdfs[0].endswith('.pdf') and not sources),
+                'Await the reviewed PDF/source ZIP package')
         package_require(len(pdfs) == len(sources) == 1, 'Await the reviewed PDF/source ZIP package')
         pdf, source = pdfs[0], sources[0]
     else:

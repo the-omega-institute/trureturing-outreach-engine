@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "9c2bd344fbfaf5b591370d5f6cc522e178e517af2f87d210e55f2d9693ec4d70"
+        "digest": "1f495f1d12812d2a514177e986fa7b702a6e2fa4ab77fd49a7d850e99da3ff9c"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Truncated member",
               "result_hash": "dbc1517ae9f1a9c5c8870b5c1b280ef6ee95e92b9784162f338bc0e79290694f",

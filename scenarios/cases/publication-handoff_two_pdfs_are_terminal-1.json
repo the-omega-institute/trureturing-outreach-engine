@@ -568,7 +568,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "529b4fea3db820ac953bc8956ede3b41cb41b564ec611cd915bb53759cc837dc"
+        "digest": "f66735d0ff230a6fb43454ed4fdb7388dcfd12f1060c93a5bf8a750ad0752986"
       }
     }
   ],
@@ -784,7 +784,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one note-pdf artifact; found ['note-v1.pdf', 'other.pdf']",
               "result_hash": "7b739e837a6708422220a1835d3322a282753a469e17cbbac4b631dad43f9b46",

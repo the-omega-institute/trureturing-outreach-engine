@@ -561,7 +561,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "a57d8ace283e901cf8551006f4937a9d6f12ff2e0e9f32fcf5d6faddc4f4a7ff"
+        "digest": "99bef762061a76528aa599c7e73bf7b41956777a455b2f42e35b7dd2042f6d9d"
       }
     }
   ],
@@ -777,7 +777,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "handoff.json must contain an object",
               "result_hash": "a4f7474ae3b5a4bc13be034149c7859d12fa7d2796099428e1ed8b1139eeccdc",

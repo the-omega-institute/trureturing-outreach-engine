@@ -561,7 +561,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "d539997473eb49c0181766b9f696b35cedabecf183e8306137786ac1f412f401"
+        "digest": "60061b99a0f4d0f1aaf731b9220f7767731fed3a7b9e3e66c0b1419e12c4b520"
       }
     }
   ],
@@ -777,7 +777,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "handoff.json: missing source-archive member source-v1.zip",
               "result_hash": "7e91cd9750c802a0e2ac2a8fef72b58be7b217bcbd756713b4c9b0315f594b31",

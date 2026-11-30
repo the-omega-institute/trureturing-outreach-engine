@@ -3641,5 +3641,25 @@
     "publication-noncanonical_reviewed_metadata_is_terminal-12",
     "publication-noncanonical_reviewed_metadata_is_terminal-13",
     "publication-noncanonical_reviewed_metadata_is_terminal-14"
+  ],
+  "test_publication.PublicationTests.test_legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal": [
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-1",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-2",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-3",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-4",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-5",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-6",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-7",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-8",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-9",
+    "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-10"
+  ],
+  "test_publication.PublicationTests.test_non_zip_shortnote_rechecks_terminal_record_from_previous_rules": [
+    "publication-non_zip_shortnote_rechecks_terminal_record_from_previous_rules-1"
+  ],
+  "test_publication.PublicationTests.test_non_zip_shortnote_waits_then_mathesis_handoff_publishes": [
+    "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-1",
+    "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-2",
+    "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-3"
   ]
 }

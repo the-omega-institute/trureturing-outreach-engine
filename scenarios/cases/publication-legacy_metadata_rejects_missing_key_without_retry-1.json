@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "d58b94e124c4bff29784336ff92846453aeb626a4c65571ad3d4fd7aeebf5a2f"
+        "digest": "410e47da4379c83f70e1859e408330328e55d64e1b45b7528461ea4cb5220aeb"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "metadata.json: missing fields ['title']; unknown fields []",
               "result_hash": "5a339d6074db9fa2f00ce8665c17f6f1ed3e270d118c3dd9c6a528389b1bb142",

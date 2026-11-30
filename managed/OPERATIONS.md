@@ -122,15 +122,29 @@ in a batch; other conversations' questions remain open.
 
 This optional phase has a dedicated 10-second cooperative slice. It preserves
 prior inventory counters on incomplete work and reports `phase_incomplete=1`;
-unknown inventory counters are null until a complete observation exists. It
+unknown inventory counters are null until a complete observation exists. When
+disabled, all holding counters except `phase_incomplete` are null, including
+`triage_tasks_staged` and `escalations_staged`; existing `holding_escalations`
+remain available. It
 does not set the rotation's exhausted flag or replace its resume handle.
 Public status contains counters only. Holding exceptions, including the Inbox
 listing, thread readback and Sent observer callbacks, record a connector error
 with only the exception type and allow the enclosing operation to continue.
-Conversations and triage applications are isolated individually. An application
-exception rolls back that task's actions and children, marks the triage held with
-only triage_application_error's exception type, and releases the next daily slot.
-Other conversations and triages continue; any isolated exception sets
+Conversations and triage items are isolated individually. Healthy items apply
+immediately. Each child, decision and per-item parent authorization commits in
+one transaction. Failed observations defer only that item for at most three
+attempts; transient application errors (including SQLite `OperationalError`)
+retry up to three times. An exhausted slice rolls back only the current item,
+with at most three rollbacks before holding it. Every held item and held triage
+has a reason; application diagnostics retain only the exception type. Awaiting-user
+questions remain visible and retryable beyond these bounds, and entries with an
+open question cannot enter another daily triage. Handoff-ready and verified
+triages retain their states because they do not occupy the daily slot.
+Holding an answered item or triage returns its entries to judgment with answers
+filtered by all that item's questions along the answer chain. Healthy siblings
+keep their committed actions. An approved triage with held items releases the
+daily slot once its other items settle. Other conversations and triages continue;
+any isolated exception sets
 phase_incomplete=1. Intake's already-loaded Sent snapshot supplies the same
 classification context without extra mailbox calls. A sender who also appears
 among their own recipients remains a human inbound.

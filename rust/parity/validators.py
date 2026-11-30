@@ -116,6 +116,22 @@ def main():
         'automation_parent': {'task_id': parent['id'], 'result_hash': digest(result), 'purpose': 'holding-restage'}}}
     base = {'request': request, 'rows': [parent]}
     parent_cases = [base]
+    partial = copy.deepcopy(base)
+    partial['rows'][0]['state'] = 'held'
+    partial['rows'][0]['data'].pop('triage_applied')
+    partial['rows'][0]['data']['triage_applied_entries'] = ['synthetic-entry']
+    parent_cases.append(partial)
+    for field, value in [('triage_applied_entries', []), ('triage_applied_entries', ['other-entry'])]:
+        item = copy.deepcopy(partial)
+        item['rows'][0]['data'][field] = value
+        parent_cases.append(item)
+    item = copy.deepcopy(partial)
+    item['rows'][0]['data']['review']['verdict'] = 'HOLD'
+    parent_cases.append(item)
+    for entries in ([], None, {}, {'synthetic-entry': True}):
+        item = copy.deepcopy(base)
+        item['rows'][0]['data']['triage_applied_entries'] = entries
+        parent_cases.append(item)
     for keys, value in [
         (('data', 'review', 'verdict'), 'HOLD'),
         (('data', 'review', 'binding', 'task_id'), 'other-synthetic-task'),

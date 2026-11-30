@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import importlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -1446,6 +1447,270 @@ class HoldingTests(unittest.TestCase):
         self.tick()
         answers = self.ledger.tasks.all()[-1]['request']['inputs']['user_answers']
         self.assertEqual([a['id'] for e in answers for a in e['answers']], ['q1', 'q2'])
+
+    def answer_triage(self, row, answers):
+        current = self.ledger.tasks.get(row['id'])
+        self.ledger.tasks.update(current['id'], current['revision'], 'decision-recorded', {
+            **current['data'], 'user_decision': {'answers': answers}})
+        automation.reconcile(self.ledger, self.cfg, self.root, revision='b' * 40)
+        return self.ledger.tasks.all()[-1]
+
+    def batch_actions(self, row, verdict):
+        actions = []
+        for entry in row['request']['inputs']['holding_entries']:
+            action = {'entry_id': entry['entry_id'], 'action': verdict}
+            if verdict == 'ask_owner':
+                action.update(brief='请确认。', question={
+                    'id': 'q-' + entry['task_id'], 'question': '是否提供权限？',
+                    'source_quote': 'Please check the lemma.', 'evidence_ref': entry['message_id']})
+            else:
+                action.update(instructions='Use the checked answer.', artifacts=entry['artifacts'])
+            actions.append(action)
+        return actions
+
+    def answered_batch(self):
+        self.add('a', incoming('a', 'conv-a'))
+        self.add('b', incoming('b', 'conv-b'), owner='contact-b')
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, self.batch_actions(triage, 'ask_owner'))
+        self.tick()
+        answered = self.answer_triage(triage, {'q-a': 'Answer A', 'q-b': 'Answer B'})
+        self.finish(answered, self.batch_actions(answered, 'restage'))
+        return answered
+
+    def holding_children(self):
+        return [row for row in self.ledger.tasks.all()
+                if row['request']['inputs'].get('holding_entry_id')]
+
+    def test_p4_deferred_second_owner_round_preserves_all_scoped_answers(self):
+        self.add('a', incoming('a', 'conv-a'))
+        self.tick()
+        row, = self.triages()
+        for number in (1, 2, 3):
+            action = self.action(row, 'ask_owner')
+            action['question']['id'] = 'q-' + str(number)
+            self.finish(row, [action])
+            if number == 1:
+                self.tick()
+            else:
+                with patch.object(self.holding, '_boundaries', side_effect=RuntimeError('synthetic failure')):
+                    self.tick()
+                self.assertNotIn('triage_applied', self.ledger.tasks.get(row['id'])['data'])
+            row = self.answer_triage(row, {'q-' + str(number): 'Answer ' + str(number),
+                                          'unrelated': 'Must not leak'})
+        self.finish(row, [self.action(row)])
+        self.tick()
+        self.assertEqual(len(self.holding_children()), 1)
+        child, = self.holding_children()
+        self.assertEqual(child['request']['inputs']['user_answers'], [
+            {'answers': {'q-' + str(number): 'Answer ' + str(number)}} for number in (1, 2, 3)])
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.holding_children()), 1)
+
+    def test_p2b_observation_failure_defers_only_its_answered_item(self):
+        answered = self.answered_batch()
+        source = self.ledger.tasks.get('a')
+        self.ledger.tasks.update('a', source['revision'], source['state'], {
+            **source['data'], 'mailbox_history': {'messages': ['synthetic malformed history']}})
+        self.tick()
+        self.assertEqual(len(self.holding_children()), 1)
+        child, = self.holding_children()
+        self.assertEqual(child['request']['inputs']['thread_id'], 'conv-b')
+        self.assertEqual(child['request']['inputs']['user_answers'], [{'answers': {'q-b': 'Answer B'}}])
+        automation.parent_gate(child['request'], self.ledger.tasks)
+        for minute in (10, 20, 30):
+            self.tick(now=NOW + timedelta(minutes=minute))
+        held = self.ledger.tasks.get(answered['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertTrue(held['data'].get('reason'))
+        self.assertNotIn('triage_applied', held['data'])
+        automation.parent_gate(child['request'], self.ledger.tasks)
+        source = self.ledger.tasks.get('a')
+        self.ledger.tasks.update('a', source['revision'], source['state'], {
+            k: v for k, v in source['data'].items() if k != 'mailbox_history'})
+        self.tick(now=NOW + timedelta(days=1))
+        retry = self.triages()[-1]
+        entry, = retry['request']['inputs']['holding_entries']
+        self.assertEqual(entry['task_id'], 'a')
+        self.assertEqual(self.evidence(entry['source_inputs'])['user_answers'], [{'answers': {'q-a': 'Answer A'}}])
+        self.finish(retry, [self.action(retry)])
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.holding_children()), 2)
+        child = next(c for c in self.holding_children() if c['request']['inputs']['thread_id'] == 'conv-a')
+        self.assertEqual(child['request']['inputs']['user_answers'], [{'answers': {'q-a': 'Answer A'}}])
+
+    def test_p3_application_error_releases_only_failed_answered_item(self):
+        from managed.thread_staging import build_inbound_request
+        answered = self.answered_batch()
+        def fail_a(message_id, *args, **kwargs):
+            if message_id == '<a@example.invalid>':
+                raise ValueError('synthetic gate failure')
+            return build_inbound_request(message_id, *args, **kwargs)
+        with patch('managed.thread_staging.build_inbound_request', side_effect=fail_a):
+            self.tick()
+        held = self.ledger.tasks.get(answered['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertTrue(held['data'].get('reason'))
+        child, = self.holding_children()
+        self.assertEqual(child['request']['inputs']['thread_id'], 'conv-b')
+        self.assertEqual(child['request']['inputs']['user_answers'], [{'answers': {'q-b': 'Answer B'}}])
+        self.assertFalse(self.ledger.tasks.owner_questions(correspondence_only=False))
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['owner_visible_escalations'], 0)
+        self.tick(now=NOW + timedelta(days=1))
+        retry = self.triages()[-1]
+        entry, = retry['request']['inputs']['holding_entries']
+        self.assertEqual(entry['task_id'], 'a')
+        self.assertEqual(self.evidence(entry['source_inputs'])['user_answers'], [{'answers': {'q-a': 'Answer A'}}])
+        self.finish(retry, [self.action(retry)])
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.holding_children()), 2)
+
+    def test_p1b_deferred_open_questions_are_excluded_from_daily_triage(self):
+        self.add('a', incoming('a', 'conv-a'))
+        self.add('b', incoming('b', 'conv-b'), owner='contact-b')
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, self.batch_actions(triage, 'ask_owner'))
+        source = self.ledger.tasks.get('a')
+        self.ledger.tasks.update('a', source['revision'], source['state'], {
+            **source['data'], 'mailbox_history': {'messages': ['synthetic malformed history']}})
+        self.add('c', incoming('c', 'conv-c'))
+        for day in (1, 2):
+            self.tick(now=NOW + timedelta(days=day))
+        later, = self.triages()[1:]
+        self.assertEqual([e['task_id'] for e in later['request']['inputs']['holding_entries']], ['c'])
+        self.assertEqual(sum(q[2] for q in self.ledger.tasks.owner_questions(correspondence_only=False)), 2)
+
+    def test_held_answer_continuation_returns_answers_without_application(self):
+        answered = self.answered_batch()
+        row = self.ledger.tasks.get(answered['id'])
+        self.ledger.tasks.update(row['id'], row['revision'], 'held', {
+            **row['data'], 'reason': 'Synthetic worker hold'})
+        self.tick(now=NOW + timedelta(days=1))
+        retry = self.triages()[-1]
+        self.assertNotEqual(retry['id'], answered['id'])
+        self.assertEqual(len(retry['request']['inputs']['holding_entries']), 2)
+        for entry in retry['request']['inputs']['holding_entries']:
+            self.assertEqual(self.evidence(entry['source_inputs'])['user_answers'], [
+                {'answers': {'q-' + entry['task_id']: 'Answer ' + entry['task_id'].upper()}}])
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['owner_visible_escalations'], 0)
+
+    def test_sqlite_operational_errors_retry_three_times(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        with patch('managed.thread_staging.build_inbound_request', side_effect=sqlite3.OperationalError('synthetic lock')):
+            for attempt in (1, 2, 3):
+                self.tick()
+                row = self.ledger.tasks.get(triage['id'])
+                self.assertEqual(row['state'], 'approved' if attempt < 3 else 'held')
+                self.assertEqual(row['data']['triage_application_attempts'], attempt)
+        self.assertTrue(row['data']['reason'])
+
+    def test_skipped_restage_has_no_per_item_parent_authority(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        source = self.ledger.tasks.get('held-reply')
+        self.ledger.tasks.update(source['id'], source['revision'], 'held', {
+            **source['data'], 'result': {**source['data']['result'], 'report': 'Synthetic changed source'}})
+        self.tick()
+        parent = self.ledger.tasks.get(triage['id'])
+        self.assertTrue(parent['data']['triage_applied'])
+        entry, = parent['request']['inputs']['holding_entries']
+        child = {'kind': 'reply', 'inputs': {'holding_entry_id': entry['entry_id'],
+            'checkpoint_artifacts': entry['artifacts'], 'previous_result': entry['previous_result']}}
+        with self.assertRaisesRegex(ValueError, 'exact triage PASS'):
+            self.holding.parent_gate(child, parent)
+
+    def test_held_answer_recovery_error_does_not_block_healthy_triage(self):
+        answered = self.answered_batch()
+        row = self.ledger.tasks.get(answered['id'])
+        self.ledger.tasks.update(row['id'], row['revision'], 'held', {
+            **row['data'], 'reason': 'Synthetic worker hold'})
+        broken = copy.deepcopy(answered['request'])
+        broken['id'] = 'synthetic-broken-answer'
+        broken['inputs']['automation_parent']['task_id'] = 'synthetic-missing-parent'
+        queued = self.ledger.tasks.add(broken)
+        self.ledger.tasks.update(queued['id'], queued['revision'], 'held', {'reason': 'Synthetic invalid parent'})
+        result = self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(result['phase_incomplete'], 1)
+        retry = self.triages()[-1]
+        self.assertEqual(retry['state'], 'queued')
+        self.assertEqual(len(retry['request']['inputs']['holding_entries']), 2)
+        for entry in retry['request']['inputs']['holding_entries']:
+            self.assertTrue(self.evidence(entry['source_inputs'])['user_answers'])
+
+    def test_handoff_ready_and_verified_triages_are_never_held(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        reviewed = self.ledger.tasks.get(triage['id'])['data']
+        for state in ('handoff-ready', 'verified'):
+            with self.subTest(state=state):
+                row = self.ledger.tasks.get(triage['id'])
+                self.ledger.tasks.update(row['id'], row['revision'], state, reviewed)
+                with patch.object(self.holding, '_boundaries', side_effect=RuntimeError('synthetic failure')):
+                    for _ in range(4): self.tick()
+                row = self.ledger.tasks.get(triage['id'])
+                self.assertEqual(row['state'], state)
+                item, = row['data']['triage_items'].values()
+                self.assertEqual(item['state'], 'held')
+                self.assertTrue(item['reason'])
+
+    def test_slice_rollbacks_are_bounded_and_preserve_committed_siblings(self):
+        from managed.thread_staging import build_inbound_request
+        from managed.tick import Tick
+        self.add('a', incoming('a', 'conv-a'))
+        self.add('b', incoming('b', 'conv-b'))
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, self.batch_actions(triage, 'restage'))
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        entries = self.holding._pool(self.ledger, state, self.cfg, self.root, NOW)
+        failing = triage['request']['inputs']['holding_entries'][1]['message_id']
+        clock = [0]
+        tick = Tick(seconds=60, clock=lambda: clock[0])
+        tick.bind(self.ledger)
+        tick.current = 'reply-holding'
+        tick.reserve('reply-holding', 10, dedicated=True, hold=False)
+        def build(message_id, *args, **kwargs):
+            if message_id == failing: clock[0] = 11
+            return build_inbound_request(message_id, *args, **kwargs)
+        with patch('managed.thread_staging.build_inbound_request', side_effect=build) as calls:
+            for attempt in (1, 2, 3):
+                clock[0] = 0
+                self.assertFalse(self.holding._apply(self.ledger, entries, self.cfg, self.root, 'b'*40, NOW))
+                self.assertEqual(len(self.holding_children()), 1)
+                row = self.ledger.tasks.get(triage['id'])
+                self.assertEqual(row['data']['triage_slice_rollbacks'], attempt)
+                automation.parent_gate(self.holding_children()[0]['request'], self.ledger.tasks)
+            self.assertEqual(calls.call_count, 4)
+        self.assertEqual(row['state'], 'held')
+        self.assertTrue(row['data']['reason'])
+        self.assertNotIn('triage_application_error', row['data'])
+        self.assertFalse(tick.exhausted)
+
+    def test_disabled_staging_counters_are_unknown_with_retained_escalations(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.tick()
+        child = self.holding_children()[0]
+        self.ledger.tasks.update(child['id'], child['revision'], 'held', {'reason': 'Synthetic repeat hold'})
+        self.observe([self.message])
+        self.tick()
+        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
+        self.cfg['triage']['enabled'] = False
+        counts = self.tick()
+        self.assertEqual(counts['phase_incomplete'], 0)
+        self.assertTrue(all(value is None for key, value in counts.items() if key != 'phase_incomplete'))
+        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
 
     def test_allowed_reply_refusal_restages_and_delivery_removes_invitation(self):
         self.write('refusals', {'refusals': [{'id': 'refusal', 'active': True,

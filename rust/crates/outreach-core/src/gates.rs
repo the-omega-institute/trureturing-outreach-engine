@@ -146,7 +146,12 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                     request["kind"] == "reply"
                         && p["kind"] == "research"
                         && p["request"]["inputs"]["kind_tag"] == "triage"
-                        && p["data"]["triage_applied"] == true
+                        && p["data"].get("triage_applied_entries").map_or_else(
+                            || p["data"]["triage_applied"] == true,
+                            |entries| {
+                                array(entries).contains(&request["inputs"]["holding_entry_id"])
+                            },
+                        )
                         && p["data"]["review"]["verdict"] == "PASS"
                         && p["data"]["review"]["binding"]["task_id"] == p["id"]
                         && p["data"]["review"]["binding"]["result_hash"]

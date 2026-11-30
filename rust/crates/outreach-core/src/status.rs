@@ -113,16 +113,17 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
                 .map(|key| {
                     (
                         key,
-                        if [
-                            "stalled_conversations",
-                            "pool_entries",
-                            "uncovered_messages",
-                            "uncovered_gated_messages",
-                        ]
-                        .contains(&key)
-                            && (truth(&input.reply_holding["counts"]["stale"])
-                                || (truth(&input.reply_holding["counts"]["phase_incomplete"])
-                                    && input.reply_holding["counts"].get(key).is_none()))
+                        if (truth(&input.reply_holding["counts"]["stale"])
+                            && key != "phase_incomplete")
+                            || ([
+                                "stalled_conversations",
+                                "pool_entries",
+                                "uncovered_messages",
+                                "uncovered_gated_messages",
+                            ]
+                            .contains(&key)
+                                && truth(&input.reply_holding["counts"]["phase_incomplete"])
+                                && input.reply_holding["counts"].get(key).is_none())
                         {
                             Value::Null
                         } else {

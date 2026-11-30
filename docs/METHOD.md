@@ -4,6 +4,18 @@
 
 The coordinator runs on a schedule as the serialized writer of the task ledger. Producers stage immutable requests. The coordinator records an intended external action before executing it. If the outcome is uncertain, it checks the original operation or message identifier before retrying. Requests identify the engine source and operative policy by revision so their workflow can be reconstructed.
 
+Routine tick workflows share a replaceable wake-up slot; explicit operator
+actions keep independent workflow identities. Each coordinator and delivery job
+then enters the same `outreach-control-single-writer` concurrency group with
+GitHub's `queue: max`, as do standalone delivery, coverage and methodology
+publication. At most one writer runs. Up to 100 requests can wait without a new
+tick replacing an operator recovery. The platform orders requests by when they
+start waiting; dispatch order is not a guarantee. A full queue rejects additional
+runs, so the original immutable request and run identity remain the recovery
+authority. No caller treats a workflow wake-up as the durable business request.
+The two coordinator jobs can be interleaved with another serialized operation;
+each reloads current durable inputs at its existing entry point.
+
 Research agents prepare the mathematical argument, draft text and supporting files. They return the exact artifacts with hashes and identify the sources and checks that support their claims. A separate reviewer examines those artifacts and signs one exact version. Edits require review of the revised version. A signature establishes quality for the version it covers. Sending and publication each require separate authority and the applicable checks at the time of action. The human owner decides authorship, meetings and personal matters.
 
 ## Task kinds

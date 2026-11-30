@@ -7,9 +7,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A cancelled/manual diagnostic Coordinator must not acquire the writer lock
-  # and replace a pending tick before this workflow's job can be skipped.
+  # Skipped coverage never acquires the writer lock. Actual coverage joins the
+  # retained writer queue rather than replacing another pending operation.
   group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule')) && 'outreach-control-single-writer' || format('outreach-coverage-skipped-{0}', github.run_id) }}
+  queue: max
   cancel-in-progress: false
 
 permissions:

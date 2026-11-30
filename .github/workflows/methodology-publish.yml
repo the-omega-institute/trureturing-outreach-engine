@@ -43,6 +43,7 @@ on:
 
 concurrency:
   group: outreach-control-single-writer
+  queue: max
   cancel-in-progress: false
 
 permissions:

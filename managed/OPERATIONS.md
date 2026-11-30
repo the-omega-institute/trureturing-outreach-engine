@@ -137,15 +137,27 @@ attempts; transient application errors (including SQLite `OperationalError`)
 retry up to three times. An exhausted slice rolls back only the current item,
 with at most three rollbacks before holding it. Every held item and held triage
 has a reason; application diagnostics retain only the exception type. Awaiting-user
-questions remain visible and retryable beyond these bounds, and entries with an
-open question cannot enter another daily triage. Handoff-ready and verified
-triages retain their states because they do not occupy the daily slot.
-Holding an answered item or triage returns its entries to judgment with answers
-filtered by all that item's questions along the answer chain. Healthy siblings
-keep their committed actions. An approved triage with held items releases the
-daily slot once its other items settle. Other conversations and triages continue;
-any isolated exception sets
-phase_incomplete=1. Intake's already-loaded Sent snapshot supplies the same
+questions remain visible and retryable beyond these bounds, and a conversation
+with an open question cannot enter another daily triage, including for newer
+inbound. Handoff-ready and verified triages retain their states because they do
+not occupy the daily slot.
+Holding an answered item or triage returns its entries to judgment. Each owner
+answer is selected by (conversation, asking task, entry, question ID) from the
+asking task's own decision along the validated parent chain. Reusing a question
+ID in another entry or asking task grants no access to that answer. Carried
+answers merge all unresolved retry and ask-owner decisions of the same
+conversation and the real source task inputs, including when the frozen input
+is an offloaded reference. A skipped stale entry releases its answers too; newer
+inbound in the same conversation carries them into its next judgment. Entry IDs
+bind both conversation and Message-ID; duplicate IDs in a triage are rejected.
+Healthy siblings keep their committed actions. An approved triage with held
+items releases the daily slot once its other items settle. An answered bounced
+continuation beyond its revision limit also releases the slot and returns its
+answers as retry context. An invalid immutable answer chain records
+triage_answer_release_error once, shown as its work() follow-up reason; later
+sweeps do not repeat that broken-chain error. Other conversations and triages
+continue; any isolated exception sets phase_incomplete=1. Intake's already-loaded
+Sent snapshot supplies the same
 classification context without extra mailbox calls. A sender who also appears
 among their own recipients remains a human inbound.
 Scheduling and application remain Python-only; Rust mirrors the changed

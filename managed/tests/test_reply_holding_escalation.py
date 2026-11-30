@@ -254,9 +254,9 @@ class EscalationTests(base.HoldingTests):
             request['inputs']['holding_entries'] = [entry]
             row = self.ledger.tasks.add(request)
             self.finish(row, [ask(entry, 'reused')])
-            asking.append(row)
+            asking.append((name, row))
         self.tick()
-        for name, row in zip(('a', 'b'), asking):
+        for name, row in asking:
             # Exercise both supported owner-answer envelope representations.
             values = {'reused': 'Answer A'} if name == 'a' else [{'id': 'reused', 'answer': 'Answer B'}]
             answered = self.answer_triage(row, values)

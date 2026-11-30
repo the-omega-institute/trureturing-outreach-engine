@@ -268,6 +268,15 @@ pub fn routing(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()>
 /// Scheduling and applying these actions remain Python-only hosted stages.
 pub fn triage_actions(result: &Value, row: &Value) -> Result<()> {
     let entries = array(&row["request"]["inputs"]["holding_entries"]);
+    require(
+        entries
+            .iter()
+            .map(|e| e["entry_id"].as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            == entries.len(),
+        "Duplicate holding entry ID",
+    )?;
     let actions = &result["triage_actions"];
     require(
         actions.is_array() && array(actions).len() == entries.len(),

@@ -50,6 +50,11 @@ def main():
             for value in values:
                 triage_cases.append({**base, 'triage_actions': [{**base['triage_actions'][0], field: value}]})
     cases += [('triage', {'result': value, 'row': triage_row}) for value in triage_cases]
+    # Duplicate immutable entry IDs must reject with either one or two actions.
+    duplicate_row = copy.deepcopy(triage_row)
+    duplicate_row['request']['inputs']['holding_entries'].append(copy.deepcopy(entry))
+    cases += [('triage', {'result': {**judgment, 'triage_actions': judgment['triage_actions'] * n},
+                         'row': duplicate_row}) for n in (1, 2)]
     for family, bases in [('request', requests), ('packet', packets)]:
         for n in range(1800):
             v = copy.deepcopy(rng.choice(bases))

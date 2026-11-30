@@ -1162,6 +1162,126 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.gh.releases, {})
         self.assertEqual(automation.work(self.ledger.tasks, self.root)['publication_failures'], [])
 
+    def held_note(self):
+        row = self.prepared('note-old', kind='shortnote', handoff=False,
+                            inputs={'result_id': 'result-shared'})
+        data = copy.deepcopy(row['data']); data['review']['verdict'] = 'HOLD'
+        return self.ledger.tasks.update(row['id'], row['revision'], 'held', data)
+
+    def test_related_hold_excludes_successor_without_supersession(self):
+        held = self.held_note()
+        self.prepared(inputs={'result_id': 'result-shared'})
+        self.run_publication()
+        loop = self.row()['data']['publication_loop']
+        self.assertEqual((loop['phase'], loop['reason']), ('excluded', 'task or source note is held'))
+        self.assertEqual(self.row(held['id']), held)
+        self.assertFalse(self.gh.releases)
+
+    def test_superseded_related_hold_allows_successor_publication(self):
+        held = self.held_note()
+        self.prepared(inputs={'result_id': 'result-shared'})
+        self.table['holds'].append({'decision': 'sUpErSeDeD', 'task_id': held['id'],
+                                   'successor': 'operator-recorded-successor'})
+        self.write_decisions()
+        self.run_publication()
+        # The successor field is informational; only the held task ID keys the rule.
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+        self.assertIn('mathesis_delivery', self.row()['data'])
+        self.assert_single_alpha_request()
+        self.assertEqual(self.row(held['id']), held)
+        self.assertFalse(p.reviewed(self.row(held['id'])))
+
+    def test_supersession_for_another_task_does_not_lift_related_hold(self):
+        self.held_note()
+        self.prepared(inputs={'result_id': 'result-shared'})
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': 'another-held-note',
+                                   'successor': 'mathesis-1'})
+        self.write_decisions()
+        self.run_publication()
+        loop = self.row()['data']['publication_loop']
+        self.assertEqual((loop['phase'], loop['reason']), ('excluded', 'task or source note is held'))
+        self.assertFalse(self.gh.releases)
+
+    def test_superseded_lineage_hold_allows_shortnote_publication(self):
+        held = self.held_note()
+        held = self.ledger.tasks.update(held['id'], held['revision'], 'revising',
+                                       {**held['data'], 'continuation_id': 'note-new'})
+        self.prepared('note-new', kind='shortnote', handoff=False, inputs={
+            'owner_ids': ['contact-1'], 'automation_parent': {
+                'task_id': held['id'], 'result_hash': digest(held['data']['result']), 'purpose': 'revision'}})
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': 'note-new'})
+        self.write_decisions()
+        self.run_publication()
+        self.assertEqual(self.row('note-new')['data']['publication_loop']['phase'], 'queued')
+        self.assert_single_alpha_request()
+        self.assertEqual(self.row(held['id']), held)
+
+    def test_superseded_hold_still_checks_every_joint_work_field(self):
+        held = self.held_note()
+        row = self.prepared(inputs={'result_id': 'result-shared'})
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': row['id']})
+        for location in ('inputs', 'data', 'result'):
+            for flag in ({'joint_work': True}, {'authorship': 'joint'}, {'authorship': 'joint-work'}):
+                with self.subTest(location=location, flag=flag):
+                    joint = copy.deepcopy(held)
+                    target = {'inputs': joint['request']['inputs'], 'data': joint['data'],
+                              'result': joint['data']['result']}[location]
+                    target.update(flag)
+                    self.assertEqual(p.exclusion(row, p.Snapshot([joint, row]), self.table,
+                                                 self.table['short_note_publication']),
+                                     'joint work needs its own publication decision')
+
+    def test_supersession_does_not_override_decisions_table_holds(self):
+        held = self.held_note()
+        row = self.prepared(inputs={'result_id': 'result-shared'})
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': row['id']})
+        for decision in ('HOLD', 'JOINT-WORK'):
+            with self.subTest(decision=decision):
+                table = {**self.table, 'holds': [*self.table['holds'],
+                                               {'legacy_id': 'result-shared', 'decision': decision}]}
+                self.assertEqual(p.exclusion(row, self.ledger.tasks, table, table['short_note_publication']),
+                                 'held in tables/decisions.json')
+
+    def test_supersession_requires_distinct_nonempty_string_ids(self):
+        held = self.held_note()
+        row = self.prepared(inputs={'result_id': 'result-shared'})
+        valid = {'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': row['id']}
+        invalid = [{**valid, 'successor': held['id']}]
+        for field in ('task_id', 'successor'):
+            invalid.append({key: value for key, value in valid.items() if key != field})
+            invalid.extend({**valid, field: value} for value in ('', None, 1, True, [], {}))
+        for entry in invalid:
+            with self.subTest(entry=entry), self.assertRaisesRegex(
+                    ValueError, 'SUPERSEDED requires distinct non-empty task_id and successor strings'):
+                p.exclusion(row, self.ledger.tasks, {**self.table, 'holds': [entry]},
+                            self.table['short_note_publication'])
+
+    def test_supersession_addition_and_removal_change_exclusion_digest(self):
+        held = self.held_note()
+        row = self.prepared(inputs={'result_id': 'result-shared'})
+        scope = p.exclusion_scope(row, self.ledger.tasks)
+        original = p.exclusion_inputs(scope, self.table, self.table['short_note_publication'])
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': row['id']})
+        self.assertNotEqual(p.exclusion_inputs(scope, self.table, self.table['short_note_publication']), original)
+        self.table['holds'].pop()
+        self.assertEqual(p.exclusion_inputs(scope, self.table, self.table['short_note_publication']), original)
+
+    def test_supersession_reevaluates_a_cached_related_hold_exclusion(self):
+        held = self.held_note()
+        self.prepared(inputs={'result_id': 'result-shared'})
+        self.assertEqual(self.checked_exclusions(), ['mathesis-1'])
+        excluded = self.row()
+        self.assertEqual(excluded['data']['publication_loop']['reason'], 'task or source note is held')
+        self.assertEqual(self.checked_exclusions(runs=2), [])
+        self.assertEqual(self.row(), excluded)
+        self.table['holds'].append({'decision': 'SUPERSEDED', 'task_id': held['id'], 'successor': 'mathesis-1'})
+        self.write_decisions()
+        self.assertEqual(self.checked_exclusions(), ['mathesis-1', 'mathesis-1'])
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+        self.assertIn('mathesis_delivery', self.row()['data'])
+        self.assert_single_alpha_request()
+        self.assertEqual(self.row(held['id']), held)
+
     def checked_exclusions(self, runs=1):
         """Run publication and return the task IDs whose exclusion was evaluated."""
         calls, check = [], p.check_exclusion

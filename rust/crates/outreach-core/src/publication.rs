@@ -58,6 +58,7 @@ fn value_error(message: &str) -> StageError {
         summary: object([("type", string("ValueError")), ("reason", string(message))]),
     }
 }
+
 fn encoded(value: &Value) -> StageResult<Vec<u8>> {
     Ok((dumps(
         value,
@@ -124,6 +125,22 @@ fn name(raw: &str) -> String {
     );
     casefold(&value.split_whitespace().collect::<Vec<_>>().join(" "))
 }
+pub(crate) fn superseded_tasks(table: &Value) -> outreach_canon::Result<BTreeSet<&str>> {
+    let mut superseded = BTreeSet::new();
+    for hold in array(&table["holds"]) {
+        if s(&hold["decision"]).to_uppercase() != "SUPERSEDED" {
+            continue;
+        }
+        let task_id = hold["task_id"].as_str().filter(|id| !id.is_empty());
+        let successor = hold["successor"].as_str().filter(|id| !id.is_empty());
+        crate::validation::require(
+            task_id.is_some() && successor.is_some() && task_id != successor,
+            "SUPERSEDED requires distinct non-empty task_id and successor strings",
+        )?;
+        superseded.insert(task_id.unwrap());
+    }
+    Ok(superseded)
+}
 pub(crate) fn issue_exclusion(
     row: &Value,
     rows: &[Value],
@@ -169,6 +186,7 @@ fn exclusion_inner(
     if result_id.is_some_and(truth) {
         selected.extend(related.iter().map(|r| s(&r["id"]).to_owned()));
     }
+    let superseded = superseded_tasks(table)?;
     let mut reason = None;
     for hold in array(&table["holds"]) {
         let ids: BTreeSet<_> = ["legacy_id", "task_id", "note_id", "id"]
@@ -187,7 +205,9 @@ fn exclusion_inner(
     }
     if reason.is_none() {
         for parent in parents.iter().chain(&related) {
-            if parent["data"]["review"]["verdict"] == "HOLD" {
+            if parent["data"]["review"]["verdict"] == "HOLD"
+                && !superseded.contains(s(&parent["id"]))
+            {
                 reason = Some("task or source note is held");
                 break;
             }
@@ -1003,4 +1023,107 @@ pub fn advance(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows() -> Vec<Value> {
+        parse(
+            r#"[
+                {"id":"note-old","kind":"shortnote","request":{"inputs":{"result_id":"result-shared"}},
+                 "data":{"review":{"verdict":"HOLD"}}},
+                {"id":"note-new","kind":"shortnote","request":{"inputs":{"result_id":"result-shared"}},
+                 "data":{"review":{"verdict":"PASS"}}}
+            ]"#,
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+    }
+
+    fn table(task_id: &str) -> Value {
+        object([(
+            "holds",
+            Value::Array(vec![object([
+                ("decision", string("sUpErSeDeD")),
+                ("task_id", string(task_id)),
+                ("successor", string("operator-recorded-successor")),
+            ])]),
+        )])
+    }
+
+    #[test]
+    fn superseded_holds_in_related_rows_and_lineage_keep_joint_work_excluded() {
+        for lineage in [false, true] {
+            let mut rows = rows();
+            if lineage {
+                rows[1]["request"]["inputs"]["automation_parent"] =
+                    object([("task_id", string("note-old"))]);
+            }
+            for (table, reason) in [
+                (Value::Null, Some("task or source note is held")),
+                (
+                    table("another-held-note"),
+                    Some("task or source note is held"),
+                ),
+                (table("note-old"), None),
+            ] {
+                assert_eq!(
+                    exclusion(&rows[1], &rows, &table, &Value::Null, &Value::Null)
+                        .unwrap()
+                        .0,
+                    reason
+                );
+            }
+            rows[0]["data"]["joint_work"] = true.into();
+            assert_eq!(
+                exclusion(
+                    &rows[1],
+                    &rows,
+                    &table("note-old"),
+                    &Value::Null,
+                    &Value::Null
+                )
+                .unwrap()
+                .0,
+                Some("joint work needs its own publication decision")
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_supersession_ids_cannot_lift_a_hold() {
+        let rows = rows();
+        for field in ["task_id", "successor"] {
+            for value in [
+                Value::Null,
+                string(""),
+                1.into(),
+                true.into(),
+                Value::Array(vec![]),
+                object([]),
+            ] {
+                let mut table = table("note-old");
+                table["holds"][0][field] = value;
+                assert!(exclusion(&rows[1], &rows, &table, &Value::Null, &Value::Null).is_err());
+            }
+        }
+        let mut table = table("note-old");
+        table["holds"][0]["successor"] = string("note-old");
+        assert!(exclusion(&rows[1], &rows, &table, &Value::Null, &Value::Null).is_err());
+    }
+
+    #[test]
+    fn supersession_changes_the_exclusion_digest() {
+        let rows = rows();
+        let inputs = |table| {
+            exclusion(&rows[1], &rows, &table, &Value::Null, &Value::Null)
+                .unwrap()
+                .1
+        };
+        assert_ne!(inputs(Value::Null), inputs(table("note-old")));
+    }
 }

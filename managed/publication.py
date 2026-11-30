@@ -204,9 +204,10 @@ def exclusion_inputs(scope, table, decision, metadata=None):
     """Digest every value excluded_by() reads for one scope.
 
     The lineage, the selected identities, each source/related row's review
-    verdict and joint-work fields, the holds table and the decision determine
-    the answer. Creators come from the note metadata, which the exact result
-    fixes, so callers compare the result hash separately.
+    verdict and joint-work fields, the full holds table (including SUPERSEDED
+    entries) and the decision determine the answer. Creators come from the note
+    metadata, which the exact result fixes, so callers compare the result hash
+    separately.
     """
     parents, selected, related = scope
 
@@ -267,7 +268,22 @@ class Snapshot:
         return self.rows
 
 
+def superseded_tasks(table):
+    """Validate operator supersessions and return the held task IDs they name."""
+    superseded = set()
+    for hold in table.get('holds', []):
+        if hold.get('decision', '').upper() != 'SUPERSEDED':
+            continue
+        task_id, successor = hold.get('task_id'), hold.get('successor')
+        require(isinstance(task_id, str) and bool(task_id)
+                and isinstance(successor, str) and bool(successor) and task_id != successor,
+                'SUPERSEDED requires distinct non-empty task_id and successor strings')
+        superseded.add(task_id)
+    return superseded
+
+
 def excluded_by(parents, selected, related, table, decision, metadata=None):
+    superseded = superseded_tasks(table)
     for hold in table.get('holds', []):
         targets = {hold.get(k) for k in ('legacy_id', 'task_id', 'note_id', 'id')}
         targets.update(hold.get('problem_ids', []))
@@ -275,9 +291,9 @@ def excluded_by(parents, selected, related, table, decision, metadata=None):
             return 'held in tables/decisions.json'
     for parent in parents + related:
         data, inputs = parent['data'], parent['request']['inputs']
-        # An explicit HOLD verdict holds the result. Agent holds on superseded
-        # revisions and parked operational rows do not.
-        if data.get('review', {}).get('verdict') == 'HOLD':
+        # Only an operator's explicit supersession lifts a review HOLD here.
+        # Keep checking joint-work fields even on a superseded row.
+        if data.get('review', {}).get('verdict') == 'HOLD' and parent['id'] not in superseded:
             return 'task or source note is held'
         if any(obj.get('joint_work') is True or obj.get('authorship') in {'joint', 'joint-work'}
                for obj in (inputs, data, data.get('result', {}))):

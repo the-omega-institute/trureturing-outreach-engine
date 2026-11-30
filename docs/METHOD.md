@@ -16,6 +16,14 @@ authority. No caller treats a workflow wake-up as the durable business request.
 The two coordinator jobs can be interleaved with another serialized operation;
 each reloads current durable inputs at its existing entry point.
 
+Foundation validates the original workflow files with the independently built
+Rust `tools/workflow-check` command. It owns the new platform queue field and
+the five registered writer locations: malformed queue values, cancellation of a
+queued writer, a missing writer or a changed lock fail validation. The existing
+actionlint check still validates everything else; its only filtered diagnostic
+is the exact unsupported-queue-field message covered by this Rust check.
+Remove that bridge when the pinned actionlint supports the platform field.
+
 Research agents prepare the mathematical argument, draft text and supporting files. They return the exact artifacts with hashes and identify the sources and checks that support their claims. A separate reviewer examines those artifacts and signs one exact version. Edits require review of the revised version. A signature establishes quality for the version it covers. Sending and publication each require separate authority and the applicable checks at the time of action. The human owner decides authorship, meetings and personal matters.
 
 ## Task kinds

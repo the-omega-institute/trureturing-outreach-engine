@@ -13,16 +13,16 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,354 scenarios from 587 mapped tests** (584 original converted tests
-and three independent-review scenario groups). Python runs all 2,354;
-Rust matches all **2,354**, including mailbox intake, staged inbound hydration,
+There are **2,368 scenarios from 590 mapped tests** (587 original converted tests
+and three independent-review scenario groups). Python runs all 2,368;
+Rust matches all **2,368**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
 | --- | ---: | ---: |
 | `test_mathesis_delivery.DeliveryTests` | 17 | 34 |
 | `test_pre_reviewed.PreReviewedTests` | 13 | 21 |
-| `test_publication.PublicationTests` | 70 | 203 |
+| `test_publication.PublicationTests` | 73 | 217 |
 | `test_sent_events.SentEventsTests` | 28 | 39 |
 | `test_mailbox_triage.TriageTests` | 46 | 64 |
 | `test_bounces` | 7 | 10 |
@@ -46,6 +46,10 @@ formalization requests and prior-work issues. The counts by source suite are:
 The publication cases include legacy metadata projection, role-selected handoff members,
 canonical publication names, terminal package diagnostics, revised-result recovery and
 transient download retries, alongside the equal-priority arrival-order regression.
+Legacy short notes with one PDF and one non-ZIP source archive wait with backoff
+until a live Mathesis descendant owns publication of its reviewed ZIP handoff.
+Version-2 terminal records are rechecked; ambiguous or missing PDF/ZIP selections
+remain terminal.
 Nonfinite JSON numbers, lone surrogates, excessive nesting and deterministic ZIP
 member failures remain terminal without scheduling another download attempt.
 Original tests remain, including assertions about restart recovery and operator

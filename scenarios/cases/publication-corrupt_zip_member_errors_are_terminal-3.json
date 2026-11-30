@@ -624,7 +624,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Error -3 while decompressing data: invalid block type",
               "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
@@ -825,7 +825,7 @@
       "result": false,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "0afa19cb94b754aa6e25cd6cea45ed5dbb673f21e51b72a994aa34fec0e5c7a2"
+        "digest": "cb7e8ec313a0630af085774114f315e286aef662554abfc9a2f750c7c364bb96"
       }
     }
   ],
@@ -1211,7 +1211,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Error -3 while decompressing data: invalid block type",
               "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
@@ -1299,7 +1299,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "That compression method is not supported",
               "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",

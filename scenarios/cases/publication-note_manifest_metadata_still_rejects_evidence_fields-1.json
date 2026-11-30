@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "b4fa24c5b3e5637d374a5459f3086e1753631253e65ddca6a891964da5946958"
+        "digest": "a51522108ea31b8f4cfe15a2e81f5a8b60bf56adca529f06c723440ed7ef35ee"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic",
               "result_hash": "2b47350d306ea8e3ed1d383a4202a344ef4c36d9c078da8e977233a0f38cc1fb",

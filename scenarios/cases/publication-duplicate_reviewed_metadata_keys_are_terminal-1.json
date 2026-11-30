@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "ed3c37d7ad2c593e3b01f33601e3a66160779780b294435deb78f13c7252ce0c"
+        "digest": "28120e645da88f51802c6c86a4eb47b8687e709197c6bf420e598bc9509c1ae8"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Duplicate JSON key: metadata",
               "result_hash": "db6d151f869592683d1ff3f9783a51a4d560328ff8631a326b70eb64dffa90d0",

@@ -566,7 +566,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "fb6ac7cf7e693768718ca057f4a51ec7f96f66eb16640ddb444db0d7e31c4725"
+        "digest": "009029404c1444863bc761e205345695c97aa8e66fe2f64bd799bc54419cc14c"
       }
     }
   ],
@@ -782,7 +782,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "Invalid JSON constant: NaN",
               "result_hash": "6772f094a89abdb14349a4424e4808c0af916dc86e93e3f50a401418d9cdb8d2",

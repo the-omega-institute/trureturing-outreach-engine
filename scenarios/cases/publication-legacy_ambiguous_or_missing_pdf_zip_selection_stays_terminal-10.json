@@ -1,0 +1,2714 @@
+{
+  "schema_version": 1,
+  "id": "publication-legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal-10",
+  "source_test": "test_publication.PublicationTests.test_legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal",
+  "stage": "publication",
+  "now": 2000604700.0,
+  "workflow": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "installation": {
+    "repositories": {
+      "data": "example/outreach"
+    },
+    "schema_version": 1,
+    "paused": true,
+    "max_active": 24,
+    "prompt_max_characters": 120000,
+    "kind_quota": "equal",
+    "followup_lane": true,
+    "sandbox_pool": {
+      "max_sandboxes": 4,
+      "agents_per_sandbox": 6,
+      "rotate_after_agents": 24,
+      "quota_blocked_max_agents_placed": 192,
+      "prioritize_correspondence_notes": true,
+      "groups": [
+        {
+          "name": "notes",
+          "kinds": [
+            "shortnote",
+            "mathesis",
+            "firstcontact"
+          ],
+          "max_sandboxes": 1
+        },
+        {
+          "name": "mail",
+          "kinds": [
+            "reply",
+            "research",
+            "submission",
+            "daily"
+          ],
+          "max_sandboxes": 1
+        }
+      ]
+    },
+    "pipeline": {
+      "enabled": false,
+      "max_new_tasks_per_tick": 4,
+      "backfill_result_ids": [],
+      "daily": false,
+      "auto_backfill": false,
+      "backfill_per_tick": 1,
+      "backfill_pending_limit": 16
+    },
+    "kinds": {
+      "firstcontact": false,
+      "reply": false,
+      "research": false,
+      "shortnote": false,
+      "daily": false,
+      "mathesis": false,
+      "submission": false
+    },
+    "automation": {
+      "enabled": false,
+      "automatic_mail": false,
+      "max_new_tasks_per_tick": 6,
+      "max_revisions": 3,
+      "shortnote_extra_uplift_rounds": 2,
+      "routine_academic_mail": "automatic after exact independent review and fresh mailbox checks",
+      "user_decision_mail": "ask, then preserve as user-owned draft for manual sending"
+    },
+    "agent_template": {
+      "profile": {
+        "model": "gpt-6.1-sol",
+        "reasoning_effort": "high",
+        "permissions": {
+          "services": [
+            "api-github-pat",
+            "oracle"
+          ]
+        }
+      }
+    },
+    "mailbox_adapter": "unconfigured",
+    "home_domains": [
+      "campus.example.invalid",
+      "alumni.example.invalid"
+    ],
+    "mailbox": {
+      "account": "owner@example.invalid",
+      "live_since": "2000-01-01T00:00:00Z",
+      "cross_conversation_guard": true,
+      "max_total_attachment_bytes": 26214400,
+      "service_attention_domains": [
+        "overleaf.com"
+      ],
+      "editorial_domains": [
+        "editorialmanager.com",
+        "manuscriptcentral.com",
+        "aps.org",
+        "msp.org",
+        "arxiv.org",
+        "springernature.com",
+        "iop.org",
+        "ams.org",
+        "elsevier.com",
+        "wiley.com"
+      ],
+      "team_addresses": [
+        "coauthor@example.invalid"
+      ],
+      "team_addresses_note": "Configured coauthors",
+      "acceptance_recipients": [
+        "contributor@example.invalid"
+      ]
+    },
+    "claude_loop": "local, started by the user later",
+    "publication_selection": "explicit per note; review alone never publishes",
+    "mathesis": {
+      "mode": "disabled",
+      "submission_credentials": "configured session",
+      "author_confirmation": "required by the existing Mathesis contract",
+      "base_url": "https://mathesis.example.invalid",
+      "completion": "verified durable receipt; downstream review and presentation are Mathesis responsibilities",
+      "legacy_migration_per_tick": 3,
+      "acceptance_submission": "00000000-0000-0000-0000-000000000000"
+    },
+    "github": {
+      "service": "api-github-pat",
+      "user_service_id": "00000000-0000-0000-0000-000000000000"
+    },
+    "identity": {
+      "team_authors": [
+        "Blaire Mercer",
+        "Avery Reed"
+      ],
+      "owner_labels": [
+        "owner",
+        "Avery Reed"
+      ],
+      "first_names": [
+        "Avery",
+        "Blaire"
+      ],
+      "firstcontact_signature": "Best regards,\nAvery and Blaire\nExample University; Example Research Group",
+      "firstcontact_opening_terms": [
+        "avery reed",
+        "blaire mercer",
+        "example university",
+        "example research group"
+      ],
+      "reply_affiliation_markers": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_patterns": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_prefixes": [
+        "EU"
+      ],
+      "author_facts": {
+        "Avery Reed": {
+          "affiliation": "Example University",
+          "email": "owner@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country",
+          "google_scholar": "https://scholar.example.invalid/profile"
+        },
+        "Blaire Mercer": {
+          "affiliation": "Example Research Group",
+          "email": "coauthor@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country"
+        },
+        "ai_statement": "Configured in the private data repository.",
+        "funding": "Configured in the private data repository.",
+        "competing_interests": "Configured in the private data repository.",
+        "originality": "Configured in the private data repository.",
+        "unknown_ask_once": "Configured in the private data repository.",
+        "defaults": "Configured in the private data repository.",
+        "who_are_you_answer": "Configured in the private data repository.",
+        "affiliation_note": "Configured in the private data repository.",
+        "coauthor_background_answer": "Configured in the private data repository."
+      },
+      "direct_display_decision_ref": "example-direct-display",
+      "shortnote_creators": [
+        {
+          "name": "Blaire Mercer",
+          "affiliation": "Example Research Group"
+        },
+        {
+          "name": "Avery Reed",
+          "affiliation": "Example University"
+        }
+      ],
+      "submission_scope": "independent-team"
+    },
+    "credentials": {
+      "nyx_base_url": "https://auth.example.invalid",
+      "nyx_legacy_issuer": "https://legacy-auth.example.invalid",
+      "nyx_owner": "example-owner",
+      "graph_tenant": "example-tenant",
+      "graph_client": "example-client"
+    },
+    "cma": {
+      "token_base_url": "https://worker.example.invalid",
+      "proxy_base_url": "https://auth.example.invalid/api/v1/proxy/s/cma"
+    },
+    "independent_review": {
+      "enabled": false,
+      "max_active": 2,
+      "github": {
+        "service": "github-review-read",
+        "user_service_id": "dedicated-read-only-input-connection",
+        "read_only": true
+      },
+      "profile": {
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high"
+      },
+      "register_author_contacts": true,
+      "max_active_per_group": 1
+    }
+  },
+  "config": {
+    "paused": false,
+    "kinds": {
+      "mathesis": true,
+      "shortnote": true
+    },
+    "mathesis": {
+      "mode": "deliver"
+    }
+  },
+  "initial_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "61b6057e50ba700108ed26b414429da43721a148ea6a2bb7981aa52139561bd7",
+          "payload": {
+            "binding": {
+              "result_hash": "9619b49fb8e7a5e1d11ab82b23f6321df3f2b249074bb1cc4f977ebaf78c0953",
+              "task_id": "note-two-pdfs",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "9a9031e660aa6c09ffdee05fef3569bf1dc3a019af657a88739f03d4e621ac5e",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "03b4a434097a1fcea04c1932b7aff93e886fd77311ada3e73ae632dcd1e99c9c",
+          "payload": {
+            "binding": {
+              "result_hash": "fa9eea0ae7fc446387f3bce63581b1cc31ccfe5bafdbe5bc10bec00c3c1dfff5",
+              "task_id": "note-two-pdfs",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "4d0edd67bc6d0cf33567d3075731f14795ecf25d16b5d735d4b7c3610218a126",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "a0fcd9aa5db311deedf70f9a4df09738499bff3822f45ba342c78010a55156db",
+          "payload": {
+            "binding": {
+              "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+              "task_id": "note-two-pdfs",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "917460998e5c6bf3bfe81cb0115b80c0b3535f3f6e5f95dbf4f9c8dc2832d876",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "383a8874bdcf896259d6bdcc6e9a117decf5e1d90e540267a594ee2d484f7738",
+          "payload": {
+            "binding": {
+              "result_hash": "64b7aacb3678f713010dc5b11b66669fe434cd48f2a65434a096d97b8f840748",
+              "task_id": "note-two-zips",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "e0af0a246a5a3db592ce8686615a602536810955763263707820dfab18f42b01",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1d3c97c49f03fa5d85a71f30f0c2ae81ce0ab3939253b89571f30739452e7dcb",
+          "payload": {
+            "binding": {
+              "result_hash": "a8aeee9eb65891e83cf2b9e6b43d03613e539e4938a510b1cbf731aea0568cd4",
+              "task_id": "note-two-zips",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "64c075aca96d23b95da3119d3d66b202ad0529d31da2d9c66dbb4a241130b340",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "780f2fa1d1e413fe1f792b31607fec65bf910bf6c4191daccf53cf7f0b4b9bb2",
+          "payload": {
+            "binding": {
+              "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+              "task_id": "note-two-zips",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "841bcbfc672660c00b04b441286a20e423f970d14c54063a3b582af522cc94e2",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "fc423b5bbb8256fc00eec3bc65f1642b95ac0bb6d56f4086bb995d757251ae32",
+          "payload": {
+            "binding": {
+              "result_hash": "70b477dbe1357fa1d79ed9f28eab0fe9dd7b5f94dc8170d564a51007f16ba2ec",
+              "task_id": "note-missing-pdf",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "f53abb67f518fdc07347c6147847123ae539d0a573900cc8005405c0b08204ea",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "ff154751b6eb4f1e5edda944c71c8cc3775d0c98b86738212777231140c64b1c",
+          "payload": {
+            "binding": {
+              "result_hash": "2dc3523e8515c18e1741a741242e04a9c2ecee27cc9b936f66112696653070cd",
+              "task_id": "note-missing-pdf",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "3d18ac3337a7df96b8609e0e4220c1d1ed967b94ca81288d680109467645093d",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "6a75024f890a82452177d6630f540213e760c217bcbd607c2ebbc17ef12ceefc",
+          "payload": {
+            "binding": {
+              "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+              "task_id": "note-missing-pdf",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "3106daa0ed42e8a1d566b4f09a54db61775a4c82e95ba70fe234320f27bff552",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "52a1830f816961d388cdc47cd2fd17f73851a89f9632c17c5144638de20ed3c4",
+          "payload": {
+            "binding": {
+              "result_hash": "e4930a40812fc69609c7d737a3bd6a453e2075a1af99da921899f3c56d87d591",
+              "task_id": "note-missing-source",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "1f5d54db2a12c4cab5a9cf32700c1aae7670b2ce111cf31ec4a696dbf5771feb",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "bef10b057071520d56574f484538c13fa00a7cedf256408328af96af07a3082c",
+          "payload": {
+            "binding": {
+              "result_hash": "df4064b0e4663edd18a3012f793f3c5b30923b0a4cd34336dc5d98bd3d564d2a",
+              "task_id": "note-missing-source",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "2a7dfbc93df3a0e9057697241291c9f89c7ffca9f536d484d172be85db7be12d",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "5bc1f94e8a0e7145bcee13206d20b08c8b70f9ff82158368b044f843808ffa4d",
+          "payload": {
+            "binding": {
+              "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+              "task_id": "note-missing-source",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "9d5cedf2a60769de0fc907ebf1a11a8337f74339adf360bad4e0af9949499620",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "54338e524f42992cc5b8cda3a2b27133f5d47386fc5acf1531bf7e6ad9a42345",
+          "payload": {
+            "binding": {
+              "result_hash": "9a0fa8497f81f866299708c0f9f70043bf3078332047930ba52432afde8ceb8a",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "053e32de3832c8b6ae59e952fcffc2138c07d5571336935f79c36f33c730a2a8",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "88e55514471597ec23d01897b368790dc55a1e40a68d94f62a7a55d78fa94186",
+          "payload": {
+            "binding": {
+              "result_hash": "de9b01920e605a24374977b0fcc38c3599b7f67eeefd8c0e80ad1b36b0873e44",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "c69e45dc3493a992f33feb07291e7ab2105e821f6add43022a6686c52a3bf6b7",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1649a6c7680b82d21003cad0788d2e6cb4aa99aa3a3488ef51a060a71d07fa57",
+          "payload": {
+            "binding": {
+              "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "cb35ab4a3b21478d9c901784c4c88edc7b88004ce028e7bdff9f078468563469",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": []
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 45
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "seq": 1,
+          "id": "note-two-pdfs",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "id": "note-two-pdfs",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "id": "note-two-pdfs",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "61b6057e50ba700108ed26b414429da43721a148ea6a2bb7981aa52139561bd7"
+          }
+        },
+        {
+          "seq": 4,
+          "id": "note-two-pdfs",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 5,
+          "id": "note-two-pdfs",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 6,
+          "id": "note-two-pdfs",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "03b4a434097a1fcea04c1932b7aff93e886fd77311ada3e73ae632dcd1e99c9c"
+          }
+        },
+        {
+          "seq": 7,
+          "id": "note-two-pdfs",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 8,
+          "id": "note-two-pdfs",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "a0fcd9aa5db311deedf70f9a4df09738499bff3822f45ba342c78010a55156db"
+          }
+        },
+        {
+          "seq": 9,
+          "id": "note-two-pdfs",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 10,
+          "id": "note-two-zips",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 11,
+          "id": "note-two-zips",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 12,
+          "id": "note-two-zips",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "383a8874bdcf896259d6bdcc6e9a117decf5e1d90e540267a594ee2d484f7738"
+          }
+        },
+        {
+          "seq": 13,
+          "id": "note-two-zips",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 14,
+          "id": "note-two-zips",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 15,
+          "id": "note-two-zips",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "1d3c97c49f03fa5d85a71f30f0c2ae81ce0ab3939253b89571f30739452e7dcb"
+          }
+        },
+        {
+          "seq": 16,
+          "id": "note-two-zips",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 17,
+          "id": "note-two-zips",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "780f2fa1d1e413fe1f792b31607fec65bf910bf6c4191daccf53cf7f0b4b9bb2"
+          }
+        },
+        {
+          "seq": 18,
+          "id": "note-two-zips",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 19,
+          "id": "note-missing-pdf",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 20,
+          "id": "note-missing-pdf",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 21,
+          "id": "note-missing-pdf",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "fc423b5bbb8256fc00eec3bc65f1642b95ac0bb6d56f4086bb995d757251ae32"
+          }
+        },
+        {
+          "seq": 22,
+          "id": "note-missing-pdf",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 23,
+          "id": "note-missing-pdf",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 24,
+          "id": "note-missing-pdf",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "ff154751b6eb4f1e5edda944c71c8cc3775d0c98b86738212777231140c64b1c"
+          }
+        },
+        {
+          "seq": 25,
+          "id": "note-missing-pdf",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 26,
+          "id": "note-missing-pdf",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "6a75024f890a82452177d6630f540213e760c217bcbd607c2ebbc17ef12ceefc"
+          }
+        },
+        {
+          "seq": 27,
+          "id": "note-missing-pdf",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 28,
+          "id": "note-missing-source",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 29,
+          "id": "note-missing-source",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 30,
+          "id": "note-missing-source",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "52a1830f816961d388cdc47cd2fd17f73851a89f9632c17c5144638de20ed3c4"
+          }
+        },
+        {
+          "seq": 31,
+          "id": "note-missing-source",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 32,
+          "id": "note-missing-source",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 33,
+          "id": "note-missing-source",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "bef10b057071520d56574f484538c13fa00a7cedf256408328af96af07a3082c"
+          }
+        },
+        {
+          "seq": 34,
+          "id": "note-missing-source",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 35,
+          "id": "note-missing-source",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "5bc1f94e8a0e7145bcee13206d20b08c8b70f9ff82158368b044f843808ffa4d"
+          }
+        },
+        {
+          "seq": 36,
+          "id": "note-missing-source",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 37,
+          "id": "note-two-pdfs-non-zip",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 38,
+          "id": "note-two-pdfs-non-zip",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 39,
+          "id": "note-two-pdfs-non-zip",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "54338e524f42992cc5b8cda3a2b27133f5d47386fc5acf1531bf7e6ad9a42345"
+          }
+        },
+        {
+          "seq": 40,
+          "id": "note-two-pdfs-non-zip",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 41,
+          "id": "note-two-pdfs-non-zip",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 42,
+          "id": "note-two-pdfs-non-zip",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "88e55514471597ec23d01897b368790dc55a1e40a68d94f62a7a55d78fa94186"
+          }
+        },
+        {
+          "seq": 43,
+          "id": "note-two-pdfs-non-zip",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 44,
+          "id": "note-two-pdfs-non-zip",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "1649a6c7680b82d21003cad0788d2e6cb4aa99aa3a3488ef51a060a71d07fa57"
+          }
+        },
+        {
+          "seq": 45,
+          "id": "note-two-pdfs-non-zip",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "note-two-pdfs",
+          "request": {
+            "id": "note-two-pdfs",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "c04dfebe24fd9f9dd16f309871f8f554b00a0141784653a69a355e8f8bd87437",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 14,
+                  "name": "other.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "note-pdf",
+                  "sha256": "c596b329f54431ca91d1811b5f73b5d4f615a83a322e323af870a5371533f0eb"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-pdfs",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+                "task_id": "note-two-pdfs",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "917460998e5c6bf3bfe81cb0115b80c0b3535f3f6e5f95dbf4f9c8dc2832d876",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-two-zips",
+          "request": {
+            "id": "note-two-zips",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "a0a079fd5162121dd3f9b100817dcd6534a8c68d37547773941977df6be21009",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 5,
+                  "name": "other.zip",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "source-archive",
+                  "sha256": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-zips",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+                "task_id": "note-two-zips",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "841bcbfc672660c00b04b441286a20e423f970d14c54063a3b582af522cc94e2",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-missing-pdf",
+          "request": {
+            "id": "note-missing-pdf",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "705939da7564ff9d5c84c9bfbe7d689103ed03bf3bc7623485c571ba2ec65f65",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-missing-pdf",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+                "task_id": "note-missing-pdf",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "3106daa0ed42e8a1d566b4f09a54db61775a4c82e95ba70fe234320f27bff552",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-missing-source",
+          "request": {
+            "id": "note-missing-source",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "8c6e0350a4a99d849f757402f0028cddff78ae2e432d5c4ba32bc6479973e31e",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-missing-source",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+                "task_id": "note-missing-source",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "9d5cedf2a60769de0fc907ebf1a11a8337f74339adf360bad4e0af9949499620",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-two-pdfs-non-zip",
+          "request": {
+            "id": "note-two-pdfs-non-zip",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "6a66ecf92918731fd01a1e1f66d6e81dfae700fb6d74608987726a5fad9c6ccc",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 14,
+                  "name": "other.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "note-pdf",
+                  "sha256": "c596b329f54431ca91d1811b5f73b5d4f615a83a322e323af870a5371533f0eb"
+                },
+                {
+                  "bytes": 9,
+                  "name": "note-source.tar.gz",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "source-archive",
+                  "sha256": "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-pdfs-non-zip",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+                "task_id": "note-two-pdfs-non-zip",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "cb35ab4a3b21478d9c901784c4c88edc7b88004ce028e7bdff9f078468563469",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "initial_files": {
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFtdfQ==",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "adapter_attributes": {
+    "releases": {
+      "repo": "fixture/repo",
+      "tag": "outreach-control"
+    }
+  },
+  "options": {
+    "previous": []
+  },
+  "admissions": [],
+  "script": [],
+  "expected_final_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "03b4a434097a1fcea04c1932b7aff93e886fd77311ada3e73ae632dcd1e99c9c",
+          "payload": {
+            "binding": {
+              "result_hash": "fa9eea0ae7fc446387f3bce63581b1cc31ccfe5bafdbe5bc10bec00c3c1dfff5",
+              "task_id": "note-two-pdfs",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "4d0edd67bc6d0cf33567d3075731f14795ecf25d16b5d735d4b7c3610218a126",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1649a6c7680b82d21003cad0788d2e6cb4aa99aa3a3488ef51a060a71d07fa57",
+          "payload": {
+            "binding": {
+              "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "cb35ab4a3b21478d9c901784c4c88edc7b88004ce028e7bdff9f078468563469",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1d3c97c49f03fa5d85a71f30f0c2ae81ce0ab3939253b89571f30739452e7dcb",
+          "payload": {
+            "binding": {
+              "result_hash": "a8aeee9eb65891e83cf2b9e6b43d03613e539e4938a510b1cbf731aea0568cd4",
+              "task_id": "note-two-zips",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "64c075aca96d23b95da3119d3d66b202ad0529d31da2d9c66dbb4a241130b340",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "383a8874bdcf896259d6bdcc6e9a117decf5e1d90e540267a594ee2d484f7738",
+          "payload": {
+            "binding": {
+              "result_hash": "64b7aacb3678f713010dc5b11b66669fe434cd48f2a65434a096d97b8f840748",
+              "task_id": "note-two-zips",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "e0af0a246a5a3db592ce8686615a602536810955763263707820dfab18f42b01",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "52a1830f816961d388cdc47cd2fd17f73851a89f9632c17c5144638de20ed3c4",
+          "payload": {
+            "binding": {
+              "result_hash": "e4930a40812fc69609c7d737a3bd6a453e2075a1af99da921899f3c56d87d591",
+              "task_id": "note-missing-source",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "1f5d54db2a12c4cab5a9cf32700c1aae7670b2ce111cf31ec4a696dbf5771feb",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "54338e524f42992cc5b8cda3a2b27133f5d47386fc5acf1531bf7e6ad9a42345",
+          "payload": {
+            "binding": {
+              "result_hash": "9a0fa8497f81f866299708c0f9f70043bf3078332047930ba52432afde8ceb8a",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "053e32de3832c8b6ae59e952fcffc2138c07d5571336935f79c36f33c730a2a8",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "5bc1f94e8a0e7145bcee13206d20b08c8b70f9ff82158368b044f843808ffa4d",
+          "payload": {
+            "binding": {
+              "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+              "task_id": "note-missing-source",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "9d5cedf2a60769de0fc907ebf1a11a8337f74339adf360bad4e0af9949499620",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "61b6057e50ba700108ed26b414429da43721a148ea6a2bb7981aa52139561bd7",
+          "payload": {
+            "binding": {
+              "result_hash": "9619b49fb8e7a5e1d11ab82b23f6321df3f2b249074bb1cc4f977ebaf78c0953",
+              "task_id": "note-two-pdfs",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "9a9031e660aa6c09ffdee05fef3569bf1dc3a019af657a88739f03d4e621ac5e",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "6a75024f890a82452177d6630f540213e760c217bcbd607c2ebbc17ef12ceefc",
+          "payload": {
+            "binding": {
+              "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+              "task_id": "note-missing-pdf",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "3106daa0ed42e8a1d566b4f09a54db61775a4c82e95ba70fe234320f27bff552",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "780f2fa1d1e413fe1f792b31607fec65bf910bf6c4191daccf53cf7f0b4b9bb2",
+          "payload": {
+            "binding": {
+              "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+              "task_id": "note-two-zips",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "841bcbfc672660c00b04b441286a20e423f970d14c54063a3b582af522cc94e2",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "88e55514471597ec23d01897b368790dc55a1e40a68d94f62a7a55d78fa94186",
+          "payload": {
+            "binding": {
+              "result_hash": "de9b01920e605a24374977b0fcc38c3599b7f67eeefd8c0e80ad1b36b0873e44",
+              "task_id": "note-two-pdfs-non-zip",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "c69e45dc3493a992f33feb07291e7ab2105e821f6add43022a6686c52a3bf6b7",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "a0fcd9aa5db311deedf70f9a4df09738499bff3822f45ba342c78010a55156db",
+          "payload": {
+            "binding": {
+              "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+              "task_id": "note-two-pdfs",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "917460998e5c6bf3bfe81cb0115b80c0b3535f3f6e5f95dbf4f9c8dc2832d876",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "bef10b057071520d56574f484538c13fa00a7cedf256408328af96af07a3082c",
+          "payload": {
+            "binding": {
+              "result_hash": "df4064b0e4663edd18a3012f793f3c5b30923b0a4cd34336dc5d98bd3d564d2a",
+              "task_id": "note-missing-source",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "2a7dfbc93df3a0e9057697241291c9f89c7ffca9f536d484d172be85db7be12d",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "fc423b5bbb8256fc00eec3bc65f1642b95ac0bb6d56f4086bb995d757251ae32",
+          "payload": {
+            "binding": {
+              "result_hash": "70b477dbe1357fa1d79ed9f28eab0fe9dd7b5f94dc8170d564a51007f16ba2ec",
+              "task_id": "note-missing-pdf",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "f53abb67f518fdc07347c6147847123ae539d0a573900cc8005405c0b08204ea",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "ff154751b6eb4f1e5edda944c71c8cc3775d0c98b86738212777231140c64b1c",
+          "payload": {
+            "binding": {
+              "result_hash": "2dc3523e8515c18e1741a741242e04a9c2ecee27cc9b936f66112696653070cd",
+              "task_id": "note-missing-pdf",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "3d18ac3337a7df96b8609e0e4220c1d1ed967b94ca81288d680109467645093d",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": []
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 45
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-pdfs",
+          "revision": 1,
+          "seq": 1,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-pdfs",
+          "revision": 2,
+          "seq": 2,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "61b6057e50ba700108ed26b414429da43721a148ea6a2bb7981aa52139561bd7"
+          },
+          "id": "note-two-pdfs",
+          "revision": 3,
+          "seq": 3,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs",
+          "revision": 4,
+          "seq": 4,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs",
+          "revision": 5,
+          "seq": 5,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "03b4a434097a1fcea04c1932b7aff93e886fd77311ada3e73ae632dcd1e99c9c"
+          },
+          "id": "note-two-pdfs",
+          "revision": 6,
+          "seq": 6,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs",
+          "revision": 7,
+          "seq": 7,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "a0fcd9aa5db311deedf70f9a4df09738499bff3822f45ba342c78010a55156db"
+          },
+          "id": "note-two-pdfs",
+          "revision": 8,
+          "seq": 8,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs",
+          "revision": 9,
+          "seq": 9,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-zips",
+          "revision": 1,
+          "seq": 10,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-zips",
+          "revision": 2,
+          "seq": 11,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "383a8874bdcf896259d6bdcc6e9a117decf5e1d90e540267a594ee2d484f7738"
+          },
+          "id": "note-two-zips",
+          "revision": 3,
+          "seq": 12,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-zips",
+          "revision": 4,
+          "seq": 13,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-zips",
+          "revision": 5,
+          "seq": 14,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "1d3c97c49f03fa5d85a71f30f0c2ae81ce0ab3939253b89571f30739452e7dcb"
+          },
+          "id": "note-two-zips",
+          "revision": 6,
+          "seq": 15,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-zips",
+          "revision": 7,
+          "seq": 16,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "780f2fa1d1e413fe1f792b31607fec65bf910bf6c4191daccf53cf7f0b4b9bb2"
+          },
+          "id": "note-two-zips",
+          "revision": 8,
+          "seq": 17,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-zips",
+          "revision": 9,
+          "seq": 18,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-missing-pdf",
+          "revision": 1,
+          "seq": 19,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-missing-pdf",
+          "revision": 2,
+          "seq": 20,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "fc423b5bbb8256fc00eec3bc65f1642b95ac0bb6d56f4086bb995d757251ae32"
+          },
+          "id": "note-missing-pdf",
+          "revision": 3,
+          "seq": 21,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-pdf",
+          "revision": 4,
+          "seq": 22,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-pdf",
+          "revision": 5,
+          "seq": 23,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "ff154751b6eb4f1e5edda944c71c8cc3775d0c98b86738212777231140c64b1c"
+          },
+          "id": "note-missing-pdf",
+          "revision": 6,
+          "seq": 24,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-pdf",
+          "revision": 7,
+          "seq": 25,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "6a75024f890a82452177d6630f540213e760c217bcbd607c2ebbc17ef12ceefc"
+          },
+          "id": "note-missing-pdf",
+          "revision": 8,
+          "seq": 26,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-pdf",
+          "revision": 9,
+          "seq": 27,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-missing-source",
+          "revision": 1,
+          "seq": 28,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-missing-source",
+          "revision": 2,
+          "seq": 29,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "52a1830f816961d388cdc47cd2fd17f73851a89f9632c17c5144638de20ed3c4"
+          },
+          "id": "note-missing-source",
+          "revision": 3,
+          "seq": 30,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-source",
+          "revision": 4,
+          "seq": 31,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-source",
+          "revision": 5,
+          "seq": 32,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "bef10b057071520d56574f484538c13fa00a7cedf256408328af96af07a3082c"
+          },
+          "id": "note-missing-source",
+          "revision": 6,
+          "seq": 33,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-source",
+          "revision": 7,
+          "seq": 34,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "5bc1f94e8a0e7145bcee13206d20b08c8b70f9ff82158368b044f843808ffa4d"
+          },
+          "id": "note-missing-source",
+          "revision": 8,
+          "seq": 35,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-missing-source",
+          "revision": 9,
+          "seq": 36,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-pdfs-non-zip",
+          "revision": 1,
+          "seq": 37,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-two-pdfs-non-zip",
+          "revision": 2,
+          "seq": 38,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "54338e524f42992cc5b8cda3a2b27133f5d47386fc5acf1531bf7e6ad9a42345"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 3,
+          "seq": 39,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 4,
+          "seq": 40,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 5,
+          "seq": 41,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "88e55514471597ec23d01897b368790dc55a1e40a68d94f62a7a55d78fa94186"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 6,
+          "seq": 42,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 7,
+          "seq": 43,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "1649a6c7680b82d21003cad0788d2e6cb4aa99aa3a3488ef51a060a71d07fa57"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 8,
+          "seq": 44,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-two-pdfs-non-zip",
+          "revision": 9,
+          "seq": 45,
+          "state": "approved"
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-missing-pdf",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-missing-pdf",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "90b6f1a309d6fc88a6fc84ecb98a6df6e2e72bf2bbfb9d817c49dccfadd49dc0",
+                "task_id": "note-missing-pdf",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "3106daa0ed42e8a1d566b4f09a54db61775a4c82e95ba70fe234320f27bff552",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-missing-pdf",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-missing-pdf",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "705939da7564ff9d5c84c9bfbe7d689103ed03bf3bc7623485c571ba2ec65f65",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-missing-source",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-missing-source",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "6dc802c280a1ad1edb71824f453abbb812b0a55f5350e3e89954b449cbfb6409",
+                "task_id": "note-missing-source",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "9d5cedf2a60769de0fc907ebf1a11a8337f74339adf360bad4e0af9949499620",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-missing-source",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-missing-source",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "8c6e0350a4a99d849f757402f0028cddff78ae2e432d5c4ba32bc6479973e31e",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 14,
+                  "name": "other.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs",
+                  "role": "note-pdf",
+                  "sha256": "c596b329f54431ca91d1811b5f73b5d4f615a83a322e323af870a5371533f0eb"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-pdfs",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "13dccd9d5ef38141d893c65686e4074da78dda7e06786a68d777390c524fd59c",
+                "task_id": "note-two-pdfs",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "917460998e5c6bf3bfe81cb0115b80c0b3535f3f6e5f95dbf4f9c8dc2832d876",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-two-pdfs",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-two-pdfs",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "c04dfebe24fd9f9dd16f309871f8f554b00a0141784653a69a355e8f8bd87437",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 14,
+                  "name": "other.pdf",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "note-pdf",
+                  "sha256": "c596b329f54431ca91d1811b5f73b5d4f615a83a322e323af870a5371533f0eb"
+                },
+                {
+                  "bytes": 9,
+                  "name": "note-source.tar.gz",
+                  "release_tag": "outreach-task-note-two-pdfs-non-zip",
+                  "role": "source-archive",
+                  "sha256": "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-pdfs-non-zip",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "adc83def05ad2bb5bc0e5056f2620e44649dee580260d12a6d4e4686f17a07d9",
+                "task_id": "note-two-pdfs-non-zip",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "cb35ab4a3b21478d9c901784c4c88edc7b88004ce028e7bdff9f078468563469",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-two-pdfs-non-zip",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-two-pdfs-non-zip",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "6a66ecf92918731fd01a1e1f66d6e81dfae700fb6d74608987726a5fad9c6ccc",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 3,
+              "phase": "invalid-package",
+              "reason": "Await the reviewed PDF/source ZIP package",
+              "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 5,
+                  "name": "other.zip",
+                  "release_tag": "outreach-task-note-two-zips",
+                  "role": "source-archive",
+                  "sha256": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-two-zips",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "78d6342ed41b098616750725bc617abe883c5a2d6d2ea74e076d69a1b5d8ed54",
+                "task_id": "note-two-zips",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "841bcbfc672660c00b04b441286a20e423f970d14c54063a3b582af522cc94e2",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-two-zips",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-two-zips",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "a0a079fd5162121dd3f9b100817dcd6534a8c68d37547773941977df6be21009",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "expected_final_files": {
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFtdfQ==",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "expected_writes": []
+}

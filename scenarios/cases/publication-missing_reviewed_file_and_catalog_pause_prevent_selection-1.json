@@ -528,7 +528,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "92a31caf05e1a6b5a5fa08cb99e4371ee581c51468464ef8b65ec11b6ad9e568"
+        "digest": "8a89bbba15f74ce635826dc61404112d2a32ded4c4060d354d423ba348b86516"
       }
     }
   ],
@@ -718,7 +718,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "handoff.json: expected exactly one source-archive artifact; found []",
               "result_hash": "7d2aad1c9d86ee7b496af769b45e10cde09847e34e144006404751cdd006fbbf",

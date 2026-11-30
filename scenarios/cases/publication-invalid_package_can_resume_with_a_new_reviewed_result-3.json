@@ -500,7 +500,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "metadata.json: missing fields []; unknown fields ['unknown']",
               "result_hash": "adaeccb2fe57bfda17b90e443596194bd8be7545ecf30983be855890fa1b3338",

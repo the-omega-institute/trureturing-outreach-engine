@@ -2,11 +2,13 @@
 import base64
 import contextlib
 import copy
+import gzip
 import hashlib
 import io
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1054,6 +1056,75 @@ class PublicationTests(unittest.TestCase):
         self.run_publication()
         self.assertEqual(len(p.notes.queue(self.gh.catalog, self.gh)), 1)
         self.assertNotIn('mathesis_delivery', self.row('note-1')['data'])
+
+    def non_zip_note(self):
+        row = self.legacy_metadata(self.metadata)
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w') as archive:
+            source = b'Synthetic checked source'
+            member = tarfile.TarInfo('note.tex'); member.size = len(source)
+            archive.addfile(member, io.BytesIO(source))
+        artifacts = [a for a in row['data']['result']['artifacts'] if a['role'] != 'source-archive']
+        artifacts.append(self.artifact(row, 'note-source.tar.gz', gzip.compress(raw.getvalue(), mtime=0),
+                                       'source-archive'))
+        return self.review_artifacts(row, artifacts)
+
+    def test_non_zip_shortnote_waits_then_mathesis_handoff_publishes(self):
+        note = self.non_zip_note()
+        now = self.ledger.tasks.clock()
+        self.ledger.tasks.clock = lambda: now
+        self.run_publication()
+        waiting = self.row(note['id'])
+        loop = waiting['data']['publication_loop']
+        self.assertEqual((loop['phase'], loop['step'], loop['last_error']),
+                         ('pending', 'package', 'GateError'))
+        self.assertEqual(loop['reason'], 'Await the reviewed PDF/source ZIP package')
+        self.assertEqual(loop['next_retry_at'], now + p.FAILURE_BACKOFF[0])
+        self.assertEqual(p.recheck.next_at(self.ledger.tasks, 'publication', note['id'],
+                                          [loop['result_hash'], loop['decision_hash']]), loop['next_retry_at'])
+        self.assertNotIn('retryable', loop)
+        self.assertFalse(self.gh.registrations)
+        self.assertFalse(self.gh.releases)
+        self.run_publication()
+        self.assertEqual(self.row(note['id']), waiting)
+        self.prepared(inputs={'note_sources': [{'task_id': note['id'],
+                                                'result_hash': digest(note['data']['result'])}]})
+        self.run_publication()
+        self.assertEqual(self.row(note['id']), waiting)
+        self.assertEqual(self.row()['data']['publication_loop']['phase'], 'queued')
+        self.assertIn('mathesis_delivery', self.row()['data'])
+        self.assertEqual(len(p.notes.queue(self.gh.catalog, self.gh)), 1)
+
+    def test_non_zip_shortnote_rechecks_terminal_record_from_previous_rules(self):
+        note = self.non_zip_note()
+        data = copy.deepcopy(note['data'])
+        data['publication_loop'] = {
+            'phase': 'invalid-package', 'retryable': False, 'package_rule_version': 2,
+            'result_hash': digest(data['result']),
+            'decision_hash': digest(self.table['short_note_publication']),
+        }
+        self.ledger.tasks.update(note['id'], note['revision'], note['state'], data)
+        self.run_publication()
+        self.assertEqual(self.row(note['id'])['data']['publication_loop']['phase'], 'pending')
+
+    def test_legacy_ambiguous_or_missing_pdf_zip_selection_stays_terminal(self):
+        for mode in ('two-pdfs', 'two-zips', 'missing-pdf', 'missing-source', 'two-pdfs-non-zip'):
+            with self.subTest(mode=mode):
+                name = 'note-' + mode
+                row = self.legacy_metadata(self.metadata, name=name)
+                artifacts = row['data']['result']['artifacts']
+                if mode.startswith('two-pdfs'):
+                    artifacts.append(self.artifact(row, 'other.pdf', b'%PDF-1.4\nOther', 'note-pdf'))
+                if mode == 'two-zips':
+                    artifacts.append(self.artifact(row, 'other.zip', b'other', 'source-archive'))
+                if mode in {'missing-source', 'two-pdfs-non-zip'}:
+                    artifacts = [a for a in artifacts if a['role'] != 'source-archive']
+                if mode == 'two-pdfs-non-zip':
+                    artifacts.append(self.artifact(row, 'note-source.tar.gz', b'synthetic', 'source-archive'))
+                if mode == 'missing-pdf':
+                    artifacts = [a for a in artifacts if a['role'] != 'note-pdf']
+                self.review_artifacts(row, artifacts)
+                self.assert_invalid_package(name, 'Await the reviewed PDF/source ZIP package')
 
     def test_disclosure_without_lean_and_decision_reference_come_from_record(self):
         self.metadata['evidence_url'] = 'https://sample.example.invalid/written-proof'

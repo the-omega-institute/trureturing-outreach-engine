@@ -561,7 +561,7 @@
       "result": true,
       "saved_snapshot": {
         "generation": 1,
-        "digest": "afc63e44ade8a7b5e509b8d3d4a572b280587d759a1303a4415f1136860cc9a9"
+        "digest": "40f290da054ee9287730397fa1bec0e9c9113c06abee3b53da172f1d41aab62d"
       }
     }
   ],
@@ -777,7 +777,7 @@
               "decision_ref": "test:standing-decision",
               "diagnostic": "InvalidPackage",
               "last_error": "InvalidPackage",
-              "package_rule_version": 2,
+              "package_rule_version": 3,
               "phase": "invalid-package",
               "reason": "note-v2.pdf does not match metadata revision 1",
               "result_hash": "f3fa3709020cc6acb508698b45fab3597f48018e76e9696c01beb1b1343d6839",

@@ -1280,6 +1280,9 @@ def main(argv=None):
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, zipfile.BadZipFile) as error:
         result = {'status': 'failed', 'error': str(error)[:500]}
     raw = w.encode(result)
+    # Transport the existing private result to the native business-outcome judge.
+    if os.environ.get("OUTREACH_DELIVERY_RESULT"):
+        Path(os.environ["OUTREACH_DELIVERY_RESULT"]).write_bytes(raw)
     if args.output:
         Path(args.output).write_bytes(raw)
     print(raw.decode(), end='')

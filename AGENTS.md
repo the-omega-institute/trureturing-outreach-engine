@@ -1,6 +1,6 @@
 # Engine development
 
-Use Python and the standard library for engine code. Run
+Core orchestration, state, provider integration, recovery, validation and publication controls belong in Rust. Existing Python execution is a migration boundary; do not add new pipeline behavior there or use a Rust wrapper to claim it has migrated. Reuse the existing pure Rust core and its typed ports. Run
 `python3 -m unittest discover -s managed/tests` and the short-note tests before
 changing coordinator or delivery behavior.
 

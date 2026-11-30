@@ -17,3 +17,7 @@ outreach-canon.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "outreach-delivery-outcome"
+path = "src/delivery_outcome.rs"

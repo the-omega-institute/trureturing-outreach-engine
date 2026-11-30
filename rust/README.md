@@ -692,3 +692,20 @@ Phase 3e still needs advance/admission orchestration, pipeline and continuations
 maintenance, and the cutover switch with the remaining production composition
 and rollback gates. Python remains the sole production ledger writer throughout
 this branch.
+
+## Hosted delivery outcome
+
+`outreach-delivery-outcome --result PRIVATE_JSON` is the native final business
+outcome in Coordinator delivery and the standalone Delivery workflow. The
+existing transport emits its result into the runner temporary directory before
+this control reads it. Only aggregate counts reach public stdout. Failed items,
+attention, unknown status, missing evidence and malformed evidence fail the job.
+The control never retries or creates a deposit and never sends correspondence.
+
+This migrates the outcome authority only. The scheduled tick, persistence and
+provider adapters still run through Python and are not Rust-complete. The next
+cutover must implement live adapters for the existing pure Rust ports and one
+fenced production ledger writer, then switch the real scheduled entry point.
+A Rust process launching the old Python tick is not an implementation of that
+cutover. Preserve original operation handles and verify the actual provider
+receipts before retiring an execution path.

@@ -100,12 +100,23 @@ jobs:
           python-version: '3.12'
       - name: Prepare data
         run: python3 -m managed.hosted checkout
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+        with:
+          toolchain: 1.95.0
+      - name: Build native delivery outcome control
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml --bin outreach-delivery-outcome
       - name: Process delivery queue
         env:
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
           PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
           OUTREACH_NOTE_REQUEST: ${{ secrets.OUTREACH_NOTE_REQUEST }}
+          OUTREACH_DELIVERY_RESULT: ${{ runner.temp }}/delivery-result.json
           NOTE_ACTION: drain
           SHORT_NOTE_CREATION_RECOVERY_SECONDS: ${{ vars.SHORT_NOTE_CREATION_RECOVERY_SECONDS || '3600' }}
           SHORT_NOTE_DISCOVERY_MAX_PAGES: ${{ vars.SHORT_NOTE_DISCOVERY_MAX_PAGES || '40' }}
         run: python3 -m managed.hosted notes
+      - name: Verify actual delivery outcome in Rust
+        if: always()
+        env:
+          RESULT: ${{ runner.temp }}/delivery-result.json
+        run: rust/target/release/outreach-delivery-outcome --result "$RESULT"

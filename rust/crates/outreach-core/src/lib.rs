@@ -1,6 +1,7 @@
 //! Pure read-only operator views. Adapters supply data, configuration and time.
 pub mod builders;
 pub mod delivery;
+pub mod delivery_outcome;
 mod digest;
 pub mod envelopes;
 mod exceptions;

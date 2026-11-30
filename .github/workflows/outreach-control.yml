@@ -73,7 +73,7 @@ jobs:
           OUTREACH_GRAPH_CACHE: ${{ secrets.OUTREACH_GRAPH_CACHE }}
           FORCE_REFRESH: ${{ inputs.refresh_credentials || 'false' }}
         run: python3 -m managed.hosted credentials
-      - name: Run coordinator
+      - name: ${{ (inputs.action || 'tick') == 'tick' && 'Run coordinator tick' || 'Run coordinator diagnostic' }}
         env:
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}
           CONTROL_ACTION: ${{ inputs.action == 'notes' && 'status' || inputs.action || 'tick' }}

@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 use yaml_rust2::{Yaml, YamlLoader};
+pub mod coverage;
 
 pub type Result<T> = std::result::Result<T, String>;
 const WRITER: &str = "outreach-control-single-writer";
@@ -12,7 +13,7 @@ const REGISTERED: [(&str, &str); 5] = [
     ("outreach-control.yml", "coordinator"),
     ("outreach-control.yml", "delivery"),
     ("short-notes.yml", ""),
-    ("result-coverage.yml", ""),
+    ("result-coverage.yml", "coverage"),
     ("methodology-publish.yml", ""),
 ];
 pub fn parse(source: &str) -> Result<Yaml> {
@@ -76,13 +77,7 @@ fn concurrency(
     }
     let registered = REGISTERED.contains(&(file, job));
     if registered {
-        let correct_group = if file == "result-coverage.yml" {
-            // This caller retains its existing inactive-run guard.
-            group.contains("'outreach-control-single-writer'")
-                && group.contains("format('outreach-coverage-skipped-")
-        } else {
-            group == WRITER
-        };
+        let correct_group = group == WRITER;
         if !correct_group
             || queue.as_str() != Some("max")
             || value["cancel-in-progress"].as_bool() != Some(false)

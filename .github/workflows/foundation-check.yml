@@ -37,4 +37,4 @@ jobs:
           # The preceding Rust check fully owns this newly supported platform
           # field until actionlint recognizes it. Every other diagnostic stays.
           args: >-
-            -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"$'
+            -ignore ^unexpected\x20key\x20\x22queue\x22\x20for\x20\x22concurrency\x22\x20section[.]\x20expected\x20one\x20of\x20\x22cancel-in-progress\x22,\x20\x22group\x22$

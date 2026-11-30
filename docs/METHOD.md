@@ -16,6 +16,14 @@ authority. No caller treats a workflow wake-up as the durable business request.
 The two coordinator jobs can be interleaved with another serialized operation;
 each reloads current durable inputs at its existing entry point.
 
+Coverage admission consumes the successful `Run coordinator tick` step in the
+exact source run/attempt. A failed delivery cannot invalidate that completed
+tick. Scheduled and manually awakened ticks share this contract; diagnostic
+steps do not admit coverage. The native admission job has only a read token and
+no private data credential. Only an admitted coverage job enters the writer
+queue and receives its existing private credential. Whole-workflow success is
+not used as a substitute for the producing step's receipt.
+
 Foundation validates the original workflow files with the independently built
 Rust `tools/workflow-check` command. It owns the new platform queue field and
 the five registered writer locations: malformed queue values, cancellation of a

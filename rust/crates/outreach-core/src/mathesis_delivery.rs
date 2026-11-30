@@ -955,6 +955,7 @@ fn publication_gate(replay: &Replay<'_>, row: &Value, metadata: &Value) -> Stage
             .filter_map(Value::as_str)
             .map(str::to_owned),
     );
+    let superseded = crate::publication::superseded_tasks(table)?;
     for hold in crate::array(&table["holds"]) {
         let mut targets: BTreeSet<String> = ["legacy_id", "task_id", "note_id", "id"]
             .iter()
@@ -980,7 +981,7 @@ fn publication_gate(replay: &Replay<'_>, row: &Value, metadata: &Value) -> Stage
         let data = &related["data"];
         let inputs = &related["request"]["inputs"];
         check(
-            data["review"]["verdict"] != "HOLD"
+            (data["review"]["verdict"] != "HOLD" || superseded.contains(s(&related["id"])))
                 && ![inputs, data, &data["result"]].iter().any(|v| {
                     v["joint_work"] == true
                         || ["joint", "joint-work"].contains(&s(&v["authorship"]))

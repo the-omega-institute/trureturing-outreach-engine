@@ -266,6 +266,7 @@ fn identities(row: &Value) -> BTreeSet<String> {
 fn excluded(row: &Value, rows: &[Value], decisions: &Value) -> std::result::Result<bool, String> {
     let parents = lineage(row, rows)?;
     let selected: BTreeSet<_> = parents.iter().flat_map(|r| identities(r)).collect();
+    let superseded = crate::publication::superseded_tasks(decisions).map_err(|e| e.to_string())?;
     for hold in array(&decisions["holds"]) {
         let targets: BTreeSet<_> = ["legacy_id", "task_id", "note_id", "id"]
             .iter()
@@ -284,7 +285,7 @@ fn excluded(row: &Value, rows: &[Value], decisions: &Value) -> std::result::Resu
         ["shortnote", "mathesis"].contains(&s(&r["kind"])) && !identities(r).is_disjoint(&selected)
     })) {
         let data = &parent["data"];
-        if data["review"]["verdict"] == "HOLD"
+        if (data["review"]["verdict"] == "HOLD" && !superseded.contains(s(&parent["id"])))
             || [&parent["request"]["inputs"], data, &data["result"]]
                 .iter()
                 .any(|v| {

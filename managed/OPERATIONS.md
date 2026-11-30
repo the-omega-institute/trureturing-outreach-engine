@@ -174,6 +174,15 @@ read/validation contracts, including review rubrics and parent authorization.
 
 ## Recover one short-note Zenodo publication
 
+The maintained `tables/decisions.json` `holds` list excludes publication for
+matching `HOLD` and `JOINT-WORK` entries; to park a superseded review-HOLD revision,
+add `{"decision": "SUPERSEDED", "task_id": "note-old", "successor": "note-new"}`
+(decision labels are case-insensitive, and both IDs must be distinct non-empty strings).
+`successor` is informational for the operator: the rule keys on `task_id` and
+skips only that row's review HOLD when checking related notes or lineage.
+Joint-work checks and other holds still apply, and the held revision still
+requires its own exact PASS to publish.
+
 Use **Coordinator → Run workflow → action=notes** on a revision containing the
 recovery implementation. Select `note_action=status` and set `note_id` to inspect
 one note; leave the revision and recovery fields empty for status. The coordinator

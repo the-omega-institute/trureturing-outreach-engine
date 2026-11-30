@@ -245,6 +245,24 @@ def generate(folder):
     row['data']['review']['binding']['workflow_hash'] = current
     row['data']['review']['reviewer'] = 'hosted-cma-review'
     fixtures.append(('hosted-review', root, *build(root, [row], {'tasks':[row]})))
+    # Operator supersessions lift only the named review HOLD in exception views.
+    for variant in ('held', 'superseded', 'different-task', 'lineage', 'joint-work', 'invalid'):
+        root = folder / ('superseded-hold-' + variant); base(root)
+        successor = test_exceptions.passed('note-new', inputs={'result_id': 'result-shared'})
+        successor['request']['workflow_hash'] = current
+        successor['data']['review']['binding']['workflow_hash'] = current
+        held = test_exceptions.task('note-old', kind='shortnote', state='held',
+                                    inputs={'result_id': 'result-shared'}, review={'verdict': 'HOLD'})
+        entry = {'decision': 'sUpErSeDeD', 'task_id': 'note-old', 'successor': 'operator-recorded-successor'}
+        if variant == 'different-task': entry['task_id'] = 'another-held-note'
+        if variant == 'lineage':
+            successor['request']['inputs']['automation_parent'] = {'task_id': 'note-old'}
+        if variant == 'joint-work': held['data']['joint_work'] = True
+        if variant == 'invalid': entry['successor'] = ''
+        write(root / 'tables/decisions.json', {'holds': [] if variant == 'held' else [entry],
+                                             'short_note_publication': {'enabled': True}})
+        rows = [held, successor]
+        fixtures.append(('superseded-hold-' + variant, root, *build(root, rows, {'tasks': rows})))
     # Holding-restage parent authorization is a read gate in both implementations.
     for variant in ('pass', 'revoked', 'changed-artifacts', 'referenced', 'changed-reference',
                     'partial-pass', 'partial-unapplied', 'partial-revoked'):

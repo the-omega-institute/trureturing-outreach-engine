@@ -31,7 +31,9 @@ on:
         default: false
 
 concurrency:
-  group: outreach-control-single-writer
+  # Tick events are replaceable wake-up hints over durable inputs. Explicit
+  # operator actions retain their own workflow while waiting for the writer.
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.action != 'tick' && format('outreach-operator-{0}', github.run_id) || 'outreach-coordinator-wakeups' }}
   cancel-in-progress: false
 
 permissions:
@@ -47,6 +49,10 @@ env:
 
 jobs:
   coordinator:
+    concurrency:
+      group: outreach-control-single-writer
+      queue: max
+      cancel-in-progress: false
     environment: outreach-runtime
     runs-on: ubuntu-latest
     timeout-minutes: 18
@@ -67,7 +73,7 @@ jobs:
           OUTREACH_GRAPH_CACHE: ${{ secrets.OUTREACH_GRAPH_CACHE }}
           FORCE_REFRESH: ${{ inputs.refresh_credentials || 'false' }}
         run: python3 -m managed.hosted credentials
-      - name: Run coordinator
+      - name: ${{ (inputs.action || 'tick') == 'tick' && 'Run coordinator tick' || 'Run coordinator diagnostic' }}
         env:
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}
           CONTROL_ACTION: ${{ inputs.action == 'notes' && 'status' || inputs.action || 'tick' }}
@@ -87,6 +93,10 @@ jobs:
   # in the shared single-writer group it stayed pending and was cancelled by
   # the next scheduled tick, so queued publications never moved.
   delivery:
+    concurrency:
+      group: outreach-control-single-writer
+      queue: max
+      cancel-in-progress: false
     needs: coordinator
     if: ${{ (inputs.action || 'tick') == 'tick' || inputs.action == 'notes' }}
     runs-on: ubuntu-latest

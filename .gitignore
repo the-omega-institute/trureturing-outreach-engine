@@ -19,3 +19,4 @@ __pycache__/
 /tables/
 /data/
 /SPLIT-REPORT.md
+/tools/workflow-check/target/

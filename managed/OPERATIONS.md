@@ -209,10 +209,16 @@ before any effect. Paused notes stay paused; batch and time limits still apply. 
 empty-inventory waits have `phase=needs_attention` and `discovery_pending=true`;
 scheduled drains recheck them after the grace period. Ambiguous or inconsistent
 inventories stay parked for explicit inspection.
-The single concurrency group permits only one pending run. Even with
-`cancel-in-progress: false`, the next scheduled run can cancel a pending manual
-dispatch. Confirm that the manual run was not cancelled and that delivery ran;
-if it was cancelled, redispatch the same selection.
+Routine tick workflows coalesce replaceable wake-up hints. Explicit operator
+workflows keep their own run identities. The coordinator and delivery jobs use
+the same `outreach-control-single-writer` lock with `queue: max`, as do standalone
+delivery, coverage and methodology publication. This retains up to 100 waiting
+writer operations without allowing parallel writers or a new tick replacing a
+manual recovery. Ordering follows when each run/job starts waiting, not dispatch
+time. Check the original run and private receipt; a full queue can still reject
+an additional request. A cancelled run with no executed job has no publication
+effect and may be redispatched with the same selection. An uncertain started
+operation must first be reconciled through its original handle.
 
 Inspect the `short-note-<id>` Release in the configured **private data repository**.
 Its JSON body is the retained state: check `versions["<revision>"]` for `phase`,
@@ -495,8 +501,8 @@ waits for the public record, delivers the same two files to Mathesis with
 `paper.archive_doi`, and reads both back. The receipt is kept as a workflow
 artifact.
 
-Dispatch shortly after a Coordinator run has started: a pending run in this
-group is replaced when another run queues. If Zenodo published but Mathesis
+The shared writer queue retains this explicit publication request while routine
+ticks coalesce separately. If Zenodo published but Mathesis
 delivery failed, re-dispatch with `existing_zenodo_doi` set to the exact-version
 DOI from the receipt; never re-run `live` without it, or a second deposit is
 created. Example for a later version:

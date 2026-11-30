@@ -6,28 +6,46 @@ on:
     types: [completed]
   workflow_dispatch:
 
-concurrency:
-  # A cancelled/manual diagnostic Coordinator must not acquire the writer lock
-  # and replace a pending tick before this workflow's job can be skipped.
-  group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule')) && 'outreach-control-single-writer' || format('outreach-coverage-skipped-{0}', github.run_id) }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
-env:
-  OUTREACH_DATA_ROOT: ${{ github.workspace }}/data
-  OUTREACH_DATA_REPO: ${{ secrets.OUTREACH_DATA_REPO }}
-  OUTREACH_DATA_BRANCH: ${{ vars.OUTREACH_DATA_BRANCH }}
-  OUTREACH_ENGINE_REPO: ${{ github.repository }}
-  OUTREACH_PUBLIC_LOG: '1'
-  GH_TOKEN: ${{ secrets.OUTREACH_DATA_TOKEN }}
-
 jobs:
+  admission:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.source.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+      - name: Admit the exact successful tick without private writer credentials
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo run --locked --manifest-path tools/workflow-check/Cargo.toml -- coverage-source
   coverage:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule') }}
+    needs: admission
+    if: needs.admission.outputs.eligible == 'true'
+    concurrency:
+      group: outreach-control-single-writer
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      OUTREACH_DATA_ROOT: ${{ github.workspace }}/data
+      OUTREACH_DATA_REPO: ${{ secrets.OUTREACH_DATA_REPO }}
+      OUTREACH_DATA_BRANCH: ${{ vars.OUTREACH_DATA_BRANCH }}
+      OUTREACH_ENGINE_REPO: ${{ github.repository }}
+      OUTREACH_PUBLIC_LOG: '1'
+      GH_TOKEN: ${{ secrets.OUTREACH_DATA_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:

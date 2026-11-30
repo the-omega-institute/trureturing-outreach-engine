@@ -4,6 +4,34 @@
 
 The coordinator runs on a schedule as the serialized writer of the task ledger. Producers stage immutable requests. The coordinator records an intended external action before executing it. If the outcome is uncertain, it checks the original operation or message identifier before retrying. Requests identify the engine source and operative policy by revision so their workflow can be reconstructed.
 
+Routine tick workflows share a replaceable wake-up slot; explicit operator
+actions keep independent workflow identities. Each coordinator and delivery job
+then enters the same `outreach-control-single-writer` concurrency group with
+GitHub's `queue: max`, as do standalone delivery, coverage and methodology
+publication. At most one writer runs. Up to 100 requests can wait without a new
+tick replacing an operator recovery. The platform orders requests by when they
+start waiting; dispatch order is not a guarantee. A full queue rejects additional
+runs, so the original immutable request and run identity remain the recovery
+authority. No caller treats a workflow wake-up as the durable business request.
+The two coordinator jobs can be interleaved with another serialized operation;
+each reloads current durable inputs at its existing entry point.
+
+Coverage admission consumes the successful `Run coordinator tick` step in the
+exact source run/attempt. A failed delivery cannot invalidate that completed
+tick. Scheduled and manually awakened ticks share this contract; diagnostic
+steps do not admit coverage. The native admission job has only a read token and
+no private data credential. Only an admitted coverage job enters the writer
+queue and receives its existing private credential. Whole-workflow success is
+not used as a substitute for the producing step's receipt.
+
+Foundation validates the original workflow files with the independently built
+Rust `tools/workflow-check` command. It owns the new platform queue field and
+the five registered writer locations: malformed queue values, cancellation of a
+queued writer, a missing writer or a changed lock fail validation. The existing
+actionlint check still validates everything else; its only filtered diagnostic
+is the exact unsupported-queue-field message covered by this Rust check.
+Remove that bridge when the pinned actionlint supports the platform field.
+
 Research agents prepare the mathematical argument, draft text and supporting files. They return the exact artifacts with hashes and identify the sources and checks that support their claims. A separate reviewer examines those artifacts and signs one exact version. Edits require review of the revised version. A signature establishes quality for the version it covers. Sending and publication each require separate authority and the applicable checks at the time of action. The human owner decides authorship, meetings and personal matters.
 
 ## Task kinds

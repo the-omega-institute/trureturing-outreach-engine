@@ -1,4 +1,4 @@
-"""Round-7 regressions copied from the round-6 reviewer probes. Synthetic identifiers."""
+"""Conversation isolation and exact reviewed-entry validation; synthetic identifiers."""
 import copy
 from datetime import timedelta
 import unittest
@@ -17,7 +17,7 @@ def keep(entry):
     return {'entry_id': entry['entry_id'], 'action': 'keep', 'reason': 'A decline needs no reply.'}
 
 
-class Round7(esc.EscalationTests):
+class IsolationTests(esc.EscalationTests):
     def all_answer_text(self, value):
         """Every answer string reachable from a user_answers list."""
         out = []
@@ -70,7 +70,7 @@ class Round7(esc.EscalationTests):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite(Round7(name) for name in loader.getTestCaseNames(Round7) if name in Round7.__dict__)
+    return unittest.TestSuite(IsolationTests(name) for name in loader.getTestCaseNames(IsolationTests) if name in IsolationTests.__dict__)
 
 
 if __name__ == '__main__':

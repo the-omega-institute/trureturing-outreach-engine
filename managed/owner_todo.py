@@ -215,7 +215,8 @@ def owner_todo(work, root, now=None) -> dict:
     for item in work.get('holding_escalations', []):
         task = {**tasks.get(item['task_id'], {}), **item}
         row, _, _ = row_for(task, decision=True)
-        age = int(item['age_hours'] * 3600)
+        age = waiting({'received_at': item.get('received_at') or
+                       item.get('mailbox_observation', {}).get('at')}, 'received_at')
         row = {**row, 'age_seconds': age, 'content': item['reason'],
                'conversation': item['conversation'], 'message_id': item['message_id'],
                'notes': age_note(age) + '，来信日期：' + (row['incoming_date'] or '未知') +

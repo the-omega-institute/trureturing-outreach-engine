@@ -418,9 +418,7 @@ class Tasks:
             SELECT id, COALESCE(json_extract(data,'$.owner_question_opened_at'),
                 (SELECT MIN(e.at) FROM task_events e WHERE e.id=tasks.id AND e.state='awaiting-user'),
                 (SELECT MIN(e.at) FROM task_events e WHERE e.id=tasks.id))
-                AS opened_at, (SELECT count(*) FROM json_each(data,'$.result.routing.questions') q
-                 WHERE NOT EXISTS (SELECT 1 FROM json_each(data,'$.resolved_holding_questions') c
-                                   WHERE c.value=json_extract(q.value,'$.id'))) AS question_count
+                AS opened_at, json_array_length(data,'$.result.routing.questions') AS question_count
             FROM tasks
             WHERE state='awaiting-user' AND (
                 NOT ? OR (kind IN ('reply','research')
@@ -563,9 +561,10 @@ class Tasks:
         from .thread_staging import effective_inputs
         packet = row['data'].get('packet_override') or (row['data'].get('result') or {}).get('packet') or {}
         target = {**packet, **effective_inputs(row)}
-        # An unhydrated inbound reference has no dated target to compare.
-        # Hydration invokes this method again after learning the conversation.
-        if not target.get('thread_id') or not target.get('latest_inbound_message_id'):return row
+        # newer_reply returns false for this target; avoid decoding the ledger
+        # while staging a holding child. Hydration checks supersession again.
+        if (row['request']['inputs'].get('holding_entry_id') and
+                (not target.get('thread_id') or not target.get('latest_inbound_message_id'))):return row
         inherited = []
         for old in self.all():
             old_inputs = old['request'].get('inputs', {})
@@ -876,8 +875,7 @@ class Tasks:
             require(row['state']=='awaiting-user', 'Task is not awaiting a user decision')
             result = row['data']['result']
             require(digest(result)==envelope['result_hash'],'Decision targets an obsolete result')
-            questions = [q for q in result.get('routing', {}).get('questions', [])
-                         if q['id'] not in row['data'].get('resolved_holding_questions', [])]
+            questions = result.get('routing', {}).get('questions', [])
             data = dict(row['data'])
             if closing:
                 require(row['kind'] in CORRESPONDENCE_KINDS and questions,

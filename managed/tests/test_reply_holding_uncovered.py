@@ -5,13 +5,13 @@ from unittest.mock import patch
 
 from managed import automation
 from managed.owner_todo import owner_todo
-from test_reply_holding_round8 import Round8Tests, NOW, incoming, ask, restage, keep
+from test_reply_holding_bounded_holds import BoundedHoldTests, NOW, incoming, ask, restage, keep
 
 
 FAIL = 'managed.thread_staging.build_inbound_request'
 
 
-class Round9Tests(Round8Tests):
+class UncoveredTests(BoundedHoldTests):
 
     def test_n6_uncovered_escalation_identifies_sender_and_date(self):
         message = incoming('u', 'conv-u', age=30)
@@ -36,5 +36,5 @@ class Round9Tests(Round8Tests):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite(Round9Tests(name) for name in loader.getTestCaseNames(Round9Tests)
-                              if name in Round9Tests.__dict__)
+    return unittest.TestSuite(UncoveredTests(name) for name in loader.getTestCaseNames(UncoveredTests)
+                              if name in UncoveredTests.__dict__)

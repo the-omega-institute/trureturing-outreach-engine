@@ -202,7 +202,7 @@ class HoldingTests(unittest.TestCase):
         items = self.holding.owner_escalations(self.ledger.tasks)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['task_id'], child['id'])
-        self.assertGreaterEqual(items[0]['age_hours'], 72)
+        self.assertEqual(items[0]['received_at'], self.message['receivedDateTime'])
         view = owner_todo({'holding_escalations': items}, self.root, now=NOW)
         self.assertIn('Account access', view['operator_check']['rows'][0]['content'])
         self.assertEqual(len(self.ledger.tasks.all()), 3)
@@ -414,7 +414,7 @@ class HoldingTests(unittest.TestCase):
                 self.tick()
         self.tick()
         self.assertEqual(len(self.ledger.tasks.all()), 3)
-        self.assertEqual(self.holding.counts(self.ledger.tasks)['escalations_staged'], 1)
+        self.assertEqual(self.holding.counts(self.ledger.tasks)['escalations_staged'], 0)
 
     def test_one_pass_keeps_old_held_evidence_beyond_lookback(self):
         for index in range(3):
@@ -1245,7 +1245,7 @@ class HoldingTests(unittest.TestCase):
                 self.assertFalse(self.holding._apply(self.ledger, entries, self.cfg, self.root, 'b'*40, NOW))
                 self.assertEqual(len(self.holding_children()), 1)
                 row = self.ledger.tasks.get(triage['id'])
-                self.assertEqual(row['data']['triage_slice_rollbacks'], attempt)
+                self.assertEqual(row['data']['triage_application_attempts'], attempt)
                 automation.parent_gate(self.holding_children()[0]['request'], self.ledger.tasks)
             self.assertEqual(calls.call_count, 4)
         self.assertEqual(row['state'], 'held')

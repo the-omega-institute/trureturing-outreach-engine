@@ -13,7 +13,7 @@ def keep(entry):
     return {'entry_id': entry['entry_id'], 'action': 'keep', 'reason': 'A decline needs no reply.'}
 
 
-class Round8Tests(EscalationTests):
+class BoundedHoldTests(EscalationTests):
 
     def test_permanent_restage_failure_without_answers_has_bounded_holds(self):
         self.add('a', incoming('a', 'conv-a'))
@@ -42,5 +42,5 @@ class Round8Tests(EscalationTests):
 
 def load_tests(loader, tests, pattern):
     # Reuse fixture helpers without rerunning the inherited regression suites.
-    return unittest.TestSuite(Round8Tests(name) for name in loader.getTestCaseNames(Round8Tests)
-                              if name in Round8Tests.__dict__)
+    return unittest.TestSuite(BoundedHoldTests(name) for name in loader.getTestCaseNames(BoundedHoldTests)
+                              if name in BoundedHoldTests.__dict__)

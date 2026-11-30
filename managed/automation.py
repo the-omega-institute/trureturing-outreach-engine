@@ -912,10 +912,9 @@ def work(tasks, root, config=None):
         questions.append({'task_id': task_id, 'owner': row['owner'], 'opened_at': opened_at,
                           'result_hash': digest(result), 'request': {**row['request'], 'inputs': inputs},
                           'result': result, 'mailbox_observation': inputs.get('mailbox_observation'),
-                          'questions': [q for q in (result.get('routing') or {}).get('questions', [])
-                                        if q['id'] not in row['data'].get('resolved_holding_questions', [])]})
+                          'questions': (result.get('routing') or {}).get('questions', [])})
     follow = [{'id':r['id'], 'kind':r['kind'], 'state':r['state'],
-               'reason':r['data'].get('triage_answer_release_error') or r['data'].get('last_error') or r['data'].get('reason') or
+               'reason':r['data'].get('last_error') or r['data'].get('reason') or
                         r['data'].get('review', {}).get('reason') or r['data'].get('result',{}).get('report',''),
                **({'owner_question_blockers':r['data']['owner_question_blockers']}
                   if r['data'].get('owner_question_blockers') else {}),

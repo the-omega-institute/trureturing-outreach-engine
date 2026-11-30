@@ -69,18 +69,23 @@ class SimplifiedTests(HoldingTests):
         self.tick(now=NOW + timedelta(days=3))
         self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
 
-    def test_owner_resolution_is_durable_and_requires_a_reason(self):
+    def test_disabled_sent_preserves_escalation_until_observed_after_reenable(self):
         self.add()
         self.tick()
         triage, = self.triages()
         self.finish(triage, [{**self.action(triage, 'keep'), 'action': 'escalate'}])
         self.tick()
         item, = self.holding.owner_escalations(self.ledger.tasks)
-        with self.assertRaises(ValueError):
-            self.holding.resolve_escalation(self.ledger.tasks, item['entry_id'], '')
-        self.holding.resolve_escalation(self.ledger.tasks, item['entry_id'], 'Handled directly by owner')
-        for day in (1, 2):
-            self.tick(now=NOW + timedelta(days=day))
+        before = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        self.cfg['triage']['enabled'] = False
+        sent = {**incoming('sent', age=0), 'from': addr('owner@example.invalid')}
+        self.observe([sent])
+        self.assertEqual(self.holding._read(self.ledger.tasks, self.holding.KEY), before)
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [item])
+        self.cfg['triage']['enabled'] = True
+        self.observe([sent])
+        self.tick(now=NOW + timedelta(days=2))
         self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
         self.assertEqual(len(self.triages()), 1)
 

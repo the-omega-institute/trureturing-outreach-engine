@@ -87,14 +87,17 @@ is the authority for whether that date was scheduled; clearing holding state
 cannot recreate a daily request with different inputs. `triage.max_items`
 (default 15) selects oldest entries from at most `holding_pool.max_entries`
 (default 500). An outstanding triage prevents overlapping daily tasks.
-Disabled triage skips the holding-pool scan entirely. Global pause and disabled
-automation also defer this phase without changing decisions.
+Disabled triage skips the holding-pool scan and Sent-watermark writes entirely.
+Global pause and disabled automation do the same. Existing escalations remain
+visible and cannot clear while disabled. After re-enabling, a newer Sent observed
+by intake, Sent recording or existing reply evidence clears the escalation.
 
 The immutable triage request references complete source conversations, prior
-results, mailbox histories and source inputs in a private Release asset by name,
-byte count and SHA-256. Both Agent and reviewer must verify and read those fields
-completely. Held triages and continuations retain the same references, without a
-second embedded copy. Exact artifact references remain in each entry.
+results, mailbox histories and source inputs in one private Release asset per
+entry, by name, byte count and SHA-256. The triage Agent and reviewer must verify
+and read every entry’s asset completely. Each restaged child references only its
+own entry’s asset. Held triages and continuations retain those references without
+a second embedded copy. Exact artifact references remain in each entry.
 The Agent returns exactly one `restage`, `keep` or `escalate`
 action per entry, with no mail or submission authority. Both local and hosted
 independent reviewers receive the judgment-specific rubric. Only a PASS bound
@@ -111,18 +114,25 @@ pausing the coordinator defers application without recording a decision;
 re-enabling it applies the still-current approved action.
 Successful restaging and its per-message decision share one transaction and a
 stable immutable handle. The reply retains the reviewed prior result, selected
-artifacts and its own existing reply context. Triage never asks user questions.
+artifacts, its own existing reply context and the source task’s carried user answers. Triage never asks user questions.
 Only the restaged reply uses the existing needs-decision, awaiting-user, decide
 and answer-continuation workflow. An open question in any reply task, including
 a decision-recorded task, protects that whole conversation from daily triage.
-A repeated reply hold/failure creates one operator escalation and never restages
-the same message again. An explicit `escalate` action creates the same todo with
+A restaged reply that is held or fails creates one operator escalation, even
+when thread hydration never completed. Reconciliation follows its original
+continuation handle using the inbound identity, timestamp and observation saved
+with the restage decision; it never restages that message again. Two consecutive
+failed triage judgments or applications escalate the entry, including terminal
+agent holds, failures and exhausted review revisions. Each failed triage counts
+once; retries within its bounded application budget share one failure count.
+This releases the daily slot and lets entries beyond `max_items` progress. An explicit `escalate` action creates the same todo with
 its reason, sender, incoming date, conversation and message identity in the
-owner todo section `搁置来信需要你处理`. Escalations
-persist across new inbound and source changes; only newer Sent in that
-conversation or an owner resolution clears them. In a serialized owner/operator
-session, call `reply_holding.resolve_escalation(tasks, entry_id, reason)` and save
-the ledger to record that resolution. This authorizes no mail or retry.
+owner todo section `搁置来信需要你处理`, with age computed from the inbound
+time whenever the view is rendered. Escalations persist across new inbound and
+source changes; only a strictly newer Sent in that conversation clears them.
+There is no local owner-resolution API. `escalations_staged` counts escalation
+decisions, including restaged children that subsequently need owner attention;
+it does not count successful restages.
 Legacy triage questions migrate once to owner escalations, retaining their
 original immutable requests, results and decision evidence for owner review.
 

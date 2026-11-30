@@ -392,8 +392,10 @@ class AutomationTests(unittest.TestCase):
                 self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
                             'emails':['author@example.invalid'],'active':True}]})
                 drafts=copy.deepcopy(graph.drafts)
-                # Isolate the delivery gates from the separate revision-recovery path.
-                with patch('managed.delivery._advance_draft_revision',return_value=row):
+                # Isolate terminal delivery classification from the separate
+                # revision and stale-conflict reconciliation/backoff paths.
+                with patch('managed.delivery._advance_draft_revision',return_value=row), \
+                        patch('managed.delivery._reconcile_stale_draft_conflict',return_value=row):
                     delivery.advance(self.ledger,self.cfg,self.root,box)
                 current=self.ledger.tasks.get(row['id'])
                 self.assertEqual(current['state'],'owner-draft')

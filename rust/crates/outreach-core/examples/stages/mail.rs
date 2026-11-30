@@ -61,6 +61,7 @@ impl mail::Mailbox for Mailbox {
             R::DraftsFor(a) => ("drafts_for", vec![string(a)], object([])),
             R::RecipientHistory(a) => ("recipient_history", vec![string(a)], object([])),
             R::Thread(a) => ("thread", vec![string(a)], object([])),
+            R::ConversationMessages(a) => ("conversation_messages", vec![string(a)], object([])),
             R::Message(a) => ("message", vec![string(a)], object([])),
             R::SentItems(at) => (
                 "sent_items",

@@ -187,7 +187,7 @@ def main():
                     box = args[0] if args else None
                     attrs = {name: callable(getattr(box, name, None)) for name in
                              ('submit_tracked', 'drafts_for', 'recipient_history', 'message', 'sent_items',
-                              'drafts_folder_id', 'deleted_items_folder_id', 'verify_owner', 'matches', 'own_draft', 'thread', 'find', 'messages', 'create_draft', 'delete_draft', 'move_draft_to_deleted')}
+                              'drafts_folder_id', 'deleted_items_folder_id', 'verify_owner', 'matches', 'own_draft', 'thread', 'conversation_messages', 'find', 'messages', 'create_draft', 'delete_draft', 'move_draft_to_deleted')}
                     case['adapter_attributes']['mailbox'] = attrs
                     case['options']['mailbox'] = box is not None
                 old_save = ledger.save

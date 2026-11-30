@@ -28,6 +28,7 @@ pub enum MailboxFeature {
     Matches,
     OwnDraft,
     Thread,
+    ConversationMessages,
     Find,
     Messages,
     CreateDraft,
@@ -48,6 +49,7 @@ impl MailboxFeature {
             Self::Matches => "matches",
             Self::OwnDraft => "own_draft",
             Self::Thread => "thread",
+            Self::ConversationMessages => "conversation_messages",
             Self::Find => "find",
             Self::Messages => "messages",
             Self::CreateDraft => "create_draft",
@@ -77,6 +79,8 @@ pub enum MailboxRead {
     DraftsFor(String),
     RecipientHistory(String),
     Thread(String),
+    /// Complete, fully paginated conversation inventory across all folders.
+    ConversationMessages(String),
     Message(String),
     SentItems(Option<f64>),
     DraftsFolder,
@@ -558,7 +562,10 @@ pub fn advance(
     });
     let mut admitted = vec![];
     for row in rows {
-        if group(&row) != 0 || due(r, "owner-draft", &row["id"], &binding(&row))? {
+        if group(&row) != 0
+            || truth(&row["data"]["stale_draft_conflict"])
+            || due(r, "owner-draft", &row["id"], &binding(&row))?
+        {
             admitted.push(row);
         }
     }
@@ -569,6 +576,44 @@ pub fn advance(
         }
         let mut row = r.task(id)?;
         let mut data = row["data"].clone();
+        if row["state"] == "owner-draft" && truth(&data["stale_draft_conflict"]) {
+            if !ports.allow("delivery", s(id)) {
+                continue;
+            }
+            match drafts::reconcile_conflict(r, box_, ports, &row) {
+                Ok(updated) => {
+                    row = updated;
+                    data = row["data"].clone();
+                }
+                Err(e) => {
+                    if terminal_error(&e) {
+                        return Err(e);
+                    }
+                    let current = r.task(id)?;
+                    if !truth(&current["data"]["stale_draft_conflict"]) {
+                        // Resolution already updated the task; preserve the save error.
+                        return Err(e);
+                    }
+                    let text = error_text(&e);
+                    let text = if text.is_empty() {
+                        s(&e.summary["type"]).to_owned()
+                    } else {
+                        text.chars().take(300).collect()
+                    };
+                    drafts::block_conflict(
+                        r,
+                        ports,
+                        &current,
+                        &format!("reconciliation-read-failed: {text}"),
+                        true,
+                    )?;
+                    continue;
+                }
+            }
+            if truth(&data["stale_draft_conflict"]) && !due(r, "owner-draft", id, &binding(&row))? {
+                continue;
+            }
+        }
         if row["state"] == "owner-draft"
             && truth(&data["draft_receipt"])
             && !truth(&config["paused"])
@@ -785,6 +830,10 @@ pub fn advance(
                     return Ok(());
                 }
                 row = drafts::retire_stale(r, box_, registry, ports, &row, &p, &mut tables)?;
+                check(
+                    !truth(&row["data"]["stale_draft_conflict"]),
+                    "Stale user draft remains unresolved; preserve the draft",
+                )?;
                 data = row["data"].clone();
             }
             let mut request = row["request"].clone();
@@ -830,7 +879,6 @@ pub fn advance(
                 )?;
             }
             remove(&mut data, "last_error");
-            remove(&mut data, "stale_draft_conflict");
             if route == "owner-draft" {
                 let mut intent = data["draft_intent"].clone();
                 let recovery = !intent.is_null() && expired_intent.is_null();

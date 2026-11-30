@@ -34,6 +34,204 @@ fn live_draft(box_: &mut impl Mailbox, id: &str, after: bool) -> StageResult<Val
     }
     Ok(draft)
 }
+pub(super) fn block_conflict(
+    r: &mut Replay<'_>,
+    ports: &mut impl DeliveryPorts,
+    row: &Value,
+    reason: &str,
+    backoff: bool,
+) -> StageResult<Value> {
+    let key = format!("recheck:owner-draft:{}", s(&row["id"]));
+    let saved = r.state(&key);
+    let retry_at = if saved["binding"] == digest(&binding(row))? {
+        saved["next_at"].as_f64()
+    } else {
+        None
+    };
+    let previous = &row["data"]["stale_draft_conflict"]["blocked_reason"];
+    // A transient read failure adds no evidence that changes an existing hold.
+    let changed = previous != reason && !(backoff && truth(previous));
+    let mut row = row.clone();
+    if changed {
+        let mut data = row["data"].clone();
+        data["stale_draft_conflict"]["blocked_reason"] = string(reason);
+        r.update(&row, s(&row["state"]), data)?;
+        row = r.task(&row["id"])?;
+    }
+    if changed || (backoff && retry_at.is_none_or(|at| r.now >= at)) {
+        let mut seconds = retry_at.map(|at| (at - r.now).max(0.)).unwrap_or(1800.);
+        if backoff && seconds == 0. {
+            seconds = 1800.;
+        }
+        defer(r, "owner-draft", &row["id"], &binding(&row), seconds)?;
+        ports.save(&r.tables)?;
+    }
+    Ok(row)
+}
+fn resolve_conflict(
+    r: &mut Replay<'_>,
+    ports: &mut impl DeliveryPorts,
+    row: &Value,
+    evidence: Value,
+) -> StageResult<Value> {
+    let mut record = row["data"]["stale_draft_conflict"].clone();
+    remove(&mut record, "blocked_reason");
+    for (key, value) in evidence.as_object().expect("evidence object") {
+        record[key] = value.clone();
+    }
+    record["at"] = r.clock_value.clone();
+    let previous = &row["data"]["stale_draft_conflict_resolved"];
+    let mut history = if previous.is_object() {
+        vec![previous.clone()]
+    } else {
+        array(previous).to_vec()
+    };
+    history.push(record);
+    if history.len() > 5 {
+        history.drain(..history.len() - 5);
+    }
+    let mut data = row["data"].clone();
+    remove(&mut data, "stale_draft_conflict");
+    data["stale_draft_conflict_resolved"] = Value::Array(history);
+    if s(&data["last_error"]).starts_with("Stale user draft ") {
+        remove(&mut data, "last_error");
+    }
+    r.update(row, s(&row["state"]), data)?;
+    r.clear_state(&format!("recheck:owner-draft:{}", s(&row["id"])))?;
+    ports.save(&r.tables)?;
+    Ok(r.task(&row["id"])?)
+}
+pub(super) fn reconcile_conflict(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    ports: &mut impl DeliveryPorts,
+    row: &Value,
+) -> StageResult<Value> {
+    // Either read can veto a clear. A 403/404 needs a complete all-folder
+    // inventory lacking the immutable ID, never the filtered thread view.
+    let conflict = &row["data"]["stale_draft_conflict"];
+    let p = packet(row);
+    if !conflict.is_object()
+        || !p.is_object()
+        || !truth(&p["thread_id"])
+        || !box_.supports(MailboxFeature::Message)
+        || !box_.supports(MailboxFeature::ConversationMessages)
+    {
+        return block_conflict(
+            r,
+            ports,
+            row,
+            "complete-conversation-read-unavailable",
+            false,
+        );
+    }
+    let id = s(&conflict["remote_id"]);
+    check(!id.trim().is_empty(), "Missing draft remote ID")?;
+    let (draft, missing_status) = match box_.observe(MailboxRead::Message(id.into())) {
+        Err(e) if matches!(e.status(), Some(403 | 404)) => (Value::Null, e.status()),
+        Err(e) if e.summary["type"] == "KeyError" => (Value::Null, Some(404)),
+        result => {
+            let draft = result?;
+            check(
+                draft.is_object() && draft["id"] == id,
+                "Stale draft ID read is incomplete",
+            )?;
+            (draft, None)
+        }
+    };
+    let rows = box_.observe(MailboxRead::ConversationMessages(s(&p["thread_id"]).into()))?;
+    check(
+        rows.is_array()
+            && array(&rows)
+                .iter()
+                .all(|m| m.is_object() && truth(&m["id"])),
+        "Stale draft conversation read is incomplete",
+    )?;
+    let listed: Vec<_> = array(&rows).iter().filter(|m| m["id"] == id).collect();
+    if draft.is_null() {
+        if !listed.is_empty() {
+            return block_conflict(
+                r,
+                ports,
+                row,
+                "draft-id-unreadable-conversation-present",
+                false,
+            );
+        }
+        if missing_status == Some(403) {
+            if !box_.supports(MailboxFeature::Messages) {
+                return block_conflict(r, ports, row, "drafts-folder-read-unavailable", false);
+            }
+            let drafts = box_.observe(MailboxRead::Messages("drafts".into()))?;
+            check(
+                drafts.is_array()
+                    && array(&drafts)
+                        .iter()
+                        .all(|m| m.is_object() && truth(&m["id"])),
+                "Stale draft Drafts folder read is incomplete",
+            )?;
+            if array(&drafts).iter().any(|m| m["id"] == id) {
+                return block_conflict(r, ports, row, "draft-still-in-drafts", false);
+            }
+        }
+        return resolve_conflict(
+            r,
+            ports,
+            row,
+            object([
+                ("observation", string("hard-deleted")),
+                ("reason", string("hard-deleted")),
+                (
+                    "by_id_status",
+                    missing_status.map(Value::from).unwrap_or(Value::Null),
+                ),
+                ("parentFolderId", Value::Null),
+            ]),
+        );
+    }
+    let possible: Vec<_> = std::iter::once(&draft)
+        .chain(listed)
+        .filter(|m| m["isDraft"] != false)
+        .collect();
+    if !possible.is_empty() {
+        if !box_.supports(MailboxFeature::DraftsFolder)
+            || possible.iter().any(|m| !truth(&m["parentFolderId"]))
+        {
+            return block_conflict(r, ports, row, "draft-folder-unknown", false);
+        }
+        let folder = box_.observe(MailboxRead::DraftsFolder)?;
+        if !truth(&folder) {
+            return block_conflict(r, ports, row, "draft-folder-unknown", false);
+        }
+        if possible.iter().any(|m| m["parentFolderId"] == folder) {
+            return block_conflict(r, ports, row, "draft-still-in-drafts", false);
+        }
+    }
+    let parent = &draft["parentFolderId"];
+    let mut evidence = object([
+        ("parentFolderId", parent.clone()),
+        (
+            "lastModifiedDateTime",
+            draft["lastModifiedDateTime"].clone(),
+        ),
+    ]);
+    if draft["isDraft"] == false {
+        evidence["observation"] = string("not-draft");
+        evidence["internetMessageId"] = draft["internetMessageId"].clone();
+    } else {
+        evidence["observation"] = string("outside-drafts");
+        evidence["folder"] = string(
+            if box_.supports(MailboxFeature::DeletedFolder)
+                && *parent == box_.observe(MailboxRead::DeletedFolder)?
+            {
+                "deleteditems"
+            } else {
+                "other"
+            },
+        );
+    }
+    resolve_conflict(r, ports, row, evidence)
+}
 fn header_ids(message: &Value) -> BTreeSet<String> {
     let mut headers = std::collections::BTreeMap::new();
     for h in array(&message["internetMessageHeaders"]) {
@@ -866,8 +1064,10 @@ fn verify_stale(
     let created = &draft["createdDateTime"];
     let modified = &draft["lastModifiedDateTime"];
     if truth(created) && truth(modified) {
+        let created = gates::stamp(created);
+        let modified = gates::stamp(modified);
         check(
-            stamp(created) == stamp(modified),
+            created.is_some() && modified.is_some() && created == modified,
             "Stale draft was modified after creation",
         )?;
     } else {
@@ -968,6 +1168,7 @@ pub(super) fn retire_stale(
                         Value::Array(vec![old["id"].clone(), row["id"].clone()]),
                     ),
                     ("remote_id", evidence["remote_id"].clone()),
+                    ("blocked_reason", string("draft-still-in-drafts")),
                 ]);
                 r.update(&current, s(&current["state"]), d)?;
                 ports.save(&r.tables)?;
@@ -1018,8 +1219,21 @@ pub(super) fn retire_stale(
     r.update(&old, "superseded", data)?;
     let current = r.task(&row["id"])?;
     let mut data = current["data"].clone();
-    data["stale_draft_replacement"] = evidence;
+    data["stale_draft_replacement"] = evidence.clone();
     r.update(&current, s(&current["state"]), data)?;
     ports.save_forced(&r.tables)?;
-    Ok(r.task(&row["id"])?)
+    let current = r.task(&row["id"])?;
+    if current["data"]["stale_draft_conflict"]["remote_id"] == evidence["remote_id"] {
+        return resolve_conflict(
+            r,
+            ports,
+            &current,
+            object([
+                ("observation", string("outside-drafts")),
+                ("folder", string("deleteditems")),
+                ("parentFolderId", Value::Null),
+            ]),
+        );
+    }
+    Ok(current)
 }

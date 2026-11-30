@@ -13,9 +13,9 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,207 scenarios from 542 mapped tests** (539 original converted tests
-and three independent-review scenario groups). Python runs all 2,207;
-Rust matches all **2,207**, including mailbox intake, staged inbound hydration,
+There are **2,293 scenarios from 565 mapped tests** (562 original converted tests
+and three independent-review scenario groups). Python runs all 2,293;
+Rust matches all **2,293**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
@@ -36,7 +36,7 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_automation` | 73 | 173 |
 | `test_owner_sent` | 37 | 54 |
 | `test_draft_revision` | 22 | 53 |
-| `test_stale_owner_draft` | 8 | 13 |
+| `test_stale_owner_draft` | 31 | 99 |
 | `test_thread_staging` | 34 | 61 |
 | `test_thread_recipients` | 5 | 5 |
 | `test_reviewer_edit` | 1 | 5 |
@@ -150,6 +150,31 @@ introduction in a different conversation. Owner-sent matching and draft revision
 or stale-draft recovery run independently in Rust. Contact registration/rendering
 stays at the registry service boundary, with its evidence input checked and its
 resulting files compared.
+
+Stale owner-draft reconciliation runs every tick before workflow gates; full
+delivery retains its normal backoff while a conflict remains. Repeated ticks
+with an edited draft keep task revisions, event counts and ledger saves constant.
+The by-ID read can independently keep a Drafts hold even when the conversation
+inventory lacks that draft. Contradictory reads are tested in both directions:
+Drafts by ID versus outside-Drafts/sent in the listing, and vice versa.
+
+Hard deletion requires a by-ID 403/404 and a complete, fully paginated all-folder
+conversation inventory lacking that immutable ID. A later-page ID in any folder,
+failed pagination, incomplete inventory or uncertain read keeps the conflict
+with a stable operator blocking marker and ordinary backoff. Python/Rust parity
+also covers Deleted Items versus other folders, sent Internet-Message-ID evidence,
+pause, bounded resolution history and the existing unchanged-draft retirement
+rule. Clearing the hold removes its stale error and permits normal workflow
+re-review; it does not authorize a mail write.
+
+A due retry cannot save another draft while the recorded conflict remains, even
+when the owner's edit changes its conversation ID. Transient read failures retain
+an existing `blocked_reason`, so alternating successful and failing observations
+within backoff produce no task, event or ledger writes. Timeout and URL errors
+keep the hold even with a complete empty conversation inventory. A by-ID 403
+also requires one complete Drafts-folder read without the immutable ID. Resolution
+history drops the obsolete blocking marker, and a failed resolution save preserves
+its original error without recreating a conflict whose ID is missing.
 
 The native test
 `test_owner_draft_receipts_intents_and_stale_conflicts_are_not_terminal` deliberately

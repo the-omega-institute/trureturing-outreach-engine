@@ -408,7 +408,7 @@ def upgrade(ledger, row, root, folder, secret):
     require(exclusion(row, ledger.tasks, table, decision) is None, 'Publication is held or joint-excluded')
     source_gate(row, ledger.tasks, root)
     with tempfile.TemporaryDirectory(prefix='collection-upgrade-', dir=folder) as temp:
-        metadata, prepared, source = package(row, temp, ledger.releases)
+        metadata, prepared, source, _diagnostic = package(row, temp, ledger.releases)
         require(exclusion(row, ledger.tasks, table, decision, metadata) is None, 'Publication is held or joint-excluded')
         selected = choices(decision, metadata, Path(temp) / source)
         selected['source_file'] = source

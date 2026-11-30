@@ -145,9 +145,11 @@ impl StageError {
                 | "ConnectionRefusedError"
                 | "ConnectionResetError" => "ConnectionError",
                 "UnsupportedThreadAttachments" | "_UploadRequestError" => "GateError",
-                "JSONDecodeError" | "UnicodeError" | "GateError" | "UnparseableEvidence" => {
-                    "ValueError"
-                }
+                "JSONDecodeError"
+                | "UnicodeError"
+                | "GateError"
+                | "UnparseableEvidence"
+                | "InvalidPackage" => "ValueError",
                 "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => {
                     "UnicodeError"
                 }

@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 import zipfile
+import zlib
 
 from .policy import policy_text
 from .queue import canonical, digest, require
@@ -28,6 +29,86 @@ import service as notes
 
 FAILURE_BACKOFF = (recheck.RECHECK_SECONDS, 2 * 3600, 8 * 3600, 24 * 3600)
 MAX_FIRST_FAILURES_PER_TICK = 2
+PACKAGE_RULE_VERSION = 2
+EVIDENCE_METADATA_FIELDS = frozenset({
+    'finite_checks', 'formal_declarations', 'posing_locator', 'posing_source_url', 'written_proofs',
+})
+
+
+class InvalidPackage(ValueError):
+    """Reviewed structure or file selection cannot heal by downloading again."""
+
+
+def package_require(condition, reason):
+    if not condition:
+        raise InvalidPackage(reason)
+
+
+def reviewed_json(raw):
+    """Require unique keys and canonical UTF-8 throughout reviewed documents."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            package_require(key not in result, f'Duplicate JSON key: {key}')
+            result[key] = value
+        return result
+    def invalid_constant(value):
+        raise InvalidPackage(f'Invalid JSON constant: {value}')
+    try:
+        value = json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw,
+                           object_pairs_hook=unique, parse_constant=invalid_constant)
+        canonical(value).encode('utf-8')
+        return value
+    except (ValueError, RecursionError) as error:
+        raise InvalidPackage(str(error)) from error
+
+
+def read_reviewed_json(path):
+    try:
+        return reviewed_json(path.read_text(encoding='utf-8'))
+    except UnicodeError as error:
+        raise InvalidPackage(str(error)) from error
+
+
+def uses_legacy_metadata(result):
+    names = {a['name'] for a in result['artifacts']}
+    return 'handoff.json' not in names and not any(
+        re.fullmatch(r'note-v[1-9][0-9]*\.json', name) for name in names)
+
+
+def validate_reviewed_metadata(metadata):
+    try:
+        return notes.w.validate_metadata(metadata)
+    except (ValueError, TypeError) as error:
+        raise InvalidPackage(str(error)) from error
+
+
+def reviewed_metadata(metadata):
+    """Project legacy evidence fields without editing any reviewed public value."""
+    package_require(isinstance(metadata, dict), 'metadata.json must contain an object')
+    missing = notes.w.METADATA_FIELDS - metadata.keys()
+    extra = metadata.keys() - notes.w.METADATA_FIELDS
+    unknown = extra - EVIDENCE_METADATA_FIELDS
+    package_require(not missing and not unknown,
+            f'metadata.json: missing fields {sorted(missing)}; unknown fields {sorted(unknown)}')
+    projected = {key: value for key, value in metadata.items() if key in notes.w.METADATA_FIELDS}
+    validate_reviewed_metadata(projected)
+    return projected, sorted(extra)
+
+
+def handoff_pair(artifacts, files):
+    """Select roles from exact reviewed artifacts, then bind manifest members."""
+    package_require(isinstance(files, dict), 'handoff.json files must contain a member/hash object')
+    pair = []
+    for role, suffix in (('note-pdf', '.pdf'), ('source-archive', '.zip')):
+        members = [a['name'] for a in artifacts if a['role'] == role]
+        package_require(len(members) == 1,
+                f'handoff.json: expected exactly one {role} artifact; found {sorted(members)}')
+        member = members[0]
+        package_require(member.endswith(suffix), f'handoff.json: {role} member {member} must be {suffix}')
+        package_require(member in files, f'handoff.json: missing {role} member {member}')
+        pair.append(member)
+    return pair
 
 
 class Publications(notes.w.GitHub):
@@ -245,13 +326,13 @@ def source_gate(row, tasks, root):
 
 @recording.evidence_download
 def download(row, name, directory, releases):
-    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}', name) is not None,
+    package_require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}', name) is not None,
             'Select a safe reviewed artifact name')
     matches = [a for a in row['data']['result']['artifacts'] if a['name'] == name]
-    require(len(matches) == 1, 'The package file is not an unambiguous reviewed artifact')
+    package_require(len(matches) == 1, 'The package file is not an unambiguous reviewed artifact')
     artifact = matches[0]
-    require(artifact['release_tag'] == 'outreach-task-' + row['id'], 'Preserve the task source identity')
-    require(type(artifact['bytes']) is int and 0 < artifact['bytes'] <= notes.w.MAX_FILE,
+    package_require(artifact['release_tag'] == 'outreach-task-' + row['id'], 'Preserve the task source identity')
+    package_require(type(artifact['bytes']) is int and 0 < artifact['bytes'] <= notes.w.MAX_FILE,
             'Invalid scientific artifact size')
     path = Path(directory) / name
 
@@ -273,42 +354,61 @@ def download(row, name, directory, releases):
 @recording.package_read
 def package(row, directory, releases):
     """Materialize only the reviewed scientific package; never repack its ZIP."""
-    names = {a['name'] for a in row['data']['result']['artifacts']}
-    if 'handoff.json' in names:
-        manifest = json.loads(download(row, 'handoff.json', directory, releases).read_text())
-        require(manifest.get('schema_version') == 'outreach-mathesis-handoff.v1'
+    result = row['data']['result']
+    names = {a['name'] for a in result['artifacts']}
+    diagnostic = {}
+    handoff = 'handoff.json' in names
+    if handoff:
+        manifest = read_reviewed_json(download(row, 'handoff.json', directory, releases))
+        package_require(isinstance(manifest, dict), 'handoff.json must contain an object')
+        package_require(manifest.get('schema_version') == 'outreach-mathesis-handoff.v1'
                 and manifest.get('private_correspondence_included') is False,
                 'Select a scientific-only handoff')
-        metadata, files = manifest['source_note'], manifest['files']
+        metadata, files = manifest.get('source_note'), manifest.get('files')
+    elif uses_legacy_metadata(result):
+        metadata = read_reviewed_json(download(row, 'metadata.json', directory, releases))
+        metadata, dropped = reviewed_metadata(metadata)
+        if dropped:
+            diagnostic['dropped_metadata_keys'] = dropped
+        files = None
     else:
         manifests = sorted(n for n in names if re.fullmatch(r'note-v[1-9][0-9]*\.json', n))
-        if manifests:
-            require(len(manifests) == 1, 'Select exactly one reviewed note revision')
-            manifest = json.loads(download(row, manifests[0], directory, releases).read_text())
-            require(manifest.get('schema_version') == 'short-note.v1', 'Invalid reviewed note manifest')
-            metadata, files = manifest['metadata'], manifest['files']
-        else:
-            metadata = json.loads(download(row, 'metadata.json', directory, releases).read_text())
-            files = None
-    notes.w.validate_metadata(metadata)
-    if files is None:
+        package_require(len(manifests) == 1, 'Select exactly one reviewed note revision')
+        manifest = read_reviewed_json(download(row, manifests[0], directory, releases))
+        package_require(isinstance(manifest, dict), f'{manifests[0]} must contain an object')
+        package_require(manifest.get('schema_version') == 'short-note.v1', 'Invalid reviewed note manifest')
+        package_require({'metadata', 'files'} <= manifest.keys(),
+                        f'{manifests[0]} must include metadata and files')
+        metadata, files = manifest['metadata'], manifest['files']
+        package_require(isinstance(files, dict), f'{manifests[0]} files must contain a member/hash object')
+    validate_reviewed_metadata(metadata)
+    if handoff:
+        pdf, source = handoff_pair(row['data']['result']['artifacts'], files)
+    elif files is None:
         artifacts = row['data']['result']['artifacts']
         pdfs = [a['name'] for a in artifacts if a['role'] == 'note-pdf']
         sources = [a['name'] for a in artifacts if a['role'] == 'source-archive' and a['name'].endswith('.zip')]
-        require(len(pdfs) == len(sources) == 1, 'Await the reviewed PDF/source ZIP package')
+        package_require(len(pdfs) == len(sources) == 1, 'Await the reviewed PDF/source ZIP package')
         pdf, source = pdfs[0], sources[0]
     else:
         pdf, source = f"note-v{metadata['revision']}.pdf", f"source-v{metadata['revision']}.zip"
-        require(set(files) == {pdf, source}, 'Await the canonical reviewed PDF/source ZIP package')
+        package_require(set(files) == {pdf, source}, 'Await the canonical reviewed PDF/source ZIP package')
     for name in (pdf, source):
+        match = re.fullmatch(r'(?:note-v([0-9]+)\.pdf|source-v([0-9]+)\.zip)', name)
+        package_require(not match or int(match[1] or match[2]) == metadata['revision'],
+                        f'{name} does not match metadata revision {metadata["revision"]}')
         path = download(row, name, directory, releases)
         if files is not None:
-            require(hashlib.sha256(path.read_bytes()).hexdigest() == files[name], 'The handoff package differs')
+            package_require(hashlib.sha256(path.read_bytes()).hexdigest() == files[name],
+                    f'The {"handoff" if handoff else "reviewed note"} package differs: sha256 mismatch for member {name}')
     meta = Path(directory) / 'selected-metadata.json'
     meta.write_bytes(notes.w.encode(metadata))
-    prepared = notes.w.prepare(meta, Path(directory) / pdf, Path(directory) / source,
-                               Path(directory) / 'prepared')
-    return metadata, prepared, source
+    try:
+        prepared = notes.w.prepare(meta, Path(directory) / pdf, Path(directory) / source,
+                                   Path(directory) / 'prepared')
+    except (ValueError, zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError) as error:
+        raise InvalidPackage(str(error)) from error
+    return metadata, prepared, source, diagnostic
 
 
 def choices(decision, metadata, source):
@@ -435,6 +535,10 @@ def advance(ledger, config, root, folder, gh=None, secret=None):
     for row in rows:
         old = row['data'].get('publication_loop', {})
         result_hash = digest(row['data']['result'])
+        if (old.get('phase') == 'invalid-package' and old.get('result_hash') == result_hash
+                and old.get('decision_hash') == decision_hash
+                and old.get('package_rule_version') == PACKAGE_RULE_VERSION):
+            continue
         if old.get('phase') == 'queued' and old.get('result_hash') == result_hash:
             continue
         # Re-recording an unchanged exclusion took ~5 s per row on every tick
@@ -483,7 +587,8 @@ def advance(ledger, config, root, folder, gh=None, secret=None):
             step = 'package'
             with tempfile.TemporaryDirectory(prefix='publication-', dir=folder) as temp:
                 directory = Path(temp)
-                metadata, prepared, source = package(row, directory, ledger.releases)
+                metadata, prepared, source, diagnostic = package(row, directory, ledger.releases)
+                state.update(diagnostic)
                 if reason := revisions.reason(row, metadata['problem_ids']):
                     record(ledger, row['id'], {**state, 'phase': 'pending', 'reason': reason})
                     continue
@@ -554,13 +659,21 @@ def advance(ledger, config, root, folder, gh=None, secret=None):
             if not retry:
                 first_failures += 1
             delay = FAILURE_BACKOFF[min(failures, len(FAILURE_BACKOFF)) - 1]
-            retry_at = recheck.defer(ledger.tasks, 'publication', row['id'], binding, delay)
+            terminal = step == 'package' and isinstance(error, InvalidPackage)
+            if terminal:
+                recheck.clear(ledger.tasks, 'publication', row['id'])
+            else:
+                retry_at = recheck.defer(ledger.tasks, 'publication', row['id'], binding, delay)
             error_class = type(error).__name__
             diagnostic = getattr(error, 'github_diagnostic', None) or github_failure(error) or error_class
             recording.observed_error(error, {'type': error_class, 'diagnostic': diagnostic,
                 **({'reason': str(error)} if isinstance(error, ValueError) else {})})
-            state.update(phase='pending', last_error=error_class, step=step, diagnostic=diagnostic,
-                         consecutive_failures=failures, next_retry_at=retry_at)
+            state.update(phase='invalid-package' if terminal else 'pending', last_error=error_class,
+                         step=step, diagnostic=diagnostic, consecutive_failures=failures)
+            if terminal:
+                state.update(retryable=False, package_rule_version=PACKAGE_RULE_VERSION)
+            else:
+                state['next_retry_at'] = retry_at
             if isinstance(error, ValueError):
                 state['reason'] = str(error)
             record(ledger, row['id'], state)

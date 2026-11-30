@@ -1,6 +1,8 @@
 //! Standing-decision publication. Scientific package validation is supplied by a
 //! short-note service; this core owns eligibility, retries, duplicate selection,
 //! persisted write barriers and signed Mathesis ingestion.
+const PACKAGE_RULE_VERSION: i64 = 2;
+
 use crate::mathesis_delivery::{DeliveryPorts, Persisted, SourceFile, StageError, StageResult};
 use crate::{array, casefold, fallback, gates, ingest::Replay, object, s, string, truth};
 use outreach_canon::{SerializeOptions, Value, digest, dumps, parse, sha256};
@@ -11,6 +13,7 @@ pub struct Package {
     pub files: BTreeMap<String, SourceFile>,
     pub source: String,
     pub has_lean: bool,
+    pub diagnostic: Value,
 }
 pub struct Registration {
     pub metadata: Value,
@@ -32,7 +35,10 @@ pub trait GitHubReleases {
 }
 pub trait ShortNoteService {
     /// Validate exact reviewed identities, bytes, metadata, PDF and ZIP safety;
-    /// prepare the canonical immutable package without repacking its source.
+    /// Project only allowlisted evidence keys for legacy metadata.json, recording
+    /// dropped_metadata_keys in diagnostic. Handoffs select one note-pdf and one
+    /// source-archive ZIP by role, verify their manifest hashes and ignore evidence
+    /// members. Prepare canonical immutable filenames without repacking source.
     fn package(&mut self, row: &Value) -> StageResult<Package>;
     /// Replay only: inject a recorded failure at a pure operation boundary.
     /// Production implementations return Ok; outputs never drive core decisions.
@@ -731,6 +737,13 @@ pub fn advance(
         if old["phase"] == "queued" && old["result_hash"] == rh {
             continue;
         }
+        if old["phase"] == "invalid-package"
+            && old["result_hash"] == rh
+            && old["decision_hash"] == dh
+            && old["package_rule_version"] == PACKAGE_RULE_VERSION
+        {
+            continue;
+        }
         if old["phase"] == "excluded"
             && old["result_hash"] == rh
             && old["decision_hash"] == dh
@@ -811,6 +824,9 @@ pub fn advance(
             source_gate(replay, &row)?;
             step = "package";
             let package = service.package(&row)?;
+            for (k, v) in package.diagnostic.as_object().into_iter().flatten() {
+                state[k] = v.clone();
+            }
             let metadata = &package.metadata;
             if let Err(reason) = gates::note_revisions(
                 &row,
@@ -934,22 +950,31 @@ pub fn advance(
                 };
                 let delay = [1800.0, 7200.0, 28800.0, 86400.0][(failures.clamp(1, 4) - 1) as usize];
                 let next = replay.now + delay;
-                replay.set_state(
-                    &format!("recheck:publication:{}", s(&row["id"])),
-                    object([
-                        ("binding", string(digest(&binding)?)),
-                        ("checked_at", replay.clock_value.clone()),
-                        (
-                            "next_at",
-                            if let Some(now) = replay.clock_value.as_i64() {
-                                (now + delay as i64).into()
-                            } else {
-                                outreach_canon::float(next)?
-                            },
-                        ),
-                    ]),
-                )?;
-                state["phase"] = string("pending");
+                let terminal = step == "package" && error.is_a("InvalidPackage");
+                if terminal {
+                    replay.clear_state(&format!("recheck:publication:{}", s(&row["id"])))?;
+                } else {
+                    replay.set_state(
+                        &format!("recheck:publication:{}", s(&row["id"])),
+                        object([
+                            ("binding", string(digest(&binding)?)),
+                            ("checked_at", replay.clock_value.clone()),
+                            (
+                                "next_at",
+                                if let Some(now) = replay.clock_value.as_i64() {
+                                    (now + delay as i64).into()
+                                } else {
+                                    outreach_canon::float(next)?
+                                },
+                            ),
+                        ]),
+                    )?;
+                }
+                state["phase"] = string(if terminal {
+                    "invalid-package"
+                } else {
+                    "pending"
+                });
                 state["last_error"] = error.summary["type"].clone();
                 state["step"] = string(step);
                 state["diagnostic"] = error
@@ -958,12 +983,17 @@ pub fn advance(
                     .unwrap_or(&error.summary["type"])
                     .clone();
                 state["consecutive_failures"] = failures.into();
-                state["next_retry_at"] = if let Some(now) = replay.clock_value.as_i64() {
-                    (now + delay as i64).into()
+                if terminal {
+                    state["retryable"] = false.into();
+                    state["package_rule_version"] = PACKAGE_RULE_VERSION.into();
                 } else {
-                    outreach_canon::float(next)?
-                };
-                if ["ValueError", "GateError"].contains(&s(&error.summary["type"])) {
+                    state["next_retry_at"] = if let Some(now) = replay.clock_value.as_i64() {
+                        (now + delay as i64).into()
+                    } else {
+                        outreach_canon::float(next)?
+                    };
+                }
+                if error.is_a("ValueError") {
                     state["reason"] = error.summary["reason"].clone();
                 }
                 record(replay, port, service, &row["id"], state, false)?;

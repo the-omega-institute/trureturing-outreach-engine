@@ -170,7 +170,8 @@ class LocalArtifacts:
 def preserve(result, row, releases, directory):
     result = copy.deepcopy(result)
     control.validate_result(result, row)
-    control.verify_artifacts(result, releases, directory, LocalArtifacts(directory), 'local-codex')
+    control.verify_artifacts(result, releases, directory, LocalArtifacts(directory), 'local-codex',
+                             shortnote=row['kind']=='shortnote')
     control.validate_result(result, row, allow_packet_artifact=False)
     return result
 
@@ -230,7 +231,7 @@ def ingest(ledger, envelope, secret):
     control.validate_result(result, candidate, allow_packet_artifact=False)
     gates(candidate, tasks, result)
     require(all('agent_path' not in a for a in result['artifacts']), 'Local result needs preserved Release artifacts')
-    control.verify_artifacts(result, ledger.releases, ledger.folder)
+    control.verify_artifacts(result, ledger.releases, ledger.folder, shortnote=row['kind']=='shortnote')
     with tasks.tx():
         # Compare again at the actual ledger write boundary.
         current = tasks.get(row['id'])

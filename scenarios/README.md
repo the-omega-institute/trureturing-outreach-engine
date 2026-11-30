@@ -13,16 +13,16 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-There are **2,293 scenarios from 565 mapped tests** (562 original converted tests
-and three independent-review scenario groups). Python runs all 2,293;
-Rust matches all **2,293**, including mailbox intake, staged inbound hydration,
+There are **2,354 scenarios from 587 mapped tests** (584 original converted tests
+and three independent-review scenario groups). Python runs all 2,354;
+Rust matches all **2,354**, including mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The counts by source suite are:
 
 | Source tests | Converted tests | Scenarios |
 | --- | ---: | ---: |
 | `test_mathesis_delivery.DeliveryTests` | 17 | 34 |
 | `test_pre_reviewed.PreReviewedTests` | 13 | 21 |
-| `test_publication.PublicationTests` | 48 | 142 |
+| `test_publication.PublicationTests` | 70 | 203 |
 | `test_sent_events.SentEventsTests` | 28 | 39 |
 | `test_mailbox_triage.TriageTests` | 46 | 64 |
 | `test_bounces` | 7 | 10 |
@@ -43,16 +43,22 @@ formalization requests and prior-work issues. The counts by source suite are:
 | `test_engine_split.MathesisOnceTest` | 2 | 5 |
 | Independent-review regressions | 3 | 49 |
 
-The publication count includes one new equal-priority arrival-order regression.
+The publication cases include legacy metadata projection, role-selected handoff members,
+canonical publication names, terminal package diagnostics, revised-result recovery and
+transient download retries, alongside the equal-priority arrival-order regression.
+Nonfinite JSON numbers, lone surrogates, excessive nesting and deterministic ZIP
+member failures remain terminal without scheduling another download attempt.
 Original tests remain, including assertions about restart recovery and operator
-views. Seven publication tests retain native coverage: the six coordinator or
-Mathesis multi-pass scheduling tests and
+views. Eight publication tests retain native coverage: the six coordinator or
+Mathesis multi-pass scheduling tests,
+`test_package_rule_relaxation_retries_terminal_row_without_ledger_edits`, which
+temporarily adjusts the package rules, and
 `test_registration_uses_current_table_sha_and_preserves_existing_pause`, which
 exercises the Contents API adapter. The three `CommitTablesTests` in
 `test_sent_events` retain their real temporary-Git tests for scoped commits,
 rebase-on-push-failure and local persistence detection. Seven
 `SentEventsRecoveryTests` retain native snapshot-upload and crash/restart checks.
-Those 17 native tests have empty entries in the map.
+Those 18 native tests have empty entries in the map.
 
 Each fixture supplies initial SQLite tables, configuration, a clock, data/policy
 files, ordered adapter responses or exceptions, the expected external-write

@@ -56,6 +56,8 @@ jobs:
         run: python3 parity/validators.py
       - name: Signing and ingestion replay parity
         run: python3 parity/signing_ingest.py
+      - name: Short-note reviewed metadata acceptance parity
+        run: python3 parity/shortnote_acceptance.py
       - name: Offline stage builder parity
         run: python3 parity/builders.py
       - name: Python scenarios and recording boundaries

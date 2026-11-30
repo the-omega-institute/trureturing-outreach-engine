@@ -23,7 +23,10 @@ class PacketReleases(Releases):
 
     def preserve_task(self,path,tag):
         self.calls.append('preserve')
-        self.files[tag,path.name]=path.read_bytes()
+        raw=path.read_bytes()
+        if (tag,path.name) in self.files and self.files[tag,path.name]!=raw:
+            raise ValueError('Existing immutable task artifact differs')
+        self.files[tag,path.name]=raw
 
     def run(self,*args):
         self.calls.append('readback')

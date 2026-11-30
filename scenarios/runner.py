@@ -60,7 +60,7 @@ def raise_error(value):
     if value['type'] == 'UnsupportedThreadAttachments': raise mailbox.UnsupportedThreadAttachments(value['attachments'])
     if value['type'] == 'SentSubjectsDeferred': raise mailbox.SentSubjectsDeferred(value['intake_reason'], value['message'])
     if value['type'] == 'UnparseableEvidence': raise __import__('managed.prior_work_evidence',fromlist=['UnparseableEvidence']).UnparseableEvidence(value['message'])
-    classes = {'FileNotFoundError':FileNotFoundError, 'PermissionError':PermissionError, 'TimeoutError' : TimeoutError, 'ValueError': ValueError, 'GateError': GateError,
+    classes = {'FileNotFoundError':FileNotFoundError, 'PermissionError':PermissionError, 'TimeoutError' : TimeoutError, 'ValueError': ValueError, 'GateError': GateError, 'InvalidPackage': publication.InvalidPackage,
                'SystemExit': SystemExit, 'KeyboardInterrupt': KeyboardInterrupt, 'TypeError': TypeError, 'ConnectionError': ConnectionError, 'KeyError': KeyError, 'NotSent': __import__('managed.transports', fromlist=['NotSent']).NotSent, 'DefiniteRejection': __import__('managed.transports', fromlist=['DefiniteRejection']).DefiniteRejection, 'ProcessDeath': type('ProcessDeath', (BaseException,), {}), 'RuntimeError': RuntimeError, 'OSError': OSError, 'AssertionError': AssertionError, 'Stopped': type('Stopped', (BaseException,), {}), 'RemoteDisconnected': RemoteDisconnected,
                'SyntheticOrdinaryError': type('SyntheticOrdinaryError', (Exception,), {})}
     if value['type'] not in classes and value.get('bases'):
@@ -189,7 +189,7 @@ def execute(case, *, capture=False):
                     path = decode(data, prepared)
                     (prepared / name).write_bytes(path.read_bytes())
                     if name == response['source']: (Path(directory) / name).write_bytes(path.read_bytes())
-                return response['metadata'], prepared, response['source']
+                return response['metadata'], prepared, response['source'], response.get('diagnostic', {})
             stack.enter_context(patch.object(publication, 'package', package))
             def boundary(module, method, args_key):
                 function = getattr(module, method)

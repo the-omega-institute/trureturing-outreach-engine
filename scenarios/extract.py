@@ -67,6 +67,7 @@ SELECTION = {
      name[5:] for name in dir(__import__('test_publication').PublicationTests)
      if name.startswith('test_') and name not in {
          'test_registration_uses_current_table_sha_and_preserves_existing_pause',
+         'test_package_rule_relaxation_retries_terminal_row_without_ledger_edits',
          'test_tick_delivers_existing_then_publishes_then_delivers_new_selections',
          'test_ready_delivery_precedes_publication_that_overruns_the_tick',
          'test_delivery_selected_late_in_a_tick_still_goes_out_that_tick',
@@ -159,8 +160,9 @@ def main():
                 original_package, original_render = publication.package, registry.render
                 def package(row, directory, releases):
                     def read(task_id, result_hash):
-                        metadata, prepared, source = original_package(row, directory, old_remote)
-                        return {'metadata': metadata, 'source': source, 'files': {
+                        metadata, prepared, source, diagnostic = original_package(row, directory, old_remote)
+                        return {'metadata': metadata, 'source': source,
+                                **({'diagnostic': diagnostic} if diagnostic else {}), 'files': {
                             f.name: encode(f) for f in sorted(Path(prepared).iterdir())}}
                     response = capture.call('shortnote', 'package', read, (row['id'], __import__('managed.queue', fromlist=['digest']).digest(row['data']['result'])), {})
                     prepared = Path(directory) / 'prepared'; prepared.mkdir(exist_ok=True)
@@ -169,7 +171,7 @@ def main():
                         path = decode(data, prepared)
                         if name == response['source']:
                             (Path(directory) / name).write_bytes(path.read_bytes())
-                    return response['metadata'], prepared, response['source']
+                    return response['metadata'], prepared, response['source'], response.get('diagnostic', {})
                 def render(*a, **kw):
                     contacts = registry.read(root, 'contacts')
                     def perform(value):

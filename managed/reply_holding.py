@@ -36,6 +36,7 @@ INSTRUCTION = (
     + REFERENCE_INSTRUCTION)
 OBSERVATION_DEFERRAL_LIMIT = 3
 TRIAGE_APPLICATION_ATTEMPTS = 3
+TRIAGE_CONSECUTIVE_HOLDS = 2
 
 
 class _ApplySliceExhausted(Exception):
@@ -459,6 +460,12 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
                 decision = copy.deepcopy(decisions.get(key, {}))
                 if decision.get('conversation') != conversation:
                     decision = {}
+                if decision.get('application_holds') and decision.get('application_source_hash') != digest(result):
+                    # New evidence gets a fresh judgment and its own hold bound.
+                    decision = {k: v for k, v in decision.items() if k not in {
+                        'application_holds', 'application_source_hash', 'owner_escalation'}}
+                    decision['action'] = 'retry'
+                    _write(tasks, ACTION + key, decision)
                 inputs['user_answers'] = _merge_answers(inputs.get('user_answers', []), *(
                     prior.get('user_answers', []) for prior in prior_answers.get(conversation, [])
                     if prior.get('inbound_at', 0) <= _stamp(latest)))
@@ -761,17 +768,21 @@ def _release_source(tasks, frozen, source_inputs):
     return answers
 
 
-def _release_answers(tasks, row, key, frozen, context, source_inputs=None):
+def _release_answers(tasks, row, key, frozen, context, source_inputs=None, *, superseded=False):
     """Return an answered held item to judgment without reopening its questions."""
     ancestors, scoped = context
     previous = _read(tasks, ACTION + key, {})
     if previous and previous.get('conversation') != frozen['conversation']:
         return None
+    own = _merge_answers(_release_source(tasks, frozen, source_inputs),
+                         scoped.get((frozen['conversation'], key), []))
     if previous and not (previous.get('action') == 'retry' or
                          (previous.get('action') == 'ask_owner' and previous.get('triage_task_id') in ancestors)):
-        return None
-    own = _merge_answers(_release_source(tasks, frozen, source_inputs), previous.get('user_answers', []),
-                         scoped.get((frozen['conversation'], key), []))
+        # A competing judgment cannot silently consume an answered item. Only
+        # this conversation's source or asking chain can authorize its retry.
+        if not superseded or not own:
+            return None
+    own = _merge_answers(own, previous.get('user_answers', []))
     if not own:
         return None
     decision = {**previous, 'action': 'retry', 'triage_task_id': row['id'],
@@ -785,7 +796,28 @@ def _release_answers(tasks, row, key, frozen, context, source_inputs=None):
     return decision
 
 
-def _defer_item(tasks, row, key, action, frozen, context, *, source_inputs=None, observation=False, exc=None):
+def _hold_unanswered(tasks, row, key, frozen, reason, now):
+    """Bound holds across daily requests, keyed by the unchanged source result."""
+    previous = _read(tasks, ACTION + key, {})
+    if previous and (previous.get('conversation') != frozen['conversation'] or
+                     previous.get('action') not in {'retry'}):
+        return None
+    holds = (previous.get('application_holds', 0)
+             if previous.get('application_source_hash') == frozen['source_hash'] else 0) + 1
+    decision = {'action': 'keep' if holds >= TRIAGE_CONSECUTIVE_HOLDS else 'retry',
+                'triage_task_id': row['id'], 'task_id': frozen['task_id'],
+                'conversation': frozen['conversation'],
+                'inbound_at': instant(frozen['received_at']).timestamp(), 'reason': reason,
+                'application_source_hash': frozen['source_hash'], 'application_holds': holds}
+    if holds >= TRIAGE_CONSECUTIVE_HOLDS:
+        decision['owner_escalation'] = {'task_id': frozen['task_id'], 'entry_id': key,
+            'age_hours': round((now.timestamp() - decision['inbound_at']) / 3600, 2),
+            'reason': reason, 'since': now.isoformat()}
+    _write(tasks, ACTION + key, decision)
+    return decision
+
+
+def _defer_item(tasks, row, key, action, frozen, context, *, now, source_inputs=None, observation=False, exc=None):
     old = row['data'].get('triage_items', {}).get(key, {})
     status = {'state': 'pending', **old}
     if observation:
@@ -807,10 +839,26 @@ def _defer_item(tasks, row, key, action, frozen, context, *, source_inputs=None,
     if not open_question and (not transient or status[field] >= limit):
         status.update(state='held', reason=reason)
         decision = _release_answers(tasks, row, key, frozen, context, source_inputs)
+        if decision is None and action.get('action') == 'restage':
+            try:
+                decision = _hold_unanswered(tasks, row, key, frozen, reason, now)
+            except Exception as hold_exc:
+                # A failed decision write was rolled back with the item. Its
+                # diagnostic must still settle this row and release the slot.
+                status['application_error'] = type(hold_exc).__name__
     else:
         decision = None
     _record_item(tasks, row, key, status)
     return decision
+
+
+def _invalid_request(tasks, row, exc):
+    """Quarantine a malformed immutable row without stopping unrelated work."""
+    reason = 'Invalid holding request: ' + str(exc)[:300]
+    with tasks.tx():
+        tasks._update(row['id'], row['revision'], 'held' if row['state'] == 'approved' else row['state'], {
+            **row['data'], 'triage_request_error': reason, 'triage_application_error': reason,
+            'triage_application_finished': True, 'reason': reason})
 
 
 def _apply_action(tasks, row, entry, frozen, action, context, registered_people, root, revision):
@@ -923,7 +971,14 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
         row = tasks.get(task_id)
         if not _passed(row): continue
         result = row['data']['result']
-        frozen = _entry_map(row['request']['inputs']['holding_entries'])
+        try:
+            frozen = _entry_map(row['request']['inputs']['holding_entries'])
+        except (ValueError, KeyError, TypeError) as exc:
+            complete = False
+            _error(ledger, exc)
+            _invalid_request(tasks, row, exc)
+            ledger.save()
+            continue
         context = (set(), {})
         try:
             validate_actions(result, row)
@@ -938,7 +993,7 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                     if row['data'].get('triage_items', {}).get(key, {}).get('state') in {'applied', 'skipped', 'held'}:
                         continue
                     decision = _defer_item(tasks, row, key, {}, source, context,
-                                           source_inputs=_current_source(current, key, source), exc=exc)
+                                           now=now, source_inputs=_current_source(current, key, source), exc=exc)
                     if decision: _sync_decision(current, key, decision)
             ledger.save()
             continue
@@ -957,7 +1012,7 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                 with tasks.tx():
                     if frozen[key]['conversation'] in failed:
                         decision = _defer_item(tasks, row, key, action, frozen[key], context,
-                                               source_inputs=_current_source(current, key, frozen[key]), observation=True)
+                                               now=now, source_inputs=_current_source(current, key, frozen[key]), observation=True)
                         complete = False
                     else:
                         entry = current.get(key)
@@ -970,16 +1025,17 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                         if not _ready(ledger): raise _ApplySliceExhausted
                         closed = [action['question']['id']] if decision is None and action['action'] == 'ask_owner' else []
                         _record_item(tasks, row, key, {'state': 'applied' if decision else 'skipped'}, closed=closed)
-                        if not matching:
+                        if decision is None:
                             decision = _release_answers(tasks, row, key, frozen[key], context,
-                                                        _current_source(current, key, frozen[key]))
+                                                        _current_source(current, key, frozen[key]),
+                                                        superseded=bool(matching))
                 if decision: _sync_decision(current, key, decision)
             except Exception as exc:
                 complete = False
                 if not isinstance(exc, _ApplySliceExhausted): _error(ledger, exc)
                 with tasks.tx():
                     decision = _defer_item(tasks, tasks.get(task_id), key, action, frozen[key], context,
-                                           source_inputs=_current_source(current, key, frozen[key]), exc=exc)
+                                           now=now, source_inputs=_current_source(current, key, frozen[key]), exc=exc)
                 if decision: _sync_decision(current, key, decision)
                 if isinstance(exc, _ApplySliceExhausted):
                     ledger.save()
@@ -988,19 +1044,28 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
     return complete
 
 
-def _open_owner_conversations(tasks):
+def _open_owner_conversations(tasks, *, visible_only=False):
     """Protect newer inbound too, including questions not yet applied per item."""
     conversations = set()
-    for request, payload in tasks.db.execute("""
-        SELECT request,data FROM tasks WHERE kind='research' AND state='awaiting-user'
+    for task_id, in list(tasks.db.execute("""
+        SELECT id FROM tasks WHERE kind='research' AND state IN ('awaiting-user','decision-recorded')
           AND json_extract(request,'$.inputs.kind_tag')='triage'
-    """):
-        data = json.loads(payload)
-        entries = _entry_map(json.loads(request)['inputs']['holding_entries'])
-        for action in data.get('result', {}).get('triage_actions', []):
-            if (action.get('action') == 'ask_owner' and
-                    action['question']['id'] not in data.get('resolved_holding_questions', [])):
-                conversations.add(entries[action['entry_id']]['conversation'])
+          AND json_extract(data,'$.triage_request_error') IS NULL
+    """)):
+        row = tasks.get(task_id)
+        if visible_only and row['state'] != 'awaiting-user':
+            continue
+        data = row['data']
+        try:
+            entries = _entry_map(row['request']['inputs']['holding_entries'])
+            protected = {entries[action['entry_id']]['conversation']
+                         for action in data.get('result', {}).get('triage_actions', [])
+                         if action.get('action') == 'ask_owner' and
+                         action['question']['id'] not in data.get('resolved_holding_questions', [])}
+        except (ValueError, KeyError, TypeError) as exc:
+            _invalid_request(tasks, row, exc)
+            continue
+        conversations.update(protected)
     return conversations
 
 
@@ -1078,7 +1143,8 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
     state['counts'].update(pool_entries=len(pending),
         triage_tasks_staged=tasks.db.execute("SELECT count(*) FROM tasks WHERE kind='research' "
             "AND json_extract(request,'$.inputs.kind_tag')='triage'").fetchone()[0],
-        escalations_staged=restaged, owner_visible_escalations=owner_visible + len(open_questions))
+        escalations_staged=restaged,
+        owner_visible_escalations=owner_visible + len(_open_owner_conversations(tasks, visible_only=True)))
     _write(tasks, KEY, state)
     ledger.save()
     return counts(tasks)

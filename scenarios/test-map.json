@@ -3609,5 +3609,37 @@
   "test_publication.PublicationTests.test_legacy_revision_filename_mismatch_is_terminal": [
     "publication-legacy_revision_filename_mismatch_is_terminal-1",
     "publication-legacy_revision_filename_mismatch_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_corrupt_zip_member_errors_are_terminal": [
+    "publication-corrupt_zip_member_errors_are_terminal-1",
+    "publication-corrupt_zip_member_errors_are_terminal-2",
+    "publication-corrupt_zip_member_errors_are_terminal-3",
+    "publication-corrupt_zip_member_errors_are_terminal-4",
+    "publication-corrupt_zip_member_errors_are_terminal-5",
+    "publication-corrupt_zip_member_errors_are_terminal-6"
+  ],
+  "test_publication.PublicationTests.test_deeply_nested_reviewed_metadata_is_terminal": [
+    "publication-deeply_nested_reviewed_metadata_is_terminal-1",
+    "publication-deeply_nested_reviewed_metadata_is_terminal-2"
+  ],
+  "test_publication.PublicationTests.test_source_zip_eof_is_terminal_at_validation": [
+    "publication-source_zip_eof_is_terminal_at_validation-1",
+    "publication-source_zip_eof_is_terminal_at_validation-2"
+  ],
+  "test_publication.PublicationTests.test_noncanonical_reviewed_metadata_is_terminal": [
+    "publication-noncanonical_reviewed_metadata_is_terminal-1",
+    "publication-noncanonical_reviewed_metadata_is_terminal-2",
+    "publication-noncanonical_reviewed_metadata_is_terminal-3",
+    "publication-noncanonical_reviewed_metadata_is_terminal-4",
+    "publication-noncanonical_reviewed_metadata_is_terminal-5",
+    "publication-noncanonical_reviewed_metadata_is_terminal-6",
+    "publication-noncanonical_reviewed_metadata_is_terminal-7",
+    "publication-noncanonical_reviewed_metadata_is_terminal-8",
+    "publication-noncanonical_reviewed_metadata_is_terminal-9",
+    "publication-noncanonical_reviewed_metadata_is_terminal-10",
+    "publication-noncanonical_reviewed_metadata_is_terminal-11",
+    "publication-noncanonical_reviewed_metadata_is_terminal-12",
+    "publication-noncanonical_reviewed_metadata_is_terminal-13",
+    "publication-noncanonical_reviewed_metadata_is_terminal-14"
   ]
 }

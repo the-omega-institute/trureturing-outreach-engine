@@ -11,6 +11,7 @@ struct Parser<'a> {
     input: &'a str,
     pos: usize,
     ingestion: bool,
+    unique: bool,
 }
 
 impl Parser<'_> {
@@ -102,9 +103,12 @@ impl Parser<'_> {
                 return Ok(value);
             }
         }
-        if self.ingestion {
+        if self.ingestion || self.unique {
             for constant in ["NaN", "Infinity", "-Infinity"] {
                 if self.input[self.pos..].starts_with(constant) {
+                    if self.unique {
+                        return Err(Error::new(format!("Invalid JSON constant: {constant}")));
+                    }
                     self.pos += constant.len();
                     // Value has no NaN/infinity variant. Retain a nonfinite
                     // numeric lexeme so field gates run before canonical
@@ -185,13 +189,20 @@ impl Parser<'_> {
         let number = Number::from_str(text)?;
         if text.contains(['.', 'e', 'E']) {
             let f: f64 = text.parse().map_err(|_| Error::new("Invalid float"))?;
+            if self.unique && !f.is_finite() {
+                return Err(Error::new(format!(
+                    "Out of range float values are not JSON compliant: {f}"
+                )));
+            }
             return if self.ingestion && !f.is_finite() {
                 Ok(Value::Number(number))
             } else {
                 float(f)
             };
         }
-        if self.ingestion && text.trim_start_matches('-').len() > crate::MAX_INTEGER_DIGITS {
+        if (self.ingestion || self.unique)
+            && text.trim_start_matches('-').len() > crate::MAX_INTEGER_DIGITS
+        {
             return Err(Error::new(format!(
                 "Exceeds the limit (4300 digits) for integer string conversion: value has {} digits; use sys.set_int_max_str_digits() to increase the limit",
                 text.trim_start_matches('-').len()
@@ -220,6 +231,7 @@ fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
         input,
         pos: 0,
         ingestion,
+        unique,
     };
     if input.starts_with('\u{feff}') {
         return Err(parser.error("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
@@ -303,7 +315,13 @@ fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
 /// use Unicode character positions; text-mode universal newlines are applied.
 /// Canonical parse remains strict about nonfinite numbers.
 pub fn decode_input(raw: &[u8]) -> Result<Value> {
-    let text = std::str::from_utf8(raw).map_err(|e| {
+    let text = decode_utf8(raw)?.replace("\r\n", "\n").replace('\r', "\n");
+    parse_mode(&text, true, false)
+}
+
+/// Decode UTF-8 with Python's codec diagnostics, without changing JSON text.
+pub fn decode_utf8(raw: &[u8]) -> Result<&str> {
+    std::str::from_utf8(raw).map_err(|e| {
         let start = e.valid_up_to();
         let end = start + e.error_len().unwrap_or(raw.len() - start);
         let location = if end == start + 1 {
@@ -319,9 +337,7 @@ pub fn decode_input(raw: &[u8]) -> Result<Value> {
             "invalid start byte"
         };
         Error::new(format!("'utf-8' codec can't decode {location}: {reason}"))
-    })?;
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    parse_mode(&text, true, false)
+    })
 }
 
 #[cfg(test)]

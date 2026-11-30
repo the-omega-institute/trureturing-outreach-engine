@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 import zipfile
+import zlib
 
 from .policy import policy_text
 from .queue import canonical, digest, require
@@ -44,16 +45,21 @@ def package_require(condition, reason):
 
 
 def reviewed_json(raw):
-    """Reject ambiguous keys throughout reviewed metadata and manifests."""
+    """Require unique keys and canonical UTF-8 throughout reviewed documents."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
             package_require(key not in result, f'Duplicate JSON key: {key}')
             result[key] = value
         return result
+    def invalid_constant(value):
+        raise InvalidPackage(f'Invalid JSON constant: {value}')
     try:
-        return json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw, object_pairs_hook=unique)
-    except ValueError as error:
+        value = json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw,
+                           object_pairs_hook=unique, parse_constant=invalid_constant)
+        canonical(value).encode('utf-8')
+        return value
+    except (ValueError, RecursionError) as error:
         raise InvalidPackage(str(error)) from error
 
 
@@ -348,7 +354,8 @@ def download(row, name, directory, releases):
 @recording.package_read
 def package(row, directory, releases):
     """Materialize only the reviewed scientific package; never repack its ZIP."""
-    names = {a['name'] for a in row['data']['result']['artifacts']}
+    result = row['data']['result']
+    names = {a['name'] for a in result['artifacts']}
     diagnostic = {}
     handoff = 'handoff.json' in names
     if handoff:
@@ -358,23 +365,22 @@ def package(row, directory, releases):
                 and manifest.get('private_correspondence_included') is False,
                 'Select a scientific-only handoff')
         metadata, files = manifest.get('source_note'), manifest.get('files')
+    elif uses_legacy_metadata(result):
+        metadata = read_reviewed_json(download(row, 'metadata.json', directory, releases))
+        metadata, dropped = reviewed_metadata(metadata)
+        if dropped:
+            diagnostic['dropped_metadata_keys'] = dropped
+        files = None
     else:
         manifests = sorted(n for n in names if re.fullmatch(r'note-v[1-9][0-9]*\.json', n))
-        if manifests:
-            package_require(len(manifests) == 1, 'Select exactly one reviewed note revision')
-            manifest = read_reviewed_json(download(row, manifests[0], directory, releases))
-            package_require(isinstance(manifest, dict), f'{manifests[0]} must contain an object')
-            package_require(manifest.get('schema_version') == 'short-note.v1', 'Invalid reviewed note manifest')
-            package_require({'metadata', 'files'} <= manifest.keys(),
-                            f'{manifests[0]} must include metadata and files')
-            metadata, files = manifest['metadata'], manifest['files']
-            package_require(isinstance(files, dict), f'{manifests[0]} files must contain a member/hash object')
-        else:
-            metadata = read_reviewed_json(download(row, 'metadata.json', directory, releases))
-            metadata, dropped = reviewed_metadata(metadata)
-            if dropped:
-                diagnostic['dropped_metadata_keys'] = dropped
-            files = None
+        package_require(len(manifests) == 1, 'Select exactly one reviewed note revision')
+        manifest = read_reviewed_json(download(row, manifests[0], directory, releases))
+        package_require(isinstance(manifest, dict), f'{manifests[0]} must contain an object')
+        package_require(manifest.get('schema_version') == 'short-note.v1', 'Invalid reviewed note manifest')
+        package_require({'metadata', 'files'} <= manifest.keys(),
+                        f'{manifests[0]} must include metadata and files')
+        metadata, files = manifest['metadata'], manifest['files']
+        package_require(isinstance(files, dict), f'{manifests[0]} files must contain a member/hash object')
     validate_reviewed_metadata(metadata)
     if handoff:
         pdf, source = handoff_pair(row['data']['result']['artifacts'], files)
@@ -400,7 +406,7 @@ def package(row, directory, releases):
     try:
         prepared = notes.w.prepare(meta, Path(directory) / pdf, Path(directory) / source,
                                    Path(directory) / 'prepared')
-    except (ValueError, zipfile.BadZipFile) as error:
+    except (ValueError, zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError) as error:
         raise InvalidPackage(str(error)) from error
     return metadata, prepared, source, diagnostic
 

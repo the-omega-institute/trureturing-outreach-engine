@@ -1,0 +1,1835 @@
+{
+  "schema_version": 1,
+  "id": "publication-corrupt_zip_member_errors_are_terminal-5",
+  "source_test": "test_publication.PublicationTests.test_corrupt_zip_member_errors_are_terminal",
+  "stage": "publication",
+  "now": 1999999900.0,
+  "workflow": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "installation": {
+    "repositories": {
+      "data": "example/outreach"
+    },
+    "schema_version": 1,
+    "paused": true,
+    "max_active": 24,
+    "prompt_max_characters": 120000,
+    "kind_quota": "equal",
+    "followup_lane": true,
+    "sandbox_pool": {
+      "max_sandboxes": 4,
+      "agents_per_sandbox": 6,
+      "rotate_after_agents": 24,
+      "quota_blocked_max_agents_placed": 192,
+      "prioritize_correspondence_notes": true,
+      "groups": [
+        {
+          "name": "notes",
+          "kinds": [
+            "shortnote",
+            "mathesis",
+            "firstcontact"
+          ],
+          "max_sandboxes": 1
+        },
+        {
+          "name": "mail",
+          "kinds": [
+            "reply",
+            "research",
+            "submission",
+            "daily"
+          ],
+          "max_sandboxes": 1
+        }
+      ]
+    },
+    "pipeline": {
+      "enabled": false,
+      "max_new_tasks_per_tick": 4,
+      "backfill_result_ids": [],
+      "daily": false,
+      "auto_backfill": false,
+      "backfill_per_tick": 1,
+      "backfill_pending_limit": 16
+    },
+    "kinds": {
+      "firstcontact": false,
+      "reply": false,
+      "research": false,
+      "shortnote": false,
+      "daily": false,
+      "mathesis": false,
+      "submission": false
+    },
+    "automation": {
+      "enabled": false,
+      "automatic_mail": false,
+      "max_new_tasks_per_tick": 6,
+      "max_revisions": 3,
+      "shortnote_extra_uplift_rounds": 2,
+      "routine_academic_mail": "automatic after exact independent review and fresh mailbox checks",
+      "user_decision_mail": "ask, then preserve as user-owned draft for manual sending"
+    },
+    "agent_template": {
+      "profile": {
+        "model": "gpt-6.1-sol",
+        "reasoning_effort": "high",
+        "permissions": {
+          "services": [
+            "api-github-pat",
+            "oracle"
+          ]
+        }
+      }
+    },
+    "mailbox_adapter": "unconfigured",
+    "home_domains": [
+      "campus.example.invalid",
+      "alumni.example.invalid"
+    ],
+    "mailbox": {
+      "account": "owner@example.invalid",
+      "live_since": "2000-01-01T00:00:00Z",
+      "cross_conversation_guard": true,
+      "max_total_attachment_bytes": 26214400,
+      "service_attention_domains": [
+        "overleaf.com"
+      ],
+      "editorial_domains": [
+        "editorialmanager.com",
+        "manuscriptcentral.com",
+        "aps.org",
+        "msp.org",
+        "arxiv.org",
+        "springernature.com",
+        "iop.org",
+        "ams.org",
+        "elsevier.com",
+        "wiley.com"
+      ],
+      "team_addresses": [
+        "coauthor@example.invalid"
+      ],
+      "team_addresses_note": "Configured coauthors",
+      "acceptance_recipients": [
+        "contributor@example.invalid"
+      ]
+    },
+    "claude_loop": "local, started by the user later",
+    "publication_selection": "explicit per note; review alone never publishes",
+    "mathesis": {
+      "mode": "disabled",
+      "submission_credentials": "configured session",
+      "author_confirmation": "required by the existing Mathesis contract",
+      "base_url": "https://mathesis.example.invalid",
+      "completion": "verified durable receipt; downstream review and presentation are Mathesis responsibilities",
+      "legacy_migration_per_tick": 3,
+      "acceptance_submission": "00000000-0000-0000-0000-000000000000"
+    },
+    "github": {
+      "service": "api-github-pat",
+      "user_service_id": "00000000-0000-0000-0000-000000000000"
+    },
+    "identity": {
+      "team_authors": [
+        "Blaire Mercer",
+        "Avery Reed"
+      ],
+      "owner_labels": [
+        "owner",
+        "Avery Reed"
+      ],
+      "first_names": [
+        "Avery",
+        "Blaire"
+      ],
+      "firstcontact_signature": "Best regards,\nAvery and Blaire\nExample University; Example Research Group",
+      "firstcontact_opening_terms": [
+        "avery reed",
+        "blaire mercer",
+        "example university",
+        "example research group"
+      ],
+      "reply_affiliation_markers": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_patterns": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_prefixes": [
+        "EU"
+      ],
+      "author_facts": {
+        "Avery Reed": {
+          "affiliation": "Example University",
+          "email": "owner@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country",
+          "google_scholar": "https://scholar.example.invalid/profile"
+        },
+        "Blaire Mercer": {
+          "affiliation": "Example Research Group",
+          "email": "coauthor@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country"
+        },
+        "ai_statement": "Configured in the private data repository.",
+        "funding": "Configured in the private data repository.",
+        "competing_interests": "Configured in the private data repository.",
+        "originality": "Configured in the private data repository.",
+        "unknown_ask_once": "Configured in the private data repository.",
+        "defaults": "Configured in the private data repository.",
+        "who_are_you_answer": "Configured in the private data repository.",
+        "affiliation_note": "Configured in the private data repository.",
+        "coauthor_background_answer": "Configured in the private data repository."
+      },
+      "direct_display_decision_ref": "example-direct-display",
+      "shortnote_creators": [
+        {
+          "name": "Blaire Mercer",
+          "affiliation": "Example Research Group"
+        },
+        {
+          "name": "Avery Reed",
+          "affiliation": "Example University"
+        }
+      ],
+      "submission_scope": "independent-team"
+    },
+    "credentials": {
+      "nyx_base_url": "https://auth.example.invalid",
+      "nyx_legacy_issuer": "https://legacy-auth.example.invalid",
+      "nyx_owner": "example-owner",
+      "graph_tenant": "example-tenant",
+      "graph_client": "example-client"
+    },
+    "cma": {
+      "token_base_url": "https://worker.example.invalid",
+      "proxy_base_url": "https://auth.example.invalid/api/v1/proxy/s/cma"
+    },
+    "independent_review": {
+      "enabled": false,
+      "max_active": 2,
+      "github": {
+        "service": "github-review-read",
+        "user_service_id": "dedicated-read-only-input-connection",
+        "read_only": true
+      },
+      "profile": {
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high"
+      },
+      "register_author_contacts": true,
+      "max_active_per_group": 1
+    }
+  },
+  "config": {
+    "paused": false,
+    "kinds": {
+      "mathesis": true,
+      "shortnote": true
+    },
+    "mathesis": {
+      "mode": "deliver"
+    }
+  },
+  "initial_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "848a6a2d8a184163af520d519b3e1633208a1be1f117b80b3d2833d4b43be29e",
+          "payload": {
+            "binding": {
+              "result_hash": "e72a98a771d86fe019ef1c0fe0e0b3cfdbd70c24e538caf1f1938bc411ebef27",
+              "task_id": "note-0",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "e5720cc36326216de591e19be6d5f1792c288c88a1b7cd928dc4e58b47065507",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "b75657fa8f9703fe82e6f40e88440aee735e3758af79fdc635eccf92ff1ab985",
+          "payload": {
+            "binding": {
+              "result_hash": "d99b193b9accf9d0c2135b0eb8d46d263f1eeced1088108f87da62e80ead6ace",
+              "task_id": "note-0",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "f21208dff24c2bc463eee122ca740b08d6bf06d041fe885eaacd2c3831c1b686",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1dc68ef1ab1a9cffc0c6fa6d20d368baa9c11316a1f3c75f8d4bee5c83ec02ff",
+          "payload": {
+            "binding": {
+              "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+              "task_id": "note-0",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "65ef4a65b59deb599f53009ea19c6e2be7512be3c1fd298b711b847737d3817f",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "9d7dfc5719ba361430de06a2faccb1e73cbfe672ccd667703375f697721d9b5a",
+          "payload": {
+            "binding": {
+              "result_hash": "1676c0e3fa5131d72eb5f487b74d55bf97b94f25d51e9bdfc8b0f7e3238b31b6",
+              "task_id": "note-1",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "ebb39a9d6c77a433f453daf2efae8a0894a5e6be56b4d938e23dbcfee5935860",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "c84b8993d1e7ba2c9477bdf654da7a12ff0c6422d260d7ae639279c7b15f6102",
+          "payload": {
+            "binding": {
+              "result_hash": "dbc1517ae9f1a9c5c8870b5c1b280ef6ee95e92b9784162f338bc0e79290694f",
+              "task_id": "note-1",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "cb2c2d1b2cbb44c5bd036b739ae8f583c5e14ed18f4aef43bf5809b408c1796d",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "150fef5e925376d78cb4035389c9f69b8d21345968cb46cb2e976a3f1e28b731",
+          "payload": {
+            "binding": {
+              "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+              "task_id": "note-1",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "8994fe7c90dc968a7d641fff1a717b66d3c20b109862dfca1f37dd7147145ddd",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "32c507f8ee321167b19e03ec70193c3407bcacf22b11c32133c5abc972c03530",
+          "payload": {
+            "binding": {
+              "result_hash": "e68fb3339708d073f963dc0032628f14cb7a808cc1d17582069142ae949f89a1",
+              "task_id": "note-2",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "bc239cf8e1d09a23b51741b10eadeb5cd8b95e7f569003bd8bb1180568033df5",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "b850a4f09cd7dc8bb607f5e92f35d1b9b950439686279ba98abb0ce951dfcaa2",
+          "payload": {
+            "binding": {
+              "result_hash": "633097d79b4145f1beddd24be4d0536f97f1dfc723beaa6a2d275604cf0130ff",
+              "task_id": "note-2",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "d8b5f19f52e1764004ddb1ff079496a9793a2c8a88f39aa3ce93339d8a4f4150",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "0b70587b39632c696e6cd2421f1f63dfc3e3c62bb14299d24c22999031c42335",
+          "payload": {
+            "binding": {
+              "result_hash": "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d",
+              "task_id": "note-2",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "d5656fbc3fd7f968d036840c4a46a6cb668cda990ba8d3a84e22d5b626e74dd8",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": []
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 26
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "seq": 1,
+          "id": "note-0",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "id": "note-0",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "id": "note-0",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "848a6a2d8a184163af520d519b3e1633208a1be1f117b80b3d2833d4b43be29e"
+          }
+        },
+        {
+          "seq": 4,
+          "id": "note-0",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 5,
+          "id": "note-0",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 6,
+          "id": "note-0",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "b75657fa8f9703fe82e6f40e88440aee735e3758af79fdc635eccf92ff1ab985"
+          }
+        },
+        {
+          "seq": 7,
+          "id": "note-0",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 8,
+          "id": "note-0",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "1dc68ef1ab1a9cffc0c6fa6d20d368baa9c11316a1f3c75f8d4bee5c83ec02ff"
+          }
+        },
+        {
+          "seq": 9,
+          "id": "note-0",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 10,
+          "id": "note-1",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 11,
+          "id": "note-1",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 12,
+          "id": "note-1",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "9d7dfc5719ba361430de06a2faccb1e73cbfe672ccd667703375f697721d9b5a"
+          }
+        },
+        {
+          "seq": 13,
+          "id": "note-1",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 14,
+          "id": "note-1",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 15,
+          "id": "note-1",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "c84b8993d1e7ba2c9477bdf654da7a12ff0c6422d260d7ae639279c7b15f6102"
+          }
+        },
+        {
+          "seq": 16,
+          "id": "note-1",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 17,
+          "id": "note-1",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "150fef5e925376d78cb4035389c9f69b8d21345968cb46cb2e976a3f1e28b731"
+          }
+        },
+        {
+          "seq": 18,
+          "id": "note-1",
+          "state": "approved",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 19,
+          "id": "note-2",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 20,
+          "id": "note-2",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 21,
+          "id": "note-2",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "32c507f8ee321167b19e03ec70193c3407bcacf22b11c32133c5abc972c03530"
+          }
+        },
+        {
+          "seq": 22,
+          "id": "note-2",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 23,
+          "id": "note-2",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 24,
+          "id": "note-2",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "b850a4f09cd7dc8bb607f5e92f35d1b9b950439686279ba98abb0ce951dfcaa2"
+          }
+        },
+        {
+          "seq": 25,
+          "id": "note-2",
+          "state": "awaiting-review",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 26,
+          "id": "note-2",
+          "state": "approved",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "review": "0b70587b39632c696e6cd2421f1f63dfc3e3c62bb14299d24c22999031c42335"
+          }
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "note-0",
+          "request": {
+            "id": "note-0",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "6b044146a79bdd1c681719630cd986d7d26db94a4dd75daf2a7b96f71d5efd48",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
+              "phase": "invalid-package",
+              "reason": "Error -3 while decompressing data: invalid block type",
+              "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "source-archive",
+                  "sha256": "8a985e0bcbc32b06cd5b5d8a6eff8b62f14f0209765ec1d447863c54b1b27fbf"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-0",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+                "task_id": "note-0",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "65ef4a65b59deb599f53009ea19c6e2be7512be3c1fd298b711b847737d3817f",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-1",
+          "request": {
+            "id": "note-1",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b461890dc2656b084704694136cb1a694f9b6e015599b4ab84fa98738683d735",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 9,
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
+              "phase": "invalid-package",
+              "reason": "That compression method is not supported",
+              "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "source-archive",
+                  "sha256": "e4263c5e7618c44e1b9055379279ff2210042cfdface9cca2e225de9738badc5"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-1",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+                "task_id": "note-1",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "8994fe7c90dc968a7d641fff1a717b66d3c20b109862dfca1f37dd7147145ddd",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "note-2",
+          "request": {
+            "id": "note-2",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b852fd1c3a8b389775943a0dddce477ab242b96fe595af82d41feec86118d1aa",
+          "owner": "scholar-a",
+          "kind": "shortnote",
+          "state": "approved",
+          "revision": 8,
+          "data": {
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "source-archive",
+                  "sha256": "ae7a6e4388e1021b1fe8940ab6f5b00d8e057b18f0040bf76597b04c825aa43c"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-2",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d",
+                "task_id": "note-2",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "d5656fbc3fd7f968d036840c4a46a6cb668cda990ba8d3a84e22d5b626e74dd8",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "initial_files": {
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFtdfQ==",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "adapter_attributes": {
+    "releases": {
+      "repo": "fixture/repo",
+      "tag": "outreach-control"
+    }
+  },
+  "options": {
+    "previous": []
+  },
+  "admissions": [],
+  "script": [
+    {
+      "adapter": "boundary",
+      "method": "source_gate",
+      "args": [
+        "note-2"
+      ],
+      "kwargs": {},
+      "result": null
+    },
+    {
+      "adapter": "shortnote",
+      "method": "package",
+      "args": [
+        "note-2",
+        "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d"
+      ],
+      "kwargs": {},
+      "error": {
+        "type": "InvalidPackage",
+        "message": "File 'note.tex' is encrypted, password required for extraction"
+      }
+    },
+    {
+      "adapter": "boundary",
+      "method": "record",
+      "args": [
+        "note-2",
+        "invalid-package"
+      ],
+      "kwargs": {},
+      "result": null
+    },
+    {
+      "adapter": "ledger",
+      "method": "save",
+      "args": [],
+      "kwargs": {
+        "force": false
+      },
+      "result": false,
+      "saved_snapshot": {
+        "generation": 1,
+        "digest": "0afa19cb94b754aa6e25cd6cea45ed5dbb673f21e51b72a994aa34fec0e5c7a2"
+      }
+    }
+  ],
+  "expected_final_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "0b70587b39632c696e6cd2421f1f63dfc3e3c62bb14299d24c22999031c42335",
+          "payload": {
+            "binding": {
+              "result_hash": "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d",
+              "task_id": "note-2",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "d5656fbc3fd7f968d036840c4a46a6cb668cda990ba8d3a84e22d5b626e74dd8",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "150fef5e925376d78cb4035389c9f69b8d21345968cb46cb2e976a3f1e28b731",
+          "payload": {
+            "binding": {
+              "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+              "task_id": "note-1",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "8994fe7c90dc968a7d641fff1a717b66d3c20b109862dfca1f37dd7147145ddd",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "1dc68ef1ab1a9cffc0c6fa6d20d368baa9c11316a1f3c75f8d4bee5c83ec02ff",
+          "payload": {
+            "binding": {
+              "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+              "task_id": "note-0",
+              "task_revision": 7,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "65ef4a65b59deb599f53009ea19c6e2be7512be3c1fd298b711b847737d3817f",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "32c507f8ee321167b19e03ec70193c3407bcacf22b11c32133c5abc972c03530",
+          "payload": {
+            "binding": {
+              "result_hash": "e68fb3339708d073f963dc0032628f14cb7a808cc1d17582069142ae949f89a1",
+              "task_id": "note-2",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "bc239cf8e1d09a23b51741b10eadeb5cd8b95e7f569003bd8bb1180568033df5",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "848a6a2d8a184163af520d519b3e1633208a1be1f117b80b3d2833d4b43be29e",
+          "payload": {
+            "binding": {
+              "result_hash": "e72a98a771d86fe019ef1c0fe0e0b3cfdbd70c24e538caf1f1938bc411ebef27",
+              "task_id": "note-0",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "e5720cc36326216de591e19be6d5f1792c288c88a1b7cd928dc4e58b47065507",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "9d7dfc5719ba361430de06a2faccb1e73cbfe672ccd667703375f697721d9b5a",
+          "payload": {
+            "binding": {
+              "result_hash": "1676c0e3fa5131d72eb5f487b74d55bf97b94f25d51e9bdfc8b0f7e3238b31b6",
+              "task_id": "note-1",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "ebb39a9d6c77a433f453daf2efae8a0894a5e6be56b4d938e23dbcfee5935860",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "b75657fa8f9703fe82e6f40e88440aee735e3758af79fdc635eccf92ff1ab985",
+          "payload": {
+            "binding": {
+              "result_hash": "d99b193b9accf9d0c2135b0eb8d46d263f1eeced1088108f87da62e80ead6ace",
+              "task_id": "note-0",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "f21208dff24c2bc463eee122ca740b08d6bf06d041fe885eaacd2c3831c1b686",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "b850a4f09cd7dc8bb607f5e92f35d1b9b950439686279ba98abb0ce951dfcaa2",
+          "payload": {
+            "binding": {
+              "result_hash": "633097d79b4145f1beddd24be4d0536f97f1dfc723beaa6a2d275604cf0130ff",
+              "task_id": "note-2",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "d8b5f19f52e1764004ddb1ff079496a9793a2c8a88f39aa3ce93339d8a4f4150",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "c84b8993d1e7ba2c9477bdf654da7a12ff0c6422d260d7ae639279c7b15f6102",
+          "payload": {
+            "binding": {
+              "result_hash": "dbc1517ae9f1a9c5c8870b5c1b280ef6ee95e92b9784162f338bc0e79290694f",
+              "task_id": "note-1",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "cb2c2d1b2cbb44c5bd036b739ae8f583c5e14ed18f4aef43bf5809b408c1796d",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": []
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 27
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-0",
+          "revision": 1,
+          "seq": 1,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-0",
+          "revision": 2,
+          "seq": 2,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "848a6a2d8a184163af520d519b3e1633208a1be1f117b80b3d2833d4b43be29e"
+          },
+          "id": "note-0",
+          "revision": 3,
+          "seq": 3,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-0",
+          "revision": 4,
+          "seq": 4,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-0",
+          "revision": 5,
+          "seq": 5,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "b75657fa8f9703fe82e6f40e88440aee735e3758af79fdc635eccf92ff1ab985"
+          },
+          "id": "note-0",
+          "revision": 6,
+          "seq": 6,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-0",
+          "revision": 7,
+          "seq": 7,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "1dc68ef1ab1a9cffc0c6fa6d20d368baa9c11316a1f3c75f8d4bee5c83ec02ff"
+          },
+          "id": "note-0",
+          "revision": 8,
+          "seq": 8,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-0",
+          "revision": 9,
+          "seq": 9,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-1",
+          "revision": 1,
+          "seq": 10,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-1",
+          "revision": 2,
+          "seq": 11,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "9d7dfc5719ba361430de06a2faccb1e73cbfe672ccd667703375f697721d9b5a"
+          },
+          "id": "note-1",
+          "revision": 3,
+          "seq": 12,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-1",
+          "revision": 4,
+          "seq": 13,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-1",
+          "revision": 5,
+          "seq": 14,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "c84b8993d1e7ba2c9477bdf654da7a12ff0c6422d260d7ae639279c7b15f6102"
+          },
+          "id": "note-1",
+          "revision": 6,
+          "seq": 15,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-1",
+          "revision": 7,
+          "seq": 16,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "150fef5e925376d78cb4035389c9f69b8d21345968cb46cb2e976a3f1e28b731"
+          },
+          "id": "note-1",
+          "revision": 8,
+          "seq": 17,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-1",
+          "revision": 9,
+          "seq": 18,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-2",
+          "revision": 1,
+          "seq": 19,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "note-2",
+          "revision": 2,
+          "seq": 20,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "32c507f8ee321167b19e03ec70193c3407bcacf22b11c32133c5abc972c03530"
+          },
+          "id": "note-2",
+          "revision": 3,
+          "seq": 21,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-2",
+          "revision": 4,
+          "seq": 22,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-2",
+          "revision": 5,
+          "seq": 23,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "b850a4f09cd7dc8bb607f5e92f35d1b9b950439686279ba98abb0ce951dfcaa2"
+          },
+          "id": "note-2",
+          "revision": 6,
+          "seq": 24,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-2",
+          "revision": 7,
+          "seq": 25,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "0b70587b39632c696e6cd2421f1f63dfc3e3c62bb14299d24c22999031c42335"
+          },
+          "id": "note-2",
+          "revision": 8,
+          "seq": 26,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "note-2",
+          "revision": 9,
+          "seq": 27,
+          "state": "approved"
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
+              "phase": "invalid-package",
+              "reason": "Error -3 while decompressing data: invalid block type",
+              "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-0",
+                  "role": "source-archive",
+                  "sha256": "8a985e0bcbc32b06cd5b5d8a6eff8b62f14f0209765ec1d447863c54b1b27fbf"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-0",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "8420d1501ccda6d4411016c7615f50743061a08c5f07e357c62f2f7e2c098fd9",
+                "task_id": "note-0",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "65ef4a65b59deb599f53009ea19c6e2be7512be3c1fd298b711b847737d3817f",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-0",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-0",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "6b044146a79bdd1c681719630cd986d7d26db94a4dd75daf2a7b96f71d5efd48",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
+              "phase": "invalid-package",
+              "reason": "That compression method is not supported",
+              "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-1",
+                  "role": "source-archive",
+                  "sha256": "e4263c5e7618c44e1b9055379279ff2210042cfdface9cca2e225de9738badc5"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-1",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "2152b29904a16600d2853208984c1801b38a783b0d43d64aec4399092059a55c",
+                "task_id": "note-1",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "8994fe7c90dc968a7d641fff1a717b66d3c20b109862dfca1f37dd7147145ddd",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-1",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-1",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b461890dc2656b084704694136cb1a694f9b6e015599b4ab84fa98738683d735",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "publication_loop": {
+              "consecutive_failures": 1,
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "diagnostic": "InvalidPackage",
+              "last_error": "InvalidPackage",
+              "package_rule_version": 2,
+              "phase": "invalid-package",
+              "reason": "File 'note.tex' is encrypted, password required for extraction",
+              "result_hash": "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d",
+              "retryable": false,
+              "step": "package"
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note-v1.pdf",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 440,
+                  "name": "metadata.json",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "evidence",
+                  "sha256": "d0771f266182dd19d3e75b0c7c50df80bf4bba90d3f04bf4a55ef311f018e8ef"
+                },
+                {
+                  "bytes": 132,
+                  "name": "source-v1.zip",
+                  "release_tag": "outreach-task-note-2",
+                  "role": "source-archive",
+                  "sha256": "ae7a6e4388e1021b1fe8940ab6f5b00d8e057b18f0040bf76597b04c825aa43c"
+                }
+              ],
+              "formalization_gaps": [],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "note-2",
+              "value_assessment": {
+                "reasons": "Includes the missing boundary case.",
+                "verdict": "incremental"
+              }
+            },
+            "review": {
+              "binding": {
+                "result_hash": "e87222a2df94e9db95a6e8aaf33429c538d0b194a6495a04f33a9dfa0b3a2f6d",
+                "task_id": "note-2",
+                "task_revision": 7,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "d5656fbc3fd7f968d036840c4a46a6cb668cda990ba8d3a84e22d5b626e74dd8",
+              "verdict": "PASS"
+            }
+          },
+          "id": "note-2",
+          "kind": "shortnote",
+          "owner": "scholar-a",
+          "request": {
+            "id": "note-2",
+            "inputs": {},
+            "kind": "shortnote",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b852fd1c3a8b389775943a0dddce477ab242b96fe595af82d41feec86118d1aa",
+          "revision": 9,
+          "state": "approved",
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "expected_final_files": {
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFtdfQ==",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "expected_writes": []
+}

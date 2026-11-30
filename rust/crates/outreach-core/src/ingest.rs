@@ -1066,9 +1066,7 @@ impl<'a> Replay<'a> {
                 && a["name"] == "metadata.json"
                 && crate::shortnote_package::uses_legacy_metadata(&v["result"])?
             {
-                let metadata = outreach_canon::parse_unique(
-                    std::str::from_utf8(&raw).map_err(|e| Error::new(e.to_string()))?,
-                )?;
+                let metadata = outreach_canon::parse_unique(outreach_canon::decode_utf8(&raw)?)?;
                 crate::shortnote_package::reviewed_metadata(&metadata)?;
             }
         }

@@ -39,7 +39,10 @@ def cases():
             'https://example.invalid/\\path', 'https://example.invalid:bad', 'https://example.invalid:65536',
             'https://example.invalid:443', 'https://bad_host.invalid', 'https://-bad.invalid',
             'https://[::1]/proof', 'https://[bad]', 'https://例子.invalid/proof',
-            'https://-例子.invalid/proof', 'https://例子-.invalid/proof', 'https://ex\u00adample.invalid/proof'],
+            'https://-例子.invalid/proof', 'https://例子-.invalid/proof', 'https://ex\u00adample.invalid/proof',
+            'https://a..invalid', 'https://.invalid', 'https://a..', 'https://.',
+            'https://\u00ad.invalid', 'https://' + 'a' * 64 + '.invalid',
+            'https://' + 'é' * 64 + '.invalid', 'https://example.invalid./proof'],
     }
     for field in ('topic', 'title', 'abstract', 'summary', 'license'):
         mutations[field] = ['', ' \x1c\n', None, True, [], {}, '  α e\u0301\n  ']
@@ -49,6 +52,30 @@ def cases():
     raw = canonical(METADATA)
     yield 'duplicate-revision', (raw[:-1] + ', "revision":1}').encode(), None
     yield 'duplicate-creator', raw.replace('"Example Author"', '"Example Author","name":"Other"').encode(), None
+    for token in ('NaN', 'Infinity', '-Infinity', '1e400', '-1e400'):
+        for field in ('title', 'finite_checks'):
+            # Even evidence values omitted from the public projection must be canonical.
+            value = raw[:-1] + ', "finite_checks":' + token + '}' if field == 'finite_checks' else raw.replace(
+                canonical(METADATA['title']), token)
+            yield field + '-' + token, value.encode(), None
+    for index, invalid in enumerate((b'\xff', b'\xe2\x82', b'\xe2(\xa1')):
+        yield f'non-utf8-{index}', raw.encode().replace(b'Question', invalid), None
+    for digits in (4300, 4301):
+        yield f'integer-{digits}', raw.replace('"revision":1', '"revision":' + '1' * digits).encode(), None
+    yield 'surrogate-pair', raw.replace(canonical(METADATA['title']), r'"\ud83d\ude00"').encode(), None
+    # CPython reports UTF-8 encoding / recursion errors; Rust reports its string
+    # decoder / explicit container limit. Both must reject; only diagnostics in
+    # the returned errors and persisted ingest_rejected record may differ.
+    # All other cases (including N3 codec, IDNA and integer errors) compare exact text.
+    for token in (r'"\ud800"', r'"\udfff"'):
+        yield 'surrogate-' + token[3:7], raw.replace(canonical(METADATA['title']), token).encode(), None, (
+            'surrogates not allowed', 'unexpected end of hex escape' if 'd800' in token else 'lone leading surrogate')
+    yield 'surrogate-evidence', (raw[:-1] + r', "finite_checks":["\ud800"]}').encode(), None, (
+        'surrogates not allowed', 'unexpected end of hex escape')
+    yield 'surrogate-key', (raw[:-1] + r', "\ud800":true}').encode(), None, (
+        'surrogates not allowed', 'unexpected end of hex escape')
+    yield 'excessive-nesting', (raw[:-1] + ', "finite_checks":' + '[' * 10000 + '0' + ']' * 10000 + '}').encode(), None, (
+        'maximum recursion depth', 'JSON nesting exceeds 512 containers')
     for manifest in ('note-v1.json', 'handoff.json'):
         yield manifest + '-precedence', b'{"unused":true}', manifest
         yield manifest + '-duplicate-precedence', b'{"unused":true,"unused":false}', manifest
@@ -65,7 +92,9 @@ def main():
         with patch.object(control, 'workflow_text', side_effect=workflow_reader(root)):
             row = tasks.add(request('local-shortnote', kind='shortnote'))
         tasks.close()
-        for label, metadata, manifest in cases():
+        for case in cases():
+            label, metadata, manifest = case[:3]
+            text_difference = case[3] if len(case) == 4 else None
             directory = folder / label
             raw = metadata if isinstance(metadata, bytes) else canonical(metadata).encode()
             files = [('metadata.json', raw, 'evidence'), ('note.tex', b'Synthetic source', 'note-tex'),
@@ -88,6 +117,18 @@ def main():
             for name, content, _ in files:
                 (resources / name).write_bytes(content)
             expected, actual = compare(snapshot, directory, root, KEY, passes=2, generation=7, now=NOW)
+            if text_difference:
+                for observed, message in zip((expected, actual), text_difference):
+                    assert len(observed['errors']) == 2, (label, observed['errors'])
+                    assert all(len(errors) == 1 and message in errors[0]['error']
+                               for errors in observed['errors']), (label, observed['errors'])
+                    rows = [r for r in observed['tables']['pipeline_state']['rows'] if r['key'] == 'ingest_rejected']
+                    assert len(rows) == 1 and len(rows[0]['payload']) == 1, (label, rows)
+                    rejection = next(iter(rows[0]['payload'].values()))
+                    assert rejection['error'] == observed['errors'][0][0]['error'], (label, rejection)
+                    rejection['error'] = expected['errors'][0][0]['error']
+                for expected_errors, actual_errors in zip(expected['errors'], actual['errors']):
+                    actual_errors[0]['error'] = expected_errors[0]['error']
             assert canonical(expected) == canonical(actual), (label, expected['errors'], actual['errors'])
             accepted = not expected['errors'][0]
             if accepted:

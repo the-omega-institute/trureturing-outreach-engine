@@ -90,6 +90,14 @@ class MetadataAcceptanceTests(unittest.TestCase):
             b'"Example Author"', b'"Example Author", "name": "Other Author"')
         self.check_repair(raw, 'Duplicate JSON key: name')
 
+    def test_lone_surrogate_metadata_can_be_repaired_before_preservation(self):
+        raw = json.dumps({**self.metadata, 'title': '\ud800'}).encode()
+        self.check_repair(raw, 'surrogates not allowed')
+
+    def test_nonfinite_evidence_can_be_repaired_before_preservation(self):
+        raw = json.dumps(self.metadata).encode()[:-1] + b', "finite_checks": 1e400}'
+        self.check_repair(raw, 'Out of range float values')
+
     def test_manifest_precedence_skips_unused_legacy_metadata(self):
         for name in ('note-v1.json', 'handoff.json'):
             with self.subTest(name=name):
@@ -118,3 +126,33 @@ class MetadataAcceptanceTests(unittest.TestCase):
             publication.notes.w.validate_metadata({**self.metadata, 'finite_checks': []})
         with self.assertRaisesRegex(ValueError, 'Revision must be a positive integer'):
             publication.reviewed_metadata({**self.metadata, 'revision': True})
+
+
+class ReviewedJSONTests(unittest.TestCase):
+    def test_nonfinite_numbers_are_invalid_in_public_and_evidence_fields(self):
+        for token in (b'NaN', b'Infinity', b'-Infinity', b'1e400', b'-1e400'):
+            for field in (b'title', b'finite_checks'):
+                with self.subTest(token=token, field=field):
+                    with self.assertRaises(publication.InvalidPackage):
+                        publication.reviewed_json(b'{"' + field + b'":' + token + b'}')
+
+    def test_lone_surrogates_are_invalid_in_keys_and_nested_values(self):
+        for raw in (br'{"title":"\ud800"}', br'{"title":"\udfff"}',
+                    br'{"finite_checks":[{"value":"\ud800"}]}', br'{"\ud800":true}'):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(publication.InvalidPackage, 'surrogates not allowed'):
+                    publication.reviewed_json(raw)
+
+    def test_valid_surrogate_pair_has_canonical_utf8(self):
+        self.assertEqual(publication.reviewed_json(br'{"title":"\ud83d\ude00"}'), {'title': '😀'})
+
+    def test_excessive_nesting_is_invalid(self):
+        raw = b'{"finite_checks":' + b'[' * 10000 + b'0' + b']' * 10000 + b'}'
+        with self.assertRaises(publication.InvalidPackage):
+            publication.reviewed_json(raw)
+
+    def test_non_utf8_and_integer_conversion_limit_are_invalid(self):
+        for raw in (b'{"title":"\xff"}', b'{"revision":' + b'1' * 4301 + b'}'):
+            with self.subTest(raw=raw[:30]):
+                with self.assertRaises(publication.InvalidPackage):
+                    publication.reviewed_json(raw)

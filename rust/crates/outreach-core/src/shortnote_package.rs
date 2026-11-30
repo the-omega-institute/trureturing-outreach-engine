@@ -163,14 +163,20 @@ fn https_url(value: &Value) -> Result<()> {
             .collect();
         let normalized: String = crate::casefold(&mapped).nfkc().collect();
         let normalized = normalized.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
-        let labels: Vec<_> = normalized.trim_end_matches('.').split('.').collect();
+        let labels: Vec<_> = normalized
+            .strip_suffix('.')
+            .unwrap_or(&normalized)
+            .split('.')
+            .collect();
         let mut length = labels.len().saturating_sub(1);
         for label in labels {
             let encoded = idna_label_length(label);
             require(
-                encoded.is_some_and(|n| n <= 63)
-                    && !label.is_empty()
-                    && (!label.is_ascii() || (!label.starts_with('-') && !label.ends_with('-')))
+                !label.is_empty() && encoded.is_some_and(|n| n <= 63),
+                "label empty or too long",
+            )?;
+            require(
+                (!label.is_ascii() || (!label.starts_with('-') && !label.ends_with('-')))
                     && label
                         .chars()
                         .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '-'),

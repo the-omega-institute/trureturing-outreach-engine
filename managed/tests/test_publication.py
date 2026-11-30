@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 from fixture_config import use_example_config
 from managed import automation, control, mathesis_delivery, pipeline, publication as p
@@ -134,10 +135,11 @@ class PublicationTests(unittest.TestCase):
                   'verdict': 'PASS', 'reason': 'Review the changed synthetic artifacts', 'evidence_ref': 'test:review'}
         return self.ledger.tasks.verdict(control.sign_review(review, 'secret'), 'secret')
 
-    def legacy_metadata(self, metadata):
-        row = self.prepared('note-1', kind='shortnote', handoff=False)
+    def legacy_metadata(self, metadata, name='note-1'):
+        row = self.prepared(name, kind='shortnote', handoff=False)
         artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'note-v1.json']
-        artifacts.append(self.artifact(row, 'metadata.json', p.notes.w.encode(metadata), 'evidence'))
+        raw = metadata if isinstance(metadata, bytes) else p.notes.w.encode(metadata)
+        artifacts.append(self.artifact(row, 'metadata.json', raw, 'evidence'))
         return self.review_artifacts(row, artifacts)
 
     def change_handoff(self, *, extras=False, pdf_name=None, bad_hash=False, two_pdfs=False):
@@ -252,6 +254,62 @@ class PublicationTests(unittest.TestCase):
         artifacts.append(self.artifact(row, 'source-v1.zip', b'Invalid ZIP', 'source-archive'))
         self.review_artifacts(row, artifacts)
         self.assert_invalid_package('note-1', 'File is not a zip file')
+
+    def test_noncanonical_reviewed_metadata_is_terminal(self):
+        cases = [(token, 'Invalid JSON constant' if token in (b'NaN', b'Infinity', b'-Infinity')
+                  else 'Out of range float values')
+                 for token in (b'NaN', b'Infinity', b'-Infinity', b'1e400', b'-1e400')]
+        cases += [(br'"\ud800"', 'surrogates not allowed'), (br'"\udfff"', 'surrogates not allowed')]
+        for index, (token, reason) in enumerate(cases):
+            with self.subTest(token=token):
+                name = f'note-{index}'
+                raw = json.dumps(self.metadata).encode().replace(
+                    json.dumps(self.metadata['title']).encode(), token)
+                self.legacy_metadata(raw, name)
+                self.assert_invalid_package(name, reason)
+
+    def test_deeply_nested_reviewed_metadata_is_terminal(self):
+        raw = json.dumps(self.metadata).encode()[:-1]
+        raw += b', "finite_checks":' + b'[' * 10000 + b'0' + b']' * 10000 + b'}'
+        self.legacy_metadata(raw)
+        self.assert_invalid_package('note-1', 'maximum recursion depth')
+
+    def test_corrupt_zip_member_errors_are_terminal(self):
+        for index, error in enumerate((zlib.error, NotImplementedError, RuntimeError)):
+            with self.subTest(error=error.__name__):
+                name = f'note-{index}'
+                row = self.legacy_metadata(self.metadata, name)
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(zipfile.ZipInfo('note.tex'), 'Synthetic source',
+                                     compress_type=zipfile.ZIP_DEFLATED)
+                raw = bytearray(stream.getvalue())
+                central = raw.index(b'PK\x01\x02')
+                if error is zlib.error:
+                    raw[30 + len('note.tex')] = 0xff  # Reserved DEFLATE block type.
+                elif error is NotImplementedError:
+                    raw[8:10] = raw[central + 10:central + 12] = (99).to_bytes(2, 'little')
+                else:
+                    raw[6] |= 1  # Encrypted member, no password supplied.
+                    raw[central + 8] |= 1
+                source = self.root / f'{name}-corrupt.zip'; source.write_bytes(raw)
+                with self.assertRaises(error):
+                    p.notes.w.validate_source(source)
+                artifacts = [a for a in row['data']['result']['artifacts'] if a['name'] != 'source-v1.zip']
+                artifacts.append(self.artifact(row, 'source-v1.zip', bytes(raw), 'source-archive'))
+                self.review_artifacts(row, artifacts)
+                reason = {zlib.error: 'invalid block type', NotImplementedError: 'compression method',
+                          RuntimeError: 'encrypted'}[error]
+                self.assert_invalid_package(name, reason)
+
+    def test_source_zip_eof_is_terminal_at_validation(self):
+        self.legacy_metadata(self.metadata)
+        def truncated(source):
+            self.assertEqual(source.read_bytes(), self.remote.files['outreach-task-note-1', 'source-v1.zip'])
+            raise EOFError('Truncated member')
+        with patch.object(p.notes.w, 'validate_source', side_effect=truncated) as validate:
+            self.assert_invalid_package('note-1', 'Truncated member')
+        self.assertEqual(validate.call_count, 1)
 
     def test_handoff_revision_filename_mismatch_is_terminal(self):
         self.change_handoff(pdf_name='note-v2.pdf')

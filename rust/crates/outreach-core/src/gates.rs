@@ -141,6 +141,43 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
         ]
         .contains(&s(&p["state"]));
         match s(&link["purpose"]) {
+            "holding-restage" => {
+                require(
+                    request["kind"] == "reply"
+                        && p["kind"] == "research"
+                        && p["request"]["inputs"]["kind_tag"] == "triage"
+                        && p["data"].get("triage_applied_entries").map_or_else(
+                            || p["data"]["triage_applied"] == true,
+                            |entries| {
+                                array(entries).contains(&request["inputs"]["holding_entry_id"])
+                            },
+                        )
+                        && p["data"]["review"]["verdict"] == "PASS"
+                        && p["data"]["review"]["binding"]["task_id"] == p["id"]
+                        && p["data"]["review"]["binding"]["result_hash"]
+                            == digest(&p["data"]["result"])?,
+                    "Holding continuation needs the exact triage PASS",
+                )?;
+                let inputs = &request["inputs"];
+                let action = array(&p["data"]["result"]["triage_actions"])
+                    .iter()
+                    .find(|a| {
+                        a["entry_id"] == inputs["holding_entry_id"] && a["action"] == "restage"
+                    });
+                let entry = array(&p["request"]["inputs"]["holding_entries"])
+                    .iter()
+                    .find(|e| e["entry_id"] == inputs["holding_entry_id"]);
+                require(
+                    action.zip(entry).is_some_and(|(a, e)| {
+                        outreach_canon::python_eq(&inputs["checkpoint_artifacts"], &a["artifacts"])
+                            && outreach_canon::python_eq(
+                                &inputs["previous_result"],
+                                &e["previous_result"],
+                            )
+                    }),
+                    "Holding continuation must preserve its reviewed action and source",
+                )?;
+            }
             "merge-sent-revision" => {
                 let links = &request["inputs"]["note_sources"];
                 require(

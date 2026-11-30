@@ -74,6 +74,15 @@ class SentEventsFixture(unittest.TestCase):
     def tick(self):
         return sent_events.reconcile(self.ledger, self.config, self.root, self.box, NOW)
 
+    def test_observer_error_cannot_abort_sent_recording(self):
+        with patch('managed.reply_holding.observe', side_effect=ValueError('<sensitive@example.invalid>')) as observe:
+            report = sent_events.reconcile(self.ledger, self.config, self.root, self.box, NOW,
+                observe=lambda messages: observe(self.ledger, messages, self.config))
+        self.assertEqual(report['events'], 1)
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.ledger.connector_errors, [{'connector': 'reply-holding', 'error': 'ValueError'}])
+        self.assertNotIn('sensitive', json.dumps(self.ledger.connector_errors))
+
     def events(self):
         return [event for row in registry.read(self.root, 'contacts')['contacts']
                 for event in row.get('hub', {}).get('events', [])]

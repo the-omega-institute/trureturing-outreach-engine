@@ -201,8 +201,8 @@ def reconcile(ledger, config, root, mailbox, now=None, *, observe=None):
                 report['status'] = 'deferred'
                 break
             messages, link = mailbox.sent_events_page(since, cursor['until'], cursor.get('next_link'))
-            if observe is not None:
-                observe(messages)
+            from .mailbox import observe_safely
+            observe_safely(ledger, observe, messages)
             added = record_page(root, messages, rows, ignored, instant(since), instant(cursor['until']), account)
             report['events'] += added
             # Always repair views and retry persistence, including after a prior

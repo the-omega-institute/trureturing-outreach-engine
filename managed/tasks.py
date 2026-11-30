@@ -469,6 +469,7 @@ class Tasks:
             return {key:field(column,f'{path}.{key}') for key in
                     ('result_id','problem_id','id','result_ids','problem_ids')}
         inputs=ids('request','inputs')
+        inputs['kind_tag']=field('request','inputs.kind_tag')
         inputs.update({key:field('request','inputs.'+key) for key in ('owner_ids','reply_origin_task_id')})
         inputs['mailbox_observation']=obj({'email':"COALESCE("+field('request','inputs.mailbox_observation.email')+",'')"})
         inputs['pipeline']=obj({**ids('request','inputs.pipeline'),
@@ -501,6 +502,7 @@ class Tasks:
             self._add(request)
         return self.get(request['id'])
     def _add(self,request):
+        validate_request(request)
         old=self.db.execute('SELECT request_hash FROM tasks WHERE id=?',(request['id'],)).fetchone()
         if old:
             require(old[0]==digest(request),'Task ID already has different inputs; use a new revision ID')
@@ -556,6 +558,13 @@ class Tasks:
         return self.get(row['id'])
     def _supersede_reply_drafts(self,row):
         if row['kind'] != 'reply':return row
+        from .thread_staging import effective_inputs
+        packet = row['data'].get('packet_override') or (row['data'].get('result') or {}).get('packet') or {}
+        target = {**packet, **effective_inputs(row)}
+        # newer_reply returns false for this target; avoid decoding the ledger
+        # while staging a holding child. Hydration checks supersession again.
+        if (row['request']['inputs'].get('holding_entry_id') and
+                (not target.get('thread_id') or not target.get('latest_inbound_message_id'))):return row
         inherited = []
         for old in self.all():
             old_inputs = old['request'].get('inputs', {})
@@ -715,7 +724,9 @@ class Tasks:
                 'workflow_hash':row['request']['workflow_hash']}
 
     def reviews(self):
+        from .reply_holding import review_context
         return [{'binding':self.review_binding(r),'request':r['request'],'result':r['data']['result'],
+                 **review_context(r),
                  **({'workflow_binding':r['data']['workflow_binding']} if r['data'].get('workflow_binding') else {}),
                  **({'submission_review_requested':True} if r['data'].get('submission_review_requested') else {}),
                  **({'resolved_inputs':r['data']['thread_inputs']} if r['data'].get('thread_inputs') else {}),

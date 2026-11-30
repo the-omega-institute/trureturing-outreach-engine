@@ -288,7 +288,14 @@ impl SandboxPool {
         if !self.grouped() || row.is_null() {
             return Value::Null;
         }
-        if row["state"] == "queued" {
+        let triage = row["kind"] == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
+        if triage {
+            if row["state"] != "queued" && truth(&row["data"]["pool_group"]) {
+                row["data"]["pool_group"].clone()
+            } else {
+                self.runtime["kind_groups"]["reply"].clone()
+            }
+        } else if row["state"] == "queued" {
             let kind = if array(&self.runtime["correspondence"]).contains(&row["id"])
                 || self.runtime["correspondence"].get(s(&row["id"])).is_some()
             {
@@ -1330,4 +1337,30 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
         "Correspondence note priority requires a Sandbox group for reply",
     )?;
     Ok((limits, kg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_triage_uses_the_reply_group() {
+        let pool = SandboxPool::restored(object([
+            ("group_limits", object([("mail", 1.into())])),
+            (
+                "kind_groups",
+                object([("reply", string("mail")), ("research", string("notes"))]),
+            ),
+        ]));
+        let row = object([
+            ("kind", string("research")),
+            ("state", string("queued")),
+            (
+                "request",
+                object([("inputs", object([("kind_tag", string("triage"))]))]),
+            ),
+            ("data", object([("pool_group", string("notes"))])),
+        ]);
+        assert_eq!(pool.group(&row), string("mail"));
+    }
 }

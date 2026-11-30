@@ -278,6 +278,7 @@ def _sent_evidence(message, details):
     content, html = _body_content(details)
     require(content is not None, 'Latest Sent message body is unavailable')
     return {'internetMessageId': message.get('internetMessageId'),
+            'conversationId': message.get('conversationId'),
             'date': _message_date(message), 'subject': message.get('subject'),
             'to': _recipients(message, 'toRecipients'), 'cc': _recipients(message, 'ccRecipients'),
             **_sent_signature(content, html)}

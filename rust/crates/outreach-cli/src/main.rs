@@ -237,6 +237,7 @@ fn run() -> Result<()> {
                     rows,
                     counts: ledger.counts(false)?,
                     counts_by_kind: ledger.counts(true)?,
+                    reply_holding: ledger.state("reply_holding")?.unwrap_or(object([])),
                     sources,
                     source_notes,
                     derived_tasks,

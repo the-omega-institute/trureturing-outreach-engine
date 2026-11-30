@@ -59,7 +59,10 @@ def contracts(kind):
 def context(row, config):
     # This includes every policy/identity value supplied to the reviewer, even
     # those outside the task's established workflow hash formula.
-    return {'identity': config.get('identity', {}), 'review_contracts': contracts(row['kind'])}
+    result = {'identity': config.get('identity', {}), 'review_contracts': contracts(row['kind'])}
+    from .reply_holding import review_context
+    result.update(review_context(row))
+    return result
 
 
 def effect_started(row, tasks):

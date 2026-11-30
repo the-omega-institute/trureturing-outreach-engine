@@ -13,6 +13,7 @@ from .registry import activity, people
 SECTIONS = (
     ('confirmations', '只有你能操作的确认'),
     ('questions', '需要你决定的问题'),
+    ('escalations', '搁置来信需要你处理'),
     ('drafts', '草稿箱待你发送'),
     ('owner_controlled', '你自己掌握的来信'),
     ('old_drafts', '很久未回（低优先级）'),
@@ -210,6 +211,18 @@ def owner_todo(work, root, now=None) -> dict:
         view['operator_check']['rows'].append({
             **row, 'age_seconds': age, 'attempts': item['attempts'],
             'content': item['reason'], 'notes': age_note(age)})
+
+    for item in work.get('holding_escalations', []):
+        task = {**tasks.get(item['task_id'], {}), **item}
+        row, _, _ = row_for(task, decision=True)
+        age = waiting({'received_at': item.get('received_at') or
+                       item.get('mailbox_observation', {}).get('at')}, 'received_at')
+        row = {**row, 'age_seconds': age, 'content': item['reason'],
+               'conversation': item['conversation'], 'message_id': item['message_id'],
+               'notes': age_note(age) + '，来信日期：' + (row['incoming_date'] or '未知') +
+                        '，会话：' + item['conversation'] + '，Message-ID：' + item['message_id']}
+        view['escalations'].append(row)
+        view['operator_check']['rows'].append(row)
 
     drafts, old_drafts = [], []
     for task in draft_tasks.values():

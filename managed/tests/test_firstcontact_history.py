@@ -195,7 +195,7 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.assertIn('Saved owner draft', next(m for m in history['messages'] if m['id'] == 'draft-1')['body_excerpt'])
         self.assertNotIn('body_excerpt', next(m for m in history['messages'] if m['id'] == 'sent-old'))
         self.assertEqual(history['latest_sent'][counterpart], {
-            'internetMessageId': '<sent-new@example.invalid>', 'date': '2026-11-02T02:00:00Z',
+            'internetMessageId': '<sent-new@example.invalid>', 'conversationId': 'other-thread', 'date': '2026-11-02T02:00:00Z',
             'subject': 'Other topic', 'to': [counterpart], 'cc': [],
             'salutation': 'Dear Professor A,', 'closing': 'Sincerely,\n\nAvery and Blaire',
             'has_affiliation_lines': False})

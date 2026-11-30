@@ -898,7 +898,7 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
         for key,value in obj.items():
             if key in {'previous_result','thread','thread_inputs','mailbox_history','prior_context',
                        'previous_review','review','review_feedback','review_artifacts','artifacts','feedback',
-                       'checkpoint_artifacts'}:
+                       'checkpoint_artifacts','holding_entries'}:
                 # Size the entire inline field, including latest_sent and drafts
                 # in mailbox_history. The asset stub below measures UTF-8 bytes.
                 inline_characters=len(canonical(value))
@@ -958,7 +958,9 @@ staged blobs against its Git tree. Use source_revision for pinned reads of priva
     identity = settings('identity')
     private_inputs = canonical({'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
                                 'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'})
-    return '''Execute this single Outreach task at the pinned repository revision.
+    return (('HOLDING-POOL TRIAGE: The tagged judgment contract in inputs.instructions governs this '
+             'research task. Return triage_actions under that contract; write no letter, manuscript or mail packet.\n')
+            if row['kind']=='research' and row['request']['inputs'].get('kind_tag')=='triage' else '') + '''Execute this single Outreach task at the pinned repository revision.
 Use the repository's managed workflow for its kind, AGENTS.md and managed/WORKSPACE.md.
 ''' + staging + '''
 Use the following private repository for task Releases. Use the configured branch
@@ -1332,6 +1334,9 @@ def validate_result(result,row,*,allow_packet_artifact=True):
     registry_allowed = row['kind'] == 'reply' or (
         row['kind'] == 'research' and bool(effective_inputs(row).get('mailbox_observation')))
     optional={'routing', 'self_audit', 'headline'} | ({'author_contacts','author_contacts_reason'} if row['kind'] in {'shortnote','research'} else set())
+    triage = row['kind'] == 'research' and row.get('request', {}).get('inputs', {}).get('kind_tag') == 'triage'
+    if triage:
+        optional.add('triage_actions')
     if row['kind'] == 'shortnote':
         optional |= {'formalization_gaps', 'value_assessment', 'prior_work_check'}
     if row['kind'] in {'firstcontact', 'reply', 'mathesis'}:
@@ -1421,6 +1426,9 @@ def validate_result(result,row,*,allow_packet_artifact=True):
                         'registry_patch new_contact is only for an unregistered sender')
     from .automation import validate_routing
     validate_routing(result,row)
+    if triage:
+        from .reply_holding import validate_actions
+        validate_actions(result, row)
     if 'owner_brief' in result:
         require(row['kind'] in {'reply','firstcontact','research'},
                 'owner_brief is only valid for correspondence or research results')
@@ -3627,7 +3635,7 @@ def finished(tick,name):
 def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     from .independent_review import advance as review_independently, enabled as hosted_review_enabled
     from .draft_status import refresh as refresh_draft_status
-    from .mailbox import configured, intake
+    from .mailbox import configured, intake, _adapter_method
     from .pipeline import reconcile
     from .automation import migrate_home_recipients, reconcile as continue_work
     from .delivery import advance as deliver
@@ -3636,6 +3644,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     from .publication import advance as publish_notes
     from .formalization_requests import advance as file_formalization
     from .prior_work_issues import advance as file_prior_work
+    from . import reply_holding
     connector_errors=ledger.connector_errors;mailbox=None;oracle_capacity=None;sent_messages=[]
     def record_errors():
         db=ledger.tasks.db;value=canonical(connector_errors)
@@ -3653,6 +3662,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                       + (['independent-review'] if review_stage else []))
     if review_stage:
         tick.reserve('independent-review', 30, dedicated=True)
+    tick.reserve('reply-holding', 10, dedicated=True, hold=False)
     # Pool health, result collection, repair turns and admissions live in
     # advance. Mailbox intake alone took ~300 s on 2026-11-08 and advance then
     # never reached repairs or queued work, so its slice is reserved on every
@@ -3695,9 +3705,14 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
             with unit(ledger,'mailbox-intake','mailbox') as ready:
                 if ready:
                     try:
-                        intake(ledger,config,ROOT,mailbox,revision=revision)
+                        intake(ledger,config,ROOT,mailbox,revision=revision,
+                               observe=lambda messages, **evidence: reply_holding.observe(ledger,messages,config,**evidence))
                     except Exception as exc:
                         connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
+    with phase(ledger,'reply-holding'),finished(tick,'reply-holding'):
+        snapshot = _adapter_method(mailbox, 'sent_snapshot') if mailbox is not None else None
+        reply_holding.isolate(ledger,reply_holding.reconcile,ledger,config,ROOT,revision=revision,
+                              sent=snapshot or ())
     # Clear a pipeline deferral recorded before reconciliation had its own slice.
     setup_pending=tick.pending.get('setup',[])
     if 'pipeline' in setup_pending:setup_pending.remove('pipeline')
@@ -3730,7 +3745,10 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
             elif name=='delivery':
                 deliver(ledger,config,ROOT,mailbox)
             elif name=='sent-events':
-                sent_status=record_sent(ledger,config,ROOT,mailbox,observe=sent_messages.extend)
+                def observed_sent(messages):
+                    sent_messages.extend(messages)
+                    reply_holding.observe(ledger,messages,config)
+                sent_status=record_sent(ledger,config,ROOT,mailbox,observe=observed_sent)
                 if sent_status.get('status')=='error':
                     connector_errors.append({'connector':'sent-events','error':sent_status['error']})
             elif name=='mathesis':
@@ -3781,6 +3799,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
 def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     """Bounded operator view shared by tick and status --compact."""
     from .pipeline import status as pipeline_status
+    from .reply_holding import counts as holding_counts
     rows=tasks.lane_rows()
     counts=tasks.counts()
     stored=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
@@ -3791,6 +3810,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
         task_checks.append({'task_id':record['id'],'check':json.loads(record['operator_check'])})
     rejected=ingest_rejections(tasks)
     return {'schema_version':1,'paused':config['paused'],
+            'reply_holding':holding_counts(tasks),
             'counts':counts,'counts_by_kind':tasks.counts('kind'),
             'lanes':lane_summary(rows,config,linked_contacts(rows,ROOT,config)),
             'pipeline':pipeline_status(tasks,ROOT,config,compact=True),

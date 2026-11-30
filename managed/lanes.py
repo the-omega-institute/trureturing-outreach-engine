@@ -7,6 +7,8 @@ from .tasks import ACTIVE, KINDS, NOTE_KINDS
 
 
 def lane(row, config, correspondence=()):
+    if row['kind'] == 'research' and row['request']['inputs'].get('kind_tag') == 'triage':
+        return 'reply'
     if row['state'] == 'queued':
         if row['id'] in correspondence:
             return CORRESPONDENCE

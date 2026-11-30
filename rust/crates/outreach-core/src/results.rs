@@ -264,6 +264,79 @@ pub fn routing(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()>
     }
     Ok(())
 }
+/// Read-only validation of the Python coordinator's reviewed judgment contract.
+/// Scheduling and applying these actions remain Python-only hosted stages.
+pub fn triage_actions(result: &Value, row: &Value) -> Result<()> {
+    let entries = array(&row["request"]["inputs"]["holding_entries"]);
+    require(
+        entries
+            .iter()
+            .map(|e| e["entry_id"].as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            == entries.len(),
+        "Duplicate holding entry ID",
+    )?;
+    let actions = &result["triage_actions"];
+    require(
+        actions.is_array() && array(actions).len() == entries.len(),
+        "Triage needs exactly one action per entry",
+    )?;
+    let mut seen = BTreeSet::new();
+    for action in array(actions) {
+        require(action.is_object(), "Invalid triage action")?;
+        let key = action["entry_id"].as_str();
+        let entry = entries.iter().find(|e| e["entry_id"].as_str() == key);
+        require(
+            key.is_some() && entry.is_some() && seen.insert(key),
+            "Unknown or duplicate triage entry",
+        )?;
+        match s(&action["action"]) {
+            "restage" => {
+                require(
+                    keys(
+                        action,
+                        &["entry_id", "action", "instructions", "artifacts"],
+                        &[],
+                    ) && nonempty(&action["instructions"]),
+                    "Restage needs concrete instructions",
+                )?;
+                let preserved = &entry.unwrap()["artifacts"];
+                require(
+                    action["artifacts"].is_array()
+                        && array(&action["artifacts"])
+                            .iter()
+                            .all(|a| array(preserved).iter().any(|p| python_eq(a, p))),
+                    "Triage may only reuse exact preserved artifacts",
+                )?;
+            }
+            _ => {
+                require(
+                    (action["action"] == "keep" || action["action"] == "escalate")
+                        && keys(action, &["entry_id", "action", "reason"], &[])
+                        && nonempty(&action["reason"]),
+                    "Keep or escalate needs a reason",
+                )?;
+            }
+        }
+    }
+    let route = &result["routing"];
+    require(
+        route["mail"] == "none"
+            && route["independent_submission"].is_null()
+            && result["packet"].is_null(),
+        "Triage has no mail or submission authority",
+    )?;
+    require(
+        python_eq(&route["questions"], &Value::Array(Vec::new())),
+        "Triage cannot ask owner questions",
+    )?;
+    require(
+        result["outcome"] == "completed",
+        "Triage action outcome mismatch",
+    )
+}
+
 pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()> {
     let fields = [
         "schema_version",
@@ -275,6 +348,10 @@ pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()
     ];
     let mut optional = vec!["routing", "self_audit", "headline"];
     let kind = s(&row["kind"]);
+    let triage = kind == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
+    if triage {
+        optional.push("triage_actions");
+    }
     if ["shortnote", "research"].contains(&kind) {
         optional.extend(["author_contacts", "author_contacts_reason"]);
     }
@@ -472,6 +549,9 @@ pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()
         }
     }
     routing(result, row, env)?;
+    if triage {
+        triage_actions(result, row)?;
+    }
     if let Some(b) = result.get("owner_brief") {
         require(
             ["reply", "firstcontact", "research"].contains(&kind),
@@ -1015,4 +1095,38 @@ fn firstcontact_body(body: &str, env: &Environment<'_>) -> Result<()> {
         body.ends_with(&closing),
         "First-contact closing must use the required invitation, paragraphs and signature",
     )
+}
+
+#[cfg(test)]
+mod holding_tests {
+    use super::triage_actions;
+    use outreach_canon::{Value, parse};
+
+    fn value(raw: &str) -> Value {
+        parse(raw).unwrap()
+    }
+
+    #[test]
+    fn triage_allows_three_actions_and_rejects_owner_questions() {
+        let row = value(
+            r#"{"request":{"inputs":{"holding_entries":[{"entry_id":"synthetic","artifacts":[]}]}}}"#,
+        );
+        let base = value(
+            r#"{"outcome":"completed","packet":null,"routing":{"mail":"none","questions":[],"independent_submission":null}}"#,
+        );
+        for action in [
+            r#"{"entry_id":"synthetic","action":"restage","instructions":"Use checked work","artifacts":[]}"#,
+            r#"{"entry_id":"synthetic","action":"keep","reason":"Decline needs no reply"}"#,
+            r#"{"entry_id":"synthetic","action":"escalate","reason":"Owner review required"}"#,
+        ] {
+            let mut result = base.clone();
+            result["triage_actions"] = Value::Array(vec![value(action)]);
+            assert!(triage_actions(&result, &row).is_ok());
+        }
+        let mut result = base;
+        result["triage_actions"] = value(
+            r#"[{"entry_id":"synthetic","action":"ask_owner","question":{"id":"q","question":"Choose?","source_quote":"Please check","evidence_ref":"synthetic"},"brief":"Owner choice"}]"#,
+        );
+        assert!(triage_actions(&result, &row).is_err());
+    }
 }

@@ -94,6 +94,14 @@ pub fn reviews(rows: Vec<Value>, events: &[Value]) -> Result<Value> {
                 };
             }
         }
+        if item["request"]["kind"] == "research"
+            && item["request"]["inputs"]["kind_tag"] == "triage"
+        {
+            item["holding_triage"] = object([
+                ("judgment", crate::reply_holding::JUDGMENT.into()),
+                ("review", crate::reply_holding::REVIEW.into()),
+            ]);
+        }
         output.push(item);
     }
     Ok(Value::Array(output))

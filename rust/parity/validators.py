@@ -10,6 +10,9 @@ from managed.tasks import validate_request
 from managed.queue import validate_packet
 from managed.note_closure import validate_gaps
 from managed.mailbox import instant
+from managed.reply_holding import validate_actions
+from managed.automation import parent_gate
+from types import SimpleNamespace
 
 
 def main():
@@ -27,6 +30,33 @@ def main():
                 'text': 'Synthetic text', 'media': [], 'evidence_fingerprint': 'c' * 64}]
     cases = [('request', r) for r in requests] + [('packet', p) for p in packets]
     values = [None, True, False, 0, 1, 1.0, -1, 10**100, '', ' \x1c\n', 'synthetic', [], {}, ['synthetic'], ['a', 'a']]
+    entry = {'entry_id': 'synthetic-entry', 'artifacts': [{'name': 'checkpoint.txt', 'bytes': 4}]}
+    triage_row = {'request': {'inputs': {'holding_entries': [entry]}}}
+    judgment = {'outcome': 'completed', 'packet': None,
+                'routing': {'mail': 'none', 'questions': [], 'independent_submission': None},
+                'triage_actions': [{'entry_id': entry['entry_id'], 'action': 'keep', 'reason': 'A decline needs no reply'}]}
+    triage_cases = [copy.deepcopy(judgment)]
+    triage_cases.append({**judgment, 'triage_actions': [
+        {'entry_id': entry['entry_id'], 'action': 'restage', 'instructions': 'Complete the checked argument', 'artifacts': entry['artifacts']}]})
+    triage_cases.append({**judgment, 'triage_actions': [
+        {'entry_id': entry['entry_id'], 'action': 'escalate', 'reason': 'Owner must review the stalled conversation'}]})
+    question = {'id': 'synthetic-choice', 'question': '是否提供权限？', 'source_quote': 'Please check.', 'evidence_ref': '<synthetic@example.invalid>'}
+    triage_cases.append({**judgment, 'outcome': 'needs-decision',
+        'routing': {**judgment['routing'], 'questions': [question]}, 'triage_actions': [
+            {'entry_id': entry['entry_id'], 'action': 'ask_owner', 'question': question, 'brief': '请确认访问权限。'}]})
+    for base in triage_cases[:]:
+        for field in ('triage_actions', 'outcome', 'packet', 'routing'):
+            for value in values:
+                triage_cases.append({**base, field: value})
+        for field in ('entry_id', 'action', 'reason', 'artifacts', 'instructions', 'question', 'brief'):
+            for value in values:
+                triage_cases.append({**base, 'triage_actions': [{**base['triage_actions'][0], field: value}]})
+    cases += [('triage', {'result': value, 'row': triage_row}) for value in triage_cases]
+    # Duplicate immutable entry IDs must reject with either one or two actions.
+    duplicate_row = copy.deepcopy(triage_row)
+    duplicate_row['request']['inputs']['holding_entries'].append(copy.deepcopy(entry))
+    cases += [('triage', {'result': {**judgment, 'triage_actions': judgment['triage_actions'] * n},
+                         'row': duplicate_row}) for n in (1, 2)]
     for family, bases in [('request', requests), ('packet', packets)]:
         for n in range(1800):
             v = copy.deepcopy(rng.choice(bases))
@@ -77,6 +107,53 @@ def main():
         stamps.append(text)
     cases.extend(('instant', stamp) for stamp in stamps)
     cases.extend(('instant', value) for value in values)
+    # Parent authorization binds the reviewed task/result, independent of
+    # today's research workflow. Every tampered binding must still reject.
+    frozen = {'entry_id': 'synthetic-entry', 'previous_result': {'report': 'Synthetic source'}}
+    action = {'entry_id': 'synthetic-entry', 'action': 'restage', 'artifacts': [], 'instructions': 'Answer with completed work'}
+    result = {'triage_actions': [action]}
+    from managed.queue import digest
+    parent = {'id': 'synthetic-triage', 'kind': 'research', 'state': 'approved',
+        'request': {'id': 'synthetic-triage', 'kind': 'research', 'workflow_hash': 'b'*64,
+                    'inputs': {'kind_tag': 'triage', 'holding_entries': [frozen]}},
+        'data': {'triage_applied': True, 'result': result, 'review': {'verdict': 'PASS',
+            'binding': {'task_id': 'synthetic-triage', 'workflow_hash': 'b'*64, 'result_hash': digest(result)}}}}
+    request = {'id': 'synthetic-restage', 'kind': 'reply', 'inputs': {
+        'holding_entry_id': 'synthetic-entry', 'checkpoint_artifacts': [], 'previous_result': frozen['previous_result'],
+        'automation_parent': {'task_id': parent['id'], 'result_hash': digest(result), 'purpose': 'holding-restage'}}}
+    base = {'request': request, 'rows': [parent]}
+    parent_cases = [base]
+    partial = copy.deepcopy(base)
+    partial['rows'][0]['state'] = 'held'
+    partial['rows'][0]['data'].pop('triage_applied')
+    partial['rows'][0]['data']['triage_applied_entries'] = ['synthetic-entry']
+    parent_cases.append(partial)
+    for field, value in [('triage_applied_entries', []), ('triage_applied_entries', ['other-entry'])]:
+        item = copy.deepcopy(partial)
+        item['rows'][0]['data'][field] = value
+        parent_cases.append(item)
+    item = copy.deepcopy(partial)
+    item['rows'][0]['data']['review']['verdict'] = 'HOLD'
+    parent_cases.append(item)
+    for entries in ([], None, {}, {'synthetic-entry': True}):
+        item = copy.deepcopy(base)
+        item['rows'][0]['data']['triage_applied_entries'] = entries
+        parent_cases.append(item)
+    for keys, value in [
+        (('data', 'review', 'verdict'), 'HOLD'),
+        (('data', 'review', 'binding', 'task_id'), 'other-synthetic-task'),
+        (('data', 'review', 'binding', 'result_hash'), 'c'*64),
+        (('data', 'triage_applied'), False), (('kind',), 'reply')]:
+        item = copy.deepcopy(base)
+        obj = item['rows'][0]
+        for key in keys[:-1]: obj = obj[key]
+        obj[keys[-1]] = value
+        parent_cases.append(item)
+    for field, value in [('checkpoint_artifacts', [{'name': 'unreviewed.txt'}]),
+                         ('previous_result', {'report': 'Changed source'})]:
+        item = copy.deepcopy(base);item['request']['inputs'][field] = value
+        parent_cases.append(item)
+    cases.extend(('parent', item) for item in parent_cases)
     expected = []
     for family, value in cases:
         if family == 'instant':
@@ -88,7 +165,12 @@ def main():
                 expected.append({'ok': False, 'micros': None})
             continue
         try:
-            {'request': validate_request, 'packet': validate_packet, 'gaps': validate_gaps}[family](value)
+            if family == 'parent':
+                parent_gate(value['request'], SimpleNamespace(get=lambda identity: next(row for row in value['rows'] if row['id'] == identity)))
+            elif family == 'triage':
+                validate_actions(value['result'], value['row'])
+            else:
+                {'request': validate_request, 'packet': validate_packet, 'gaps': validate_gaps}[family](value)
             expected.append({'ok': True})
         except (ValueError, KeyError, TypeError) as exc:
             expected.append({'ok': False, 'error': str(exc)})

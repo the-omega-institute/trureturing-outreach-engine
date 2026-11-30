@@ -169,6 +169,10 @@ def generate(folder):
         ('shortnote', 'running', {}, {'pool_group': 'correspondents', 'pool_lane': 'correspondence'}),
         ('shortnote', 'queued', {'owner_ids': ['contact-b']}, {}),
         ('shortnote', 'approved', {'pipeline': {'scenario': 3}}, {}),
+        ('research', 'queued', {'kind_tag': 'triage'}, {}),
+        ('research', 'queued', {'kind_tag': 'triage'}, {'pool_group': 'notes'}),
+        ('research', 'running', {'kind_tag': 'triage'}, {'pool_group': 'correspondents'}),
+        ('research', 'awaiting-review', {'kind_tag': 'triage'}, {'result': {'outcome': 'completed', 'report': 'Synthetic judgment', 'packet': None}}),
     ]):
         req = request(f'group-{n}', owner='contact-a', kind=kind); req['inputs'] = inputs
         rows.append({'id': req['id'], 'kind': kind, 'request': req, 'state': state, 'data': data})
@@ -183,10 +187,31 @@ def generate(folder):
     path, work = build(root, rows)
     tasks = Tasks(path)
     try:
+        tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({'counts': {
+            'stalled_conversations': 7, 'pool_entries': 5, 'uncovered_messages': 2, 'uncovered_gated_messages': 3,
+            'triage_tasks_staged': 1, 'escalations_staged': 2, 'owner_visible_escalations': 1, 'phase_incomplete': 1},
+            'pool': [{'hold_reason': 'Synthetic private context excluded from public counts'}]})))
         for n, result_id in enumerate(['problem-a', 'unregistered']):
             tasks.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)', (result_id, str(n), '{}', 0, 'group-6'))
     finally: tasks.close()
     fixtures.append(('groups', root, path, work))
+
+    root = folder / 'holding-incomplete'; base(root)
+    path, work = build(root, [])
+    tasks = Tasks(path)
+    try:
+        tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({'counts': {'phase_incomplete': 1}})))
+    finally: tasks.close()
+    fixtures.append(('holding-incomplete', root, path, work))
+
+    root = folder / 'holding-disabled'; base(root)
+    path, work = build(root, [])
+    tasks = Tasks(path)
+    try:
+        tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({
+            'counts': {'stale': True, 'phase_incomplete': 0}})))
+    finally: tasks.close()
+    fixtures.append(('holding-disabled', root, path, work))
 
     # Verdict boundaries, contiguous cleanup revisions and changed-result holds.
     root = folder / 'binding'; base(root)
@@ -220,6 +245,39 @@ def generate(folder):
     row['data']['review']['binding']['workflow_hash'] = current
     row['data']['review']['reviewer'] = 'hosted-cma-review'
     fixtures.append(('hosted-review', root, *build(root, [row], {'tasks':[row]})))
+    # Holding-restage parent authorization is a read gate in both implementations.
+    for variant in ('pass', 'revoked', 'changed-artifacts', 'referenced', 'changed-reference',
+                    'partial-pass', 'partial-unapplied', 'partial-revoked'):
+        root = folder / ('holding-' + variant); base(root)
+        previous = {'outcome': 'hold', 'report': 'Synthetic missing input', 'artifacts': []}
+        if variant in {'referenced', 'changed-reference'}:
+            previous = {'offloaded': True, 'release_tag': 'synthetic-holding-evidence',
+                        'asset': 'synthetic.json', 'bytes': 123, 'sha256': 'c' * 64,
+                        'field': 'synthetic-entry.previous_result'}
+        entry = {'entry_id': 'synthetic-entry', 'previous_result': previous, 'artifacts': []}
+        parent = request('triage-parent', kind='research')
+        parent['inputs'] = {'kind_tag': 'triage', 'holding_entries': [entry]}
+        result = {'schema_version': 1, 'task_id': parent['id'], 'outcome': 'completed', 'report': 'Synthetic judgment',
+                  'packet': None, 'artifacts': [], 'routing': {'mail': 'none', 'questions': [], 'independent_submission': None},
+                  'triage_actions': [{'entry_id': entry['entry_id'], 'action': 'restage', 'instructions': 'Complete the check', 'artifacts': []}]}
+        review = {'verdict': 'HOLD' if variant in {'revoked', 'partial-revoked'} else 'PASS', 'binding': {
+            'task_id': parent['id'], 'workflow_hash': parent['workflow_hash'], 'result_hash': digest(result)}}
+        child = request('holding-child', kind='reply')
+        child['inputs'] = {'automation_parent': {'task_id': parent['id'], 'result_hash': digest(result), 'purpose': 'holding-restage'},
+                           'holding_entry_id': entry['entry_id'], 'previous_result': previous,
+                           'checkpoint_artifacts': [] if variant != 'changed-artifacts' else [{'name': 'synthetic.txt'}]}
+        if variant == 'changed-reference':
+            child['inputs']['previous_result'] = {**previous, 'sha256': 'd' * 64}
+        rows = [{'id': parent['id'], 'kind': 'research', 'request': parent,
+                 'state': 'handoff-ready' if variant != 'revoked' else 'held',
+                 'data': {'result': result, 'review': review, 'triage_applied': True}},
+                {'id': child['id'], 'kind': 'reply', 'request': child, 'state': 'queued', 'data': {}}]
+        if variant.startswith('partial-'):
+            rows[0]['state'] = 'held'
+            rows[0]['data'].pop('triage_applied')
+            rows[0]['data']['triage_applied_entries'] = [
+                'unapplied-entry' if variant == 'partial-unapplied' else entry['entry_id']]
+        fixtures.append(('holding-' + variant, root, *build(root, rows, {'tasks': rows})))
     # Reuse every source snapshot exercised by the production exceptions suite.
     # Capture before later test edits; retain only in this TemporaryDirectory.
     real_inventory = exceptions.inventory

@@ -12,6 +12,7 @@ pub struct StatusInput {
     pub pool_operator_checks: Value,
     pub task_cleanup_checks: Vec<Value>,
     pub old_questions: i64,
+    pub reply_holding: Value,
 }
 pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     if env.config.get("paused").is_none() {
@@ -96,6 +97,45 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     Ok(object([
         ("schema_version", 1.into()),
         ("paused", env.config["paused"].clone()),
+        (
+            "reply_holding",
+            object(
+                [
+                    "stalled_conversations",
+                    "pool_entries",
+                    "uncovered_messages",
+                    "uncovered_gated_messages",
+                    "triage_tasks_staged",
+                    "escalations_staged",
+                    "owner_visible_escalations",
+                    "phase_incomplete",
+                ]
+                .map(|key| {
+                    (
+                        key,
+                        if (truth(&input.reply_holding["counts"]["stale"])
+                            && key != "phase_incomplete")
+                            || ([
+                                "stalled_conversations",
+                                "pool_entries",
+                                "uncovered_messages",
+                                "uncovered_gated_messages",
+                            ]
+                            .contains(&key)
+                                && truth(&input.reply_holding["counts"]["phase_incomplete"])
+                                && input.reply_holding["counts"].get(key).is_none())
+                        {
+                            Value::Null
+                        } else {
+                            input.reply_holding["counts"][key]
+                                .as_i64()
+                                .unwrap_or(0)
+                                .into()
+                        },
+                    )
+                }),
+            ),
+        ),
         ("counts", input.counts.clone()),
         ("counts_by_kind", input.counts_by_kind),
         ("lanes", lanes::summary(&input.rows, env)?),

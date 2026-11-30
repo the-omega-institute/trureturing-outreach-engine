@@ -45,6 +45,133 @@ For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.
 
+## Daily judgment over held replies
+
+The hosted coordinator derives the private reply holding pool once per tick,
+without additional mailbox calls. A single SQL projection indexes conversation
+coverage and in-flight replies and Message-ID coverage across **all task kinds**.
+SQL selects held, failed and no-reply reply tasks; the latest reply task in each
+conversation is judged from its own resolved thread inputs and mailbox history.
+A deliberate no-reply for the same inbound stays closed, as does a pending
+recovery or a conversation with in-flight reply work.
+In-flight states are queued, provisioning, admitting, running, admission-unknown,
+provision-unknown, credit-wait, bounced, awaiting-review, approved,
+awaiting-mailbox, owner-draft, awaiting-user and decision-recorded. A revising
+row counts only while it has no continuation_id. Once a continuation exists,
+that parent is historical; judge the newest task in its continuation chain.
+
+The safety net reads intake's persisted `mailbox.unmapped` and `mailbox.no_task`
+metadata. It uses the intake classification gates, including editorial/service
+mail and Auto-Submitted auto-replies. Unregistered, unsupported-attachment and
+unresolved-identity rows remain with intake; no_task and any task's Message-ID
+coverage suppress a safety-net entry. A registered sender still needs the Sent
+relationship that intake requires. Safety-net age is bounded by both
+`holding_pool.lookback_days` (default 21) and intake's 14-day boundary, after
+`holding_pool.uncovered_hours` (default 12). Existing terminal replies remain
+eligible after `holding_pool.stall_hours` (default 48), even beyond the lookback.
+Missing `mailbox.account` grants no human-sender classification.
+
+The only retained mailbox evidence in holding state is a monotone mapping from
+conversation to latest Sent time, with no lookback expiry. Pool state contains
+task/Message-ID references, never copied threads or bodies. Registry, owner,
+placeholder and refusal boundaries are loaded once for the phase and checked
+before applying actions. Refusal and paused holds may enter as judgment context;
+owner-controlled conversations and owner placeholder drafts are excluded.
+
+`triage.enabled` defaults to **false** in both engine defaults and the public
+example config. Enable it explicitly with `"triage": {"enabled": true}` in the
+private data branch's `config.json`. At or after `triage.hour_utc` (default 01:00
+UTC), a nonempty pool stages one research request tagged `kind_tag=triage` using
+reply-lane capacity. The tasks table's `triage_day` field
+is the authority for whether that date was scheduled; clearing holding state
+cannot recreate a daily request with different inputs. `triage.max_items`
+(default 15) selects oldest entries from at most `holding_pool.max_entries`
+(default 500). An outstanding triage prevents overlapping daily tasks.
+Disabled triage skips the holding-pool scan and Sent-watermark writes entirely.
+Global pause and disabled automation do the same. Existing escalations remain
+visible and cannot clear while disabled. Sent observations made while disabled
+are dropped. After re-enabling, an escalation clears only when a strictly newer
+Sent appears again in intake, Sent recording or existing reply evidence, or its
+restaged child reaches a closed state with no later inbound to handle.
+
+The immutable triage request references complete source conversations, prior
+results, mailbox histories and source inputs in one private Release asset per
+entry, by name, byte count and SHA-256. The triage Agent and reviewer must verify
+and read every entry’s asset completely. Each restaged child references only its
+own entry’s asset. Held triages and continuations retain those references without
+a second embedded copy. Exact artifact references remain in each entry.
+The Agent returns exactly one `restage`, `keep` or `escalate`
+action per entry, with no mail or submission authority. Both local and hosted
+independent reviewers receive the judgment-specific rubric. Only a PASS bound
+to that parent's exact task ID and result hash authorizes its actions; a later
+research workflow change does not invalidate this parent authorization. Every
+restaged reply still passes its own current workflow, review, mailbox and
+delivery gates. Revoking or changing the parent's verdict/result stops it.
+
+The application pass reuses the same inventory. Source-result changes and newer
+inbound messages invalidate old actions. A restage blocked by a refusal, paused
+historical line or missing historical record records a keep decision, preventing
+daily re-triage of the same message. Temporarily disabling the reply kind or
+pausing the coordinator defers application without recording a decision;
+re-enabling it applies the still-current approved action.
+Successful restaging and its per-message decision share one transaction and a
+stable immutable handle. The reply retains the reviewed prior result, selected
+artifacts, its own existing reply context and the source task’s carried user answers. Triage never asks user questions.
+Only the restaged reply uses the existing needs-decision, awaiting-user, decide
+and answer-continuation workflow. An open question in any reply task, including
+a decision-recorded task, protects that whole conversation from daily triage.
+A restaged reply that is held or fails after recovery creates one escalation in
+the owner's todo, even when thread hydration never completed. Reconciliation follows its original
+continuation handle using the inbound identity, timestamp and observation saved
+with the restage decision; it never restages that message again. Two consecutive
+failed triage judgments or applications escalate the entry, including terminal
+agent holds, failures and exhausted review revisions. Recovery statuses
+`retry-scheduled`, `retrying` and `lookup-pending` defer failure counting and
+child escalation. Each triage failure counts once under `triage_failure_counted`;
+retries within its bounded application budget share one failure count. Only the
+application phase sets `triage_application_finished`, so a revived triage can
+receive its PASS, apply its actions and release the daily slot.
+Terminal failures also release the daily slot and let entries beyond `max_items`
+progress. An explicit `escalate` action creates the same todo with
+its reason, sender, incoming date, conversation and message identity in the
+owner todo section `搁置来信需要你处理`, with age computed from the inbound
+time whenever the view is rendered. Escalations persist across new inbound and
+source changes, updating the todo's Message-ID and incoming date to the latest
+inbound. A strictly newer Sent in that conversation clears them. An escalation
+from a restaged child also clears when that child closes, provided no later
+inbound remains on the todo.
+There is no local owner-resolution API. `escalations_staged` counts escalation
+decisions, including restaged children that subsequently need owner attention;
+it does not count successful restages.
+
+This optional phase has a dedicated 10-second cooperative slice. It preserves
+prior inventory counters on incomplete work and reports `phase_incomplete=1`;
+unknown inventory counters are null until a complete observation exists. When
+disabled, all holding counters except `phase_incomplete` are null, including
+`triage_tasks_staged` and `escalations_staged`; existing `holding_escalations`
+remain available. It
+does not set the rotation's exhausted flag or replace its resume handle.
+Public status contains counters only. Holding exceptions, including the Inbox
+listing, thread readback and Sent observer callbacks, record a connector error
+with only the exception type and allow the enclosing operation to continue.
+Conversations and triage items are isolated individually. Healthy items apply
+immediately. Each child, decision and per-item parent authorization commits in
+one transaction. Failed observations defer only that item for at most three
+attempts; transient application errors (including SQLite `OperationalError`)
+retry up to three times. An exhausted slice rolls back only the current item,
+with at most three rollbacks before holding it. Every held item and held triage
+has a reason; application diagnostics retain only the exception type. An
+unchanged restage that exhausts these bounds on two daily judgments escalates
+to the owner and stops further daily attempts. Entry IDs bind conversation and
+Message-ID; duplicate IDs in a triage are rejected. Healthy siblings keep their
+committed actions. An approved triage with held items releases the daily slot
+once its other items settle. Other conversations and triages continue; any
+isolated exception sets phase_incomplete=1. Intake's already-loaded Sent
+snapshot supplies the same classification context without extra mailbox calls.
+A sender who also appears among their own recipients remains a human inbound.
+Scheduling and application remain Python-only; Rust mirrors the changed
+read/validation contracts, including review rubrics and parent authorization.
+
 ## Recover one short-note Zenodo publication
 
 Use **Coordinator → Run workflow → action=notes** on a revision containing the

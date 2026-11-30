@@ -128,11 +128,15 @@ def validate_catalog(catalog):
         raise ValueError('Managed notes must be a list')
     ids = {p['id'] for kind in ('publications', 'collaborations') for p in catalog[kind]}
     for note in catalog['notes']:
-        w.exact(note, {'id', 'problem_ids', 'paused'}, {'project_id'})
+        w.exact(note, {'id', 'problem_ids', 'paused'}, {'project_id', 'next_problem_ids'})
         w.slug(note['id'])
         w.problem_ids(note['problem_ids'])
         if not note['problem_ids'] or type(note['paused']) is not bool or note['id'] in ids:
             raise ValueError('Managed note IDs must be distinct, with explicit problems and pause state')
+        if 'next_problem_ids' in note:
+            w.problem_ids(note['next_problem_ids'])
+            if not note['next_problem_ids'] or note['next_problem_ids'] == note['problem_ids']:
+                raise ValueError('Pending note problem links must be nonempty and differ from current links')
         if 'project_id' in note:
             w.slug(note['project_id'])
         ids.add(note['id'])
@@ -203,7 +207,8 @@ def register(catalog, metadata, project_id=None):
         selected['project_id'] = w.slug(project_id)
     previous = next((n for n in result['notes'] if n['id'] == selected['id']), None)
     if previous:
-        if previous['problem_ids'] != selected['problem_ids']:
+        if (previous['problem_ids'] != selected['problem_ids']
+                and previous.get('next_problem_ids') != selected['problem_ids']):
             raise ValueError('Existing note problem links differ; review the catalog change explicitly')
         return result  # Re-importing a note must preserve an existing pause.
     result['notes'].append(selected)
@@ -322,7 +327,9 @@ def workflow_selection(inputs):
 
 
 def check_links(note, metadata):
-    if note['id'] != metadata['id'] or set(note['problem_ids']) != set(metadata['problem_ids']):
+    problems = set(metadata['problem_ids'])
+    if note['id'] != metadata['id'] or (set(note['problem_ids']) != problems and (
+            'next_problem_ids' not in note or set(note['next_problem_ids']) != problems)):
         raise ValueError('Note and catalog must have the same explicit result mapping')
 
 

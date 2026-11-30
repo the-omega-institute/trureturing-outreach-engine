@@ -28,6 +28,78 @@ def request(note_id, revision=1):
             'action': 'publish', 'revision': revision}
 
 
+class CatalogLinkTests(unittest.TestCase):
+    def test_catalog_accepts_reviewed_next_problem_ids(self):
+        for links in (['beta'], ['alpha', 'beta']):
+            with self.subTest(links=links):
+                value = catalog('alpha')
+                value['notes'][0]['next_problem_ids'] = links
+                self.assertIs(s.validate_catalog(value), value)
+
+    def test_catalog_rejects_invalid_next_problem_ids(self):
+        for links in ([], ['beta', 'beta'], ['alpha'], ['Bad-Slug'], 'beta', None):
+            with self.subTest(links=links):
+                value = catalog('alpha')
+                value['notes'][0]['next_problem_ids'] = links
+                with self.assertRaises(ValueError):
+                    s.validate_catalog(value)
+
+    def test_catalog_still_rejects_unknown_note_fields(self):
+        value = catalog('alpha')
+        value['notes'][0].update(next_problem_ids=['beta'], unknown=True)
+        with self.assertRaises(ValueError):
+            s.validate_catalog(value)
+
+    def test_registration_accepts_current_or_exact_pending_links_without_catalog_changes(self):
+        value = catalog('alpha')
+        value['notes'][0].update(next_problem_ids=['alpha', 'beta'], paused=True,
+                                 project_id='joint-project')
+        original = copy.deepcopy(value)
+        for links in (['alpha'], ['alpha', 'beta']):
+            with self.subTest(links=links):
+                meta = {**metadata(2), 'id': 'alpha', 'problem_ids': links}
+                result = s.register(value, meta, 'other-project')
+                self.assertEqual(result, original)
+                self.assertEqual(value, original)
+                self.assertIsNot(result, value)
+
+    def test_registration_rejects_unreviewed_or_nonmatching_link_changes(self):
+        for pending, links in ((None, ['alpha', 'beta']),
+                               (['alpha', 'beta'], ['gamma']),
+                               (['alpha', 'beta'], ['beta', 'alpha'])):
+            with self.subTest(pending=pending, links=links):
+                value = catalog('alpha')
+                if pending is not None:
+                    value['notes'][0]['next_problem_ids'] = pending
+                original = copy.deepcopy(value)
+                meta = {**metadata(2), 'id': 'alpha', 'problem_ids': links}
+                with self.assertRaisesRegex(ValueError, 'Existing note problem links differ'):
+                    s.register(value, meta)
+                self.assertEqual(value, original)
+
+    def test_link_checks_accept_current_and_pending_problem_sets(self):
+        note = {**catalog('alpha')['notes'][0], 'next_problem_ids': ['alpha', 'beta']}
+        for links in (['alpha'], ['alpha', 'beta'], ['beta', 'alpha']):
+            with self.subTest(links=links):
+                s.check_links(note, {'id': 'alpha', 'problem_ids': links})
+
+    def test_link_checks_reject_third_sets_and_different_note_ids(self):
+        note = {**catalog('alpha')['notes'][0], 'next_problem_ids': ['alpha', 'beta']}
+        for note_id, links in (('alpha', ['gamma']), ('alpha', ['beta']),
+                               ('other-note', ['alpha']), ('other-note', ['alpha', 'beta'])):
+            with self.subTest(note_id=note_id, links=links):
+                with self.assertRaisesRegex(ValueError, 'same explicit result mapping'):
+                    s.check_links(note, {'id': note_id, 'problem_ids': links})
+
+    def test_link_checks_without_pending_links_still_require_current_set(self):
+        note = catalog('alpha')['notes'][0]
+        s.check_links(note, {'id': 'alpha', 'problem_ids': ['alpha']})
+        for links in (['beta'], []):
+            with self.subTest(links=links):
+                with self.assertRaisesRegex(ValueError, 'same explicit result mapping'):
+                    s.check_links(note, {'id': 'alpha', 'problem_ids': links})
+
+
 class DraftOnlyInventory:
     """Account fixture with no published records."""
     def request(self, method, path):
@@ -1275,6 +1347,29 @@ class ServiceTests(unittest.TestCase):
         result = s.drain(self.catalog, self.gh, self.zenodo, self.pages)
         self.assertTrue(result['failed'])
         self.assertEqual(self.zenodo.calls, [])
+
+    def test_pending_problem_links_preserve_old_public_projection_and_coverage(self):
+        self.publish_paper()
+        before = s.projection(self.catalog, self.gh)
+        results = {'results': [{'id': 'alpha'}, {'id': 'beta'}]}
+        covered = s.coverage(self.catalog, self.gh, results)
+        self.catalog['notes'][0]['next_problem_ids'] = ['alpha', 'beta']
+        feed = s.projection(s.validate_catalog(self.catalog), self.gh)
+        self.assertEqual(feed['publications'], before['publications'])
+        self.assertEqual(feed['notes'], before['notes'])
+        self.assertEqual(feed['notes'][0]['problem_ids'], ['alpha'])
+        self.assertEqual(w.project_pages_feed(feed)['notes'][0]['problem_ids'], ['alpha'])
+        self.assertEqual(s.coverage(self.catalog, self.gh, results), covered)
+        self.assertEqual(covered['result_coverage']['with_registered_note'], 1)
+        self.assertEqual(covered['result_coverage']['missing_registered_note'], 1)
+
+    def test_pending_problem_links_do_not_count_as_represented_in_inventory(self):
+        items = self.root / 'items'
+        items.mkdir()
+        value = catalog('alpha')
+        value['notes'][0]['next_problem_ids'] = ['alpha', 'beta']
+        result = s.inventory(items, value, [{'id': 'alpha'}, {'id': 'beta'}])
+        self.assertEqual([row['represented_by'] for row in result['results']], [['alpha'], []])
 
     def test_latest_promotion_supersedes_an_older_failed_request(self):
         state = self.publish()

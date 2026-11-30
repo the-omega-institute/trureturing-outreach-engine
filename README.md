@@ -10,6 +10,12 @@ See `docs/METHOD.md` for the method. The research record and formal sources are 
 
 License: not yet specified
 
+## Short-note catalog
+
+The maintained data-branch catalog, `tables/publications.json` (`research-publication.v1`), maps each stable note ID to `problem_ids`; an operator-reviewed link change may be recorded as optional `next_problem_ids`, a nonempty list of distinct valid problem slugs that differs from `problem_ids`.
+During the transition, registration accepts a reviewed revision whose links exactly match `next_problem_ids`, link checks accept either mapping, and coverage and represented-problem reports continue to use only `problem_ids`.
+Do not finalize a pending `next_problem_ids` before the new revision is public; once it is public, the operator moves `next_problem_ids` into `problem_ids` and deletes `next_problem_ids`.
+
 ## Production review
 
 Set `independent_review.enabled=true` in the private data configuration to run

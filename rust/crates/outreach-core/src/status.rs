@@ -120,8 +120,9 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
                             "uncovered_gated_messages",
                         ]
                         .contains(&key)
-                            && truth(&input.reply_holding["counts"]["phase_incomplete"])
-                            && input.reply_holding["counts"].get(key).is_none()
+                            && (truth(&input.reply_holding["counts"]["stale"])
+                                || (truth(&input.reply_holding["counts"]["phase_incomplete"])
+                                    && input.reply_holding["counts"].get(key).is_none()))
                         {
                             Value::Null
                         } else {

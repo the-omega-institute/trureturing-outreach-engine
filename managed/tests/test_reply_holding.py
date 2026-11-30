@@ -552,6 +552,21 @@ class HoldingTests(unittest.TestCase):
         self.assertIn('Missing source file', row['notes'])
         self.assertIn('访问权限', row['notes'])
 
+    def test_owner_todo_uses_actual_sender_and_date_beside_source_reference(self):
+        self.add(message=incoming(sender='alias@example.invalid'))
+        self.tick()
+        triage, = self.triages()
+        reviewed = self.finish(triage, [self.action(triage, 'ask_owner')])
+        entry, = triage['request']['inputs']['holding_entries']
+        self.assertTrue(entry['source_inputs']['offloaded'])
+        self.assertEqual(entry['thread_id'], 'conversation')
+        item = {'task_id': triage['id'], 'request': triage['request'], 'result': reviewed['data']['result'],
+                'questions': reviewed['data']['result']['routing']['questions'], 'opened_at': NOW.isoformat()}
+        row, = owner_todo({'user_questions': [item]}, self.root, now=NOW)['questions']
+        self.assertEqual(row['email'], 'alias@example.invalid')
+        self.assertEqual(row['incoming_date'], (NOW - timedelta(hours=72)).date().isoformat())
+        self.assertNotIn('incoming_date_source', row)
+
     def test_uncovered_owner_placeholder_from_existing_thread_readback_is_excluded(self):
         draft = {**incoming('draft'), 'isDraft': True, 'from': addr('owner@example.invalid'),
                  'body': {'contentType': 'text', 'content': '[placeholder: owner choice]'}}
@@ -1117,6 +1132,198 @@ class HoldingTests(unittest.TestCase):
         self.assertEqual(len(self.ledger.tasks.owner_questions()), 1)
         self.tick()
         self.assertTrue(self.ledger.tasks.get(triage['id'])['data']['triage_applied'])
+
+    def test_observation_failure_streak_releases_an_unapplied_triage_slot(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        self.add('healthy', incoming('healthy', 'healthy'))
+        original = self.holding._boundaries
+        def fail_first(row, *args):
+            if row and row['id'] == 'held-reply':
+                raise RuntimeError('synthetic observation failure')
+            return original(row, *args)
+        with patch.object(self.holding, '_boundaries', side_effect=fail_first):
+            for day in range(3):
+                self.tick(now=NOW + timedelta(days=day))
+            self.assertEqual(len(self.triages()), 2)
+            self.assertEqual([e['task_id'] for e in self.triages()[-1]['request']['inputs']['holding_entries']], ['healthy'])
+        self.assertEqual(self.ledger.tasks.get(triage['id'])['state'], 'held')
+        self.assertEqual(self.ledger.tasks.get(triage['id'])['data']['triage_observation_deferrals'],
+                         3)
+
+    def test_deferred_owner_answer_uses_parent_triage_question_id(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        reviewed = self.finish(triage, [self.action(triage, 'ask_owner')])
+        with patch.object(self.holding, '_boundaries', side_effect=RuntimeError('synthetic observation failure')):
+            self.tick()
+        self.assertEqual(self.ledger.tasks.get(triage['id'])['state'], 'awaiting-user')
+        current = self.ledger.tasks.get(reviewed['id'])
+        self.ledger.tasks.update(current['id'], current['revision'], 'decision-recorded', {
+            **current['data'], 'user_decision': {'answers': [
+                {'id': 'access-choice', 'answer': 'Use the existing verified input'}]}})
+        automation.reconcile(self.ledger, self.cfg, self.root, revision='b' * 40)
+        answered = self.ledger.tasks.all()[-1]
+        self.finish(answered, [self.action(answered)])
+        self.tick()
+        child = self.ledger.tasks.all()[-1]
+        self.assertEqual(child['kind'], 'reply')
+        self.assertEqual(child['request']['inputs']['user_answers'], [{
+            'answers': [{'id': 'access-choice', 'answer': 'Use the existing verified input'}]}])
+
+    def test_transient_triage_application_retries_before_holding(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        original = self.holding._write
+        def fail_decision(tasks, key, value):
+            if key.startswith(self.holding.ACTION):
+                raise OSError('temporary database transport')
+            return original(tasks, key, value)
+        with patch.object(self.holding, '_write', side_effect=fail_decision):
+            for attempt in range(1, 4):
+                self.tick(now=NOW + timedelta(hours=attempt))
+                row = self.ledger.tasks.get(triage['id'])
+                if attempt < 3:
+                    self.assertEqual(row['state'], 'approved')
+                else:
+                    self.assertEqual(row['state'], 'held')
+        self.assertFalse(self.ledger.tasks.owner_questions())
+
+    def test_deferred_parent_answers_remain_scoped_to_their_own_conversations(self):
+        self.add('a')
+        self.add('b', incoming('b', 'conversation-b'), owner='contact-b')
+        self.tick()
+        triage, = self.triages()
+        entries = triage['request']['inputs']['holding_entries']
+        actions = [{'entry_id': entry['entry_id'], 'action': 'ask_owner', 'brief': '请确认。',
+            'question': {'id': 'q-' + str(index), 'question': '是否提供权限？',
+                'source_quote': 'Please check the lemma.', 'evidence_ref': entry['message_id']}}
+            for index, entry in enumerate(entries)]
+        self.finish(triage, actions)
+        with patch.object(self.holding, '_boundaries', side_effect=OSError('synthetic observation failure')):
+            self.tick()
+        parent = self.ledger.tasks.get(triage['id'])
+        self.ledger.tasks.update(parent['id'], parent['revision'], 'decision-recorded', {
+            **parent['data'], 'user_decision': {'answers': [
+                {'id': 'q-0', 'answer': 'First conversation only'},
+                {'id': 'q-1', 'answer': 'Second conversation only'}]}})
+        automation.reconcile(self.ledger, self.cfg, self.root, revision='b'*40)
+        answered = self.ledger.tasks.all()[-1]
+        self.finish(answered, [{'entry_id': e['entry_id'], 'action': 'restage',
+            'instructions': 'Use checked work.', 'artifacts': e['artifacts']} for e in entries])
+        self.tick()
+        children = [r for r in self.ledger.tasks.all() if r['request']['inputs'].get('holding_entry_id')]
+        self.assertEqual(len(children), 2)
+        for child in children:
+            index = next(i for i, e in enumerate(entries) if e['entry_id'] == child['request']['inputs']['holding_entry_id'])
+            self.assertEqual(child['request']['inputs']['user_answers'], [{'answers': [{
+                'id': 'q-' + str(index), 'answer': ('First' if index == 0 else 'Second') + ' conversation only'}]}])
+
+    def test_disabled_counts_are_marked_stale(self):
+        self.add()
+        self.tick()
+        self.cfg['triage']['enabled'] = False
+        self.tick()
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        self.assertTrue(state['counts']['stale'])
+        self.assertIsNone(self.holding.counts(self.ledger.tasks)['stalled_conversations'])
+
+    def test_transient_application_failure_recovers_with_same_reviewed_handle(self):
+        from managed.thread_staging import build_inbound_request
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage)])
+        with patch('managed.thread_staging.build_inbound_request', side_effect=OSError('synthetic transient')):
+            self.tick()
+        self.assertEqual(self.ledger.tasks.get(triage['id'])['state'], 'approved')
+        with patch('managed.thread_staging.build_inbound_request', wraps=build_inbound_request) as build:
+            self.tick()
+        self.assertEqual(build.call_count, 1)
+        child = self.ledger.tasks.all()[-1]
+        self.assertEqual(child['request']['inputs']['automation_parent']['task_id'], triage['id'])
+        self.assertTrue(self.ledger.tasks.get(triage['id'])['data']['triage_applied'])
+        self.tick()
+        self.assertEqual(len(self.ledger.tasks.all()), 3)
+
+    def test_application_errors_preserve_open_owner_question_and_free_daily_slot(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [self.action(triage, 'ask_owner')])
+        self.add('other', incoming('other', 'other'))
+        original = self.holding._write
+        def fail_action(tasks, key, value):
+            if key.startswith(self.holding.ACTION):
+                raise OSError('synthetic transient')
+            return original(tasks, key, value)
+        with patch.object(self.holding, '_write', side_effect=fail_action):
+            for _ in range(4):
+                self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(self.ledger.tasks.get(triage['id'])['state'], 'awaiting-user')
+        self.assertEqual(len(self.ledger.tasks.owner_questions()), 1)
+        self.assertEqual(len(self.triages()), 2)
+        self.tick()
+        self.assertTrue(self.ledger.tasks.get(triage['id'])['data']['triage_applied'])
+
+    def test_application_registry_is_read_once_for_multiple_replies(self):
+        from managed.registry import people
+        self.add()
+        self.add('other', incoming('other', 'other'))
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [{'entry_id': e['entry_id'], 'action': 'restage',
+                            'instructions': 'Use checked work.', 'artifacts': e['artifacts']}
+                            for e in triage['request']['inputs']['holding_entries']])
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        entries = self.holding._pool(self.ledger, state, self.cfg, self.root, NOW)
+        with patch('managed.registry.people', wraps=people) as read:
+            self.assertTrue(self.holding._apply(self.ledger, entries, self.cfg, self.root, 'b'*40, NOW))
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(len([r for r in self.ledger.tasks.all() if r['request']['inputs'].get('holding_entry_id')]), 2)
+
+    def test_application_checks_slice_between_actions_and_rolls_back_before_retry(self):
+        from managed.thread_staging import build_inbound_request
+        from managed.tick import Tick
+        self.add()
+        self.add('other', incoming('other', 'other'))
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [{'entry_id': e['entry_id'], 'action': 'restage',
+                            'instructions': 'Use checked work.', 'artifacts': e['artifacts']}
+                            for e in triage['request']['inputs']['holding_entries']])
+        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
+        entries = self.holding._pool(self.ledger, state, self.cfg, self.root, NOW)
+        clock = [0]
+        tick = Tick(seconds=60, clock=lambda: clock[0])
+        tick.bind(self.ledger)
+        tick.current = 'reply-holding'
+        tick.reserve('reply-holding', 10, dedicated=True, hold=False)
+        def build(*args, **kwargs):
+            clock[0] = 11
+            return build_inbound_request(*args, **kwargs)
+        with patch('managed.thread_staging.build_inbound_request', side_effect=build) as calls:
+            self.assertFalse(self.holding._apply(self.ledger, entries, self.cfg, self.root, 'b'*40, NOW))
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(len(self.ledger.tasks.all()), 3)
+        self.assertNotIn('triage_application_error', self.ledger.tasks.get(triage['id'])['data'])
+        self.assertFalse(tick.exhausted)
+        clock[0] = 0
+        self.tick()
+        self.assertEqual(len(self.ledger.tasks.all()), 5)
+
+    def test_isolate_contains_diagnostic_database_failures(self):
+        for target in ('_read', '_write'):
+            with self.subTest(target=target), patch.object(self.holding, target, side_effect=OSError('private detail')):
+                result = self.holding.isolate(self.ledger, lambda: 1/0)
+            self.assertIsNone(result)
+        self.assertEqual(self.ledger.connector_errors, [
+            {'connector': 'reply-holding', 'error': 'ZeroDivisionError'}] * 2)
 
     def test_disabled_reply_defers_approved_restage_until_reenabled(self):
         self.add()

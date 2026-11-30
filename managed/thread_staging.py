@@ -44,7 +44,7 @@ def user_owned(record):
     return bool(record.get('ball') == owner_labels()[0] or record.get('user_decision_ever') or record.get('user_decisions'))
 
 
-def gate(request, root, resolved=None):
+def gate(request, root, resolved=None, *, registry_people=None):
     """Check both the frozen selection and today's boundaries before execution."""
     from .automation import owner_gate, owner_participant_gate
     from .mailbox import address
@@ -64,7 +64,7 @@ def gate(request, root, resolved=None):
     owner_participant_gate(participants, root)
     record = request['inputs'].get('thread_record')
     if record is None:
-        owner_gate(request, root)
+        owner_gate(request, root, registry_people=registry_people)
         return
     current = thread_record(root, record['id'])
     for row in (record, current):
@@ -78,7 +78,7 @@ def gate(request, root, resolved=None):
         for a in row.get('mail_match', {}).get('emails', []):
             check = preflight(a, root=root, new_outreach=False)
             require(not check['reply_refusal_ids'], 'Historical thread blocked by active table-3 refusal: ' + a)
-    owner_gate(request, root)
+    owner_gate(request, root, registry_people=registry_people)
 
 
 def normalize_message_id(value):
@@ -219,7 +219,7 @@ def build_request(thread_id, kind, instructions, root, revision=None):
     return value
 
 
-def build_inbound_request(message_id, owner, instructions, root, revision=None):
+def build_inbound_request(message_id, owner, instructions, root, revision=None, *, registry_people=None):
     """Stage one unmapped Inbox message through the normal thread hydrator."""
     from .pipeline import request
     from .mailbox import REPLY_OWNER_RULE
@@ -228,7 +228,8 @@ def build_inbound_request(message_id, owner, instructions, root, revision=None):
     require(len(identities) == 1, 'stage-inbound needs one valid Internet Message-ID')
     require(owner is None or (isinstance(owner, str) and owner.strip()), 'Invalid inbound owner')
     if owner is not None:
-        require(any(p['id'] == owner for p in people(root)), 'Unknown inbound owner contact')
+        registry = people(root) if registry_people is None else registry_people
+        require(any(p['id'] == owner for p in registry), 'Unknown inbound owner contact')
     provided_owner = owner
     owner = owner or 'inbound-' + digest(identities[0])[:24]
     ref = {'internetMessageIds': identities, 'inbound': True}
@@ -244,7 +245,7 @@ def build_inbound_request(message_id, owner, instructions, root, revision=None):
     value = request('reply', {'inbound_message_id': identities[0], 'owner': owner,
                               'instructions': instructions},
                     owner, inputs, revision)
-    gate(value, root)
+    gate(value, root, registry_people=registry_people)
     return value
 
 

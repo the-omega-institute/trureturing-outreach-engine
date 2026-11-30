@@ -205,8 +205,17 @@ def owner_todo(work, root, now=None) -> dict:
                                   if entry['entry_id'] == action['entry_id']), None)
                     if entry:
                         holding = {**entry, 'brief': action['brief']}
+                        source_inputs = entry.get('source_inputs', {})
+                        # Large triage sources are Release references. Keep the
+                        # sender/date/thread projection inline so this view can
+                        # still identify the correspondent without downloading
+                        # private evidence.
+                        if isinstance(source_inputs, dict) and source_inputs.get('offloaded'):
+                            source_inputs = {}
+                        source_inputs = {**source_inputs, **{key: entry[key] for key in
+                                         ('mailbox_observation', 'thread_id') if key in entry}}
                         source = {**task, 'owner': entry.get('owner'),
-                                  'request': {'owner': entry.get('owner'), 'inputs': entry.get('source_inputs', {})}}
+                                  'request': {'owner': entry.get('owner'), 'inputs': source_inputs}}
                         row, _, _ = row_for(source, decision=True)
             quote = question.get('source_quote')
             content = question['question'] + ('\n“' + quote + '”' if quote else '')

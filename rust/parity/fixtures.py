@@ -204,6 +204,15 @@ def generate(folder):
     finally: tasks.close()
     fixtures.append(('holding-incomplete', root, path, work))
 
+    root = folder / 'holding-disabled'; base(root)
+    path, work = build(root, [])
+    tasks = Tasks(path)
+    try:
+        tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('reply_holding', canonical({
+            'counts': {'stale': True, 'phase_incomplete': 0}})))
+    finally: tasks.close()
+    fixtures.append(('holding-disabled', root, path, work))
+
     # Verdict boundaries, contiguous cleanup revisions and changed-result holds.
     root = folder / 'binding'; base(root)
     path, work = build(root, [])

@@ -33,6 +33,14 @@ INSTRUCTION = (
     'never promise unfinished work. Preserve standing routing, refusal-scope and critic rules. '
     'Owner-routed letters still go to the owner\'s Drafts. Never act on owner-controlled lines. '
     + REFERENCE_INSTRUCTION)
+OBSERVATION_DEFERRAL_LIMIT = 3
+TRIAGE_APPLICATION_ATTEMPTS = 3
+
+
+class _ApplySliceExhausted(Exception):
+    """Roll back a triage when its dedicated slice ends between actions."""
+
+
 TRIAGE_INSTRUCTION = (
     'This is a judgment pass over a private holding pool, not a mail-writing task. '
     'Read every complete supplied conversation, mailbox history, hold/gate and previous result. '
@@ -95,7 +103,8 @@ def counts(tasks):
     state = _read(tasks, KEY, {})
     saved = state.get('counts', {})
     inventory = {'stalled_conversations', 'pool_entries', 'uncovered_messages', 'uncovered_gated_messages'}
-    return {key: (None if key in inventory and saved.get('phase_incomplete') and key not in saved
+    stale = saved.get('stale')
+    return {key: (None if key in inventory and (stale or (saved.get('phase_incomplete') and key not in saved))
                   else int(saved.get(key, 0))) for key in (
         'stalled_conversations', 'pool_entries', 'uncovered_messages', 'uncovered_gated_messages',
         'triage_tasks_staged', 'escalations_staged', 'owner_visible_escalations', 'phase_incomplete')}
@@ -121,9 +130,14 @@ def isolate(ledger, callback, *args, **kwargs):
         return callback(*args, **kwargs)
     except Exception as exc:
         _error(ledger, exc)
-        state = _read(ledger.tasks, KEY, {})
-        state.setdefault('counts', {})['phase_incomplete'] = 1
-        _write(ledger.tasks, KEY, state)
+        try:
+            state = _read(ledger.tasks, KEY, {})
+            state.setdefault('counts', {})['phase_incomplete'] = 1
+            _write(ledger.tasks, KEY, state)
+        except Exception:
+            # Error isolation must also contain a failed diagnostic write. The
+            # original connector error remains the useful public signal.
+            pass
         return None
 
 
@@ -418,6 +432,11 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
                     if eligible(message):
                         if boundary == 'open': uncovered += 1
                         else: gated += 1
+                observation = {
+                    'email': address(latest.get('from', {})),
+                    'at': latest.get('receivedDateTime') or latest.get('date'),
+                    'message_id': identity,
+                }
                 if boundary == 'excluded' or conversation in index['busy']:
                     continue
                 result = (row or {}).get('data', {}).get('result') or {}
@@ -455,6 +474,10 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
                     'hold_reason': (row or {}).get('data', {}).get('reason') or result.get('report') or 'Uncovered incoming message',
                     'gate': gate, 'artifacts': artifacts, 'previous_result': result or None,
                     'thread': thread, 'mailbox_history': history or None, 'source_inputs': source,
+                    # These small fields remain inline when the larger source
+                    # input object is moved to a private content-addressed asset.
+                    'mailbox_observation': observation,
+                    'thread_id': inputs.get('thread_id') or conversation,
                     'source_hash': digest(result), 'decision': decision})
         except Exception as exc:
             del entries[before[0]:]
@@ -613,7 +636,8 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
           AND json_extract(data,'$.triage_applied') IS NULL
           AND state IN ('approved','awaiting-user','handoff-ready','verified') ORDER BY rowid
     """))
-    registered = {person['id'] for person in people(root)}
+    registered_people = people(root)
+    registered = {person['id'] for person in registered_people}
     complete = True
     for task_id, in selected:
         if not _ready(ledger): return False
@@ -628,11 +652,27 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
             answer_parent = _answer_parent(row, tasks)
             frozen = {entry['entry_id']: entry for entry in row['request']['inputs']['holding_entries']}
             if any(entry['conversation'] in failed for entry in frozen.values()):
-                continue  # A failed observation cannot invalidate a reviewed source.
+                # A failed observation cannot invalidate the reviewed source,
+                # but an unapplied approved task cannot own the daily slot forever.
+                attempts = min(OBSERVATION_DEFERRAL_LIMIT,
+                               row['data'].get('triage_observation_deferrals', 0) + 1)
+                state = ('held' if attempts >= OBSERVATION_DEFERRAL_LIMIT and
+                         row['state'] != 'awaiting-user' else row['state'])
+                data = {**row['data'], 'triage_observation_deferrals': attempts}
+                if row['data'] != data or row['state'] != state:
+                    tasks.update(row['id'], row['revision'], state, data)
+                complete = False
+                ledger.save()
+                continue
+            if row['data'].get('triage_observation_deferrals'):
+                data = {k: v for k, v in row['data'].items() if k != 'triage_observation_deferrals'}
+                row = tasks.update(row['id'], row['revision'], row['state'], data)
             closed = set(row['data'].get('resolved_holding_questions', []))
             applied = []
             with tasks.tx():
                 for action in result['triage_actions']:
+                    if not _ready(ledger):
+                        raise _ApplySliceExhausted
                     key = action['entry_id']
                     entry = current.get(key)
                     if not entry or entry['task_id'] != frozen[key]['task_id'] or entry['source_hash'] != frozen[key]['source_hash']:
@@ -646,8 +686,18 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                     decision = {'action': verdict, 'triage_task_id': row['id'], 'task_id': entry['task_id'],
                                 'conversation': entry['conversation'], 'inbound_at': instant(entry['received_at']).timestamp(),
                                 'reason': action.get('reason') or action.get('brief') or action.get('instructions')}
+                    question_id = previous.get('question_id') if previous else None
+                    if question_id is None and answer_parent:
+                        # If the first ask-owner round was deferred before its
+                        # decision record was written, the answer continuation
+                        # still binds to the parent's reviewed ask_owner action.
+                        parent = tasks.get(answer_parent)
+                        parent_action = next((candidate for candidate in
+                            parent['data'].get('result', {}).get('triage_actions', [])
+                            if candidate.get('entry_id') == key and candidate.get('action') == 'ask_owner'), None)
+                        question_id = (parent_action or {}).get('question', {}).get('id')
                     answers = _merge_answers(entry['source_inputs'].get('user_answers', []),
-                        _own_answers(row['request']['inputs'].get('user_answers', []), previous.get('question_id')))
+                        _own_answers(row['request']['inputs'].get('user_answers', []), question_id))
                     if answers:
                         decision['user_answers'] = answers
                     if verdict == 'restage':
@@ -659,7 +709,8 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                             source = entry['source_inputs']
                             owner = entry['owner'] if entry['owner'] in registered else next(
                                 (owner for owner in source.get('owner_ids', []) if owner in registered), None)
-                            value = build_inbound_request(entry['message_id'], owner, instructions, root, revision)
+                            value = build_inbound_request(entry['message_id'], owner, instructions, root, revision,
+                                                          registry_people=registered_people)
                             inputs = value['inputs']
                             inputs.update(thread_id=entry['conversation'], holding_entry_id=key,
                                           previous_result=frozen[key]['previous_result'], checkpoint_artifacts=action['artifacts'],
@@ -680,6 +731,9 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                     _write(tasks, ACTION + key, decision)
                     applied.append((entry, decision))
                 data = {**row['data'], 'triage_applied': True}
+                data.pop('triage_observation_deferrals', None)
+                data.pop('triage_application_attempts', None)
+                data.pop('triage_application_error', None)
                 state = row['state']
                 if closed:
                     data['resolved_holding_questions'] = sorted(closed)
@@ -691,12 +745,25 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                 tasks._update(row['id'], row['revision'], state, data)
             for entry, decision in applied:
                 entry['decision'] = decision
+        except _ApplySliceExhausted:
+            # Preserve the all-or-nothing parent binding. No child can be
+            # admitted before the reviewed triage is fully committed.
+            return False
         except Exception as exc:
             complete = False
             _error(ledger, exc)
             row = tasks.get(task_id)
-            tasks.update(row['id'], row['revision'], 'held', {
-                **row['data'], 'triage_application_error': type(exc).__name__})
+            transient = isinstance(exc, (OSError, TimeoutError, ConnectionError))
+            attempts = min(TRIAGE_APPLICATION_ATTEMPTS,
+                           int(row['data'].get('triage_application_attempts', 0)) + 1)
+            # An awaiting-user triage never occupies the daily active slot, so
+            # leave its reviewed questions visible even after repeated errors.
+            retry = (transient and attempts < TRIAGE_APPLICATION_ATTEMPTS) or row['state'] == 'awaiting-user'
+            state = row['state'] if retry else 'held'
+            data = {**row['data'], 'triage_application_attempts': attempts,
+                    'triage_application_error': type(exc).__name__}
+            if row['data'] != data or row['state'] != state:
+                tasks.update(row['id'], row['revision'], state, data)
         ledger.save()
     return complete
 
@@ -710,7 +777,15 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
     state = _read(tasks, KEY, {})
     enabled = (not config['paused'] and config.get('automation', {}).get('enabled') and triage['enabled'])
     if not enabled:
+        # Inventory counters describe a disabled feature's last run and must
+        # never look current in the owner view.
+        stale = {'stale': True, 'phase_incomplete': 0}
+        if state.get('counts') != stale:
+            state['counts'] = stale
+            _write(tasks, KEY, state)
+            ledger.save()
         return counts(tasks)
+    state.setdefault('counts', {})['stale'] = False
     failed = set()
     entries = _pool(ledger, state, config, root, now, sent() if callable(sent) else sent, failed=failed)
     if entries is None:

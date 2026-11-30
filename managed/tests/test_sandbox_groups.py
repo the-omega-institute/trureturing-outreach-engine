@@ -35,6 +35,18 @@ class GroupFixture(PoolFixture):
 
 
 class SandboxGroupTests(GroupFixture, unittest.TestCase):
+    def test_queued_triage_uses_mail_slot_despite_stale_research_group(self):
+        self.cfg['sandbox_pool']['groups'] = [
+            {'name': 'notes', 'kinds': ['shortnote', 'mathesis', 'research'], 'max_sandboxes': 1},
+            {'name': 'mail', 'kinds': ['reply'], 'max_sandboxes': 1},
+        ]
+        _, mail = self.tagged_entries()
+        row = self.queue('triage', kind_tag='triage')
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', {'pool_group': 'notes'})
+        pool = SandboxPool(self.ledger, self.cfg['sandbox_pool'], self.cfg['kinds'])
+        pool.health(self.cma)
+        self.assertEqual(pool.slot(row), (True, mail))
+
     def test_validation_rejects_duplicate_missing_and_unknown_kinds_and_excess_limits(self):
         config = self.cfg['sandbox_pool']
         groups = config['groups']

@@ -282,13 +282,13 @@ def parent_gate(request, tasks):
         request=parent['request']
 
 
-def owner_gate(request, root):
+def owner_gate(request, root, *, registry_people=None):
     from .registry import people
     path=Path(root)/'tables/decisions.json'
     if not path.exists():return
     controlled={n.casefold() for n in json.loads(path.read_text()).get('owner_controlled_threads',[])}
     owners={request['owner'],*request['inputs'].get('owner_ids',[])}
-    for person in people(root):
+    for person in people(root) if registry_people is None else registry_people:
         if owners & {person['id'],*(r['id'] for r in person['records'])}:
             require(person['name'].casefold() not in controlled and
                     not any(r.get('owner_controlled') or r.get('hub',{}).get('owner_controlled') for r in person['records']),

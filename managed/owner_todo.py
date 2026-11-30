@@ -245,8 +245,14 @@ def owner_todo(work, root, now=None) -> dict:
         task = {**tasks.get(item['task_id'], {}), **item}
         row, _, _ = row_for(task, decision=True)
         age = int(item['age_hours'] * 3600)
+        answers = []
+        for answer in item.get('user_answers', []):
+            values = answer['answers']
+            answers.extend(values.items() if isinstance(values, dict) else
+                           ((value['id'], value['answer']) for value in values))
+        content = '\n'.join([item['reason'], *(f'{key}: {value}' for key, value in answers)])
         view['operator_check']['rows'].append({**row, 'age_seconds': age,
-            'content': item['reason'], 'notes': age_note(age)})
+            'content': content, 'notes': age_note(age)})
 
     drafts, old_drafts = [], []
     for task in draft_tasks.values():

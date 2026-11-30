@@ -768,7 +768,18 @@ def _release_source(tasks, frozen, source_inputs):
     return answers
 
 
-def _release_answers(tasks, row, key, frozen, context, source_inputs=None, *, superseded=False):
+def _owner_escalation(frozen, key, reason, now, *, task_id=None, answers=()):
+    item = {'task_id': task_id or frozen['task_id'], 'entry_id': key,
+            'conversation': frozen['conversation'], 'message_id': frozen['message_id'],
+            'mailbox_observation': copy.deepcopy(frozen.get('mailbox_observation') or {}),
+            'age_hours': round((now.timestamp() - instant(frozen['received_at']).timestamp()) / 3600, 2),
+            'reason': reason, 'since': now.isoformat()}
+    if answers:
+        item['user_answers'] = copy.deepcopy(answers)
+    return item
+
+
+def _release_answers(tasks, row, key, frozen, context, source_inputs=None, *, superseded=False, now=None):
     """Return an answered held item to judgment without reopening its questions."""
     ancestors, scoped = context
     previous = _read(tasks, ACTION + key, {})
@@ -782,6 +793,22 @@ def _release_answers(tasks, row, key, frozen, context, source_inputs=None, *, su
         # this conversation's source or asking chain can authorize its retry.
         if not superseded or not own:
             return None
+        if previous.get('action') == 'restage':
+            # This child owns the deterministic reply ID. A later answer must
+            # stay visible without reopening daily attempts to reuse that ID.
+            child = tasks.get(previous['task_id']) if previous.get('task_id') else None
+            given = {digest(answer) for answer in
+                     ((child or {}).get('request', {}).get('inputs', {}).get('user_answers') or [])}
+            missing = [answer for answer in own if digest(answer) not in given]
+            if missing:
+                escalation = previous.get('owner_escalation') or _owner_escalation(
+                    frozen, key, 'Owner answer arrived after a competing restage',
+                    now or datetime.now(timezone.utc), task_id=previous.get('task_id'))
+                escalation['user_answers'] = _merge_answers(escalation.get('user_answers', []), missing)
+                previous['owner_escalation'] = escalation
+                previous['user_answers'] = _merge_answers(previous.get('user_answers', []), missing)
+                _write(tasks, ACTION + key, previous)
+            return previous
     own = _merge_answers(own, previous.get('user_answers', []))
     if not own:
         return None
@@ -810,9 +837,7 @@ def _hold_unanswered(tasks, row, key, frozen, reason, now):
                 'inbound_at': instant(frozen['received_at']).timestamp(), 'reason': reason,
                 'application_source_hash': frozen['source_hash'], 'application_holds': holds}
     if holds >= TRIAGE_CONSECUTIVE_HOLDS:
-        decision['owner_escalation'] = {'task_id': frozen['task_id'], 'entry_id': key,
-            'age_hours': round((now.timestamp() - decision['inbound_at']) / 3600, 2),
-            'reason': reason, 'since': now.isoformat()}
+        decision['owner_escalation'] = _owner_escalation(frozen, key, reason, now)
     _write(tasks, ACTION + key, decision)
     return decision
 
@@ -838,7 +863,15 @@ def _defer_item(tasks, row, key, action, frozen, context, *, now, source_inputs=
     open_question = row['state'] == 'awaiting-user' and action.get('action') == 'ask_owner'
     if not open_question and (not transient or status[field] >= limit):
         status.update(state='held', reason=reason)
-        decision = _release_answers(tasks, row, key, frozen, context, source_inputs)
+        decision = _release_answers(tasks, row, key, frozen, context, source_inputs, now=now)
+        if decision is not None and action.get('action') == 'restage':
+            holds = (decision.get('application_holds', 0)
+                     if decision.get('application_source_hash') == frozen['source_hash'] else 0) + 1
+            decision.update(application_source_hash=frozen['source_hash'], application_holds=holds)
+            if holds >= TRIAGE_CONSECUTIVE_HOLDS:
+                decision['owner_escalation'] = _owner_escalation(
+                    frozen, key, reason, now, answers=decision['user_answers'])
+            _write(tasks, ACTION + key, decision)
         if decision is None and action.get('action') == 'restage':
             try:
                 decision = _hold_unanswered(tasks, row, key, frozen, reason, now)
@@ -939,7 +972,7 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                     if row['data'].get('triage_items', {}).get(key, {}).get('state') in {'applied', 'skipped'}:
                         continue
                     decision = _release_answers(tasks, row, key, source, context,
-                                                _current_source(current, key, source))
+                                                _current_source(current, key, source), now=now)
                     if decision: released[key] = decision
                 tasks._update(row['id'], row['revision'], row['state'], {
                     **row['data'], 'triage_answers_released': True,
@@ -1028,7 +1061,7 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                         if decision is None:
                             decision = _release_answers(tasks, row, key, frozen[key], context,
                                                         _current_source(current, key, frozen[key]),
-                                                        superseded=bool(matching))
+                                                        superseded=bool(matching), now=now)
                 if decision: _sync_decision(current, key, decision)
             except Exception as exc:
                 complete = False
@@ -1044,26 +1077,38 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
     return complete
 
 
-def _open_owner_conversations(tasks, *, visible_only=False):
+def _open_owner_conversations(tasks, *, visible_only=False, visible_questions=None):
     """Protect newer inbound too, including questions not yet applied per item."""
     conversations = set()
     for task_id, in list(tasks.db.execute("""
         SELECT id FROM tasks WHERE kind='research' AND state IN ('awaiting-user','decision-recorded')
           AND json_extract(request,'$.inputs.kind_tag')='triage'
-          AND json_extract(data,'$.triage_request_error') IS NULL
     """)):
         row = tasks.get(task_id)
         if visible_only and row['state'] != 'awaiting-user':
             continue
         data = row['data']
         try:
-            entries = _entry_map(row['request']['inputs']['holding_entries'])
-            protected = {entries[action['entry_id']]['conversation']
-                         for action in data.get('result', {}).get('triage_actions', [])
-                         if action.get('action') == 'ask_owner' and
-                         action['question']['id'] not in data.get('resolved_holding_questions', [])}
+            entries = row['request']['inputs']['holding_entries']
+            # Legacy duplicate IDs are ambiguous across conversations. Protect
+            # every matching conversation while counting the actual question once.
+            protected = set()
+            for action in data.get('result', {}).get('triage_actions', []):
+                if (action.get('action') != 'ask_owner' or
+                        action['question']['id'] in data.get('resolved_holding_questions', [])):
+                    continue
+                protected.update(entry['conversation'] for entry in entries
+                                 if entry['entry_id'] == action['entry_id'])
+                if visible_questions is not None and row['state'] == 'awaiting-user':
+                    visible_questions.add((task_id, action['question']['id']))
+            try:
+                _entry_map(entries)
+            except ValueError as exc:
+                if not data.get('triage_request_error'):
+                    _invalid_request(tasks, row, exc)
         except (ValueError, KeyError, TypeError) as exc:
-            _invalid_request(tasks, row, exc)
+            if not data.get('triage_request_error'):
+                _invalid_request(tasks, row, exc)
             continue
         conversations.update(protected)
     return conversations
@@ -1071,7 +1116,8 @@ def _open_owner_conversations(tasks, *, visible_only=False):
 
 def _pending_entries(entries, open_questions, limit):
     return [entry for entry in entries if entry['conversation'] not in open_questions and
-            (not entry['decision'] or entry['decision'].get('action') == 'retry')][:limit]
+            (not entry['decision'] or (entry['decision'].get('action') == 'retry' and
+                                       not entry['decision'].get('owner_escalation')))][:limit]
 
 
 def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
@@ -1119,7 +1165,9 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
                    coalesce(json_extract(request,'$.inputs.review_revisions'),0)+1<=?) LIMIT 1
         """,
             (config.get('automation', {}).get('max_revisions', 3),)).fetchone()
-        pending = _pending_entries(entries, _open_owner_conversations(tasks), pool['max_entries'])
+        visible_questions = set()
+        open_questions = _open_owner_conversations(tasks, visible_questions=visible_questions)
+        pending = _pending_entries(entries, open_questions, pool['max_entries'])
         if (pending and now.hour >= triage['hour_utc'] and not scheduled and not active and
                 config.get('kinds', {}).get('research') and config.get('kinds', {}).get('reply') and _ready(ledger)):
             selected = [{k: v for k, v in entry.items() if k != 'decision'} for entry in pending[:triage['max_items']]]
@@ -1131,7 +1179,6 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
             ledger.save()
     # Pool state carries references only. Full evidence belongs to source tasks
     # and the immutable reviewed request, never a second mutable thread cache.
-    open_questions = _open_owner_conversations(tasks)
     pending = _pending_entries(entries, open_questions, pool['max_entries'])
     state['pool'] = [{key: entry[key] for key in ('entry_id', 'message_id', 'conversation', 'task_id')} for entry in pending]
     restaged, owner_visible = tasks.db.execute("""
@@ -1144,7 +1191,7 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
         triage_tasks_staged=tasks.db.execute("SELECT count(*) FROM tasks WHERE kind='research' "
             "AND json_extract(request,'$.inputs.kind_tag')='triage'").fetchone()[0],
         escalations_staged=restaged,
-        owner_visible_escalations=owner_visible + len(_open_owner_conversations(tasks, visible_only=True)))
+        owner_visible_escalations=owner_visible + len(visible_questions))
     _write(tasks, KEY, state)
     ledger.save()
     return counts(tasks)

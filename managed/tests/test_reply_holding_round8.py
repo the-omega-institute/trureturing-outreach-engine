@@ -89,12 +89,12 @@ class Round8Tests(EscalationTests):
 
     def test_open_owner_protection_quarantines_duplicate_request_directly(self):
         original, request = self.legacy_duplicate()
-        self.assertEqual(self.holding._open_owner_conversations(self.ledger.tasks), set())
+        self.assertEqual(self.holding._open_owner_conversations(self.ledger.tasks), {'conv-a', 'conv-b'})
         broken = self.ledger.tasks.get(original['id'])
         self.assertIn('Duplicate holding entry ID', broken['data'].get('triage_application_error', ''))
         self.assertEqual(broken['request'], request)
         revision = broken['revision']
-        self.assertEqual(self.holding._open_owner_conversations(self.ledger.tasks), set())
+        self.assertEqual(self.holding._open_owner_conversations(self.ledger.tasks), {'conv-a', 'conv-b'})
         self.assertEqual(self.ledger.tasks.get(original['id'])['revision'], revision)
 
     def test_competing_nonancestor_decision_releases_only_each_conversations_answers(self):

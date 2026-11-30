@@ -1638,6 +1638,14 @@ class HoldingTests(unittest.TestCase):
         self.ledger.tasks.update(queued['id'], queued['revision'], 'held', {'reason': 'Synthetic invalid parent'})
         result = self.tick(now=NOW + timedelta(days=1))
         self.assertEqual(result['phase_incomplete'], 1)
+        broken_row = self.ledger.tasks.get(broken['id'])
+        self.assertIn('Invalid holding answer chain', broken_row['data']['triage_answer_release_error'])
+        errors = len(self.ledger.connector_errors)
+        for minute in (1, 2):
+            result = self.tick(now=NOW + timedelta(days=1, minutes=minute))
+            self.assertEqual(result['phase_incomplete'], 0)
+            self.assertEqual(len(self.ledger.connector_errors), errors)
+            self.assertEqual(self.ledger.tasks.get(broken['id'])['revision'], broken_row['revision'])
         retry = self.triages()[-1]
         self.assertEqual(retry['state'], 'queued')
         self.assertEqual(len(retry['request']['inputs']['holding_entries']), 2)

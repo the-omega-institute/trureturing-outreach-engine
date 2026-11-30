@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -372,39 +373,16 @@ def enqueue(catalog, request, gh):
 
 
 def stale_creation(entry, recovery_seconds):
-    pending = w.pending_creation_discovery(entry)
-    if (recovery_seconds is None or (entry.get('phase') != 'creating' and not pending) or entry.get('record_id')):
-        return False
-    try:
-        attempts = entry.get('discovery_attempts', 0)
-        discovery = entry.get('discovery') if isinstance(entry.get('discovery'), dict) else {}
-        reason = discovery.get('reason')
-        if reason == 'running':
-            reason = discovery.get('previous_reason')
-        waiting_for_inventory = reason == 'newversion_waiting_inventory'
-        if type(attempts) is not int or attempts < 0 or (
-                attempts >= w.MAX_DISCOVERY_ATTEMPTS and not waiting_for_inventory):
-            return False
-        requested = w.creation_observed_at(entry)
-        if pending and entry.get('discovery_empty_at'):
-            empty = datetime.fromisoformat(entry['discovery_empty_at'].replace('Z', '+00:00'))
-            if empty.tzinfo is None:
-                return False
-            requested = max(requested, empty)
-        current = datetime.now(timezone.utc)
-        if attempts:
-            last = datetime.fromisoformat(entry['discovery_attempted_at'].replace('Z', '+00:00'))
-            if last.tzinfo is None:
-                return False
-            # Waiting inventories may remain eligible indefinitely, so cap the
-            # exponent before evaluating it as well as capping the duration.
-            backoff = min(recovery_seconds * 2 ** min(attempts - 1, 32),
-                          w.MAX_DISCOVERY_BACKOFF_SECONDS)
-            if (current - last).total_seconds() < backoff:
-                return False
-        return (current - requested).total_seconds() >= recovery_seconds
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return False
+    request = {'schema': 'outreach.creation-recovery.v1', 'entry': entry,
+               'recovery_seconds': recovery_seconds,
+               'observed_at': datetime.now(timezone.utc).isoformat()}
+    result = subprocess.run([str(ROOT / 'rust/target/release/outreach-creation-recovery')],
+                            input=json.dumps(request), text=True, capture_output=True,
+                            timeout=30, check=True)
+    response = json.loads(result.stdout)
+    if response.get('schema') != request['schema'] or type(response.get('eligible')) is not bool:
+        raise ValueError('Native creation-recovery result invalid')
+    return response['eligible']
 
 
 def queue(catalog, gh, retry_failed=False, *, releases=None, recovery_seconds=None):

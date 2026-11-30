@@ -41,6 +41,16 @@ without changing the persisted ledger format. Empty Mathesis passes inspect
 delivery fields before loading the full ledger; unfinished legacy migration and uncertain delivery handles
 still follow their original recovery paths.
 
+Build the current native recovery policy first with
+`cargo build --locked --release --manifest-path rust/Cargo.toml --bin outreach-creation-recovery`.
+The note-queue adapter requires this binary and has no Python policy fallback.
+Successful empty inventory observations wait for their original creation and
+inventory grace periods independently of the six failed-read attempt budget.
+Mature empty observations admit another reconciliation pass; the existing final
+inventories, exact metadata/files and single replacement-creation marker still
+control any deposit. Read errors and ambiguous/identity/verification failures
+retain their original backoff and stopping rules. No checkpoint reset is needed.
+
 For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.

@@ -83,29 +83,6 @@ class RecoveryTests(HoldingTests):
         row, = todo['escalations']
         self.assertEqual(row['age_seconds'], 13 * 24 * 3600)
 
-    def test_malformed_legacy_decision_is_isolated(self):
-        self.add()
-        self.holding._write(self.ledger.tasks, self.holding.ACTION + 'legacy-broken', {'action': 'ask_owner', 'inbound_at': NOW.timestamp() - 3600})
-        for day in range(3):
-            self.assertIsNotNone(self.holding.isolate(self.ledger, self.tick, now=NOW + timedelta(days=day)))
-        self.assertEqual(self.ledger.connector_errors, [{'connector': 'reply-holding', 'error': 'KeyError'}])
-        self.assertTrue(self.triages(), 'one malformed legacy row stops all daily triage')
-
-    def test_legacy_new_key_payload_preserved(self):
-        self.add()
-        self.tick()
-        triage, = self.triages()
-        entry = triage['request']['inputs']['holding_entries'][0]
-        action = {'entry_id': entry['entry_id'], 'action': 'ask_owner', 'question': {'id': 'q', 'question': 'Q?', 'source_quote': 'S', 'evidence_ref': 'E'}, 'brief': 'B'}
-        self.ledger.tasks.update(triage['id'], triage['revision'], 'decision-recorded', {'result': {'triage_actions': [action], 'routing': {'questions': [action['question']]}}, 'user_decision': {'answers': {'q': 'LEGACY-ANSWER'}}})
-        self.holding._write(self.ledger.tasks, self.holding.ACTION + entry['entry_id'], {'action': 'ask_owner', 'triage_task_id': triage['id'], 'conversation': 'conversation', 'inbound_at': NOW.timestamp() - 72 * 3600, 'user_answers': [{'answers': {'q': 'LEGACY-ANSWER'}}]})
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {})
-        self.tick()
-        after = self.holding._read(self.ledger.tasks, self.holding.ACTION + entry['entry_id'])
-        self.assertEqual(after['user_answers'], [{'answers': {'q': 'LEGACY-ANSWER'}}])
-        self.assertEqual(after['action'], 'escalate')
-        self.assertFalse(after.get('resolved', False))
-
     def test_child_reference_asset_is_conversation_scoped(self):
         self.add('a', incoming('a', 'conv-a'))
         self.add('b', incoming('b', 'conv-b', age=80))
@@ -166,24 +143,6 @@ class RecoveryTests(HoldingTests):
         self.assertEqual(item['mailbox_observation'], decision['mailbox_observation'])
         self.assertEqual(self.holding.counts(self.ledger.tasks)['escalations_staged'], 1)
 
-    def test_older_restage_recovers_evidence_from_immutable_parent(self):
-        self.add()
-        self.tick()
-        triage, = self.triages()
-        self.restage_all(triage)
-        self.tick()
-        child, = self.kids()
-        key = self.holding.ACTION + child['request']['inputs']['holding_entry_id']
-        decision = self.holding._read(self.ledger.tasks, key)
-        for field in ('message_id', 'mailbox_observation', 'received_at'):
-            decision.pop(field)
-        self.holding._write(self.ledger.tasks, key, decision)
-        self.ledger.tasks.update(child['id'], child['revision'], 'held', {'reason': 'Synthetic unhydrated hold'})
-        self.tick()
-        item, = self.holding.owner_escalations(self.ledger.tasks)
-        self.assertEqual(item['message_id'], self.message['internetMessageId'])
-        self.assertEqual(item['received_at'], self.message['receivedDateTime'])
-
     def test_carried_source_answers_reach_only_their_child(self):
         row = self.add('a', incoming('a', 'conv-a'))
         answer = {'answers': {'q': 'Synthetic decided choice'}}
@@ -218,47 +177,6 @@ class RecoveryTests(HoldingTests):
                 self.tick(now=now + timedelta(minutes=1))
         self.assertEqual(len(self.triages()), 2)
         self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
-
-    def test_existing_conversation_decision_and_legacy_evidence_survive_migration(self):
-        self.add()
-        self.tick()
-        triage, = self.triages()
-        entry, = triage['request']['inputs']['holding_entries']
-        action = self.action(triage, 'ask_owner')
-        self.ledger.tasks.update(triage['id'], triage['revision'], 'awaiting-user', {
-            'result': {'triage_actions': [action], 'routing': {'questions': [action['question']]}}})
-        decision = {'action': 'keep', 'conversation': 'conversation', 'reason': 'Synthetic checked decline'}
-        self.holding._write(self.ledger.tasks, self.holding.ACTION + entry['entry_id'], decision)
-        old_key = self.holding.ACTION + 'synthetic-message-only-key'
-        self.holding._write(self.ledger.tasks, old_key, {
-            'action': 'ask_owner', 'triage_task_id': triage['id'], 'conversation': 'conversation',
-            'user_answers': [{'answers': {'q': 'Synthetic legacy answer'}}]})
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {})
-        self.tick()
-        self.assertEqual(self.holding._read(self.ledger.tasks, self.holding.ACTION + entry['entry_id']), decision)
-        self.assertTrue(self.holding._read(self.ledger.tasks, old_key)['resolved'])
-        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
-
-    def test_malformed_legacy_task_does_not_roll_back_healthy_migration(self):
-        import copy
-        from managed.queue import canonical
-        self.add()
-        self.tick()
-        healthy, = self.triages()
-        action = self.action(healthy, 'ask_owner')
-        data = {'result': {'triage_actions': [action], 'routing': {'questions': [action['question']]}}}
-        self.ledger.tasks.update(healthy['id'], healthy['revision'], 'awaiting-user', data)
-        malformed = copy.deepcopy(healthy['request'])
-        malformed['id'] = 'synthetic-malformed-triage'
-        row = self.ledger.tasks.add(malformed)
-        self.ledger.tasks.update(row['id'], row['revision'], 'awaiting-user', data)
-        malformed['inputs']['holding_entries'][0].pop('conversation')
-        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?', (canonical(malformed), row['id']))
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {})
-        self.tick()
-        self.assertTrue(self.ledger.tasks.get(healthy['id'])['data']['legacy_questions_escalated'])
-        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
-        self.assertEqual(self.ledger.connector_errors, [{'connector': 'reply-holding', 'error': 'KeyError'}])
 
     def test_older_escalation_age_uses_saved_observation(self):
         self.add()

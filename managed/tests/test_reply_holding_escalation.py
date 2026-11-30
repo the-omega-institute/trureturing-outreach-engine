@@ -2,10 +2,12 @@
 import copy
 from datetime import timedelta
 import sqlite3
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from managed import automation
+from managed import automation, control
+from managed.owner_todo import owner_todo
 import test_reply_holding as base
 
 NOW, incoming = base.NOW, base.incoming
@@ -40,6 +42,146 @@ class EscalationTests(base.HoldingTests):
     def kids(self):
         return [r for r in self.ledger.tasks.all() if r['request']['inputs'].get('holding_entry_id')]
 
+    def staged_child(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [restage(e) for e in triage['request']['inputs']['holding_entries']])
+        self.tick(now=NOW + timedelta(minutes=1))
+        child, = self.kids()
+        return child
+
+    def test_counted_failure_revives_applies_and_releases_daily_triage(self):
+        self.add('a', incoming('a', 'conv-a'))
+        self.add('b', incoming('b', 'conv-b', age=80))
+        self.tick()
+        triage, = self.triages()
+        self.ledger.tasks.update(triage['id'], triage['revision'], 'failed', {
+            'response_id': 'resp-synthetic', 'agent_id': 'agent-synthetic',
+            'response_error': None, 'last_error': 'HTTPError: 503 synthetic',
+            'reason': 'HTTPError: 503 synthetic'})
+        for minute in (5, 6):
+            self.tick(now=NOW + timedelta(minutes=minute))
+        row = self.ledger.tasks.get(triage['id'])
+        for entry in triage['request']['inputs']['holding_entries']:
+            decision = self.holding._read(self.ledger.tasks, self.holding.ACTION + entry['entry_id'])
+            self.assertEqual(decision['application_holds'], 1)
+        cma = SimpleNamespace(response=lambda response_id: {'status': 'in_progress'})
+        control.recover_execution_failures(self.ledger, cma, self.cfg, rows=[row])
+        row = self.ledger.tasks.get(triage['id'])
+        self.assertEqual(row['state'], 'running')
+        approved = self.finish(row, [restage(e) for e in row['request']['inputs']['holding_entries']])
+        self.ledger.tasks.update(approved['id'], approved['revision'], approved['state'], {**row['data'], **approved['data']})
+        self.tick(now=NOW + timedelta(minutes=7))
+        self.assertEqual(len(self.kids()), 2)
+        applied = self.ledger.tasks.get(approved['id'])
+        self.assertTrue(applied['data']['triage_application_finished'])
+        self.assertTrue(applied['data']['triage_applied'])
+        self.add('c', incoming('c', 'conv-c'))
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.triages()), 2)
+        self.assertEqual([e['conversation'] for e in self.triages()[-1]['request']['inputs']['holding_entries']], ['conv-c'])
+
+    def test_triage_in_recovery_does_not_consume_failure_budget(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        for status in ('retry-scheduled', 'retrying', 'lookup-pending'):
+            with self.subTest(status=status):
+                triage = self.ledger.tasks.get(triage['id'])
+                triage = self.ledger.tasks.update(triage['id'], triage['revision'], 'failed', {
+                    'reason': 'Synthetic transient failure', 'recovery': {'status': status}})
+                self.tick(now=NOW + timedelta(minutes=1))
+                self.assertEqual(self.ledger.tasks.db.execute(
+                    'SELECT count(*) FROM pipeline_state WHERE key LIKE ?', (self.holding.ACTION + '%',)).fetchone()[0], 0)
+                self.assertNotIn('triage_failure_counted', self.ledger.tasks.get(triage['id'])['data'])
+
+    def test_finished_approved_application_releases_daily_slot(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        approved = self.finish(triage, [self.action(triage, 'keep')])
+        self.ledger.tasks.update(approved['id'], approved['revision'], 'approved', {
+            **approved['data'], 'triage_application_finished': True})
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(len(self.triages()), 2)
+
+    def test_failed_child_in_recovery_waits_before_escalating(self):
+        child = self.staged_child()
+        for status in ('retry-scheduled', 'retrying', 'lookup-pending'):
+            with self.subTest(status=status):
+                child = self.ledger.tasks.update(child['id'], child['revision'], 'failed', {
+                    'reason': 'Synthetic transient failure', 'recovery': {'status': status}})
+                self.tick(now=NOW + timedelta(minutes=2))
+                self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
+        self.ledger.tasks.update(child['id'], child['revision'], 'failed', {
+            'reason': 'Synthetic recovery exhausted', 'recovery': {'status': 'needs-operator'}})
+        self.tick(now=NOW + timedelta(minutes=3))
+        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
+
+    def test_escalation_clears_when_revived_child_closes_without_reply(self):
+        child = self.staged_child()
+        child = self.ledger.tasks.update(child['id'], child['revision'], 'failed', {'reason': 'Synthetic failure'})
+        self.tick(now=NOW + timedelta(minutes=2))
+        self.assertEqual(len(self.holding.owner_escalations(self.ledger.tasks)), 1)
+        self.ledger.tasks.update(child['id'], child['revision'], 'no-reply', {
+            'result': {'outcome': 'no-reply', 'report': 'Decline needs no reply'}})
+        for day in (1, 7):
+            counts = self.tick(now=NOW + timedelta(days=day))
+            self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
+            self.assertEqual(counts['pool_entries'], 0)
+        self.assertEqual(len(self.kids()), 1)
+        self.assertEqual(len(self.triages()), 1)
+
+    def test_escalated_conversation_todo_tracks_latest_inbound(self):
+        self.add()
+        self.tick()
+        triage, = self.triages()
+        self.finish(triage, [{**self.action(triage, 'keep'), 'action': 'escalate', 'reason': 'Owner review.'}])
+        self.tick()
+        later = incoming('later', age=-48)
+        later['receivedDateTime'] = (NOW + timedelta(days=1)).isoformat()
+        self.add('held-later', later)
+        for day in (4, 5):
+            self.tick(now=NOW + timedelta(days=day))
+            todo = owner_todo(automation.work(self.ledger.tasks, self.root), self.root, now=NOW + timedelta(days=day))
+            item, = todo['escalations']
+            self.assertEqual(item['message_id'], later['internetMessageId'])
+            self.assertEqual(item['incoming_date'], later['receivedDateTime'][:10])
+            self.assertEqual(item['age_seconds'], (day - 1) * 24 * 3600)
+        self.assertEqual(len(self.triages()), 1)
+
+    def test_closed_child_keeps_escalation_for_newer_inbound_until_answered(self):
+        child = self.staged_child()
+        child = self.ledger.tasks.update(child['id'], child['revision'], 'failed', {'reason': 'Synthetic failure'})
+        self.tick(now=NOW + timedelta(minutes=2))
+        later = incoming('later', age=-48)
+        self.observe([later])
+        self.tick(now=NOW + timedelta(days=3))
+        self.ledger.tasks.update(child['id'], child['revision'], 'no-reply', {
+            'result': {'outcome': 'no-reply', 'report': 'Original inbound needs no reply'}})
+        self.holding.observe(self.ledger,
+            [{**incoming('older-sent', age=-24), 'from': base.addr('owner@example.invalid')}],
+            self.cfg, now=NOW + timedelta(days=3))
+        self.tick(now=NOW + timedelta(days=3))
+        item, = self.holding.owner_escalations(self.ledger.tasks)
+        self.assertEqual(item['message_id'], later['internetMessageId'])
+        self.holding.observe(self.ledger,
+            [{**incoming('newer-sent', age=-72), 'from': base.addr('owner@example.invalid')}],
+            self.cfg, now=NOW + timedelta(days=3))
+        self.tick(now=NOW + timedelta(days=3))
+        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
+
+    def test_closed_continuation_clears_child_escalation(self):
+        child = self.staged_child()
+        child = self.ledger.tasks.update(child['id'], child['revision'], 'failed', {'reason': 'Synthetic failure'})
+        self.tick(now=NOW + timedelta(minutes=2))
+        successor = self.ledger.tasks.add({**child['request'], 'id': 'synthetic-successor'})
+        self.ledger.tasks.update(child['id'], child['revision'], 'superseded', {'successor': successor['id']})
+        self.ledger.tasks.update(successor['id'], successor['revision'], 'verified', {})
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [])
+
     def answers_of(self, kid):
         out = []
         for a in kid['request']['inputs'].get('user_answers', []):
@@ -47,7 +189,7 @@ class EscalationTests(base.HoldingTests):
             out += sorted(v.items()) if isinstance(v, dict) else sorted(((i['id'], i['answer']) for i in v))
         return out
 
-    def test_r1_transient_sibling_failure(self):
+    def test_transient_sibling_failure_preserves_successful_restage(self):
         from managed.thread_staging import build_inbound_request
         self.add('a', incoming('a', 'conv-a'))
         self.add('b', incoming('b', 'conv-b'), owner='contact-b')
@@ -82,7 +224,7 @@ class EscalationTests(base.HoldingTests):
         self.assertEqual(len(self.kids()), 2)
 
 
-    def test_r7_bounced_over_limit_blocks_daily_slot(self):
+    def test_exhausted_review_revisions_release_daily_slot(self):
         self.add('a', incoming('a', 'conv-a'))
         self.tick()
         t0, = self.triages()

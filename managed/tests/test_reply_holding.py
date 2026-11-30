@@ -652,18 +652,6 @@ class HoldingTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.triages(), [])
 
-    def test_first_observation_migrates_cached_sent_before_discarding_old_archive(self):
-        self.add()
-        sent = {**incoming('sent', age=24), 'from': addr('owner@example.invalid')}
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {'messages': {'synthetic': sent},
-            'pool': [{'task_id': 'held-reply', 'message_id': self.message['internetMessageId'], 'thread': [self.message]}]})
-        self.holding.observe(self.ledger, [], self.cfg, now=NOW)
-        self.tick(now=NOW + timedelta(days=30))
-        self.assertEqual(self.triages(), [])
-        state = self.holding._read(self.ledger.tasks, self.holding.KEY)
-        self.assertNotIn('messages', state)
-        self.assertNotIn('body', json.dumps(state))
-
     def test_no_second_message_archive_and_sent_watermark_never_expires(self):
         self.add()
         sent = {**incoming('sent', age=24), 'from': addr('owner@example.invalid')}
@@ -697,21 +685,6 @@ class HoldingTests(unittest.TestCase):
         self.ledger.tasks.update(row['id'], row['revision'], 'held', {**row['data'], 'mailbox_history': history})
         self.tick(now=NOW + timedelta(days=30))
         self.assertEqual(self.holding.counts(self.ledger.tasks)['stalled_conversations'], 0)
-
-    def test_legacy_daily_task_id_without_day_field_survives_state_loss(self):
-        self.add()
-        self.tick()
-        triage, = self.triages()
-        request = copy.deepcopy(triage['request'])
-        request['inputs'].pop('triage_day')
-        self.ledger.tasks.db.execute('UPDATE tasks SET request=?, request_hash=? WHERE id=?',
-            (json.dumps(request), digest(request), triage['id']))
-        self.finish(self.ledger.tasks.get(triage['id']), [self.action(triage, 'keep')])
-        self.tick()
-        self.ledger.tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (self.holding.KEY,))
-        self.add('another', incoming('another', 'another'))
-        self.tick()
-        self.assertEqual(len(self.triages()), 1)
 
     def test_held_parent_authority_survives_research_workflow_change(self):
         self.add()

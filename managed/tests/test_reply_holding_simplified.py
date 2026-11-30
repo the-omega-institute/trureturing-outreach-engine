@@ -62,7 +62,11 @@ class SimplifiedTests(HoldingTests):
                       {**incoming('other-sent', 'other', age=1), 'from': addr('owner@example.invalid')},
                       {**incoming('older-sent', age=80), 'from': addr('owner@example.invalid')}])
         self.tick(now=NOW + timedelta(days=2))
-        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [item])
+        updated, = self.holding.owner_escalations(self.ledger.tasks)
+        self.assertEqual(updated, {**item, 'message_id': '<new@example.invalid>',
+            'received_at': incoming('new', age=1)['receivedDateTime'],
+            'mailbox_observation': {'email': 'author@example.invalid',
+                'at': incoming('new', age=1)['receivedDateTime'], 'message_id': '<new@example.invalid>'}})
         self.assertEqual(len(self.triages()), 1)
         self.observe([{**incoming('sent', age=0), 'from': addr('owner@example.invalid')}])
         self.tick(now=NOW + timedelta(days=2))
@@ -216,40 +220,6 @@ class SimplifiedTests(HoldingTests):
     def test_seven_days_permanent_failure_has_no_daily_loop(self):
         self.simulate(True)
 
-    def test_legacy_questions_migrate_once_without_rewriting_evidence(self):
-        self.add()
-        self.tick()
-        triage, = self.triages()
-        action = self.action(triage, 'ask_owner')
-        result = {'triage_actions': [action], 'routing': {'questions': [action['question']]}}
-        # Legacy fixtures bypass the deliberately stricter result validator.
-        self.ledger.tasks.update(triage['id'], triage['revision'], 'decision-recorded', {
-            'result': result, 'user_decision': {'answers': {'access-choice': 'Legacy owner answer'}}})
-        old_key = digest('<in@example.invalid>')
-        self.holding._write(self.ledger.tasks, self.holding.ACTION + old_key, {
-            'action': 'ask_owner', 'triage_task_id': triage['id'], 'task_id': 'held-reply',
-            'conversation': 'conversation', 'inbound_at': NOW.timestamp() - 72 * 3600,
-            'user_answers': [{'answers': {'access-choice': 'Legacy owner answer'}}]})
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {})
-        self.tick()
-        migrated = self.ledger.tasks.get(triage['id'])
-        self.assertEqual(migrated['request'], triage['request'])
-        self.assertEqual(migrated['data']['result'], result)
-        self.assertEqual(migrated['data']['user_decision']['answers'], {'access-choice': 'Legacy owner answer'})
-        self.assertTrue(migrated['data']['legacy_questions_escalated'])
-        old = self.holding._read(self.ledger.tasks, self.holding.ACTION + old_key)
-        self.assertTrue(old['resolved'])
-        self.assertEqual(old['user_answers'], [{'answers': {'access-choice': 'Legacy owner answer'}}])
-        item, = self.holding.owner_escalations(self.ledger.tasks)
-        self.assertIn(triage['id'], item['reason'])
-        self.assertEqual(item['conversation'], 'conversation')
-        self.assertEqual(item['message_id'], '<in@example.invalid>')
-        self.assertEqual(item['mailbox_observation']['email'], 'author@example.invalid')
-        for day in (1, 2):
-            self.tick(now=NOW + timedelta(days=day))
-        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [item])
-        self.assertEqual(len(self.triages()), 1)
-
     def test_malformed_request_isolated_without_stopping_healthy_daily_triage(self):
         self.add('a', incoming('a', 'conv-a'))
         self.add('b', incoming('b', 'conv-b'))
@@ -268,43 +238,6 @@ class SimplifiedTests(HoldingTests):
         self.tick(now=NOW + timedelta(days=1))
         self.assertEqual(len(self.triages()), 2)
         self.assertIn('healthy', {e['conversation'] for e in self.triages()[-1]['request']['inputs']['holding_entries']})
-
-    def test_legacy_duplicate_ids_escalate_each_conversation_and_allow_healthy_work(self):
-        self.add('a', incoming('m', 'conv-a'))
-        self.add('b', incoming('m', 'conv-b', age=80))
-        self.tick()
-        triage, = self.triages()
-        request = copy.deepcopy(triage['request'])
-        for entry in request['inputs']['holding_entries']:
-            entry['entry_id'] = digest('<m@example.invalid>')
-        action = {**self.action(triage, 'ask_owner'), 'entry_id': digest('<m@example.invalid>')}
-        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?', (canonical(request), triage['id']))
-        self.ledger.tasks.update(triage['id'], triage['revision'], 'awaiting-user', {
-            'result': {'triage_actions': [action], 'routing': {'questions': [action['question']]}}})
-        self.holding._write(self.ledger.tasks, self.holding.KEY, {})
-        self.add('healthy', incoming('healthy', 'healthy'))
-        self.tick(now=NOW + timedelta(days=1))
-        escalations = self.holding.owner_escalations(self.ledger.tasks)
-        self.assertEqual({i['conversation'] for i in escalations}, {'conv-a', 'conv-b'})
-        self.assertEqual(len({i['entry_id'] for i in escalations}), 2)
-        self.assertEqual([e['conversation'] for e in self.triages()[-1]['request']['inputs']['holding_entries']], ['healthy'])
-        self.assertEqual(list(self.ledger.tasks.owner_questions()), [])
-
-    def test_legacy_standalone_decision_migrates_to_an_identifiable_todo(self):
-        key = digest({'conversation': 'legacy', 'message_id': '<legacy@example.invalid>'})
-        decision = {'action': 'ask_owner', 'conversation': 'legacy', 'message_id': '<legacy@example.invalid>',
-                    'task_id': None, 'inbound_at': NOW.timestamp() - 72 * 3600,
-                    'mailbox_observation': {'email': 'author@example.invalid', 'at': self.message['receivedDateTime']}}
-        self.holding._write(self.ledger.tasks, self.holding.ACTION + key, decision)
-        self.tick()
-        item, = self.holding.owner_escalations(self.ledger.tasks)
-        self.assertEqual((item['conversation'], item['message_id']), ('legacy', '<legacy@example.invalid>'))
-        row, = owner_todo({'holding_escalations': [item]}, self.root, now=NOW)['operator_check']['rows']
-        self.assertEqual(row['email'], 'author@example.invalid')
-        self.assertEqual(row['incoming_date'], self.message['receivedDateTime'][:10])
-        self.tick(now=NOW + timedelta(days=1))
-        self.assertEqual(self.holding.owner_escalations(self.ledger.tasks), [item])
-
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(SimplifiedTests(name) for name in loader.getTestCaseNames(SimplifiedTests)

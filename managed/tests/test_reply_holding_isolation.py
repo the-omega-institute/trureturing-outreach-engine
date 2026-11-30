@@ -40,7 +40,7 @@ class IsolationTests(esc.EscalationTests):
         return {k['request']['inputs']['thread_id']: sorted(self.all_answer_text(k['request']['inputs'].get('user_answers')))
                 for k in self.kids()}
 
-    def test_x1b_entry_id_collision_fresh(self):
+    def test_entry_id_collision_isolated_between_conversations(self):
         self.add('b', incoming('m', 'conv-b', age=72), owner='contact-b', user_answers=[{'answers': {'old-b': 'PRIVATE-B-SRC'}}])
         self.add('a', incoming('m', 'conv-a', age=80))
         self.tick()

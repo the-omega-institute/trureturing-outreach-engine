@@ -170,13 +170,9 @@ def observe(ledger, messages, config, *, now=None, complete_thread=False):
     if config['paused'] or not config.get('automation', {}).get('enabled') or not settings(config)[1]['enabled']:
         return
     state = _read(ledger.tasks, KEY, {})
-    _sent(state, [*state.pop('messages', {}).values(), *messages],
+    _sent(state, messages,
           config.get('mailbox', {}).get('account', '').casefold(),
           now or datetime.now(timezone.utc))
-    # Migrate the former message archive on the first observation or reconcile.
-    state.pop('scan_cursor', None)
-    state['pool'] = [{key: entry.get(key) for key in ('entry_id', 'message_id', 'conversation', 'task_id')}
-                     for entry in state.get('pool', [])]
     _write(ledger.tasks, KEY, state)
 
 
@@ -330,6 +326,10 @@ def _continuation(tasks, task_id):
     return None
 
 
+def _recovering(row):
+    return row['data'].get('recovery', {}).get('status') in {'retry-scheduled', 'retrying', 'lookup-pending'}
+
+
 def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
     from .mailbox_triage import Triage
     from .mailbox import (UNREGISTERED, UNSUPPORTED_ATTACHMENTS, UNRESOLVABLE_INBOUND,
@@ -337,11 +337,6 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
     pool, _ = settings(config)
     tasks = ledger.tasks
     account = config.get('mailbox', {}).get('account', '').casefold()
-    # Recover old cached Sent observations once, then discard the archive.
-    _sent(state, state.pop('messages', {}).values(), account, now)
-    state.pop('scan_cursor', None)
-    state['pool'] = [{key: entry.get(key) for key in ('entry_id', 'message_id', 'conversation', 'task_id')}
-                     for entry in state.get('pool', [])]
     index = _index(ledger, state, config, now)
     if index is None:
         return None
@@ -364,6 +359,7 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
     decisions = {key[len(ACTION):]: json.loads(payload) for key, payload in tasks.db.execute(
         'SELECT key,payload FROM pipeline_state WHERE key LIKE ?', (ACTION + '%',))}
     entries, stalled, uncovered, gated = [], 0, 0, 0
+    latest_inbound = {}
     failed = set() if failed is None else failed
     incomplete = False
     for conversation, observed in conversations.items():
@@ -372,8 +368,6 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
         before = (len(entries), stalled, uncovered, gated)
         try:
             with tasks.tx():
-                if conversation in index['busy']:
-                    continue
                 reference = index['latest'].get(conversation)
                 row = tasks.get(reference['id']) if reference and reference['id'] in candidates else None
                 inputs = effective_inputs(row) if row else {}
@@ -392,6 +386,7 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
                 if not inbound:
                     continue
                 latest = max(inbound, key=lambda m: (_stamp(m), m['internetMessageId']))
+                latest_inbound[conversation] = latest
                 identity = normalize_message_id(latest['internetMessageId'])
                 if identity in no_task or identity in index['inflight_messages']:
                     continue
@@ -428,9 +423,7 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
                     continue
                 result = (row or {}).get('data', {}).get('result') or {}
                 previous_id = normalize_message_id(inputs.get('latest_inbound_message_id'))
-                recovering = (row or {}).get('data', {}).get('recovery', {}).get('status') in {
-                    'retry-scheduled', 'retrying', 'lookup-pending'}
-                terminal = row and not recovering and not (result.get('outcome') == 'no-reply' and previous_id == identity)
+                terminal = row and not _recovering(row) and not (result.get('outcome') == 'no-reply' and previous_id == identity)
                 is_stalled = bool(terminal and age >= pool['stall_hours'])
                 if is_stalled: stalled += 1
                 if not is_stalled and not (eligible(latest) and boundary == 'open'):
@@ -468,29 +461,35 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
             failed.add(conversation)
             _error(ledger, exc)
     # Decisions retain the inbound evidence even if a child never hydrates.
-    # Only a newer Sent retires an escalation.
+    # Keep owner todos current while preserving the original restage handle.
     for key, decision in decisions.items():
+        decision = copy.deepcopy(decision)
         sent = state.get('latest_sent', {}).get(decision.get('conversation'), 0)
         if decision.get('resolved'):
             continue
         try:
             with tasks.tx():
-                if sent > decision.get('inbound_at', float('inf')):
+                escalation = decision.get('owner_escalation')
+                latest = latest_inbound.get(decision.get('conversation'))
+                if escalation and latest and _stamp(latest) > instant(escalation['received_at']).timestamp():
+                    escalation.update(message_id=normalize_message_id(latest['internetMessageId']),
+                        received_at=latest.get('receivedDateTime') or latest.get('date'),
+                        mailbox_observation={'email': address(latest.get('from', {})),
+                            'at': latest.get('receivedDateTime') or latest.get('date'),
+                            'message_id': normalize_message_id(latest['internetMessageId'])})
+                inbound_at = instant(escalation['received_at']).timestamp() if escalation else decision.get('inbound_at', float('inf'))
+                if sent > inbound_at:
                     decision['resolved'] = True
-                elif decision.get('action') == 'restage' and not decision.get('owner_escalation'):
+                elif decision.get('action') == 'restage':
                     child = _continuation(tasks, decision['task_id'])
-                    if not child or child['state'] not in {'held', 'failed'}:
-                        continue
-                    # Older restages kept this metadata only in their immutable parent.
-                    source = decision
-                    if not decision.get('received_at'):
-                        parent = tasks.get(decision['triage_task_id'])
-                        source = next(e for e in parent['request']['inputs']['holding_entries'] if e['entry_id'] == key)
-                    reason = child['data'].get('reason') or (child['data'].get('result') or {}).get('report') or 'Recovery exhausted'
-                    decision['owner_escalation'] = _owner_escalation({**source, 'task_id': child['id']}, key, reason, now)
-                else:
-                    continue
-                _write(tasks, ACTION + key, decision)
+                    if child and child['state'] in {'verified', 'no-reply', 'answered-by-mail', 'question-closed', 'owner-discarded', 'round-complete'}:
+                        if not escalation or escalation['message_id'] == decision['message_id']:
+                            decision['resolved'] = True
+                    elif child and child['state'] in {'held', 'failed'} and not _recovering(child) and not escalation:
+                        reason = child['data'].get('reason') or (child['data'].get('result') or {}).get('report') or 'Recovery exhausted'
+                        decision['owner_escalation'] = _owner_escalation({**decision, 'task_id': child['id']}, key, reason, now)
+                if decision != decisions[key]:
+                    _write(tasks, ACTION + key, decision)
         except Exception as exc:
             incomplete = True
             _error(ledger, exc)
@@ -813,6 +812,7 @@ def _failed_triages(ledger, config, now):
     complete = True
     for task_id, in list(tasks.db.execute("""
         SELECT id FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
+          AND coalesce(json_extract(data,'$.triage_failure_counted'),0)=0
           AND coalesce(json_extract(data,'$.triage_application_finished'),0)=0
           AND (state IN ('held','failed') OR (state='bounced' AND
                coalesce(json_extract(request,'$.inputs.review_revisions'),0)>=?))
@@ -821,74 +821,17 @@ def _failed_triages(ledger, config, now):
         try:
             with tasks.tx():
                 row = tasks.get(task_id)
+                if _recovering(row):
+                    continue
                 reason = row['data'].get('reason') or row['data'].get('review', {}).get('reason') or 'Holding triage failed'
                 for key, entry in _entry_map(row['request']['inputs']['holding_entries']).items():
                     _failed_entry(tasks, row, key, entry, reason, now)
                 tasks._update(task_id, row['revision'], row['state'], {
-                    **row['data'], 'triage_application_finished': True})
+                    **row['data'], 'triage_failure_counted': True})
         except Exception as exc:
             complete = False
             _error(ledger, exc)
     return complete
-
-
-def _migrate_legacy(ledger, state, now):
-    """Convert retired questions per row; preserve immutable and decision evidence."""
-    if state.get('triage_schema') == 2:
-        return
-    tasks = ledger.tasks
-    for task_id, in list(tasks.db.execute("""
-        SELECT DISTINCT tasks.id FROM tasks, json_each(data,'$.result.triage_actions') a
-        WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
-          AND coalesce(json_extract(data,'$.legacy_questions_escalated'),0)=0
-          AND json_extract(a.value,'$.action')='ask_owner'
-    """)):
-        try:
-            with tasks.tx():
-                row = tasks.get(task_id)
-                actions = row['data']['result']['triage_actions']
-                for entry in row['request']['inputs']['holding_entries']:
-                    if not any(a.get('action') == 'ask_owner' and a.get('entry_id') == entry['entry_id'] for a in actions):
-                        continue
-                    key = digest({'conversation': entry['conversation'], 'message_id': entry['message_id']})
-                    previous = _read(tasks, ACTION + key, {})
-                    if not previous.get('resolved') and previous.get('action') in {None, 'ask_owner'}:
-                        reason = 'Legacy triage owner question requires owner review; original evidence: ' + task_id
-                        decision = {**previous, 'action': 'escalate', 'triage_task_id': task_id,
-                                    'task_id': entry.get('task_id'), 'conversation': entry['conversation'],
-                                    'inbound_at': instant(entry['received_at']).timestamp(), 'reason': reason,
-                                    'owner_escalation': _owner_escalation(entry, key, reason, now)}
-                        _write(tasks, ACTION + key, decision)
-                    for old_key, payload in list(tasks.db.execute(
-                            "SELECT key,payload FROM pipeline_state WHERE key LIKE ? AND "
-                            "json_extract(payload,'$.action')='ask_owner' AND "
-                            "json_extract(payload,'$.triage_task_id')=? AND json_extract(payload,'$.conversation')=?",
-                            (ACTION + '%', task_id, entry['conversation']))):
-                        if old_key == ACTION + key:
-                            continue
-                        old = json.loads(payload)
-                        old.update(resolved=True, migrated_to=key)
-                        _write(tasks, old_key, old)
-                tasks._update(task_id, row['revision'], 'held', {
-                    **row['data'], 'triage_application_finished': True, 'legacy_questions_escalated': True,
-                    'reason': 'Legacy triage questions migrated to owner escalations'})
-        except Exception as exc:
-            _error(ledger, exc)
-    for key, payload in list(tasks.db.execute(
-            'SELECT key,payload FROM pipeline_state WHERE key LIKE ?', (ACTION + '%',))):
-        try:
-            decision = json.loads(payload)
-            if decision.get('action') != 'ask_owner' or decision.get('resolved'):
-                continue
-            reason = 'Legacy triage owner question requires owner review'
-            at = datetime.fromtimestamp(decision.get('inbound_at', now.timestamp()), timezone.utc).isoformat()
-            frozen = {**decision, 'message_id': decision.get('message_id', ''), 'received_at': at}
-            decision.update(action='escalate', reason=reason,
-                            owner_escalation=_owner_escalation(frozen, key[len(ACTION):], reason, now))
-            with tasks.tx(): _write(tasks, key, decision)
-        except Exception as exc:
-            _error(ledger, exc)
-    state['triage_schema'] = 2
 
 
 def _open_owner_conversations(tasks):
@@ -928,7 +871,6 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
             _write(tasks, KEY, state)
             ledger.save()
         return counts(tasks)
-    _migrate_legacy(ledger, state, now)
     failures_complete = _failed_triages(ledger, config, now)
     state.setdefault('counts', {})['stale'] = False
     failed = set()
@@ -947,13 +889,14 @@ def reconcile(ledger, config, root, *, revision=None, now=None, sent=()):
     day = now.astimezone(timezone.utc).date().isoformat()
     scheduled = tasks.db.execute("""
         SELECT 1 FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
-          AND (json_extract(request,'$.inputs.triage_day')=? OR id=?) LIMIT 1
-    """, (day, 'research-' + digest({'kind_tag': 'triage', 'day': day})[:32])).fetchone()
+          AND json_extract(request,'$.inputs.triage_day')=? LIMIT 1
+    """, (day,)).fetchone()
     active = tasks.db.execute("""
         SELECT 1 FROM tasks WHERE kind='research' AND json_extract(request,'$.inputs.kind_tag')='triage'
           AND state IN ('queued','provisioning','admitting','running','admission-unknown','provision-unknown',
                         'credit-wait','bounced','awaiting-review','approved')
           AND json_extract(data,'$.triage_applied') IS NULL
+          AND coalesce(json_extract(data,'$.triage_application_finished'),0)=0
           AND (state!='bounced' OR
                coalesce(json_extract(request,'$.inputs.review_revisions'),0)+1<=?) LIMIT 1
     """,

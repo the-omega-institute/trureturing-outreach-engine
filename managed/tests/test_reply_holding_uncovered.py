@@ -13,7 +13,7 @@ FAIL = 'managed.thread_staging.build_inbound_request'
 
 class UncoveredTests(BoundedHoldTests):
 
-    def test_n6_uncovered_escalation_identifies_sender_and_date(self):
+    def test_uncovered_escalation_identifies_sender_and_date(self):
         message = incoming('u', 'conv-u', age=30)
         self.observe([message])
         with patch(FAIL, side_effect=ValueError('synthetic permanent')):

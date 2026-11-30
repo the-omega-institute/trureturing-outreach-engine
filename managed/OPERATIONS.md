@@ -82,15 +82,17 @@ owner-controlled conversations and owner placeholder drafts are excluded.
 example config. Enable it explicitly with `"triage": {"enabled": true}` in the
 private data branch's `config.json`. At or after `triage.hour_utc` (default 01:00
 UTC), a nonempty pool stages one research request tagged `kind_tag=triage` using
-reply-lane capacity. The tasks table, including the stable legacy daily task ID,
+reply-lane capacity. The tasks table's `triage_day` field
 is the authority for whether that date was scheduled; clearing holding state
 cannot recreate a daily request with different inputs. `triage.max_items`
 (default 15) selects oldest entries from at most `holding_pool.max_entries`
 (default 500). An outstanding triage prevents overlapping daily tasks.
 Disabled triage skips the holding-pool scan and Sent-watermark writes entirely.
 Global pause and disabled automation do the same. Existing escalations remain
-visible and cannot clear while disabled. After re-enabling, a newer Sent observed
-by intake, Sent recording or existing reply evidence clears the escalation.
+visible and cannot clear while disabled. Sent observations made while disabled
+are dropped. After re-enabling, an escalation clears only when a strictly newer
+Sent appears again in intake, Sent recording or existing reply evidence, or its
+restaged child reaches a closed state with no later inbound to handle.
 
 The immutable triage request references complete source conversations, prior
 results, mailbox histories and source inputs in one private Release asset per
@@ -118,23 +120,29 @@ artifacts, its own existing reply context and the source task’s carried user a
 Only the restaged reply uses the existing needs-decision, awaiting-user, decide
 and answer-continuation workflow. An open question in any reply task, including
 a decision-recorded task, protects that whole conversation from daily triage.
-A restaged reply that is held or fails creates one operator escalation, even
-when thread hydration never completed. Reconciliation follows its original
+A restaged reply that is held or fails after recovery creates one escalation in
+the owner's todo, even when thread hydration never completed. Reconciliation follows its original
 continuation handle using the inbound identity, timestamp and observation saved
 with the restage decision; it never restages that message again. Two consecutive
 failed triage judgments or applications escalate the entry, including terminal
-agent holds, failures and exhausted review revisions. Each failed triage counts
-once; retries within its bounded application budget share one failure count.
-This releases the daily slot and lets entries beyond `max_items` progress. An explicit `escalate` action creates the same todo with
+agent holds, failures and exhausted review revisions. Recovery statuses
+`retry-scheduled`, `retrying` and `lookup-pending` defer failure counting and
+child escalation. Each triage failure counts once under `triage_failure_counted`;
+retries within its bounded application budget share one failure count. Only the
+application phase sets `triage_application_finished`, so a revived triage can
+receive its PASS, apply its actions and release the daily slot.
+Terminal failures also release the daily slot and let entries beyond `max_items`
+progress. An explicit `escalate` action creates the same todo with
 its reason, sender, incoming date, conversation and message identity in the
 owner todo section `搁置来信需要你处理`, with age computed from the inbound
 time whenever the view is rendered. Escalations persist across new inbound and
-source changes; only a strictly newer Sent in that conversation clears them.
+source changes, updating the todo's Message-ID and incoming date to the latest
+inbound. A strictly newer Sent in that conversation clears them. An escalation
+from a restaged child also clears when that child closes, provided no later
+inbound remains on the todo.
 There is no local owner-resolution API. `escalations_staged` counts escalation
 decisions, including restaged children that subsequently need owner attention;
 it does not count successful restages.
-Legacy triage questions migrate once to owner escalations, retaining their
-original immutable requests, results and decision evidence for owner review.
 
 This optional phase has a dedicated 10-second cooperative slice. It preserves
 prior inventory counters on incomplete work and reports `phase_incomplete=1`;

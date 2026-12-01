@@ -3,6 +3,7 @@ pub mod builders;
 pub mod creation_recovery;
 pub mod delivery;
 pub mod delivery_outcome;
+pub mod deposition_inventory;
 mod digest;
 pub mod envelopes;
 mod exceptions;

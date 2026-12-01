@@ -413,16 +413,96 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()['discovery']['pages'], 3)
         self.assertNotIn('discovery_empty_at', self.receipt())
 
-    def test_duplicate_drift_in_narrowed_inventory_is_retryable(self):
+    def test_duplicate_matching_rows_in_narrowed_inventory_adopt_one_draft(self):
         self.stage()
         row = self.zenodo.record(2, w.zenodo_metadata(self.target['metadata']))
         self.query_index(target_rows=[row, {**row, 'id': '2'}])
+        self.run_discovery()
+        entry = self.receipt()
+        self.assertEqual(entry['phase'], 'published')
+        self.assertEqual(entry['record_id'], 2)
+        self.assertEqual(entry['discovery']['draft_candidates'], 1)
+        self.assertEqual(entry['discovery']['duplicate_rows'], 1)
+        self.assertNotIn('discovery_empty_at', entry)
+        self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+
+    def test_overlapping_full_pages_complete_the_second_observation_and_consume_only_one_retry(self):
+        self.stage()
+        unrelated = [{'id': i, 'metadata': {}, 'submitted': True, 'state': 'done'}
+                     for i in range(1000, 1230)]
+        def overlapping(query):
+            page = int(query['page'][0])
+            return copy.deepcopy({1: unrelated[:100], 2: unrelated[99:199],
+                                  3: unrelated[198:]}.get(page, []))
+        self.query_index(fallback=overlapping)
+        first = '2026-02-01T00:00:00+00:00'
+        with patch.object(w, 'now', return_value=first), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['discovery_empty_at'], first)
+        self.assertEqual(self.receipt()['discovery']['pages'], 2)
+        # No full traversal before the second-observation clock matures.
+        self.zenodo.calls.clear()
+        with patch.object(w, 'now', return_value='2026-02-01T00:59:59+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertTrue(all('q' in q for q in self.listings()))
+        self.assertEqual(self.receipt()['discovery_empty_at'], first)
+        # Lose the sole replacement response. Its newly created record remains
+        # invisible in this synthetic index; the durable marker still fences it.
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        with patch.object(w, 'now', return_value='2026-02-01T01:00:00+00:00'), self.assertRaises(TimeoutError):
+            self.run_discovery()
+        entry = self.receipt()
+        self.assertEqual(entry['discovery']['pages'], 10)
+        self.assertEqual(entry['discovery']['skipped_submitted'], 230)
+        self.assertEqual(entry['discovery']['duplicate_rows'], 4)
+        self.assertEqual(entry['discovery']['draft_candidates'], 0)
+        self.assertEqual(entry['discovery']['published_candidates'], 0)
+        self.assertIn('creation_retry_attempted_at', entry)
+        with patch.object(w, 'now', return_value='2026-02-02T01:00:00+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['discovery']['reason'], 'retry_consumed')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_full_overlap_keeps_a_matching_tail_candidate_and_conflicts_still_fence_creation(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.zenodo = FakeZenodo()
+                self.stage(canary=False)
+                row = self.zenodo.record(1, w.zenodo_metadata(self.target['metadata']))
+                other = {'id': 900, 'metadata': {}, 'submitted': True}
+                def pages(query):
+                    if query['status'] == ['published']:
+                        return []
+                    return copy.deepcopy({1: [other], 2: [
+                        {**other, 'submitted': False} if conflict else other, row]
+                    }.get(int(query['page'][0]), []))
+                self.query_index(passed=None, fallback=pages)
+                if conflict:
+                    with self.assertRaises(RuntimeError):
+                        self.run_discovery()
+                    entry = self.receipt()
+                    self.assertEqual(entry['discovery']['reason'], 'duplicate_conflict')
+                    self.assertNotIn('discovery_empty_at', entry)
+                    self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+                else:
+                    self.run_discovery()
+                    self.assertEqual(self.receipt()['record_id'], 1)
+                    self.assertEqual(self.receipt()['phase'], 'published')
+                self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+
+    def test_duplicate_that_changes_into_a_matching_identity_remains_a_candidate_and_blocks_creation(self):
+        self.stage(canary=False)
+        unrelated = {'id': 700, 'metadata': {}, 'submitted': False}
+        matching = {**unrelated, 'metadata': w.zenodo_metadata(self.target['metadata'])}
+        self.query_index(passed=None, fallback=lambda query: copy.deepcopy(
+            {1: [unrelated], 2: [matching]}.get(int(query['page'][0]), [])))
         with self.assertRaises(RuntimeError):
             self.run_discovery()
         entry = self.receipt()
-        self.assertEqual(entry['discovery']['reason'], 'duplicate')
-        self.assertTrue(entry['discovery_pending'])
+        self.assertEqual(entry['discovery']['reason'], 'duplicate_conflict')
+        self.assertEqual(entry['discovery']['draft_candidates'], 1)
         self.assertNotIn('discovery_empty_at', entry)
+        self.assertNotIn('creation_retry_attempted_at', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     def test_narrowed_empty_inventories_keep_both_clocks_and_single_retry_fence(self):

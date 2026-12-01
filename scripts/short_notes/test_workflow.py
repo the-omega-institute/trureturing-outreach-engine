@@ -472,7 +472,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_inventory_failures_record_partial_counts_and_retry_without_empty_witness(self):
         package, folder = self.package()
-        for failure in ('page_cap', 'duplicate', 'read_error', 'malformed'):
+        for failure in ('page_cap', 'duplicate_conflict', 'read_error', 'malformed'):
             with self.subTest(failure=failure):
                 self.zenodo = FakeZenodo()
                 state = self.fence(package)
@@ -488,7 +488,7 @@ class WorkflowTests(unittest.TestCase):
                     if failure == 'malformed':
                         return [{**row, 'submitted': None}]
                     return ([{**row, 'id': page, 'metadata': w.zenodo_metadata(metadata(2))}]
-                            if failure == 'page_cap' else [row])
+                            if failure == 'page_cap' else [{**row, 'state': 'changed'}])
                 self.zenodo.request = broken
                 with patch.object(w, 'MAX_DISCOVERY_PAGES', 2), self.assertRaises(RuntimeError) as raised:
                     w.publish(package, folder, state, self.save, self.zenodo, discover=True)
@@ -505,7 +505,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn('Synthetic private detail', str(raised.exception))
                 self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
-    def test_duplicate_skipped_rows_still_fence_creation(self):
+    def test_endlessly_repeated_skipped_rows_still_hit_the_page_cap(self):
         package, folder = self.package()
         state = self.fence(package)
         row = {'id': 1, 'metadata': {}, 'submitted': True}
@@ -516,7 +516,9 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         entry = self.saved['versions']['1']
-        self.assertEqual(entry['discovery']['reason'], 'duplicate')
+        self.assertEqual(entry['discovery']['reason'], 'page_cap')
+        self.assertEqual(entry['discovery']['duplicate_rows'], w.MAX_DISCOVERY_PAGES - 1)
+        self.assertEqual(entry['discovery']['skipped_submitted'], 1)
         self.assertTrue(entry['discovery_pending'])
         self.assertNotIn('creation_retry_attempted_at', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))

@@ -4,6 +4,7 @@ use crate::{Value, gates::instant_micros};
 const RETRYABLE: &[&str] = &[
     "page_cap",
     "duplicate",
+    "duplicate_conflict",
     "read_error",
     "malformed",
     "empty",
@@ -73,7 +74,22 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         && discovery["published_candidates"].as_u64() == Some(0)
         && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
         && entry.get("creation_retry_attempted_at").is_none();
-    if attempts >= 6 && reason != Some("newversion_waiting_inventory") && !waiting_on_clock {
+    // Legacy overlap failures predate page deduplication. Re-admit only an
+    // empty-candidate read, under the same grace clocks, so an exhausted old
+    // budget cannot strand it. This supplies no empty observation or POST
+    // authority. A fresh conflict has its own reason and ordinary read budget.
+    let repaired_overlap = reason == Some("duplicate")
+        && pending
+        && entry["discovery_pending"] == true
+        && discovery["draft_candidates"].as_u64() == Some(0)
+        && discovery["published_candidates"].as_u64() == Some(0)
+        && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
+        && entry.get("creation_retry_attempted_at").is_none();
+    if attempts >= 6
+        && reason != Some("newversion_waiting_inventory")
+        && !waiting_on_clock
+        && !repaired_overlap
+    {
         return false;
     }
     if attempts > 0 {
@@ -84,9 +100,13 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
             return false;
         }
         if !waiting_on_clock {
-            let backoff = delay
-                .saturating_mul(1u64 << (attempts - 1).min(32))
-                .min(86400);
+            let backoff = if repaired_overlap {
+                delay
+            } else {
+                delay
+                    .saturating_mul(1u64 << (attempts - 1).min(32))
+                    .min(86400)
+            };
             if i128::from(now) - i128::from(last) < i128::from(backoff) * 1_000_000 {
                 return false;
             }
@@ -188,5 +208,52 @@ mod tests {
             Some(3600),
             &Value::from("2026-12-02T00:00:00Z")
         ));
+    }
+
+    #[test]
+    fn legacy_overlap_budget_resumes_reads_after_the_same_grace_clocks() {
+        let mut state = waiting();
+        state["discovery"]["reason"] = "duplicate".into();
+        state
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("discovery_empty_at");
+        assert!(!due(&state, Some(3600), &"2026-11-30T22:14:59Z".into()));
+        assert!(due(&state, Some(3600), &"2026-11-30T22:15:00Z".into()));
+        for key in ["requested_at", "discovery_empty_at"] {
+            let mut recent = state.clone();
+            recent[key] = "2026-11-30T22:00:00Z".into();
+            assert!(!due(&recent, Some(3600), &"2026-11-30T22:59:59Z".into()));
+            assert!(due(&recent, Some(3600), &"2026-11-30T23:00:00Z".into()));
+        }
+        for (key, value) in [
+            ("reason", "duplicate_conflict".into()),
+            ("reason", "read_error".into()),
+            ("draft_candidates", 1.into()),
+            ("published_candidates", 1.into()),
+            ("pages", 1.into()),
+        ] {
+            let mut unsafe_state = state.clone();
+            unsafe_state["discovery"][key] = value;
+            assert!(!due(
+                &unsafe_state,
+                Some(3600),
+                &"2026-12-02T00:00:00Z".into()
+            ));
+        }
+        for (key, value) in [
+            ("record_id", 123.into()),
+            ("creation_retry_attempted_at", "2026-11-29T00:00:00Z".into()),
+            ("discovery_pending", false.into()),
+            ("discovery_empty_at", "invalid".into()),
+        ] {
+            let mut unsafe_state = state.clone();
+            unsafe_state[key] = value;
+            assert!(!due(
+                &unsafe_state,
+                Some(3600),
+                &"2026-12-02T00:00:00Z".into()
+            ));
+        }
     }
 }

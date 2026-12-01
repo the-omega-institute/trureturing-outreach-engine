@@ -285,9 +285,12 @@ reaching the budget is incomplete. Within each traversal, the Rust page reducer
 counts repeated IDs once when their metadata, submitted flag and record state
 agree, including numeric/string representations of the same ID. Such overlapping
 rows increment `duplicate_rows` and do not increment skip or candidate counts
-again. Changed metadata or state for an ID records `duplicate_conflict`;
-malformed rows and read errors also keep discovery incomplete and retryable. Candidates
-must carry the exact `trureturing-note:<id>` keyword and match the exact metadata
+again. Changed metadata or state for an ID records `duplicate_conflict` only if
+either row passes the adapter's full note-identity check. Changes unrelated to
+this identity increment `changed_unrelated_rows` and traversal continues; they
+do not count the same ID again as a skip or candidate. Malformed rows and read
+errors also keep discovery incomplete and retryable. Candidates must carry the
+exact `trureturing-note:<id>` keyword and match the exact metadata
 revision, normalized title and ordered creator names. Exactly one matching draft
 is saved as `record_id` with `phase=uploading`, then follows the existing upload, metadata,
 file inventory, checksum and publication checks. Existing published revisions
@@ -345,14 +348,15 @@ publication was seen and the listing stayed incomplete) has no attempt limit:
 it is retried at most once a day with no end until the listings reconcile or an
 operator dispatches `recover_record`. Identity, verification and ambiguity
 conflicts stay terminal.
-Legacy `duplicate` receipts with `discovery_pending=true`, zero candidates,
-at least two pages, no record ID and no replacement-create marker can resume
+Legacy `duplicate` and `duplicate_conflict` receipts with `discovery_pending=true`,
+zero candidates, at least two pages, no record ID and no replacement-create marker can resume
 even after six attempts. They wait one threshold after the last discovery as
 well as the creation and any retained empty-observation clocks. Re-admission
 only permits reading: without an earlier empty observation, the corrected
-traversal must first save one and wait another threshold. A new
-`duplicate_conflict` retains the ordinary retry budget. Successful empty/too-young
-observations also remain eligible beyond old read budgets once their clocks mature.
+traversal must first save one and wait another threshold. Identity-matching
+conflicts remain incomplete and cannot supply an empty observation. Successful
+empty/too-young observations also remain eligible beyond old read budgets once
+their clocks mature.
 Discovery page and skip counts describe the selected inventory; validation probe
 reads are not added to those counters unless a probe is reused as the target's
 published listing. Public drain output stays count-only; it

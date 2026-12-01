@@ -74,11 +74,11 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         && discovery["published_candidates"].as_u64() == Some(0)
         && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
         && entry.get("creation_retry_attempted_at").is_none();
-    // Legacy overlap failures predate page deduplication. Re-admit only an
-    // empty-candidate read, under the same grace clocks, so an exhausted old
-    // budget cannot strand it. This supplies no empty observation or POST
-    // authority. A fresh conflict has its own reason and ordinary read budget.
-    let repaired_overlap = reason == Some("duplicate")
+    // Legacy overlap failures predate identity-aware page deduplication.
+    // Re-admit only an empty-candidate read, under the same grace clocks, so an
+    // exhausted old budget cannot strand it. This supplies no empty observation or POST
+    // authority. Identity-matching conflicts still fence the reconciler.
+    let repaired_overlap = matches!(reason, Some("duplicate" | "duplicate_conflict"))
         && pending
         && entry["discovery_pending"] == true
         && discovery["draft_candidates"].as_u64() == Some(0)
@@ -212,14 +212,35 @@ mod tests {
 
     #[test]
     fn legacy_overlap_budget_resumes_reads_after_the_same_grace_clocks() {
+        for reason in ["duplicate", "duplicate_conflict"] {
+            assert_repaired_overlap_clocks(reason);
+        }
+    }
+
+    fn assert_repaired_overlap_clocks(reason: &str) {
         let mut state = waiting();
-        state["discovery"]["reason"] = "duplicate".into();
+        state["discovery"]["reason"] = reason.into();
+        state["discovery_attempts"] = 13.into();
         state
             .as_object_mut()
             .unwrap()
             .shift_remove("discovery_empty_at");
         assert!(!due(&state, Some(3600), &"2026-11-30T22:14:59Z".into()));
         assert!(due(&state, Some(3600), &"2026-11-30T22:15:00Z".into()));
+        let original = state.clone();
+        assert!(due(&state, Some(1800), &"2026-11-30T21:45:00Z".into()));
+        assert_eq!(
+            state, original,
+            "read admission must not change the receipt"
+        );
+        let mut interrupted = state.clone();
+        interrupted["discovery"]["reason"] = "running".into();
+        interrupted["discovery"]["previous_reason"] = reason.into();
+        assert!(due(
+            &interrupted,
+            Some(3600),
+            &"2026-11-30T22:15:00Z".into()
+        ));
         for key in ["requested_at", "discovery_empty_at"] {
             let mut recent = state.clone();
             recent[key] = "2026-11-30T22:00:00Z".into();
@@ -227,8 +248,9 @@ mod tests {
             assert!(due(&recent, Some(3600), &"2026-11-30T23:00:00Z".into()));
         }
         for (key, value) in [
-            ("reason", "duplicate_conflict".into()),
             ("reason", "read_error".into()),
+            ("reason", "identity_mismatch".into()),
+            ("reason", "ambiguous".into()),
             ("draft_candidates", 1.into()),
             ("published_candidates", 1.into()),
             ("pages", 1.into()),
@@ -246,6 +268,8 @@ mod tests {
             ("creation_retry_attempted_at", "2026-11-29T00:00:00Z".into()),
             ("discovery_pending", false.into()),
             ("discovery_empty_at", "invalid".into()),
+            ("discovery_attempted_at", "invalid".into()),
+            ("discovery_attempted_at", "2027-01-01T00:00:00Z".into()),
         ] {
             let mut unsafe_state = state.clone();
             unsafe_state[key] = value;

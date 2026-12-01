@@ -527,20 +527,28 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
             diagnostic['reason'] = 'read_error'
             return records, diagnostic
         try:
+            # Identity belongs to this adapter. Rust retains the result with
+            # each fingerprint so either version can fence a changed ID.
+            identity_matches = [
+                isinstance(row, dict) and isinstance(row.get('metadata'), dict)
+                and remote_note_identity(row['metadata'], note)
+                for row in rows] if isinstance(rows, list) else []
             reduced = subprocess.run(
                 [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
-                input=json.dumps({'schema': 'outreach.deposition-page.v1', 'rows': rows, 'seen': seen}),
+                input=json.dumps({'schema': 'outreach.deposition-page.v1', 'rows': rows, 'seen': seen,
+                                  'identity_matches': identity_matches}),
                 text=True, capture_output=True, timeout=30, check=True)
             reduced = json.loads(reduced.stdout)
             seen = reduced['seen']
         except Exception:
             diagnostic['reason'] = 'read_error'
             return records, diagnostic
-        if reduced['duplicate_rows']:
-            diagnostic['duplicate_rows'] = diagnostic.get('duplicate_rows', 0) + reduced['duplicate_rows']
+        for counter in ('duplicate_rows', 'changed_unrelated_rows'):
+            if reduced[counter]:
+                diagnostic[counter] = diagnostic.get(counter, 0) + reduced[counter]
         for index in reduced['indices']:
             row = rows[index]
-            matches = remote_note_identity(row['metadata'], note)
+            matches = identity_matches[index]
             # Search status can disagree with submitted, including publications
             # with pending edits. Retain matching identities for reconciliation
             # by actual status; only unrelated opposite-status rows are skipped.
@@ -693,8 +701,9 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         if count_pages:
             counts['pages'] += diagnostic['pages']
             counts['skipped_submitted'] += diagnostic['skipped_submitted']
-            if diagnostic.get('duplicate_rows'):
-                counts['duplicate_rows'] = counts.get('duplicate_rows', 0) + diagnostic['duplicate_rows']
+            for counter in ('duplicate_rows', 'changed_unrelated_rows'):
+                if diagnostic.get(counter):
+                    counts[counter] = counts.get(counter, 0) + diagnostic[counter]
         if count_pages and diagnostic['skipped_identity']:
             counts['skipped_identity'] = counts.get('skipped_identity', 0) + diagnostic['skipped_identity']
         for row in rows:

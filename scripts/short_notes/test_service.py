@@ -1089,6 +1089,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
     def test_exhausted_legacy_duplicate_reads_resume_without_granting_creation_authority(self):
+        self.check_exhausted_overlap_reads_resume('duplicate')
+
+    def test_exhausted_duplicate_conflict_reads_resume_without_granting_creation_authority(self):
+        self.check_exhausted_overlap_reads_resume('duplicate_conflict')
+
+    def check_exhausted_overlap_reads_resume(self, reason):
         self.catalog = catalog('alpha')
         self.enqueue()
         self.zenodo.fail_after = ('POST', '/deposit/depositions')
@@ -1096,10 +1102,10 @@ class ServiceTests(unittest.TestCase):
         self.age_creation(7200)
         state = self.state()
         entry = state['versions']['1']
-        entry.update(phase='needs_attention', discovery_pending=True, discovery_attempts=9,
+        entry.update(phase='needs_attention', discovery_pending=True, discovery_attempts=13,
                      discovery_attempted_at=datetime.now(timezone.utc).isoformat(),
-                     discovery={'reason': 'duplicate', 'draft_candidates': 0,
-                                'published_candidates': 0, 'pages': 4})
+                     discovery={'reason': reason, 'draft_candidates': 0,
+                                'published_candidates': 0, 'pages': 26})
         self.gh.save_state(w.tag_for('alpha'), state)
         calls = list(self.zenodo.calls)
         self.assertEqual(self.ci()[1]['processed'], 0)
@@ -1114,6 +1120,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
     def test_exhausted_legacy_duplicate_needs_two_new_empty_observations_before_one_retry(self):
+        self.check_exhausted_overlap_needs_two_empty_observations('duplicate')
+
+    def test_exhausted_duplicate_conflict_needs_two_new_empty_observations_before_one_retry(self):
+        self.check_exhausted_overlap_needs_two_empty_observations('duplicate_conflict')
+
+    def check_exhausted_overlap_needs_two_empty_observations(self, reason):
         self.catalog = catalog('alpha')
         self.enqueue()
         original = self.zenodo.request
@@ -1127,10 +1139,10 @@ class ServiceTests(unittest.TestCase):
         self.age_creation(7200)
         state = self.state()
         state['versions']['1'].update(
-            phase='needs_attention', discovery_pending=True, discovery_attempts=9,
+            phase='needs_attention', discovery_pending=True, discovery_attempts=13,
             discovery_attempted_at=(datetime.now(timezone.utc) - timedelta(seconds=3601)).isoformat(),
-            discovery={'reason': 'duplicate', 'draft_candidates': 0,
-                       'published_candidates': 0, 'pages': 4})
+            discovery={'reason': reason, 'draft_candidates': 0,
+                       'published_candidates': 0, 'pages': 26})
         self.gh.save_state(w.tag_for('alpha'), state)
         self.assertEqual(self.ci()[1]['processed'], 0)
         entry = self.state()['versions']['1']

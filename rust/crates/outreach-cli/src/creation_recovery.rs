@@ -12,8 +12,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let request = CanonValue::parse(&raw)?.into_value();
     if request["schema"] == "outreach.deposition-page.v1" {
-        let response =
-            outreach_core::deposition_inventory::page(&request["rows"], &request["seen"])?;
+        let response = outreach_core::deposition_inventory::page(
+            &request["rows"],
+            &request["seen"],
+            &request["identity_matches"],
+        )?;
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

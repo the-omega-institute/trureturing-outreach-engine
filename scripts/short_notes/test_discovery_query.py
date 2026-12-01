@@ -463,9 +463,9 @@ class DiscoveryQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()['discovery']['reason'], 'retry_consumed')
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
-    def test_full_overlap_keeps_a_matching_tail_candidate_and_conflicts_still_fence_creation(self):
-        for conflict in (False, True):
-            with self.subTest(conflict=conflict):
+    def test_full_overlap_keeps_a_matching_tail_candidate_after_unrelated_changes(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
                 self.zenodo = FakeZenodo()
                 self.stage(canary=False)
                 row = self.zenodo.record(1, w.zenodo_metadata(self.target['metadata']))
@@ -474,36 +474,88 @@ class DiscoveryQueryTests(unittest.TestCase):
                     if query['status'] == ['published']:
                         return []
                     return copy.deepcopy({1: [other], 2: [
-                        {**other, 'submitted': False} if conflict else other, row]
+                        {**other, 'submitted': False} if changed else other, row]
                     }.get(int(query['page'][0]), []))
                 self.query_index(passed=None, fallback=pages)
-                if conflict:
-                    with self.assertRaises(RuntimeError):
-                        self.run_discovery()
-                    entry = self.receipt()
-                    self.assertEqual(entry['discovery']['reason'], 'duplicate_conflict')
-                    self.assertNotIn('discovery_empty_at', entry)
-                    self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
-                else:
-                    self.run_discovery()
-                    self.assertEqual(self.receipt()['record_id'], 1)
-                    self.assertEqual(self.receipt()['phase'], 'published')
+                self.run_discovery()
+                self.assertEqual(self.receipt()['record_id'], 1)
+                self.assertEqual(self.receipt()['phase'], 'published')
+                self.assertEqual(self.receipt()['discovery'].get('changed_unrelated_rows', 0), int(changed))
                 self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
 
-    def test_duplicate_that_changes_into_a_matching_identity_remains_a_candidate_and_blocks_creation(self):
+    def test_changed_rows_matching_in_either_or_both_versions_fence_creation(self):
+        for identity in ('first', 'second', 'both'):
+            with self.subTest(identity=identity):
+                self.zenodo = FakeZenodo()
+                self.stage(canary=False)
+                unrelated = {'id': 700, 'metadata': {}, 'submitted': False}
+                matching = {**unrelated, 'metadata': w.zenodo_metadata(self.target['metadata'])}
+                first = unrelated if identity == 'second' else matching
+                second = unrelated if identity == 'first' else matching
+                second = {**second, 'state': 'changed'}
+                self.query_index(passed=None, fallback=lambda query: copy.deepcopy(
+                    {1: [first], 2: [second]}.get(int(query['page'][0]), [])))
+                state = w.release_state(self.gh.release(w.tag_for(self.target['metadata']['id'])),
+                                        self.target['metadata']['id'])
+                state['versions']['1']['discovery_empty_at'] = '2026-01-01T00:00:00+00:00'
+                self.gh.save_state(w.tag_for(self.target['metadata']['id']), state)
+                with self.assertRaises(RuntimeError):
+                    self.run_discovery()
+                entry = self.receipt()
+                self.assertEqual(entry['discovery']['reason'], 'duplicate_conflict')
+                self.assertEqual(entry['discovery']['draft_candidates'], 1)
+                self.assertEqual(entry['discovery']['pages'], 2)
+                self.assertNotIn('changed_unrelated_rows', entry['discovery'])
+                self.assertNotIn('discovery_empty_at', entry)
+                self.assertNotIn('creation_retry_attempted_at', entry)
+                self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    def test_unrelated_metadata_and_state_changes_complete_full_and_narrowed_inventories(self):
+        note = metadata()
+        unrelated = {'id': 700, 'metadata': w.zenodo_metadata(metadata(2)),
+                     'submitted': True, 'state': 'done'}
+        for q in (None, 'keywords:"trureturing-note:example"'):
+            for change in ({'metadata': {}}, {'submitted': False}, {'state': 'inprogress'}):
+                with self.subTest(q=q, change=change):
+                    def pages(method, path, data=None):
+                        self.assertEqual(method, 'GET')
+                        page = int(parse_qs(urlsplit(path).query)['page'][0])
+                        return copy.deepcopy({1: [unrelated], 2: [{**unrelated, **change}]}.get(page, []))
+                    self.zenodo.request = pages
+                    rows, diagnostic = w.deposition_inventory(self.zenodo, 'draft', 3, note, q=q)
+                    self.assertIsNone(diagnostic['reason'])
+                    self.assertEqual(diagnostic['pages'], 3)
+                    self.assertEqual(diagnostic['changed_unrelated_rows'], 1)
+                    self.assertEqual(diagnostic['skipped_submitted'], 1)
+                    self.assertEqual(diagnostic['skipped_identity'], 0)
+                    self.assertFalse(any(w.remote_note_identity(row['metadata'], note) for row in rows))
+
+    def test_unrelated_churn_preserves_two_empty_observations_and_the_single_retry_fence(self):
         self.stage(canary=False)
-        unrelated = {'id': 700, 'metadata': {}, 'submitted': False}
-        matching = {**unrelated, 'metadata': w.zenodo_metadata(self.target['metadata'])}
-        self.query_index(passed=None, fallback=lambda query: copy.deepcopy(
-            {1: [unrelated], 2: [matching]}.get(int(query['page'][0]), [])))
-        with self.assertRaises(RuntimeError):
+        unrelated = {'id': 700, 'metadata': {}, 'submitted': True, 'state': 'done'}
+        self.query_index(passed=None, fallback=lambda query: copy.deepcopy({
+            1: [unrelated],
+            2: [{**unrelated, 'submitted': False, 'metadata': {'title': 'Other example'}}],
+        }.get(int(query['page'][0]), [])))
+        first = '2026-02-01T00:00:00+00:00'
+        for stamp, reason in ((first, 'empty'), ('2026-02-01T00:59:59+00:00', 'too_young')):
+            with patch.object(w, 'now', return_value=stamp), self.assertRaises(RuntimeError):
+                self.run_discovery()
+            entry = self.receipt()
+            self.assertEqual(entry['discovery']['reason'], reason)
+            self.assertEqual(entry['discovery']['changed_unrelated_rows'], 2)
+            self.assertEqual(entry['discovery']['pages'], 6)
+            self.assertEqual(entry['discovery_empty_at'], first)
+            self.assertNotIn('creation_retry_attempted_at', entry)
+            self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        with patch.object(w, 'now', return_value='2026-02-01T01:00:00+00:00'), self.assertRaises(TimeoutError):
             self.run_discovery()
-        entry = self.receipt()
-        self.assertEqual(entry['discovery']['reason'], 'duplicate_conflict')
-        self.assertEqual(entry['discovery']['draft_candidates'], 1)
-        self.assertNotIn('discovery_empty_at', entry)
-        self.assertNotIn('creation_retry_attempted_at', entry)
-        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+        self.assertIn('creation_retry_attempted_at', self.receipt())
+        with patch.object(w, 'now', return_value='2026-02-02T01:00:00+00:00'), self.assertRaises(RuntimeError):
+            self.run_discovery()
+        self.assertEqual(self.receipt()['discovery']['reason'], 'retry_consumed')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
     def test_narrowed_empty_inventories_keep_both_clocks_and_single_retry_fence(self):
         self.stage()

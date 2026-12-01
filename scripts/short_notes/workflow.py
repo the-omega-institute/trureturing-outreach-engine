@@ -44,7 +44,7 @@ DISCOVERY_QUERY_FORMS = ('keywords:"{}"', 'metadata.keywords:"{}"',
                          'metadata.subjects.subject:"{}"', '"{}"')
 MAX_DISCOVERY_ATTEMPTS = 6
 MAX_DISCOVERY_BACKOFF_SECONDS = 24 * 3600
-RETRYABLE_DISCOVERY_REASONS = {'page_cap', 'duplicate', 'read_error', 'malformed',
+RETRYABLE_DISCOVERY_REASONS = {'page_cap', 'duplicate', 'duplicate_conflict', 'read_error', 'malformed',
                              'empty', 'too_young', 'retry_consumed',
                              'newversion_waiting_inventory'}
 MIN_CREATION_RECOVERY_SECONDS = 1800
@@ -510,7 +510,7 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
     A complete traversal is an observation of the search index, not proof that
     an unindexed deposit does not exist. A page cap never establishes absence.
     """
-    records, seen = [], set()
+    records, seen = [], {}
     diagnostic = {'pages': 0, 'skipped_submitted': 0, 'skipped_identity': 0, 'reason': None}
     for page in range(1, page_budget + 1):
         parameters = {'size': DEPOSITION_PAGE_SIZE, 'page': page,
@@ -526,20 +526,20 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
         except Exception:
             diagnostic['reason'] = 'read_error'
             return records, diagnostic
-        if not isinstance(rows, list) or len(rows) > DEPOSITION_PAGE_SIZE:
-            diagnostic['reason'] = 'malformed'
+        try:
+            reduced = subprocess.run(
+                [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+                input=json.dumps({'schema': 'outreach.deposition-page.v1', 'rows': rows, 'seen': seen}),
+                text=True, capture_output=True, timeout=30, check=True)
+            reduced = json.loads(reduced.stdout)
+            seen = reduced['seen']
+        except Exception:
+            diagnostic['reason'] = 'read_error'
             return records, diagnostic
-        for row in rows:
-            if (not isinstance(row, dict) or not re.fullmatch(r'[1-9][0-9]*', str(row.get('id', '')))
-                    or not isinstance(row.get('metadata'), dict)
-                    or type(row.get('submitted')) is not bool):
-                diagnostic['reason'] = 'malformed'
-                return records, diagnostic
-            identity = str(row['id'])
-            if identity in seen:
-                diagnostic['reason'] = 'duplicate'
-                return records, diagnostic
-            seen.add(identity)
+        if reduced['duplicate_rows']:
+            diagnostic['duplicate_rows'] = diagnostic.get('duplicate_rows', 0) + reduced['duplicate_rows']
+        for index in reduced['indices']:
+            row = rows[index]
             matches = remote_note_identity(row['metadata'], note)
             # Search status can disagree with submitted, including publications
             # with pending edits. Retain matching identities for reconciliation
@@ -551,6 +551,9 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
             # Keep all rows available for the full-listing canary check;
             # observe() admits only complete target identities as candidates.
             records.append(row)
+        if reduced['reason']:
+            diagnostic['reason'] = reduced['reason']
+            return records, diagnostic
         if not rows:
             return records, diagnostic
     diagnostic['reason'] = 'page_cap'
@@ -690,6 +693,8 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         if count_pages:
             counts['pages'] += diagnostic['pages']
             counts['skipped_submitted'] += diagnostic['skipped_submitted']
+            if diagnostic.get('duplicate_rows'):
+                counts['duplicate_rows'] = counts.get('duplicate_rows', 0) + diagnostic['duplicate_rows']
         if count_pages and diagnostic['skipped_identity']:
             counts['skipped_identity'] = counts.get('skipped_identity', 0) + diagnostic['skipped_identity']
         for row in rows:
@@ -714,7 +719,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             waiting_for_inventory = (prior is not None and direct_draft is not None
                                       and not candidates['published']
                                       and diagnostic['reason'] in {
-                                          'page_cap', 'duplicate', 'read_error', 'malformed'})
+                                          'page_cap', 'duplicate', 'duplicate_conflict', 'read_error', 'malformed'})
             attention('newversion_waiting_inventory' if waiting_for_inventory else diagnostic['reason'])
         return rows
 

@@ -964,7 +964,7 @@ class ServiceTests(unittest.TestCase):
         self.gh.save_state(w.tag_for('alpha'), state)
 
     def test_incomplete_discovery_is_pending_and_next_due_drain_adopts(self):
-        for reason in ('page_cap', 'duplicate', 'read_error', 'malformed'):
+        for reason in ('page_cap', 'duplicate_conflict', 'read_error', 'malformed'):
             with self.subTest(reason=reason):
                 self.gh, self.pages, self.zenodo = FakeGitHub(), FakeGitHub(), FakeZenodo()
                 self.catalog = catalog('alpha')
@@ -985,8 +985,9 @@ class ServiceTests(unittest.TestCase):
                             raise TimeoutError('Synthetic private read failure')
                         if reason == 'malformed':
                             return [{'id': 1, 'metadata': {}, 'submitted': None}]
-                        if reason == 'duplicate':
-                            return [self.zenodo.records[1]] * 2
+                        if reason == 'duplicate_conflict':
+                            row = self.zenodo.records[1]
+                            return [row, {**row, 'state': 'changed'}]
                     return original(method, path, data)
                 self.zenodo.request = incomplete
                 with patch.object(w, 'MAX_DISCOVERY_PAGES', 1):
@@ -1084,6 +1085,69 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.ci()[1]['processed'], 1)
         self.assertEqual(self.state()['versions']['1']['phase'], 'published')
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+        self.ci()
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_exhausted_legacy_duplicate_reads_resume_without_granting_creation_authority(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        self.assertEqual(self.ci()[0], 1)
+        self.age_creation(7200)
+        state = self.state()
+        entry = state['versions']['1']
+        entry.update(phase='needs_attention', discovery_pending=True, discovery_attempts=9,
+                     discovery_attempted_at=datetime.now(timezone.utc).isoformat(),
+                     discovery={'reason': 'duplicate', 'draft_candidates': 0,
+                                'published_candidates': 0, 'pages': 4})
+        self.gh.save_state(w.tag_for('alpha'), state)
+        calls = list(self.zenodo.calls)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        self.assertEqual(self.zenodo.calls, calls)
+        self.age_discovery(3601)
+        # The original create did complete. Re-admission must discover/adopt it,
+        # even though the old budget is exhausted and there is no empty witness.
+        self.assertEqual(self.ci()[1]['processed'], 1)
+        self.assertEqual(self.state()['versions']['1']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+        self.ci()
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_exhausted_legacy_duplicate_needs_two_new_empty_observations_before_one_retry(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        original = self.zenodo.request
+        def lost_before_creation(method, path, data=None):
+            if method == 'POST' and path == '/deposit/depositions':
+                raise TimeoutError('Synthetic request never reached the server')
+            return original(method, path, data)
+        self.zenodo.request = lost_before_creation
+        self.assertEqual(self.ci()[0], 1)
+        self.zenodo.request = original
+        self.age_creation(7200)
+        state = self.state()
+        state['versions']['1'].update(
+            phase='needs_attention', discovery_pending=True, discovery_attempts=9,
+            discovery_attempted_at=(datetime.now(timezone.utc) - timedelta(seconds=3601)).isoformat(),
+            discovery={'reason': 'duplicate', 'draft_candidates': 0,
+                       'published_candidates': 0, 'pages': 4})
+        self.gh.save_state(w.tag_for('alpha'), state)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        entry = self.state()['versions']['1']
+        self.assertEqual(entry['discovery']['reason'], 'empty')
+        self.assertIn('discovery_empty_at', entry)
+        self.assertNotIn('creation_retry_attempted_at', entry)
+        self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+        calls = list(self.zenodo.calls)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        self.assertEqual(self.zenodo.calls, calls)
+        state = self.state()
+        state['versions']['1']['discovery_empty_at'] = (
+            datetime.now(timezone.utc) - timedelta(seconds=3601)).isoformat()
+        self.gh.save_state(w.tag_for('alpha'), state)
+        self.assertEqual(self.ci()[1]['processed'], 1)
+        self.assertEqual(self.state()['versions']['1']['phase'], 'published')
+        self.assertIn('creation_retry_attempted_at', self.state()['versions']['1'])
         self.ci()
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 

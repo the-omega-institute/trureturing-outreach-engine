@@ -5,12 +5,21 @@ use std::io::Read;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = String::new();
     std::io::stdin()
-        .take(128 * 1024 + 1)
+        .take(32 * 1024 * 1024 + 1)
         .read_to_string(&mut raw)?;
-    if raw.len() > 128 * 1024 {
+    if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == "outreach.deposition-page.v1" {
+        let response =
+            outreach_core::deposition_inventory::page(&request["rows"], &request["seen"])?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if raw.len() > 128 * 1024 {
+        return Err("recovery input exceeds bound".into());
+    }
     if request["schema"] != "outreach.creation-recovery.v1" {
         return Err("invalid schema".into());
     }

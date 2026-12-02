@@ -80,8 +80,6 @@ inputs or current source snapshots enter committed vectors.
 The dependency audit allows MIT, Apache-2.0, BSD-3-Clause and Zlib licenses and denies
 advisories, yanked dependencies, duplicate dependency versions, wildcard versions,
 and unknown registries/Git sources. Its only license exclusion is the local
-
-and unknown registries/Git sources. Its only license exclusion is the six local
 unpublished workspace packages: this repository has no declared license, and this
 slice does not assign one. All third-party dependencies are audited. There are no
 advisory exceptions.

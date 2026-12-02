@@ -81,19 +81,38 @@ def normalize_html_text(text):
     return '\n'.join(line.rstrip() for line in text.split('\n')).rstrip()
 
 
+_QUOTE_HEADER = re.compile(
+    r'^(?:[ \t]*_{20,}\n+)?(?P<fields>From:[^\n]*\nSent:[^\n]*\nTo:[^\n]*\n'
+    r'(?:Cc:[^\n]*\n)?Subject:[^\n]*)')
+
+
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
     normalize = normalize_html_text if html_letter else lambda t: clean_body(t).replace('\r\n', '\n').rstrip('\n')
     if html_letter:
         expected = '\n'.join(_body_lines(expected))
     actual, expected = normalize(actual), normalize(expected)
-    if actual == expected:
-        return True
-    # Only exact, recomputed source suffixes are eligible. Never recognize a
-    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
-    return any(suffix and actual.endswith('\n' + suffix)
-               and normalize(actual[:-len(suffix)]) == expected
-               for suffix in (normalize(s).lstrip('\n') if html_letter else normalize(s)
-                              for s in quote_suffixes))
+    if not html_letter or not quote_suffixes:
+        return actual == expected or any(
+            suffix and actual.endswith('\n' + suffix) and normalize(actual[:-len(suffix)]) == expected
+            for suffix in map(normalize, quote_suffixes))
+    # Only supplied source/bound suffixes authorize a quote. Compare the whole
+    # reviewed prefix exactly, even when it contains example email headers.
+    if not actual.startswith(expected):
+        return False
+    quoted = actual[len(expected):]
+    if expected and not quoted.startswith('\n'):
+        return False
+    observed = _QUOTE_HEADER.match(quoted.lstrip('\n'))
+    if observed is None:
+        return False
+    for suffix in map(normalize, quote_suffixes):
+        header = _QUOTE_HEADER.match(suffix.lstrip('\n'))
+        # Exchange may omit the HR or project it as underscores with surrounding
+        # blank lines. Every generated field must still match the send binding
+        # (or source). Third-party history after Subject is outside this guard.
+        if header is not None and observed['fields'] == header['fields']:
+            return True
+    return False
 
 
 def is_html_letter(message):
@@ -146,8 +165,42 @@ def reviewed_html(content):
 # HTML token boundaries use ASCII whitespace, including form feed, not \s.
 _HTML_SPACE = ' \t\r\n\f'
 _RAW_TEXT = {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
-             'noframes', 'noscript', 'plaintext', 'object', 'applet', 'form',
-             'button', 'select', 'frameset'}
+             'noframes', 'noscript', 'plaintext', 'object', 'applet', 'frameset'}
+_VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+         'meta', 'param', 'source', 'track', 'wbr', 'frame', 'basefont', 'bgsound', 'keygen'}
+_UNWRAP = {'form', 'button', 'select', 'input', 'option', 'optgroup', 'label'}
+_CSS_IMPORTANT = re.compile(r'![ \t\r\n\f]*important[ \t\r\n\f]*$')
+_CSS_ZERO = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)(?:px|pt|pc|em|rem|ex|ch|in|cm|mm|q|vh|vw|vmin|vmax|%)?')
+_CSS_ZERO_OPACITY = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)%?')
+
+
+def _hidden_style(value):
+    """Recognize inline mail hiding patterns before discarding presentation CSS."""
+    properties = {}
+    for declaration in unescape(value.strip('\"\'')).lower().split(';'):
+        name, colon, value = declaration.partition(':')
+        if not colon:
+            continue
+        name, value = name.strip(_HTML_SPACE), value.strip(_HTML_SPACE)
+        important = _CSS_IMPORTANT.search(value)
+        if important:
+            value = value[:important.start()].rstrip(_HTML_SPACE)
+        # Keep CSS's last declaration at the winning importance level.
+        if name not in properties or important or not properties[name][1]:
+            properties[name] = value, bool(important)
+    css = {name: value for name, (value, _) in properties.items()}
+    zero = lambda name: _CSS_ZERO.fullmatch(css.get(name, '')) is not None
+    return (css.get('display') == 'none' or css.get('visibility') == 'hidden'
+            or css.get('mso-hide') == 'all'
+            or zero('max-height') and css.get('overflow') in {'hidden', 'hidden hidden'}
+            or zero('font-size') and zero('line-height')
+            or _CSS_ZERO_OPACITY.fullmatch(css.get('opacity', '')) is not None)
+
+
+def _hidden_element(attrs):
+    # aria-hidden alone affects accessibility, not visual visibility.
+    return any(name == 'hidden' or name == 'style' and _hidden_style(value)
+               for _, _, name, value in attrs)
 
 
 def _comment_end(content, start):
@@ -244,14 +297,20 @@ def _url(value):
 def html_fragment(content):
     """Drop comments and active/global markup; retain safe raw fragment tokens."""
     result, i, head, hidden = [], 0, False, None
+    suppressed = []
+    select_start, option, option_text = None, False, []
+    def append(text):
+        result.append(text)
+        if select_start is not None and option:
+            option_text.append(text)
     while i < len(content):
         start = content.find('<', i)
         if start == -1:
-            if not head and not hidden:
-                result.append(content[i:])
+            if not head and not hidden and not suppressed:
+                append(content[i:])
             break
-        if not head and not hidden:
-            result.append(content[i:start])
+        if not head and not hidden and not suppressed:
+            append(content[i:start])
         i = start
         if hidden:
             # Raw text ignores comments and nested tags. Only its own complete
@@ -274,12 +333,31 @@ def html_fragment(content):
             continue
         token = _tag(content, i)
         if token is None:
-            if not head:
-                result.append('&lt;')
+            if not head and not suppressed:
+                append('&lt;')
             i += 1
             continue
         end, tag, closing, attrs = token
         i = end
+        # Option and optgroup end tags are optional in real select markup.
+        if suppressed and ((suppressed[0] == 'option' and
+                (not closing and tag in {'option', 'optgroup'}
+                 or closing and tag in {'select', 'optgroup'}))
+                or suppressed[0] == 'optgroup' and tag in {'select', 'optgroup'}
+                and (closing or tag == 'optgroup')):
+            suppressed.clear()
+        if suppressed:
+            # Hidden containers are ordinary HTML, so count nested elements and
+            # let an ancestor's end tag recover from unclosed descendants.
+            if not closing and tag in _RAW_TEXT:
+                if tag == 'plaintext':
+                    break
+                hidden = tag
+            elif closing and tag in suppressed:
+                del suppressed[len(suppressed) - 1 - suppressed[::-1].index(tag):]
+            elif not closing and tag not in _VOID:
+                suppressed.append(tag)
+            continue
         if head and (closing or tag in {
                 'html', 'head', 'title', 'base', 'basefont', 'bgsound', 'link', 'meta',
                 'noscript', 'noframes', 'style', 'script', 'template'}):
@@ -289,6 +367,8 @@ def html_fragment(content):
                 hidden = tag
             continue
         head = False  # A body or other content element terminates an unclosed head.
+        if select_start is not None and tag in {'option', 'optgroup'}:
+            option = False
         if tag == 'head' and not closing:
             head = True
         elif tag in _RAW_TEXT:
@@ -296,7 +376,18 @@ def html_fragment(content):
                 if tag == 'plaintext':
                     break
                 hidden = tag
-        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base', 'embed', 'input', 'frame'}:
+        elif not closing and _hidden_element(attrs):
+            if tag not in _VOID:
+                suppressed.append(tag)
+        elif tag == 'select':
+            if closing and select_start is not None:
+                result[select_start:] = option_text
+                select_start, option, option_text = None, False, []
+            elif not closing and select_start is None:
+                select_start, option, option_text = len(result), False, []
+        elif tag == 'option':
+            option = not closing
+        elif tag in _UNWRAP or tag in {'html', 'head', 'body', 'link', 'meta', 'base', 'embed', 'frame'}:
             pass
         else:
             if tag == 'img' and not closing and any(
@@ -308,6 +399,8 @@ def html_fragment(content):
                     result.append(content[previous:attr_start])
                     previous = attr_end
             result.append(content[previous:end])
+    # An unclosed select retains its sanitized text, including text outside an
+    # option, rather than suppressing the remaining source through EOF.
     return ''.join(result)
 
 

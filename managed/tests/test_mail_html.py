@@ -226,7 +226,7 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(self.box.lookup(self.packet, 'engine-headers').content_hash, digest(self.packet))
         sent = self.graph.sent[next(iter(self.graph.sent))]
         sent['body']['content'] += '\nFrom: Unrelated\nSent: date\nTo: Someone\nOther source.'
-        self.assertFalse(self.box.matches(sent, self.packet))
+        self.assertTrue(self.box.matches(sent, self.packet))
 
     def test_whitespace_survives_exchange_projection_owner_save_and_engine_readback(self):
         text = '  Indented  formula: x < y & z 🙂  \n\tα   =   β\n\n\n \t\nAfter.\n' + 'long & < 🙂 ' * 1500
@@ -323,14 +323,31 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(self.box.lookup(self.packet, 'controls').content_hash, digest(original))
         self.assertEqual(self.packet, original)
 
-    def test_quote_drops_objects_forms_void_elements_and_every_style_attribute(self):
-        for tag in ('object', 'applet', 'form', 'button', 'select', 'textarea', 'frameset'):
+    def test_quote_drops_objects_void_elements_and_every_style_attribute(self):
+        for tag in ('object', 'applet', 'textarea', 'frameset'):
             with self.subTest(tag=tag):
                 self.assertEqual(html_fragment(f'<{tag} data="data:x"><p>Hidden</p></{tag}><p STYLE=bad>Keep</p>'),
                                  '<p>Keep</p>')
         self.assertEqual(html_fragment('<embed src="data:x"><input value=x><frame src=x><base href=x>'
-                                       '<p style="display:none" StYlE=color:red data-safe=x>Keep</p>'),
+                                       '<p style="color:blue" StYlE=color:red data-safe=x>Keep</p>'),
                          '<p data-safe=x>Keep</p>')
+
+    def test_quote_unwraps_form_controls_without_swallowing_unclosed_content(self):
+        for tag in ('form', 'button', 'select', 'input', 'option', 'label'):
+            with self.subTest(tag=tag):
+                self.assertEqual(html_fragment(f'Before<{tag} value="Ignore">Text<p>After</p>'),
+                                 'BeforeText<p>After</p>')
+        self.assertEqual(html_fragment('<form><label>Choose</label><select name="Ignore">Discard'
+                                       '<option value="Ignore">One</option><option>Two</select>'
+                                       '<button>Submit</button></form><p>After</p>'),
+                         'ChooseOneTwoSubmit<p>After</p>')
+
+    def test_hidden_quote_subtrees_do_not_reappear_after_styles_are_stripped(self):
+        content = ('<div>Before<div STYLE="DISPLAY : NoNe ! IMPORTANT">Preheader'
+                   '<div>Nested</div><script>"</div>"</script>Still hidden</div>'
+                   '<span hidden="false">Hidden too</span>'
+                   '<span aria-hidden="true">Visible</span>After</div>')
+        self.assertEqual(html_fragment(content), '<div>Before<span aria-hidden="true">Visible</span>After</div>')
 
     def test_bound_recovery_survives_config_source_and_sanitizer_changes(self):
         boundary = Mock()
@@ -346,7 +363,9 @@ class MailHTMLTests(unittest.TestCase):
              patch.object(fresh, 'thread', side_effect=AssertionError('source reopened')):
             self.assertEqual(fresh.lookup(self.packet, 'bound', quote_binding=binding).content_hash, digest(self.packet))
         sent = self.graph.sent[draft_id]
-        sent['body']['content'] += '\nOwner addition.'
+        sent['body']['content'] += '\nChanged third-party history.'
+        self.assertEqual(fresh.lookup(self.packet, 'bound', quote_binding=binding).content_hash, digest(self.packet))
+        sent['body']['content'] = 'Owner addition.\n' + sent['body']['content']
         with self.assertRaisesRegex(GateError, 'Actual Sent differs'):
             fresh.lookup(self.packet, 'bound', quote_binding=binding)
 
@@ -358,6 +377,76 @@ class MailHTMLTests(unittest.TestCase):
                         {**binding, 'html_tail': None}):
             with self.subTest(changed=changed), self.assertRaisesRegex(GateError, 'quote readback binding'):
                 bound_quote_suffixes(changed)
+
+    def test_exchange_quote_projection_differences_keep_exact_letter_and_bound_headers(self):
+        fixtures = json.loads((Path(__file__).parent / 'fixtures/exchange_quote_projection.json').read_text())
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture['id']):
+                packet = {**self.packet, 'body': fixture['body'], 'attachments': []}
+                original = copy.deepcopy(packet)
+                graph = DraftGraph(packet)
+                graph.inbound.update(copy.deepcopy(fixture['source']))
+                graph.inbound['body'] = {'contentType': 'text', 'content': fixture['source_text']}
+                graph.inbound_html = fixture['source']['body']['content']
+                box = mailbox.GraphMailbox(graph, self.box.settings)
+                create = graph.mime
+                def projected_readback(*args):
+                    result = create(*args)
+                    graph.drafts[result['id']]['body']['content'] = fixture['projection']
+                    return result
+                boundary = Mock()
+                with patch.object(graph, 'mime', side_effect=projected_readback):
+                    box.submit_tracked(packet, fixture['id'], boundary)
+                remote_id, binding = boundary.call_args.args
+                sent = graph.sent[remote_id]
+                # Unbound attempts still verify the recorded source identity.
+                fresh = mailbox.GraphMailbox(graph, self.box.settings)
+                self.assertTrue(fresh.matches(sent, packet))
+                # Recovery uses the original binding even after settings change.
+                fresh = mailbox.GraphMailbox(graph, {**self.box.settings, 'display_timezone': 'Etc/UTC',
+                                                     'max_quoted_html_bytes': 0})
+                with patch.object(fresh, 'thread', side_effect=AssertionError('source reopened')):
+                    self.assertEqual(fresh.lookup(packet, fixture['id'], quote_binding=binding).content_hash,
+                                     digest(original))
+                    header = fixture['projection'].split('Subject: Synthetic source\r\n', 1)[0] + 'Subject: Synthetic source'
+                    for projection in (
+                            fixture['projection'].replace(QUOTE_SEPARATOR + '\r\n', ''),
+                            fixture['projection'].replace(QUOTE_SEPARATOR + '\r\n', '_' * 72 + '\r\n\r\n'),
+                            fixture['projection'].replace('\r\n\r\n' + QUOTE_SEPARATOR, '\r\n' + QUOTE_SEPARATOR),
+                            fixture['projection'].replace('\r\n\r\n' + QUOTE_SEPARATOR, '\r\n' * 3 + QUOTE_SEPARATOR),
+                            header, header + '\r\nArbitrary replacement history.\u034f\u2800\u200c\r\n\r\n'):
+                        changed = copy.deepcopy(sent)
+                        changed['body']['content'] = projection
+                        self.assertTrue(fresh.matches(changed, packet, quote_binding=binding))
+                    for before, after in [('  Reviewed', ' Reviewed'), ('Reviewed  formula', 'Reviewed formula'),
+                                          ('\r\n' * 3, '\r\n' * 2), ('x = y', 'x = z'),
+                                          ('[https://example.invalid/reviewed]', '')]:
+                        changed = copy.deepcopy(sent)
+                        changed['body']['content'] = fixture['projection'].replace(before, after, 1)
+                        self.assertFalse(fresh.matches(changed, packet, quote_binding=binding))
+                    for field in ('From', 'Sent', 'To', 'Cc', 'Subject'):
+                        if field == 'Cc' and not fixture['source']['ccRecipients']:
+                            continue
+                        changed = copy.deepcopy(sent)
+                        changed['body']['content'] = fixture['projection'].replace(field + ': ', field + ': Wrong ', 1)
+                        self.assertFalse(fresh.matches(changed, packet, quote_binding=binding))
+                    for projection in (fixture['body'], header.replace(QUOTE_SEPARATOR, 'Invalid separator'),
+                                       header.replace('From: ', ' From: ', 1),
+                                       header.replace('Subject: ', 'Subject: Wrong ', 1) + '\r\n' + header):
+                        changed = copy.deepcopy(sent)
+                        changed['body']['content'] = projection
+                        self.assertFalse(fresh.matches(changed, packet, quote_binding=binding))
+                self.assertEqual(packet, original)
+
+    def test_reviewed_email_headers_and_final_rule_are_compared_in_full(self):
+        header = 'From: Example\nSent: date\nTo: Owner\nSubject: Synthetic'
+        reviewed = 'Reviewed.\n\n' + header + '\nExample text.\n' + QUOTE_SEPARATOR
+        for separator in ('', QUOTE_SEPARATOR + '\n\n'):
+            actual = reviewed + '\n' + separator + header + '\nArbitrary history.'
+            self.assertTrue(letter_matches(actual, reviewed, html_letter=True, quote_suffixes=[header]))
+            self.assertFalse(letter_matches(actual.replace(QUOTE_SEPARATOR, '_' * 31, 1), reviewed,
+                                            html_letter=True, quote_suffixes=[header]))
+            self.assertFalse(letter_matches(actual, reviewed, html_letter=True))
 
     def test_owner_paragraph_merge_and_split_preserve_the_draft(self):
         for name, reviewed, edited in [('merge', 'A\n\nB', 'A\nB'), ('split', 'A\nB', 'A\n\nB')]:
@@ -441,12 +530,16 @@ class MailHTMLTests(unittest.TestCase):
                 self.assertEqual(html_fragment(f'Keep<{tag}>unterminated <p>hidden</p>'), 'Keep')
 
     def test_engine_readback_recomputes_the_rendered_sanitized_quote(self):
-        self.graph.inbound_html = '<head><style>global</style><body><p>Visible &amp; 🙂</p><script>hidden</script></body>'
+        self.graph.inbound_html = ('<head><style>global</style><body>'
+                                   '<div style="display:none">Hidden preheader</div>'
+                                   '<p>Visible &amp; 🙂<button>Button text</p><script>hidden</script></body>')
         self.graph.inbound['body']['content'] = 'The source projection differs from the filtered fragment.'
         self.box.submit(self.packet, 'filtered-source')
         fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
         self.assertEqual(fresh.lookup(self.packet, 'filtered-source').content_hash, digest(self.packet))
         self.assertIn('Visible &amp; 🙂', self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
+        self.assertIn('Button text', self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
+        self.assertNotIn('Hidden preheader', self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
 
     def test_quote_cap_falls_back_and_new_recipients_receive_no_source(self):
         self.graph.inbound_html = '<p>' + '🙂' * 100 + '</p>'

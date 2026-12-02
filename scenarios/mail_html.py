@@ -81,6 +81,10 @@ def extract():
         item = {'id': name, 'op': op, 'input': value}
         item['expected'] = execute(item)
         cases.append(item)
+    def fragment_case(name, text, expected):
+        # Assert the intended result before recording Python's production output.
+        assert mail_html.html_fragment(text) == expected, name
+        case('fragment-' + name, 'fragment', text=text)
     for name, text in [
         ('paragraphs', 'First.\n\nSecond.\nLine.\n'), ('blank-lines', 'First\r\n \t\r\n\r\nSecond'),
         ('escape', '<tag> & "quotes" and \'apostrophes\''),
@@ -103,11 +107,79 @@ def extract():
                          ('blank-lines-less', live['projection'].replace('\r\n' * 4, '\r\n' * 3)),
                          ('blank-lines-more', live['projection'].replace('\r\n' * 4, '\r\n' * 5))]:
         case('live-owner-' + name, 'letter-match', text=actual, expected=live['body'], html_letter=True)
-    pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nOld body.'
+    pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nSubject: Earlier\nOld body.'
     case('owner-pasted-old-mail-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True)
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
-    case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    case('engine-other-quote-body-matches', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    reviewed = 'Reviewed.' + pasted + '\n' + mail_html.QUOTE_SEPARATOR
+    for name, separator in [('hr', mail_html.QUOTE_SEPARATOR + '\n'), ('omitted-hr', '')]:
+        text = reviewed + '\n' + separator + pasted.split(mail_html.QUOTE_SEPARATOR + '\n', 1)[1]
+        assert mail_html.letter_matches(text, reviewed, html_letter=True, quote_suffixes=[pasted])
+        case('reviewed-headers-and-rule-' + name, 'letter-match', text=text, expected=reviewed,
+             html_letter=True, quote_suffixes=[pasted])
+        changed = text.replace(mail_html.QUOTE_SEPARATOR, '_' * 31, 1)
+        assert not mail_html.letter_matches(changed, reviewed, html_letter=True, quote_suffixes=[pasted])
+        case('reviewed-headers-and-rule-edit-' + name, 'letter-match', text=changed, expected=reviewed,
+             html_letter=True, quote_suffixes=[pasted])
+    for name, text in [('exact', 'Reviewed.' + pasted), ('body-edit', 'Reviewed.' + pasted + 'Different.')]:
+        matches = mail_html.letter_matches(text, 'Reviewed.', quote_suffixes=[pasted.lstrip('\n')])
+        assert matches == (name == 'exact')
+        case('legacy-quote-' + name, 'letter-match', text=text, expected='Reviewed.', quote_suffixes=[pasted.lstrip('\n')])
+    quote_fixtures = json.loads((ROOT / 'managed/tests/fixtures/exchange_quote_projection.json').read_text())
+    for fixture in quote_fixtures:
+        suffixes = mail_html.quote_suffixes(fixture['source'], fixture['source_text'])
+        binding = mail_html.quote_binding(fixture['source'], fixture['source_text'])
+        assert mail_html.bound_quote_suffixes(binding) == suffixes
+        for projection in ('plain', 'html'):
+            text = fixture['projection']
+            if projection == 'html':
+                text = text.replace(mail_html.QUOTE_SEPARATOR + '\r\n', '')
+            values = {'text': text, 'expected': fixture['body'], 'html_letter': True,
+                      'quote_suffixes': list(suffixes)}
+            assert mail_html.letter_matches(text, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+            prefix = 'engine-projection-' + fixture['id'] + '-' + projection
+            case(prefix, 'letter-match', **values)
+            for name, before, after in [
+                    ('letter-indent', '  Reviewed', ' Reviewed'),
+                    ('letter-spaces', 'Reviewed  formula', 'Reviewed formula'),
+                    ('letter-blank-lines', '\r\n' * 3, '\r\n' * 2),
+                    ('letter-content', 'x = y', 'x = z'),
+                    ('letter-url', '[https://example.invalid/reviewed]', ''),
+                    ('header-from', 'From: ', 'From: Wrong '),
+                    ('header-sent', 'Sent: ', 'Sent: Wrong '),
+                    ('header-to', 'To: ', 'To: Wrong '),
+                    ('header-subject', 'Subject: ', 'Subject: Wrong '),
+                    ('header-extra-cc', 'Subject: ', 'Cc: extra@example.invalid\r\nSubject: ')]:
+                changed = text.replace(before, after, 1)
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            if fixture['source']['ccRecipients']:
+                for name, changed in [('cc-edited', text.replace('Cc: ', 'Cc: Wrong ', 1)),
+                                      ('cc-removed', text.replace('Cc: copy@example.invalid\r\n', '', 1))]:
+                    assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                    case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            header = text.split('Subject: Synthetic source\r\n', 1)[0] + 'Subject: Synthetic source'
+            for name, changed in [
+                    ('body-edit', text + 'Added quote content.'),
+                    ('body-removed', header),
+                    ('body-replaced', header + '\r\nArbitrary replacement history.\u034f\u2800\u200c\r\n\r\n'),
+                    ('long-hr-blank-after', text.replace(mail_html.QUOTE_SEPARATOR + '\r\n', '_' * 72 + '\r\n\r\n')),
+                    ('blank-before-less', text.replace('\r\n\r\n' + mail_html.QUOTE_SEPARATOR, '\r\n' + mail_html.QUOTE_SEPARATOR)),
+                    ('blank-before-more', text.replace('\r\n\r\n' + mail_html.QUOTE_SEPARATOR, '\r\n' * 3 + mail_html.QUOTE_SEPARATOR))]:
+                assert mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            for name, changed in [
+                    ('missing-header', fixture['body']),
+                    ('header-from-indent', header.replace('From: ', ' From: ', 1)),
+                    ('changed-header-then-correct-history', header.replace('Subject: ', 'Subject: Wrong ', 1) + '\r\n' + header)]:
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            if projection == 'plain':
+                changed = header.replace(mail_html.QUOTE_SEPARATOR, 'Invalid separator')
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-invalid-separator', 'letter-match', **{**values, 'text': changed})
+            case(prefix + '-not-authorized-for-owner', 'letter-match', **{**values, 'quote_suffixes': []})
     for name, reviewed, edited in [('indent-less', '  x = y', ' x = y'),
                                   ('indent-more', '  x = y', '   x = y'),
                                   ('interior-more', 'x  = y', 'x   = y'),
@@ -224,10 +296,81 @@ def extract():
         ('raw-end-unbalanced', '<script>bad()</script a="><p>hidden</p>'),
         ('raw-plaintext', '<plaintext>hidden</plaintext><p>hidden</p>')]:
         case('fragment-' + name, 'fragment', text=text)
-    for tag in sorted(mail_html._RAW_TEXT - {'plaintext'}):
+    # Preserve the original case IDs while form/button/select cease to be raw text.
+    for tag in sorted((mail_html._RAW_TEXT | {'form', 'button', 'select'}) - {'plaintext'}):
         case('fragment-raw-' + tag, 'fragment',
              text=f'<{tag}>hidden <img src=x onerror=bad> <!--></{tag}><p>Keep</p>')
         case('fragment-raw-unclosed-' + tag, 'fragment', text=f'Keep<{tag}>unterminated <p>hidden</p>')
+    for name, style in [
+        ('display', 'display:none'),
+        ('display-case-space-important', ' DiSpLaY \t: \nNoNe ! ImPoRtAnT '),
+        ('display-encoded', '&#68;isplay&colon;no&#110;e&#59;'),
+        ('display-unquoted', 'DISPLAY&colon;none!important'),
+        ('visibility', 'visibility:hidden'),
+        ('visibility-encoded', 'VISIBILITY&colon;HIDDEN&#32;!&#32;IMPORTANT'),
+        ('mso', 'mso-hide:all'),
+        ('mso-important', ' MSO-HIDE : ALL ! important ; color: red'),
+        ('height-overflow', 'max-height:0;overflow:hidden'),
+        ('height-overflow-units', 'overflow: hidden !important; max-height: 0.0px'),
+        ('height-overflow-encoded', 'max-height&colon;0pt;overflow&colon;hidden'),
+        ('height-overflow-pair', 'max-height:0;overflow:hidden hidden'),
+        ('font-line', 'font-size:0;line-height:0'),
+        ('font-line-units', ' FONT-SIZE : 0px !IMPORTANT; LINE-HEIGHT: .0pt ! important'),
+        ('font-line-encoded', 'font-size&colon;0px;line-height&colon;0&#37;'),
+        ('opacity', 'opacity:0'),
+        ('opacity-decimal', ' OPACITY : +0.00 ! IMPORTANT'),
+        ('opacity-percent', 'opacity:0%'),
+        ('opacity-encoded', 'opacity&colon;&#48;&#32;!important'),
+        ('display-important-wins', 'display:none!important;display:block'),
+        ('display-last-wins', 'display:block;display:none'),
+        ('display-last-important-wins', 'display:block!important;display:none!important')]:
+        attribute = 'style=' + style if name == 'display-unquoted' else 'style="' + style + '"'
+        fragment_case('hidden-' + name, '<div ' + attribute + '>Hidden preheader</div><p>Visible</p>', '<p>Visible</p>')
+    for name, style in [
+        ('display', 'display:block'), ('visibility', 'visibility:visible'),
+        ('mso', 'mso-hide:none'), ('height-only', 'max-height:0'),
+        ('overflow-only', 'overflow:hidden'), ('height-visible-overflow', 'max-height:0;overflow:visible'),
+        ('height-nonzero', 'max-height:1px;overflow:hidden'),
+        ('font-only', 'font-size:0'), ('line-only', 'line-height:0'),
+        ('font-nonzero', 'font-size:1px;line-height:0'), ('line-nonzero', 'font-size:0;line-height:1px'),
+        ('opacity', 'opacity:0.01'), ('opacity-invalid-unit', 'opacity:0px'),
+        ('height-invalid-unit', 'max-height:0invalid;overflow:hidden'),
+        ('display-override', 'display:none;display:block'),
+        ('display-important-override', 'display:none;display:block!important'),
+        ('display-important-kept', 'display:block!important;display:none')]:
+        fragment_case('visible-style-' + name, '<div style="' + style + '">Visible</div>', '<div>Visible</div>')
+    for name, text, expected in [
+        ('hidden-attribute', '<div hidden>Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-attribute-false', '<div HiDdEn="false">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-attribute-until-found', '<div hidden="until-found">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('aria-visible', '<div aria-hidden="true">Visible</div>', '<div aria-hidden="true">Visible</div>'),
+        ('aria-visible-style', '<div aria-hidden="true" style="color:red">Visible</div>', '<div aria-hidden="true">Visible</div>'),
+        ('aria-hidden-style', '<div ARIA-HIDDEN="TRUE" style="display:none">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-nested-div', '<div>Before<div style="display:none">Hidden<div>Nested</div>Tail</div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-unclosed-span', '<div>Before<div hidden><span>Hidden</div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-raw', '<div>Before<div hidden><script>"</div>"</script><!-- </div> --><div>Hidden</div></div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-void', '<div hidden>Hidden<br><img src=x><input><frame><hr>Tail</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-void', '<img hidden src=x><input style="display:none"><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-body', '<html><body hidden><p>Hidden</p></body></html><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-unclosed', 'Before<div hidden>Hidden<p>Also hidden</p>', 'Before'),
+        ('preheader-mailchimp', '<span class="mcnPreviewText" style="display:none; font-size:0px; line-height:0px; max-height:0px; max-width:0px; opacity:0; overflow:hidden; visibility:hidden; mso-hide:all;">Preview&nbsp;only</span><p>Visible</p>', '<p>Visible</p>'),
+        ('preheader-mjml', '<div style="display:none;font-size:1px;color:#ffffff;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;">Preview only</div><p>Visible</p>', '<p>Visible</p>'),
+        ('preheader-outlook', '<div style="mso-hide:all;max-height:0;overflow:hidden" aria-hidden="true">Preview<div>Nested</div>&zwnj;&nbsp;</div><p>Visible</p>', '<p>Visible</p>'),
+        ('form-controls', '<form action="https://example.invalid"><label for=x>Choose</label><input id=x value="Attribute only"><button type=submit>Submit</button></form><p>After</p>', 'ChooseSubmit<p>After</p>'),
+        ('button-nested-markup', '<button onclick=bad><b>Button</b> text</button><p>After</p>', '<b>Button</b> text<p>After</p>'),
+        ('select-options-only', '<select name="Attribute only">Discard<option value="Attribute only">One &amp; λ</option>Discard<optgroup label="Attribute only"><option>Two</option></optgroup></select><p>After</p>', 'One &amp; λTwo<p>After</p>'),
+        ('select-option-markup', '<select><option><b>One</b><script>Hidden</script></option><option hidden>Hidden</option><option>Two</select><p>After</p>', 'OneTwo<p>After</p>'),
+        ('select-unclosed-option', '<select><option>One<option>Two</select><p>After</p>', 'OneTwo<p>After</p>'),
+        ('select-unclosed-text', '<select>Visible<p>After</p>', 'Visible<p>After</p>'),
+        ('select-unclosed-with-option', '<select><option>One</option><p>After</p>', 'One<p>After</p>'),
+        ('select-hidden-implicit-options', '<select><option hidden>Hidden<option>One<option style="display:none">Hidden</select><p>After</p>', 'One<p>After</p>'),
+        ('select-hidden-implicit-optgroups', '<select><optgroup hidden><option>Hidden<optgroup><option>One</select><p>After</p>', 'One<p>After</p>'),
+        ('option-standalone', '<option value="Attribute only">One</option><p>After</p>', 'One<p>After</p>'),
+        ('button-hidden', '<button style="display:none">Hidden</button><p>After</p>', '<p>After</p>')]:
+        fragment_case(name, text, expected)
+    for tag in ('form', 'button', 'select', 'input', 'option', 'label'):
+        fragment_case('control-unclosed-' + tag, f'Before<{tag}>Text<p>After</p>',
+                      'BeforeText<p>After</p>')
     source = {'body': {'contentType': 'html', 'content': '<html><head><title>Source</title></head><body>' + fragment + '</body></html>'},
               'from': {'emailAddress': {'name': 'Professor <Example>', 'address': 'source@example.invalid'}},
               'sentDateTime': '2033-05-18T03:30:00Z', 'toRecipients': [{'emailAddress': {'address': 'owner@example.invalid'}}],

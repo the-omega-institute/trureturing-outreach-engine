@@ -2,7 +2,8 @@
 use crate::*;
 pub use outreach_core::delivery::mathesis::reviewed_html;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub const DEFAULT_HTML_STYLE: &str = "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)";
 pub const QUOTE_SEPARATOR: &str = "________________________________";
@@ -116,16 +117,42 @@ pub fn letter_matches(
     } else {
         normalize(expected)
     };
-    actual == expected
-        || quote_suffixes.iter().any(|suffix| {
-            let mut suffix = normalize(suffix);
-            if html_letter {
-                suffix = suffix.trim_start_matches('\n').into();
-            }
-            !suffix.is_empty()
-                && actual.ends_with(&format!("\n{suffix}"))
-                && normalize(&actual[..actual.len() - suffix.len()]) == expected
-        })
+    if !html_letter || quote_suffixes.is_empty() {
+        return actual == expected
+            || quote_suffixes.iter().any(|suffix| {
+                let suffix = normalize(suffix);
+                !suffix.is_empty()
+                    && actual.ends_with(&format!("\n{suffix}"))
+                    && normalize(&actual[..actual.len() - suffix.len()]) == expected
+            });
+    }
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[ \t]*_{20,}\n+)?(?P<fields>From:[^\n]*\nSent:[^\n]*\nTo:[^\n]*\n(?:Cc:[^\n]*\n)?Subject:[^\n]*)"
+        )
+        .expect("constant regex")
+    });
+    // Only source/bound suffixes authorize a quote; never infer its boundary
+    // from a generic From/Sent/To pattern inside the reviewed letter.
+    let Some(quoted) = actual.strip_prefix(&expected) else {
+        return false;
+    };
+    if !expected.is_empty() && !quoted.starts_with('\n') {
+        return false;
+    }
+    let Some(observed) = HEADER.captures(quoted.trim_start_matches('\n')) else {
+        return false;
+    };
+    quote_suffixes.iter().any(|suffix| {
+        let suffix = normalize(suffix);
+        let suffix = suffix.trim_start_matches('\n');
+        // Exchange may omit the HR or project it as underscores with surrounding
+        // blank lines. Every generated field must still match the send binding
+        // (or source). Third-party history after Subject is outside this guard.
+        HEADER
+            .captures(suffix)
+            .is_some_and(|header| observed["fields"] == header["fields"])
+    })
 }
 
 /// Explicit modern fixed offsets shared with Python; no host zone or DST data.
@@ -327,11 +354,84 @@ const RAW_TEXT: &[&str] = &[
     "plaintext",
     "object",
     "applet",
-    "form",
-    "button",
-    "select",
     "frameset",
 ];
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr", "frame", "basefont", "bgsound", "keygen",
+];
+const UNWRAP: &[&str] = &[
+    "form", "button", "select", "input", "option", "optgroup", "label",
+];
+
+fn css_trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\r', '\n', '\x0c'])
+}
+
+/// Recognize inline mail hiding patterns before discarding presentation CSS.
+fn hidden_style(value: &str) -> bool {
+    static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"![ \t\r\n\x0c]*important[ \t\r\n\x0c]*\z").expect("constant regex")
+    });
+    static ZERO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A[+-]?(?:0+(?:\.0*)?|\.0+)(?:px|pt|pc|em|rem|ex|ch|in|cm|mm|q|vh|vw|vmin|vmax|%)?\z",
+        )
+        .expect("constant regex")
+    });
+    static ZERO_OPACITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[+-]?(?:0+(?:\.0*)?|\.0+)%?\z").expect("constant regex"));
+    let decoded = crate::html_text::unescape(value.trim_matches(['\"', '\''])).to_lowercase();
+    let mut properties = BTreeMap::new();
+    for declaration in decoded.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = css_trim(name);
+        let value = css_trim(value);
+        let important = IMPORTANT.find(value);
+        let value = important.map_or(value, |m| css_trim(&value[..m.start()]));
+        // Keep CSS's last declaration at the winning importance level.
+        if !properties.contains_key(name)
+            || important.is_some()
+            || !properties.get(name).is_some_and(|(_, priority)| *priority)
+        {
+            properties.insert(name, (value, important.is_some()));
+        }
+    }
+    let css = |name| properties.get(name).map_or("", |(value, _)| *value);
+    let zero = |name| ZERO.is_match(css(name));
+    css("display") == "none"
+        || css("visibility") == "hidden"
+        || css("mso-hide") == "all"
+        || zero("max-height") && ["hidden", "hidden hidden"].contains(&css("overflow"))
+        || zero("font-size") && zero("line-height")
+        || ZERO_OPACITY.is_match(css("opacity"))
+}
+
+fn hidden_element(attrs: &[FragmentAttribute<'_>]) -> bool {
+    // aria-hidden alone affects accessibility, not visual visibility.
+    attrs.iter().any(|a| {
+        a.name.eq_ignore_ascii_case("hidden")
+            || a.name.eq_ignore_ascii_case("style") && hidden_style(a.value)
+    })
+}
+
+#[derive(Default)]
+struct SelectText {
+    start: Option<usize>,
+    option: bool,
+    text: String,
+}
+
+impl SelectText {
+    fn append(&mut self, out: &mut String, text: &str) {
+        out.push_str(text);
+        if self.start.is_some() && self.option {
+            self.text.push_str(text);
+        }
+    }
+}
 
 fn html_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
@@ -479,15 +579,17 @@ pub fn html_fragment(content: &str) -> String {
     let mut i = 0;
     let mut head = false;
     let mut hidden: Option<String> = None;
+    let mut suppressed: Vec<String> = Vec::new();
+    let mut select = SelectText::default();
     while i < content.len() {
         let Some(start) = content[i..].find('<').map(|offset| i + offset) else {
-            if !head && hidden.is_none() {
-                out.push_str(&content[i..]);
+            if !head && hidden.is_none() && suppressed.is_empty() {
+                select.append(&mut out, &content[i..]);
             }
             break;
         };
-        if !head && hidden.is_none() {
-            out.push_str(&content[i..start]);
+        if !head && hidden.is_none() && suppressed.is_empty() {
+            select.append(&mut out, &content[i..start]);
         }
         i = start;
         if let Some(active) = &hidden {
@@ -525,8 +627,8 @@ pub fn html_fragment(content: &str) -> String {
             continue;
         }
         let Some(token) = fragment_tag(content, i) else {
-            if !head {
-                out.push_str("&lt;");
+            if !head && suppressed.is_empty() {
+                select.append(&mut out, "&lt;");
             }
             i += 1;
             continue;
@@ -534,6 +636,34 @@ pub fn html_fragment(content: &str) -> String {
         let tag = token.name.as_str();
         let closing = token.closing;
         i = token.end;
+        // Option and optgroup end tags are optional in real select markup.
+        if suppressed.first().is_some_and(|root| {
+            root == "option"
+                && (!closing && ["option", "optgroup"].contains(&tag)
+                    || closing && ["select", "optgroup"].contains(&tag))
+                || root == "optgroup"
+                    && ["select", "optgroup"].contains(&tag)
+                    && (closing || tag == "optgroup")
+        }) {
+            suppressed.clear();
+        }
+        if !suppressed.is_empty() {
+            // Hidden containers are ordinary HTML: count nesting and recover
+            // unclosed descendants at the matching ancestor's end tag.
+            if !closing && RAW_TEXT.contains(&tag) {
+                if tag == "plaintext" {
+                    break;
+                }
+                hidden = Some(tag.into());
+            } else if closing {
+                if let Some(index) = suppressed.iter().rposition(|name| name == tag) {
+                    suppressed.truncate(index);
+                }
+            } else if !VOID.contains(&tag) {
+                suppressed.push(tag.into());
+            }
+            continue;
+        }
         if head
             && (closing
                 || [
@@ -551,6 +681,9 @@ pub fn html_fragment(content: &str) -> String {
         }
         // A body or content element terminates an unclosed head.
         head = false;
+        if select.start.is_some() && ["option", "optgroup"].contains(&tag) {
+            select.option = false;
+        }
         if tag == "head" && !closing {
             head = true;
         } else if RAW_TEXT.contains(&tag) {
@@ -560,10 +693,29 @@ pub fn html_fragment(content: &str) -> String {
                 }
                 hidden = Some(tag.into());
             }
+        } else if !closing && hidden_element(&token.attrs) {
+            if !VOID.contains(&tag) {
+                suppressed.push(tag.into());
+            }
+        } else if tag == "select" {
+            if closing {
+                if let Some(start) = select.start {
+                    out.truncate(start);
+                    out.push_str(&select.text);
+                    select = SelectText::default();
+                }
+            } else if select.start.is_none() {
+                select.start = Some(out.len());
+                select.option = false;
+                select.text.clear();
+            }
+        } else if tag == "option" {
+            select.option = !closing;
         } else if ![
-            "html", "head", "body", "link", "meta", "base", "embed", "input", "frame",
+            "html", "head", "body", "link", "meta", "base", "embed", "frame",
         ]
         .contains(&tag)
+            && !UNWRAP.contains(&tag)
         {
             if tag == "img"
                 && !closing
@@ -587,6 +739,8 @@ pub fn html_fragment(content: &str) -> String {
             out.push_str(&content[previous..token.end]);
         }
     }
+    // An unclosed select retains sanitized text outside options too, rather
+    // than suppressing the remaining source through EOF.
     out
 }
 fn recipient(value: &Value) -> String {

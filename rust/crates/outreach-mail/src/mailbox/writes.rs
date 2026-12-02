@@ -1,5 +1,6 @@
 use super::reads::replies;
 use super::*;
+use crate::presentation::{self, HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED};
 use base64::{Engine, engine::general_purpose::STANDARD};
 impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     pub(super) fn attachment_limit(&self, total: usize) -> StageResult<()> {
@@ -27,6 +28,76 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         self.attachment_limit(decoded.iter().map(|(_, r)| r.len()).sum())?;
         Ok(decoded)
     }
+    fn quote_suffixes(&mut self, m: &Value, p: &Value) -> StageResult<Vec<String>> {
+        if !header(m, HTML_FORMAT_HEADER)
+            .iter()
+            .any(|v| v == HTML_QUOTED)
+        {
+            return Ok(vec![]);
+        }
+        let identity = (
+            s(&p["thread_id"]).to_owned(),
+            s(&p["latest_inbound_message_id"]).to_owned(),
+        );
+        if !self.quote_sources.contains_key(&identity) {
+            let rows = self.thread(&identity.0, false)?;
+            let sources: Vec<_> = rows
+                .iter()
+                .filter(|m| {
+                    m["internetMessageId"] == identity.1
+                        && m["isDraft"] != true
+                        && address(&m["from"]) != s(&p["sender"])
+                })
+                .collect();
+            check(
+                sources.len() == 1,
+                "Quoted reply source is missing or ambiguous",
+            )?;
+            check(
+                lower(s(&sources[0]["body"]["contentType"])) == "text",
+                "Graph did not return plain-text body",
+            )?;
+            let text = s(&sources[0]["body"]["content"])
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .to_owned();
+            let source = self.message_body(s(&sources[0]["id"]), true)?;
+            check(
+                source["internetMessageId"] == identity.1
+                    && source["conversationId"] == identity.0
+                    && source["isDraft"] != true
+                    && address(&source["from"]) != s(&p["sender"]),
+                "Quoted reply source identity changed",
+            )?;
+            self.quote_sources.insert(identity.clone(), (source, text));
+        }
+        let (source, text) = &self.quote_sources[&identity];
+        let recipients: Vec<_> = array(&p["to"])
+            .iter()
+            .chain(array(&p["cc"]))
+            .cloned()
+            .collect();
+        if !presentation::can_quote(source, &recipients) {
+            return Ok(vec![]);
+        }
+        presentation::quote_suffixes(
+            source,
+            text,
+            self.settings
+                .get("html_style")
+                .map(s)
+                .unwrap_or(presentation::DEFAULT_HTML_STYLE),
+            self.settings
+                .get("display_timezone")
+                .map(s)
+                .unwrap_or(presentation::DEFAULT_DISPLAY_TIMEZONE),
+            self.settings
+                .get("max_quoted_html_bytes")
+                .map(presentation::validate_quote_limit)
+                .transpose()?
+                .unwrap_or(presentation::DEFAULT_MAX_QUOTED_HTML_BYTES),
+        )
+    }
     pub(super) fn matches(&mut self, m: &Value, p: &Value, exact: bool) -> StageResult<bool> {
         let sorted = |v: &Value, graph: bool| {
             let mut out: Vec<_> = array(v)
@@ -47,11 +118,13 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             lower(s(&m["body"]["contentType"])) == "text",
             "Graph did not return plain-text body",
         )?;
-        if s(&m["body"]["content"])
-            .replace("\r\n", "\n")
-            .trim_end_matches('\n')
-            != s(&p["body"]).replace("\r\n", "\n").trim_end_matches('\n')
-        {
+        let suffixes = self.quote_suffixes(m, p)?;
+        if !presentation::letter_matches(
+            s(&m["body"]["content"]),
+            s(&p["body"]),
+            presentation::is_html_letter(m),
+            &suffixes,
+        ) {
             return Ok(false);
         }
         let mut expected: BTreeMap<_, _> = self
@@ -126,6 +199,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         p: &Value,
         key: &str,
         replacing: Option<&str>,
+        mut quote_source: bool,
     ) -> StageResult<Value> {
         let decoded = self.decoded(p)?;
         let source = if p["kind"] == "reply" {
@@ -148,7 +222,15 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 sources.len() == 1,
                 "Latest inbound message is missing or ambiguous in the reply conversation",
             )?;
-            let source = self.message(s(&sources[0]["id"]))?;
+            check(
+                lower(s(&sources[0]["body"]["contentType"])) == "text",
+                "Graph did not return plain-text body",
+            )?;
+            let source_text = s(&sources[0]["body"]["content"])
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .to_owned();
+            let source = self.message_body(s(&sources[0]["id"]), quote_source)?;
             check(
                 source["internetMessageId"] == p["latest_inbound_message_id"]
                     && source["conversationId"] == p["thread_id"]
@@ -156,7 +238,22 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     && address(&source["from"]) != s(&p["sender"]),
                 "Reply source identity changed while reading threading headers",
             )?;
-            Some(source)
+            let recipients: Vec<_> = array(&p["to"])
+                .iter()
+                .chain(array(&p["cc"]))
+                .cloned()
+                .collect();
+            quote_source &= presentation::can_quote(&source, &recipients);
+            if quote_source {
+                self.quote_sources.insert(
+                    (
+                        s(&p["thread_id"]).into(),
+                        s(&p["latest_inbound_message_id"]).into(),
+                    ),
+                    (source.clone(), source_text.clone()),
+                );
+            }
+            Some((source, source_text))
         } else {
             let wanted: BTreeSet<_> = array(&p["to"])
                 .iter()
@@ -185,14 +282,47 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .cloned()
             .collect();
         self.drafts = None;
-        let draft = if let Some(source) = source {
+        let style = self
+            .settings
+            .get("html_style")
+            .map(s)
+            .unwrap_or(crate::presentation::DEFAULT_HTML_STYLE);
+        let draft = if let Some((source, source_text)) = source {
+            let zone = self
+                .settings
+                .get("display_timezone")
+                .map(s)
+                .unwrap_or(crate::presentation::DEFAULT_DISPLAY_TIMEZONE);
+            let bodies = crate::presentation::draft_bodies_bounded(
+                s(&p["body"]),
+                &source,
+                &source_text,
+                quote_source,
+                style,
+                zone,
+                self.settings
+                    .get("max_quoted_html_bytes")
+                    .map(presentation::validate_quote_limit)
+                    .transpose()?
+                    .unwrap_or(presentation::DEFAULT_MAX_QUOTED_HTML_BYTES),
+            )?;
             let now = self.graph.runtime.now();
             let random = self.graph.runtime.random_byte()?;
-            self.graph.mime(
-                STANDARD
-                    .encode(crate::mime::reply(p, key, &source, &small, now, random)?)
-                    .into_bytes(),
-            )?
+            let encoded = STANDARD.encode(crate::mime::reply(
+                p,
+                key,
+                &source,
+                &bodies,
+                &small,
+                now,
+                random,
+                quote_source,
+            )?);
+            check(
+                encoded.len() <= 4 * 1024 * 1024,
+                "MIME draft exceeds Graph upload limit",
+            )?;
+            self.graph.mime(encoded.into_bytes())?
         } else {
             let recipient =
                 |a: &Value| object([("emailAddress", object([("address", a.clone())]))]);
@@ -201,8 +331,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 (
                     "body",
                     object([
-                        ("contentType", "Text".into()),
-                        ("content", p["body"].clone()),
+                        ("contentType", "HTML".into()),
+                        (
+                            "content",
+                            crate::presentation::render_body(s(&p["body"]), style)?.into(),
+                        ),
                     ]),
                 ),
                 ("from", recipient(&p["sender"])),
@@ -224,10 +357,13 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 ),
                 (
                     "internetMessageHeaders",
-                    vec![object([
-                        ("name", "x-outreach-attempt".into()),
-                        ("value", key.into()),
-                    ])]
+                    vec![
+                        object([("name", "x-outreach-attempt".into()), ("value", key.into())]),
+                        object([
+                            ("name", HTML_FORMAT_HEADER.into()),
+                            ("value", HTML_LETTER.into()),
+                        ]),
+                    ]
                     .into(),
                 ),
                 (
@@ -268,7 +404,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             }
             Ok(observed)
         })();
-        if result.is_err() && !large.is_empty() {
+        if result.is_err() {
             let cleanup = match self.message(&id) {
                 Ok(m) => check(
                     m["id"] == id && m["isDraft"] == true,
@@ -373,7 +509,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         key: &str,
         boundary: &mut dyn delivery::SendBoundary,
     ) -> StageResult<Value> {
-        let draft = self.create(p, key, None).map_err(|e| {
+        let draft = self.create(p, key, None, true).map_err(|e| {
             let message = e
                 .summary
                 .get("message")

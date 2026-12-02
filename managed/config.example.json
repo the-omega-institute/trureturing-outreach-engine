@@ -87,6 +87,11 @@
     }
   },
   "mailbox_adapter": "unconfigured",
+  "mail": {
+    "display_timezone": "Asia/Singapore",
+    "max_quoted_html_bytes": 262144,
+    "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)"
+  },
   "home_domains": [
     "campus.example.invalid",
     "alumni.example.invalid"

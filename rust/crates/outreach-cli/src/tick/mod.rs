@@ -572,6 +572,12 @@ pub fn run<T: ReadTransport + Send>(
         },
     };
     let mut settings = env.config["mailbox"].clone();
+    for (key, value) in outreach_mail::presentation::mail_settings(&env.config)?
+        .as_object()
+        .expect("mail settings")
+    {
+        settings[key] = value.clone();
+    }
     settings["reconciled"] =
         env.tables["operations"]["processing_boundary"]["mailbox_reconciled"].clone();
     let mailbox = outreach_mail::GraphMailbox::new(

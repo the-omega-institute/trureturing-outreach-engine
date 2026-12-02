@@ -1,5 +1,5 @@
 //! MIME replies mirror managed/mailbox.py:1009-1071: source Message-ID in
-//! In-Reply-To/References, optional valid MS-OXOMSG index, reviewed body only.
+//! In-Reply-To/References, optional valid MS-OXOMSG index and alternative bodies.
 use crate::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) fn child_index(value: &str, now: f64, random: u8) -> Option<String> {
@@ -75,13 +75,16 @@ fn lines(raw: &[u8]) -> String {
         .map(|s| format!("{}\r\n", std::str::from_utf8(s).expect("base64 ASCII")))
         .collect()
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reply(
     packet: &Value,
     key: &str,
     source: &Value,
+    bodies: &(String, String),
     small: &[(Value, Vec<u8>)],
     now: f64,
     random: u8,
+    quote_source: bool,
 ) -> StageResult<Vec<u8>> {
     let mut out = String::new();
     for (name, value) in [
@@ -140,16 +143,30 @@ pub(crate) fn reply(
             encoded_header(&topic)
         ));
     }
+    out.push_str(&format!(
+        "{}: {}\r\n",
+        crate::presentation::HTML_FORMAT_HEADER,
+        if quote_source {
+            crate::presentation::HTML_QUOTED
+        } else {
+            crate::presentation::HTML_LETTER
+        }
+    ));
     out.push_str("MIME-Version: 1.0\r\n");
-    let mut content = s(&packet["body"]).replace("\r\n", "\n");
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    let content = content.replace('\n', "\r\n");
-    let text = format!(
-        "Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
-        lines(content.as_bytes())
+    let alternative = format!(
+        "outreach-alt-{}",
+        outreach_canon::sha256(format!("{key}:{random}").as_bytes())
     );
+    let mut text =
+        format!("Content-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n");
+    for (subtype, body) in [("plain", &bodies.0), ("html", &bodies.1)] {
+        let mut content = body.replace("\r\n", "\n");
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        text.push_str(&format!("--{alternative}\r\nContent-Type: text/{subtype}; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}", lines(content.replace('\n', "\r\n").as_bytes())));
+    }
+    text.push_str(&format!("--{alternative}--\r\n"));
     if small.is_empty() {
         out.push_str(&text);
     } else {

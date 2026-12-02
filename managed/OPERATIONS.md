@@ -480,6 +480,95 @@ is reported as deferred while other verified papers continue to the catalog.
 The next scheduled pass retries deferred identities from the same incoming-mail
 window; no discovery cursor advances past an unverified paper.
 
+## Mail HTML and quoted replies
+
+The reviewed packet's plain-text body remains the review and receipt identity.
+Delivery renders it to escaped HTML paragraphs in the owner's Outlook style.
+`mail.html_style` defaults to Aptos at 12pt in black, with the fallback fonts in
+`managed/config.example.json`. The only permitted CSS properties are the ordered
+`font-family`, integer `font-size` (6–36pt), and `color:rgb(r,g,b)` (0–255).
+URLs remain visible text. Changing this presentation setting does not rewrite
+reviewed packets or existing packet hashes. Tabs expand at eight-column stops;
+leading spaces and repeated space runs render as `&nbsp;` sequences. Each internal
+blank line (including whitespace-only lines) retains an empty paragraph. Line-end
+spaces and trailing empty paragraphs are deliberately dropped.
+
+New letters use Graph's HTML body. Replies use MIME with plain-text and HTML
+alternatives and preserve `In-Reply-To`, `References`, `Thread-Index`,
+`Thread-Topic` and the attempt header. Owner drafts (including replacements)
+contain only the reviewed letter: the plain alternative is the reviewed body,
+and the HTML alternative is its rendering. Outlook's reply composer appends the
+original at send time; a quote embedded in a Graph-created owner draft would
+appear as editable letter text. `create_draft` therefore requires an explicit
+`quote_source` keyword: owner saves/replacements pass `False`; engine sends and
+the engine-send acceptance command pass `True`.
+
+Only engine-sent replies whose To/Cc recipients all participated in the source's
+From/To/Cc include the answered message's quote. Adding any new recipient omits
+the source in both MIME alternatives. The thread read supplies the source text; one identity-checked source GET requests HTML using
+`Prefer: outlook.body-content-type="html"`. Owner drafts read that source with
+the ordinary text preference for threading headers. All reads retain immutable
+IDs. The HTML quote matches the owner's Outlook block: `appendonsend`, the 98%
+rule, the Calibri 11pt From/Sent/To/optional Cc/Subject header, its spacer, and a
+`div` containing the original HTML body fragment. Document wrappers and the
+head are removed while retaining safe raw fragment tokens. A body or content element
+terminates an unclosed head. The tokenizer drops all HTML5 comments (including
+abrupt, bogus and unterminated comments) and escapes malformed tag openers.
+It removes script, style, textarea, title, xmp, iframe, noembed, noframes,
+noscript and plaintext elements with their whole contents, as well as
+link/meta/base elements, event attributes, javascript URLs and CID images.
+`mail.max_quoted_html_bytes` defaults to 262144 UTF-8 bytes and accepts
+integers from 0 through 262144; an oversized source or filtered fragment falls
+back to the source's plain-text quote rendered as escaped HTML. The encoded MIME
+request must fit Graph's 4 MiB upload bound or creation stops before upload.
+Subject has no following line break. Empty Cc is omitted in both alternatives.
+The plain quote uses the same fields after 32 underscores. The letter has no trailing empty paragraph.
+
+`mail.display_timezone` defaults to `Asia/Singapore`. Both implementations use
+the same explicit fixed-offset table: `Asia/Singapore` (UTC+08:00), `Etc/UTC`,
+`Etc/GMT`, `Etc/GMT+1` through `Etc/GMT+12` (UTC minus that many hours), and
+`Etc/GMT-1` through `Etc/GMT-14` (UTC plus that many hours). These are exact,
+case-sensitive IANA names; all other values are rejected, including DST zones.
+The table applies modern fixed offsets at every date and does not model
+Singapore's historical offset changes. Neither implementation consults the host
+zone, locale or tzdata. Sent uses the source's `sentDateTime`, falling back to
+`receivedDateTime`, formatted in English as, for example,
+`Tuesday, December 1, 2026 8:58 AM`, with no leading day/hour zero or seconds.
+An absent timestamp renders empty; a malformed nonempty timestamp is rejected.
+
+New HTML letters carry `x-outreach-body-format: html-letter-v1`; engine replies
+with a source quote carry `html-quoted-v1`. This survives Graph's text preference
+and selects the same documented comparison on both packet text and readback:
+CRLF becomes LF, NBSP becomes space, horizontal space/tab runs become one space,
+each line is stripped of edge spaces, every run of one or more blank lines
+becomes exactly one blank line (`\n\n`), and edge newlines are removed. Single
+newlines stay single, so paragraph merges and splits remain owner edits.
+Leading indentation is ignored because Exchange's text projection may add
+spaces at paragraph edges. This does not rewrite packet bytes or hashes.
+Unmarked legacy plain-text letters
+retain exact comparison after the existing CRLF/trailing-newline handling.
+
+Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
+Only `html-quoted-v1` permits a quote suffix: the source identity is checked and
+both its plain alternative and the visible projection of its rendered, filtered
+HTML alternative are recomputed for that exact source.
+The suffix must match under the HTML normalization; generic email-header patterns
+never truncate letter comparisons. Failed creation/readback removes the newly
+created draft after checking that its immutable ID still denotes a draft,
+regardless of attachment size. A failed cleanup retains an explicit error and
+operation handle.
+
+Follow-up: the quote suffix is recomputed at readback from the current
+configuration and code. Changing `mail.display_timezone`, `mail.html_style` or
+the sanitizer between send and a crash-recovery lookup can change that suffix;
+a resulting readback mismatch leaves the entry for operator check rather than
+resending. Retain this behavior when changing presentation settings or code.
+
+Offline tests exercise synthetic Graph requests, parsed MIME and Python-first
+presentation scenarios. The owner's real Outlook observations on 2026-12-03
+establish the target markup and draft behavior; these offline tests verify the
+implementation against those observations without accessing a live mailbox.
+
 ## Close an owner question
 
 To close reviewed reply or research questions without requesting another CMA

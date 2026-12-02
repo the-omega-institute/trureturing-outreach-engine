@@ -133,6 +133,19 @@ fn parsed(raw: &str) -> Value {
 fn response(v: Value) -> Value {
     object([("body", v)])
 }
+fn html_source(mut source: Value) -> Value {
+    let text = s(&source["body"]["content"]);
+    source["body"] = object([
+        ("contentType", "html".into()),
+        (
+            "content",
+            crate::presentation::render_body(text, crate::presentation::DEFAULT_HTML_STYLE)
+                .expect("HTML")
+                .into(),
+        ),
+    ]);
+    source
+}
 fn page(rows: Vec<Value>) -> Value {
     response(object([("value", rows.into())]))
 }
@@ -216,9 +229,24 @@ fn parity(
     responses: Vec<Value>,
     run: impl FnOnce(&mut GraphMailbox<Fake, Credential, Time>) -> StageResult<Value>,
 ) {
+    let kwargs = if op == "create_draft" {
+        object([("quote_source", false.into())])
+    } else {
+        object([])
+    };
+    parity_with_kwargs(op, args, kwargs, responses, run);
+}
+fn parity_with_kwargs(
+    op: &str,
+    args: Vec<Value>,
+    kwargs: Value,
+    responses: Vec<Value>,
+    run: impl FnOnce(&mut GraphMailbox<Fake, Credential, Time>) -> StageResult<Value>,
+) {
     let expected = oracle(object([
         ("op", op.into()),
         ("args", args.into()),
+        ("kwargs", kwargs),
         ("responses", responses.clone().into()),
     ]));
     let mut b = box_with(responses);
@@ -356,7 +384,7 @@ fn python_parity_create_draft_json_and_mime() {
             response(m),
             page(vec![a]),
         ],
-        |b| b.create(&p, "stable-attempt", None),
+        |b| b.create(&p, "stable-attempt", None, false),
     );
     let mut p = packet();
     p["kind"] = "reply".into();
@@ -380,8 +408,113 @@ fn python_parity_create_draft_json_and_mime() {
             response(m),
             page(vec![a]),
         ],
-        |b| b.create(&p, "stable-attempt", None),
+        |b| b.create(&p, "stable-attempt", None, false),
     );
+}
+#[test]
+fn owner_and_engine_reply_mime_preserve_headers_and_review_identity() {
+    for quote_source in [false, true] {
+        let p = reply_packet();
+        let original_hash = outreach_canon::digest(&p).expect("packet hash");
+        let mut source = inbound(&p);
+        let mut index = vec![1, 1, 220, 74, 0, 0];
+        index.extend(0..16);
+        let parent = STANDARD.encode(&index);
+        source["internetMessageHeaders"] = vec![
+            object([("name", "Thread-Index".into()), ("value", parent.into())]),
+            object([
+                ("name", "Thread-Topic".into()),
+                ("value", "Original topic".into()),
+            ]),
+        ]
+        .into();
+        source["sentDateTime"] = "2026-12-01T00:58:59Z".into();
+        source["ccRecipients"] = Value::Array(vec![]);
+        let mut observed = message(&p);
+        let source_body = if quote_source {
+            html_source(source.clone())
+        } else {
+            source.clone()
+        };
+        let bodies = crate::presentation::draft_bodies(
+            s(&p["body"]),
+            &source_body,
+            s(&source["body"]["content"]),
+            quote_source,
+            crate::presentation::DEFAULT_HTML_STYLE,
+            crate::presentation::DEFAULT_DISPLAY_TIMEZONE,
+        )
+        .expect("presentation");
+        observed["body"]["content"] = bodies.0.clone().into();
+        observed["internetMessageHeaders"]
+            .as_array_mut()
+            .expect("headers")
+            .push(object([
+                ("name", crate::presentation::HTML_FORMAT_HEADER.into()),
+                (
+                    "value",
+                    if quote_source {
+                        crate::presentation::HTML_QUOTED
+                    } else {
+                        crate::presentation::HTML_LETTER
+                    }
+                    .into(),
+                ),
+            ]));
+        parity_with_kwargs(
+            "create_draft",
+            vec![p.clone(), "stable-attempt".into()],
+            object([("quote_source", quote_source.into())]),
+            vec![
+                page(vec![source]),
+                response(source_body),
+                response(object([("id", observed["id"].clone())])),
+                response(observed),
+                page(vec![attachment(&p)]),
+            ],
+            |b| {
+                let result = b.create(&p, "stable-attempt", None, quote_source)?;
+                let calls = &b.graph.transport.calls;
+                let mime = &calls[2]["body"];
+                assert_eq!(
+                    mime["body"],
+                    format!("{}\n", bodies.0.trim_end_matches('\n'))
+                );
+                assert_eq!(mime["html"], format!("{}\n", bodies.1));
+                let headers = &mime["mime"];
+                assert_eq!(headers["in-reply-to"], p["latest_inbound_message_id"]);
+                assert_eq!(headers["references"], p["latest_inbound_message_id"]);
+                assert_eq!(headers["thread-topic"], "Original topic");
+                assert_eq!(headers["x-outreach-attempt"], "stable-attempt");
+                let child = STANDARD
+                    .decode(s(&headers["thread-index"]))
+                    .expect("child index");
+                assert_eq!(&child[..child.len() - 5], index);
+                assert_eq!(
+                    s(&calls[1]["headers"]["prefer"]).contains("\"html\""),
+                    quote_source
+                );
+                if quote_source {
+                    assert!(
+                        s(&mime["html"])
+                            .contains("<b>Sent:</b> Tuesday, December 1, 2026 8:58 AM<br>")
+                    );
+                    assert!(!s(&mime["html"]).contains("<b>Cc:</b>"));
+                } else {
+                    assert_eq!(
+                        crate::presentation::reviewed_text(s(&mime["body"])),
+                        s(&p["body"]).trim_end_matches('\n')
+                    );
+                    assert!(!s(&mime["html"]).contains("appendonsend"));
+                }
+                assert_eq!(
+                    outreach_canon::digest(&p).expect("packet hash"),
+                    original_hash
+                );
+                Ok(result)
+            },
+        );
+    }
 }
 struct Refuse {
     called: usize,
@@ -498,7 +631,7 @@ fn auto_routed_reviewed_letter_with_user_decision_history_is_submitted() {
         page(vec![source.clone()]),
         page(vec![]),
         page(vec![source.clone()]),
-        response(source),
+        response(html_source(source)),
         response(object([("id", draft["id"].clone())])),
         response(draft),
         page(vec![attachment(p)]),
@@ -532,7 +665,10 @@ fn not_sent_preserves_original_preparation_reason_truncated_to_300_characters() 
     ] {
         let p = reply_packet();
         let source = inbound(&p);
-        let mut b = box_with(vec![page(vec![source.clone()]), response(source)]);
+        let mut b = box_with(vec![
+            page(vec![source.clone()]),
+            response(html_source(source)),
+        ]);
         b.graph.runtime.random_error = Some(error(kind, &message).summary);
         let mut boundary = Refuse { called: 0 };
         let e = b
@@ -744,7 +880,7 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
         page(vec![source.clone()]),
         page(vec![]),
         page(vec![source.clone()]),
-        response(source),
+        response(html_source(source)),
         response(object([("id", m["id"].clone())])),
         response(m),
         page(vec![a]),
@@ -846,7 +982,7 @@ fn large_attachment_readback_compares_bytes_and_total_limit_is_enforced() {
     ]);
     assert!(!b.matches(&m, &p, true).expect("changed bytes"));
     b.settings["max_total_attachment_bytes"] = 1.into();
-    assert!(b.create(&p, "stable", None).is_err());
+    assert!(b.create(&p, "stable", None, false).is_err());
 }
 #[test]
 fn draft_scan_failure_is_shared_only_until_next_tick_and_page_limit_is_bounded() {
@@ -951,7 +1087,13 @@ fn genuine_inbound_thread_index_matches_python_and_long_values_stay_raw() {
         ]
         .into(),
     )]);
-    let mime = crate::mime::reply(&p, "stable-attempt", &source, &[], now, 0).expect("MIME");
+    let bodies = (
+        s(&p["body"]).to_owned(),
+        crate::presentation::render_body(s(&p["body"]), crate::presentation::DEFAULT_HTML_STYLE)
+            .expect("HTML"),
+    );
+    let mime = crate::mime::reply(&p, "stable-attempt", &source, &bodies, &[], now, 0, false)
+        .expect("MIME");
     assert!(String::from_utf8_lossy(&mime).contains(&format!("Thread-Index: {child}\r\n")));
     let decoded = oracle(object([
         ("mime_only", true.into()),
@@ -1177,8 +1319,22 @@ fn mime_thread_topic_uses_packet_subject_and_recipient_headers_fold() {
             .into(),
         ),
     ]);
-    let raw =
-        crate::mime::reply(&p, "stable-attempt", &source, &[], 2_000_000_000., 0).expect("MIME");
+    let bodies = (
+        s(&p["body"]).to_owned(),
+        crate::presentation::render_body(s(&p["body"]), crate::presentation::DEFAULT_HTML_STYLE)
+            .expect("HTML"),
+    );
+    let raw = crate::mime::reply(
+        &p,
+        "stable-attempt",
+        &source,
+        &bodies,
+        &[],
+        2_000_000_000.,
+        0,
+        false,
+    )
+    .expect("MIME");
     let text = std::str::from_utf8(&raw).expect("UTF8");
     assert!(text.split("\r\n").all(|line| line.len() <= 998));
     let decoded = oracle(object([
@@ -1196,4 +1352,185 @@ fn mime_thread_topic_uses_packet_subject_and_recipient_headers_fold() {
             array(&p[field]).iter().map(s).collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn python_parity_html_owner_readback_and_pasted_headers() {
+    use crate::presentation::{HTML_FORMAT_HEADER, HTML_LETTER};
+    let mut p = packet();
+    p["attachments"] = Value::Array(vec![]);
+    p["body"] = "  x  <  y & 🙂\n\tα = β  \n\n\n \t\nAfter.".into();
+    let mut m = message(&p);
+    m["internetMessageHeaders"]
+        .as_array_mut()
+        .expect("headers")
+        .push(object([
+            ("name", HTML_FORMAT_HEADER.into()),
+            ("value", HTML_LETTER.into()),
+        ]));
+    // Synthetic Exchange projection of the rendered HTML, including NBSPs.
+    m["body"]["content"] = "\u{a0}\u{a0}x\u{a0}\u{a0}<\u{a0}\u{a0}y & 🙂\n\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}α = β\n\n\n\nAfter.".into();
+    parity(
+        "matches",
+        vec![m.clone(), p.clone()],
+        vec![page(vec![])],
+        |b| {
+            let result = b.matches(&m, &p, false)?;
+            assert!(result);
+            Ok(result.into())
+        },
+    );
+    let pasted =
+        "\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nOld body.";
+    m["body"]["content"] = format!("{}{pasted}", s(&m["body"]["content"])).into();
+    parity("matches", vec![m.clone(), p.clone()], vec![], |b| {
+        let result = b.matches(&m, &p, false)?;
+        assert!(!result);
+        Ok(result.into())
+    });
+    p["body"] = format!("{}{pasted}", s(&p["body"])).into();
+    parity(
+        "matches",
+        vec![m.clone(), p.clone()],
+        vec![page(vec![])],
+        |b| {
+            let result = b.matches(&m, &p, false)?;
+            assert!(result);
+            Ok(result.into())
+        },
+    );
+    // Unmarked legacy plain text still requires the exact reviewed spacing.
+    m["internetMessageHeaders"] = Value::Array(vec![]);
+    parity("matches", vec![m.clone(), p.clone()], vec![], |b| {
+        let result = b.matches(&m, &p, false)?;
+        assert!(!result);
+        Ok(result.into())
+    });
+}
+
+#[test]
+fn python_parity_small_and_empty_attachment_readback_failures_remove_created_draft() {
+    for small_attachment in [false, true] {
+        let mut p = packet();
+        if !small_attachment {
+            p["attachments"] = Value::Array(vec![]);
+        }
+        let mut m = message(&p);
+        m["body"]["content"] = "Changed after creation.".into();
+        parity(
+            "create_draft",
+            vec![p.clone(), "stable-attempt".into()],
+            vec![
+                page(vec![]),
+                response(object([("id", m["id"].clone())])),
+                response(m.clone()),
+                response(m.clone()),
+                response(object([])),
+            ],
+            |b| {
+                let result = b.create(&p, "stable-attempt", None, false);
+                assert!(result.is_err());
+                assert_eq!(
+                    b.graph.transport.calls.last().expect("cleanup")["method"],
+                    "DELETE"
+                );
+                result
+            },
+        );
+    }
+}
+
+#[test]
+fn python_parity_engine_quote_is_recomputed_for_the_exact_source() {
+    use crate::presentation::{HTML_FORMAT_HEADER, HTML_QUOTED};
+    let mut p = reply_packet();
+    p["attachments"] = Value::Array(vec![]);
+    p["body"] = "Reviewed.\n\nFrom: Reviewed example\nSent: Reviewed date\nTo: Owner\nEnd.".into();
+    let source = inbound(&p);
+    let mut html = html_source(source.clone());
+    html["body"]["content"] = "<head><style>global</style><body><p>Rendered &amp; 🙂 source.</p><script>hidden</script></body>".into();
+    let suffix = crate::presentation::quote_suffixes(
+        &html,
+        s(&source["body"]["content"]),
+        crate::presentation::DEFAULT_HTML_STYLE,
+        crate::presentation::DEFAULT_DISPLAY_TIMEZONE,
+        crate::presentation::DEFAULT_MAX_QUOTED_HTML_BYTES,
+    )
+    .expect("source quote")
+    .remove(1);
+    let mut m = message(&p);
+    m["body"]["content"] = format!("{}\n{suffix}", s(&p["body"])).into();
+    m["internetMessageHeaders"]
+        .as_array_mut()
+        .expect("headers")
+        .push(object([
+            ("name", HTML_FORMAT_HEADER.into()),
+            ("value", HTML_QUOTED.into()),
+        ]));
+    for changed in [false, true] {
+        let mut observed = m.clone();
+        if changed {
+            observed["body"]["content"] = format!(
+                "{}\nFrom: Unrelated\nSent: date\nTo: Owner\nOther source.",
+                s(&observed["body"]["content"])
+            )
+            .into();
+        }
+        let mut responses = vec![page(vec![source.clone()]), response(html.clone())];
+        if !changed {
+            responses.push(page(vec![]));
+        }
+        parity(
+            "matches",
+            vec![observed.clone(), p.clone()],
+            responses,
+            |b| {
+                let result = b.matches(&observed, &p, false)?;
+                assert_eq!(result, !changed);
+                Ok(result.into())
+            },
+        );
+    }
+}
+
+#[test]
+fn python_parity_new_recipient_suppresses_source_in_both_alternatives() {
+    let mut p = reply_packet();
+    p["attachments"] = Value::Array(vec![]);
+    let source = inbound(&p);
+    p["cc"] = vec![Value::from("new@example.invalid")].into();
+    let mut observed = message(&p);
+    observed["internetMessageHeaders"]
+        .as_array_mut()
+        .expect("headers")
+        .push(object([
+            ("name", crate::presentation::HTML_FORMAT_HEADER.into()),
+            ("value", crate::presentation::HTML_LETTER.into()),
+        ]));
+    parity_with_kwargs(
+        "create_draft",
+        vec![p.clone(), "stable-attempt".into()],
+        object([("quote_source", true.into())]),
+        vec![
+            page(vec![source.clone()]),
+            response(html_source(source)),
+            response(object([("id", observed["id"].clone())])),
+            response(observed),
+            page(vec![]),
+        ],
+        |b| {
+            let result = b.create(&p, "stable-attempt", None, true)?;
+            let mime = &b.graph.transport.calls[2]["body"];
+            assert_eq!(
+                mime["body"],
+                format!("{}\n", s(&p["body"]).trim_end_matches('\n'))
+            );
+            assert!(!s(&mime["html"]).contains("appendonsend"));
+            assert_eq!(
+                mime["mime"][crate::presentation::HTML_FORMAT_HEADER],
+                crate::presentation::HTML_LETTER
+            );
+            Ok(result)
+        },
+    );
 }

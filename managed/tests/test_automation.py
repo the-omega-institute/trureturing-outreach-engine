@@ -877,7 +877,7 @@ class AutomationTests(unittest.TestCase):
         row,result,graph,box=self.graph_reply();graph.send_failure=TimeoutError('Lost /send response')
         self.ledger.save(force=True)  # Send markers must bypass this fresh checkpoint.
         original_request=graph.request
-        def request_with_checkpoint(path,method='GET',body=None):
+        def request_with_checkpoint(path,method='GET',body=None,**kwargs):
             if path.endswith('/send'):
                 with tempfile.TemporaryDirectory() as temp:
                     recovered=Ledger(self.remote,temp)
@@ -885,7 +885,7 @@ class AutomationTests(unittest.TestCase):
                         self.assertEqual(recovered.tasks.db.execute(
                             "SELECT count(*) FROM events WHERE action='send-call'").fetchone()[0],1)
                     finally:recovered.tasks.close()
-            return original_request(path,method,body)
+            return original_request(path,method,body,**kwargs)
         graph.request=request_with_checkpoint
         delivery.advance(self.ledger,self.cfg,self.root,box)
         for _ in range(2):delivery.advance(self.ledger,self.cfg,self.root,box)
@@ -944,8 +944,9 @@ class AutomationTests(unittest.TestCase):
     def test_crash_before_send_marker_recovers_after_restoring_original_intent(self):
         class ProcessDeath(BaseException):pass
         row,result,graph,box=self.graph_reply();create=box.create_draft
-        def crash_after_draft(packet,key):
-            create(packet,key)
+        def crash_after_draft(packet,key, *, quote_source):
+            self.assertTrue(quote_source)
+            create(packet,key,quote_source=quote_source)
             raise ProcessDeath()
         with patch.object(box,'create_draft',side_effect=crash_after_draft),self.assertRaises(ProcessDeath):
             delivery.advance(self.ledger,self.cfg,self.root,box)
@@ -1069,7 +1070,8 @@ class AutomationTests(unittest.TestCase):
     def test_uncertain_owner_draft_expires_with_new_key_and_durable_absence_evidence(self):
         row,result,graph,box,intent=self.uncertain_owner_draft(delivery.DRAFT_INTENT_SETTLE_SECONDS+1)
         create=box.create_draft
-        def preserved(packet,key):
+        def preserved(packet,key, *, quote_source):
+            self.assertFalse(quote_source)
             self.assertNotEqual(key,intent['key'])
             with tempfile.TemporaryDirectory() as folder:
                 saved=Ledger(self.remote,folder)
@@ -1079,7 +1081,7 @@ class AutomationTests(unittest.TestCase):
                     self.assertEqual(data['draft_intent_expired'],[
                         {**intent,'confirmed_at':self.now,'replacement_key':key}])
                 finally:saved.tasks.close()
-            return create(packet,key)
+            return create(packet,key,quote_source=quote_source)
         with patch.object(box,'find',wraps=box.find) as find, \
                 patch.object(box,'create_draft',side_effect=preserved):
             delivery.advance(self.ledger,self.cfg,self.root,box)
@@ -1891,6 +1893,7 @@ class LiveMailboxRulesTests(unittest.TestCase):
         self.packet=json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
         self.packet.update(kind='reply',thread_id='thread',latest_inbound_message_id='<in>',user_decision_ever=False)
         self.latest={'id':'in','internetMessageId':'<in>','conversationId':'thread','isDraft':False,
+                     'body':{'contentType':'text','content':'Original text.'},
                      'receivedDateTime':'2026-10-31T10:00:00Z','from':{'emailAddress':{'address':'author@example.invalid'}},
                      'toRecipients':[{'emailAddress':{'address':'sender@example.invalid'}}],'ccRecipients':[]}
         self.sent={**self.latest,'id':'out','internetMessageId':'<out>','sentDateTime':'2026-10-30T10:00:00Z',
@@ -1906,7 +1909,7 @@ class LiveMailboxRulesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Reply-all'):self.box.preflight(self.packet,{'inputs':{'latest_sent_message_id':'<out>'}})
     def test_user_web_draft_is_never_overwritten(self):
         self.graph.pages.return_value=[self.latest,{**self.sent,'isDraft':True}]
-        with self.assertRaisesRegex(ValueError,'server draft'):self.box.create_draft(self.packet,'attempt')
+        with self.assertRaisesRegex(ValueError,'server draft'):self.box.create_draft(self.packet,'attempt', quote_source=False)
         self.assertFalse(any(c.args[1:] for c in self.graph.request.call_args_list))
     def test_wrong_account_and_unreconciled_boundary_fail_before_write(self):
         self.graph.request.return_value={'mail':'somebody@example.invalid'}
@@ -1954,7 +1957,8 @@ class LiveMailboxRulesTests(unittest.TestCase):
         attachment={'@odata.type':'#microsoft.graph.fileAttachment','name':source['name'],
                     'contentType':source['media_type'],'contentBytes':source['content_b64']}
         self.graph.mime.return_value={'id':'draft'}
-        self.graph.request.side_effect=[self.latest,observed,{}]
+        html_source={**self.latest,'body':{'contentType':'html','content':'<p>Original text.</p>'}}
+        self.graph.request.side_effect=[html_source,observed,{}]
         self.graph.pages.side_effect=[[self.latest,self.sent],[attachment]]
         result=self.box.submit(self.packet,'exact-attempt')
         mime=BytesParser(policy=policy.default).parsebytes(base64.b64decode(self.graph.mime.call_args.args[1]))
@@ -1965,7 +1969,7 @@ class LiveMailboxRulesTests(unittest.TestCase):
         self.assertEqual(result.locator,'draft')
         self.assertEqual(self.graph.request.call_args.args,('/me/messages/draft/send','POST',{}))
         self.graph.reset_mock();self.graph.mime.return_value={'id':'draft'}
-        self.graph.request.side_effect=[self.latest,{**observed,'body':{'contentType':'text','content':'server changed body'}}]
+        self.graph.request.side_effect=[html_source,{**observed,'body':{'contentType':'text','content':'server changed body'}}]
         self.graph.pages.side_effect=[[self.latest,self.sent]]
         with self.assertRaisesRegex(NotSent,'differs'):self.box.submit(self.packet,'different-attempt')
         self.assertFalse(any(len(c.args)>1 and c.args[1]=='POST' for c in self.graph.request.call_args_list))

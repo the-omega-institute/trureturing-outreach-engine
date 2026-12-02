@@ -1028,6 +1028,37 @@ does not perform a tick.
 
 ## Live Microsoft Graph mailbox adapter (cutover slice)
 
+`outreach-mail::presentation` mirrors `managed/mail_html.py` as pure functions:
+strict configurable Outlook CSS, escaped HTML paragraphs, source HTML fragment
+extraction, exact Outlook reply quotes, reviewed-part extraction and the
+existing owner-Sent whitespace normalization. The adapter uses HTML for new
+messages and multipart/alternative MIME for replies. Its required
+`quote_source` choice is false for owner saves/replacements and true for engine
+sends. Owner MIME contains only the reviewed letter; threading headers, attempts
+and attachment handling retain their existing behavior. Engine replies include
+the `appendonsend` marker, Outlook's 98% rule and Calibri 11pt header, optional
+Cc, the spacer and the source's own body fragment inside a `div`.
+
+The caller maps `mail.html_style` and `mail.display_timezone` to `html_style`
+and `display_timezone` in the reconciled adapter settings. Omission selects the
+same defaults as Python. Display time uses a pure fixed-offset lookup shared
+with Python: `Asia/Singapore` (UTC+08:00, the default), `Etc/UTC`, `Etc/GMT`,
+`Etc/GMT+1` through `Etc/GMT+12` (negative offsets), and `Etc/GMT-1` through
+`Etc/GMT-14` (positive offsets). Other zones, DST rules and historical changes
+(including Singapore's) are unsupported; Python rejects the same zone names.
+Formatting is English with no leading day/hour zeros or seconds, independent of
+the host zone, locale and tzdata. Only engine-send source GETs request HTML;
+owner source GETs and ordinary readback use Graph's text projection.
+
+The core's HTML duplicate-invitation guard excludes the exact marker and the
+previous Outlook quote. `scenarios/mail-html.json` contains Python-first cases,
+included by both scenario runners through the mail crate's `mail_html_scenarios`
+example. They cover owner/engine bodies, exact markup, every supported zone,
+invalid zones/timestamps, noon/midnight, date boundaries and legacy extraction.
+The MIME oracle compares both alternatives and preserved threading headers.
+See `managed/OPERATIONS.md` for configuration and the owner's verified Outlook
+observations from 2026-12-03.
+
 `outreach-mail::GraphMailbox` implements `mailbox::Mailbox`,
 `delivery::Mailbox` and `sent_events::Mailbox`. `ReleaseInputs` implements
 `mailbox::attachments::Inputs`; `ContactStore` implements

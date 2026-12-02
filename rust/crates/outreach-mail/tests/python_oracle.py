@@ -19,6 +19,7 @@ def normalized_body(raw, headers):
         msg = BytesParser(policy=policy.default).parsebytes(base64.b64decode(raw))
         return {'mime': {k.lower(): str(v) for k, v in msg.items()
                          if k.lower() not in {'content-type', 'content-transfer-encoding', 'mime-version'}},
+                'html': msg.get_body(preferencelist=('html',)).get_content().replace('\r\n', '\n') if msg.get_body(preferencelist=('html',)) else None,
                 'body': msg.get_body(preferencelist=('plain',)).get_content().replace('\r\n', '\n'),
                 'attachments': [{'name': a.get_filename(), 'media_type': a.get_content_type(),
                                  'bytes': base64.b64encode(a.get_payload(decode=True)).decode()}
@@ -73,7 +74,7 @@ def main(case):
     box = mailbox.GraphMailbox(mailbox.Graph('synthetic-placeholder'), case.get('settings', {'account': 'sender@example.invalid', 'reconciled': True}), clock=lambda: 2_000_000_000.)
     box.attempt_started = case.get('attempt_started', 2_000_000_000.)
     sleeps = []
-    with patch.object(mailbox, 'build_opener', return_value=Opener()), patch.object(mailbox.time, 'sleep', side_effect=sleeps.append):
+    with patch.object(mailbox, 'build_opener', return_value=Opener()), patch.object(mailbox.time, 'sleep', side_effect=sleeps.append), patch.object(mailbox.os, 'urandom', return_value=b'\x00'):
         op = case['op']; args = case.get('args', [])
         if op == 'sent_items' and args and args[0] is not None: args = [datetime.fromtimestamp(args[0], timezone.utc)]
         if op == '_read_sent_subjects': args = [datetime.fromtimestamp(v / 1_000_000, timezone.utc) for v in args]

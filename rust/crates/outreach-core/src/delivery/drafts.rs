@@ -364,6 +364,13 @@ fn plain(body: &str, html: bool) -> String {
             break;
         }
         if line.trim_start().starts_with('>')
+            || line.trim().len() >= 20
+                && line.trim().bytes().all(|c| c == b'_')
+                && source
+                    .iter()
+                    .skip(i + 1)
+                    .find(|next| !next.trim().is_empty())
+                    .is_some_and(|next| next.trim_start().starts_with("From:"))
             || line.trim() == "-----Original Message-----"
             || line.trim().starts_with("On ") && line.trim().ends_with("wrote:")
         {

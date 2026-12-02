@@ -166,7 +166,8 @@ def _body_text(content, html, *, strip_quotes=False):
 
 def own_body_text(content, html):
     """Extract the sender's own text ahead of the quoted correspondence."""
-    lines = [line.strip() for line in _body_text(content, html, strip_quotes=True).splitlines()]
+    from .mail_html import reviewed_text
+    lines = [line.strip() for line in reviewed_text(_body_text(content, html, strip_quotes=True)).splitlines()]
     for i, line in enumerate(lines):
         outlook = line.lower().startswith('from:') and any(
             OUTLOOK_HEADER.match(header) for header in lines[i+1:i+5])

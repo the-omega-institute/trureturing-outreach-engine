@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 from managed import mailbox
 from managed.queue import GateError, digest
 from managed.transports import NotSent
+from test_reply_threading import exchange_text
 
 
 MIB = 1024 * 1024
@@ -34,15 +35,20 @@ class FakeGraph(mailbox.Graph):
         self.upload_fault = None
         self.inbound = {'id': 'source', 'internetMessageId': '<source@example.invalid>',
                         'isDraft': False, 'conversationId': 'thread', 'receivedDateTime': STAMP,
-                        'from': {'emailAddress': {'address': 'author@example.invalid'}}}
+                        'from': {'emailAddress': {'address': 'author@example.invalid'}},
+                        'body': {'contentType': 'text', 'content': 'Original text.'}}
 
-    def request(self, path, method='GET', body=None, *, raw_response=False):
+    def request(self, path, method='GET', body=None, *, raw_response=False, html_body=False):
         path = path.split('?', 1)[0]
         self.calls.append((method, path))
         if method == 'POST' and path == '/me/messages':
             self.files = [{**a, 'id': 'small', 'size': len(base64.b64decode(a['contentBytes'])) + 161}
                           for a in body['attachments']]
             self.draft = {k: v for k, v in body.items() if k != 'attachments'}
+            from managed.firstcontact_history import _body_text
+            self.projected_body = (exchange_text(body['body']['content'])
+                                   if body['body']['contentType'].lower() == 'html'
+                                   else _body_text(body['body']['content'], False).lstrip('\n'))
             self.draft.update(id='new-draft', isDraft=True, createdDateTime=STAMP)
             return {'id': 'new-draft'}
         if method == 'POST' and path.endswith('/attachments/createUploadSession'):
@@ -57,9 +63,9 @@ class FakeGraph(mailbox.Graph):
         if path == '/me':
             return {'mail': 'sender@example.invalid'}
         if path == '/me/messages/source':
-            return self.inbound
+            return {**self.inbound, 'body': {'contentType': 'html', 'content': '<p>Original text.</p>'}} if html_body else self.inbound
         if path == '/me/messages/new-draft':
-            return self.draft
+            return {**self.draft, 'body': {'contentType': 'text', 'content': self.projected_body}}
         if path == '/me/messages/new-draft/attachments/large/$value' and raw_response:
             return bytes(self.data)
         if path == '/me/messages/new-draft/attachments/small':
@@ -69,11 +75,12 @@ class FakeGraph(mailbox.Graph):
     def mime(self, path, content):
         parsed = BytesParser(policy=policy.default).parsebytes(base64.b64decode(content))
         body = {
-            'subject': parsed['Subject'], 'body': {'contentType': 'text', 'content': parsed.get_body().get_content()},
+            'subject': parsed['Subject'], 'body': {'contentType': 'html', 'content': parsed.get_body(preferencelist=('html',)).get_content()},
             'from': {'emailAddress': {'address': str(parsed['From'])}},
             'toRecipients': [{'emailAddress': {'address': str(parsed['To'])}}], 'ccRecipients': [],
             'internetMessageHeaders': [{'name': 'In-Reply-To', 'value': str(parsed['In-Reply-To'])},
-                                       {'name': 'X-Outreach-Attempt', 'value': str(parsed['X-Outreach-Attempt'])}],
+                                       {'name': 'X-Outreach-Attempt', 'value': str(parsed['X-Outreach-Attempt'])},
+                                       {'name': 'x-outreach-body-format', 'value': str(parsed['x-outreach-body-format'])}],
             'conversationId': 'thread',
             'attachments': [{'@odata.type': mailbox.FILE_ATTACHMENT, 'name': a.get_filename(),
                              'contentType': a.get_content_type(),
@@ -183,7 +190,7 @@ class GraphUploadTests(unittest.TestCase):
             return False
 
         self.graph.upload_fault = lose_first_response
-        self.box.create_draft(self.packet, 'key')
+        self.box.create_draft(self.packet, 'key', quote_source=False)
         self.assertEqual([r.get_method() for r in self.graph.http], ['PUT', 'GET', 'PUT'])
         self.assertIsNone(self.graph.http[1].get_header('Authorization'))
         self.assertEqual(self.graph.http[2].get_header('Content-range'), 'bytes 3932160-5242879/5242880')
@@ -198,7 +205,7 @@ class GraphUploadTests(unittest.TestCase):
             raise HTTPError(self.graph.url, 404, 'Session closed', None, None)
 
         self.graph.upload_fault = lose_final_response
-        draft = self.box.create_draft(self.packet, 'key')
+        draft = self.box.create_draft(self.packet, 'key', quote_source=False)
         self.assertEqual(draft['id'], 'new-draft')
         self.assertEqual([r.get_method() for r in self.graph.http], ['PUT', 'GET'])
 
@@ -219,7 +226,7 @@ class GraphUploadTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.graph.url = url
                 with self.assertRaisesRegex(GateError, 'HTTPS on an allowed Microsoft host'):
-                    self.box.create_draft(self.packet, 'key')
+                    self.box.create_draft(self.packet, 'key', quote_source=False)
                 self.opener.assert_not_called()
                 self.assertIsNone(self.graph.draft)
 
@@ -235,7 +242,7 @@ class GraphUploadTests(unittest.TestCase):
 
     def test_small_attachment_stays_inline_and_is_checked_byte_for_byte(self):
         self.small()
-        draft = self.box.create_draft(self.packet, 'key')
+        draft = self.box.create_draft(self.packet, 'key', quote_source=False)
         self.opener.assert_not_called()
         self.assertEqual(self.graph.files[0]['contentBytes'], self.packet['attachments'][0]['content_b64'])
         self.graph.files[0]['contentBytes'] = base64.b64encode(b'X' * len(b'small attachment')).decode()

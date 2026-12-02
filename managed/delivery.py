@@ -574,12 +574,19 @@ def _create_replacement(mailbox, packet, key, old_remote_id):
     require(callable(creator), 'Mailbox adapter cannot create a replacement draft')
     try:
         signature=inspect.signature(creator)
+        accepts_quote=('quote_source' in signature.parameters or
+                       any(p.kind == inspect.Parameter.VAR_KEYWORD
+                           for p in signature.parameters.values()))
         accepts_replacing=('replacing' in signature.parameters or
                            any(p.kind == inspect.Parameter.VAR_KEYWORD
                                for p in signature.parameters.values()))
     except (TypeError, ValueError):
         accepts_replacing=True
-    return creator(packet, key, replacing=old_remote_id) if accepts_replacing else creator(packet, key)
+        accepts_quote=True
+    kwargs = {'replacing': old_remote_id} if accepts_replacing else {}
+    if accepts_quote:
+        kwargs['quote_source'] = False
+    return creator(packet, key, **kwargs)
 
 
 def _delete_remote_draft(mailbox, remote_id):

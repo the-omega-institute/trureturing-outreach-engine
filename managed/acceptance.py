@@ -74,7 +74,7 @@ def delivery(mailbox, test_id, recipient, state_path, reply_to=None):
     if state['phase'] == 'new':
         state['phase'] = 'creating-draft'
         save()
-        draft = mailbox.create_draft(approved, key)
+        draft = mailbox.create_draft(approved, key, quote_source=True)
         state.update(phase='draft-verified', draft_id=draft['id'], conversation_id=draft['conversationId'])
         save()
     elif state['phase'] == 'creating-draft':

@@ -1,0 +1,382 @@
+"""Pure presentation of reviewed plain text; packet bytes/hashes stay unchanged."""
+import re
+from datetime import datetime, timedelta, timezone
+from html import escape, unescape
+
+from .queue import require
+
+DEFAULT_HTML_STYLE = ('font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; '
+                      'font-size:12pt; color:rgb(0,0,0)')
+QUOTE_SEPARATOR = '________________________________'
+DEFAULT_DISPLAY_TIMEZONE = 'Asia/Singapore'
+DEFAULT_MAX_QUOTED_HTML_BYTES = 256 * 1024
+HTML_FORMAT_HEADER = 'x-outreach-body-format'
+HTML_LETTER = 'html-letter-v1'
+HTML_QUOTED = 'html-quoted-v1'
+# Explicit modern fixed offsets, shared with Rust; no host tzdata or DST rules.
+DISPLAY_OFFSETS = {'Asia/Singapore': 480, 'Etc/UTC': 0, 'Etc/GMT': 0,
+                   **{f'Etc/GMT{sign}{hour}': direction * hour * 60
+                      for sign, direction, maximum in (('+', -1, 12), ('-', 1, 14))
+                      for hour in range(1, maximum + 1)}}
+_WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+           'September', 'October', 'November', 'December')
+_TIMESTAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+                        r'(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])')
+_STYLE = re.compile(
+    r'font-family:[A-Za-z][A-Za-z0-9_ -]*(?:,[A-Za-z][A-Za-z0-9_ -]*)*; '
+    r'font-size:([0-9]{1,2})pt; color:rgb\(([0-9]{1,3}),([0-9]{1,3}),([0-9]{1,3})\)')
+_QUOTE = re.compile(
+    r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
+    r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
+
+
+def validate_style(style):
+    """Allow only the three presentation properties, with bounded CSS values."""
+    match = _STYLE.fullmatch(style) if isinstance(style, str) and len(style) <= 512 else None
+    require(match is not None and 6 <= int(match[1]) <= 36
+            and all(int(match[i]) <= 255 for i in (2, 3, 4)), 'Invalid mail.html_style')
+    return style
+
+
+def render_body(text, style=DEFAULT_HTML_STYLE):
+    """Eight-column tabs; preserve indentation, space/blank runs; drop line-end spaces."""
+    style = validate_style(style)
+    lines = [line.expandtabs(8).rstrip(' ') for line in text.replace('\r\n', '\n').split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
+    div = '<div style="' + style + '">'
+    result, paragraph = [], []
+    def flush():
+        if paragraph:
+            result.append(div + '<br>'.join(paragraph) + '</div>')
+            paragraph.clear()
+    for line in lines:
+        if line:
+            line = escape(line)
+            line = re.sub(r'^ +| {2,}', lambda m: '&nbsp;' * len(m[0]), line)
+            paragraph.append(line)
+        else:
+            flush()
+            result.append(div + '<br></div>')
+    flush()
+    return ''.join(result) or div + '<br></div>'
+
+
+def normalize_html_text(text):
+    """HTML comparison only: NBSP/tab/space runs, line ends and blank runs fold.
+
+    Blank-line runs become one blank line; single newlines remain distinct.
+    Exchange may add spaces at paragraph edges, so leading indentation is ignored
+    along with trailing spaces. Packet bytes, hashes and legacy plain-text
+    equality never pass through this function.
+    """
+    text = text.replace('\r\n', '\n').replace('\u00a0', ' ')
+    text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip(' ') for line in text.split('\n'))
+    return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
+
+
+def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
+    normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
+    actual, expected = normalize(actual), normalize(expected)
+    if actual == expected:
+        return True
+    # Only exact, recomputed source suffixes are eligible. Never recognize a
+    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
+    return any(suffix and actual.endswith('\n' + suffix)
+               and normalize(actual[:-len(suffix)]) == expected
+               for suffix in map(normalize, quote_suffixes))
+
+
+def is_html_letter(message):
+    return (str(message.get('body', {}).get('contentType', '')).lower() == 'html'
+            or any(h.get('name', '').lower() == HTML_FORMAT_HEADER
+                   and h.get('value') in (HTML_LETTER, HTML_QUOTED)
+                   for h in message.get('internetMessageHeaders', [])))
+
+
+def validate_quote_limit(value):
+    require(type(value) is int and 0 <= value <= DEFAULT_MAX_QUOTED_HTML_BYTES,
+            'Invalid mail.max_quoted_html_bytes')
+    return value
+
+
+def mail_settings(config):
+    mail = config.get('mail', {})
+    require(isinstance(mail, dict) and set(mail) <= {
+        'html_style', 'display_timezone', 'max_quoted_html_bytes'}, 'Invalid mail configuration')
+    return {'html_style': validate_style(mail.get('html_style', DEFAULT_HTML_STYLE)),
+            'display_timezone': validate_display_timezone(mail.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE)),
+            'max_quoted_html_bytes': validate_quote_limit(mail.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))}
+
+
+def can_quote(source, recipients):
+    participants = {v.get('emailAddress', {}).get('address', '').casefold()
+                    for v in [source.get('from', {}), *source.get('toRecipients', []),
+                              *source.get('ccRecipients', [])]}
+    return all(a.casefold() in participants for a in recipients)
+
+
+def reviewed_text(text):
+    """Graph's text before an Outlook quote; preserve legacy newline normalization."""
+    text = text.replace('\r\n', '\n')
+    match = _QUOTE.search(text)
+    return (text[:match.start()] if match else text).rstrip('\n')
+
+
+def normalized_reviewed_text(text):
+    """The existing owner-Sent comparison's whitespace normalization."""
+    return ' '.join(reviewed_text(text).split())
+
+
+def reviewed_html(content):
+    """Drop the Outlook quote header and everything after it for HTML guards."""
+    match = re.search(r'''<div\b[^>]*\bid\s*=\s*["'](?:appendonsend|divRplyFwdMsg)["']''', content, re.I)
+    return content[:match.start()] if match else content
+
+
+# HTML token boundaries use ASCII whitespace, including form feed, not \s.
+_HTML_SPACE = ' \t\r\n\f'
+_RAW_TEXT = {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
+             'noframes', 'noscript', 'plaintext'}
+
+
+def _comment_end(content, start):
+    """HTML5 comment start/end states, including abrupt and nested endings."""
+    i = start + 4  # after <!--
+    if content.startswith('>', i):
+        return i + 1
+    if content.startswith('->', i):
+        return i + 2
+    while i < len(content):
+        if content.startswith('-->', i):
+            return i + 3
+        if content.startswith('--!>', i):
+            return i + 4
+        i += 1
+    return i  # An unterminated comment consumes the rest of the input.
+
+
+def _tag(content, start):
+    """Return a complete tag and attribute spans, or None for an unsafe opener.
+
+    Follow HTML's quoted/unquoted value boundaries and slash recovery (including
+    <p/onload=x>). Reject malformed names/values rather than emitting parse-error
+    tokens. A caller escapes only their '<' and continues scanning for markup.
+    """
+    i = start + 1
+    closing = content.startswith('/', i)
+    i += closing
+    name_start = i
+    if i == len(content) or not ('a' <= content[i].lower() <= 'z' and content[i].isascii()):
+        return None
+    while i < len(content) and content[i] not in _HTML_SPACE + '/>':
+        if not (content[i].isascii() and (content[i].isalnum() or content[i] in '-:_.')):
+            return None
+        i += 1
+    tag = content[name_start:i].lower()
+    attrs = []
+    while i < len(content):
+        attr_start = i
+        while i < len(content) and content[i] in _HTML_SPACE + '/':
+            if content.startswith('/>', i):
+                return i + 2, tag, closing, attrs
+            i += 1
+        if i == len(content):
+            return None
+        if content[i] == '>':
+            return i + 1, tag, closing, attrs
+        name_start = i
+        while i < len(content) and content[i] not in _HTML_SPACE + '=/>':
+            if content[i] in '\"\'<`\0':
+                return None
+            i += 1
+        if i == name_start:
+            return None
+        name = content[name_start:i].lower()
+        name_end = i
+        while i < len(content) and content[i] in _HTML_SPACE:
+            i += 1
+        value = ''
+        if i < len(content) and content[i] == '=':
+            i += 1
+            while i < len(content) and content[i] in _HTML_SPACE:
+                i += 1
+            if i == len(content):
+                return None
+            value_start = i
+            if content[i] in '\"\'':
+                end = content.find(content[i], i + 1)
+                if end == -1 or '\0' in content[i:end]:
+                    return None
+                i = end + 1
+                # A missing separator is malformed. Removing an event attribute
+                # from <s onload="x"cript> must never manufacture <script>.
+                if i < len(content) and content[i] not in _HTML_SPACE + '/>':
+                    return None
+            else:
+                while i < len(content) and content[i] not in _HTML_SPACE + '>':
+                    if content[i] in '\"\'<`=\0':
+                        return None
+                    i += 1
+                if i == value_start:
+                    return None
+            value = content[value_start:i]
+        else:
+            i = name_end
+        attrs.append((attr_start, i, name, value))
+    return None
+
+
+def _url(value):
+    return ''.join(c for c in unescape(value.strip('\"\'')) if ord(c) > 32).lower()
+
+
+def html_fragment(content):
+    """Drop comments and active/global markup; retain safe raw fragment tokens."""
+    result, i, head, hidden = [], 0, False, None
+    while i < len(content):
+        start = content.find('<', i)
+        if start == -1:
+            if not head and not hidden:
+                result.append(content[i:])
+            break
+        if not head and not hidden:
+            result.append(content[i:start])
+        i = start
+        if hidden:
+            # Raw text ignores comments and nested tags. Only its own complete
+            # end tag can resume output; plaintext never resumes, even at </plaintext>.
+            token = _tag(content, i) if content.startswith('</', i) else None
+            if token and token[2] and token[1] == hidden:
+                i, hidden = token[0], None
+            else:
+                i += 1
+            continue
+        if content.startswith('<!--', i):
+            i = _comment_end(content, i)
+            continue
+        if content.startswith(('<!', '<?'), i) or (content.startswith('</', i)
+                and (i + 2 == len(content) or not content[i + 2].isascii()
+                     or not content[i + 2].isalpha())):
+            # Bogus comments terminate at the first '>', regardless of quotes.
+            end = content.find('>', i + 2)
+            i = len(content) if end == -1 else end + 1
+            continue
+        token = _tag(content, i)
+        if token is None:
+            if not head:
+                result.append('&lt;')
+            i += 1
+            continue
+        end, tag, closing, attrs = token
+        i = end
+        if head and (closing or tag in {
+                'html', 'head', 'title', 'base', 'basefont', 'bgsound', 'link', 'meta',
+                'noscript', 'noframes', 'style', 'script', 'template'}):
+            if closing and tag == 'head':
+                head = False
+            elif not closing and tag in _RAW_TEXT:
+                hidden = tag
+            continue
+        head = False  # A body or other content element terminates an unclosed head.
+        if tag == 'head' and not closing:
+            head = True
+        elif tag in _RAW_TEXT:
+            if not closing:
+                if tag == 'plaintext':
+                    break
+                hidden = tag
+        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base'}:
+            pass
+        else:
+            if tag == 'img' and not closing and any(
+                    name == 'src' and _url(value).startswith('cid:') for _, _, name, value in attrs):
+                continue
+            previous = start
+            for attr_start, attr_end, name, value in attrs:
+                if name.startswith('on') or _url(value).startswith('javascript:'):
+                    result.append(content[previous:attr_start])
+                    previous = attr_end
+            result.append(content[previous:end])
+    return ''.join(result)
+
+
+def validate_display_timezone(zone):
+    require(isinstance(zone, str) and zone in DISPLAY_OFFSETS, 'Invalid mail.display_timezone')
+    return zone
+
+
+def format_sent(value, display_timezone=DEFAULT_DISPLAY_TIMEZONE):
+    """Outlook English display time, independent of host locale and time zone."""
+    offset = DISPLAY_OFFSETS[validate_display_timezone(display_timezone)]
+    if value == '':
+        return ''
+    require(isinstance(value, str) and _TIMESTAMP.fullmatch(value) is not None,
+            'Invalid reply source timestamp')
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        stamp = stamp.astimezone(timezone(timedelta(minutes=offset)))
+    except (ValueError, OverflowError):
+        require(False, 'Invalid reply source timestamp')
+    return (f'{_WEEKDAYS[stamp.weekday()]}, {_MONTHS[stamp.month - 1]} {stamp.day}, '
+            f'{stamp.year:04d} {stamp.hour % 12 or 12}:{stamp.minute:02d} '
+            + ('AM' if stamp.hour < 12 else 'PM'))
+
+
+def quote_fields(source, display_timezone=DEFAULT_DISPLAY_TIMEZONE):
+    def recipient(value):
+        fields = value.get('emailAddress', {})
+        address = fields.get('address') or ''
+        name = fields.get('name') or ''
+        return f'{name} <{address}>' if name and name != address else address
+    fields = [('From', recipient(source.get('from', {}))),
+              ('Sent', format_sent(source.get('sentDateTime') or source.get('receivedDateTime') or '',
+                                   display_timezone)),
+              ('To', '; '.join(recipient(value) for value in source.get('toRecipients', [])))]
+    if source.get('ccRecipients'):
+        fields.append(('Cc', '; '.join(recipient(value) for value in source['ccRecipients'])))
+    return fields + [('Subject', source.get('subject') or '')]
+
+
+def reply_bodies(body, source, source_text, style=DEFAULT_HTML_STYLE,
+                 display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                 max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    validate_quote_limit(max_quoted_html_bytes)
+    require(str(source.get('body', {}).get('contentType', '')).lower() == 'html',
+            'Graph did not return HTML reply source')
+    fields = quote_fields(source, display_timezone)
+    plain = body + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
+        name + ': ' + value + '\n' for name, value in fields) + '\n' + source_text
+    content = source['body'].get('content', '')
+    fragment = (html_fragment(content) if len(content.encode('utf-8')) <= max_quoted_html_bytes
+                else render_body(source_text, style))
+    if len(fragment.encode('utf-8')) > max_quoted_html_bytes:
+        fragment = render_body(source_text, style)
+    html = (render_body(body, style) + '<div id="appendonsend"></div>'
+            + '<hr tabindex="-1" style="display:inline-block; width:98%">'
+            + '<div id="divRplyFwdMsg" dir="ltr">'
+            + '<font face="Calibri, sans-serif" color="#000000" style="font-size:11pt">'
+            + '<br>'.join('<b>' + name + ':</b> ' + escape(value) for name, value in fields)
+            + '</font> <div>&nbsp;</div></div><div>'
+            + fragment + '</div>')
+    return plain, html
+
+
+def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
+                   display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                   max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    from .firstcontact_history import _body_text
+    plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
+    return plain, _body_text(html, True)
+
+
+def draft_bodies(body, source, source_text, *, quote_source: bool,
+                 style=DEFAULT_HTML_STYLE, display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                 max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES, recipients=None):
+    """Owner composers contain only the letter; engine sends include the source."""
+    validate_display_timezone(display_timezone)
+    validate_quote_limit(max_quoted_html_bytes)
+    quote_source = quote_source and (recipients is None or can_quote(source, recipients))
+    return (reply_bodies(body, source, source_text, style, display_timezone, max_quoted_html_bytes) if quote_source
+            else (body, render_body(body, style)))

@@ -142,7 +142,10 @@ impl mail::Mailbox for Mailbox {
         self.fake.call(
             "create_draft",
             vec![i.packet.clone(), string(&i.key)],
-            object([("replacing", string(&i.replacing))]),
+            object([
+                ("replacing", string(&i.replacing)),
+                ("quote_source", false.into()),
+            ]),
         )
     }
     fn delete_draft(&mut self, permit: Persisted<mail::DraftId>) -> StageResult<Value> {

@@ -343,6 +343,8 @@ def main():
         case = json.loads(path.read_text()); execute(case)
         counts[case['stage']] = counts.get(case['stage'], 0) + 1
     assert sum(counts.values()) >= 40
+    from mail_html import check as check_mail_html
+    counts['mail-html'] = check_mail_html()
     print(canonical({'passed': sum(counts.values()), 'stages': counts}))
 
 

@@ -27,7 +27,7 @@ class StaleDraftGraph(DraftGraph):
                 'createdDateTime': '2026-11-01T06:00:00Z',
                 'lastModifiedDateTime': '2026-11-01T06:00:00Z'}
 
-    def request(self, path, method='GET', body=None):
+    def request(self, path, method='GET', body=None, **kwargs):
         if path == '/me/mailFolders/deleteditems?$select=id':
             self.calls.append((path, method, body))
             return {'id': 'deleted-folder'}
@@ -47,7 +47,7 @@ class StaleDraftGraph(DraftGraph):
         if identity in self.deleted:
             self.calls.append((path, method, body))
             return copy.deepcopy(self.deleted[identity])
-        return super().request(path, method, body)
+        return super().request(path, method, body, **kwargs)
 
     def pages(self, path):
         rows = super().pages(path)

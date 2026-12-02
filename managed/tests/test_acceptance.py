@@ -16,7 +16,8 @@ class Mailbox:
         self.changed = False
 
     def verify_owner(self): return a.mailbox_address()
-    def create_draft(self, packet, key):
+    def create_draft(self, packet, key, *, quote_source):
+        assert quote_source is True
         self.creates += 1
         return self.draft
     def message(self, identity): return self.draft

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/outreach-canon", "crates/outreach-model", "crates/outreach-core", "crates/outreach-cli", "crates/outreach-ledger", "crates/outreach-cma"]
+members = ["crates/outreach-canon", "crates/outreach-model", "crates/outreach-core", "crates/outreach-cli", "crates/outreach-ledger", "crates/outreach-cma", "crates/outreach-mail"]
 resolver = "3"
 
 [workspace.package]

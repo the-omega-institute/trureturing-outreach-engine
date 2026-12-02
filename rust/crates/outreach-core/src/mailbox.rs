@@ -4,6 +4,10 @@ pub mod attachments;
 mod inbound;
 mod intake;
 mod subjects;
+pub use subjects::{
+    requirement as sent_subject_requirement, sent_match as match_sent_subject,
+    stamp as utc_stamp_micros,
+};
 pub mod triage;
 use crate::mathesis_delivery::StageResult;
 use crate::{array, casefold, object, s, string, truth};

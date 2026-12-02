@@ -3,7 +3,7 @@ use crate::{
     ingest::Replay,
     mathesis_delivery::{DeliveryPorts, StageError},
 };
-pub(crate) fn stamp(micros: i64) -> String {
+pub fn stamp(micros: i64) -> String {
     let day = micros.div_euclid(86_400_000_000) + 719163;
     let mut year = (day / 366 + 1).max(1);
     while crate::validation::iso_day(&format!("{:04}-01-01", year + 1)).is_some_and(|d| d <= day) {
@@ -171,7 +171,7 @@ fn registered(sent: &Value, persons: &[Value], account: &str) -> Option<Value> {
     }
     None
 }
-pub(crate) fn requirement(m: &Value) -> Option<&'static str> {
+pub fn requirement(m: &Value) -> Option<&'static str> {
     let subject = s(&m["subject"]);
     let prefix =
         crate::regex(r"(?i)^\s*(?:(?:re|fw|fwd|aw|回复|答复)\s*[:：]\s*)+").expect("regex");
@@ -192,7 +192,7 @@ pub(crate) fn requirement(m: &Value) -> Option<&'static str> {
     }
     None
 }
-pub(crate) fn sent_match(
+pub fn sent_match(
     m: &Value,
     persons: &[Value],
     account: &str,

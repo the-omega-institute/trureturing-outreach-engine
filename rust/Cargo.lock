@@ -252,6 +252,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "outreach-mail"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "outreach-canon",
+ "outreach-core",
+ "regex",
+]
+
+[[package]]
 name = "outreach-model"
 version = "0.1.0"
 dependencies = [

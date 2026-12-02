@@ -33,7 +33,8 @@ use outreach_canon::{Error, Result, Value};
 pub use reviews::{reviewable, reviews};
 pub use status::{StatusInput, status};
 pub const OWNER_QUESTION_AGE: f64 = 2.0 * 86400.0;
-pub use text::{casefold, py_str, truth};
+pub use registry::{people as registry_people, reply_refusal as registry_reply_refusal};
+pub use text::{casefold, lower, py_str, truth};
 
 pub fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())

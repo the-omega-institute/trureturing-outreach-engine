@@ -25,6 +25,10 @@ packages forbid unsafe code. Clippy requires time through explicit inputs/ports
 and bans `HashMap`/`HashSet`; use ordered collections such as `BTreeMap`/`BTreeSet`
 or `IndexMap`/`IndexSet` when those dependencies are introduced.
 
+`outreach-mail` is an adapter leaf depending on core and canon. Its live Graph,
+Release attachment-input and private contact-table implementations are described
+below. No scheduled entry point instantiates them in this slice.
+
 ## Run
 
 From `rust/`:
@@ -1003,3 +1007,72 @@ does not perform a tick.
 - [ ] **Composition and rollout:** compose the remaining live ports, preserve
   the existing single-writer concurrency group, switch the scheduled entry
   point, and verify recovery/rollback before retiring Python execution.
+
+## Live Microsoft Graph mailbox adapter (cutover slice)
+
+`outreach-mail::GraphMailbox` implements `mailbox::Mailbox`,
+`delivery::Mailbox` and `sent_events::Mailbox`. `ReleaseInputs` implements
+`mailbox::attachments::Inputs`; `ContactStore` implements
+`delivery::MailRegistry` and `sent_events::ContactTables`. All existing write
+methods consume the original snapshot-bound core permits. The existing core
+`SendBoundary` remains the send checkpoint authority. The only core changes are
+public exports of existing Unicode/registry and Sent-subject/UTC helpers, so the
+adapter can reuse the same logic without copying it or changing port contracts.
+
+Construction does not contact a provider. Compose `Graph::new` with
+`LiveTransport`, `EnvironmentCredentials` and `LiveRuntime::new(clock)`, then
+`GraphMailbox::new(graph, reconciled_settings)`. The clock belongs to the caller.
+`EnvironmentCredentials` consumes `OUTREACH_GRAPH_ACCESS_TOKEN`, exactly the
+scheduled Python adapter's runtime credential boundary; it never performs login,
+refresh or token rotation. One token is retained for the Graph client's lifetime.
+The existing hosted credential-custody step remains responsible for renewal.
+
+The Rust transport drives `curl` directly (no shell, Python or old tick).
+Redirects and curl retries are disabled; HTTPS, request headers, request bodies,
+timeouts and retry decisions are set by Rust. The URL and bearer travel through
+stdin, not process arguments. Binary request bodies use mode-0600 files in a
+mode-0700 temporary directory removed on drop. Raw transport errors and response
+bodies never enter error summaries. `gh` and scoped `git` command arguments for
+private input Releases/contact tables mirror the existing Python boundaries.
+`ContactStore` requires an explicit separate private checkout and data branch;
+its push path requires the serialized hosted writer flag. No adapter writes the
+production ledger.
+
+Parity sources (unchanged Python):
+
+| Behavior | Python source |
+| --- | --- |
+| Graph origin, headers, JSON, 60-second reads, three GET attempts, 2/4-second delays, no write retry, 200-page cap | `managed/mailbox.py:97-185` |
+| Owner, projections, encoded filters/search/order, Sent cache, metadata-only Sent pages, recipient search and 1,000-result fallback | `managed/mailbox.py:426-644` |
+| Conversation/thread/attachment inventory and hydration, reply-all and freshness preflight | `managed/mailbox.py:723-889`, `managed/mailbox.py:340-379` |
+| Message/draft readback, exact To/Cc and body comparison, attachments and original attempt correlation | `managed/mailbox.py:891-953` |
+| Upload sessions, resume offsets, 3,932,160-byte chunks, three upload attempts with 1/2-second waits, incomplete-draft cleanup | `managed/mailbox.py:955-1007` |
+| Draft creation, reply MIME/Thread-Index, send checkpoint, owner-edit preservation, cleanup and verified Sent receipt | `managed/mailbox.py:1009-1163`, `managed/mailbox.py:405-423` |
+| Runtime Graph token | `managed/mailbox.py:1166-1174` |
+| Immutable attachment Release inputs and readback | `managed/mailbox.py:1205-1275`, `managed/control.py:194-213,373-396` |
+| Contact registration and readable views | `managed/registry.py:52-108,323-379,939-1171` |
+| Scoped table commit, uncertain push recovery and branch handling | `managed/sent_events.py:135-161`, `managed/data_writes.py:15-40` |
+
+Ordinary Graph HTTP 429 is surfaced without an immediate retry; Python does not
+honor Retry-After on this path. Numeric Retry-After is retained as safe scheduling
+metadata. Upload HTTP 429 uses Python's fixed 1/2-second recovery waits and session
+GET before resuming. No idempotency key is invented: the original
+`x-outreach-attempt` value and provider Internet Message-ID/readback remain the
+identities. The receipt returned after `/send` is acceptance only. The queue must
+use `MailboxRead::Lookup` to obtain a verified Sent Items receipt before completion.
+Draft replacement creates and verifies the new draft before the core retires the
+old one; existing or edited owner drafts are never patched or automatically sent.
+
+All tests are offline. The mail crate's Python oracle patches the HTTP opener
+before any production adapter call, compares requests/results, and parses MIME
+semantically; MIME boundaries and transfer encoding are not byte identities.
+Synthetic fixtures exercise the actual core SendBoundary refusal and Sent-page
+checkpoint/recovery, encoded queries, paging origin restrictions, exact attachment
+readback, upload uncertainty, owner edits, recipient exceptions, and contact view
+byte parity. No production credentials, provider requests, ledger writes, mail
+sends or private correspondence are used by validation.
+
+This slice supplies reusable live adapter implementations, not a production
+cutover. Remaining gates are the fenced Rust production ledger writer, other live
+provider adapters, scheduled Rust composition, and authorized provider receipt /
+rollback acceptance. The Python scheduled entry point and behavior stay unchanged.

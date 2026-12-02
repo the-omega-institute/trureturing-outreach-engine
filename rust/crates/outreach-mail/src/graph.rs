@@ -244,6 +244,18 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> Graph<T, C, R> {
         method: &str,
         body: Option<&Value>,
     ) -> StageResult<Vec<u8>> {
+        self.request_body_type(path, method, body, false)
+    }
+    pub(crate) fn request_html(&mut self, path: &str) -> StageResult<Value> {
+        decode(&self.request_body_type(path, "GET", None, true)?)
+    }
+    fn request_body_type(
+        &mut self,
+        path: &str,
+        method: &str,
+        body: Option<&Value>,
+        html: bool,
+    ) -> StageResult<Vec<u8>> {
         check(
             path.starts_with('/') && !path.starts_with("//") && !path.contains(".."),
             "Use a Graph path on the configured origin",
@@ -251,7 +263,10 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> Graph<T, C, R> {
         let mut headers = self.headers()?;
         headers.insert(
             "Prefer".into(),
-            "outlook.body-content-type=\"text\", IdType=\"ImmutableId\"".into(),
+            format!(
+                "outlook.body-content-type=\"{}\", IdType=\"ImmutableId\"",
+                if html { "html" } else { "text" }
+            ),
         );
         if path.split_once('?').is_some_and(|(_, query)| {
             query.split('&').any(|pair| {

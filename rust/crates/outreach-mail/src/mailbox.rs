@@ -29,6 +29,14 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             !s(&settings["account"]).is_empty(),
             "Configure and verify the mailbox owner",
         )?;
+        if let Some(style) = settings.get("html_style") {
+            check(style.is_string(), "Invalid mail.html_style")?;
+            crate::presentation::validate_style(s(style))?;
+        }
+        if let Some(zone) = settings.get("display_timezone") {
+            check(zone.is_string(), "Invalid mail.display_timezone")?;
+            crate::presentation::display_offset(s(zone))?;
+        }
         let attempt_started = graph.runtime.now();
         Ok(Self {
             graph,
@@ -96,7 +104,23 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         )
     }
     fn message(&mut self, id: &str) -> StageResult<Value> {
-        self.graph.request(&format!("/me/messages/{}?{}",quote(id),query(&[("$select","id,internetMessageId,conversationId,from,toRecipients,ccRecipients,bccRecipients,subject,body,isDraft,internetMessageHeaders,sentDateTime,parentFolderId,createdDateTime,lastModifiedDateTime".into())])),"GET",None)
+        self.message_body(id, false)
+    }
+    fn message_body(&mut self, id: &str, html: bool) -> StageResult<Value> {
+        let mut fields = "id,internetMessageId,conversationId,from,toRecipients,ccRecipients,bccRecipients,subject,body,isDraft,internetMessageHeaders,sentDateTime,parentFolderId,createdDateTime,lastModifiedDateTime".to_owned();
+        if html {
+            fields.push_str(",receivedDateTime");
+        }
+        let path = format!(
+            "/me/messages/{}?{}",
+            quote(id),
+            query(&[("$select", fields)])
+        );
+        if html {
+            self.graph.request_html(&path)
+        } else {
+            self.graph.request(&path, "GET", None)
+        }
     }
     fn folder(&mut self, name: &str) -> StageResult<Value> {
         if !self.folders.contains_key(name) {

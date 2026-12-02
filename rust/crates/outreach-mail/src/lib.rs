@@ -4,6 +4,7 @@
 mod graph;
 mod mailbox;
 mod mime;
+pub mod presentation;
 mod storage;
 pub use graph::{
     Credentials, EnvironmentCredentials, Graph, HttpRequest, HttpResponse, HttpTransport,

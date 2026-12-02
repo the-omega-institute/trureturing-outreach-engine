@@ -22,7 +22,19 @@ logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 
-There are **2,379 scenarios**. Python runs every case before the Rust comparison,
+There are **2,516 scenarios**, including 134 pure mail presentation cases in
+`mail-html.json`. Refresh that family with
+`python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
+production helpers, then both runners check them; Rust invokes the mail crate's
+`mail_html_scenarios` example without changing the core dependency graph. The
+cases cover paragraph/line-break rendering, escaping, literal URLs, Unicode,
+strict style/zone rejection, fixed-offset time conversion, noon/midnight and
+date boundaries, source HTML preservation, owner drafts without quotes, exact
+engine-send Outlook quotes, legacy reviewed-text extraction and whitespace
+normalization. The adapter's native fake-Graph
+tests additionally parse both MIME parts and verify readback/receipt behavior.
+
+Python runs every case before the Rust comparison,
 including queued admission, mailbox intake, staged inbound hydration,
 formalization requests and prior-work issues. The original source suites are:
 

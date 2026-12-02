@@ -22,7 +22,7 @@ SENT = '2026-11-03T00:55:00Z'
 
 class OwnerSentGraph(DraftGraph):
     """A saved owner draft and independently populated Sent Items, GET only."""
-    def request(self, path, method='GET', body=None):
+    def request(self, path, method='GET', body=None, **kwargs):
         if method != 'GET':
             raise AssertionError('Owner-send reconciliation wrote to Graph: ' + method)
         folders = {'drafts': 'drafts-folder', 'deleteditems': 'deleted-folder'}
@@ -31,7 +31,7 @@ class OwnerSentGraph(DraftGraph):
                 self.calls.append((path, method, body))
                 return {'id': identity}
         try:
-            return super().request(path, method, body)
+            return super().request(path, method, body, **kwargs)
         except KeyError:
             error = HTTPError(path, 404, 'Not Found', {}, io.BytesIO())
             error.close()

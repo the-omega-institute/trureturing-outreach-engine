@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from .firstcontact_history import _body_content, _body_text, own_body_text
+from .mail_html import reviewed_text, normalized_reviewed_text
 from .mailbox import DraftsScanDeferred, GraphMailbox
 from .queue import canonical, digest, require
 from .thread_staging import effective_inputs
@@ -104,8 +105,8 @@ def owner_edit(packet, message):
         content, html = _body_content(message)
     if content is None or not isinstance(packet.get('body'), str):
         return None
-    before = ' '.join(own_body_text(packet['body'], False).split())
-    after = ' '.join(own_body_text(content, html).split())
+    before = normalized_reviewed_text(own_body_text(packet['body'], False))
+    after = normalized_reviewed_text(own_body_text(content, html))
     if before == after:
         return None
     original = _sentences(before) if before else []
@@ -167,7 +168,7 @@ def _present(draft, packet, receipt, anchor):
     content, html = _body_content(draft)
     edited = placeholder = event = None
     if content is not None:
-        text = _body_text(content, html)
+        text = reviewed_text(_body_text(content, html, strip_quotes=True))
         original = packet.get('body')
         if isinstance(original, str) and receipt.get('content_hash') == digest(packet):
             edited = text != _body_text(original, False)

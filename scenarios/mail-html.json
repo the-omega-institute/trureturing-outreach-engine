@@ -1,0 +1,1451 @@
+[
+  {
+    "id": "render-paragraphs",
+    "op": "render",
+    "input": {
+      "text": "First.\n\nSecond.\nLine.\n"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">First.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Second.<br>Line.</div>"
+  },
+  {
+    "id": "render-blank-lines",
+    "op": "render",
+    "input": {
+      "text": "First\r\n \t\r\n\r\nSecond"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">First</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Second</div>"
+  },
+  {
+    "id": "render-escape",
+    "op": "render",
+    "input": {
+      "text": "<tag> & \"quotes\" and 'apostrophes'"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">&lt;tag&gt; &amp; &quot;quotes&quot; and &#x27;apostrophes&#x27;</div>"
+  },
+  {
+    "id": "render-url",
+    "op": "render",
+    "input": {
+      "text": "https://example.invalid/path?q=1&x=2"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">https://example.invalid/path?q=1&amp;x=2</div>"
+  },
+  {
+    "id": "render-unicode",
+    "op": "render",
+    "input": {
+      "text": "λ → ∞\n中文 🙂 café"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">λ → ∞<br>中文 🙂 café</div>"
+  },
+  {
+    "id": "render-trailing-blank",
+    "op": "render",
+    "input": {
+      "text": "Text\n\n \t\n \t"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Text</div>"
+  },
+  {
+    "id": "render-trailing-content-spaces",
+    "op": "render",
+    "input": {
+      "text": "Text  \n \t\n"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Text  </div>"
+  },
+  {
+    "id": "render-empty",
+    "op": "render",
+    "input": {
+      "text": ""
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"></div>"
+  },
+  {
+    "id": "render-leading-blank",
+    "op": "render",
+    "input": {
+      "text": "\n\nText"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Text</div>"
+  },
+  {
+    "id": "render-spaces",
+    "op": "render",
+    "input": {
+      "text": "One  two\n\tthree"
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">One  two<br>\tthree</div>"
+  },
+  {
+    "id": "render-custom-style",
+    "op": "render",
+    "input": {
+      "text": "Custom.",
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)"
+    },
+    "expected": "<div style=\"font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)\">Custom.</div>"
+  },
+  {
+    "id": "style-default",
+    "op": "style",
+    "input": {},
+    "expected": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)"
+  },
+  {
+    "id": "style-invalid-0",
+    "op": "style",
+    "input": {
+      "style": null
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-1",
+    "op": "style",
+    "input": {
+      "style": 12
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-2",
+    "op": "style",
+    "input": {
+      "style": ""
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-3",
+    "op": "style",
+    "input": {
+      "style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0); background:url(x)"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-4",
+    "op": "style",
+    "input": {
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:99pt; color:rgb(1,2,255)"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-5",
+    "op": "style",
+    "input": {
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,256)"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-6",
+    "op": "style",
+    "input": {
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)\n"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "style-invalid-7",
+    "op": "style",
+    "input": {
+      "style": "font-family:\" onclick=\"x,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.html_style"
+    }
+  },
+  {
+    "id": "reviewed-legacy",
+    "op": "reviewed",
+    "input": {
+      "text": "α\r\nβ\r\n"
+    },
+    "expected": "α\nβ"
+  },
+  {
+    "id": "reviewed-outlook-plain",
+    "op": "reviewed",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nSubject: Earlier\nQuoted."
+    },
+    "expected": "Reviewed."
+  },
+  {
+    "id": "reviewed-outlook-html-projection",
+    "op": "reviewed",
+    "input": {
+      "text": "Reviewed.\n\nFrom: Example\nSent: date\nTo: Owner\nCc: Copy\nSubject: Earlier\nQuoted."
+    },
+    "expected": "Reviewed."
+  },
+  {
+    "id": "reviewed-original-message",
+    "op": "reviewed",
+    "input": {
+      "text": "Reviewed.\n\n-----Original Message-----\nFrom: Example\nSent: date\nTo: Owner\nQuoted."
+    },
+    "expected": "Reviewed."
+  },
+  {
+    "id": "reviewed-reviewed-rule",
+    "op": "reviewed",
+    "input": {
+      "text": "A rule\n________________________________\nMore reviewed text"
+    },
+    "expected": "A rule\n________________________________\nMore reviewed text"
+  },
+  {
+    "id": "reviewed-owner-edit",
+    "op": "reviewed",
+    "input": {
+      "text": "Edited words.\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nQuoted."
+    },
+    "expected": "Edited words."
+  },
+  {
+    "id": "normalization",
+    "op": "normalized",
+    "input": {
+      "text": " \tα\u001c β γ\r\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nQuoted."
+    },
+    "expected": "α β γ"
+  },
+  {
+    "id": "html-quote-guard",
+    "op": "reviewed-html",
+    "input": {
+      "text": "<div>Reviewed.</div><hr><div id=\"divRplyFwdMsg\" dir=\"ltr\">Headers</div><p>mathesis-omega-research</p>"
+    },
+    "expected": "<div>Reviewed.</div><hr>"
+  },
+  {
+    "id": "html-legacy-guard",
+    "op": "reviewed-html",
+    "input": {
+      "text": "<p>mathesis-omega-research</p>"
+    },
+    "expected": "<p>mathesis-omega-research</p>"
+  },
+  {
+    "id": "timezone-default",
+    "op": "timezone",
+    "input": {},
+    "expected": "Asia/Singapore"
+  },
+  {
+    "id": "timezone-Asia/Singapore",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Asia/Singapore"
+    },
+    "expected": "Asia/Singapore"
+  },
+  {
+    "id": "sent-Asia/Singapore",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Asia/Singapore"
+    },
+    "expected": "Tuesday, December 1, 2026 8:58 AM"
+  },
+  {
+    "id": "timezone-Etc/UTC",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/UTC"
+    },
+    "expected": "Etc/UTC"
+  },
+  {
+    "id": "sent-Etc/UTC",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/UTC"
+    },
+    "expected": "Tuesday, December 1, 2026 12:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT"
+    },
+    "expected": "Etc/GMT"
+  },
+  {
+    "id": "sent-Etc/GMT",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT"
+    },
+    "expected": "Tuesday, December 1, 2026 12:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT+1",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+1"
+    },
+    "expected": "Etc/GMT+1"
+  },
+  {
+    "id": "sent-Etc/GMT+1",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+1"
+    },
+    "expected": "Monday, November 30, 2026 11:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+2",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+2"
+    },
+    "expected": "Etc/GMT+2"
+  },
+  {
+    "id": "sent-Etc/GMT+2",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+2"
+    },
+    "expected": "Monday, November 30, 2026 10:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+3",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+3"
+    },
+    "expected": "Etc/GMT+3"
+  },
+  {
+    "id": "sent-Etc/GMT+3",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+3"
+    },
+    "expected": "Monday, November 30, 2026 9:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+4",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+4"
+    },
+    "expected": "Etc/GMT+4"
+  },
+  {
+    "id": "sent-Etc/GMT+4",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+4"
+    },
+    "expected": "Monday, November 30, 2026 8:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+5",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+5"
+    },
+    "expected": "Etc/GMT+5"
+  },
+  {
+    "id": "sent-Etc/GMT+5",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+5"
+    },
+    "expected": "Monday, November 30, 2026 7:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+6",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+6"
+    },
+    "expected": "Etc/GMT+6"
+  },
+  {
+    "id": "sent-Etc/GMT+6",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+6"
+    },
+    "expected": "Monday, November 30, 2026 6:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+7",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+7"
+    },
+    "expected": "Etc/GMT+7"
+  },
+  {
+    "id": "sent-Etc/GMT+7",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+7"
+    },
+    "expected": "Monday, November 30, 2026 5:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+8",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+8"
+    },
+    "expected": "Etc/GMT+8"
+  },
+  {
+    "id": "sent-Etc/GMT+8",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+8"
+    },
+    "expected": "Monday, November 30, 2026 4:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+9",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+9"
+    },
+    "expected": "Etc/GMT+9"
+  },
+  {
+    "id": "sent-Etc/GMT+9",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+9"
+    },
+    "expected": "Monday, November 30, 2026 3:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+10",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+10"
+    },
+    "expected": "Etc/GMT+10"
+  },
+  {
+    "id": "sent-Etc/GMT+10",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+10"
+    },
+    "expected": "Monday, November 30, 2026 2:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+11",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+11"
+    },
+    "expected": "Etc/GMT+11"
+  },
+  {
+    "id": "sent-Etc/GMT+11",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+11"
+    },
+    "expected": "Monday, November 30, 2026 1:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT+12",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+12"
+    },
+    "expected": "Etc/GMT+12"
+  },
+  {
+    "id": "sent-Etc/GMT+12",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT+12"
+    },
+    "expected": "Monday, November 30, 2026 12:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT-1",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-1"
+    },
+    "expected": "Etc/GMT-1"
+  },
+  {
+    "id": "sent-Etc/GMT-1",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-1"
+    },
+    "expected": "Tuesday, December 1, 2026 1:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-2",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-2"
+    },
+    "expected": "Etc/GMT-2"
+  },
+  {
+    "id": "sent-Etc/GMT-2",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-2"
+    },
+    "expected": "Tuesday, December 1, 2026 2:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-3",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-3"
+    },
+    "expected": "Etc/GMT-3"
+  },
+  {
+    "id": "sent-Etc/GMT-3",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-3"
+    },
+    "expected": "Tuesday, December 1, 2026 3:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-4",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-4"
+    },
+    "expected": "Etc/GMT-4"
+  },
+  {
+    "id": "sent-Etc/GMT-4",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-4"
+    },
+    "expected": "Tuesday, December 1, 2026 4:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-5",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-5"
+    },
+    "expected": "Etc/GMT-5"
+  },
+  {
+    "id": "sent-Etc/GMT-5",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-5"
+    },
+    "expected": "Tuesday, December 1, 2026 5:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-6",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-6"
+    },
+    "expected": "Etc/GMT-6"
+  },
+  {
+    "id": "sent-Etc/GMT-6",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-6"
+    },
+    "expected": "Tuesday, December 1, 2026 6:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-7",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-7"
+    },
+    "expected": "Etc/GMT-7"
+  },
+  {
+    "id": "sent-Etc/GMT-7",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-7"
+    },
+    "expected": "Tuesday, December 1, 2026 7:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-8",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-8"
+    },
+    "expected": "Etc/GMT-8"
+  },
+  {
+    "id": "sent-Etc/GMT-8",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-8"
+    },
+    "expected": "Tuesday, December 1, 2026 8:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-9",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-9"
+    },
+    "expected": "Etc/GMT-9"
+  },
+  {
+    "id": "sent-Etc/GMT-9",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-9"
+    },
+    "expected": "Tuesday, December 1, 2026 9:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-10",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-10"
+    },
+    "expected": "Etc/GMT-10"
+  },
+  {
+    "id": "sent-Etc/GMT-10",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-10"
+    },
+    "expected": "Tuesday, December 1, 2026 10:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-11",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-11"
+    },
+    "expected": "Etc/GMT-11"
+  },
+  {
+    "id": "sent-Etc/GMT-11",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-11"
+    },
+    "expected": "Tuesday, December 1, 2026 11:58 AM"
+  },
+  {
+    "id": "timezone-Etc/GMT-12",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-12"
+    },
+    "expected": "Etc/GMT-12"
+  },
+  {
+    "id": "sent-Etc/GMT-12",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-12"
+    },
+    "expected": "Tuesday, December 1, 2026 12:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT-13",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-13"
+    },
+    "expected": "Etc/GMT-13"
+  },
+  {
+    "id": "sent-Etc/GMT-13",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-13"
+    },
+    "expected": "Tuesday, December 1, 2026 1:58 PM"
+  },
+  {
+    "id": "timezone-Etc/GMT-14",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-14"
+    },
+    "expected": "Etc/GMT-14"
+  },
+  {
+    "id": "sent-Etc/GMT-14",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z",
+      "display_timezone": "Etc/GMT-14"
+    },
+    "expected": "Tuesday, December 1, 2026 2:58 PM"
+  },
+  {
+    "id": "timezone-invalid-0",
+    "op": "timezone",
+    "input": {
+      "display_timezone": null
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-1",
+    "op": "timezone",
+    "input": {
+      "display_timezone": true
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-2",
+    "op": "timezone",
+    "input": {
+      "display_timezone": {}
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-3",
+    "op": "timezone",
+    "input": {
+      "display_timezone": 480
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-4",
+    "op": "timezone",
+    "input": {
+      "display_timezone": ""
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-5",
+    "op": "timezone",
+    "input": {
+      "display_timezone": " Asia/Singapore"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-6",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "asia/singapore"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-7",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "America/New_York"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-8",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Europe/London"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-9",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+13"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-10",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT-15"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-11",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+01"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-12",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Etc/GMT+0"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-13",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "UTC"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "timezone-invalid-14",
+    "op": "timezone",
+    "input": {
+      "display_timezone": "Asia/Singapore\n"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid mail.display_timezone"
+    }
+  },
+  {
+    "id": "sent-single-digits",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:58:59Z"
+    },
+    "expected": "Tuesday, December 1, 2026 8:58 AM"
+  },
+  {
+    "id": "sent-noon",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T04:00:00Z"
+    },
+    "expected": "Tuesday, December 1, 2026 12:00 PM"
+  },
+  {
+    "id": "sent-midnight",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T16:00:00Z"
+    },
+    "expected": "Wednesday, December 2, 2026 12:00 AM"
+  },
+  {
+    "id": "sent-offset-fraction",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T09:58:59.1234567+01:00"
+    },
+    "expected": "Tuesday, December 1, 2026 4:58 PM"
+  },
+  {
+    "id": "sent-year-rollover",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-31T23:59:59Z"
+    },
+    "expected": "Friday, January 1, 2027 7:59 AM"
+  },
+  {
+    "id": "sent-leap-day",
+    "op": "sent",
+    "input": {
+      "text": "2024-02-28T17:00:00Z"
+    },
+    "expected": "Thursday, February 29, 2024 1:00 AM"
+  },
+  {
+    "id": "sent-early",
+    "op": "sent",
+    "input": {
+      "text": "0001-01-01T00:00:00Z"
+    },
+    "expected": "Monday, January 1, 0001 8:00 AM"
+  },
+  {
+    "id": "sent-end",
+    "op": "sent",
+    "input": {
+      "text": "9999-12-31T15:59:59Z"
+    },
+    "expected": "Friday, December 31, 9999 11:59 PM"
+  },
+  {
+    "id": "sent-overflow",
+    "op": "sent",
+    "input": {
+      "text": "9999-12-31T16:00:00Z"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-bad-date",
+    "op": "sent",
+    "input": {
+      "text": "2026-02-30T00:00:00Z"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-bad-clock",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T24:00:00Z"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-bad-offset",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:00:00+24:00"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-bad-offset-minute",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:00:00+01:60"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-no-zone",
+    "op": "sent",
+    "input": {
+      "text": "2026-12-01T00:00:00"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-invalid",
+    "op": "sent",
+    "input": {
+      "text": "invalid"
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid reply source timestamp"
+    }
+  },
+  {
+    "id": "sent-empty",
+    "op": "sent",
+    "input": {
+      "text": ""
+    },
+    "expected": ""
+  },
+  {
+    "id": "html-outlook-exact",
+    "op": "reviewed-html",
+    "input": {
+      "text": "<div>Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Example<br><b>Sent:</b> Tuesday, December 1, 2026 8:58 AM<br><b>To:</b> Owner<br><b>Subject:</b> Earlier</font> <div>&nbsp;</div></div><div>Quoted.</div>"
+    },
+    "expected": "<div>Reviewed.</div>"
+  },
+  {
+    "id": "html-outlook-case",
+    "op": "reviewed-html",
+    "input": {
+      "text": "<DIV>Reviewed.</DIV><DIV ID='divRplyFwdMsg'>Quoted.</DIV>"
+    },
+    "expected": "<DIV>Reviewed.</DIV>"
+  },
+  {
+    "id": "fragment-document",
+    "op": "fragment",
+    "input": {
+      "text": "<HTML><head><style>.a{color:red}</style></head><BODY class=\"x\"><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></BODY></HTML>"
+    },
+    "expected": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script>"
+  },
+  {
+    "id": "fragment-already-fragment",
+    "op": "fragment",
+    "input": {
+      "text": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script>"
+    },
+    "expected": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script>"
+  },
+  {
+    "id": "fragment-head-string",
+    "op": "fragment",
+    "input": {
+      "text": "<html><head><script>\"</head>\"</script></head><body><p>Body</p></body></html>"
+    },
+    "expected": "<p>Body</p>"
+  },
+  {
+    "id": "draft-owner",
+    "op": "draft",
+    "input": {
+      "body": "Reviewed λ\nline.\n\nNext.\n",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original λ\nline.",
+      "quote_source": false
+    },
+    "expected": [
+      "Reviewed λ\nline.\n\nNext.\n",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div>"
+    ]
+  },
+  {
+    "id": "draft-engine",
+    "op": "draft",
+    "input": {
+      "body": "Reviewed λ\nline.\n\nNext.\n",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original λ\nline.",
+      "quote_source": true
+    },
+    "expected": [
+      "Reviewed λ\nline.\n\nNext.\n\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "draft-owner-plain-source",
+    "op": "draft",
+    "input": {
+      "body": "Reviewed.\r\n",
+      "source": {
+        "body": {
+          "contentType": "text",
+          "content": "Source."
+        },
+        "sentDateTime": "invalid"
+      },
+      "source_text": "Source.",
+      "quote_source": false
+    },
+    "expected": [
+      "Reviewed.\r\n",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div>"
+    ]
+  },
+  {
+    "id": "reply-exact-source",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed λ\nline.\n\nNext.\n",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original λ\nline."
+    },
+    "expected": [
+      "Reviewed λ\nline.\n\nNext.\n\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "reply-no-cc",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original."
+    },
+    "expected": [
+      "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nSubject: A < B & λ\n\nOriginal.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "reply-display-timezone",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original.",
+      "display_timezone": "Etc/GMT+5"
+    },
+    "expected": [
+      "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Tuesday, May 17, 2033 10:30 PM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Tuesday, May 17, 2033 10:30 PM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "reply-custom-style",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original.",
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)"
+    },
+    "expected": [
+      "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
+      "<div style=\"font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "reply-empty-headers-and-source",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": ""
+        }
+      },
+      "source_text": ""
+    },
+    "expected": [
+      "Reviewed.\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: \n\n",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> <br><b>Sent:</b> <br><b>To:</b> <br><b>Subject:</b> </font> <div>&nbsp;</div></div><div></div>"
+    ]
+  },
+  {
+    "id": "reply-received-fallback",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ",
+        "receivedDateTime": "2033-05-18T03:30:00Z"
+      },
+      "source_text": "Original."
+    },
+    "expected": [
+      "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></div>"
+    ]
+  },
+  {
+    "id": "reply-requires-html-source",
+    "op": "reply",
+    "input": {
+      "body": "Reviewed.",
+      "source": {
+        "body": {
+          "contentType": "text",
+          "content": "Source."
+        }
+      },
+      "source_text": "Source."
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Graph did not return HTML reply source"
+    }
+  }
+]

@@ -1,0 +1,254 @@
+"""Synthetic Graph/MIME coverage of presentation, review binding and owner edits."""
+import copy
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+from managed import mailbox
+from managed.draft_status import _present, owner_edit
+from managed.mail_html import (DEFAULT_HTML_STYLE, QUOTE_SEPARATOR, html_fragment,
+                               render_body, reply_bodies, reviewed_html, reviewed_text,
+                               format_sent, validate_style, DISPLAY_OFFSETS)
+from managed.queue import GateError, digest
+from test_reply_threading import DraftGraph
+
+
+class MailHTMLTests(unittest.TestCase):
+    def setUp(self):
+        self.packet = json.loads((Path(__file__).parent / 'fixtures/letter.json').read_text())
+        self.packet.update(kind='reply', thread_id='thread', latest_inbound_message_id='<in>')
+        self.graph = DraftGraph(self.packet)
+        self.box = mailbox.GraphMailbox(self.graph, {'account': self.packet['sender']})
+
+    def test_render_paragraphs_breaks_escaping_urls_and_unicode(self):
+        text = 'α < β & "quotes"\nλ → ∞\r\n \t\nhttps://example.invalid/a?q=1&b=2\n\n終わり 🙂\n'
+        div = '<div style="' + DEFAULT_HTML_STYLE + '">'
+        self.assertEqual(render_body(text),
+                         div + 'α &lt; β &amp; &quot;quotes&quot;<br>λ → ∞</div>'
+                         + div + '<br></div>'
+                         + div + 'https://example.invalid/a?q=1&amp;b=2</div>'
+                         + div + '<br></div>' + div + '終わり 🙂</div>')
+        self.assertNotIn('<a ', render_body(text))
+        self.assertIn('&#x27;', render_body("it's"))
+
+    def test_style_validation_is_bounded_and_rejects_injected_css(self):
+        self.assertEqual(validate_style(DEFAULT_HTML_STYLE), DEFAULT_HTML_STYLE)
+        custom = 'font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)'
+        self.assertIn('style="' + custom + '"', render_body('text', custom))
+        for value in (None, True, {}, '', DEFAULT_HTML_STYLE + '; background:url(x)',
+                      DEFAULT_HTML_STYLE.replace('12pt', '99pt'),
+                      DEFAULT_HTML_STYLE.replace('0,0,0', '256,0,0'),
+                      DEFAULT_HTML_STYLE.replace('Aptos,', 'Aptos\" onclick=\"x,'),
+                      DEFAULT_HTML_STYLE + '\n'):
+            with self.subTest(value=value), self.assertRaisesRegex(GateError, 'mail.html_style'):
+                mailbox.GraphMailbox(self.graph, {'account': self.packet['sender'], 'html_style': value})
+
+    def test_fragment_keeps_raw_body_markup_comments_and_entities(self):
+        fragment = '<!-- <body>literal</body> --><div data-x="a>b">&amp; λ</div><script>"<body>"</script>'
+        source = '<HTML lang="en"><head><style>.a{color:red}</style></head><BODY class="source">' + fragment + '</BODY></HTML>'
+        self.assertEqual(html_fragment(source), fragment)
+        self.assertEqual(html_fragment(fragment), fragment)
+
+    def test_owner_draft_contains_only_letter_and_keeps_threading_headers(self):
+        receipt = self.box.save_draft(self.packet, 'owner-draft')
+        mime = self.graph.mimes[-1]
+        plain = mime.get_body(preferencelist=('plain',)).get_content().replace('\r\n', '\n')
+        html = mime.get_body(preferencelist=('html',)).get_content().replace('\r\n', '\n')
+        self.assertEqual(plain, self.packet['body'].rstrip('\n') + '\n')
+        self.assertEqual(html, render_body(self.packet['body']) + '\n')
+        self.assertNotIn('appendonsend', html)
+        self.assertNotIn('divRplyFwdMsg', html)
+        self.assertEqual(mime['In-Reply-To'], '<in>')
+        self.assertEqual(mime['References'], '<in>')
+        self.assertEqual(mime['Thread-Topic'], 'Original topic')
+        self.assertEqual(mime['X-Outreach-Attempt'], 'owner-draft')
+        import base64
+        self.assertEqual(base64.b64decode(str(mime['Thread-Index']))[:-5],
+                         base64.b64decode(self.graph.index))
+        self.assertEqual(receipt['content_hash'], digest(self.packet))
+        self.assertEqual(self.graph.html_reads, [False])
+        self.assertFalse(any(call[0].endswith('/send') for call in self.graph.calls))
+
+    def test_create_draft_requires_explicit_quote_choice(self):
+        with self.assertRaises(TypeError):
+            self.box.create_draft(self.packet, 'missing-choice')
+        self.assertEqual(self.graph.calls, [])
+
+    def test_engine_reply_alternatives_match_exact_outlook_block(self):
+        fragment = '<table data-x="a>b"><tr><td style="color:red">Exact &amp; λ</td></tr></table><!-- original -->'
+        self.graph.inbound_html = '<html><head><title>Hidden</title></head><body>' + fragment + '</body></html>'
+        self.graph.inbound['body']['content'] = 'Exact & λ\nSecond source line.'
+        self.graph.inbound['from']['emailAddress']['name'] = 'Professor <Example>'
+        self.graph.inbound['ccRecipients'] = [{'emailAddress': {'address': 'copy@example.invalid'}}]
+        self.graph.inbound['sentDateTime'] = '2026-12-01T00:58:59Z'
+        self.graph.inbound['toRecipients'][0]['emailAddress']['name'] = 'Owner'
+        self.box.submit(self.packet, 'same-attempt')
+        mime = self.graph.mimes[-1]
+        alternatives = [p for p in mime.walk() if p.get_content_type() == 'multipart/alternative']
+        self.assertEqual(len(alternatives), 1)
+        self.assertEqual([p.get_content_type() for p in alternatives[0].iter_parts()], ['text/plain', 'text/html'])
+        plain = mime.get_body(preferencelist=('plain',)).get_content().replace('\r\n', '\n')
+        html = mime.get_body(preferencelist=('html',)).get_content().replace('\r\n', '\n')
+        self.assertTrue(plain.startswith(self.packet['body']))
+        self.assertEqual(plain, self.packet['body'] + '\n\n' + QUOTE_SEPARATOR
+                         + '\nFrom: Professor <Example> <author@example.invalid>'
+                         + '\nSent: Tuesday, December 1, 2026 8:58 AM\nTo: Owner <sender@example.invalid>'
+                         + '\nCc: copy@example.invalid\nSubject: Original topic\n\nExact & λ\nSecond source line.\n')
+        self.assertEqual(html, render_body(self.packet['body'])
+                         + '<div id="appendonsend"></div><hr tabindex="-1" style="display:inline-block; width:98%">'
+                         + '<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" color="#000000" style="font-size:11pt">'
+                         + '<b>From:</b> Professor &lt;Example&gt; &lt;author@example.invalid&gt;<br>'
+                         + '<b>Sent:</b> Tuesday, December 1, 2026 8:58 AM<br>'
+                         + '<b>To:</b> Owner &lt;sender@example.invalid&gt;<br><b>Cc:</b> copy@example.invalid<br>'
+                         + '<b>Subject:</b> Original topic</font> <div>&nbsp;</div></div><div>' + fragment + '</div>\n')
+        self.assertEqual(mime['In-Reply-To'], '<in>')
+        self.assertEqual(mime['References'], '<in>')
+        self.assertEqual(mime['X-Outreach-Attempt'], 'same-attempt')
+        self.assertIsNotNone(mime['Thread-Index'])
+        self.assertEqual(self.box.lookup(self.packet, 'same-attempt').content_hash, digest(self.packet))
+        self.assertEqual(self.graph.html_reads, [True])
+        self.assertEqual(len(list(mime.iter_attachments())), len(self.packet['attachments']))
+
+    def test_engine_tracked_reply_omits_cc_when_empty_and_calls_boundary(self):
+        before_send = Mock()
+        self.box.submit_tracked(self.packet, 'tracked', before_send)
+        before_send.assert_called_once_with('draft-1')
+        mime = self.graph.mimes[-1]
+        plain = mime.get_body(preferencelist=('plain',)).get_content()
+        html = mime.get_body(preferencelist=('html',)).get_content()
+        self.assertNotIn('Cc:', plain)
+        self.assertNotIn('<b>Cc:</b>', html)
+        self.assertIn('Sent: Sunday, November 1, 2026 1:00 PM', plain)
+        self.assertIn('<b>Subject:</b> Original topic</font> <div>&nbsp;</div></div><div>', html)
+        self.assertEqual(self.graph.html_reads, [True])
+
+    def test_display_timezone_validation_and_sent_formatting(self):
+        for zone in (None, True, 480, {}, '', 'UTC', 'asia/singapore', 'Asia/Singapore\n',
+                     'America/New_York', 'Europe/London', 'Etc/GMT+13', 'Etc/GMT-15', 'Etc/GMT+01'):
+            with self.subTest(zone=zone), self.assertRaisesRegex(GateError, 'mail.display_timezone'):
+                mailbox.GraphMailbox(self.graph, {'account': self.packet['sender'], 'display_timezone': zone})
+        for zone in DISPLAY_OFFSETS:
+            self.assertEqual(mailbox.GraphMailbox(self.graph, {'display_timezone': zone}).display_timezone, zone)
+        for stamp, expected in [
+            ('2026-12-01T00:58:59Z', 'Tuesday, December 1, 2026 8:58 AM'),
+            ('2026-12-01T04:00:00Z', 'Tuesday, December 1, 2026 12:00 PM'),
+            ('2026-12-01T16:00:00Z', 'Wednesday, December 2, 2026 12:00 AM'),
+            ('2026-12-01T00:58:59.9999999+01:00', 'Tuesday, December 1, 2026 7:58 AM')]:
+            with self.subTest(stamp=stamp):
+                self.assertEqual(format_sent(stamp), expected)
+        self.assertEqual(format_sent('2026-12-01T00:58:00Z', 'Etc/GMT+5'),
+                         'Monday, November 30, 2026 7:58 PM')
+        self.box = mailbox.GraphMailbox(self.graph, {'account': self.packet['sender'], 'display_timezone': 'Etc/UTC'})
+        self.box.submit(self.packet, 'utc')
+        self.assertIn('Sunday, November 1, 2026 5:00 AM',
+                      self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
+
+    def test_render_has_no_trailing_empty_paragraph(self):
+        expected = render_body('Letter.')
+        for ending in ('\n', '\n\n', '\n \t\n', '\n\n \t\n \t'):
+            self.assertEqual(render_body('Letter.' + ending), expected)
+            source = {'body': {'contentType': 'html', 'content': '<p>Source.</p>'}}
+            _, html = reply_bodies('Letter.' + ending, source, 'Source.')
+            self.assertTrue(html.startswith(expected + '<div id="appendonsend"></div>'))
+
+    def test_new_message_posts_only_rendered_html(self):
+        packet = {**self.packet, 'kind': 'firstcontact', 'attachments': []}
+        graph = Mock()
+        graph.pages.return_value = []
+        calls = []
+        def request(path, method='GET', body=None):
+            calls.append((path, method, body))
+            if method == 'POST':
+                self.assertEqual(body['body'], {'contentType': 'HTML', 'content': render_body(packet['body'])})
+                self.assertEqual(body['internetMessageHeaders'], [{'name': 'x-outreach-attempt', 'value': 'new-attempt'}])
+                return {'id': 'new'}
+            return {**calls[0][2], 'id': 'new', 'body': {'contentType': 'text', 'content': packet['body']}, 'isDraft': True}
+        graph.request.side_effect = request
+        box = mailbox.GraphMailbox(graph, {'account': packet['sender']})
+        receipt = box.save_draft(packet, 'new-attempt')
+        self.assertEqual(receipt['content_hash'], digest(packet))
+        self.assertNotIn('divRplyFwdMsg', calls[0][2]['body']['content'])
+        graph.mime.assert_not_called()
+
+    def test_legacy_and_owner_drafts_keep_packet_hashes_and_edits_are_detected(self):
+        original = copy.deepcopy(self.packet)
+        legacy = self.graph.strand('legacy', wrong=False)
+        self.assertTrue(self.box.matches(legacy, self.packet))
+        self.graph.drafts.clear()
+        receipt = self.box.save_draft(self.packet, 'current')
+        draft = self.graph.drafts[receipt['remote_id']]
+        self.box.own_draft(draft, self.packet, 'current')
+        self.assertEqual(self.packet, original)
+        self.assertEqual(receipt['content_hash'], digest(original))
+        status = _present(draft, self.packet, receipt, None)
+        self.assertFalse(status['owner_edited'])
+        sent = {**draft, 'isDraft': False, 'sentDateTime': '2033-05-18T03:33:20Z'}
+        self.assertIsNone(owner_edit(self.packet, sent))
+        self.graph.sent[draft['id']] = sent
+        self.graph.drafts.clear()
+        self.assertEqual(self.box.lookup(self.packet, 'current').content_hash, digest(original))
+        draft['body']['content'] = draft['body']['content'].replace('2 + 3 = 5', '2 + 3 = 6')
+        self.assertFalse(self.box.matches(draft, self.packet))
+        self.assertTrue(_present(draft, self.packet, receipt, None)['owner_edited'])
+        self.assertIsNotNone(owner_edit(self.packet, {**draft, 'sentDateTime': sent['sentDateTime']}))
+        with self.assertRaisesRegex(GateError, 'preserve'):
+            self.box.own_draft(draft, self.packet, 'current')
+
+    def test_quoted_forms_preserve_legacy_packet_hash_and_detect_owner_edits(self):
+        original_hash = digest(self.packet)
+        source = self.graph.inbound.copy()
+        source['body'] = {'contentType': 'html', 'content': self.graph.inbound_html}
+        plain, html = reply_bodies(self.packet['body'], source, 'Source text.λ')
+        for quote in (plain, self.packet['body'] + '\n\nFrom: Example\nSent: date\nTo: Owner\nSubject: Earlier\nQuoted.',
+                      self.packet['body'] + '\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nCc: \nSubject: Earlier\nQuoted.'):
+            draft = self.graph.message('quoted', 'quoted')
+            draft['body']['content'] = quote
+            self.graph.attachments['quoted'] = self.graph.packet_attachments()
+            self.assertTrue(self.box.matches(draft, self.packet))
+            receipt = {'remote_id': 'quoted', 'attempt_key': 'quoted', 'content_hash': original_hash}
+            self.assertFalse(_present(draft, self.packet, receipt, None)['owner_edited'])
+            self.assertIsNone(owner_edit(self.packet, {**draft, 'sentDateTime': '2033-05-18T03:33:20Z'}))
+            draft['body']['content'] = quote.replace('2 + 3 = 5', '2 + 3 = 6')
+            self.assertFalse(self.box.matches(draft, self.packet))
+        self.assertEqual(reviewed_html(html), render_body(self.packet['body']))
+        self.assertEqual(reviewed_html('<p>Letter.</p><hr><div id="divRplyFwdMsg">Old</div>'), '<p>Letter.</p><hr>')
+        self.assertEqual(digest(self.packet), original_hash)
+
+    def test_reviewed_text_supports_graph_hr_projection_and_legacy_newlines(self):
+        for text in ('α\r\nβ\r\n', 'α\nβ\n'):
+            self.assertEqual(reviewed_text(text), 'α\nβ')
+        for separator in (QUOTE_SEPARATOR + '\n', '-----Original Message-----\n', ''):
+            self.assertEqual(reviewed_text('Reviewed.\r\n\r\n' + separator + 'From: Example\nSent: date\nTo: Owner\nSubject: Earlier\nQUOTED'), 'Reviewed.')
+        self.assertEqual(reviewed_text('A rule\n________________________________\nMore reviewed text'),
+                         'A rule\n________________________________\nMore reviewed text')
+
+    def test_html_preference_is_for_one_read_and_keeps_immutable_ids(self):
+        calls = []
+        class Opener:
+            def open(self, request, timeout):
+                calls.append(dict((k.lower(), v) for k, v in request.header_items()))
+                return io.BytesIO(b'{}')
+        with patch.object(mailbox, 'build_opener', return_value=Opener()):
+            graph = mailbox.Graph('synthetic-placeholder')
+            graph.request('/me/messages/source')
+            graph.request('/me/messages/source', html_body=True)
+            graph.request('/me/messages/draft')
+        self.assertEqual([c['prefer'] for c in calls], [
+            'outlook.body-content-type="text", IdType="ImmutableId"',
+            'outlook.body-content-type="html", IdType="ImmutableId"',
+            'outlook.body-content-type="text", IdType="ImmutableId"'])
+
+    def test_duplicate_invitation_guard_ignores_html_quote(self):
+        message = {'isDraft': False, 'from': {'emailAddress': {'address': self.packet['sender']}},
+                   'body': {'contentType': 'html', 'content': render_body('Reviewed.')
+                            + '<div id="divRplyFwdMsg" dir="ltr">Headers</div>'
+                            + '<p>mathesis-omega-research</p>'}}
+        self.assertIsNone(mailbox.mathesis_introduced([message], self.packet['sender']))
+        message['body']['content'] = render_body('mathesis-omega-research') + message['body']['content']
+        self.assertIsNotNone(mailbox.mathesis_introduced([message], self.packet['sender']))
+
+
+if __name__ == '__main__':
+    unittest.main()

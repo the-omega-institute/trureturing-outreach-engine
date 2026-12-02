@@ -480,6 +480,57 @@ is reported as deferred while other verified papers continue to the catalog.
 The next scheduled pass retries deferred identities from the same incoming-mail
 window; no discovery cursor advances past an unverified paper.
 
+## Mail HTML and quoted replies
+
+The reviewed packet's plain-text body remains the review and receipt identity.
+Delivery renders it to escaped HTML paragraphs in the owner's Outlook style.
+`mail.html_style` defaults to Aptos at 12pt in black, with the fallback fonts in
+`managed/config.example.json`. The only permitted CSS properties are the ordered
+`font-family`, integer `font-size` (6–36pt), and `color:rgb(r,g,b)` (0–255).
+URLs remain visible text. Changing this presentation setting does not rewrite
+reviewed packets or existing packet hashes.
+
+New letters use Graph's HTML body. Replies use MIME with plain-text and HTML
+alternatives and preserve `In-Reply-To`, `References`, `Thread-Index`,
+`Thread-Topic` and the attempt header. Owner drafts (including replacements)
+contain only the reviewed letter: the plain alternative is the reviewed body,
+and the HTML alternative is its rendering. Outlook's reply composer appends the
+original at send time; a quote embedded in a Graph-created owner draft would
+appear as editable letter text. `create_draft` therefore requires an explicit
+`quote_source` keyword: owner saves/replacements pass `False`; engine sends and
+the engine-send acceptance command pass `True`.
+
+Only engine-sent replies include the answered message's quote. The thread read
+supplies the source text; one identity-checked source GET requests HTML using
+`Prefer: outlook.body-content-type="html"`. Owner drafts read that source with
+the ordinary text preference for threading headers. All reads retain immutable
+IDs. The HTML quote matches the owner's Outlook block: `appendonsend`, the 98%
+rule, the Calibri 11pt From/Sent/To/optional Cc/Subject header, its spacer, and a
+`div` containing the original HTML body fragment. Document wrappers and the
+head are removed without reserializing the fragment. Subject has no following
+line break. Empty Cc is omitted in both alternatives. The plain quote uses the
+same fields after 32 underscores. The letter has no trailing empty paragraph.
+
+`mail.display_timezone` defaults to `Asia/Singapore`. Both implementations use
+the same explicit fixed-offset table: `Asia/Singapore` (UTC+08:00), `Etc/UTC`,
+`Etc/GMT`, `Etc/GMT+1` through `Etc/GMT+12` (UTC minus that many hours), and
+`Etc/GMT-1` through `Etc/GMT-14` (UTC plus that many hours). These are exact,
+case-sensitive IANA names; all other values are rejected, including DST zones.
+The table applies modern fixed offsets at every date and does not model
+Singapore's historical offset changes. Neither implementation consults the host
+zone, locale or tzdata. Sent uses the source's `sentDateTime`, falling back to
+`receivedDateTime`, formatted in English as, for example,
+`Tuesday, December 1, 2026 8:58 AM`, with no leading day/hour zero or seconds.
+An absent timestamp renders empty; a malformed nonempty timestamp is rejected.
+
+Readback, owner-edit checks and draft replacement compare the reviewed portion
+before the Outlook quote. The exact block, the previous quote form, Outlook's
+own replies and legacy plain-text drafts retain the existing packet hashes.
+Offline tests exercise synthetic Graph requests, parsed MIME and Python-first
+presentation scenarios. The owner's real Outlook observations on 2026-12-03
+establish the target markup and draft behavior; these offline tests verify the
+implementation against those observations without accessing a live mailbox.
+
 ## Close an owner question
 
 To close reviewed reply or research questions without requesting another CMA

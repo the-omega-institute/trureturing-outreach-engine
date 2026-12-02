@@ -25,10 +25,13 @@ class DraftGraph:
         self.inbound={'id':'inbound','internetMessageId':packet['latest_inbound_message_id'],
                       'conversationId':packet['thread_id'],'isDraft':False,
                       'from':participant(packet['to'][0]),'toRecipients':[participant(packet['sender'])],
+                      'body':{'contentType':'text','content':'Source text.λ'},
                       'ccRecipients':[],'subject':'Original topic','receivedDateTime':'2026-11-01T05:00:00Z',
                       'internetMessageHeaders':[{'name':'Thread-Index','value':self.index},
                                                 {'name':'Thread-Topic','value':'Original topic'}]}
         self.drafts={};self.sent={};self.attachments={};self.mimes=[];self.raw_mimes=[];self.calls=[]
+        self.inbound_html='<html><head><title>Source</title></head><body><p>Source text.λ</p></body></html>'
+        self.html_reads=[]
         self.force_wrong_conversation=False;self.send_failure=None;self.delete_failure=None
 
     def message(self, identity, key, wrong=False):
@@ -67,7 +70,7 @@ class DraftGraph:
         self.drafts[draft['id']]=draft
         return {'id':draft['id']}
 
-    def request(self, path, method='GET', body=None):
+    def request(self, path, method='GET', body=None, *, html_body=False):
         self.calls.append((path,method,body))
         if path.startswith('/me?'):return {'mail':self.packet['sender']}
         identity=unquote(urlsplit(path).path.split('/')[3])
@@ -80,7 +83,11 @@ class DraftGraph:
             message=self.drafts.pop(identity)
             self.sent[identity]={**message,'isDraft':False,'sentDateTime':'2026-11-01T06:00:00Z'}
             return {}
-        if identity=='inbound':return copy.deepcopy(self.inbound)
+        if identity=='inbound':
+            source=copy.deepcopy(self.inbound)
+            self.html_reads.append(html_body)
+            if html_body:source['body']={'contentType':'html','content':self.inbound_html}
+            return source
         return copy.deepcopy(self.drafts.get(identity) or self.sent[identity])
 
     def pages(self, path):
@@ -102,7 +109,7 @@ class ReplyThreadingTests(unittest.TestCase):
         self.box=mailbox.GraphMailbox(self.graph,{'account':self.packet['sender'],'reconciled':True})
 
     def test_parent_headers_create_exact_reply_in_original_exchange_conversation(self):
-        draft=self.box.create_draft(self.packet,'attempt')
+        draft=self.box.create_draft(self.packet,'attempt', quote_source=False)
         self.assertEqual(draft['conversationId'],self.packet['thread_id'])
         self.assertTrue(self.box.matches(draft,self.packet))
         mime=self.graph.mimes[0]
@@ -133,7 +140,7 @@ class ReplyThreadingTests(unittest.TestCase):
     def test_long_parent_index_stays_raw_base64_on_the_wire(self):
         parent=base64.b64decode(self.graph.index)+b'\x00'*50
         self.graph.inbound['internetMessageHeaders'][0]['value']=base64.b64encode(parent).decode()
-        self.box.create_draft(self.packet,'long-thread')
+        self.box.create_draft(self.packet,'long-thread', quote_source=False)
         child=base64.b64decode(str(self.graph.mimes[0]['Thread-Index']))
         self.assertEqual(child[:-5],parent)
         self.assertIn(b'Thread-Index: '+base64.b64encode(child)+b'\r\n',self.graph.raw_mimes[0])

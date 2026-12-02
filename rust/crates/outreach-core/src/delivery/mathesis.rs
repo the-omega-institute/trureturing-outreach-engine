@@ -5,6 +5,14 @@ pub(crate) fn own_text(text: &str) -> &str {
     let quoted=crate::regex(r"(?m)^(?:From: |-----Original Message|_{20,}|On .{1,240} wrote:|Le .{1,240} a écrit|În .{1,240} a scris:|Am .{1,240} schrieb|El .{1,240} escribió)").expect("constant regex");
     quoted.find(text).map_or(text, |m| &text[..m.start()])
 }
+/// HTML duplicate guards must ignore the quoted source in Outlook replies.
+pub fn reviewed_html(content: &str) -> &str {
+    let quote = crate::regex(r#"(?i)<div\b[^>]*\bid\s*=\s*["'](?:appendonsend|divRplyFwdMsg)["']"#)
+        .expect("constant regex");
+    quote
+        .find(content)
+        .map_or(content, |m| &content[..m.start()])
+}
 pub fn introduced(messages: &Value, account: &str) -> Value {
     let mut found = vec![];
     for message in array(messages) {
@@ -13,6 +21,7 @@ pub fn introduced(messages: &Value, account: &str) -> Value {
         }
         let mut content = s(&message["body"]["content"]).to_owned();
         if casefold(s(&message["body"]["contentType"])) == "html" {
+            content = reviewed_html(&content).into();
             content = crate::regex("<[^>]+>")
                 .expect("constant regex")
                 .replace_all(&content, " ")

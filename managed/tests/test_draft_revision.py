@@ -253,9 +253,9 @@ class DraftRevisionTests(unittest.TestCase):
         own = self.box.own_draft
         delete = self.box.delete_draft
 
-        def message(identity):
+        def message(identity, **kwargs):
             events.append(('read', identity))
-            return read(identity)
+            return read(identity, **kwargs)
 
         def owned(draft, packet, key):
             events.append(('owned', draft['id']))
@@ -304,12 +304,12 @@ class DraftRevisionTests(unittest.TestCase):
                     self.graph.sent[self.old_id] = {**original, 'isDraft': False}
                 read = self.box.message
 
-                def message(identity):
+                def message(identity, **kwargs):
                     if state == 'absent-404' and identity == self.old_id:
                         error = HTTPError('fixture:old-draft', 404, 'Not Found', {}, io.BytesIO())
                         error.close()
                         raise error
-                    return read(identity)
+                    return read(identity, **kwargs)
 
                 with patch.object(self.box, 'message', side_effect=message):
                     self.tick()

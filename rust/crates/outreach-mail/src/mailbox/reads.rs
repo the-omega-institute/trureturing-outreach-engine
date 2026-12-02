@@ -378,7 +378,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
                 !i.recovery,
                 "Draft outcome unknown; retain intent and check the original attempt",
             )?;
-            m = self.create(&i.packet, &i.key, None)?;
+            m = self.create(&i.packet, &i.key, None, false)?;
         }
         check(
             m["isDraft"] == true && self.matches(&m, &i.packet, existing)?,
@@ -426,7 +426,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
         intent: outreach_core::persistence::Persisted<delivery::ReplacementIntent>,
     ) -> StageResult<Value> {
         let i = intent.intent();
-        self.create(&i.packet, &i.key, Some(&i.replacing))
+        self.create(&i.packet, &i.key, Some(&i.replacing), false)
     }
     fn delete_draft(
         &mut self,

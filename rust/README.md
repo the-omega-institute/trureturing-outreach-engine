@@ -1156,7 +1156,11 @@ task release creation and pointer edit with readback. Inventories begin with
 for the verified repository ID, and reject duplicate asset IDs or names. The
 host must hold the exclusive writer lease while reading and consuming these
 inventories: GitHub pagination does not provide an atomic snapshot. Single and
-batch uploads reuse one inventory; `ensure` only looks up the tag.
+batch uploads reuse one inventory; `ensure` only looks up the tag. Publication
+uploads also use only the tag lookup to resolve the release ID. Incomplete
+uploads remain in inventories and duplicate checks, so an interrupted upload
+cannot disable unrelated operations or cleanup. Only the selected upload replay
+or download requires uploaded state and complete byte metadata.
 
 Upload names use only ASCII letters, digits, dots, underscores and hyphens,
 with no leading/trailing dot. Receipts must have `state == "uploaded"`; the
@@ -1164,10 +1168,21 @@ exact upload handle is read back and its name, size and SHA-256 verified there.
 `download_asset(&Asset, Option<ByteRange>)` checks the original handle against a
 fresh control inventory (name, size, digest) and verifies full bytes with the
 caller's digest. It refuses a same-name replacement with a different ID.
+`download_task_asset(tag, &Asset, Option<ByteRange>)` applies the same checks to
+task deliverables. `download_batch` / `download_task_batch` resolve names in one
+inventory; `download_assets` / `download_task_assets` bind a batch to original
+handles in one inventory. All return bytes in request order. Single downloads
+delegate to these batch paths.
 Coordinator downloads retry tag lookup, inventory pages and binary reads after
 5xx responses with delays of 2 and 5 seconds. Deletion checks a fresh control
 inventory, accepts only the log/snapshot/input classes from `managed/control.py`,
-and protects the pointer's current snapshot. Pointer publication checks the
+and protects the pointer's current snapshot and every name in `run_history`.
+Input-class names must end in `.json`; a null snapshot prevents every `state-`
+deletion. `delete_disposable_batch` validates all targets against one inventory
+and one parsed pointer before issuing any DELETE. `Asset::from_inventory` keeps
+the ID/name needed to delete an incomplete disposable upload without requiring
+its byte metadata. Partial failures return for reconciliation without retrying
+deletes. Pointer publication checks the
 PATCH receipt before reading back the exact release ID.
 
 The only dispatch primitive is repository dispatch, used by the existing Pages

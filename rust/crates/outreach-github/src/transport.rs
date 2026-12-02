@@ -327,6 +327,9 @@ fn curl_command(program: &Path, environment: &[(OsString, OsString)]) -> Command
 }
 fn resolve_curl(search: &std::ffi::OsStr) -> Result<PathBuf, Failure> {
     for directory in std::env::split_paths(search) {
+        if !directory.is_absolute() {
+            continue;
+        }
         let candidate = directory.join("curl");
         let Ok(metadata) = candidate.metadata() else {
             continue;
@@ -588,6 +591,21 @@ fi
             let trap = alternate.join("curl");
             std::fs::write(&trap, "#!/bin/sh\nexit 99\n").unwrap();
             std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // This relative directory resolves to a real executable, but PATH
+            // must never select it (or an empty/current-directory component).
+            let cwd = std::env::current_dir().unwrap();
+            let mut relative = PathBuf::new();
+            for _ in cwd.ancestors().skip(1) {
+                relative.push("..");
+            }
+            relative.push(alternate.strip_prefix("/").unwrap());
+            let unsafe_search =
+                std::env::join_paths([Path::new(""), Path::new("."), relative.as_path()]).unwrap();
+            assert!(resolve_curl(&unsafe_search).is_err());
+            let mixed_search =
+                std::env::join_paths([Path::new(""), relative.as_path(), root.0.as_path()])
+                    .unwrap();
+            assert_eq!(resolve_curl(&mixed_search).unwrap(), http.program);
             let search = std::env::join_paths([
                 alternate.as_path(),
                 Path::new("/usr/bin"),

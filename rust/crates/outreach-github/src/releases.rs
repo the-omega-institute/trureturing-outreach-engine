@@ -13,24 +13,27 @@ pub struct Asset {
     pub digest: Option<String>,
 }
 impl Asset {
+    /// Inventory handle for cleanup, including interrupted uploads. This does
+    /// not certify uploaded state or complete byte metadata; download and
+    /// immutable replay validate those against the current inventory.
+    pub fn from_inventory(value: &Value) -> StageResult<Self> {
+        let (id, name) = asset_identity(value)?;
+        Ok(Self {
+            id,
+            name,
+            size: value["size"].as_u64().unwrap_or(0),
+            digest: value["digest"].as_str().map(str::to_owned),
+        })
+    }
     fn parse(value: &Value) -> StageResult<Self> {
         if value["state"] != "uploaded" {
             return Err(error("ValueError", "GitHub asset is not uploaded"));
         }
-        let id = identifier(&value["id"])?;
-        let name = value["name"]
-            .as_str()
-            .ok_or_else(|| error("ValueError", "Missing GitHub asset name"))?
-            .to_owned();
-        let size = value["size"]
+        let mut asset = Self::from_inventory(value)?;
+        asset.size = value["size"]
             .as_u64()
             .ok_or_else(|| error("ValueError", "Missing GitHub asset size"))?;
-        Ok(Self {
-            id,
-            name,
-            size,
-            digest: value["digest"].as_str().map(str::to_owned),
-        })
+        Ok(asset)
     }
     fn verify(&self, name: &str, bytes: &[u8]) -> StageResult<()> {
         self.verify_metadata(name, bytes)?;
@@ -45,6 +48,28 @@ impl Asset {
         }
         Ok(())
     }
+}
+// Inventories include interrupted uploads (for example state == "starter").
+// Only identity is needed for duplicate detection and cleanup; uploaded state,
+// size and digest are checked when consuming the selected asset's bytes.
+fn asset_identity(value: &Value) -> StageResult<(String, String)> {
+    let id = identifier(&value["id"])?;
+    let name = value["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| error("ValueError", "Missing GitHub asset name"))?;
+    Ok((id, name.to_owned()))
+}
+fn named_asset(release: &Value, name: &str) -> StageResult<Asset> {
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|asset| asset["name"] == name && asset["state"] == "uploaded")
+        })
+        .ok_or_else(|| error("RuntimeError", "No uploaded assets match"))?;
+    Asset::parse(asset)
 }
 fn identifier(value: &Value) -> StageResult<String> {
     let id = value
@@ -156,8 +181,8 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
                 .as_array()
                 .ok_or_else(|| error("ValueError", "Invalid GitHub asset listing"))?;
             for asset in batch {
-                let asset = Asset::parse(asset)?;
-                if !ids.insert(asset.id) || !names.insert(asset.name) {
+                let (id, name) = asset_identity(asset)?;
+                if !ids.insert(id) || !names.insert(name) {
                     return Err(error("ValueError", "Duplicate GitHub asset ID or name"));
                 }
             }
@@ -237,7 +262,11 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     }
     fn upload_file(&mut self, tag: &str, file: &SourceFile, immutable: bool) -> StageResult<Asset> {
         asset_name(&file.name)?;
-        let release = self.full_release(tag)?;
+        let release = if immutable {
+            self.full_release(tag)?
+        } else {
+            self.tag(tag)?
+        };
         self.upload_to_release(&release, file, immutable)
     }
     fn upload_to_release(
@@ -248,9 +277,14 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     ) -> StageResult<Asset> {
         asset_name(&file.name)?;
         let release_id = identifier(&release["id"])?;
-        let existing = release["assets"]
-            .as_array()
-            .and_then(|assets| assets.iter().find(|a| a["name"] == file.name));
+        // An interrupted same-name upload is deliberately excluded from replay
+        // matching. The subsequent upload can reconcile it through GitHub's
+        // ordinary already-exists response, while unrelated names continue.
+        let existing = release["assets"].as_array().and_then(|assets| {
+            assets
+                .iter()
+                .find(|a| a["name"] == file.name && a["state"] == "uploaded")
+        });
         if let Some(existing) = existing
             && immutable
         {
@@ -343,11 +377,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     }
     fn named(&mut self, tag: &str, name: &str) -> StageResult<Asset> {
         let release = self.full_release(tag)?;
-        let asset = release["assets"]
-            .as_array()
-            .and_then(|v| v.iter().find(|a| a["name"] == name))
-            .ok_or_else(|| error("RuntimeError", "No assets match"))?;
-        Asset::parse(asset)
+        named_asset(&release, name)
     }
     fn register(&mut self, metadata: &Value) -> StageResult<Value> {
         let endpoint = format!(
@@ -534,7 +564,14 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         Ok(receipts)
     }
     pub fn download(&mut self, name: &str, range: Option<ByteRange>) -> StageResult<Vec<u8>> {
-        self.download_task(&self.tag.clone(), name, range)
+        Ok(self.download_batch(&[(name, range)])?.remove(0))
+    }
+    /// Resolve every name under one inventory, then fetch bytes in request order.
+    pub fn download_batch(
+        &mut self,
+        requests: &[(&str, Option<ByteRange>)],
+    ) -> StageResult<Vec<Vec<u8>>> {
+        self.download_task_batch(&self.tag.clone(), requests)
     }
     pub fn download_task(
         &mut self,
@@ -542,14 +579,23 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         name: &str,
         range: Option<ByteRange>,
     ) -> StageResult<Vec<u8>> {
+        Ok(self.download_task_batch(tag, &[(name, range)])?.remove(0))
+    }
+    pub fn download_task_batch(
+        &mut self,
+        tag: &str,
+        requests: &[(&str, Option<ByteRange>)],
+    ) -> StageResult<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(vec![]);
+        }
         self.private()?;
         let release = self.releases.full_release_retry(tag, Retry::Download)?;
-        let asset = release["assets"]
-            .as_array()
-            .and_then(|assets| assets.iter().find(|a| a["name"] == name))
-            .ok_or_else(|| error("RuntimeError", "No assets match"))?;
-        let asset = Asset::parse(asset)?;
-        self.download_from_inventory(&release, &asset, range)
+        let assets = requests
+            .iter()
+            .map(|(name, range)| Ok((named_asset(&release, name)?, *range)))
+            .collect::<StageResult<Vec<_>>>()?;
+        self.download_inventory(&assets)
     }
     /// Download the original inventory handle; never retarget a same-name
     /// replacement. The caller's metadata and digest remain the authority.
@@ -558,50 +604,83 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         asset: &Asset,
         range: Option<ByteRange>,
     ) -> StageResult<Vec<u8>> {
-        self.private()?;
-        let release = self
-            .releases
-            .full_release_retry(&self.tag, Retry::Download)?;
-        self.download_from_inventory(&release, asset, range)
+        Ok(self.download_assets(&[(asset, range)])?.remove(0))
     }
-    fn download_from_inventory(
+    pub fn download_assets(
         &mut self,
-        release: &Value,
+        requests: &[(&Asset, Option<ByteRange>)],
+    ) -> StageResult<Vec<Vec<u8>>> {
+        self.download_task_assets(&self.tag.clone(), requests)
+    }
+    /// Task deliverables use the same original-handle and metadata checks as
+    /// ledger assets; a same-name replacement is never a download substitute.
+    pub fn download_task_asset(
+        &mut self,
+        tag: &str,
         asset: &Asset,
         range: Option<ByteRange>,
     ) -> StageResult<Vec<u8>> {
-        let current = release["assets"]
-            .as_array()
-            .and_then(|assets| {
-                assets
-                    .iter()
-                    .find(|a| identifier(&a["id"]).is_ok_and(|id| id == asset.id))
-            })
-            .ok_or_else(|| error("ValueError", "Original GitHub asset is missing"))?;
-        if Asset::parse(current)? != *asset {
-            return Err(error(
-                "ValueError",
-                "Original GitHub asset metadata differs",
-            ));
+        Ok(self.download_task_assets(tag, &[(asset, range)])?.remove(0))
+    }
+    pub fn download_task_assets(
+        &mut self,
+        tag: &str,
+        requests: &[(&Asset, Option<ByteRange>)],
+    ) -> StageResult<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(vec![]);
         }
-        self.releases.download_bytes(asset, range, Retry::Download)
+        self.private()?;
+        let release = self.releases.full_release_retry(tag, Retry::Download)?;
+        let mut assets = Vec::new();
+        for (asset, range) in requests {
+            let current = release["assets"]
+                .as_array()
+                .and_then(|assets| {
+                    assets
+                        .iter()
+                        .find(|a| identifier(&a["id"]).is_ok_and(|id| id == asset.id))
+                })
+                .ok_or_else(|| error("ValueError", "Original GitHub asset is missing"))?;
+            if Asset::parse(current)? != **asset {
+                return Err(error(
+                    "ValueError",
+                    "Original GitHub asset metadata differs",
+                ));
+            }
+            assets.push(((*asset).clone(), *range));
+        }
+        self.download_inventory(&assets)
+    }
+    fn download_inventory(
+        &mut self,
+        assets: &[(Asset, Option<ByteRange>)],
+    ) -> StageResult<Vec<Vec<u8>>> {
+        assets
+            .iter()
+            .map(|(asset, range)| self.releases.download_bytes(asset, *range, Retry::Download))
+            .collect()
     }
     /// Caller supplies a verified listing/receipt and its retention decision.
     /// Deletion uses its original immutable ID; name reuse cannot retarget it.
+    /// Only ID/name are required, including for an interrupted upload.
     pub fn delete_disposable(&mut self, asset: &Asset) -> StageResult<()> {
-        let id = identifier(&string(&asset.id))?;
-        let release = self.release()?;
-        let present = release["assets"].as_array().is_some_and(|assets| {
-            assets.iter().any(|a| {
-                identifier(&a["id"]).is_ok_and(|current| current == id) && a["name"] == asset.name
-            })
-        });
-        if !present || !disposable(&asset.name) {
-            return Err(error(
-                "ValueError",
-                "Asset is not a current disposable control asset",
-            ));
+        self.delete_disposable_batch(std::slice::from_ref(asset))
+    }
+    /// Validate the entire batch against one inventory and one control pointer
+    /// before deleting by ID. A partial HTTP failure is reconciled by the caller.
+    pub fn delete_disposable_batch(&mut self, assets: &[Asset]) -> StageResult<()> {
+        if assets.is_empty() {
+            return Ok(());
         }
+        let ids = assets
+            .iter()
+            .map(|asset| identifier(&string(&asset.id)))
+            .collect::<StageResult<Vec<_>>>()?;
+        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+            return Err(error("ValueError", "Duplicate GitHub deletion handle"));
+        }
+        let release = self.release()?;
         let pointer = decode(
             release["body"]
                 .as_str()
@@ -614,17 +693,50 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         {
             return Err(error("ValueError", "Invalid control pointer"));
         }
-        if !pointer["snapshot"].is_null() {
+        let mut protected = BTreeSet::new();
+        let snapshot_missing = pointer["snapshot"].is_null();
+        if !snapshot_missing {
             let current = pointer["snapshot"]["name"]
                 .as_str()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| error("ValueError", "Invalid current snapshot"))?;
-            if current == asset.name {
-                return Err(error("ValueError", "Cannot delete the current snapshot"));
+            protected.insert(current);
+        }
+        if let Some(history) = pointer.get("run_history") {
+            let history = history
+                .as_array()
+                .ok_or_else(|| error("ValueError", "Invalid snapshot history"))?;
+            for snapshot in history {
+                let name = snapshot["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| error("ValueError", "Invalid snapshot history"))?;
+                protected.insert(name);
             }
         }
-        self.releases
-            .api("DELETE", &format!("releases/assets/{id}"), None, false)?;
+        for (asset, id) in assets.iter().zip(&ids) {
+            let present = release["assets"].as_array().is_some_and(|inventory| {
+                inventory.iter().any(|a| {
+                    identifier(&a["id"]).is_ok_and(|current| current == *id)
+                        && a["name"] == asset.name
+                })
+            });
+            if !present || !disposable(&asset.name) {
+                return Err(error(
+                    "ValueError",
+                    "Asset is not a current disposable control asset",
+                ));
+            }
+            if protected.contains(asset.name.as_str())
+                || (snapshot_missing && asset.name.starts_with("state-"))
+            {
+                return Err(error("ValueError", "Cannot delete a protected snapshot"));
+            }
+        }
+        for id in ids {
+            self.releases
+                .api("DELETE", &format!("releases/assets/{id}"), None, false)?;
+        }
         Ok(())
     }
     pub fn pointer(&mut self, pointer: &Value) -> StageResult<()> {
@@ -711,8 +823,8 @@ const INPUT_PREFIXES: &[&str] = &[
 fn disposable(name: &str) -> bool {
     ["tick-log-", "run-log-", "state-"]
         .iter()
-        .chain(INPUT_PREFIXES)
         .any(|prefix| name.starts_with(prefix))
+        || (name.ends_with(".json") && INPUT_PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
 }
 
 fn next_page(

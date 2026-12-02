@@ -301,7 +301,6 @@ fn missing_tag_only_404_is_missing_and_api_reads_never_retry() {
 fn upload_reads_exact_handle_and_verifies_all_receipt_fields() {
     let mut client = fixture(vec![
         tag(),
-        response(200, "[]"),
         json_response(&asset()),
         json_response(&asset()),
     ]);
@@ -310,14 +309,15 @@ fn upload_reads_exact_handle_and_verifies_all_receipt_fields() {
         Asset::parse(&asset()).unwrap()
     );
     let (fake, _, clock) = client.into_parts();
-    assert_eq!(fake.requests.len(), 4);
+    assert_eq!(fake.requests.len(), 3);
     assert_eq!(
-        fake.requests[2].url,
+        fake.requests[1].url,
         "https://uploads.github.com/repos/owner/private/releases/12/assets?name=note.json"
     );
-    assert_eq!(fake.requests[2].body, b"abc");
-    assert_eq!(fake.requests[2].headers["Content-Type"], "application/json");
-    assert!(fake.requests[3].url.ends_with("/releases/assets/7"));
+    assert_eq!(fake.requests[1].body, b"abc");
+    assert_eq!(fake.requests[1].headers["Content-Type"], "application/json");
+    assert!(fake.requests[2].url.ends_with("/releases/assets/7"));
+    assert!(fake.requests.iter().all(|r| !r.url.contains("per_page")));
     assert!(clock.sleeps.is_empty());
 }
 #[test]
@@ -333,7 +333,7 @@ fn upload_mismatched_post_or_readback_fails_without_reupload() {
                 "size" => 4.into(),
                 _ => string("different"),
             };
-            let mut responses = vec![tag(), response(200, "[]")];
+            let mut responses = vec![tag()];
             if readback {
                 responses.push(json_response(&asset()));
             }
@@ -369,20 +369,21 @@ fn private_immutable_replay_skips_upload_only_for_equal_name_size_and_digest() {
 #[test]
 fn already_exists_is_a_422_error_never_clobber_or_synthetic_success() {
     for immutable in [false, true] {
-        let mut client = fixture(vec![
-            tag(),
-            response(200, "[]"),
-            response(
-                422,
-                r#"{"message":"synthetic secret echo","errors":[{"code":"already_exists"}]}"#,
-            ),
-        ]);
+        let mut responses = vec![tag()];
+        if immutable {
+            responses.push(response(200, "[]"));
+        }
+        responses.push(response(
+            422,
+            r#"{"message":"synthetic secret echo","errors":[{"code":"already_exists"}]}"#,
+        ));
+        let mut client = fixture(responses);
         let failure = client.upload_file("a/b", &file(), immutable).err().unwrap();
         assert_eq!(failure.summary["status"], 422);
         assert_eq!(failure.summary["code"], "already_exists");
         assert!(!canonical(&failure.summary).unwrap().contains("secret echo"));
         let (fake, _, clock) = client.into_parts();
-        assert_eq!(fake.requests.len(), 3);
+        assert_eq!(fake.requests.len(), if immutable { 3 } else { 2 });
         assert!(clock.sleeps.is_empty());
     }
 }
@@ -393,10 +394,10 @@ fn writes_never_retry_uncertain_transport_or_server_rejection() {
         Err(Failure::Timeout),
         response(503, "unavailable"),
     ] {
-        let mut client = fixture(vec![tag(), response(200, "[]"), failure]);
+        let mut client = fixture(vec![tag(), failure]);
         assert!(client.upload_file("a/b", &file(), false).is_err());
         let (fake, _, clock) = client.into_parts();
-        assert_eq!(fake.requests.len(), 3);
+        assert_eq!(fake.requests.len(), 2);
         assert!(clock.sleeps.is_empty());
     }
 }
@@ -502,28 +503,113 @@ fn full_download_rejects_changed_bytes_short_body_and_partial_receipts() {
 #[test]
 fn download_asset_refuses_delete_and_reupload_under_same_name_and_changed_metadata() {
     let selected = Asset::parse(&asset()).unwrap();
-    for field in ["deleted", "id", "name", "size", "digest", "state"] {
-        let mut current = asset();
-        match field {
-            "id" => current["id"] = 8.into(),
-            "size" => current["size"] = 4.into(),
-            "deleted" => (),
-            _ => current[field] = string("different"),
+    for task in [false, true] {
+        for field in ["deleted", "id", "name", "size", "digest", "state"] {
+            let mut current = asset();
+            match field {
+                "id" => current["id"] = 8.into(),
+                "size" => current["size"] = 4.into(),
+                "deleted" => (),
+                _ => current[field] = string("different"),
+            }
+            let assets = if field == "deleted" {
+                vec![]
+            } else {
+                vec![current]
+            };
+            let mut client = CoordinatorReleases::new(
+                fixture(vec![
+                    private_repo(),
+                    tag(),
+                    json_response(&Value::Array(assets)),
+                ]),
+                "outreach-control",
+            );
+            let result = if task {
+                client.download_task_asset("task-deliverables", &selected, None)
+            } else {
+                client.download_asset(&selected, None)
+            };
+            assert!(result.is_err(), "{task} {field}");
+            let (fake, _, _) = client.into_parts();
+            assert_eq!(fake.requests.len(), 3);
+            assert!(fake.requests.iter().all(|r| !r.follow_download_redirects));
+            assert!(fake.requests[1].url.ends_with(if task {
+                "/releases/tags/task-deliverables"
+            } else {
+                "/releases/tags/outreach-control"
+            }));
         }
-        let assets = if field == "deleted" {
-            vec![]
-        } else {
-            vec![current]
-        };
+    }
+}
+#[test]
+fn batch_downloads_share_one_paginated_inventory_for_ledger_and_task_names_and_handles() {
+    let mut second = asset();
+    second["id"] = 8.into();
+    second["name"] = string("second.json");
+    for task in [false, true] {
+        for handles in [false, true] {
+            let mut first = listing().unwrap();
+            first.headers.insert("link".into(), "<https://api.github.com/repos/owner/private/releases/12/assets?page=2>; rel=\"next\"".into());
+            let mut ranged = response(206, "bc").unwrap();
+            ranged
+                .headers
+                .insert("content-range".into(), "bytes 1-2/3".into());
+            let mut client = CoordinatorReleases::new(
+                fixture(vec![
+                    private_repo(),
+                    tag(),
+                    Ok(first),
+                    json_response(&Value::Array(vec![second.clone()])),
+                    response(200, "abc"),
+                    Ok(ranged),
+                ]),
+                "outreach-control",
+            );
+            let first_asset = Asset::parse(&asset()).unwrap();
+            let second_asset = Asset::parse(&second).unwrap();
+            let names = [
+                ("note.json", None),
+                ("second.json", Some(ByteRange { start: 1, end: 2 })),
+            ];
+            let assets = [(&first_asset, None), (&second_asset, names[1].1)];
+            let bytes = match (task, handles) {
+                (false, false) => client.download_batch(&names),
+                (true, false) => client.download_task_batch("task-deliverables", &names),
+                (false, true) => client.download_assets(&assets),
+                (true, true) => client.download_task_assets("task-deliverables", &assets),
+            }
+            .unwrap();
+            assert_eq!(bytes, [b"abc".to_vec(), b"bc".to_vec()]);
+            let (fake, _, _) = client.into_parts();
+            assert_eq!(fake.requests.len(), 6);
+            assert!(fake.requests[1].url.ends_with(if task {
+                "/releases/tags/task-deliverables"
+            } else {
+                "/releases/tags/outreach-control"
+            }));
+            assert!(fake.requests[4].url.ends_with("/releases/assets/7"));
+            assert!(fake.requests[5].url.ends_with("/releases/assets/8"));
+        }
+    }
+}
+#[test]
+fn batch_download_validates_all_selected_handles_before_fetching_bytes() {
+    let first = Asset::parse(&asset()).unwrap();
+    let mut missing = first.clone();
+    missing.id = "8".into();
+    missing.name = "second.json".into();
+    for handles in [false, true] {
         let mut client = CoordinatorReleases::new(
-            fixture(vec![
-                private_repo(),
-                tag(),
-                json_response(&Value::Array(assets)),
-            ]),
+            fixture(vec![private_repo(), tag(), listing()]),
             "outreach-control",
         );
-        assert!(client.download_asset(&selected, None).is_err(), "{field}");
+        let result = if handles {
+            client.download_assets(&[(&first, None), (&missing, None)])
+        } else {
+            client.download_batch(&[("note.json", None), ("second.json", None)])
+        };
+        assert!(result.is_err());
         let (fake, _, _) = client.into_parts();
         assert_eq!(fake.requests.len(), 3);
         assert!(fake.requests.iter().all(|r| !r.follow_download_redirects));
@@ -690,27 +776,168 @@ fn upload_validates_names_before_requests_and_requires_uploaded_state_and_readba
     no_digest["digest"] = Value::Null;
     let mut client = fixture(vec![
         tag(),
-        response(200, "[]"),
         json_response(&no_digest),
         json_response(&asset()),
     ]);
     client.upload_file("a/b", &file(), false).unwrap();
     let mut client = fixture(vec![
         tag(),
-        response(200, "[]"),
         json_response(&no_digest),
         json_response(&no_digest),
     ]);
     assert!(client.upload_file("a/b", &file(), false).is_err());
-    assert_eq!(client.into_parts().0.requests.len(), 4);
-    for state in [Value::Null, string("starter"), string("uploading")] {
-        let mut incomplete = asset();
-        incomplete["state"] = state;
-        let mut client = fixture(vec![json_response(&Value::Array(vec![incomplete]))]);
-        assert!(client.assets("12").is_err());
-    }
+    assert_eq!(client.into_parts().0.requests.len(), 3);
     for name in ["Note_1.2-3.json", "a", "a..b"] {
         asset_name(name).unwrap();
+    }
+}
+#[test]
+fn inventory_retains_interrupted_uploads_and_checks_their_identity_and_duplicates() {
+    for state in [Value::Null, string("starter"), string("uploading")] {
+        let mut incomplete = object([
+            ("id", 8.into()),
+            ("name", string("request-interrupted.json")),
+            ("state", state),
+        ]);
+        let mut client = CoordinatorReleases::new(
+            fixture(vec![
+                private_repo(),
+                tag(),
+                json_response(&Value::Array(vec![incomplete.clone(), asset()])),
+            ]),
+            "outreach-control",
+        );
+        assert_eq!(client.release().unwrap()["assets"][0], incomplete);
+        assert!(Asset::from_inventory(&incomplete).is_ok());
+        assert!(Asset::parse(&incomplete).is_err());
+        for same_id in [false, true] {
+            let mut duplicate = incomplete.clone();
+            if same_id {
+                duplicate["name"] = string("other.json");
+            } else {
+                duplicate["id"] = 9.into();
+            }
+            let mut first = json_response(&Value::Array(vec![incomplete.clone()])).unwrap();
+            first.headers.insert("link".into(), "<https://api.github.com/repos/owner/private/releases/12/assets?page=2>; rel=\"next\"".into());
+            let mut client = fixture(vec![
+                Ok(first),
+                json_response(&Value::Array(vec![duplicate])),
+            ]);
+            assert!(client.assets("12").is_err());
+        }
+        for field in ["id", "name"] {
+            let original = incomplete[field].clone();
+            for invalid in [Value::Null, string("")] {
+                incomplete[field] = invalid;
+                let mut client =
+                    fixture(vec![json_response(&Value::Array(vec![incomplete.clone()]))]);
+                assert!(client.assets("12").is_err(), "{field}");
+            }
+            incomplete[field] = original;
+        }
+    }
+}
+#[test]
+fn interrupted_upload_does_not_block_unrelated_download_upload_or_cleanup_and_retry() {
+    let incomplete = object([
+        ("id", 8.into()),
+        ("name", string("request-interrupted.json")),
+        ("state", string("starter")),
+    ]);
+    let inventory = Value::Array(vec![incomplete.clone(), asset()]);
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            private_repo(),
+            tag(),
+            json_response(&inventory),
+            response(200, "abc"),
+        ]),
+        "outreach-control",
+    );
+    assert_eq!(client.download("note.json", None).unwrap(), b"abc");
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            private_repo(),
+            tag(),
+            json_response(&Value::Array(vec![incomplete.clone()])),
+            json_response(&asset()),
+            json_response(&asset()),
+        ]),
+        "outreach-control",
+    );
+    client.upload(&file()).unwrap();
+
+    let recovered_file = SourceFile {
+        name: "request-interrupted.json".into(),
+        bytes: b"abc".to_vec(),
+    };
+    let mut recovered = asset();
+    recovered["id"] = 9.into();
+    recovered["name"] = string(&recovered_file.name);
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            private_repo(),
+            control_tag(&empty_pointer()),
+            json_response(&inventory),
+            response(204, ""),
+            tag(),
+            listing(),
+            json_response(&recovered),
+            json_response(&recovered),
+        ]),
+        "outreach-control",
+    );
+    client
+        .delete_disposable(&Asset::from_inventory(&incomplete).unwrap())
+        .unwrap();
+    assert_eq!(client.upload(&recovered_file).unwrap().id, "9");
+    let (fake, _, _) = client.into_parts();
+    assert_eq!(fake.requests[3].method, "DELETE");
+    assert!(fake.requests[3].url.ends_with("/releases/assets/8"));
+    assert_eq!(fake.requests[6].method, "POST");
+}
+#[test]
+fn incomplete_target_cannot_replay_or_download_by_name_or_handle() {
+    for state in [Value::Null, string("starter"), string("uploading")] {
+        // Even matching size/digest must not turn an incomplete upload into a replay.
+        let mut incomplete = asset();
+        incomplete["state"] = state;
+        for task in [false, true] {
+            for operation in ["upload", "name", "handle"] {
+                let mut responses = vec![
+                    private_repo(),
+                    tag(),
+                    json_response(&Value::Array(vec![incomplete.clone()])),
+                ];
+                if operation == "upload" {
+                    responses.push(response(422, r#"{"errors":[{"code":"already_exists"}]}"#));
+                }
+                let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+                let selected = Asset::from_inventory(&incomplete).unwrap();
+                let failed = match (task, operation) {
+                    (false, "upload") => client.upload(&file()).is_err(),
+                    (true, "upload") => client.preserve_task("a/b", &file()).is_err(),
+                    (false, "name") => client.download("note.json", None).is_err(),
+                    (true, "name") => client.download_task("a/b", "note.json", None).is_err(),
+                    (false, _) => client.download_asset(&selected, None).is_err(),
+                    (true, _) => client.download_task_asset("a/b", &selected, None).is_err(),
+                };
+                assert!(failed, "{task} {operation}");
+                let (fake, _, _) = client.into_parts();
+                assert_eq!(
+                    fake.requests.len(),
+                    if operation == "upload" { 4 } else { 3 }
+                );
+                assert!(
+                    fake.requests[..3]
+                        .iter()
+                        .all(|r| r.method == "GET" && !r.follow_download_redirects)
+                );
+                if operation == "upload" {
+                    assert_eq!(fake.requests[3].method, "POST");
+                }
+            }
+        }
     }
 }
 #[test]
@@ -1014,13 +1241,14 @@ fn disposable_deletion_accepts_each_control_class_and_refreshes_inventory_each_t
     {
         let mut selected = asset();
         selected["name"] = string(format!("{prefix}old.json"));
+        let pointer = value(r#"{"schema_version":1,"snapshot":{"name":"state-current.sqlite3"}}"#);
         let mut client = CoordinatorReleases::new(
             fixture(vec![
                 private_repo(),
-                control_tag(&empty_pointer()),
+                control_tag(&pointer),
                 json_response(&Value::Array(vec![selected.clone()])),
                 response(204, ""),
-                control_tag(&empty_pointer()),
+                control_tag(&pointer),
                 response(200, "[]"),
             ]),
             "outreach-control",
@@ -1036,6 +1264,192 @@ fn disposable_deletion_accepts_each_control_class_and_refreshes_inventory_each_t
         );
         assert_eq!(fake.requests[3].method, "DELETE");
     }
+}
+#[test]
+fn batch_deletion_shares_one_pointer_and_paginated_inventory_including_incomplete_assets() {
+    let mut first = asset();
+    first["name"] = string("run-log-old.json");
+    let incomplete = object([
+        ("id", 8.into()),
+        ("name", string("request-interrupted.json")),
+        ("state", string("starter")),
+    ]);
+    let mut page = json_response(&Value::Array(vec![first.clone()])).unwrap();
+    page.headers.insert(
+        "link".into(),
+        "<https://api.github.com/repos/owner/private/releases/12/assets?page=2>; rel=\"next\""
+            .into(),
+    );
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            private_repo(),
+            control_tag(&empty_pointer()),
+            Ok(page),
+            json_response(&Value::Array(vec![incomplete.clone()])),
+            response(204, ""),
+            response(204, ""),
+        ]),
+        "outreach-control",
+    );
+    client
+        .delete_disposable_batch(&[
+            Asset::from_inventory(&first).unwrap(),
+            Asset::from_inventory(&incomplete).unwrap(),
+        ])
+        .unwrap();
+    let (fake, _, _) = client.into_parts();
+    assert_eq!(fake.requests.len(), 6);
+    assert!(
+        fake.requests[1]
+            .url
+            .ends_with("/releases/tags/outreach-control")
+    );
+    for (request, id) in fake.requests[4..].iter().zip(["7", "8"]) {
+        assert_eq!(request.method, "DELETE");
+        assert!(request.url.ends_with(&format!("/releases/assets/{id}")));
+    }
+}
+#[test]
+fn deletion_protects_all_history_and_null_snapshot_and_requires_json_inputs() {
+    let mut pointer = value(
+        r#"{"schema_version":1,"snapshot":{"name":"state-current.sqlite3"},"run_history":[{"name":"state-recent.sqlite3"},{"name":"state-older.sqlite3"},{"name":"state-oldest.sqlite3"}]}"#,
+    );
+    for name in [
+        "state-current.sqlite3",
+        "state-recent.sqlite3",
+        "state-older.sqlite3",
+        "state-oldest.sqlite3",
+        "state-unpublished.sqlite3",
+    ] {
+        let mut selected = asset();
+        selected["name"] = string(name);
+        for null in [false, true] {
+            if !null && name == "state-unpublished.sqlite3" {
+                continue;
+            }
+            let mut current_pointer = pointer.clone();
+            if null {
+                current_pointer["snapshot"] = Value::Null;
+            }
+            let mut client = CoordinatorReleases::new(
+                fixture(vec![
+                    private_repo(),
+                    control_tag(&current_pointer),
+                    json_response(&Value::Array(vec![selected.clone()])),
+                ]),
+                "outreach-control",
+            );
+            assert!(
+                client
+                    .delete_disposable(&Asset::from_inventory(&selected).unwrap())
+                    .is_err(),
+                "{name} {null}"
+            );
+            let (fake, _, _) = client.into_parts();
+            assert_eq!(fake.requests.len(), 3);
+            assert!(fake.requests.iter().all(|r| r.method == "GET"));
+        }
+    }
+    // Non-state names in history are protected as well.
+    pointer["run_history"] = value(r#"[{"name":"request-retained.json"}]"#);
+    for name in INPUT_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}old.txt"))
+        .chain(["request-retained.json".into()])
+    {
+        let mut selected = asset();
+        selected["name"] = string(&name);
+        let mut client = CoordinatorReleases::new(
+            fixture(vec![
+                private_repo(),
+                control_tag(&pointer),
+                json_response(&Value::Array(vec![selected.clone()])),
+            ]),
+            "outreach-control",
+        );
+        assert!(
+            client
+                .delete_disposable(&Asset::from_inventory(&selected).unwrap())
+                .is_err(),
+            "{name}"
+        );
+        assert!(
+            client
+                .into_parts()
+                .0
+                .requests
+                .iter()
+                .all(|r| r.method == "GET")
+        );
+    }
+}
+#[test]
+fn batch_deletion_validates_all_targets_before_deleting_and_never_retries_partial_failure() {
+    let mut first = asset();
+    first["name"] = string("run-log-old.json");
+    let mut second = first.clone();
+    second["id"] = 8.into();
+    second["name"] = string("state-retained.sqlite3");
+    let selected = [
+        Asset::from_inventory(&first).unwrap(),
+        Asset::from_inventory(&second).unwrap(),
+    ];
+    for reason in [
+        "missing",
+        "renamed",
+        "protected",
+        "invalid-history",
+        "delete-failure",
+    ] {
+        let mut pointer = empty_pointer();
+        let mut current = second.clone();
+        match reason {
+            "missing" => current["id"] = 9.into(),
+            "renamed" => current["name"] = string("state-other.sqlite3"),
+            "protected" => pointer["run_history"] = value(r#"[{"name":"state-retained.sqlite3"}]"#),
+            "invalid-history" => pointer["run_history"] = value(r#"[{}]"#),
+            "delete-failure" => {
+                pointer["snapshot"] = object([("name", string("state-current.sqlite3"))])
+            }
+            _ => unreachable!(),
+        }
+        let mut responses = vec![
+            private_repo(),
+            control_tag(&pointer),
+            json_response(&Value::Array(vec![first.clone(), current])),
+        ];
+        if reason == "delete-failure" {
+            responses.extend([response(204, ""), response(503, "uncertain")]);
+        }
+        let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+        assert!(
+            client.delete_disposable_batch(&selected).is_err(),
+            "{reason}"
+        );
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(
+            fake.requests.len(),
+            if reason == "delete-failure" { 5 } else { 3 }
+        );
+        assert!(clock.sleeps.is_empty());
+    }
+    let mut client = CoordinatorReleases::new(fixture(vec![]), "outreach-control");
+    assert!(
+        client
+            .delete_disposable_batch(&[selected[0].clone(), selected[0].clone()])
+            .is_err()
+    );
+    assert!(client.into_parts().0.requests.is_empty());
+}
+#[test]
+fn empty_batches_do_not_read_inventory_or_pointer() {
+    let mut client = CoordinatorReleases::new(fixture(vec![]), "outreach-control");
+    assert!(client.download_batch(&[]).unwrap().is_empty());
+    assert!(client.download_task_batch("task", &[]).unwrap().is_empty());
+    assert!(client.download_assets(&[]).unwrap().is_empty());
+    assert!(client.download_task_assets("task", &[]).unwrap().is_empty());
+    client.delete_disposable_batch(&[]).unwrap();
+    assert!(client.into_parts().0.requests.is_empty());
 }
 #[test]
 fn pointer_compares_patch_receipt_before_exact_release_id_readback() {

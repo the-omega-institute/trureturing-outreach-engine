@@ -101,7 +101,7 @@
     "input": {
       "text": "  x  =  y\n\tα   = β  \n\n\n \t\nNext."
     },
-    "expected": "x = y\nα = β\nNext."
+    "expected": "x = y\nα = β\n\nNext."
   },
   {
     "id": "projection-whitespace",
@@ -221,6 +221,82 @@
       ]
     },
     "expected": false
+  },
+  {
+    "id": "html-paragraph-merge",
+    "op": "letter-match",
+    "input": {
+      "text": "A\nB",
+      "expected": "A\n\nB",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "legacy-paragraph-merge",
+    "op": "letter-match",
+    "input": {
+      "text": "A\nB",
+      "expected": "A\n\nB"
+    },
+    "expected": false
+  },
+  {
+    "id": "html-paragraph-split",
+    "op": "letter-match",
+    "input": {
+      "text": "A\n\nB",
+      "expected": "A\nB",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "legacy-paragraph-split",
+    "op": "letter-match",
+    "input": {
+      "text": "A\n\nB",
+      "expected": "A\nB"
+    },
+    "expected": false
+  },
+  {
+    "id": "html-blank-run",
+    "op": "letter-match",
+    "input": {
+      "text": "A\n\nB",
+      "expected": "A\n\n\n\nB",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "legacy-blank-run",
+    "op": "letter-match",
+    "input": {
+      "text": "A\n\nB",
+      "expected": "A\n\n\n\nB"
+    },
+    "expected": false
+  },
+  {
+    "id": "html-single-newline",
+    "op": "letter-match",
+    "input": {
+      "text": "A\nB",
+      "expected": "A\nB",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "legacy-single-newline",
+    "op": "letter-match",
+    "input": {
+      "text": "A\nB",
+      "expected": "A\nB"
+    },
+    "expected": true
   },
   {
     "id": "mail-default",
@@ -1409,7 +1485,7 @@
     "input": {
       "text": "<HTML><head><style>.a{color:red}</style></head><BODY class=\"x\"><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></BODY></HTML>"
     },
-    "expected": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table>"
+    "expected": "<table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table>"
   },
   {
     "id": "fragment-already-fragment",
@@ -1417,7 +1493,7 @@
     "input": {
       "text": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script>"
     },
-    "expected": "<!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table>"
+    "expected": "<table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table>"
   },
   {
     "id": "fragment-unclosed-head",
@@ -1466,6 +1542,406 @@
       "text": "<html><head><script>\"</head>\"</script></head><body><p>Body</p></body></html>"
     },
     "expected": "<p>Body</p>"
+  },
+  {
+    "id": "fragment-comment-abrupt-script",
+    "op": "fragment",
+    "input": {
+      "text": "<!--><script>bad()</script>--><p>Keep</p>"
+    },
+    "expected": "--><p>Keep</p>"
+  },
+  {
+    "id": "fragment-comment-abrupt-dash-style",
+    "op": "fragment",
+    "input": {
+      "text": "<!---><style>div{display:none}</style>--><p>Keep</p>"
+    },
+    "expected": "--><p>Keep</p>"
+  },
+  {
+    "id": "fragment-comment-bang-end",
+    "op": "fragment",
+    "input": {
+      "text": "<!-- hidden --!><script>bad()</script><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-comment-unclosed",
+    "op": "fragment",
+    "input": {
+      "text": "A<!-- unterminated <script>bad()</script>"
+    },
+    "expected": "A"
+  },
+  {
+    "id": "fragment-comment-nested",
+    "op": "fragment",
+    "input": {
+      "text": "A<!-- outer <!-- nested -->B<!-- tail -->C"
+    },
+    "expected": "ABC"
+  },
+  {
+    "id": "fragment-comment-nested-abrupt",
+    "op": "fragment",
+    "input": {
+      "text": "A<!-- outer <!-->B<!-- tail --!>C"
+    },
+    "expected": "ABC"
+  },
+  {
+    "id": "fragment-comment-unicode",
+    "op": "fragment",
+    "input": {
+      "text": "A<!-- 🙂 中文 --!>B"
+    },
+    "expected": "AB"
+  },
+  {
+    "id": "fragment-bogus-comments",
+    "op": "fragment",
+    "input": {
+      "text": "A<!x><?x></ x>B"
+    },
+    "expected": "AB"
+  },
+  {
+    "id": "fragment-bogus-unclosed",
+    "op": "fragment",
+    "input": {
+      "text": "A<?unterminated <p>hidden</p>"
+    },
+    "expected": "Ahidden</p>"
+  },
+  {
+    "id": "fragment-bogus-quoted",
+    "op": "fragment",
+    "input": {
+      "text": "A<!x a=\">\"><p>Keep</p>"
+    },
+    "expected": "A\"><p>Keep</p>"
+  },
+  {
+    "id": "fragment-unbalanced-script-quote",
+    "op": "fragment",
+    "input": {
+      "text": "<script a=\"><x</script>"
+    },
+    "expected": "&lt;script a=\">&lt;x"
+  },
+  {
+    "id": "fragment-unbalanced-safe-quote",
+    "op": "fragment",
+    "input": {
+      "text": "<p a=\"unterminated><script>bad()</script>"
+    },
+    "expected": "&lt;p a=\"unterminated>"
+  },
+  {
+    "id": "fragment-quoted-tag-text",
+    "op": "fragment",
+    "input": {
+      "text": "<p data-x=\"a>b <x>\" onclick=\"bad()\">Keep</p>"
+    },
+    "expected": "<p data-x=\"a>b <x>\">Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-values",
+    "op": "fragment",
+    "input": {
+      "text": "<p data-x='a>b' ONLOAD=x><a href=javascript:x>Link</a></p>"
+    },
+    "expected": "<p data-x='a>b'><a>Link</a></p>"
+  },
+  {
+    "id": "fragment-attribute-adjacent",
+    "op": "fragment",
+    "input": {
+      "text": "<p data-x=\"keep\"onload=\"bad()\" title=ok>Keep</p>"
+    },
+    "expected": "&lt;p data-x=\"keep\"onload=\"bad()\" title=ok>Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-removal-tag-fusion",
+    "op": "fragment",
+    "input": {
+      "text": "<s onload=\"x\"cript>bad()</script><p>Keep</p>"
+    },
+    "expected": "&lt;s onload=\"x\"cript>bad()<p>Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-slashes",
+    "op": "fragment",
+    "input": {
+      "text": "<p/onload=x><img/src=cid:x>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-unquoted-url",
+    "op": "fragment",
+    "input": {
+      "text": "<a href=https://example.invalid/x/y>Keep</a>"
+    },
+    "expected": "<a href=https://example.invalid/x/y>Keep</a>"
+  },
+  {
+    "id": "fragment-attribute-form-feed",
+    "op": "fragment",
+    "input": {
+      "text": "<p\fonclick=bad\fdata-x=ok>Keep</p>"
+    },
+    "expected": "<p\fdata-x=ok>Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-null",
+    "op": "fragment",
+    "input": {
+      "text": "<p data-x=\"\u0000\"><script>bad()</script>Keep</p>"
+    },
+    "expected": "&lt;p data-x=\"\u0000\">Keep</p>"
+  },
+  {
+    "id": "fragment-attribute-unquoted-malformed",
+    "op": "fragment",
+    "input": {
+      "text": "<p a=<script>bad()</script>>Keep</p>"
+    },
+    "expected": "&lt;p a=>Keep</p>"
+  },
+  {
+    "id": "fragment-tag-name-malformed",
+    "op": "fragment",
+    "input": {
+      "text": "<p<x>Keep</p><p =x>End</p>"
+    },
+    "expected": "&lt;p<x>Keep</p>&lt;p =x>End</p>"
+  },
+  {
+    "id": "fragment-tag-name-custom",
+    "op": "fragment",
+    "input": {
+      "text": "<custom-element data-x=\"λ\">Keep</custom-element>"
+    },
+    "expected": "<custom-element data-x=\"λ\">Keep</custom-element>"
+  },
+  {
+    "id": "fragment-tag-name-unicode",
+    "op": "fragment",
+    "input": {
+      "text": "<pλ>Keep</pλ>"
+    },
+    "expected": "&lt;pλ>Keep&lt;/pλ>"
+  },
+  {
+    "id": "fragment-stray-openers",
+    "op": "fragment",
+    "input": {
+      "text": "<<p>Keep</p><3 < p> <p"
+    },
+    "expected": "&lt;<p>Keep</p>&lt;3 &lt; p> &lt;p"
+  },
+  {
+    "id": "fragment-raw-nested",
+    "op": "fragment",
+    "input": {
+      "text": "<script><script>bad()</script><p>Keep</p></script>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-comments",
+    "op": "fragment",
+    "input": {
+      "text": "<style><!-->hidden <script>bad()</script></style><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-self-closing",
+    "op": "fragment",
+    "input": {
+      "text": "<script/>hidden</SCRIPT ><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-end-name-boundary",
+    "op": "fragment",
+    "input": {
+      "text": "<script>bad()</scripture><p>hidden</p>"
+    },
+    "expected": ""
+  },
+  {
+    "id": "fragment-raw-end-attributes",
+    "op": "fragment",
+    "input": {
+      "text": "<script>bad()</script data-x=\"a>b\"><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-end-unbalanced",
+    "op": "fragment",
+    "input": {
+      "text": "<script>bad()</script a=\"><p>hidden</p>"
+    },
+    "expected": ""
+  },
+  {
+    "id": "fragment-raw-plaintext",
+    "op": "fragment",
+    "input": {
+      "text": "<plaintext>hidden</plaintext><p>hidden</p>"
+    },
+    "expected": ""
+  },
+  {
+    "id": "fragment-raw-iframe",
+    "op": "fragment",
+    "input": {
+      "text": "<iframe>hidden <img src=x onerror=bad> <!--></iframe><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-iframe",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<iframe>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-noembed",
+    "op": "fragment",
+    "input": {
+      "text": "<noembed>hidden <img src=x onerror=bad> <!--></noembed><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-noembed",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<noembed>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-noframes",
+    "op": "fragment",
+    "input": {
+      "text": "<noframes>hidden <img src=x onerror=bad> <!--></noframes><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-noframes",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<noframes>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-noscript",
+    "op": "fragment",
+    "input": {
+      "text": "<noscript>hidden <img src=x onerror=bad> <!--></noscript><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-noscript",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<noscript>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-script",
+    "op": "fragment",
+    "input": {
+      "text": "<script>hidden <img src=x onerror=bad> <!--></script><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-script",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<script>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-style",
+    "op": "fragment",
+    "input": {
+      "text": "<style>hidden <img src=x onerror=bad> <!--></style><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-style",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<style>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-textarea",
+    "op": "fragment",
+    "input": {
+      "text": "<textarea>hidden <img src=x onerror=bad> <!--></textarea><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-textarea",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<textarea>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-title",
+    "op": "fragment",
+    "input": {
+      "text": "<title>hidden <img src=x onerror=bad> <!--></title><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-title",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<title>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-xmp",
+    "op": "fragment",
+    "input": {
+      "text": "<xmp>hidden <img src=x onerror=bad> <!--></xmp><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-xmp",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<xmp>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
   },
   {
     "id": "draft-owner",
@@ -1548,7 +2024,7 @@
     },
     "expected": [
       "Reviewed λ\nline.\n\nNext.\n\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -1654,7 +2130,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -1738,7 +2214,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -2389,7 +2865,7 @@
     },
     "expected": [
       "Reviewed λ\nline.\n\nNext.\n\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed λ<br>line.</div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\"><br></div><div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Next.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -2423,7 +2899,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -2465,7 +2941,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Tuesday, May 17, 2033 10:30 PM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Tuesday, May 17, 2033 10:30 PM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Tuesday, May 17, 2033 10:30 PM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -2507,7 +2983,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {
@@ -2567,7 +3043,7 @@
     },
     "expected": [
       "Reviewed.\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
-      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">Reviewed.</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {

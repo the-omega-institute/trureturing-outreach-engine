@@ -74,6 +74,8 @@ pub fn is_html_letter(message: &Value) -> bool {
 }
 
 /// HTML equality alone folds NBSP, horizontal runs, line ends and blank runs.
+/// Blank runs become one blank line, preserving single-newline boundaries.
+/// Exchange may add spaces at paragraph edges, so indentation is ignored too.
 /// Never use this for packet hashes or legacy plain-text letters.
 pub fn normalize_html_text(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\u{a0}', " ");
@@ -90,7 +92,7 @@ pub fn normalize_html_text(text: &str) -> String {
         .join("\n");
     Regex::new(r"\n{2,}")
         .expect("constant regex")
-        .replace_all(&text, "\n")
+        .replace_all(&text, "\n\n")
         .trim_matches('\n')
         .into()
 }
@@ -298,88 +300,268 @@ fn url(value: &str) -> String {
         .collect()
 }
 pub use crate::html_text::html_text;
+
+const RAW_TEXT: &[&str] = &[
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+];
+
+fn html_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
+}
+
+/// HTML5 comment start/end states, including abrupt and nested endings.
+fn comment_end(content: &str, start: usize) -> usize {
+    let bytes = content.as_bytes();
+    let mut i = start + 4;
+    if bytes[i..].starts_with(b">") {
+        return i + 1;
+    }
+    if bytes[i..].starts_with(b"->") {
+        return i + 2;
+    }
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"-->") {
+            return i + 3;
+        }
+        if bytes[i..].starts_with(b"--!>") {
+            return i + 4;
+        }
+        i += 1;
+    }
+    i // An unterminated comment consumes the rest of the input.
+}
+
+struct FragmentAttribute<'a> {
+    start: usize,
+    end: usize,
+    name: &'a str,
+    value: &'a str,
+}
+
+struct FragmentTag<'a> {
+    end: usize,
+    name: String,
+    closing: bool,
+    attrs: Vec<FragmentAttribute<'a>>,
+}
+
+/// Follow HTML's attribute value boundaries and slash recovery (<p/onload=x>).
+/// Reject malformed names/values; callers escape their '<' and keep scanning.
+fn fragment_tag(content: &str, start: usize) -> Option<FragmentTag<'_>> {
+    let bytes = content.as_bytes();
+    let mut i = start + 1;
+    let closing = bytes.get(i) == Some(&b'/');
+    i += usize::from(closing);
+    let name_start = i;
+    if !bytes.get(i)?.is_ascii_alphabetic() {
+        return None;
+    }
+    while i < bytes.len() && !html_space(bytes[i]) && !b"/>".contains(&bytes[i]) {
+        if !(bytes[i].is_ascii_alphanumeric() || b"-:_.".contains(&bytes[i])) {
+            return None;
+        }
+        i += 1;
+    }
+    let name = content[name_start..i].to_ascii_lowercase();
+    let mut attrs = Vec::new();
+    while i < bytes.len() {
+        let attr_start = i;
+        while i < bytes.len() && (html_space(bytes[i]) || bytes[i] == b'/') {
+            if bytes[i..].starts_with(b"/>") {
+                return Some(FragmentTag {
+                    end: i + 2,
+                    name,
+                    closing,
+                    attrs,
+                });
+            }
+            i += 1;
+        }
+        let c = *bytes.get(i)?;
+        if c == b'>' {
+            return Some(FragmentTag {
+                end: i + 1,
+                name,
+                closing,
+                attrs,
+            });
+        }
+        let name_start = i;
+        while i < bytes.len() && !html_space(bytes[i]) && !b"=/>".contains(&bytes[i]) {
+            if b"\"'<`\0".contains(&bytes[i]) {
+                return None;
+            }
+            i += 1;
+        }
+        if i == name_start {
+            return None;
+        }
+        let attr_name = &content[name_start..i];
+        let name_end = i;
+        while i < bytes.len() && html_space(bytes[i]) {
+            i += 1;
+        }
+        let mut value = "";
+        if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && html_space(bytes[i]) {
+                i += 1;
+            }
+            let c = *bytes.get(i)?;
+            let value_start = i;
+            if b"\"'".contains(&c) {
+                let end = i + 1 + bytes[i + 1..].iter().position(|b| *b == c)?;
+                if bytes[i..end].contains(&0) {
+                    return None;
+                }
+                i = end + 1;
+                // Removing an event attribute from <s onload="x"cript> must
+                // never manufacture <script>; reject the missing separator.
+                if i < bytes.len() && !html_space(bytes[i]) && !b"/>".contains(&bytes[i]) {
+                    return None;
+                }
+            } else {
+                while i < bytes.len() && !html_space(bytes[i]) && bytes[i] != b'>' {
+                    if b"\"'<`=\0".contains(&bytes[i]) {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i == value_start {
+                    return None;
+                }
+            }
+            value = &content[value_start..i];
+        } else {
+            i = name_end;
+        }
+        attrs.push(FragmentAttribute {
+            start: attr_start,
+            end: i,
+            name: attr_name,
+            value,
+        });
+    }
+    None
+}
+
 /// Strip active/global markup and unsafe attributes, retaining safe raw tokens.
 pub fn html_fragment(content: &str) -> String {
-    let tags = Regex::new(
-        r#"(?is)<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#,
-    )
-    .expect("constant regex");
-    let attrs = Regex::new(r#"[\s/]+([^\s=/>]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?"#)
-        .expect("constant regex");
     let mut out = String::new();
-    let mut previous = 0;
+    let mut i = 0;
     let mut head = false;
     let mut hidden: Option<String> = None;
-    for c in tags.captures_iter(content) {
-        let m = c.get(0).expect("whole tag");
-        let tag = c
-            .get(2)
-            .map_or(String::new(), |v| v.as_str().to_ascii_lowercase());
-        let closing = c.get(1).is_some_and(|v| v.as_str() == "/");
-        if let Some(active) = &hidden {
-            if closing && active == &tag {
-                hidden = None;
+    while i < content.len() {
+        let Some(start) = content[i..].find('<').map(|offset| i + offset) else {
+            if !head && hidden.is_none() {
+                out.push_str(&content[i..]);
             }
-            previous = m.end();
+            break;
+        };
+        if !head && hidden.is_none() {
+            out.push_str(&content[i..start]);
+        }
+        i = start;
+        if let Some(active) = &hidden {
+            // Raw text ignores comments/nested tags; only its own complete end
+            // tag resumes output. Plaintext is handled by dropping through EOF.
+            let token = if content[i..].starts_with("</") {
+                fragment_tag(content, i)
+            } else {
+                None
+            };
+            if let Some(token) = token.filter(|token| token.closing && token.name == *active) {
+                i = token.end;
+                hidden = None;
+            } else {
+                i += 1;
+            }
             continue;
         }
+        if content[i..].starts_with("<!--") {
+            i = comment_end(content, i);
+            continue;
+        }
+        if content[i..].starts_with("<!")
+            || content[i..].starts_with("<?")
+            || content[i..].starts_with("</")
+                && !content
+                    .as_bytes()
+                    .get(i + 2)
+                    .is_some_and(u8::is_ascii_alphabetic)
+        {
+            // Bogus comments end at the first '>', regardless of quotes.
+            i = content[i + 2..]
+                .find('>')
+                .map_or(content.len(), |end| i + 3 + end);
+            continue;
+        }
+        let Some(token) = fragment_tag(content, i) else {
+            if !head {
+                out.push_str("&lt;");
+            }
+            i += 1;
+            continue;
+        };
+        let tag = token.name.as_str();
+        let closing = token.closing;
+        i = token.end;
         if head
-            && (tag.is_empty()
-                || closing
+            && (closing
                 || [
                     "html", "head", "title", "base", "basefont", "bgsound", "link", "meta",
                     "noscript", "noframes", "style", "script", "template",
                 ]
-                .contains(&tag.as_str()))
+                .contains(&tag))
         {
             if closing && tag == "head" {
                 head = false;
-            } else if !closing && ["script", "style", "title"].contains(&tag.as_str()) {
-                hidden = Some(tag);
+            } else if !closing && RAW_TEXT.contains(&tag) {
+                hidden = Some(tag.into());
             }
-            previous = m.end();
             continue;
         }
-        if head {
-            previous = m.start();
-        }
+        // A body or content element terminates an unclosed head.
         head = false;
-        out.push_str(&content[previous..m.start()]);
-        previous = m.end();
         if tag == "head" && !closing {
             head = true;
-        } else if ["script", "style"].contains(&tag.as_str()) {
+        } else if RAW_TEXT.contains(&tag) {
             if !closing {
-                hidden = Some(tag);
-            }
-        } else if !["html", "head", "body", "link", "meta", "base"].contains(&tag.as_str()) {
-            if !tag.is_empty() && !closing {
-                if tag == "img"
-                    && attrs.captures_iter(m.as_str()).any(|a| {
-                        a[1].eq_ignore_ascii_case("src")
-                            && a.get(2)
-                                .is_some_and(|v| url(v.as_str()).starts_with("cid:"))
-                    })
-                {
-                    continue;
+                if tag == "plaintext" {
+                    break;
                 }
-                out.push_str(&attrs.replace_all(m.as_str(), |a: &regex::Captures<'_>| {
-                    if a[1].to_ascii_lowercase().starts_with("on")
-                        || a.get(2)
-                            .is_some_and(|v| url(v.as_str()).starts_with("javascript:"))
-                    {
-                        String::new()
-                    } else {
-                        a[0].to_owned()
-                    }
-                }));
-            } else {
-                out.push_str(m.as_str());
+                hidden = Some(tag.into());
             }
+        } else if !["html", "head", "body", "link", "meta", "base"].contains(&tag) {
+            if tag == "img"
+                && !closing
+                && token
+                    .attrs
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case("src") && url(a.value).starts_with("cid:"))
+            {
+                continue;
+            }
+            let mut previous = start;
+            for a in &token.attrs {
+                if a.name.to_ascii_lowercase().starts_with("on")
+                    || url(a.value).starts_with("javascript:")
+                {
+                    out.push_str(&content[previous..a.start]);
+                    previous = a.end;
+                }
+            }
+            out.push_str(&content[previous..token.end]);
         }
-    }
-    if !head && hidden.is_none() {
-        out.push_str(&content[previous..]);
     }
     out
 }

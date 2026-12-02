@@ -512,9 +512,12 @@ IDs. The HTML quote matches the owner's Outlook block: `appendonsend`, the 98%
 rule, the Calibri 11pt From/Sent/To/optional Cc/Subject header, its spacer, and a
 `div` containing the original HTML body fragment. Document wrappers and the
 head are removed while retaining safe raw fragment tokens. A body or content element
-terminates an unclosed head. The filter removes script/style elements and their
-contents, link/meta/base elements, event attributes, javascript URLs and CID
-images. `mail.max_quoted_html_bytes` defaults to 262144 UTF-8 bytes and accepts
+terminates an unclosed head. The tokenizer drops all HTML5 comments (including
+abrupt, bogus and unterminated comments) and escapes malformed tag openers.
+It removes script, style, textarea, title, xmp, iframe, noembed, noframes,
+noscript and plaintext elements with their whole contents, as well as
+link/meta/base elements, event attributes, javascript URLs and CID images.
+`mail.max_quoted_html_bytes` defaults to 262144 UTF-8 bytes and accepts
 integers from 0 through 262144; an oversized source or filtered fragment falls
 back to the source's plain-text quote rendered as escaped HTML. The encoded MIME
 request must fit Graph's 4 MiB upload bound or creation stops before upload.
@@ -537,9 +540,12 @@ New HTML letters carry `x-outreach-body-format: html-letter-v1`; engine replies
 with a source quote carry `html-quoted-v1`. This survives Graph's text preference
 and selects the same documented comparison on both packet text and readback:
 CRLF becomes LF, NBSP becomes space, horizontal space/tab runs become one space,
-each line is stripped of edge spaces, every blank-line run becomes one newline,
-and edge newlines are removed. This tolerates Exchange's paragraph projection;
-it does not rewrite packet bytes or hashes. Unmarked legacy plain-text letters
+each line is stripped of edge spaces, every run of one or more blank lines
+becomes exactly one blank line (`\n\n`), and edge newlines are removed. Single
+newlines stay single, so paragraph merges and splits remain owner edits.
+Leading indentation is ignored because Exchange's text projection may add
+spaces at paragraph edges. This does not rewrite packet bytes or hashes.
+Unmarked legacy plain-text letters
 retain exact comparison after the existing CRLF/trailing-newline handling.
 
 Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
@@ -551,6 +557,13 @@ never truncate letter comparisons. Failed creation/readback removes the newly
 created draft after checking that its immutable ID still denotes a draft,
 regardless of attachment size. A failed cleanup retains an explicit error and
 operation handle.
+
+Follow-up: the quote suffix is recomputed at readback from the current
+configuration and code. Changing `mail.display_timezone`, `mail.html_style` or
+the sanitizer between send and a crash-recovery lookup can change that suffix;
+a resulting readback mismatch leaves the entry for operator check rather than
+resending. Retain this behavior when changing presentation settings or code.
+
 Offline tests exercise synthetic Graph requests, parsed MIME and Python-first
 presentation scenarios. The owner's real Outlook observations on 2026-12-03
 establish the target markup and draft behavior; these offline tests verify the

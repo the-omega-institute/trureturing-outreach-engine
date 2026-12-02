@@ -5,6 +5,7 @@ from email import policy
 from email.parser import BytesParser
 import json
 from pathlib import Path
+import re
 import unittest
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -15,6 +16,17 @@ from managed.transports import NotSent
 
 def participant(value):
     return {'emailAddress':{'address':value}}
+
+
+def exchange_text(content):
+    """Model empty Outlook paragraphs as one blank line in Graph's text view.
+
+    The history extractor's literal BR appends an extra newline after a P block.
+    Exchange treats an empty DIV/BR as a paragraph break, just like an empty P.
+    """
+    from managed.firstcontact_history import _body_text
+    content = re.sub(r'<div\b[^>]*>\s*<br\s*/?>\s*</div>', '<p></p>', content, flags=re.I)
+    return _body_text(content, True).lstrip('\n')
 
 
 class DraftGraph:
@@ -62,9 +74,8 @@ class DraftGraph:
                            self.force_wrong_conversation or mime['Thread-Index'] is None)
         # Populate the actual content from MIME so assertions exercise matches().
         draft['subject']=str(mime['Subject'])
-        from managed.firstcontact_history import _body_text
         from managed.mail_html import HTML_FORMAT_HEADER
-        draft['body']['content']=_body_text(mime.get_body(preferencelist=('html',)).get_content(), True)
+        draft['body']['content']=exchange_text(mime.get_body(preferencelist=('html',)).get_content())
         draft['internetMessageHeaders'].append({'name': HTML_FORMAT_HEADER, 'value': str(mime[HTML_FORMAT_HEADER])})
         self.attachments[draft['id']]=[
             {'@odata.type':'#microsoft.graph.fileAttachment','name':a.get_filename(),

@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 from managed import mailbox
 from managed.queue import GateError, digest
 from managed.transports import NotSent
+from test_reply_threading import exchange_text
 
 
 MIB = 1024 * 1024
@@ -45,7 +46,9 @@ class FakeGraph(mailbox.Graph):
                           for a in body['attachments']]
             self.draft = {k: v for k, v in body.items() if k != 'attachments'}
             from managed.firstcontact_history import _body_text
-            self.projected_body = _body_text(body['body']['content'], body['body']['contentType'].lower() == 'html').lstrip('\n')
+            self.projected_body = (exchange_text(body['body']['content'])
+                                   if body['body']['contentType'].lower() == 'html'
+                                   else _body_text(body['body']['content'], False).lstrip('\n'))
             self.draft.update(id='new-draft', isDraft=True, createdDateTime=STAMP)
             return {'id': 'new-draft'}
         if method == 'POST' and path.endswith('/attachments/createUploadSession'):

@@ -66,12 +66,14 @@ def render_body(text, style=DEFAULT_HTML_STYLE):
 def normalize_html_text(text):
     """HTML comparison only: NBSP/tab/space runs, line ends and blank runs fold.
 
-    Blank-line runs become one newline. Paragraph edges may acquire whitespace in Exchange's text projection. Packet
-    bytes, hashes and legacy plain-text equality never pass through this function.
+    Blank-line runs become one blank line; single newlines remain distinct.
+    Exchange may add spaces at paragraph edges, so leading indentation is ignored
+    along with trailing spaces. Packet bytes, hashes and legacy plain-text
+    equality never pass through this function.
     """
     text = text.replace('\r\n', '\n').replace('\u00a0', ' ')
     text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip(' ') for line in text.split('\n'))
-    return re.sub(r'\n{2,}', '\n', text).strip('\n')
+    return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
 
 
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
@@ -133,9 +135,97 @@ def reviewed_html(content):
     return content[:match.start()] if match else content
 
 
-# Remove active/source-global markup while retaining safe raw fragment bytes.
-_TAGS = re.compile(r"<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9]*)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.I | re.S)
-_ATTRS = re.compile(r"[\s/]+([^\s=/>]+)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+))?")
+# HTML token boundaries use ASCII whitespace, including form feed, not \s.
+_HTML_SPACE = ' \t\r\n\f'
+_RAW_TEXT = {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
+             'noframes', 'noscript', 'plaintext'}
+
+
+def _comment_end(content, start):
+    """HTML5 comment start/end states, including abrupt and nested endings."""
+    i = start + 4  # after <!--
+    if content.startswith('>', i):
+        return i + 1
+    if content.startswith('->', i):
+        return i + 2
+    while i < len(content):
+        if content.startswith('-->', i):
+            return i + 3
+        if content.startswith('--!>', i):
+            return i + 4
+        i += 1
+    return i  # An unterminated comment consumes the rest of the input.
+
+
+def _tag(content, start):
+    """Return a complete tag and attribute spans, or None for an unsafe opener.
+
+    Follow HTML's quoted/unquoted value boundaries and slash recovery (including
+    <p/onload=x>). Reject malformed names/values rather than emitting parse-error
+    tokens. A caller escapes only their '<' and continues scanning for markup.
+    """
+    i = start + 1
+    closing = content.startswith('/', i)
+    i += closing
+    name_start = i
+    if i == len(content) or not ('a' <= content[i].lower() <= 'z' and content[i].isascii()):
+        return None
+    while i < len(content) and content[i] not in _HTML_SPACE + '/>':
+        if not (content[i].isascii() and (content[i].isalnum() or content[i] in '-:_.')):
+            return None
+        i += 1
+    tag = content[name_start:i].lower()
+    attrs = []
+    while i < len(content):
+        attr_start = i
+        while i < len(content) and content[i] in _HTML_SPACE + '/':
+            if content.startswith('/>', i):
+                return i + 2, tag, closing, attrs
+            i += 1
+        if i == len(content):
+            return None
+        if content[i] == '>':
+            return i + 1, tag, closing, attrs
+        name_start = i
+        while i < len(content) and content[i] not in _HTML_SPACE + '=/>':
+            if content[i] in '\"\'<`\0':
+                return None
+            i += 1
+        if i == name_start:
+            return None
+        name = content[name_start:i].lower()
+        name_end = i
+        while i < len(content) and content[i] in _HTML_SPACE:
+            i += 1
+        value = ''
+        if i < len(content) and content[i] == '=':
+            i += 1
+            while i < len(content) and content[i] in _HTML_SPACE:
+                i += 1
+            if i == len(content):
+                return None
+            value_start = i
+            if content[i] in '\"\'':
+                end = content.find(content[i], i + 1)
+                if end == -1 or '\0' in content[i:end]:
+                    return None
+                i = end + 1
+                # A missing separator is malformed. Removing an event attribute
+                # from <s onload="x"cript> must never manufacture <script>.
+                if i < len(content) and content[i] not in _HTML_SPACE + '/>':
+                    return None
+            else:
+                while i < len(content) and content[i] not in _HTML_SPACE + '>':
+                    if content[i] in '\"\'<`=\0':
+                        return None
+                    i += 1
+                if i == value_start:
+                    return None
+            value = content[value_start:i]
+        else:
+            i = name_end
+        attrs.append((attr_start, i, name, value))
+    return None
 
 
 def _url(value):
@@ -143,47 +233,72 @@ def _url(value):
 
 
 def html_fragment(content):
-    result, previous, head, hidden = [], 0, False, None
-    for match in _TAGS.finditer(content):
-        closing, tag = match[1], (match[2] or '').lower()
+    """Drop comments and active/global markup; retain safe raw fragment tokens."""
+    result, i, head, hidden = [], 0, False, None
+    while i < len(content):
+        start = content.find('<', i)
+        if start == -1:
+            if not head and not hidden:
+                result.append(content[i:])
+            break
+        if not head and not hidden:
+            result.append(content[i:start])
+        i = start
         if hidden:
-            if closing and tag == hidden:
-                hidden = None
-            previous = match.end()
+            # Raw text ignores comments and nested tags. Only its own complete
+            # end tag can resume output; plaintext never resumes, even at </plaintext>.
+            token = _tag(content, i) if content.startswith('</', i) else None
+            if token and token[2] and token[1] == hidden:
+                i, hidden = token[0], None
+            else:
+                i += 1
             continue
-        if head and (not tag or closing or tag in {
+        if content.startswith('<!--', i):
+            i = _comment_end(content, i)
+            continue
+        if content.startswith(('<!', '<?'), i) or (content.startswith('</', i)
+                and (i + 2 == len(content) or not content[i + 2].isascii()
+                     or not content[i + 2].isalpha())):
+            # Bogus comments terminate at the first '>', regardless of quotes.
+            end = content.find('>', i + 2)
+            i = len(content) if end == -1 else end + 1
+            continue
+        token = _tag(content, i)
+        if token is None:
+            if not head:
+                result.append('&lt;')
+            i += 1
+            continue
+        end, tag, closing, attrs = token
+        i = end
+        if head and (closing or tag in {
                 'html', 'head', 'title', 'base', 'basefont', 'bgsound', 'link', 'meta',
                 'noscript', 'noframes', 'style', 'script', 'template'}):
             if closing and tag == 'head':
                 head = False
-            elif not closing and tag in {'script', 'style', 'title'}:
+            elif not closing and tag in _RAW_TEXT:
                 hidden = tag
-            previous = match.end()
             continue
-        if head:  # A body or other content element terminates an unclosed head.
-            head = False
-            previous = match.start()
-        result.append(content[previous:match.start()])
-        previous = match.end()
+        head = False  # A body or other content element terminates an unclosed head.
         if tag == 'head' and not closing:
             head = True
-        elif tag in {'script', 'style'}:
+        elif tag in _RAW_TEXT:
             if not closing:
+                if tag == 'plaintext':
+                    break
                 hidden = tag
         elif tag in {'html', 'head', 'body', 'link', 'meta', 'base'}:
             pass
         else:
-            token = match[0]
-            if tag and not closing:
-                attrs = list(_ATTRS.finditer(token))
-                if tag == 'img' and any(a[1].lower() == 'src' and a[2]
-                                        and _url(a[2]).startswith('cid:') for a in attrs):
-                    continue
-                token = _ATTRS.sub(lambda a: '' if a[1].lower().startswith('on')
-                                   or (a[2] and _url(a[2]).startswith('javascript:')) else a[0], token)
-            result.append(token)
-    if not head and not hidden:
-        result.append(content[previous:])
+            if tag == 'img' and not closing and any(
+                    name == 'src' and _url(value).startswith('cid:') for _, _, name, value in attrs):
+                continue
+            previous = start
+            for attr_start, attr_end, name, value in attrs:
+                if name.startswith('on') or _url(value).startswith('javascript:'):
+                    result.append(content[previous:attr_start])
+                    previous = attr_end
+            result.append(content[previous:end])
     return ''.join(result)
 
 

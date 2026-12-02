@@ -94,6 +94,12 @@ def extract():
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
     case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    for name, actual, expected in [('paragraph-merge', 'A\nB', 'A\n\nB'),
+                                    ('paragraph-split', 'A\n\nB', 'A\nB'),
+                                    ('blank-run', 'A\n\nB', 'A\n\n\n\nB'),
+                                    ('single-newline', 'A\nB', 'A\nB')]:
+        case('html-' + name, 'letter-match', text=actual, expected=expected, html_letter=True)
+        case('legacy-' + name, 'letter-match', text=actual, expected=expected)
     case('mail-default', 'mail-settings', config={})
     case('mail-custom-overrides-mailbox', 'mail-settings', config={'mail': {'html_style': custom, 'display_timezone': 'Etc/UTC', 'max_quoted_html_bytes': 42}, 'mailbox': {'html_style': 'invalid'}})
     for i, mail in enumerate([None, [], True, {'unknown': 1}, {'html_style': None}, {'display_timezone': 'UTC'},
@@ -149,6 +155,44 @@ def extract():
     case('fragment-malformed-active', 'fragment', text='<script/x>bad()</script><p/onload=x>Keep</p><img/src=cid:x><a/href=javascript:x>Link</a>')
     case('fragment-obfuscated-urls', 'fragment', text='<a href="java&#115;cript&colon;x">a</a><a href="java&Tab;script:x">b</a><a href="java&#10;script:x">c</a>')
     case('fragment-head-string', 'fragment', text='<html><head><script>"</head>"</script></head><body><p>Body</p></body></html>')
+    for name, text in [
+        ('comment-abrupt-script', '<!--><script>bad()</script>--><p>Keep</p>'),
+        ('comment-abrupt-dash-style', '<!---><style>div{display:none}</style>--><p>Keep</p>'),
+        ('comment-bang-end', '<!-- hidden --!><script>bad()</script><p>Keep</p>'),
+        ('comment-unclosed', 'A<!-- unterminated <script>bad()</script>'),
+        ('comment-nested', 'A<!-- outer <!-- nested -->B<!-- tail -->C'),
+        ('comment-nested-abrupt', 'A<!-- outer <!-->B<!-- tail --!>C'),
+        ('comment-unicode', 'A<!-- 🙂 中文 --!>B'),
+        ('bogus-comments', 'A<!x><?x></ x>B'),
+        ('bogus-unclosed', 'A<?unterminated <p>hidden</p>'),
+        ('bogus-quoted', 'A<!x a=">"><p>Keep</p>'),
+        ('unbalanced-script-quote', '<script a="><x</script>'),
+        ('unbalanced-safe-quote', '<p a="unterminated><script>bad()</script>'),
+        ('quoted-tag-text', '<p data-x="a>b <x>" onclick="bad()">Keep</p>'),
+        ('attribute-values', "<p data-x='a>b' ONLOAD=x><a href=javascript:x>Link</a></p>"),
+        ('attribute-adjacent', '<p data-x="keep"onload="bad()" title=ok>Keep</p>'),
+        ('attribute-removal-tag-fusion', '<s onload="x"cript>bad()</script><p>Keep</p>'),
+        ('attribute-slashes', '<p/onload=x><img/src=cid:x>Keep</p>'),
+        ('attribute-unquoted-url', '<a href=https://example.invalid/x/y>Keep</a>'),
+        ('attribute-form-feed', '<p\fonclick=bad\fdata-x=ok>Keep</p>'),
+        ('attribute-null', '<p data-x="\0"><script>bad()</script>Keep</p>'),
+        ('attribute-unquoted-malformed', '<p a=<script>bad()</script>>Keep</p>'),
+        ('tag-name-malformed', '<p<x>Keep</p><p =x>End</p>'),
+        ('tag-name-custom', '<custom-element data-x="λ">Keep</custom-element>'),
+        ('tag-name-unicode', '<pλ>Keep</pλ>'),
+        ('stray-openers', '<<p>Keep</p><3 < p> <p'),
+        ('raw-nested', '<script><script>bad()</script><p>Keep</p></script>'),
+        ('raw-comments', '<style><!-->hidden <script>bad()</script></style><p>Keep</p>'),
+        ('raw-self-closing', '<script/>hidden</SCRIPT ><p>Keep</p>'),
+        ('raw-end-name-boundary', '<script>bad()</scripture><p>hidden</p>'),
+        ('raw-end-attributes', '<script>bad()</script data-x="a>b"><p>Keep</p>'),
+        ('raw-end-unbalanced', '<script>bad()</script a="><p>hidden</p>'),
+        ('raw-plaintext', '<plaintext>hidden</plaintext><p>hidden</p>')]:
+        case('fragment-' + name, 'fragment', text=text)
+    for tag in sorted(mail_html._RAW_TEXT - {'plaintext'}):
+        case('fragment-raw-' + tag, 'fragment',
+             text=f'<{tag}>hidden <img src=x onerror=bad> <!--></{tag}><p>Keep</p>')
+        case('fragment-raw-unclosed-' + tag, 'fragment', text=f'Keep<{tag}>unterminated <p>hidden</p>')
     source = {'body': {'contentType': 'html', 'content': '<html><head><title>Source</title></head><body>' + fragment + '</body></html>'},
               'from': {'emailAddress': {'name': 'Professor <Example>', 'address': 'source@example.invalid'}},
               'sentDateTime': '2033-05-18T03:30:00Z', 'toRecipients': [{'emailAddress': {'address': 'owner@example.invalid'}}],

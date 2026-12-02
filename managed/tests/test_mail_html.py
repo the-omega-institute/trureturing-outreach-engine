@@ -9,14 +9,13 @@ from unittest.mock import Mock, patch
 from managed import mailbox
 from managed.draft_status import _present, owner_edit
 from managed.delivery import _verify_owned_draft
-from managed.firstcontact_history import _body_text
 from managed.mail_html import (DEFAULT_HTML_STYLE, QUOTE_SEPARATOR, html_fragment,
                                render_body, reply_bodies, reviewed_html, reviewed_text,
                                format_sent, validate_style, DISPLAY_OFFSETS, normalize_html_text,
                                HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED, mail_settings,
-                               DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies)
+                               DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies, letter_matches)
 from managed.queue import GateError, digest
-from test_reply_threading import DraftGraph
+from test_reply_threading import DraftGraph, exchange_text
 
 
 class MailHTMLTests(unittest.TestCase):
@@ -49,10 +48,10 @@ class MailHTMLTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(GateError, 'mail.html_style'):
                 mailbox.GraphMailbox(self.graph, {'account': self.packet['sender'], 'html_style': value})
 
-    def test_fragment_keeps_raw_body_markup_comments_and_entities(self):
+    def test_fragment_keeps_raw_body_markup_and_entities_but_drops_comments(self):
         fragment = '<!-- <body>literal</body> --><div data-x="a>b">&amp; λ</div><script>"<body>"</script>'
         source = '<HTML lang="en"><head><style>.a{color:red}</style></head><BODY class="source">' + fragment + '</BODY></HTML>'
-        safe = fragment[:fragment.index('<script>')]
+        safe = '<div data-x="a>b">&amp; λ</div>'
         self.assertEqual(html_fragment(source), safe)
         self.assertEqual(html_fragment(fragment), safe)
 
@@ -82,8 +81,8 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(self.graph.calls, [])
 
     def test_engine_reply_alternatives_match_exact_outlook_block(self):
-        fragment = '<table data-x="a>b"><tr><td style="color:red">Exact &amp; λ<br>Second source line.</td></tr></table><!-- original -->'
-        self.graph.inbound_html = '<html><head><title>Hidden</title></head><body>' + fragment + '</body></html>'
+        fragment = '<table data-x="a>b"><tr><td style="color:red">Exact &amp; λ<br>Second source line.</td></tr></table>'
+        self.graph.inbound_html = '<html><head><title>Hidden</title></head><body>' + fragment + '<!-- original --></body></html>'
         self.graph.inbound['body']['content'] = 'Exact & λ\nSecond source line.'
         self.graph.inbound['from']['emailAddress']['name'] = 'Professor <Example>'
         self.graph.inbound['ccRecipients'] = [{'emailAddress': {'address': 'copy@example.invalid'}}]
@@ -170,7 +169,7 @@ class MailHTMLTests(unittest.TestCase):
                 self.assertEqual(body['internetMessageHeaders'], [{'name': 'x-outreach-attempt', 'value': 'new-attempt'},
                                                                {'name': HTML_FORMAT_HEADER, 'value': HTML_LETTER}])
                 return {'id': 'new'}
-            return {**calls[0][2], 'id': 'new', 'body': {'contentType': 'text', 'content': _body_text(calls[0][2]['body']['content'], True)}, 'isDraft': True}
+            return {**calls[0][2], 'id': 'new', 'body': {'contentType': 'text', 'content': exchange_text(calls[0][2]['body']['content'])}, 'isDraft': True}
         graph.request.side_effect = request
         box = mailbox.GraphMailbox(graph, {'account': packet['sender']})
         receipt = box.save_draft(packet, 'new-attempt')
@@ -252,6 +251,36 @@ class MailHTMLTests(unittest.TestCase):
         legacy['body']['content'] = normalize_html_text(text)
         self.assertFalse(self.box.matches(legacy, self.packet))
 
+    def test_exchange_empty_paragraph_projects_to_one_blank_line(self):
+        for tag in ('div', 'p'):
+            with self.subTest(tag=tag):
+                self.assertEqual(exchange_text(f'<{tag}>A</{tag}><div><br></div><{tag}>B</{tag}>'),
+                                 'A\n\nB')
+        self.assertEqual(exchange_text(render_body('A\nB')), 'A\nB')
+        self.assertEqual(normalize_html_text('A\n\n\n\nB'), 'A\n\nB')
+
+    def test_owner_paragraph_merge_and_split_preserve_the_draft(self):
+        for name, reviewed, edited in [('merge', 'A\n\nB', 'A\nB'), ('split', 'A\nB', 'A\n\nB')]:
+            with self.subTest(name=name):
+                self.packet['body'] = reviewed
+                graph = DraftGraph(self.packet)
+                box = mailbox.GraphMailbox(graph, self.box.settings)
+                receipt = box.save_draft(self.packet, name)
+                draft = graph.drafts[receipt['remote_id']]
+                self.assertTrue(box.matches(draft, self.packet))
+                draft['body']['content'] = edited
+                self.assertFalse(box.matches(draft, self.packet))
+                self.assertTrue(_present(draft, self.packet, receipt, None)['owner_edited'])
+                with self.assertRaisesRegex(GateError, 'Owner edited'):
+                    _verify_owned_draft(box, draft, self.packet, receipt)
+                self.assertIn(draft['id'], graph.drafts)
+                self.assertFalse(any(method == 'DELETE' for _, method, _ in graph.calls))
+
+    def test_legacy_plain_text_comparison_keeps_blank_runs_and_indentation(self):
+        self.assertTrue(letter_matches('  A\r\n\r\nB\r\n', '  A\n\nB'))
+        for actual in ('A\n\nB', '  A\nB', '  A\n\n\nB'):
+            self.assertFalse(letter_matches(actual, '  A\n\nB'))
+
     def test_any_failed_readback_discards_only_the_created_draft_and_retry_succeeds(self):
         for attachments in ([], self.packet['attachments']):
             with self.subTest(attachments=bool(attachments)):
@@ -280,6 +309,36 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(html_fragment(content),
                          '<p data-safe="a>b">Keep &amp; 🙂</p><a>Visible</a>'
                          '<a href="https://example.invalid">Safe</a><img src="https://example.invalid/image">')
+
+    def test_fragment_tokenizer_handles_html5_comments_and_malformed_markup(self):
+        for content, expected in [
+                ('<!--><script>bad()</script>--><p>Keep</p>', '--><p>Keep</p>'),
+                ('<!---><style>div{display:none}</style>--><p>Keep</p>', '--><p>Keep</p>'),
+                ('<!-- hidden --!><script>bad()</script><p>Keep</p>', '<p>Keep</p>'),
+                ('A<!-- unterminated <script>bad()</script>', 'A'),
+                ('A<!-- outer <!-- nested -->B<!-- tail -->C', 'ABC'),
+                ('A<!x><?x></ x>B', 'AB'),
+                ('A<?unterminated <p>hidden</p>', 'Ahidden</p>'),
+                ('<script a="><x</script>', '&lt;script a=">&lt;x'),
+                ('<p a="unterminated><script>bad()</script>', '&lt;p a="unterminated>'),
+                ('<p data-x="a>b <x>" onclick="bad()">Keep</p>', '<p data-x="a>b <x>">Keep</p>'),
+                ("<p data-x='a>b' ONLOAD=x><a href=javascript:x>Link</a></p>", "<p data-x='a>b'><a>Link</a></p>"),
+                ('<p/onload=x><img/src=cid:x>Keep</p>', '<p>Keep</p>'),
+                ('<s onload="x"cript>bad()</script><p>Keep</p>', '&lt;s onload="x"cript>bad()<p>Keep</p>'),
+                ('<p a=<script>bad()</script>>Keep</p>', '&lt;p a=>Keep</p>'),
+                ('<<p>Keep</p><3 < p> <p', '&lt;<p>Keep</p>&lt;3 &lt; p> &lt;p'),
+                ('<script><script>bad()</script><p>Keep</p></script>', '<p>Keep</p>'),
+                ('<style><!-->hidden <script>bad()</script></style><p>Keep</p>', '<p>Keep</p>'),
+                ('<script/>hidden</SCRIPT ><p>Keep</p>', '<p>Keep</p>'),
+                ('<script>bad()</scripture><p>hidden</p>', ''),
+                ('<plaintext>hidden</plaintext><p>hidden</p>', '')]:
+            with self.subTest(content=content):
+                self.assertEqual(html_fragment(content), expected)
+        for tag in ('script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'):
+            with self.subTest(tag=tag):
+                self.assertEqual(html_fragment(f'<{tag}>hidden <img src=x onerror=bad> <!--></{tag}><p>Keep</p>'),
+                                 '<p>Keep</p>')
+                self.assertEqual(html_fragment(f'Keep<{tag}>unterminated <p>hidden</p>'), 'Keep')
 
     def test_engine_readback_recomputes_the_rendered_sanitized_quote(self):
         self.graph.inbound_html = '<head><style>global</style><body><p>Visible &amp; 🙂</p><script>hidden</script></body>'

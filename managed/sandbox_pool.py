@@ -245,6 +245,7 @@ class SandboxPool:
             saved = prune(self.ledger)
             if self.memory is not None:
                 self.memory.saved = {sid: state for sid, state in self.memory.saved.items() if sid in saved}
+                self.memory.forget(set(self.memory.states) - set(saved))
 
     def group(self, row):
         if not self.group_limits or row is None:

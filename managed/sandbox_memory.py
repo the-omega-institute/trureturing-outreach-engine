@@ -152,9 +152,12 @@ class MemoryAdmission:
         version = (self.ledger.tasks.row_version(), tuple(sorted(self.placed.items())))
         if version == self.version:
             return
+        # A Sandbox removed from the pool earlier in this tick has no saved
+        # state any more; never compute or store a limit for it.
         items = [{'entry': self.entries[sid], 'state': state, 'placed': self.placed.get(sid, 0),
                   'live_agents': live_agents(rows, self.entries[sid])}
-                 for sid, state in self.states.items() if state is not None]
+                 for sid, state in self.states.items()
+                 if state is not None and sid in self.saved and sid in self.entries]
         if items:
             try:
                 values = native(self.config, operation='limits', sandboxes=items)
@@ -162,11 +165,20 @@ class MemoryAdmission:
                 values = {}
             self.limits = {sid: value['admission_limit'] for sid, value in values.items()}
             for sid, value in values.items():
+                if sid not in self.states or sid not in self.saved:
+                    continue
                 self.states[sid]['decision'] = value['decision']
                 self.saved[sid]['decision'] = value['decision']
                 self.saved[sid]['telemetry'] = value['telemetry']
             self.persist()
         self.version = version
+
+    def forget(self, sandbox_ids):
+        """Drop per-tick state for Sandboxes that left the pool during this tick."""
+        for sid in sandbox_ids:
+            for table in (self.states, self.entries, self.placed, self.limits):
+                table.pop(sid, None)
+        self.version = None
 
     def admission_limit(self, entry, rows):
         self.refresh(rows)

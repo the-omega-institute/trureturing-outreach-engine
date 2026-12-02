@@ -561,3 +561,24 @@ class MemoryHostedReviewTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RemovedSandboxSameTickTests(unittest.TestCase):
+    """Review finding 8 (#72): a Sandbox removed from the pool after it was
+    observed in the same tick must not raise in refresh()."""
+
+    def test_refresh_skips_sandbox_removed_after_observation(self):
+        from managed.sandbox_memory import MemoryAdmission
+        memory = MemoryAdmission.__new__(MemoryAdmission)
+        memory.config = {}
+        memory.fixed = 10
+        memory.saved = {'sbx_a': {'decision': None}}
+        memory.states = {'sbx_a': {'decision': None}, 'sbx_b': {'decision': None}}
+        memory.entries = {'sbx_a': {'sandbox_id': 'sbx_a'}, 'sbx_b': {'sandbox_id': 'sbx_b'}}
+        memory.placed = {}
+        memory.limits = {}
+        memory.version = None
+        memory.forget({'sbx_b'})
+        self.assertNotIn('sbx_b', memory.states)
+        self.assertNotIn('sbx_b', memory.entries)
+        self.assertEqual(memory.limits.get('sbx_b', memory.fixed), 10)

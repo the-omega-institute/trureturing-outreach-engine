@@ -216,9 +216,14 @@ dependencies = [
 name = "outreach-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "outreach-canon",
+ "outreach-cma",
  "outreach-core",
+ "outreach-github",
  "outreach-ledger",
+ "outreach-live",
+ "outreach-mail",
  "outreach-model",
 ]
 

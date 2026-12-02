@@ -14,6 +14,11 @@ outreach-core.workspace = true
 outreach-ledger.workspace = true
 outreach-model.workspace = true
 outreach-canon.workspace = true
+outreach-cma = { path = "../outreach-cma", version = "=0.1.0" }
+outreach-github = { path = "../outreach-github", version = "=0.1.0" }
+outreach-mail = { path = "../outreach-mail", version = "=0.1.0" }
+outreach-live = { path = "../outreach-live", version = "=0.1.0" }
+base64.workspace = true
 
 [lints]
 workspace = true

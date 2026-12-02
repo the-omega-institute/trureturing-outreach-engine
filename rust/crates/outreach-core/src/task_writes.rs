@@ -1,0 +1,251 @@
+//! Tasks.add/update/repin/claim policy (managed/tasks.py:499-675). SQLite applies
+//! the resulting model atomically; no second task policy lives in the adapter.
+use crate::{
+    array,
+    ingest::{Replay, unstarted},
+    object, s, string, truth,
+    validation::{request, require},
+};
+use outreach_canon::{Result, Value, digest};
+use std::collections::BTreeSet;
+
+pub const WORKFLOW_CHANGED: &str = "Workflow changed; stage a new request revision";
+pub const PIN_MISMATCH: &str = "Workflow hash does not match the pinned source revision";
+pub enum Edit<'a> {
+    Add(&'a Value),
+    Update {
+        id: &'a str,
+        expected: i64,
+        state: &'a str,
+        data: Value,
+    },
+    Repin {
+        id: &'a str,
+        expected: i64,
+        workflow: &'a str,
+        source: &'a str,
+        policy: Option<&'a str>,
+        reason: &'a str,
+    },
+    Claim {
+        id: &'a str,
+        limit: usize,
+        ignore: &'a BTreeSet<String>,
+    },
+}
+impl Replay<'_> {
+    pub fn write_task(&mut self, edit: Edit<'_>) -> Result<Value> {
+        self.transaction(|this| {
+            let id = match edit {
+                Edit::Add(value) => {
+                    this.add_task(value)?;
+                    s(&value["id"]).to_owned()
+                }
+                Edit::Update {
+                    id,
+                    expected,
+                    state,
+                    data,
+                } => {
+                    require(
+                        state.parse::<outreach_model::TaskState>().is_ok(),
+                        "Unknown task state",
+                    )?;
+                    require(data.is_object(), "Invalid task data: expected an object")?;
+                    let old = this.task(&string(id))?;
+                    require(
+                        old["revision"].as_i64() == Some(expected),
+                        "Stale task writer",
+                    )?;
+                    this.update(&old, state, data)?;
+                    id.into()
+                }
+                Edit::Repin {
+                    id,
+                    expected,
+                    workflow,
+                    source,
+                    policy,
+                    reason,
+                } => {
+                    let old = this.task(&string(id))?;
+                    require(
+                        old["revision"].as_i64() == Some(expected),
+                        "Stale task writer",
+                    )?;
+                    let identity_hold = identity_hold(&old);
+                    let old_request = &old["request"];
+                    request(old_request)?;
+                    let mismatched = reason == PIN_MISMATCH
+                        && ["queued", "held"].contains(&s(&old["state"]))
+                        && (unstarted(&old) || identity_hold)
+                        && (old_request["source_revision"] != source
+                            || old_request["workflow_hash"] != workflow
+                            || old_request.get("policy_revision").and_then(Value::as_str)
+                                != policy);
+                    let correspondence = ["reply", "research"].contains(&s(&old["kind"]));
+                    let stale = reason == WORKFLOW_CHANGED
+                        && unstarted(&old)
+                        && ((old["state"] == "queued" && old_request["workflow_hash"] != workflow)
+                            || (correspondence
+                                && old["state"] == "held"
+                                && old["data"]["reason"] == WORKFLOW_CHANGED));
+                    require(
+                        mismatched || stale,
+                        "Only workflow-stale or pin-mismatched work can be re-pinned",
+                    )?;
+                    let mut pin = object([
+                        ("source_revision", string(source)),
+                        ("workflow_hash", string(workflow)),
+                    ]);
+                    if let Some(policy) = policy {
+                        pin["policy_revision"] = string(policy);
+                    }
+                    let mut identity = pin.clone();
+                    identity["supersedes"] = string(id);
+                    let successor_id = format!("{}-{}", s(&old["kind"]), &digest(&identity)?[..32]);
+                    let mut successor = old_request.clone();
+                    for (key, value) in pin.as_object().expect("pin object") {
+                        successor[key] = value.clone();
+                    }
+                    successor["id"] = string(&successor_id);
+                    if policy.is_none() {
+                        successor
+                            .as_object_mut()
+                            .expect("request object")
+                            .shift_remove("policy_revision");
+                    }
+                    request(&successor)?;
+                    this.add_task(&successor)?;
+                    if truth(&old["data"]["credit_waiting"]) {
+                        let queued = this.task(&string(&successor_id))?;
+                        if queued["state"] == "queued" && unstarted(&queued) {
+                            let mut data = queued["data"].clone();
+                            if let Some(fields) = old["data"].as_object() {
+                                for (key, value) in fields {
+                                    if key.starts_with("credit_")
+                                        || ["capacity_retries", "transport_retries"]
+                                            .contains(&key.as_str())
+                                    {
+                                        data[key] = value.clone();
+                                    }
+                                }
+                            }
+                            this.update(&queued, "queued", data)?;
+                        }
+                    }
+                    if old["state"] == "held"
+                        && !identity_hold
+                        && old["data"]["reason"] != WORKFLOW_CHANGED
+                    {
+                        let queued = this.task(&string(&successor_id))?;
+                        let mut data = old["data"].clone();
+                        for (key, value) in queued["data"].as_object().expect("task data") {
+                            data[key] = value.clone();
+                        }
+                        this.update(&queued, "held", data)?;
+                    }
+                    let mut data = if identity_hold
+                        || (correspondence && truth(&old["data"]["execution_history"]))
+                    {
+                        old["data"].clone()
+                    } else {
+                        object([])
+                    };
+                    data["reason"] = string(reason);
+                    data["successor"] = string(&successor_id);
+                    this.update(&old, "superseded", data)?;
+                    for (index, mut row) in this
+                        .rows("pipeline_sources")
+                        .to_vec()
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if row["task_id"] == id {
+                            row["task_id"] = string(&successor_id);
+                            this.replace_row("pipeline_sources", index, row)?;
+                        }
+                    }
+                    for parent in this.rows("tasks").to_vec() {
+                        if parent["data"]["continuation_id"] == id {
+                            let mut data = parent["data"].clone();
+                            data["continuation_id"] = string(&successor_id);
+                            this.update(&parent, "revising", data)?;
+                        }
+                    }
+                    successor_id
+                }
+                Edit::Claim { id, limit, ignore } => {
+                    let row = this.task(&string(id))?;
+                    require(row["state"] == "queued", "Task is not queued")?;
+                    let active: Vec<_> = this
+                        .rows("tasks")
+                        .iter()
+                        .filter(|r| {
+                            s(&r["state"])
+                                .parse::<outreach_model::TaskState>()
+                                .is_ok_and(|v| v.active())
+                        })
+                        .collect();
+                    require(active.len() < limit, "CMA concurrency limit reached")?;
+                    let owners = |r: &Value| -> BTreeSet<String> {
+                        std::iter::once(&r["owner"])
+                            .chain(array(&r["request"]["inputs"]["owner_ids"]))
+                            .filter_map(Value::as_str)
+                            .filter(|v| !ignore.contains(*v))
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    require(
+                        !active.iter().any(|r| !owners(r).is_disjoint(&owners(&row))),
+                        "This scholar/thread already has active work",
+                    )?;
+                    // Claim retains task data but its event is deliberately empty.
+                    let start = this.rows("task_events").len();
+                    this.update(&row, "provisioning", row["data"].clone())?;
+                    let mut event = this.rows("task_events")[start].clone();
+                    event["data"] = object([]);
+                    this.replace_row("task_events", start, event)?;
+                    id.into()
+                }
+            };
+            this.task(&string(id))
+        })
+    }
+}
+fn identity_hold(row: &Value) -> bool {
+    if row["state"] != "held"
+        || [
+            "review",
+            "delivery_attempt",
+            "sent_receipt",
+            "draft_receipt",
+        ]
+        .iter()
+        .any(|k| row["data"].get(k).is_some())
+    {
+        return false;
+    }
+    let result = &row["data"]["result"];
+    let reason = if unstarted(row) {
+        &row["data"]["reason"]
+    } else if result.is_object()
+        && result["outcome"] == "hold"
+        && result["packet"].is_null()
+        && result["artifacts"] == Value::Array(vec![])
+    {
+        &result["report"]
+    } else {
+        return false;
+    };
+    reason.as_str().is_some_and(|r| {
+        crate::casefold(
+            r.split([':', '.'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .replace('-', " ")
+                .as_str(),
+        ) == "policy identity mismatch"
+    })
+}

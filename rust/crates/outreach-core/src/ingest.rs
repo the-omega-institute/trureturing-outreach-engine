@@ -77,7 +77,12 @@ impl<'a> Replay<'a> {
         self.rows_mut(table)?.push(value);
         Ok(())
     }
-    fn replace_row(&mut self, table: &'static str, index: usize, value: Value) -> Result<()> {
+    pub(crate) fn replace_row(
+        &mut self,
+        table: &'static str,
+        index: usize,
+        value: Value,
+    ) -> Result<()> {
         let previous = std::mem::replace(&mut self.rows_mut(table)?[index], value);
         if let Some(undo) = &mut self.undo {
             undo.push(Undo::Replace(table, index, previous));
@@ -298,6 +303,27 @@ impl<'a> Replay<'a> {
             now: self.now,
         }
     }
+    pub(crate) fn transaction<T>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        require(self.undo.is_none(), "Nested task transaction")?;
+        self.undo = Some(Vec::new());
+        let result = action(self);
+        let undo = self
+            .undo
+            .take()
+            .ok_or_else(|| Error::new("Missing replay transaction"))?;
+        if result.is_err() {
+            for entry in undo.into_iter().rev() {
+                match entry {
+                    Undo::Append(table, len) => self.rows_mut(table)?.truncate(len),
+                    Undo::Replace(table, index, value) => self.rows_mut(table)?[index] = value,
+                }
+            }
+        }
+        result
+    }
     pub fn apply(&mut self, family: &str, v: &Value, secret: &[u8]) -> Result<()> {
         // Journal only changed rows and appended lengths. A refused batch
         // restores prior values in reverse order without copying whole tables.
@@ -412,6 +438,10 @@ impl<'a> Replay<'a> {
         request(v)?;
         crate::results::firstcontact_gate(v, self.environment)?;
         self.uncovered(v)?;
+        self.add_task(v)
+    }
+    pub(crate) fn add_task(&mut self, v: &Value) -> Result<()> {
+        request(v)?;
         if let Some(old) = self.rows("tasks").iter().find(|r| r["id"] == v["id"]) {
             return require(
                 old["request_hash"] == digest(v)?,
@@ -489,7 +519,7 @@ impl<'a> Replay<'a> {
         }
         Ok(())
     }
-    fn supersede(&mut self, row: &Value) -> Result<()> {
+    pub(crate) fn supersede(&mut self, row: &Value) -> Result<()> {
         if row["kind"] != "reply" {
             return Ok(());
         }

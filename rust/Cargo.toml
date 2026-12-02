@@ -13,7 +13,7 @@ outreach-canon = { version = "=0.1.0", path = "crates/outreach-canon" }
 outreach-model = { version = "=0.1.0", path = "crates/outreach-model" }
 outreach-core = { version = "=0.1.0", path = "crates/outreach-core" }
 serde = "=1.0.229"
-rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "backup"] }
 outreach-ledger = { version = "=0.1.0", path = "crates/outreach-ledger" }
 unicode-normalization = "=0.1.25"
 regex = "=1.13.2"

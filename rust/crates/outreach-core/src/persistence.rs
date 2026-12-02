@@ -1,6 +1,6 @@
-//! Snapshot-bound, single-use permits. This ledger is an offline persistence
-//! boundary, not a production SQLite writer. Services acknowledge the save;
-//! only this sealed wrapper can mint a permit after that acknowledgement.
+//! Snapshot-bound, single-use permits. Services own the persistence adapter;
+//! only this sealed wrapper can mint a permit after its acknowledgement.
+//! The SQLite composition lives outside this pure core in outreach-cli.
 use crate::mathesis_delivery::{
     DeliveryPorts, DeliveryServices, LinkIntent, SourceFile, StageResult,
 };

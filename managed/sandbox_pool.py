@@ -240,6 +240,11 @@ class SandboxPool:
 
     def write(self, key, value):
         self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',(key,canonical(value)))
+        if key in {'sandbox_pool', 'sandbox_pool_cleanup'}:
+            from .sandbox_memory import prune
+            saved = prune(self.ledger)
+            if self.memory is not None:
+                self.memory.saved = {sid: state for sid, state in self.memory.saved.items() if sid in saved}
 
     def group(self, row):
         if not self.group_limits or row is None:
@@ -325,9 +330,9 @@ class SandboxPool:
         if rotated:entry['rotated']=rotated
         if corrupt:entry['corrupt']=corrupt
         if stalled:entry['stalled']=stalled
-        self.drop(sandbox_id)
         if entry not in self.failed:self.failed.append(entry)
         self.write('sandbox_pool_cleanup',self.failed)
+        self.drop(sandbox_id)
         self.ledger.save()
         return entry
 

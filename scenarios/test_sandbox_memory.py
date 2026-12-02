@@ -3,8 +3,10 @@ import copy
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import runner
 from managed.scenario_contract import dump
@@ -31,11 +33,14 @@ def call(adapter, method, args=(), kwargs=None, **observation):
 
 def expected_admissions(name):
     if name in {'red-line', 'kills', 'allocation_failures', 'cooldown-fallback',
-                'cooldown-above-fixed'}:return 0
+                'cooldown-above-fixed', 'saved-red-timeout', 'saved-red-invalid',
+                'saved-red-cooldown', 'peak-blocks-growth', 'oom-null-usage'}:return 0
     if name in {'estimate', 'projection-red-line', 'configured-ceiling',
-                'workspace-ceiling', 'review-reserve'}:return 1
+                'workspace-ceiling', 'review-reserve', 'peak-bounds-growth'}:return 1
     if name in {'healthy-below-fixed', 'at-red-line'}:return 7
-    if name in {'fresh-cache', 'stale-cache', 'future-cache', 'no-reading'}:return 4
+    if name in {'fresh-cache', 'stale-cache', 'future-cache', 'no-reading',
+                'saved-red-empty', 'saved-red-completion', 'saved-red-stale',
+                'saved-growth-timeout', 'prune-state', 'prune-disabled'}:return 4
     return 2
 
 
@@ -46,8 +51,12 @@ def candidates():
                 'kills', 'allocation_failures', 'cooldown-fallback', 'cooldown-expired',
                 '404', '422', 'timeout', 'malformed', 'wrong-sandbox', 'bad-counter',
                 'healthy-below-fixed', 'healthy-growth-above-fixed', 'projection-red-line',
-                'at-red-line', 'cooldown-above-fixed', 'no-reading']
-    variants += ['missing-' + field for field in reading() if field != 'sandbox_id']
+                'at-red-line', 'cooldown-above-fixed', 'no-reading',
+                'saved-red-timeout', 'saved-red-invalid', 'saved-red-cooldown',
+                'saved-red-empty', 'saved-red-completion', 'saved-red-stale',
+                'saved-growth-timeout', 'peak-bounds-growth', 'peak-blocks-growth',
+                'prune-state', 'prune-disabled', 'oom-null-usage']
+    variants += ['missing-' + field for field in reading()]
     for name in variants:
         config = dict(max_sandboxes=1, agents_per_sandbox=6, memory_admission={})
         resource = reading()
@@ -71,7 +80,9 @@ def candidates():
             resource.update(memory_bytes_used=8 * GIB, memory_bytes_limit=10 * GIB)
         if name == 'no-reading': live = 0
         if name == 'ceiling-16': live = 14; resource['memory_bytes_limit'] = 16 * GIB
-        if name == 'configured-ceiling': config['memory_admission']['max_agents_per_sandbox'] = 5
+        if name == 'configured-ceiling':
+            config['agents_per_sandbox'] = 5
+            config['memory_admission']['max_agents_per_sandbox'] = 5
         if name == 'workspace-ceiling': sandbox['limits']['max_agents_per_workspace'] = 5
         if name == 'red-line': resource['memory_bytes_used'] = 7 * GIB
         if name == 'nullable':
@@ -91,6 +102,26 @@ def candidates():
         if name == 'bad-counter': resource['kills'] = True
         if name == 'malformed': resource = []
         if name.startswith('missing-'): resource.pop(name.removeprefix('missing-'))
+        if name.startswith('saved-'):
+            live = 6
+            prior = dict(reading=reading(), reading_at=runner.NOW - 600,
+                         decision={'admission_limit': 6})
+            if name != 'saved-growth-timeout':
+                prior['reading'].update(memory_bytes_used=7_500_000_000,
+                                        memory_bytes_limit=8_590_000_000)
+            else:prior['decision']['admission_limit'] = 8; live = 2
+            if name == 'saved-red-stale':prior['reading_at'] = runner.NOW - 901; live = 2
+            if name == 'saved-red-empty':live = 0
+            if name == 'saved-red-completion':live = 1; prior['decision']['admission_limit'] = 1
+            if name == 'saved-red-invalid':resource.pop('sandbox_id')
+            if name == 'saved-red-cooldown':prior['cooldown_until'] = runner.NOW + 100
+        if name.startswith('peak-'):
+            live = 6
+            resource['memory_bytes_peak'] = int((5.5 if name == 'peak-bounds-growth' else 6.5) * GIB)
+        if name == 'oom-null-usage':
+            prior = dict(reading=reading(), reading_at=runner.NOW - 600)
+            resource.update(memory_bytes_used=None, kills=1)
+        if name == 'prune-disabled':config.pop('memory_admission')
         if name == 'absent': config.pop('memory_admission')
         if name in {'review-reserve', 'simultaneous-review'}: options['reserve_review_slots'] = 1
         attempts = 8 if name in {'healthy-below-fixed', 'at-red-line'} else 4
@@ -100,6 +131,17 @@ def candidates():
             if prior:
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
                                  ('sandbox_pool_memory', json.dumps({ENTRY['sandbox_id']: prior})))
+            if name in {'prune-state', 'prune-disabled'}:
+                live = 0
+                tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                 ('sandbox_pool_cleanup', json.dumps([dict(ENTRY, sandbox_id='sbx_cleanup',
+                                      state='failed', cleanup_checked_at=runner.NOW,
+                                      cleanup={'agent_sweep_version': 1,
+                                               'reason': 'synthetic retained Sandbox',
+                                                              'sandbox_retired': False})])))
+                tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                 ('sandbox_pool_memory', json.dumps({sid: {'cooldown_until': runner.NOW + 100}
+                                      for sid in ('sbx_cleanup', 'sbx_removed')})))
             for i in range(live + attempts):
                 request = dict(schema_version=1, id=f'memory-{i}', kind='research',
                                owner=f'owner-{i}', inputs={}, source_revision='a' * 40,
@@ -119,12 +161,16 @@ def candidates():
             if name in {'404', '422', 'cooldown-fallback'}:
                 observation = dict(error=dict(type='CMARequestError', status=422 if name == '422' else 404,
                                               message='synthetic resource refusal', cma_body={}))
-            if name == 'timeout': observation = dict(error=dict(type='TimeoutError', message='synthetic timeout'))
+            if name == 'timeout' or (name.startswith('saved-') and name != 'saved-red-invalid'):
+                observation = dict(error=dict(type='TimeoutError', message='synthetic timeout'))
             agent = 'agt_review' if name == 'simultaneous-review' else 'agt_memory_0'
             script.append(call('cma', 'request', [f'/api/v1/agents/{agent}/resources'], **observation))
         script.append(call('ledger', 'save', result=None))
         actions = [dict(op='health')]
         updates = 0
+        if name == 'saved-red-completion':
+            actions.append(dict(op='complete', id='memory-0'))
+            updates += 1
         success = expected_admissions(name)
         for i in range(attempts):
             actions.append(dict(op='admit', id=f'memory-{live+i}'))
@@ -156,6 +202,39 @@ def extract():
 
 
 class MemoryTests(unittest.TestCase):
+    def test_saved_red_line_timeout_preserves_six_with_fixed_count_ten(self):
+        case = next(case for case in candidates() if case['id'] == 'memory-saved-red-timeout')
+        case['config']['sandbox_pool']['agents_per_sandbox'] = 10
+        result = runner.execute(copy.deepcopy(case), capture=True)
+        self.assertIsNone(result['error'])
+        self.assertEqual(sum(available for available, _ in result['expected_result']), 0)
+        decision = result['expected_runtime']['memory_states'][ENTRY['sandbox_id']]['decision']
+        self.assertEqual(decision['admission_limit'], 6)
+        self.assertEqual(decision['fixed_limit'], 10)
+        self.assertEqual(decision['reading_age_seconds'], 600)
+
+    def test_python_native_adapter_failure_scenarios_preserve_fixed_admission(self):
+        # Rust's in-process policy has no executable boundary. Exercise the
+        # Python adapter's process boundary against a real pool tick separately.
+        case = next(case for case in candidates() if case['id'] == 'memory-saved-growth-timeout')
+        for failure in (FileNotFoundError('synthetic missing binary'),
+                        subprocess.TimeoutExpired('synthetic policy', 5),
+                        subprocess.CompletedProcess([], 0, stdout='{'),
+                        subprocess.CompletedProcess([], 0, stdout='[]')):
+            kwargs = {'side_effect': failure} if isinstance(failure, Exception) else {'return_value': failure}
+            with self.subTest(failure=failure), patch('managed.sandbox_memory.subprocess.run', **kwargs):
+                result = runner.execute(copy.deepcopy(case), capture=True)
+                self.assertIsNone(result['error'])
+                self.assertEqual(sum(available for available, _ in result['expected_result']), 4)
+
+    def test_config_ceiling_scenarios_use_native_validation(self):
+        from managed.sandbox_memory import validate
+        for fixed, maximum in ((6, 5), (10, 9)):
+            with self.subTest(fixed=fixed, maximum=maximum), self.assertRaises(ValueError):
+                validate({'agents_per_sandbox': fixed,
+                          'memory_admission': {'max_agents_per_sandbox': maximum}})
+        validate({'agents_per_sandbox': 6, 'memory_admission': {'max_agents_per_sandbox': 6}})
+
     def test_python_first_cases(self):
         for path in sorted(CASES.glob('memory-*.json')):
             case = json.loads(path.read_text())
@@ -164,7 +243,12 @@ class MemoryTests(unittest.TestCase):
                 admitted = sum(available for available, _ in case['expected_result'])
                 name = path.stem.removeprefix('memory-')
                 self.assertEqual(admitted, expected_admissions(name))
-                if name == 'absent':continue
+                if name in {'absent', 'prune-disabled'}:
+                    if name == 'prune-disabled':
+                        rows = case['expected_final_rows']['pipeline_state']['rows']
+                        saved = next(row['payload'] for row in rows if row['key'] == 'sandbox_pool_memory')
+                        self.assertEqual(set(saved), {'sbx_cleanup'})
+                    continue
                 decision = case['expected_runtime']['memory_states'][ENTRY['sandbox_id']]['decision']
                 telemetry = case['expected_runtime']['memory_states'][ENTRY['sandbox_id']]['telemetry']
                 for field in ('admission_limit', 'remaining_admissions', 'allowed_new_agents', 'reason'):
@@ -178,10 +262,24 @@ class MemoryTests(unittest.TestCase):
                     'cooldown-fallback': (4, 0, 'oom_cooldown'),
                     'cooldown-above-fixed': (10, 0, 'oom_cooldown'),
                     'no-reading': (6, 0, 'reading_unavailable'),
+                    'saved-red-timeout': (6, 0, 'below_red_line'),
+                    'saved-red-invalid': (6, 0, 'below_red_line'),
+                    'saved-red-cooldown': (6, 0, 'oom_cooldown'),
+                    'saved-red-empty': (6, 0, 'empty_sandbox'),
+                    'saved-red-completion': (6, 0, 'empty_sandbox'),
+                    'saved-red-stale': (6, 0, 'reading_unavailable'),
+                    'saved-growth-timeout': (6, 0, 'healthy'),
+                    'peak-bounds-growth': (7, 1, 'healthy'),
+                    'peak-blocks-growth': (6, 0, 'healthy'),
+                    'oom-null-usage': (4, 0, 'oom_cooldown'),
                 }
                 if name in explicit:
                     self.assertEqual(tuple(decision[k] for k in
                                            ('admission_limit', 'allowed_new_agents', 'reason')), explicit[name])
+                if name == 'prune-state':
+                    rows = case['expected_final_rows']['pipeline_state']['rows']
+                    saved = next(row['payload'] for row in rows if row['key'] == 'sandbox_pool_memory')
+                    self.assertEqual(set(saved), {ENTRY['sandbox_id'], 'sbx_cleanup'})
 
 
 if __name__ == '__main__':

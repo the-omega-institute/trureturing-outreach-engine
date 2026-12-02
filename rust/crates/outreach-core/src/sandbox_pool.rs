@@ -58,7 +58,8 @@ pub enum AgentResources {
     Unavailable {
         status: u16,
     },
-    /// Transport, server or decoding failure; use fixed admission.
+    /// Transport, server or decoding failure; retain a fresh saved limit or use
+    /// fixed admission when no fresh reading exists.
     Unknown {
         status: Option<u16>,
     },
@@ -270,7 +271,7 @@ impl SandboxPool {
         )?;
         let (limits, kg) = group_config(config, kinds)?;
         if let Some(memory) = config.get("memory_admission") {
-            crate::sandbox_memory::Config::parse(memory)?;
+            crate::sandbox_memory::Config::parse(memory)?.validate_fixed(agents as u64)?;
         }
         let mut pool = Self {
             runtime: object([
@@ -331,7 +332,26 @@ impl SandboxPool {
     fn write(&self, r: &mut Replay<'_>) -> StageResult<()> {
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         r.set_state("sandbox_pool_cleanup", self.runtime["failed"].clone())?;
+        if !r.state("sandbox_pool_memory").is_null() {
+            r.set_state("sandbox_pool_memory", self.memory_saved(r))?;
+        }
         Ok(())
+    }
+
+    fn memory_saved(&self, r: &Replay<'_>) -> Value {
+        let ids: BTreeSet<_> = self
+            .entries()
+            .iter()
+            .chain(self.failed())
+            .map(|entry| s(&entry["sandbox_id"]))
+            .collect();
+        let mut saved = r.state("sandbox_pool_memory");
+        if let Some(values) = saved.as_object_mut() {
+            values.retain(|id, _| ids.contains(id.as_str()));
+            saved
+        } else {
+            object([])
+        }
     }
     fn entry(&self, id: &str) -> Value {
         self.entries()
@@ -1166,13 +1186,15 @@ impl SandboxPool {
             return Ok(());
         };
         let config = crate::sandbox_memory::Config::parse(config)?;
-        let mut saved = r.state("sandbox_pool_memory");
-        if !saved.is_object() {
-            saved = object([]);
-        }
+        let mut saved = self.memory_saved(r);
         for entry in self.entries().to_vec() {
             let id = s(&entry["sandbox_id"]);
             if self.runtime["memory_states"].get(id).is_some() {
+                crate::sandbox_memory::release_empty(
+                    &mut self.runtime["memory_states"][id]["decision"],
+                    memory_live_agents(rows, &entry),
+                );
+                saved[id] = self.runtime["memory_states"][id].clone();
                 continue;
             }
             let agent = rows.iter().find_map(|row| {
@@ -1185,7 +1207,6 @@ impl SandboxPool {
             let resources = if attempted {
                 crate::sandbox_memory::resource_value(
                     cma.resources(s(agent.as_ref().expect("live Agent"))),
-                    id,
                 )
             } else {
                 Value::Null
@@ -1216,10 +1237,7 @@ impl SandboxPool {
             return Ok(());
         }
         let config = crate::sandbox_memory::Config::parse(&self.runtime["memory_config"])?;
-        let mut saved = r.state("sandbox_pool_memory");
-        if !saved.is_object() {
-            saved = object([]);
-        }
+        let mut saved = self.memory_saved(r);
         for entry in self.entries().to_vec() {
             let id = s(&entry["sandbox_id"]);
             let current = memory_live_agents(rows, &entry);
@@ -1241,7 +1259,12 @@ impl SandboxPool {
                 saved[id] = state;
             }
             let placed = self.runtime["memory_placed"][id].as_u64().unwrap_or(0);
+            crate::sandbox_memory::release_empty(
+                &mut self.runtime["memory_states"][id]["decision"],
+                current,
+            );
             let state = &self.runtime["memory_states"][id];
+            saved[id]["decision"] = state["decision"].clone();
             let telemetry = crate::sandbox_memory::telemetry(&state["decision"], current, placed);
             self.runtime["memory_states"][id]["telemetry"] = telemetry.clone();
             saved[id]["telemetry"] = telemetry;

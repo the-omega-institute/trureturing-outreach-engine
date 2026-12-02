@@ -1,4 +1,4 @@
-"""CMA/SQLite adapter for the native Sandbox memory policy; no policy fallback."""
+"""CMA/SQLite adapter for the native policy, with fixed-count availability fallback."""
 import json
 import subprocess
 import sys
@@ -32,15 +32,48 @@ def native(config, **payload):
     request = {'schema': 'outreach.sandbox-memory.v1', 'config': config, **payload}
     result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release/outreach-creation-recovery')],
                             input=canonical(request), text=True, capture_output=True, check=True, timeout=5)
-    return json.loads(result.stdout)
+    values = json.loads(result.stdout)
+    if not isinstance(values, dict):raise ValueError('Invalid native memory response')
+    expected = {item['entry']['sandbox_id'] for item in payload.get('sandboxes', [])}
+    if set(values) != expected:raise ValueError('Incomplete native memory response')
+    for value in values.values():
+        if not isinstance(value, dict):raise ValueError('Invalid native memory state')
+        decision = value.get('decision')
+        limit = value.get('admission_limit') if payload['operation'] == 'limits' else (decision or {}).get('admission_limit')
+        if not isinstance(decision, dict) or type(limit) is not int or limit < 0:
+            raise ValueError('Invalid native memory decision')
+        if payload['operation'] == 'limits' and not isinstance(value.get('telemetry'), dict):
+            raise ValueError('Invalid native memory telemetry')
+    return values
 
 
 def validate(config):
     if 'memory_admission' in config:
         try:
-            native(config['memory_admission'], operation='validate')
-        except subprocess.CalledProcessError as error:
+            native(config['memory_admission'], operation='validate',
+                   fixed_limit=config.get('agents_per_sandbox', 0))
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError) as error:
             raise ValueError('Invalid sandbox_pool.memory_admission configuration') from error
+
+
+def retained_ids(ledger):
+    ids = set()
+    for (payload,) in ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key IN ('sandbox_pool','sandbox_pool_cleanup')"):
+        ids.update(entry['sandbox_id'] for entry in json.loads(payload))
+    return ids
+
+
+def prune(ledger, saved=None):
+    """Persist resource state only for current pool or cleanup Sandbox identities."""
+    db = ledger.tasks.db
+    if saved is None:
+        row = db.execute("SELECT payload FROM pipeline_state WHERE key='sandbox_pool_memory'").fetchone()
+        if not row:return {}
+        saved = json.loads(row[0])
+    ids = retained_ids(ledger)
+    saved = {sid: value for sid, value in saved.items() if sid in ids} if isinstance(saved, dict) else {}
+    db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)', ('sandbox_pool_memory', canonical(saved)))
+    return saved
 
 
 def for_tick(ledger, config):
@@ -56,7 +89,6 @@ def for_tick(ledger, config):
 
 class MemoryAdmission:
     def __init__(self, ledger, config):
-        validate(config)
         self.ledger = ledger
         self.config = config['memory_admission']
         self.fixed = config['agents_per_sandbox']
@@ -70,8 +102,10 @@ class MemoryAdmission:
         self.version = None
 
     def persist(self):
-        self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
-                                     ('sandbox_pool_memory', canonical(self.saved)))
+        self.saved = prune(self.ledger, self.saved)
+        ids = retained_ids(self.ledger)
+        for values in (self.states, self.entries, self.placed, self.limits):
+            for sid in set(values) - ids:values.pop(sid)
 
     def observe(self, entries, cma, rows, sandboxes):
         pending = []
@@ -128,6 +162,8 @@ class MemoryAdmission:
                 values = {}
             self.limits = {sid: value['admission_limit'] for sid, value in values.items()}
             for sid, value in values.items():
+                self.states[sid]['decision'] = value['decision']
+                self.saved[sid]['decision'] = value['decision']
                 self.saved[sid]['telemetry'] = value['telemetry']
             self.persist()
         self.version = version
@@ -144,6 +180,7 @@ class MemoryAdmission:
     def report(self, rows):
         # A newly created Sandbox may have hosted only its first Agent, with
         # no later slot lookup to initialize its observation this tick.
+        self.persist()
         self.observe(list(self.entries.values()), None, rows, {})
         self.refresh(rows)
         for sid in self.entries:

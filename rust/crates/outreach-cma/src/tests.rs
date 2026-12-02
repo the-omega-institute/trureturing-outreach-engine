@@ -227,7 +227,7 @@ fn operation_observation_and_resource_metrics_use_bounded_gets() {
     use outreach_core::cma::Agents;
     let mut c = client(Fake::values(&[
         r#"{"id":"op_original","status":"running"}"#,
-        r#"{"memory_bytes_used":12,"memory_bytes_limit":100,"memory_bytes_peak":30,"kills":2,"allocation_failures":1,"cpu_millis_limit":900}"#,
+        r#"{"sandbox_id":"sbx_test","memory_bytes_used":12,"memory_bytes_limit":100,"memory_bytes_peak":30,"kills":2,"allocation_failures":1,"cpu_millis_limit":900}"#,
     ]));
     assert_eq!(c.operation("op_original").unwrap()["status"], "running");
     let AgentResources::Available(r) = c.resources("agt_a") else {
@@ -280,7 +280,7 @@ fn operation_observation_and_resource_metrics_use_bounded_gets() {
 #[test]
 fn resources_allow_null_fields_and_never_fail_a_tick() {
     let mut c = client(Fake::values(&[
-        r#"{"memory_bytes_used":null,"memory_bytes_limit":null,"memory_bytes_peak":null,"kills":null,"allocation_failures":null,"cpu_millis_limit":null}"#,
+        r#"{"sandbox_id":"sbx_test","memory_bytes_used":null,"memory_bytes_limit":null,"memory_bytes_peak":null,"kills":null,"allocation_failures":null,"cpu_millis_limit":null}"#,
     ]));
     let AgentResources::Available(r) = c.resources("agt_a") else {
         panic!()
@@ -312,6 +312,7 @@ fn resources_allow_null_fields_and_never_fail_a_tick() {
     for body in [
         b"{bad".to_vec(),
         b"[]".to_vec(),
+        br#"{"memory_bytes_used":0,"memory_bytes_limit":100,"memory_bytes_peak":null,"cpu_millis_limit":null,"kills":null,"allocation_failures":null}"#.to_vec(),
         br#"{"kills":-1}"#.to_vec(),
         br#"{"memory_bytes_used":0,"memory_bytes_limit":100,"memory_bytes_peak":null,"cpu_millis_limit":null,"kills":null}"#.to_vec(),
     ] {

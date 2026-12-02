@@ -178,7 +178,14 @@ def execute(case, *, capture=False):
         stack.enter_context(patch('managed.sent_events.tables_need_push', lambda *a, **kw: script.call('registry', 'needs_push', (), {})))
         # Network/process calls are forbidden even if the script is incomplete.
         stack.enter_context(patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('network forbidden')))
-        stack.enter_context(patch('subprocess.run', side_effect=AssertionError('process forbidden')))
+        import subprocess
+        native_run = subprocess.run
+        def allowed_process(args, *a, **kw):
+            if (case.get('operation') == 'memory-tick' and
+                    args == [str(ROOT / 'rust/target/release/outreach-creation-recovery')]):
+                return native_run(args, *a, **kw)
+            raise AssertionError('process forbidden')
+        stack.enter_context(patch('subprocess.run', side_effect=allowed_process))
         stack.enter_context(patch('subprocess.check_output', side_effect=AssertionError('process forbidden')))
         if case['stage'] == 'publication':
             from managed import pre_reviewed

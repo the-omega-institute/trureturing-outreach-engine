@@ -1,0 +1,437 @@
+"""Synthetic CMA resource readings exercise the production native policy."""
+import copy
+from contextlib import redirect_stderr
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+import test_independent_review as review_fixture
+from managed.cma import CMARequestError
+from managed.sandbox_memory import for_tick, validate
+from managed.sandbox_pool import SandboxPool
+from managed.tick import Tick
+from test_sandbox_pool import PoolCMA, PoolFixture
+
+GIB = 1024 ** 3
+
+
+class ResourceCMA(PoolCMA):
+    def __init__(self):
+        super().__init__()
+        self.resource_calls = []
+        self.resource = None
+
+    def request(self, path, method='GET', body=None, key=None):
+        if path.endswith('/resources'):
+            self.resource_calls.append((path, method, key))
+            if isinstance(self.resource, Exception):
+                raise self.resource
+            return copy.deepcopy(self.resource)
+        return super().request(path, method, body, key)
+
+
+class MemoryAdmissionTests(PoolFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg['sandbox_pool'].update(max_sandboxes=1, memory_admission={})
+        self.cfg['sandbox_pool']['groups'] = [
+            {'name': 'notes', 'max_sandboxes': 1, 'kinds': ['research']}]
+        self.cma = ResourceCMA()
+        self.entry = self.seed_pool()[0]
+        self.cma.statuses[self.entry['sandbox_id']] = {
+            'status': 'active', 'limits': {'max_agents_per_workspace': 16}}
+        self.cma.resource = self.reading()
+
+    def reading(self, used=2 * GIB, limit=8 * GIB, **fields):
+        return {'sandbox_id': self.entry['sandbox_id'], 'agent_id': 'agt_synthetic',
+                'memory_bytes_used': used, 'memory_bytes_limit': limit,
+                'memory_bytes_peak': 5 * GIB, 'cpu_millis_limit': 2000,
+                'kills': 0, 'allocation_failures': 0, **fields}
+
+    def pool(self, reserve=0):
+        pool = SandboxPool(self.ledger, self.cfg['sandbox_pool'], reserve_review_slots=reserve)
+        pool.health(self.cma)
+        return pool
+
+    def limit(self, pool):
+        return pool.admission_limit(pool.entries[0], self.ledger.tasks.all())
+
+    def stored(self):
+        return self.state('sandbox_pool_memory')[self.entry['sandbox_id']]
+
+    def place(self, pool, number):
+        row = self.occupy(self.entry, number, state='provisioning')
+        pool.assigned(pool.entries[0])
+        return row
+
+    def slot(self, pool):
+        return pool.slot({'id': 'synthetic-queue', 'kind': 'research', 'state': 'queued',
+                          'request': {'inputs': {}}, 'data': {}}, cma=self.cma)
+
+    def test_estimate_step_and_both_ceilings(self):
+        for i in range(4):
+            self.occupy(self.entry, i, state='running')
+        # 512 MiB estimate: enough memory to exceed the old six-Agent cap.
+        self.cfg['sandbox_pool']['memory_admission']['step_per_tick'] = 16
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 12)
+        self.assertEqual(self.stored()['decision']['allowed_new_agents'], 8)
+        self.cfg['sandbox_pool']['memory_admission']['step_per_tick'] = 2
+        self.assertEqual(self.limit(self.pool()), 6)
+        self.cfg['sandbox_pool']['memory_admission']['max_agents_per_sandbox'] = 5
+        self.assertEqual(self.limit(self.pool()), 5)
+        self.cma.statuses[self.entry['sandbox_id']]['limits']['max_agents_per_workspace'] = 4
+        self.assertEqual(self.limit(self.pool()), 4)
+
+    def test_healthy_reading_below_fixed_preserves_fixed_capacity(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 10
+        for i in range(3):self.occupy(self.entry, i, state='running')
+        self.cma.resource = self.reading(used=1_860_000_000, limit=8_590_000_000)
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 10)
+        telemetry = self.stored()['telemetry']
+        self.assertEqual(telemetry['reason'], 'healthy')
+        self.assertEqual(telemetry['admission_limit'], 10)
+        self.assertEqual(telemetry['allowed_new_agents'], 2)
+        self.assertEqual(telemetry['remaining_admissions'], 7)
+        for i in range(3, 10):
+            self.assertTrue(self.slot(pool)[0])
+            self.place(pool, i)
+        self.assertEqual(self.limit(pool), 10)
+        self.assertEqual(self.slot(pool), (False, None))
+        # The fixed baseline still applies when projection permits no growth.
+        self.cma.resource = self.reading(used=6 * GIB)
+        self.assertEqual(self.limit(self.pool()), 10)
+        self.assertEqual(self.stored()['decision']['allowed_new_agents'], 0)
+
+    def test_healthy_growth_above_fixed_reaches_sixteen_by_step_each_tick(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 10
+        for i in range(10):self.occupy(self.entry, i, state='running')
+        for live, expected in ((10, 12), (12, 14), (14, 16), (16, 16)):
+            pool = self.pool()
+            self.assertEqual(self.limit(pool), expected)
+            for i in range(live, expected):
+                self.assertTrue(self.slot(pool)[0])
+                self.place(pool, i)
+            self.assertEqual(self.slot(pool), (False, None))
+            self.now += 1
+
+    def test_high_used_per_agent_restricts_growth_above_fixed(self):
+        for i in range(6):self.occupy(self.entry, i, state='running')
+        self.cma.resource = self.reading(used=5 * GIB)
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 7)  # Two new Agents would project over 80% use.
+        self.assertEqual(self.stored()['decision']['allowed_new_agents'], 1)
+        self.assertEqual(self.stored()['decision']['estimated_agent_bytes'], 5 * GIB / 6)
+
+    def test_simultaneous_agents_on_one_task_count_separately(self):
+        row = self.occupy(self.entry, 0, state='running')
+        self.ledger.tasks.update(row['id'], row['revision'], row['state'], {
+            **row['data'], 'hosted_review': {
+                'create_key': 'review-reservation', 'agent_id': 'agt_review',
+                'phase': 'running', 'sandbox_id': self.entry['sandbox_id']}})
+        pool = self.pool()
+        self.assertEqual(self.stored()['decision']['live_agents'], 2)
+        self.assertEqual(self.stored()['decision']['estimated_agent_bytes'], GIB)
+        self.assertEqual(pool.load(self.entry, self.ledger.tasks.all()), 2)
+
+    def test_nullable_optional_metrics_are_stored_but_null_usage_falls_back(self):
+        self.occupy(self.entry, 0, state='running')
+        self.cma.resource.update(memory_bytes_peak=None, cpu_millis_limit=None,
+                                 kills=None, allocation_failures=None)
+        self.assertEqual(self.limit(self.pool()), 6)
+        self.assertIsNone(self.stored()['reading']['kills'])
+        self.cma.resource['memory_bytes_used'] = None
+        self.assertEqual(self.limit(self.pool()), 6)
+        self.assertIsNone(self.stored()['reading']['memory_bytes_used'])
+
+    def test_red_line_and_exact_boundary(self):
+        self.occupy(self.entry, 0, state='running')
+        self.cma.resource = self.reading(used=7 * GIB)
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 1)
+        self.assertEqual(self.slot(pool), (False, None))
+        self.cma.resource = self.reading(used=800, limit=1000)
+        self.assertEqual(self.limit(self.pool()), 6)
+        self.assertEqual(self.stored()['decision']['allowed_new_agents'], 0)
+        self.assertEqual(self.stored()['decision']['reason'], 'healthy')
+
+    def test_bad_readings_fall_back_without_reusing_fresh_cache(self):
+        self.occupy(self.entry, 0, state='running')
+        self.pool()  # Fresh prior data must not hide a failing live read.
+        malformed = [None, [], {}, self.reading(sandbox_id='sbx_other'),
+                     self.reading(used=-1), self.reading(limit=0), self.reading(used=9 * GIB),
+                     self.reading(used=True), self.reading(used=1.5), self.reading(limit=None),
+                     self.reading(memory_bytes_peak=-1), self.reading(cpu_millis_limit='2000'),
+                     self.reading(kills=False), TimeoutError('synthetic'),
+                     CMARequestError(404, 'agent_not_found'),
+                     CMARequestError(422, 'agent_resources_unsupported')]
+        for key in ('memory_bytes_used', 'memory_bytes_limit', 'memory_bytes_peak',
+                    'cpu_millis_limit', 'kills', 'allocation_failures'):
+            missing = self.reading()
+            del missing[key]
+            malformed.append(missing)
+        for value in malformed:
+            with self.subTest(value=value):
+                self.cma.resource = value
+                pool = self.pool()
+                self.assertEqual(self.limit(pool), 6)
+                self.assertEqual(self.stored()['decision']['source'], 'fallback')
+        self.assertEqual(len(self.cma.resource_calls), len(malformed) + 1)
+
+    def test_fresh_reading_reused_without_live_agent_then_expires(self):
+        row = self.occupy(self.entry, 0, state='running')
+        self.pool()
+        self.ledger.tasks.update(row['id'], row['revision'], 'failed',
+                                 {**row['data'], 'cleanup': {'deleted': True}})
+        self.now += 900
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 6)
+        self.assertEqual(self.stored()['decision']['source'], 'cma')
+        self.assertEqual(self.stored()['decision']['reading_age_seconds'], 900)
+        self.now += 1
+        self.assertEqual(self.limit(self.pool()), 6)
+        self.assertEqual(self.stored()['decision']['source'], 'fallback')
+        self.assertEqual(len(self.cma.resource_calls), 1)
+
+    def test_no_reading_uses_fixed_capacity(self):
+        pool = self.pool()
+        self.assertEqual(self.limit(pool), 6)
+        self.assertEqual(self.stored()['decision']['reason'], 'reading_unavailable')
+        self.assertEqual(self.cma.resource_calls, [])
+
+    def test_each_oom_counter_starts_persistent_cooldown(self):
+        self.occupy(self.entry, 0, state='running')
+        self.pool()
+        for field in ('kills', 'allocation_failures'):
+            with self.subTest(field=field):
+                self.cma.resource[field] += 1
+                pool = self.pool()
+                self.assertEqual(self.limit(pool), 1)
+                until = self.now + 1800
+                self.assertEqual(self.stored()['cooldown_until'], until)
+                self.assertEqual(self.stored()['oom_observed_at'], self.now)
+                self.now += 100
+                self.cma.resource = CMARequestError(404, 'agent_not_found')
+                self.assertEqual(self.limit(self.pool()), 1)
+                self.assertEqual(self.stored()['cooldown_until'], until)
+                self.now = until
+                self.cma.resource = self.reading(**{field: 1})
+                self.assertEqual(self.limit(self.pool()), 6)
+
+    def test_cooldown_above_fixed_caps_at_fixed_even_after_read_failure(self):
+        for i in range(8):self.occupy(self.entry, i, state='running')
+        self.pool()
+        self.cma.resource['kills'] += 1
+        for resource in (self.cma.resource, CMARequestError(404, 'agent_not_found')):
+            self.cma.resource = resource
+            pool = self.pool()
+            self.assertEqual(self.limit(pool), 6)
+            self.assertEqual(self.slot(pool), (False, None))
+            self.assertEqual(self.stored()['decision']['reason'], 'oom_cooldown')
+
+    def test_new_reservations_count_and_completions_do_not_refill_step(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool()
+        first = self.place(pool, 1)
+        self.assertEqual(self.limit(pool), 3)
+        self.assertTrue(self.slot(pool)[0])
+        self.place(pool, 2)
+        self.assertEqual(self.limit(pool), 3)
+        self.assertEqual(self.slot(pool), (False, None))
+        self.ledger.tasks.update(first['id'], first['revision'], 'failed',
+                                 {**first['data'], 'cleanup': {'deleted': True}})
+        self.assertEqual(self.slot(pool), (False, None))
+        self.assertEqual(len(self.cma.resource_calls), 1)
+
+    def test_review_reserve_still_applies(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool(reserve=1)
+        self.assertEqual(self.limit(pool), 2)
+        self.place(pool, 1)
+        self.assertEqual(self.slot(pool), (False, None))
+        row = self.queue('review')
+        self.ledger.tasks.update(row['id'], row['revision'], 'awaiting-review', {
+            'hosted_review': {'create_key': 'synthetic-review', 'phase': 'creating',
+                              'sandbox_id': self.entry['sandbox_id']}})
+        pool.memory.assigned(self.entry)
+        self.assertEqual(self.limit(pool), 3)
+
+    def test_shared_tick_reads_once_and_shares_budget_with_review_adapter(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        Tick(60).bind(self.ledger)
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool()
+        memory = for_tick(self.ledger, self.cfg['sandbox_pool'])
+        self.assertIs(memory, pool.memory)
+        memory.observe(pool.entries, self.cma, self.ledger.tasks.all(), pool.observed)
+        self.place(pool, 1)
+        memory.assigned(self.entry)
+        self.assertEqual(self.limit(pool), 2)
+        self.assertEqual(len(self.cma.resource_calls), 1)
+
+    def test_rows_alone_also_count_new_agents_against_frozen_limit(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool()
+        for i in range(1, 3):self.occupy(self.entry, i, state='provisioning')
+        self.assertEqual(self.slot(pool), (False, None))
+
+    def test_first_agent_of_new_sandbox_also_consumes_tick_step(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        self.ledger.tasks.db.execute("DELETE FROM pipeline_state WHERE key='sandbox_pool'")
+        pool = SandboxPool(self.ledger, self.cfg['sandbox_pool'])
+        row = self.queue('first')
+        self.ledger.tasks.update(row['id'], row['revision'], 'provisioning', {
+            'agent_id': 'agt_first', 'sandbox_id': self.entry['sandbox_id'],
+            'workspace_id': self.entry['workspace_id']})
+        pool.remember(self.entry['sandbox_id'], self.entry['workspace_id'], row)
+        self.assertTrue(self.slot(pool)[0])
+        self.place(pool, 1)
+        self.assertEqual(self.slot(pool), (False, None))
+
+    def test_first_agent_is_reported_even_without_another_slot_lookup(self):
+        self.ledger.tasks.db.execute("DELETE FROM pipeline_state WHERE key='sandbox_pool'")
+        pool = SandboxPool(self.ledger, self.cfg['sandbox_pool'])
+        row = self.queue('first')
+        self.ledger.tasks.update(row['id'], row['revision'], 'provisioning', {
+            'sandbox_id': self.entry['sandbox_id'], 'workspace_id': self.entry['workspace_id']})
+        pool.remember(self.entry['sandbox_id'], self.entry['workspace_id'], row)
+        output = io.StringIO()
+        with redirect_stderr(output):pool.memory.report(self.ledger.tasks.all())
+        self.assertEqual(self.stored()['telemetry']['live_agents'], 1)
+        self.assertEqual(self.stored()['telemetry']['source'], 'fallback')
+        self.assertEqual(len(self.cma.resource_calls), 0)
+
+    def test_two_sandboxes_share_no_growth_budget_and_each_reads_once(self):
+        self.cfg['sandbox_pool']['agents_per_sandbox'] = 2
+        self.cfg['sandbox_pool']['max_sandboxes'] = 2
+        self.cfg['sandbox_pool']['groups'][0]['max_sandboxes'] = 2
+        first, second = self.seed_pool(2)
+        for entry in (first, second):
+            self.occupy(entry, 0, state='running')
+            self.cma.statuses[entry['sandbox_id']] = {'status': 'active'}
+        original = self.cma.request
+        def resources(path, *args, **kwargs):
+            if path.endswith('/resources'):
+                self.cma.resource = self.reading(sandbox_id=next(
+                    entry['sandbox_id'] for entry in (first, second) if entry['sandbox_id'] in path))
+            return original(path, *args, **kwargs)
+        self.cma.request = resources
+        pool = self.pool()
+        self.assertEqual([pool.admission_limit(e, self.ledger.tasks.all()) for e in pool.entries], [3, 3])
+        self.place(pool, 1)
+        self.place(pool, 2)
+        self.assertEqual([pool.admission_limit(e, self.ledger.tasks.all()) for e in pool.entries], [3, 3])
+        self.assertEqual(len(self.cma.resource_calls), 2)
+
+    def test_live_reviewer_is_used_instead_of_retired_parent_agent(self):
+        row = self.occupy(self.entry, 0, state='awaiting-review')
+        self.ledger.tasks.update(row['id'], row['revision'], row['state'], {
+            **row['data'], 'cleanup': {'deleted': True},
+            'hosted_review': {'create_key': 'synthetic-review', 'phase': 'running',
+                              'agent_id': 'agt_live_review', 'sandbox_id': self.entry['sandbox_id']}})
+        self.pool()
+        self.assertEqual(self.cma.resource_calls[0][0], '/api/v1/agents/agt_live_review/resources')
+
+    def test_tick_finish_logs_one_line_after_both_stages(self):
+        tick = Tick(60)
+        tick.bind(self.ledger)
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool()
+        self.place(pool, 1)
+        output = io.StringIO()
+        with redirect_stderr(output):tick.finish()
+        self.assertEqual(output.getvalue().count('sandbox-memory '), 1)
+        self.assertEqual(self.stored()['telemetry']['live_agents'], 2)
+
+    def test_tick_places_only_step_agents_and_logs_values(self):
+        for i in range(4):self.occupy(self.entry, i, state='running')
+        for i in range(5):self.queue('new-' + str(i))
+        output = io.StringIO()
+        with redirect_stderr(output):self.tick()
+        self.assertEqual(len(self.cma.creates), 2)
+        self.assertEqual(len(self.cma.resource_calls), 1)
+        telemetry = self.stored()['telemetry']
+        self.assertEqual((telemetry['live_agents'], telemetry['remaining_admissions']), (6, 0))
+        self.assertEqual(telemetry['allowed_new_agents'], 2)
+        self.assertEqual(telemetry['admission_limit'], 6)
+        self.assertEqual((telemetry['used'], telemetry['limit'], telemetry['peak']),
+                         (2 * GIB, 8 * GIB, 5 * GIB))
+        self.assertEqual(telemetry['cpu_millis_limit'], 2000)
+        self.assertIn('sandbox-memory ' + self.entry['sandbox_id'], output.getvalue())
+        self.assertIn('"source":"cma"', output.getvalue())
+        self.assertIn('admission-skips ', output.getvalue())
+        self.assertEqual(self.cma.resource_calls[0][1:], ('GET', None))
+
+    def test_absent_block_is_exact_fixed_behavior_and_never_reads_resources(self):
+        del self.cfg['sandbox_pool']['memory_admission']
+        self.occupy(self.entry, 0, state='running')
+        pool = self.pool()
+        self.assertIsNone(pool.memory)
+        self.assertIsNone(for_tick(self.ledger, None))
+        self.assertEqual(self.limit(pool), 6)
+        for i in range(1, 6):self.place(pool, i)
+        self.assertEqual(self.slot(pool), (False, None))
+        self.assertEqual(self.cma.resource_calls, [])
+        self.assertEqual(self.state('sandbox_pool_memory'), [])
+
+    def test_optional_native_observation_error_never_fails_health(self):
+        self.occupy(self.entry, 0, state='running')
+        pool = SandboxPool(self.ledger, self.cfg['sandbox_pool'])
+        with patch('managed.sandbox_memory.native', side_effect=TimeoutError('synthetic')):
+            pool.health(self.cma)
+            self.assertEqual(self.limit(pool), 6)
+            output = io.StringIO()
+            with redirect_stderr(output):pool.memory.report(self.ledger.tasks.all())
+        telemetry = json.loads(output.getvalue().split(' ', 2)[2])
+        self.assertEqual(telemetry['reason'], 'native_policy_unavailable')
+        self.assertEqual(telemetry['admission_limit'], 6)
+        self.assertEqual(telemetry['remaining_admissions'], 5)
+
+    def test_strict_config_validation(self):
+        for value in (None, [], True, {'unknown': 1}, {'red_line_free_fraction': True},
+                      {'red_line_free_fraction': -0.1}, {'red_line_free_fraction': 1},
+                      {'red_line_free_fraction': '0.2'}, {'max_agents_per_sandbox': 17},
+                      {'step_per_tick': 0}, {'step_per_tick': 1.5}, {'reading_max_age_seconds': False},
+                      {'min_agent_bytes': -1}, {'oom_cooldown_seconds': 0}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate({'memory_admission': value})
+
+
+class MemoryHostedReviewTests(unittest.TestCase):
+    setUp = review_fixture.HostedReviewTests.setUp
+    tearDown = review_fixture.HostedReviewTests.tearDown
+
+    def test_red_line_blocks_reviewer_then_fresh_budget_allows_it(self):
+        self.config['sandbox_pool']['memory_admission'] = {}
+        from test_tasks import request
+        other = self.tasks.add(request('other', 'owner-other'))
+        self.tasks.update(other['id'], other['revision'], 'running', {
+            'agent_id': 'agt_other', 'sandbox_id': self.entry['sandbox_id']})
+        # Use an actual live execution so the reviewer reads Sandbox resources.
+        calls = []
+        used = [7 * GIB]
+        def resources(path):
+            calls.append(path)
+            if path.endswith('/resources'):
+                return {'sandbox_id': self.entry['sandbox_id'], 'memory_bytes_used': used[0],
+                        'memory_bytes_limit': 8 * GIB, 'memory_bytes_peak': None,
+                        'cpu_millis_limit': None, 'kills': 0, 'allocation_failures': 0}
+            return {'status': 'active'}
+        self.cma.request = resources
+        self.cma.status = 'in_progress'
+        from managed import independent_review
+        independent_review.advance(self.ledger, self.cma, self.config, self.root, 'signing-key')
+        self.assertEqual(self.cma.creates, {})
+        used[0] = GIB
+        independent_review.advance(self.ledger, self.cma, self.config, self.root, 'signing-key')
+        self.assertEqual(len(self.cma.creates), 1)
+        self.assertEqual(sum(path.endswith('/resources') for path in calls), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

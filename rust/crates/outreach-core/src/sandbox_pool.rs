@@ -41,7 +41,7 @@ pub struct RetirementIntent {
 pub trait CmaPool {
     fn sandbox(&mut self, id: &str) -> StageResult<Value>;
     /// Sandbox-wide measurements reached through an Agent handle. This is
-    /// telemetry only; admission policy does not consult it yet. Never fail a
+    /// optional admission evidence. Never fail a
     /// tick or propagate telemetry with `?`; handle Unknown as missing evidence.
     fn resources(&mut self, _agent: &str) -> AgentResources {
         AgentResources::Unknown { status: None }
@@ -58,7 +58,7 @@ pub enum AgentResources {
     Unavailable {
         status: u16,
     },
-    /// Transport, server or decoding failure; never an admission/cleanup gate.
+    /// Transport, server or decoding failure; use fixed admission.
     Unknown {
         status: Option<u16>,
     },
@@ -66,6 +66,7 @@ pub enum AgentResources {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxResources {
+    pub sandbox_id: Option<String>,
     pub memory_bytes_used: Option<u64>,
     pub memory_bytes_limit: Option<u64>,
     pub memory_bytes_peak: Option<u64>,
@@ -127,6 +128,9 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
     if runs(row).iter().any(|r| live(r) && references(r, entry)) {
         return true;
     }
+    execution_live_reference(row, entry)
+}
+fn execution_live_reference(row: &Value, entry: &Value) -> bool {
     let d = &row["data"];
     let c = &d["cleanup"];
     let retiring = truth(&c["deleted"])
@@ -134,6 +138,30 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
         || ["stopping", "stopped", "deleting", "deleted"].contains(&s(&c["status"]))
         || (truth(&c["agent_id"]) && !truth(&c["errors"]) && c["stop_outcome"] != "uncertain");
     references(d, entry) && (active(&row["state"]) || (truth(&d["agent_id"]) && !retiring))
+}
+fn live_data(row: &Value, entry: &Value) -> Vec<Value> {
+    let mut data: Vec<_> = runs(row)
+        .into_iter()
+        .filter(|v| live(v) && references(v, entry))
+        .collect();
+    if execution_live_reference(row, entry) {
+        data.push(row["data"].clone());
+    }
+    data
+}
+pub fn memory_live_agents(rows: &[Value], entry: &Value) -> u64 {
+    let mut identities = BTreeSet::new();
+    for row in rows {
+        for (index, data) in live_data(row, entry).iter().enumerate() {
+            let identity = ["agent_id", "create_key"]
+                .iter()
+                .find(|key| truth(&data[**key]))
+                .map(|key| ((*key).to_owned(), s(&data[*key]).to_owned()))
+                .unwrap_or_else(|| ("reservation".into(), format!("{}:{index}", s(&row["id"]))));
+            identities.insert(identity);
+        }
+    }
+    identities.len() as u64
 }
 pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
     for e in entries.as_array_mut().into_iter().flatten() {
@@ -241,6 +269,9 @@ impl SandboxPool {
             "Invalid pool idle pause seconds",
         )?;
         let (limits, kg) = group_config(config, kinds)?;
+        if let Some(memory) = config.get("memory_admission") {
+            crate::sandbox_memory::Config::parse(memory)?;
+        }
         let mut pool = Self {
             runtime: object([
                 ("correspondence", correspondence),
@@ -260,6 +291,11 @@ impl SandboxPool {
                 ),
             ]),
         };
+        if let Some(memory) = config.get("memory_admission") {
+            pool.runtime["memory_config"] = memory.clone();
+            pool.runtime["memory_states"] = object([]);
+            pool.runtime["memory_placed"] = object([]);
+        }
         for key in ["entries", "failed"] {
             for e in pool.runtime[key].as_array_mut().into_iter().flatten() {
                 if e.get("agents_placed").is_none() {
@@ -987,6 +1023,7 @@ impl SandboxPool {
         }
         self.write(r)?;
         r.set_state("sandbox_pool_errors", self.runtime["errors"].clone())?;
+        self.observe_memory(r, cma, rows)?;
         ports.save(&r.tables)?;
         Ok(())
     }
@@ -1119,22 +1156,128 @@ impl SandboxPool {
         ports.save(&r.tables)?;
         Ok(())
     }
+    fn observe_memory(
+        &mut self,
+        r: &mut Replay<'_>,
+        cma: &mut impl CmaPool,
+        rows: &[Value],
+    ) -> StageResult<()> {
+        let Some(config) = self.runtime.get("memory_config") else {
+            return Ok(());
+        };
+        let config = crate::sandbox_memory::Config::parse(config)?;
+        let mut saved = r.state("sandbox_pool_memory");
+        if !saved.is_object() {
+            saved = object([]);
+        }
+        for entry in self.entries().to_vec() {
+            let id = s(&entry["sandbox_id"]);
+            if self.runtime["memory_states"].get(id).is_some() {
+                continue;
+            }
+            let agent = rows.iter().find_map(|row| {
+                live_data(row, &entry)
+                    .into_iter()
+                    .find(|data| truth(&data["agent_id"]))
+                    .map(|data| data["agent_id"].clone())
+            });
+            let attempted = agent.is_some();
+            let resources = if attempted {
+                crate::sandbox_memory::resource_value(
+                    cma.resources(s(agent.as_ref().expect("live Agent"))),
+                    id,
+                )
+            } else {
+                Value::Null
+            };
+            let state = crate::sandbox_memory::observe(
+                &config,
+                &object([
+                    ("entry", entry.clone()),
+                    ("previous", saved[id].clone()),
+                    ("resources", resources),
+                    ("attempted", attempted.into()),
+                    ("sandbox", self.runtime["observed"][id].clone()),
+                    ("fixed_limit", self.runtime["agents_per_sandbox"].clone()),
+                    ("live_agents", memory_live_agents(rows, &entry).into()),
+                ]),
+                r.now,
+            )?;
+            self.runtime["memory_states"][id] = state.clone();
+            saved[id] = state;
+        }
+        r.set_state("sandbox_pool_memory", saved)?;
+        Ok(())
+    }
+
+    /// Publish the current per-tick budget after all execution/review reservations.
+    pub fn report_memory(&mut self, r: &mut Replay<'_>, rows: &[Value]) -> StageResult<()> {
+        if self.runtime.get("memory_config").is_none() {
+            return Ok(());
+        }
+        let config = crate::sandbox_memory::Config::parse(&self.runtime["memory_config"])?;
+        let mut saved = r.state("sandbox_pool_memory");
+        if !saved.is_object() {
+            saved = object([]);
+        }
+        for entry in self.entries().to_vec() {
+            let id = s(&entry["sandbox_id"]);
+            let current = memory_live_agents(rows, &entry);
+            if self.runtime["memory_states"].get(id).is_none() {
+                let state = crate::sandbox_memory::observe(
+                    &config,
+                    &object([
+                        ("entry", entry.clone()),
+                        ("previous", saved[id].clone()),
+                        ("resources", Value::Null),
+                        ("attempted", false.into()),
+                        ("sandbox", Value::Null),
+                        ("fixed_limit", self.runtime["agents_per_sandbox"].clone()),
+                        ("live_agents", current.into()),
+                    ]),
+                    r.now,
+                )?;
+                self.runtime["memory_states"][id] = state.clone();
+                saved[id] = state;
+            }
+            let placed = self.runtime["memory_placed"][id].as_u64().unwrap_or(0);
+            let state = &self.runtime["memory_states"][id];
+            let telemetry = crate::sandbox_memory::telemetry(&state["decision"], current, placed);
+            self.runtime["memory_states"][id]["telemetry"] = telemetry.clone();
+            saved[id]["telemetry"] = telemetry;
+        }
+        r.set_state("sandbox_pool_memory", saved)?;
+        Ok(())
+    }
+
     pub fn admission_limit(&self, e: &Value, rows: &[Value]) -> i64 {
         let occupied = rows
             .iter()
             .filter(|row| runs(row).iter().any(|run| live(run) && references(run, e)))
             .count() as i64;
-        let agents = count(&self.runtime["agents_per_sandbox"]);
+        let id = s(&e["sandbox_id"]);
+        let agents = if self.runtime["memory_states"].get(id).is_some() {
+            crate::sandbox_memory::limit(
+                &self.runtime["memory_states"][id]["decision"],
+                memory_live_agents(rows, e),
+                self.runtime["memory_placed"][id].as_u64().unwrap_or(0),
+            ) as i64
+        } else {
+            count(&self.runtime["agents_per_sandbox"])
+        };
         agents.min(agents - count(&self.runtime["reserve_review_slots"]) + occupied)
     }
     pub fn slot(
         &mut self,
         r: &mut Replay<'_>,
-        cma: Option<&mut impl CmaPool>,
+        mut cma: Option<&mut impl CmaPool>,
         ports: &mut impl DeliveryPorts,
         row: &Value,
         rows: &[Value],
     ) -> StageResult<Value> {
+        if let Some(cma) = cma.as_deref_mut() {
+            self.observe_memory(r, cma, rows)?;
+        }
         let group = self.group(row);
         if self.grouped() && self.runtime["group_limits"].get(s(&group)).is_none() {
             return Ok(Value::Array(vec![false.into(), Value::Null]));
@@ -1145,7 +1288,13 @@ impl SandboxPool {
             .filter(|e| !self.grouped() || e["group"] == group)
             .cloned()
             .collect();
-        let load = |e: &Value| rows.iter().filter(|row| live_reference(row, e)).count() as i64;
+        let load = |e: &Value| {
+            if self.runtime.get("memory_config").is_some() {
+                memory_live_agents(rows, e) as i64
+            } else {
+                rows.iter().filter(|row| live_reference(row, e)).count() as i64
+            }
+        };
         let mut candidates: Vec<_> = entries
             .iter()
             .enumerate()
@@ -1225,6 +1374,10 @@ impl SandboxPool {
     }
     pub fn assigned(&mut self, r: &mut Replay<'_>, entry: &Value) -> StageResult<()> {
         let id = s(&entry["sandbox_id"]);
+        if self.runtime.get("memory_config").is_some() {
+            self.runtime["memory_placed"][id] =
+                (count(&self.runtime["memory_placed"][id]) + 1).into();
+        }
         let mut e = self.entry(id);
         e["agents_placed"] = (count(&e["agents_placed"]) + 1).into();
         self.put(e);
@@ -1263,6 +1416,10 @@ impl SandboxPool {
             };
         }
         if !self.in_pool(id) {
+            if self.runtime.get("memory_config").is_some() {
+                self.runtime["memory_placed"][id] =
+                    (count(&self.runtime["memory_placed"][id]) + 1).into();
+            }
             self.runtime["entries"]
                 .as_array_mut()
                 .expect("entries")

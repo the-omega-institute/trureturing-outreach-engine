@@ -20,6 +20,7 @@ mod registry;
 mod reply_holding;
 pub mod results;
 mod reviews;
+pub mod sandbox_memory;
 pub mod sandbox_pool;
 pub mod sent_events;
 pub mod shortnote_package;

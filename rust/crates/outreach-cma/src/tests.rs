@@ -223,7 +223,7 @@ fn errors_classify_problem_bodies_without_disclosing_them() {
     assert!(!format!("{e:?} {e}").contains("private-provider-content"));
 }
 #[test]
-fn operation_observation_and_resource_metrics_do_not_change_admission() {
+fn operation_observation_and_resource_metrics_use_bounded_gets() {
     use outreach_core::cma::Agents;
     let mut c = client(Fake::values(&[
         r#"{"id":"op_original","status":"running"}"#,
@@ -247,6 +247,10 @@ fn operation_observation_and_resource_metrics_do_not_change_admission() {
     assert_eq!(
         c.transport.calls.lock().unwrap()[1].path,
         "/api/v1/agents/agt_a/resources"
+    );
+    assert_eq!(
+        c.transport.calls.lock().unwrap()[1].timeout,
+        Duration::from_secs(2)
     );
     assert!(
         c.transport
@@ -309,6 +313,7 @@ fn resources_allow_null_fields_and_never_fail_a_tick() {
         b"{bad".to_vec(),
         b"[]".to_vec(),
         br#"{"kills":-1}"#.to_vec(),
+        br#"{"memory_bytes_used":0,"memory_bytes_limit":100,"memory_bytes_peak":null,"cpu_millis_limit":null,"kills":null}"#.to_vec(),
     ] {
         let mut c = client(Fake::new(vec![Ok(Response {
             status: 200,

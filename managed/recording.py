@@ -777,6 +777,9 @@ def pool_operation(function):
                 frame['expected_result'] = encode(result)
                 return result
             finally:
+                # Native memory decisions share a whole-tick budget, which an
+                # isolated legacy pool frame cannot restore faithfully.
+                if getattr(pool, 'memory', None) is not None:frame['incomplete'] = True
                 try: frame['expected_runtime'] = runtime()
                 except Exception: frame['incomplete'] = True
         return perform(ledger, config, ROOT)

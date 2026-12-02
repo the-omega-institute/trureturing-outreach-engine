@@ -56,7 +56,9 @@ def check_config(config):
     pool=config.get('sandbox_pool')
     if pool:
         from .sandbox_pool import group_config
+        from .sandbox_memory import validate as validate_memory
         group_config(pool, config['kinds'])
+        validate_memory(pool)
     review=config.get('independent_review', {})
     if review:
         if (type(review.get('enabled')) is not bool

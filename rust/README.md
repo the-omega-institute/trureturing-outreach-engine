@@ -1187,10 +1187,18 @@ PATCH receipt before reading back the exact release ID.
 
 The only dispatch primitive is repository dispatch, used by the existing Pages
 path. Dispatch acceptance is not a run/build receipt.
-These are storage operations for a future fenced ledger writer, and cannot
-mint `Persisted` permits or acknowledge durable SQLite state. Retention policy
-(`upload_retained`, snapshot/log/input pruning) stays in the future coordinator
-composition; a fixed `file_count limited` classification is returned to it.
+These are storage operations only; they cannot mint `Persisted` permits or
+acknowledge durable SQLite state. The control-Release protocol (fence,
+generation checks, uncertain-candidate protection, retention and the
+`file_count limited` recovery chain) is owned by `Checkpoints` with
+`outreach-cli::GitHubSnapshots`, merged in the fenced ledger writer slice.
+`CoordinatorReleases` must not be composed alongside it for writes to the
+control Release, and its pointer write is crate-private. Before cutover the two
+converge on one source of truth: `GitHubSnapshots` keeps the protocol and calls
+this crate's native operations (pagination, handle-bound downloads, upload
+readback) instead of `gh` subprocesses; `INPUT_PREFIXES`, protection rules,
+credential sources and the embedded-versus-paginated inventory model are each
+settled once, the last by a live measurement.
 
 Parity sources (line numbers refer to the unchanged Python tree):
 
@@ -1244,7 +1252,8 @@ prevents POST, and a lost POST is reconciled by its original hidden marker.
 Tests never open a provider connection. Run the workspace gates above plus
 `cargo test --locked --offline --release --workspace` and both Python suites.
 
-Remaining cutover work includes the other live providers, production composition
-and complete retention policy, one fenced production ledger writer, the real
-scheduled entry point, actual provider receipt verification and rollback
-acceptance. This slice performs no production request and retires no path.
+Remaining cutover work includes converging this crate with the merged
+`GitHubSnapshots` control-Release protocol (above), the other live providers,
+production composition, the real scheduled entry point, actual provider receipt
+verification and rollback acceptance. An interrupted task-Release upload still
+needs a cleanup entry so its name does not keep returning 422. This slice performs no production request and retires no path.

@@ -739,7 +739,17 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         }
         Ok(())
     }
-    pub fn pointer(&mut self, pointer: &Value) -> StageResult<()> {
+    /// Control-Release pointer write. Crate-private until the cutover routes it
+    /// through `Checkpoints` (fence, generation and uncertain-candidate checks);
+    /// it must never be composed alongside `outreach-cli::GitHubSnapshots`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "unused until routed through Checkpoints at cutover"
+        )
+    )]
+    pub(crate) fn pointer(&mut self, pointer: &Value) -> StageResult<()> {
         self.private()?;
         let release = self.releases.tag(&self.tag)?;
         let id = identifier(&release["id"])?;

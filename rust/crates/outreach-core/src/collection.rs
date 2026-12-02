@@ -1,0 +1,1532 @@
+//! Completed results and task retirement (managed/control.py). All I/O, clocks,
+//! deadlines and deferrals enter through ports; the serialized caller owns rows.
+use crate::{
+    array,
+    cma::{Agents, Artifact, MessageIntent, RetireIntent},
+    gates,
+    ingest::Replay,
+    mathesis_delivery::{DeliveryPorts, StageError, StageResult},
+    object,
+    persistence::Persisted,
+    s, string, truth,
+    validation::{keys, require},
+};
+use outreach_canon::{Value, digest, float, sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const REPAIR_REASON: &str = "Completed CMA result needs repair: ";
+const REPAIR_LIMIT: i64 = 2;
+const RETIRE_LIMIT: i64 = 3;
+
+/// Immutable task Release preservation has Python's existing input-asset
+/// boundary (like mailbox::attachments::Inputs). It cannot publish a pointer.
+pub trait Artifacts {
+    fn repo(&self) -> Option<&str>;
+    fn preserve(&mut self, artifact: &Value, bytes: &[u8]) -> StageResult<()>;
+    fn read(&mut self, artifact: &Value) -> StageResult<Vec<u8>>;
+}
+pub trait Runtime {
+    fn now(&self) -> f64;
+    fn limit(&self) -> f64;
+    fn tick(&self) -> bool;
+    fn defer(&mut self, key: &str);
+    fn artifact_deadline(&mut self, _deadline: Option<f64>) {}
+    /// Shadow callers can isolate unavailable evidence/effects per queue unit.
+    fn begin_task(&mut self, _row: &Value, _tables: &Value) {}
+    fn end_task(&mut self, _tables: &mut Value, _outcome: &StageResult<()>) -> bool {
+        false
+    }
+    fn history_slot(&mut self) -> bool {
+        true
+    }
+    fn last_artifact_save(&self) -> Option<f64> {
+        None
+    }
+    fn artifact_saved(&mut self, _at: f64) {}
+}
+pub struct Options {
+    pub result_seconds: f64,
+    pub unit_seconds: f64,
+    pub artifact_workers: usize,
+    pub ignore_owners: BTreeSet<String>,
+    pub task_ids: Option<BTreeSet<String>>,
+    pub stage_started: Option<f64>,
+    /// Scenario/partial-stage admission uses the same advance entry point.
+    pub collect_results: bool,
+    pub repair_results: bool,
+    pub retire_tasks: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            result_seconds: 120.,
+            unit_seconds: 240.,
+            artifact_workers: 4,
+            ignore_owners: BTreeSet::new(),
+            task_ids: None,
+            stage_started: None,
+            collect_results: true,
+            repair_results: true,
+            retire_tasks: true,
+        }
+    }
+}
+fn remove(v: &mut Value, names: &[&str]) {
+    if let Some(m) = v.as_object_mut() {
+        for name in names {
+            m.shift_remove(*name);
+        }
+    }
+}
+fn n(v: &Value) -> i64 {
+    v.as_i64().unwrap_or(0)
+}
+pub fn active(state: &Value) -> bool {
+    [
+        "provisioning",
+        "admitting",
+        "running",
+        "admission-unknown",
+        "provision-unknown",
+        "credit-wait",
+    ]
+    .contains(&s(state))
+}
+pub fn malformed(row: &Value) -> bool {
+    row["state"] == "held"
+        && row["data"].get("result").is_none()
+        && s(&row["data"]["reason"]).starts_with(REPAIR_REASON)
+}
+/// A lost stop response keeps the slot until observation proves it released.
+pub fn holds_slot(row: &Value) -> bool {
+    let c = &row["data"]["cleanup"];
+    row["state"] != "queued"
+        && !active(&row["state"])
+        && truth(&row["data"]["agent_id"])
+        && !truth(&c["deleted"])
+        && !truth(&c["stopped"])
+        && !["stopping", "stopped", "deleting", "deleted"].contains(&s(&c["status"]))
+}
+pub fn artifact_key(repo: Option<&str>, a: &Value) -> outreach_canon::Result<String> {
+    digest(&Value::Array(vec![
+        repo.map(string).unwrap_or(Value::Null),
+        a["release_tag"].clone(),
+        a["name"].clone(),
+        a["bytes"].clone(),
+        a["sha256"].clone(),
+    ]))
+}
+pub fn output_text(response: &Value) -> String {
+    for item in array(&response["output"]).iter().rev() {
+        if item["type"] != "message" {
+            continue;
+        }
+        let chunks: Vec<_> = array(&item["content"])
+            .iter()
+            .filter(|p| p["type"] == "output_text")
+            .map(|p| s(&p["text"]))
+            .collect();
+        if chunks.iter().any(|v| !v.is_empty()) {
+            return chunks.join("\n");
+        }
+    }
+    String::new()
+}
+fn message(e: &StageError) -> &str {
+    s(e.summary.get("message").unwrap_or(&e.summary["reason"]))
+}
+fn diagnostic(e: &StageError) -> String {
+    format!(
+        "{}: {}",
+        s(&e.summary["type"]),
+        message(e).chars().take(300).collect::<String>()
+    )
+}
+fn ordinary(e: &StageError) -> bool {
+    !e.is_interruption()
+}
+fn contract(e: &StageError) -> bool {
+    ["ValueError", "KeyError", "TypeError"]
+        .iter()
+        .any(|k| e.is_a(k))
+}
+fn json(raw: &str) -> StageResult<Value> {
+    outreach_canon::decode_json(raw).map_err(|e| StageError {
+        summary: object([
+            ("type", string("JSONDecodeError")),
+            ("message", string(e.to_string())),
+        ]),
+    })
+}
+fn due(r: &Replay<'_>, lane: &str, row: &Value, binding: &Value) -> StageResult<bool> {
+    let v = r.state(&format!("recheck:{lane}:{}", s(&row["id"])));
+    Ok(v["binding"] != digest(binding)? || r.now >= v["next_at"].as_f64().unwrap_or(0.))
+}
+fn backoff(
+    r: &mut Replay<'_>,
+    p: &mut impl DeliveryPorts,
+    lane: &str,
+    row: &Value,
+    binding: &Value,
+) -> StageResult<()> {
+    r.set_state(
+        &format!("recheck:{lane}:{}", s(&row["id"])),
+        object([
+            ("binding", string(digest(binding)?)),
+            ("checked_at", r.clock_value.clone()),
+            ("next_at", float(r.now + 1800.)?),
+        ]),
+    )?;
+    p.save(&r.tables)
+}
+fn update(r: &mut Replay<'_>, row: &mut Value, state: &str, data: &Value) -> StageResult<()> {
+    r.update(row, state, data.clone())?;
+    *row = r.task(&row["id"])?;
+    Ok(())
+}
+fn owners(row: &Value, ignore: &BTreeSet<String>) -> BTreeSet<String> {
+    std::iter::once(&row["owner"])
+        .chain(array(&row["request"]["inputs"]["owner_ids"]))
+        .filter_map(Value::as_str)
+        .filter(|s| !ignore.contains(*s))
+        .map(str::to_owned)
+        .collect()
+}
+fn self_contacts(r: &Replay<'_>) -> BTreeSet<String> {
+    (|| -> outreach_canon::Result<BTreeSet<String>> {
+        let address = crate::registry::email(&r.environment.config["mailbox"]["account"])?;
+        Ok(crate::registry::people(&r.environment.tables)?
+            .iter()
+            .filter(|p| array(&p["emails"]).iter().any(|v| v == &address))
+            .map(|p| s(&p["id"]).to_owned())
+            .collect())
+    })()
+    .unwrap_or_default()
+}
+/// Queue exactly one correction on the original Agent; admission replays this
+/// saved command. Pausing never destroys its existing handles.
+pub fn queue_repair(
+    r: &mut Replay<'_>,
+    p: &mut impl DeliveryPorts,
+    row: &Value,
+    ignore: &BTreeSet<String>,
+) -> StageResult<Value> {
+    let config = &r.environment.config;
+    let mut d = row["data"].clone();
+    if !malformed(row)
+        || truth(&config["paused"])
+        || !truth(&config["kinds"][s(&row["kind"])])
+        || !truth(&d["agent_id"])
+        || !truth(&d["response_id"])
+        || truth(&d["cleanup"]["deleted"])
+        || n(&d["repair_attempts"]) >= REPAIR_LIMIT
+    {
+        return Ok(row.clone());
+    }
+    let busy: Vec<_> = r
+        .rows("tasks")
+        .iter()
+        .filter(|r| active(&r["state"]))
+        .collect();
+    if busy.len() as i64 >= n(&config["max_active"])
+        || busy
+            .iter()
+            .any(|r| !owners(r, ignore).is_disjoint(&owners(row, ignore)))
+    {
+        return Ok(row.clone());
+    }
+    let attempt = n(&d["repair_attempts"]) + 1;
+    let error = if d["repair_error"].is_null() {
+        json(s(&d["response_text"]))
+            .and_then(|v| {
+                crate::results::validate_collection(&v, row, r.environment, true)
+                    .map_err(Into::into)
+            })
+            .err()
+            .map(|e| message(&e).to_owned())
+            .unwrap_or_else(|| {
+                s(&d["reason"])
+                    .strip_prefix(REPAIR_REASON)
+                    .unwrap_or_default()
+                    .into()
+            })
+    } else {
+        s(&d["repair_error"]).into()
+    };
+    let repair = object([
+        (
+            "command_key",
+            string(format!(
+                "outreach-repair-{}-{attempt}",
+                s(&row["request_hash"])
+            )),
+        ),
+        ("source_response_id", d["response_id"].clone()),
+        (
+            "response_text",
+            d.get("response_text")
+                .cloned()
+                .unwrap_or_else(|| string("")),
+        ),
+        ("error", string(&error)),
+        (
+            "prompt",
+            string(format!(
+                "Correct the final result for the same Outreach task {}.\nReturn only the corrected final JSON object for the same task. Do not redo the research. Keep artifacts unchanged unless the error concerns them. All original task and policy gates still apply.\nExact validation error:\n{error}",
+                s(&row["id"])
+            )),
+        ),
+    ]);
+    let mut repairs = array(&d["repairs"]).to_vec();
+    repairs.push(repair);
+    d["repair_attempts"] = attempt.into();
+    d["repairs"] = Value::Array(repairs);
+    let mut row = row.clone();
+    update(r, &mut row, "admitting", &d)?;
+    p.save_forced(&r.tables)?;
+    Ok(row)
+}
+fn metadata(result: &Value, shortnote: bool, a: &Value, raw: &[u8]) -> StageResult<()> {
+    if shortnote
+        && result["outcome"] == "completed"
+        && a["name"] == "metadata.json"
+        && crate::shortnote_package::uses_legacy_metadata(result)?
+    {
+        let text = outreach_canon::decode_utf8(raw)?;
+        crate::shortnote_package::reviewed_metadata(&outreach_canon::parse_unique(text)?)?;
+    }
+    Ok(())
+}
+struct CollectionClock {
+    started: f64,
+    previous: f64,
+    last_save: f64,
+    dirty: bool,
+}
+#[allow(clippy::too_many_arguments)]
+fn checkpoint(
+    r: &mut Replay<'_>,
+    p: &mut impl DeliveryPorts,
+    runtime: &mut impl Runtime,
+    row: &mut Value,
+    data: &mut Value,
+    total: usize,
+    clock: &mut CollectionClock,
+    stopped: bool,
+) -> StageResult<()> {
+    let elapsed = clock.previous + runtime.now() - clock.started;
+    // Decimal formatting rounds the original binary64 directly, as Python's
+    // round(x, 3) does; multiplying by 1000 introduces a second rounding.
+    let seconds = format!("{elapsed:.3}")
+        .parse::<f64>()
+        .map_err(|_| outreach_canon::Error::new("Invalid artifact collection time"))?;
+    let collection = object([("total", total.into()), ("seconds_spent", float(seconds)?)]);
+    if data["artifact_progress"]
+        != row["data"]
+            .get("artifact_progress")
+            .cloned()
+            .unwrap_or_else(|| object([]))
+        || (stopped && collection != row["data"]["artifact_collection"])
+    {
+        data["artifact_collection"] = collection;
+        let state = s(&row["state"]).to_owned();
+        update(r, row, &state, data)?;
+        clock.dirty = true;
+    }
+    if stopped || (runtime.tick() && clock.dirty && runtime.now() - clock.last_save >= 30.) {
+        p.save_forced(&r.tables)?;
+        clock.last_save = runtime.now();
+        runtime.artifact_saved(clock.last_save);
+        clock.dirty = false;
+    } else if !runtime.tick() {
+        p.save(&r.tables)?;
+    }
+    Ok(())
+}
+/// Reads use one descriptor per CMA batch: the adapter serializes all reads and
+/// supplies file_capacity's 3/10-second retry. Preservation/readback can resume
+/// independently, and runtime paths disappear only after every file verifies.
+#[allow(clippy::too_many_arguments)]
+fn verify(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    artifacts: &mut impl Artifacts,
+    p: &mut impl DeliveryPorts,
+    runtime: &mut impl Runtime,
+    row: &mut Value,
+    data: &mut Value,
+    result: &mut Value,
+    clock: &mut CollectionClock,
+    unit: f64,
+    workers: usize,
+) -> StageResult<bool> {
+    let reference = result["packet"]["artifact"].as_str().map(str::to_owned);
+    let shortnote = row["kind"] == "shortnote";
+    let check_metadata = shortnote
+        && result["outcome"] == "completed"
+        && crate::shortnote_package::uses_legacy_metadata(result)?;
+    let mut remaining = vec![];
+    let mut progress = object([]);
+    for a in array(&result["artifacts"]) {
+        let key = artifact_key(artifacts.repo(), a)?;
+        if let Some(value) = data["artifact_progress"].get(&key) {
+            progress[&key] = value.clone();
+        }
+        if reference.as_deref() == a["name"].as_str()
+            || (check_metadata && a["name"] == "metadata.json")
+            || progress[&key] != "verified"
+        {
+            remaining.push(a.clone());
+        }
+    }
+    data["artifact_progress"] = progress;
+    if runtime.tick() {
+        remaining.sort_by_key(|a| reference.as_deref() == a["name"].as_str());
+    }
+    let total = array(&result["artifacts"]).len();
+    let within = |rt: &dyn Runtime| !rt.tick() || rt.now() < unit;
+    let batch_size = if runtime.tick() {
+        workers
+    } else {
+        remaining.len()
+    };
+    let mut offset = 0;
+    while offset < remaining.len() {
+        if runtime.now()
+            >= runtime
+                .limit()
+                .min(if runtime.tick() { unit } else { f64::INFINITY })
+        {
+            return Ok(false);
+        }
+        let mut width = if offset == 0 { 1 } else { batch_size };
+        if runtime.tick() && reference.is_some() && offset < remaining.len() - 1 {
+            width = width.min(remaining.len() - offset - 1);
+        }
+        let end = (offset + width).min(remaining.len());
+        let mut outcomes = Vec::new();
+        let mut batch_observed = false;
+        // Finish every member of an admitted batch before surfacing its first
+        // error, preserving successful siblings even when another file failed.
+        for a in &remaining[offset..end] {
+            let key = artifact_key(artifacts.repo(), a)?;
+            let mut observed = false;
+            if runtime.tick() {
+                runtime.artifact_deadline(Some(unit));
+            }
+            let work = (|| -> StageResult<bool> {
+                if runtime.now()
+                    >= runtime
+                        .limit()
+                        .min(if runtime.tick() { unit } else { f64::INFINITY })
+                {
+                    return Ok(false);
+                }
+                if a.get("agent_path").is_some()
+                    && !["preserved", "verified"].contains(&s(&data["artifact_progress"][&key]))
+                {
+                    require(
+                        truth(&data["agent_id"]),
+                        "Agent file delivery needs its original Agent",
+                    )?;
+                    let descriptor = Artifact {
+                        path: s(&a["agent_path"]).into(),
+                        bytes: a["bytes"].as_u64().unwrap_or(0),
+                        sha256: s(&a["sha256"]).into(),
+                    };
+                    let raw = match agents.artifacts(s(&data["agent_id"]), &[descriptor]) {
+                    Ok(mut v) if v.len() == 1 => v.remove(0),
+                    Ok(_) => return Err(outreach_canon::Error::new("Artifact readback failed").into()),
+                    Err(e) if e.summary["type"] == "ArtifactDeferred" => return Ok(false),
+                    Err(e) if format!("{} {}", message(&e), s(&e.summary["body_text"])).contains("file_runtime_not_ready") => return Err(outreach_canon::Error::new(format!("Artifact {} could not be read: the Agent file runtime was not ready (file_runtime_not_ready). Confirm every listed deliverable still exists unchanged in your worktree and return the same final JSON.", s(&a["agent_path"]))).into()),
+                    Err(e) => return Err(e),
+                };
+                    if !within(runtime) {
+                        return Ok(false);
+                    }
+                    metadata(result, shortnote, a, &raw)?;
+                    artifacts.preserve(a, &raw)?;
+                    data["artifact_progress"][&key] = string("preserved");
+                    observed = true;
+                }
+                if !within(runtime) {
+                    return Ok(false);
+                }
+                let raw = artifacts.read(a)?;
+                require(
+                    a["bytes"].as_u64() == Some(raw.len() as u64) && a["sha256"] == sha256(&raw),
+                    "Artifact readback failed",
+                )?;
+                data["artifact_progress"][&key] = string("verified");
+                observed = true;
+                metadata(result, shortnote, a, &raw)?;
+                if reference.as_deref() == a["name"].as_str() {
+                    result["packet"] = json(outreach_canon::decode_utf8(&raw)?)?;
+                }
+                Ok(true)
+            })();
+            if runtime.tick() {
+                runtime.artifact_deadline(None);
+            }
+            batch_observed |= observed;
+            outcomes.push(work);
+        }
+        if batch_observed || runtime.tick() {
+            checkpoint(r, p, runtime, row, data, total, clock, false)?;
+        }
+        for work in outcomes {
+            match work {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(e)
+                    if runtime.tick()
+                        && !within(runtime)
+                        && ["TimeoutError", "TimeoutExpired", "URLError"]
+                            .iter()
+                            .any(|k| e.is_a(k)) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        offset = end;
+    }
+    if let Some(a) = result["artifacts"].as_array_mut() {
+        for a in a {
+            remove(a, &["agent_path"]);
+        }
+    }
+    Ok(true)
+}
+fn collection_gates(r: &Replay<'_>, row: &Value, result: &Value) -> StageResult<()> {
+    crate::results::validate_collection(result, row, r.environment, true)?;
+    gates::pipeline(&row["request"], r.rows("tasks"), r.environment)?;
+    crate::transitions::source_gate(&row["request"], result, r.rows("tasks"))?;
+    gates::parent(&row["request"], r.rows("tasks"), r.environment)?;
+    gates::paper(&row["request"], r.environment)?;
+    gates::owner(&row["request"], r.environment)?;
+    gates::thread(
+        &row["request"],
+        row["data"].get("thread_inputs"),
+        r.environment,
+    )?;
+    Ok(())
+}
+/// Completed-response branch only. Non-completed execution/recovery belongs to
+/// its coordinator slice and is never inferred as failure by this stage.
+#[allow(clippy::too_many_arguments)]
+fn collect(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    artifacts: &mut impl Artifacts,
+    p: &mut impl DeliveryPorts,
+    runtime: &mut impl Runtime,
+    row: &Value,
+    options: &Options,
+    defer_collections: bool,
+) -> StageResult<CollectionOutcome> {
+    if row["state"] != "running" || !due(r, "result", row, &row["data"]["response_id"])? {
+        return Ok(CollectionOutcome::Complete);
+    }
+    let mut row = row.clone();
+    let mut d = row["data"].clone();
+    let started = runtime.now();
+    let saved = d["completed_response"].clone();
+    let response = if saved["response_id"] == d["response_id"] {
+        object([("status", string("completed"))])
+    } else {
+        agents.response(s(&d["response_id"]))?
+    };
+    if response["status"] != "completed" {
+        return Ok(CollectionOutcome::Incomplete);
+    }
+    if d["recovery"]["scope"] == "observation" && d["recovery"]["status"] == "retry-scheduled" {
+        d["recovery"]["status"] = string("recovered");
+        remove(&mut d, &["last_error"]);
+        update(r, &mut row, "running", &d)?;
+        p.save(&r.tables)?;
+    }
+    d["response_status"] = string("completed");
+    d["response_error"] = Value::Null;
+    let credit = r.state("credit_block");
+    if credit["probe_task"] == row["id"] {
+        r.clear_state("credit_block")?;
+    }
+    if truth(&d["recovery"]) {
+        d["recovery"]["status"] = string("recovered");
+    }
+    let text = if saved["response_id"] == d["response_id"] {
+        s(&saved["text"]).to_owned()
+    } else {
+        output_text(&response)
+    };
+    if saved["response_id"] != d["response_id"] {
+        d["completed_response"] = object([
+            ("response_id", d["response_id"].clone()),
+            ("text", string(&text)),
+        ]);
+        update(r, &mut row, "running", &d)?;
+        p.save(&r.tables)?;
+    }
+    if defer_collections {
+        return Ok(CollectionOutcome::DeferredCollection);
+    }
+    let mut clock = CollectionClock {
+        started,
+        previous: d["artifact_collection"]["seconds_spent"]
+            .as_f64()
+            .unwrap_or(0.),
+        last_save: runtime
+            .last_artifact_save()
+            .unwrap_or(options.stage_started.unwrap_or(started)),
+        dirty: false,
+    };
+    let mut hold = false;
+    let outcome = (|| -> StageResult<Option<Value>> {
+        let mut result = json(&text)?;
+        collection_gates(r, &row, &result)?;
+        hold = result["outcome"] == "hold" && truth(&result["artifacts"]);
+        let verified = verify(
+            r,
+            agents,
+            artifacts,
+            p,
+            runtime,
+            &mut row,
+            &mut d,
+            &mut result,
+            &mut clock,
+            started + options.unit_seconds,
+            options.artifact_workers,
+        );
+        if !verified? {
+            runtime.defer(s(&row["id"]));
+            checkpoint(
+                r,
+                p,
+                runtime,
+                &mut row,
+                &mut d,
+                array(&result["artifacts"]).len(),
+                &mut clock,
+                true,
+            )?;
+            return Ok(None);
+        }
+        crate::results::validate(&result, &row, r.environment)?;
+        Ok(Some(result))
+    })();
+    match outcome {
+        Ok(None) => return Ok(CollectionOutcome::BudgetDeferred),
+        Ok(Some(result)) => {
+            remove(
+                &mut d,
+                &[
+                    "reason",
+                    "repair_error",
+                    "last_error",
+                    "artifact_progress",
+                    "artifact_collection",
+                    "completed_response",
+                ],
+            );
+            let state = if result["outcome"] == "hold" {
+                "held"
+            } else {
+                "awaiting-review"
+            };
+            d["result"] = result;
+            update(r, &mut row, state, &d)?;
+            p.save(&r.tables)?;
+        }
+        Err(e) if contract(&e) => {
+            remove(&mut d, &["last_error"]);
+            let error = message(&e);
+            d["response_text"] = string(text);
+            d["repair_error"] = string(error);
+            d["repair_attempts"] = n(&d["repair_attempts"]).into();
+            let mut reason = format!(
+                "{REPAIR_REASON}{}",
+                error.chars().take(300).collect::<String>()
+            );
+            if n(&d["repair_attempts"]) >= REPAIR_LIMIT {
+                reason.push_str(" (automatic repair limit reached: 2 attempts)");
+            }
+            d["reason"] = string(reason);
+            update(r, &mut row, "held", &d)?;
+            p.save(&r.tables)?;
+            if hold {
+                return Ok(CollectionOutcome::Incomplete);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(CollectionOutcome::Complete)
+}
+#[derive(PartialEq, Eq)]
+enum CollectionOutcome {
+    Complete,
+    Incomplete,
+    BudgetDeferred,
+    DeferredCollection,
+}
+/// Observe/collect with Python's error boundary. Failed observations retain
+/// the original response and use the same persisted retry and slow-read delay.
+#[allow(clippy::too_many_arguments)]
+fn collect_task(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    artifacts: &mut impl Artifacts,
+    p: &mut impl DeliveryPorts,
+    runtime: &mut impl Runtime,
+    row: &Value,
+    options: &Options,
+    defer_collections: bool,
+) -> StageResult<CollectionOutcome> {
+    let started = runtime.now();
+    let result = collect(
+        r,
+        agents,
+        artifacts,
+        p,
+        runtime,
+        row,
+        options,
+        defer_collections,
+    );
+    if (!matches!(result, Ok(CollectionOutcome::BudgetDeferred)) && runtime.now() - started >= 20.)
+        || result
+            .as_ref()
+            .is_err_and(|e| e.is_a("TimeoutError") || e.is_a("ConnectionError"))
+    {
+        backoff(r, p, "result", row, &row["data"]["response_id"])?;
+    }
+    match result {
+        Err(e) if ordinary(&e) => {
+            settle_error(r, p, row, &e)?;
+            Ok(CollectionOutcome::Incomplete)
+        }
+        other => other,
+    }
+}
+fn error_class(e: &StageError) -> Option<&'static str> {
+    let status = e.summary["http_status"].as_i64();
+    if status.is_some_and(|s| [401, 408, 429, 500, 502, 503, 504].contains(&s)) {
+        Some("rate-limit")
+    } else if status.is_none()
+        && !e.is_a("HTTPError")
+        && ["URLError", "TimeoutError", "ConnectionError"]
+            .iter()
+            .any(|k| e.is_a(k))
+    {
+        Some("network")
+    } else {
+        None
+    }
+}
+fn settle_error(
+    r: &mut Replay<'_>,
+    p: &mut impl DeliveryPorts,
+    original: &Value,
+    e: &StageError,
+) -> StageResult<()> {
+    let mut row = r.task(&original["id"])?;
+    let mut d = row["data"].clone();
+    let mut state = s(&row["state"]).to_owned();
+    if let Some(class) = error_class(e).filter(|_| {
+        [
+            "provisioning",
+            "provision-unknown",
+            "admitting",
+            "admission-unknown",
+            "running",
+        ]
+        .contains(&state.as_str())
+    }) {
+        let counter = if class == "rate-limit" {
+            "rate_limit_retries"
+        } else {
+            "transport_retries"
+        };
+        let attempts = n(&d[counter]);
+        let limit = if class == "network" {
+            2
+        } else {
+            r.environment.config["recovery"]["rate_limit_max_attempts"]
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .unwrap_or(5)
+        };
+        let mut recovery = object([
+            ("scope", string("observation")),
+            ("error_class", string(class)),
+            ("attempts", attempts.into()),
+            ("suggested_exit", string("retry-later")),
+            ("retry_state", string(&state)),
+        ]);
+        if attempts < limit {
+            d[counter] = (attempts + 1).into();
+            recovery["status"] = string("retry-scheduled");
+            recovery["attempts"] = (attempts + 1).into();
+            recovery["next_at"] =
+                float(r.now + (60. * 2_f64.powi(attempts.min(6) as i32)).min(3600.))?;
+            recovery["reason"] = string("Reconcile the original CMA operation/command/response");
+            state = match state.as_str() {
+                "admitting" => "admission-unknown".into(),
+                "provisioning" => "provision-unknown".into(),
+                _ => state,
+            };
+        } else {
+            state = "failed".into();
+            recovery["status"] = string("needs-operator");
+            recovery["suggested_exit"] = string("local-codex");
+            recovery["reason"] = string(
+                "CMA transport retry limit reached; reconcile original handles before recovery",
+            );
+            d["reason"] = recovery["reason"].clone();
+        }
+        d["recovery"] = recovery;
+    } else {
+        state = match state.as_str() {
+            "admitting" => "admission-unknown".into(),
+            "provisioning" => "provision-unknown".into(),
+            _ => state,
+        };
+    }
+    d["last_error"] = string(diagnostic(e));
+    update(r, &mut row, &state, &d)?;
+    p.save(&r.tables)
+}
+fn cleanup_transport(
+    r: &mut Replay<'_>,
+    row: &mut Value,
+    p: &mut impl DeliveryPorts,
+    e: &StageError,
+) -> StageResult<bool> {
+    let status = e.summary["http_status"].as_i64();
+    let class = if status.is_some_and(|s| [401, 408, 429, 500, 502, 503, 504].contains(&s)) {
+        "rate-limit"
+    } else if status.is_none()
+        && !e.is_a("HTTPError")
+        && ["URLError", "TimeoutError", "ConnectionError"]
+            .iter()
+            .any(|k| e.is_a(k))
+    {
+        "network"
+    } else {
+        return Ok(false);
+    };
+    let mut d = row["data"].clone();
+    let mut c = d
+        .get("cleanup")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| object([]));
+    let attempts = n(&c["transport_retries"]) + 1;
+    let limit = if class == "network" {
+        2
+    } else {
+        r.environment.config["recovery"]["rate_limit_max_attempts"]
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .unwrap_or(5)
+    };
+    c["transport_retries"] = attempts.into();
+    c["transport_error_class"] = string(class);
+    c["transport_error"] = string(diagnostic(e));
+    if attempts <= limit {
+        c["next_at"] = float(r.now + (60. * 2_f64.powi((attempts - 1).min(6) as i32)).min(3600.))?;
+    } else {
+        remove(&mut c, &["next_at"]);
+        c["operator_check"] = operator(
+            &d,
+            "Agent retirement transport retries exhausted; reconcile the original handle",
+        );
+    }
+    d["cleanup"] = c;
+    let state = s(&row["state"]).to_owned();
+    update(r, row, &state, &d)?;
+    p.save(&r.tables)?;
+    Ok(true)
+}
+fn operator(data: &Value, reason: &str) -> Value {
+    object([
+        ("kind", string("cma-agent-cleanup")),
+        ("agent_id", data["agent_id"].clone()),
+        ("reason", string(reason)),
+    ])
+}
+fn owned(r: &Replay<'_>, data: &Value) -> Option<String> {
+    let owned = data["owned_sandbox_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    if truth(&data["pool_sandbox_id"])
+        || (truth(&r.environment.config["sandbox_pool"])
+            && array(&r.state("sandbox_pool"))
+                .iter()
+                .any(|e| e["sandbox_id"] == owned))
+    {
+        None
+    } else {
+        Some(owned.into())
+    }
+}
+fn retire(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    p: &mut impl DeliveryPorts,
+    row: &Value,
+    runtime: &mut impl Runtime,
+) -> StageResult<()> {
+    let mut row = row.clone();
+    let mut d = row["data"].clone();
+    let c = d
+        .get("cleanup")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| object([]));
+    let exhausted = malformed(&row) && n(&d["repair_attempts"]) >= REPAIR_LIMIT;
+    let repair_pending = row["state"] != "failed"
+        && truth(&d["agent_id"])
+        && truth(&d["response_id"])
+        && d.get("result").is_none()
+        && !exhausted;
+    let owned = owned(r, &d);
+    let inflight = !truth(&c["deleted"]) && c["delete_outcome"] == "accepted";
+    if active(&row["state"])
+        || repair_pending
+        || !truth(&d["agent_id"])
+        || (truth(&c["operator_check"]) && !inflight)
+        || (n(&c["cleanup_attempts"]) >= RETIRE_LIMIT && !inflight)
+        || r.now < c["next_at"].as_f64().unwrap_or(0.)
+        || (truth(&c["deleted"]) && (owned.is_none() || truth(&c["sandbox_retired"])))
+        || !due(r, "retire", &row, &d["agent_id"])?
+        || !p.allow("advance", s(&row["id"]))
+    {
+        return Ok(());
+    }
+    let started = runtime.now();
+    let outcome = (|| -> StageResult<()> {
+        if truth(&r.environment.config["sandbox_pool"]) {
+            let mut entries = r.state("sandbox_pool");
+            crate::sandbox_pool::observe_entries(&mut entries, r.rows("tasks"), &r.clock_value);
+            r.set_state("sandbox_pool", entries)?;
+        }
+        let mut key = format!("outreach-retire-{}", s(&row["request_hash"]));
+        if truth(&d["execution_restart"]) {
+            key += &format!("-execution-{}", s(&d["execution_restart"]));
+        }
+        let ack = c["operator_check_acknowledged"].clone();
+        if truth(&ack) {
+            key += &format!("-ack-{}", s(&ack));
+        }
+        let prior = n(&c["cleanup_attempts"]);
+        if prior != 0 {
+            key += &format!("-retry-{prior}");
+        }
+        let intent = RetireIntent {
+            agent: s(&d["agent_id"]).into(),
+            key,
+            owned_sandbox: owned.clone(),
+            sweep_owned: false,
+            task_ids: BTreeSet::new(),
+            previous: c.clone(),
+            now: r.clock_value.clone(),
+        };
+        let permit = Persisted::save(intent, p, &r.tables)?;
+        let mut result = match agents.retire(permit) {
+            Ok(mut v) => {
+                let unfinished =
+                    !truth(&v["deleted"]) || (owned.is_some() && !truth(&v["sandbox_retired"]));
+                let attempts = prior
+                    + i64::from(
+                        unfinished
+                            && (truth(&v["errors"])
+                                || truth(&v["cleanup_error"])
+                                || truth(&v["sandbox_delete_error"])),
+                    );
+                v["cleanup_attempts"] = attempts.into();
+                if unfinished
+                    && attempts >= RETIRE_LIMIT
+                    && (truth(&v["deleted"]) || v["delete_outcome"] != "accepted")
+                    && !truth(&v["operator_check"])
+                {
+                    v["operator_check"] = operator(
+                        &d,
+                        "Agent or owned Sandbox retirement did not complete after three bounded attempts",
+                    );
+                }
+                v
+            }
+            Err(e) if ordinary(&e) => {
+                if cleanup_transport(r, &mut row, p, &e)? {
+                    return Ok(());
+                }
+                let mut v = c;
+                v["agent_id"] = d["agent_id"].clone();
+                v["deleted"] = false.into();
+                v["cleanup_attempts"] = (prior + 1).into();
+                v["cleanup_error"] = string(diagnostic(&e));
+                if prior + 1 >= RETIRE_LIMIT {
+                    v["operator_check"] = operator(
+                        &d,
+                        "Agent retirement raised errors after three bounded attempts",
+                    );
+                }
+                v
+            }
+            Err(e) => return Err(e),
+        };
+        if truth(&ack) {
+            result["operator_check_acknowledged"] = ack;
+        }
+        d["cleanup"] = result;
+        let state = s(&row["state"]).to_owned();
+        update(r, &mut row, &state, &d)?;
+        p.save(&r.tables)
+    })();
+    if runtime.now() - started >= 20.
+        || outcome
+            .as_ref()
+            .is_err_and(|e| e.is_a("TimeoutError") || e.is_a("ConnectionError"))
+    {
+        backoff(r, p, "retire", &row, &row["data"]["agent_id"])?;
+    }
+    outcome
+}
+/// Signed acknowledgement is bound to both the exact check and row revision.
+/// It resets refusal/transport budgets, keeping the saved lifecycle handles.
+pub fn acknowledge(r: &mut Replay<'_>, value: &Value, secret: &[u8]) -> outreach_canon::Result<()> {
+    require(
+        !secret.is_empty(),
+        "Recovery verification key is not configured",
+    )?;
+    require(
+        keys(
+            value,
+            &[
+                "schema_version",
+                "task_id",
+                "reason",
+                "check_digest",
+                "row_revision",
+                "signature",
+            ],
+            &[],
+        ) && value["schema_version"] == 1,
+        "Invalid task cleanup acknowledgement",
+    )?;
+    require(
+        ["task_id", "reason"].iter().all(|k| {
+            value[*k]
+                .as_str()
+                .is_some_and(|s| !s.trim_matches(crate::text::whitespace).is_empty())
+        }),
+        "Task cleanup acknowledgement needs task and reason",
+    )?;
+    require(
+        outreach_canon::verify_envelope(value, secret)?,
+        "Cleanup acknowledgement signature failed",
+    )?;
+    let event = digest(value)?;
+    if r.seen(&event) {
+        return Ok(());
+    }
+    r.transaction(|r| {
+        let row = r.task(&value["task_id"])?;
+        let mut d = row["data"].clone();
+        let mut c = d["cleanup"].clone();
+        require(
+            c["operator_check"].is_object() && truth(&c["operator_check"]),
+            "Cleanup operator check is missing",
+        )?;
+        require(
+            value["check_digest"] == digest(&c["operator_check"])?,
+            "Cleanup operator check changed",
+        )?;
+        require(
+            value["row_revision"].as_i64().is_some() && value["row_revision"] == row["revision"],
+            "Task cleanup row revision changed",
+        )?;
+        remove(
+            &mut c,
+            &[
+                "operator_check",
+                "transport_retries",
+                "next_at",
+                "transport_error",
+                "transport_error_class",
+                "cleanup_started_at",
+            ],
+        );
+        c["cleanup_attempts"] = 0.into();
+        c["operator_check_acknowledged"] = string(event);
+        d["cleanup"] = c;
+        r.clear_state(&format!("recheck:retire:{}", s(&row["id"])))?;
+        r.update(&row, s(&row["state"]), d)?;
+        r.control(value)
+    })
+}
+fn history_retire(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    p: &mut impl DeliveryPorts,
+    original: &Value,
+    permit: Persisted<RetireIntent>,
+) -> StageResult<()> {
+    let mut row = r.task(&original["history_task"])?;
+    if active(&row["state"]) {
+        return Ok(());
+    }
+    let index = original["history_index"].as_u64().unwrap_or(0) as usize;
+    let mut d = row["data"].clone();
+    let mut entry = d["execution_history"][index].clone();
+    match agents.retire(permit) {
+        Ok(v) => {
+            entry["cleanup"] = v;
+            remove(&mut entry, &["cleanup_error"]);
+        }
+        Err(e) if ordinary(&e) => {
+            entry["cleanup_error"] = string(diagnostic(&e));
+            entry["cleanup_errors"] = (n(&entry["cleanup_errors"]) + 1).into();
+        }
+        Err(e) => return Err(e),
+    }
+    d["execution_history"][index] = entry;
+    let state = s(&row["state"]).to_owned();
+    update(r, &mut row, &state, &d)?;
+    p.save(&r.tables)
+}
+fn first(row: &Value) -> bool {
+    row["state"] != "queued"
+        && (active(&row["state"]) || (row["state"] == "failed" && !truth(&row["data"]["agent_id"])))
+}
+fn row_tier(row: &Value) -> u8 {
+    if row.get("history_task").is_some() {
+        5
+    } else if first(row) {
+        0
+    } else if holds_slot(row) {
+        1
+    } else if row["state"] == "queued" {
+        2
+    } else {
+        3
+    }
+}
+/// Global Python advance tiers, with saved deferrals spanning all tiers and
+/// unhealthy Sandbox work following healthy work. Historical work is last unless
+/// it has a saved deferral of its own.
+fn advance_order(
+    rows: &[Value],
+    config: &Value,
+    entries: &Value,
+    deferred: &BTreeMap<String, usize>,
+    correspondence: &BTreeSet<String>,
+    quota_lanes: &BTreeSet<String>,
+) -> Vec<Value> {
+    let mut ordered =
+        crate::admission::dispatch_order(rows, config, correspondence, deferred, quota_lanes);
+    ordered.retain(|row| row["state"] != "approved" && row.get("history_task").is_none());
+    let mut work = ordered.clone();
+    work.extend(
+        rows.iter()
+            .filter(|row| row.get("history_task").is_some())
+            .cloned(),
+    );
+    work.sort_by_key(|row| {
+        deferred
+            .get(s(&row["id"]))
+            .copied()
+            .unwrap_or(deferred.len())
+    });
+    let priority_queued = truth(&config["sandbox_pool"]["prioritize_correspondence_notes"]);
+    if !priority_queued {
+        ordered = work
+            .iter()
+            .filter(|row| row.get("history_task").is_none())
+            .cloned()
+            .collect();
+    }
+    let stalled = |row: &Value| {
+        row["state"] != "queued"
+            && array(entries).iter().any(|e| {
+                !crate::sandbox_pool::HEALTHY.contains(&s(&e["state"]))
+                    && (row["data"]["sandbox_id"] == e["sandbox_id"]
+                        || row["data"]["pool_sandbox_id"] == e["sandbox_id"])
+            })
+    };
+    let live: Vec<_> = ordered.iter().filter(|row| !stalled(row)).collect();
+    let mut result: Vec<_> = work
+        .into_iter()
+        .filter(|row| {
+            deferred.contains_key(s(&row["id"])) && !(priority_queued && row["state"] == "queued")
+        })
+        .collect();
+    for tier in 0..=2 {
+        result.extend(
+            live.iter()
+                .filter(|row| {
+                    row_tier(row) == tier
+                        && (tier == 2 && priority_queued || !deferred.contains_key(s(&row["id"])))
+                })
+                .map(|row| (*row).clone()),
+        );
+    }
+    result.push(object([("collection_barrier", true.into())]));
+    result.extend(
+        live.iter()
+            .filter(|row| row_tier(row) == 3 && !deferred.contains_key(s(&row["id"])))
+            .map(|row| (*row).clone()),
+    );
+    result.extend(
+        ordered
+            .iter()
+            .filter(|row| stalled(row) && !deferred.contains_key(s(&row["id"])))
+            .cloned(),
+    );
+    result.extend(
+        rows.iter()
+            .filter(|row| {
+                row.get("history_task").is_some() && !deferred.contains_key(s(&row["id"]))
+            })
+            .cloned(),
+    );
+    result
+}
+/// Compose this slice in advance order; active execution/recovery/admission are
+/// separate policies. Stop-dependent paths return to their saved original keys.
+pub fn advance(
+    r: &mut Replay<'_>,
+    agents: &mut impl Agents,
+    artifacts: &mut impl Artifacts,
+    p: &mut impl DeliveryPorts,
+    runtime: &mut impl Runtime,
+    options: &Options,
+) -> StageResult<()> {
+    require(
+        options.result_seconds.is_finite()
+            && options.unit_seconds.is_finite()
+            && options.unit_seconds > 0.
+            && options.artifact_workers > 0,
+        "Invalid result unit budget seconds",
+    )?;
+    let started = options.stage_started.unwrap_or(runtime.now());
+    let deferred: BTreeMap<_, _> = p
+        .previous("advance")
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| (k, i))
+        .collect();
+    let selected: Vec<_> = r
+        .rows("tasks")
+        .iter()
+        .filter(|row| {
+            options
+                .task_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(s(&row["id"])))
+        })
+        .cloned()
+        .collect();
+    let mut rows = selected;
+    // These requests refer to executions already present in the supplied saved
+    // snapshot. Mint their capabilities before other task transitions, retaining
+    // that acknowledged original snapshot rather than adding a new Python save.
+    let mut ignore_owners = self_contacts(r);
+    ignore_owners.extend(options.ignore_owners.iter().cloned());
+    let mut historical = BTreeMap::new();
+    for row in rows.clone() {
+        if active(&row["state"])
+            || options
+                .task_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(s(&row["id"])))
+        {
+            continue;
+        }
+        for (index, entry) in array(&row["data"]["execution_history"]).iter().enumerate() {
+            if !truth(&entry["agent_id"])
+                || entry["agent_id"] == row["data"]["agent_id"]
+                || truth(&entry["cleanup"]["deleted"])
+                || n(&entry["cleanup_errors"]) >= 3
+            {
+                continue;
+            }
+            let id = format!("{}-history-{index}", s(&row["id"]));
+            let intent = RetireIntent {
+                agent: s(&entry["agent_id"]).into(),
+                key: format!(
+                    "outreach-retire-history-{}-{index}",
+                    s(&row["request_hash"])
+                ),
+                owned_sandbox: None,
+                sweep_owned: false,
+                task_ids: BTreeSet::new(),
+                previous: entry.get("cleanup").cloned().unwrap_or(Value::Null),
+                now: r.clock_value.clone(),
+            };
+            historical.insert(id.clone(), Persisted::saved(intent, p, &r.tables)?);
+            rows.push(object([
+                ("id", string(id)),
+                ("history_task", row["id"].clone()),
+                ("history_index", index.into()),
+            ]));
+        }
+    }
+    let mut retired = 0;
+    let correspondence = crate::lanes::linked(r.rows("tasks"), r.environment)?;
+    let quota_lanes = crate::lanes::summary(r.rows("tasks"), r.environment)?
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut ordered_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            (row["state"] != "superseded"
+                || row["data"]["reason"] == crate::task_writes::PIN_MISMATCH)
+                && (active(&row["state"])
+                    || row["state"] == "queued"
+                    || row["state"] == "approved"
+                    || truth(&row["data"]["agent_id"])
+                    || truth(&row["data"]["operation_id"])
+                    || (row["state"] == "held" && crate::ingest::unstarted(row)))
+                || row.get("history_task").is_some()
+        })
+        .cloned()
+        .collect();
+    for row in &mut ordered_rows {
+        if row.get("history_task").is_none() {
+            row["queue_order"] = r.queue_order(row)?;
+        }
+    }
+    let mut rows = advance_order(
+        &ordered_rows,
+        &r.environment.config,
+        &r.state("sandbox_pool"),
+        &deferred,
+        &correspondence,
+        &quota_lanes,
+    );
+    let defer_collections = rows.iter().any(|row| row["state"] == "queued");
+    let mut collections = Vec::new();
+    let mut collecting = BTreeSet::new();
+    let mut window_started = started;
+    let mut index = 0;
+    while index < rows.len() {
+        let original = rows[index].clone();
+        index += 1;
+        if truth(&original["collection_barrier"]) {
+            if !collections.is_empty() {
+                window_started = runtime.now();
+                let retries: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row["state"] == "queued")
+                    .filter_map(|row| r.task(&row["id"]).ok())
+                    .filter(|row| row["state"] == "queued")
+                    .collect();
+                collections.extend(retries);
+                rows.splice(index..index, collections.drain(..));
+            }
+            continue;
+        }
+        let original = &original;
+
+        if options.task_ids.as_ref().is_some_and(|ids| {
+            !ids.contains(s(original.get("history_task").unwrap_or(&original["id"])))
+        }) {
+            continue;
+        }
+        let retired_before = retired;
+        runtime.begin_task(original, &r.tables);
+        let unit_outcome = (|| -> StageResult<()> {
+            if original.get("history_task").is_some() {
+                let key = s(&original["id"]);
+                if !p.allow("advance", key) || (runtime.tick() && runtime.now() >= runtime.limit())
+                {
+                    runtime.defer(key);
+                    return Ok(());
+                }
+                if retired >= 6 {
+                    runtime.defer(key);
+                    return Ok(());
+                }
+                if active(&r.task(&original["history_task"])?["state"]) {
+                    return Ok(());
+                }
+                if !runtime.history_slot() {
+                    runtime.defer(key);
+                    return Ok(());
+                }
+                retired += 1;
+                if let Some(permit) = historical.remove(key) {
+                    history_retire(r, agents, p, original, permit)?;
+                }
+                return Ok(());
+            }
+            if !p.allow("advance", s(&original["id"]))
+                || (runtime.tick() && runtime.now() >= runtime.limit())
+            {
+                runtime.defer(s(&original["id"]));
+                return Ok(());
+            }
+            let outcome = (|| -> StageResult<()> {
+                let mut row = r.task(&original["id"])?;
+                if row["state"] == "superseded"
+                    && row["data"]["reason"] != crate::task_writes::PIN_MISMATCH
+                {
+                    return Ok(());
+                }
+                if row["data"]["recovery"]["status"] == "lookup-pending"
+                    || (row["data"]["recovery"]["scope"] == "observation"
+                        && row["data"]["recovery"]["status"] == "needs-operator")
+                {
+                    return Ok(());
+                }
+                let recovery = &row["data"]["recovery"];
+                if recovery["status"] == "retry-scheduled"
+                    && (truth(&r.environment.config["paused"])
+                        || !truth(&r.environment.config["kinds"][s(&row["kind"])])
+                        || r.now < recovery["next_at"].as_f64().unwrap_or(0.))
+                {
+                    return Ok(());
+                }
+                if row["state"] == "running"
+                    && (runtime.now() - window_started >= options.result_seconds
+                        || !due(r, "result", &row, &row["data"]["response_id"])?)
+                {
+                    runtime.defer(s(&row["id"]));
+                    return Ok(());
+                }
+                if row["state"] == "running" {
+                    let agent = agents.agent(s(&row["data"]["agent_id"]))?;
+                    if agent["status"] == "failed" {
+                        return Ok(());
+                    }
+                }
+                if (row["state"] == "failed"
+                    && row["data"]["reason"] == "Original CMA response ended failed"
+                    && truth(&row["data"]["agent_id"])
+                    && truth(&row["data"]["response_id"])
+                    && !truth(&row["data"]["credit_checked"]))
+                    || (["reply", "research"].contains(&s(&row["kind"]))
+                        && row["data"]["mailbox_retry"]["status"] == "scheduled"
+                        && r.now
+                            < row["data"]["mailbox_retry"]["next_at"]
+                                .as_f64()
+                                .unwrap_or(0.))
+                {
+                    return Ok(());
+                }
+                if options.repair_results && malformed(&row) && !truth(&r.state("credit_block")) {
+                    if !p.allow("advance", s(&row["id"])) {
+                        return Ok(());
+                    }
+                    row = queue_repair(r, p, &row, &ignore_owners)?;
+                }
+                // Only repair commands are admitted here; ordinary admission is separate.
+                if ["admitting", "admission-unknown"].contains(&s(&row["state"]))
+                    && array(&row["data"]["repairs"])
+                        .last()
+                        .is_some_and(|command| !truth(&command["response_id"]))
+                {
+                    if !p.allow("advance", s(&row["id"])) {
+                        return Ok(());
+                    }
+                    if truth(&r.state("credit_block")) {
+                        return Ok(());
+                    }
+                    let agent = agents.agent(s(&row["data"]["agent_id"]))?;
+                    if agent["status"] == "failed" {
+                        return Ok(());
+                    }
+                    let d = &row["data"];
+                    let command = array(&d["repairs"]).last().expect("repair command");
+                    let intent = MessageIntent {
+                        agent: s(&d["agent_id"]).into(),
+                        prompt: command["prompt"].clone(),
+                        key: s(&command["command_key"]).into(),
+                    };
+                    let receipt = agents.message(Persisted::save(intent, p, &r.tables)?)?;
+                    let mut d = d.clone();
+                    let last = d["repairs"]
+                        .as_array_mut()
+                        .expect("repairs")
+                        .last_mut()
+                        .expect("repair");
+                    for (k, v) in receipt.as_object().into_iter().flatten() {
+                        last[k] = v.clone();
+                    }
+                    for (k, v) in receipt.as_object().into_iter().flatten() {
+                        d[k] = v.clone();
+                    }
+                    if d["recovery"]["scope"] == "observation"
+                        && d["recovery"]["status"] == "retry-scheduled"
+                    {
+                        d["recovery"]["status"] = string("recovered");
+                        remove(&mut d, &["last_error"]);
+                    }
+                    if d["recovery"]["status"] == "retry-scheduled" {
+                        d["recovery"]["status"] = string("retrying");
+                    }
+                    d["response_started_at"] = r.clock_value.clone();
+                    update(r, &mut row, "running", &d)?;
+                    p.save(&r.tables)?;
+                }
+                if row["state"] == "running" {
+                    if runtime.now() - window_started >= options.result_seconds {
+                        runtime.defer(s(&row["id"]));
+                        return Ok(());
+                    }
+                    if !p.allow("advance", s(&row["id"])) {
+                        return Ok(());
+                    }
+                    if !options.collect_results {
+                        return Ok(());
+                    }
+                    let defer_collection = defer_collections
+                        && !collecting.contains(s(&row["id"]))
+                        && !(deferred.contains_key(s(&row["id"]))
+                            && row["data"]["completed_response"]["response_id"]
+                                == row["data"]["response_id"]);
+                    match collect_task(
+                        r,
+                        agents,
+                        artifacts,
+                        p,
+                        runtime,
+                        &row,
+                        options,
+                        defer_collection,
+                    )? {
+                        CollectionOutcome::Complete => (),
+                        CollectionOutcome::DeferredCollection => {
+                            collections.push(r.task(&row["id"])?);
+                            collecting.insert(s(&row["id"]).to_owned());
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                    row = r.task(&row["id"])?;
+                }
+                if options.retire_tasks {
+                    retire(r, agents, p, &row, runtime)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = outcome {
+                if !ordinary(&e) {
+                    return Err(e);
+                }
+                settle_error(r, p, original, &e)?;
+            }
+            Ok(())
+        })();
+        if runtime.end_task(&mut r.tables, &unit_outcome) {
+            retired = retired_before;
+        }
+        unit_outcome?;
+    }
+    Ok(())
+}

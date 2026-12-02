@@ -1,0 +1,323 @@
+"""Python-first result collection, repair, retirement and acknowledgement cases.
+
+Refresh only this slice: python3.12 scenarios/test_collection.py --extract
+"""
+import base64
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import copy
+import hashlib
+import hmac
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import runner
+from collection import execute
+from extract import Capture
+from managed import control, location
+from managed.queue import canonical, digest
+from managed.tasks import Tasks
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = 'test_collection.CollectionTests.test_python_first_cases'
+
+
+def result(task='collection-task', **kw):
+    return dict(schema_version=1, task_id=task, outcome='completed', report='Checked synthetic result.', artifacts=[], packet=None, **kw)
+
+
+def artifact(name='evidence.txt', raw=b'synthetic evidence', agent=True):
+    return dict(release_tag='outreach-task-collection-task', name=name, role='evidence', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(), **({'agent_path':'deliverables/'+name} if agent else {}))
+
+
+def base(name, operation='collect', state='running', data=None):
+    request = dict(schema_version=1, id='collection-task', kind='research', owner='synthetic-owner', inputs={}, source_revision='a'*40, workflow_hash='e'*64)
+    with tempfile.TemporaryDirectory() as directory:
+        tasks=Tasks(Path(directory)/'state.sqlite3', clock=lambda:runner.NOW)
+        row=tasks.add(request)
+        tasks.update(row['id'], row['revision'], state, data if data is not None else dict(agent_id='agt_original', response_id='resp_original'))
+        for key in ('sandbox_pool','sandbox_pool_cleanup','sandbox_pool_errors'):tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(key,'[]'))
+        initial=runner.dump(tasks);tasks.close()
+    return dict(schema_version=1, id='collection-'+name, stage='collection', operation=operation, source_test=SOURCE,
+                task_id='collection-task', now=runner.NOW, workflow='e'*64, installation=location.example_config(),
+                config=dict(paused=False,kinds={'research':True},max_active=2,agent_template={}),
+                initial_rows=initial,initial_files={},adapter_attributes={'releases':{'repo':'fixture/repo'}},
+                constants={'managed.control.ARTIFACT_WORKERS':1},provider=dict(result=result(),retire={'agent_id':'agt_original','deleted':True,'stopped':True,'errors':[]}),script=[])
+
+
+def row(case):return case['initial_rows']['tasks']['rows'][0]
+
+
+def candidates():
+    yield base('completed-empty')
+    for refusals in (0,1,2):
+        c=base('read-capacity-'+str(refusals),'read')
+        c['artifact']=artifact();c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+        c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}]*refusals
+        yield c
+    c=base('final-message-only');c['provider']['output']=[{'type':'message','content':[{'type':'output_text','text':'old progress'}]},{'type':'tool','content':[]},{'type':'message','content':[{'type':'output_text','text':json.dumps(result())}]}];yield c
+    c=base('read-capacity-deferred','read');c['artifact']=artifact();c['read_remaining']=2;c['read_unit_remaining']=240;c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}];yield c
+    for name in ('corrected','repair-limit','lost-repair','replay-repair'):
+        c=base('advance-'+name,'advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',repair_attempts=1 if name=='repair-limit' else 0))
+        if name=='repair-limit':c['provider']['result']['unexpected']=True
+        if name=='lost-repair':c['provider']['admit_error']={'type':'TimeoutError','message':'Repair accepted; observation lost'}
+        if name=='replay-repair':
+            # The original saved repair command is resumed after restoration.
+            d=row(c)['data'];d['repairs']=[dict(command_key='original-repair-key',prompt='Exact saved correction prompt',source_response_id='resp_original',error='Exact original error',response_text=d['response_text'])]
+            d['repair_attempts']=1;row(c)['state']='admission-unknown'
+        yield c
+    for name, bad in [('extra-key',result(unexpected=True)),('missing-packet',{k:v for k,v in result().items() if k!='packet'}),('not-object',[]),('invalid-json','{'),('hold',dict(result(),outcome='hold'))]:
+        c=base(name);c['provider']['result']=bad;yield c
+    for name in ('new-artifact','preserved-artifact','verified-artifact','bad-readback','immutable-conflict','file-runtime-not-ready','hold-readback-failure','readback-timeout','two-artifacts'):
+        c=base(name);a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={a['name']:base64.b64encode(b'synthetic evidence').decode()}
+        if name=='two-artifacts':
+            b=artifact('second.txt',b'second');c['provider']['result']['artifacts'].append(b);c['provider']['files'][b['name']]=base64.b64encode(b'second').decode()
+        if name.startswith(('preserved','verified')):row(c)['data']['artifact_progress']={control.artifact_key(SimpleNamespace(repo='fixture/repo'),a):name.split('-')[0]}
+        if name in {'bad-readback','hold-readback-failure'}:c['provider']['corrupt']=True
+        if name=='hold-readback-failure':c['provider']['result']['outcome']='hold'
+        if name=='immutable-conflict':c['provider']['preserve_error']={'type':'ValueError','message':'Existing immutable task artifact differs'}
+        if name=='file-runtime-not-ready':c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_runtime_not_ready'}]
+        if name=='readback-timeout':c['provider']['read_error']={'type':'TimeoutError','message':'Synthetic read timeout'}
+        yield c
+    c=base('batch-preserves-successful-siblings');c['tick_seconds']=540;c['serial_schedule']=True;c['constants']['managed.control.ARTIFACT_WORKERS']=4
+    c['provider']['files']={};c['provider']['result']['artifacts']=[]
+    for index in range(4):
+        name=f'file{index}.txt';raw=f'synthetic {index}'.encode();c['provider']['result']['artifacts'].append(artifact(name,raw));c['provider']['files'][name]=base64.b64encode(raw).decode()
+    c['provider']['preserve_errors']={'file1.txt':{'type':'ValueError','message':'Synthetic sibling preservation failure'}}
+    yield c
+    for name in ('unit-expired','stage-expired','timeout-at-deadline','restored-completion','no-budget','rounding'):
+        c=base('budget-'+name,'advance' if name=='no-budget' else 'collect');c['tick_seconds']=0 if name=='no-budget' else 540
+        a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+        if name in {'unit-expired','stage-expired'}:c['provider']['artifact_elapsed']=240 if name=='unit-expired' else 540
+        if name=='timeout-at-deadline':c['provider']['read_elapsed']=240;c['provider']['read_error']={'type':'TimeoutError','message':'Synthetic expired read'}
+        if name=='rounding':c['provider']['artifact_elapsed']=0.0005;c['provider']['corrupt']=True
+        if name=='restored-completion':row(c)['data']['completed_response']={'response_id':'resp_original','text':json.dumps(c['provider']['result'])}
+        yield c
+    for name in ('expanded','invalid-json','invalid-packet','wrong-thread','existing-release'):
+        c=base('packet-'+name)
+        rr=row(c);rr['kind']='reply';rr['request']['kind']='reply';rr['request']['inputs']={'thread_id':'thread-1','latest_inbound_message_id':'<inbound-1>','user_decision_ever':True};rr['request_hash']=digest(rr['request']);c['config']['kinds']={'reply':True}
+        packet=json.loads((ROOT/'managed/tests/fixtures/letter.json').read_text());packet.update(kind='reply',thread_id='wrong' if name=='wrong-thread' else 'thread-1',latest_inbound_message_id='<inbound-1>',user_decision_ever=True)
+        if name=='invalid-packet':packet.pop('body')
+        raw=b'{invalid JSON' if name=='invalid-json' else canonical(packet).encode()
+        a=artifact('packet.json',raw,agent=name!='existing-release');a['role']='mail-packet'
+        c['provider']['result'].update(packet={'artifact':'packet.json'},artifacts=[a],routing={'mail':'auto','questions':[],'independent_submission':None})
+        c['provider']['files']={'packet.json':base64.b64encode(raw).decode()};yield c
+    for name in ('valid','unknown','missing','duplicate','cached-invalid','manifest-precedence'):
+        c=base('metadata-'+name);c['tick_seconds']=540;rr=row(c);rr['kind']='shortnote';rr['request']['kind']='shortnote';rr['request']['inputs']={'note_round':'draft'};rr['request_hash']=digest(rr['request']);c['config']['kinds']={'shortnote':True}
+        meta={'id':'alpha','revision':1,'problem_ids':['alpha'],'topic':'Question','title':'Synthetic theorem','creators':[{'name':'Example Author'}],'abstract':'Checked argument.','summary':'Checked result.','license':'cc-by-4.0','evidence_url':'https://example.invalid/proof'}
+        if name in {'unknown','cached-invalid'}:meta['unknown']=True
+        if name=='missing':meta.pop('title')
+        if name=='manifest-precedence':meta={'unused':True}
+        raw=canonical(meta).encode()
+        if name=='duplicate':raw=raw[:-1]+b',"revision":1}'
+        blobs=[('metadata.json',raw,'evidence'),('note.tex',b'Synthetic source','note-tex'),('note.pdf',b'%PDF-Synthetic','note-pdf')]
+        if name=='manifest-precedence':blobs.append(('handoff.json',b'{}','handoff'))
+        c['provider']['result']['artifacts']=[];c['provider']['files']={}
+        for filename,raw,role in blobs:
+            a=artifact(filename,raw,agent=name!='cached-invalid');a['role']=role;c['provider']['result']['artifacts'].append(a);c['provider']['files'][filename]=base64.b64encode(raw).decode()
+            if name=='cached-invalid':rr['data'].setdefault('artifact_progress',{})[control.artifact_key(SimpleNamespace(repo='fixture/repo'),a)]='verified'
+        yield c
+    for name, changes in [('ordinary',{}),('paused',{'paused':True}),('disabled',{'kinds':{}}),('capacity',{'max_active':0})]:
+        c=base('repair-'+name,'repair','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis'))
+        c['config'].update(changes);yield c
+    for name, changes in [('second',{'repair_attempts':1,'repair_error':'Exact prior diagnosis'}),('exhausted',{'repair_attempts':2}),('deleted',{'cleanup':{'deleted':True}}),('missing-agent',{'agent_id':None}),('missing-response',{'response_id':None})]:
+        c=base('repair-'+name,'repair','held',dict(dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis'),**changes));yield c
+    for attempts in (0,1,2):
+        c=base('retire-refusal-'+str(attempts),'retire','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'cleanup_attempts':attempts}))
+        c['provider']['retire']={'agent_id':'agt_original','deleted':False,'stopped':False,'errors':[{'action':'stop','status':409}]};yield c
+    variants={
+        'original':{},'owned':{'owned_sandbox_id':'sbx_legacy'},'pooled':{'owned_sandbox_id':'sbx_legacy','pool_sandbox_id':'sbx_pool'},
+        'ack':{'execution_restart':'retry-1','cleanup':{'operator_check_acknowledged':'f'*64,'cleanup_attempts':1}},
+        'operator-hold':{'cleanup':{'operator_check':{'reason':'verify'}}},'refusal-limit':{'cleanup':{'cleanup_attempts':3}},
+        'accepted-delete':{'cleanup':{'delete_outcome':'accepted','cleanup_attempts':3,'operator_check':{'reason':'observe'}}},
+        'uncertain-stop':{'cleanup':{'stop_outcome':'uncertain','stop_key':'original-stop-key','status':'ready'}},
+        'deleted':{'cleanup':{'deleted':True}},'future':{'cleanup':{'next_at':runner.NOW+1}},
+        'repair-pending':{'response_id':'resp_original'},'repair-exhausted':{'response_id':'resp_original','repair_attempts':2,'reason':control.RESULT_REPAIR_REASON+'bad'},
+    }
+    for name,changes in variants.items():
+        d=dict(agent_id='agt_original',result=result());d.update(changes)
+        state='awaiting-review'
+        if name.startswith('repair-'):d.pop('result');state='held'
+        c=base('retire-'+name,'retire',state,d);yield c
+    for error in ('RuntimeError','TimeoutError','URLError'):
+        for prior in (0,2):
+            c=base('retire-'+error+'-'+str(prior),'retire','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'transport_retries':prior,'cleanup_attempts':prior}))
+            c['provider']['retire_error']={'type':error,'message':'Synthetic cleanup failure'};yield c
+    for status in (401,408,429,500,502,503,504,403):
+        c=base('retire-http-'+str(status),'retire','awaiting-review',dict(agent_id='agt_original',result=result()))
+        c['provider']['retire_error']={'type':'HTTPError','message':f'HTTP Error {status}: Synthetic refusal','status':status,'body':''};yield c
+    for name,cleanup in [('active',{}),('uncertain-stop',{'transport_retries':1,'transport_error_class':'network','transport_error':'TimeoutError: stop response lost','next_at':runner.NOW+60}),('accepted-stop',{'agent_id':'agt_original','errors':[]}),('stopped',{'stopped':True}),('stopping',{'status':'stopping'}),('error',{'agent_id':'agt_original','errors':['refused']})]:
+        c=base('slot-'+name,'slot','running' if name=='active' else 'awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_pool',cleanup=cleanup));c['entry']={'sandbox_id':'sbx_pool'}
+        if name=='uncertain-stop':
+            # Python raises before returning cleanup; Rust retains the lost stop's handle.
+            c['rust_cleanup']=dict(agent_id='agt_original',stopped=False,deleted=False,errors=[],cleanup_started_at=runner.NOW,status='ready',stop_outcome='uncertain',stop_key='original-stop',stop_transport_error={'action':'stop','status':None,'error':'null'})
+        yield c
+    for name,count,state in [('one',1,'superseded'),('bound',8,'superseded'),('errors',2,'held'),('deleted',1,'held'),('current',1,'held'),('active',1,'running')]:
+        history=[{'agent_id':'agt_history_'+str(i)} for i in range(count)]
+        if name=='errors':history[0]['cleanup_errors']=3
+        if name=='deleted':history[0]['cleanup']={'deleted':True}
+        d={'execution_history':history}
+        if name=='current':d['agent_id']=history[0]['agent_id'];d['cleanup']={'deleted':True}
+        if name=='active':d.update(agent_id='agt_original',response_id='resp_original')
+        c=base('history-'+name,'advance',state,d);c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])};yield c
+    for name in ('tiers','saved-deferrals','priority-queued','saved-completion','slow-observation','window-reset','window-expired','stage-limit','history-quota','pool-observe'):
+        c=base('order-'+name,'advance','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'stopped':True}))
+        c['tick_seconds']=30 if name=='stage-limit' else 540
+        original=row(c)
+        def add(task,state,data):
+            rr=copy.deepcopy(original);rr.update(id=task,owner=task,state=state,data=data)
+            rr['request'].update(id=task,owner=task);rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
+        add('queued','queued',{})
+        add('slot-holder','awaiting-review',dict(agent_id='agt_slot',result=result('slot-holder')))
+        add('running','running',dict(agent_id='agt_running',response_id='resp_running'))
+        add('history','superseded',dict(execution_history=[dict(agent_id='agt_history_'+str(i)) for i in range(8 if name=='history-quota' else 1)]))
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        if name in {'saved-deferrals','priority-queued','saved-completion'}:c['previous_units']={'advance':['history-history-0','collection-task','running']}
+        if name=='priority-queued':c['config']['sandbox_pool']={'max_sandboxes':1,'agents_per_sandbox':6,'prioritize_correspondence_notes':True,'groups':[{'name':'mail','kinds':['reply','research'],'max_sandboxes':1}]}
+        if name=='slow-observation':c['provider']['response_elapsed']=25
+        if name=='saved-completion':
+            c['initial_rows']['tasks']['rows'][-2]['data']['completed_response']={'response_id':'resp_running','text':json.dumps(result('running'))}
+        if name in {'window-reset','window-expired','stage-limit'}:
+            add('later','running',dict(agent_id='agt_later',response_id='resp_later',completed_response={'response_id':'resp_later','text':json.dumps(result('later'))}))
+
+            c['queued_elapsed']=130 if name=='window-reset' else 1
+            a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+            c['provider']['artifact_elapsed']=150 if name=='window-expired' else 40 if name=='stage-limit' else 131
+        if name in {'tiers','pool-observe'}:
+            add('unhealthy','awaiting-review',dict(agent_id='agt_unhealthy',result=result('unhealthy'),pool_sandbox_id='sbx_unhealthy'))
+            c['config']['sandbox_pool']={'max_sandboxes':2,'agents_per_sandbox':6}
+            for state in c['initial_rows']['pipeline_state']['rows']:
+                if state['key']=='sandbox_pool':state['payload']=[{'sandbox_id':'sbx_unhealthy','state':'credential_rotating','agents_placed':1,'idle_since':0}]
+            c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        yield c
+    c=base('history-reactivated','advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',execution_history=[{'agent_id':'agt_history_old'}]))
+    rr=copy.deepcopy(row(c));rr.update(id='other-history',state='superseded',owner='other',data={'execution_history':[{'agent_id':'agt_other_'+str(i)} for i in range(6)]});rr['request'].update(id='other-history',owner='other');rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
+    c['provider']['response_status']='in_progress';c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])};yield c
+    for checked in (False,True):
+        c=base('failed-credit-'+str(checked),'retire','failed',dict(agent_id='agt_original',response_id='resp_original',reason='Original CMA response ended failed',credit_checked=checked))
+        # Recovery itself is outside this slice; decline its read unit.
+        yield c
+    for kind in ('reply','firstcontact','research'):
+        c=base('mailbox-wait-'+kind,'advance','held',dict(agent_id='agt_original',result=result(),mailbox_retry={'status':'scheduled','next_at':runner.NOW+30}))
+        rr=row(c);rr['kind']=kind;rr['request']['kind']=kind;rr['request_hash']=digest(rr['request']);c['config']['kinds']={kind:True};yield c
+    for name in ('hold','incomplete','retire','retire-timeout','cross-stage','cross-unit'):
+        c=base('slow-'+name,'retire' if name.startswith('retire') else 'collect','awaiting-review' if name.startswith('retire') else 'running')
+        c['tick_seconds']=30 if name=='cross-stage' else 540
+        if name.startswith('retire'):row(c)['data']['result']=result();c['provider']['retire_elapsed']=25
+        elif name=='incomplete':c['provider'].update(response_status='in_progress',response_elapsed=25)
+        else:
+            a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+            c['provider']['artifact_elapsed']=25 if name=='hold' else 20
+            c['provider']['read_elapsed']=40 if name=='cross-stage' else 240 if name=='cross-unit' else 25
+            if name=='hold':c['provider']['result']['outcome']='hold';c['provider']['corrupt']=True
+        if name=='retire-timeout':c['provider']['retire_error']={'type':'TimeoutError','message':'Synthetic slow retirement'}
+        yield c
+    for name in ('valid','stale-digest','stale-revision','bad-signature','duplicate'):
+        check={'kind':'cma-agent-cleanup','reason':'verify original Agent'}
+        c=base('ack-'+name,'ack','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'operator_check':check,'cleanup_attempts':3,'transport_retries':3,'next_at':runner.NOW+60,'cleanup_started_at':1,'stop_key':'original-stop','stop_outcome':'uncertain'}))
+        c['envelope']=dict(schema_version=1,task_id=c['task_id'],reason='Operator checked original handle',check_digest=digest(check),row_revision=row(c)['revision'])
+        if name=='stale-digest':c['envelope']['check_digest']='0'*64
+        if name=='stale-revision':c['envelope']['row_revision']-=1
+        c['envelope']['signature']=hmac.new(b'secret',canonical(c['envelope']).encode(),hashlib.sha256).hexdigest()
+        if name=='bad-signature':c['envelope']['signature']='0'*64
+        if name=='duplicate':c['initial_rows']['control_events']['rows'].append({'id':digest(c['envelope']),'payload':c['envelope']})
+        yield c
+
+
+class Provider:
+    def __init__(self, case):self.clock=[0.0];self.case=copy.deepcopy(case);self.errors=list(case['provider'].get('artifact_errors',[]));self.repo='fixture/repo'
+    def request(self,path):return {'status':'ready'}
+    def response(self,response):
+        p=self.case['provider'];self.clock[0]=p.get('response_elapsed',self.clock[0]);v=copy.deepcopy(p['result']);
+        if response=='resp_running' and isinstance(v,dict):
+            v['task_id']='running'
+            for a in v['artifacts']:a['release_tag']='outreach-task-running'
+        text=v if isinstance(v,str) else json.dumps(v)
+        return {'status':p.get('response_status','completed'),'output':p.get('output',[{'type':'message','content':[{'type':'output_text','text':text}]}])}
+    def admit(self,agent,prompt,key):
+        if 'admit_error' in self.case['provider']:runner.raise_error(self.case['provider']['admit_error'])
+        return {'response_id':'resp_repaired'}
+    def artifact(self,agent,path,size,sha):
+        if self.errors:runner.raise_error(self.errors.pop(0))
+        self.clock[0]=self.case['provider'].get('artifact_elapsed',self.clock[0])
+        return base64.b64decode(self.case['provider']['files'][path.rsplit('/',1)[-1]])
+    def preserve_task(self,path,tag):
+        if path.name in self.case['provider'].get('preserve_errors',{}):runner.raise_error(self.case['provider']['preserve_errors'][path.name])
+        if 'preserve_error' in self.case['provider']:runner.raise_error(self.case['provider']['preserve_error'])
+    def run(self,*args):
+        p=self.case['provider'];self.clock[0]=p.get('read_elapsed',self.clock[0])
+        if 'read_error' in p:runner.raise_error(p['read_error'])
+        name=args[args.index('--pattern')+1];raw=base64.b64decode(p['files'][name]);raw=b'X'*len(raw) if p.get('corrupt') else raw
+        (Path(args[args.index('--dir')+1])/name).write_bytes(raw)
+    def retire(self,*args,**kw):
+        self.clock[0]=self.case['provider'].get('retire_elapsed',self.clock[0])
+        if 'retire_error' in self.case['provider']:runner.raise_error(self.case['provider']['retire_error'])
+        return copy.deepcopy(self.case['provider']['retire'])
+
+
+def capture(case):
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root=Path(directory);folder=root/'ledger';folder.mkdir();tasks=Tasks(folder/'state.sqlite3',clock=lambda:case['now']);stack.callback(tasks.close);runner.load(tasks,case['initial_rows'])
+        used=[];old=tasks.update
+        def update(*a,**kw):used.append([case['now'],case['now']]);return old(*a,**kw)
+        stack.enter_context(patch.object(tasks,'update',update))
+        p=Provider(case)
+        class TimedCapture(Capture):
+            def call(self,*a,**kw):
+                index=len(self.entries);before=p.clock[0]
+                try:return super().call(*a,**kw)
+                finally:
+                    if p.clock[0]!=before:self.entries[index]['clock_after']=p.clock[0]
+        cap=TimedCapture()
+        ledger=SimpleNamespace(tasks=tasks,clock=lambda:case['now'],folder=folder,releases=cap.proxy('releases',p),save=lambda *a,**kw:cap.call('ledger','save',lambda *a,**kw:None,a,kw))
+        for target,value in case.get('constants',{}).items():stack.enter_context(patch(target,value))
+        ledger._collection_clock=p.clock
+        stack.enter_context(patch.object(control,'workflow',return_value=case['workflow']))
+        stack.enter_context(patch.object(control.time,'sleep',lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})))
+        error=None;value=None
+        try:
+            with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):value=execute(case,ledger,root,cap.proxy('cma',p))
+        except BaseException as e:error=runner.error_value(e)
+        case.update(runtime=ledger._collection_runtime,tick_state=getattr(ledger,'_collection_tick_state',None),script=cap.entries,update_times=used,error=error,expected_result=runner.encode(value),expected_final_rows=runner.logical(runner.dump(tasks)),expected_final_files=runner.files(root),expected_writes=runner.writes(cap.entries))
+    runner.execute(case)
+    return case
+
+
+def extract():
+    mapping=json.loads((ROOT/'scenarios/test-map.json').read_text());ids=[]
+    for case in candidates():
+        capture(case);ids.append(case['id']);(ROOT/'scenarios/cases'/(case['id']+'.json')).write_text(json.dumps(case,ensure_ascii=False,separators=(',',':'))+'\n')
+    mapping[SOURCE]=ids;(ROOT/'scenarios/test-map.json').write_text(json.dumps(mapping,ensure_ascii=False,indent=2)+'\n')
+    print(json.dumps({'extracted':len(ids)}))
+
+
+class CollectionTests(unittest.TestCase):
+    def test_uncertain_stop_uses_python_transport_recovery_record(self):
+        case=next(c for c in candidates() if c['id']=='collection-slot-uncertain-stop')
+        expected=row(case)['data']['cleanup']
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            tasks=Tasks(Path(directory)/'state.sqlite3',clock=lambda:case['now'])
+            stack.callback(tasks.close)
+            runner.load(tasks,case['initial_rows'])
+            original=tasks.get(case['task_id']);original['data'].pop('cleanup')
+            ledger=SimpleNamespace(tasks=tasks,save=lambda:None)
+            self.assertTrue(control.recover_cleanup_transport_exception(ledger,original,TimeoutError('stop response lost'),case['config']))
+            self.assertEqual(tasks.get(case['task_id'])['data']['cleanup'],expected)
+        self.assertNotIn('agent_id',expected)
+        self.assertTrue(capture(case)['expected_result'])
+
+    def test_python_first_cases(self):
+        for case in candidates():
+            with self.subTest(case=case['id']):
+                stored=json.loads((ROOT/'scenarios/cases'/(case['id']+'.json')).read_text())
+                self.assertEqual(capture(case),stored)
+
+if __name__=='__main__':
+    if sys.argv[1:]==['--extract']:extract()
+    else:unittest.main()

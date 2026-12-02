@@ -135,6 +135,13 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
         || (truth(&c["agent_id"]) && !truth(&c["errors"]) && c["stop_outcome"] != "uncertain");
     references(d, entry) && (active(&row["state"]) || (truth(&d["agent_id"]) && !retiring))
 }
+pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
+    for e in entries.as_array_mut().into_iter().flatten() {
+        if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
+            e["idle_since"] = now.clone();
+        }
+    }
+}
 pub fn placements(rows: &[Value], entry: &Value) -> i64 {
     let mut count = 0;
     for row in rows {
@@ -560,11 +567,7 @@ impl SandboxPool {
         Ok(e)
     }
     fn observe_live(&mut self, r: &mut Replay<'_>, rows: &[Value]) -> StageResult<()> {
-        for e in self.runtime["entries"].as_array_mut().into_iter().flatten() {
-            if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
-                e["idle_since"] = r.clock_value.clone();
-            }
-        }
+        observe_entries(&mut self.runtime["entries"], rows, &r.clock_value);
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         Ok(())
     }

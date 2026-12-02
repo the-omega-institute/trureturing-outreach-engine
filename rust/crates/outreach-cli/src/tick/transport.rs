@@ -1,6 +1,6 @@
 //! All network paths cross this gate. Mutation bytes reach only the recorder.
 //! A blocked write returns an error, never a fabricated provider receipt.
-use super::{Clock, error};
+use super::{Clock, collection::TaskTables, error};
 use outreach_canon::{Value, sha256};
 use outreach_core::{array, mathesis_delivery::StageResult, object, s, string};
 use std::{
@@ -17,10 +17,23 @@ struct Record {
     actions: Vec<Value>,
     reads: Vec<Value>,
     tasks: Vec<String>,
-    checkpoint: Option<Value>,
-    first_effect: Option<Value>,
+    checkpoint: Option<Checkpoint>,
+    first_effect: Option<Checkpoint>,
     failures: Vec<Value>,
     operation: Option<String>,
+}
+#[derive(Clone)]
+pub(super) enum Checkpoint {
+    Stage(Value),
+    Task(TaskTables),
+}
+impl Checkpoint {
+    pub(super) fn restore(self, tables: &mut Value) {
+        match self {
+            Self::Stage(before) => *tables = before,
+            Self::Task(before) => before.restore(tables),
+        }
+    }
 }
 impl Recorder {
     pub fn operation(&self, key: Option<&str>) {
@@ -31,16 +44,28 @@ impl Recorder {
         r.stage = stage.into();
         r.task.clear();
         r.first_effect = None;
-        r.checkpoint = Some(tables.clone());
+        r.checkpoint = Some(Checkpoint::Stage(tables.clone()));
         r.tasks = array(&tables["tasks"]["rows"])
             .iter()
             .map(|r| s(&r["id"]).into())
             .collect();
     }
-    pub fn checkpoint(&self, tables: &Value) {
-        self.0.lock().expect("recorder").checkpoint = Some(tables.clone());
+    pub(super) fn begin_task(&self, id: &Value, tables: &Value) {
+        let mut r = self.0.lock().expect("recorder");
+        r.stage = "advance".into();
+        r.task = s(id).into();
+        r.first_effect = None;
+        r.checkpoint = Some(Checkpoint::Task(TaskTables::capture(id, tables)));
+        r.tasks = vec![s(id).into()];
     }
-    pub fn first_effect(&self) -> Option<Value> {
+    pub fn checkpoint(&self, tables: &Value) {
+        let mut r = self.0.lock().expect("recorder");
+        r.checkpoint = Some(match &r.checkpoint {
+            Some(Checkpoint::Task(before)) => Checkpoint::Task(before.refresh(tables)),
+            _ => Checkpoint::Stage(tables.clone()),
+        });
+    }
+    pub(super) fn first_effect(&self) -> Option<Checkpoint> {
         self.0.lock().expect("recorder").first_effect.clone()
     }
     pub fn failures(&self) -> Vec<Value> {
@@ -73,7 +98,15 @@ impl Recorder {
             "graph" => "deliveries",
             "mathesis" => "mathesis-deliveries",
             "cma" if method == "DELETE" || endpoint.ends_with("/stop") => "retirements",
+            "cma"
+                if key
+                    .or(r.operation.as_deref())
+                    .is_some_and(|k| k.starts_with("outreach-repair-")) =>
+            {
+                "repairs"
+            }
             "cma" => "admissions",
+            "github" if r.stage == "advance" => "collections",
             "github" if r.stage == "mathesis" => "publications",
             "github" if r.stage == "formalization-requests" || r.stage == "prior-work-issues" => {
                 "issues"
@@ -187,15 +220,21 @@ impl ReadTransport for Observations {
 }
 /// Live reads use the merged GitHub HTTP backend for byte exchange. The merged
 /// CMA/Graph/Mathesis adapters still construct/validate their own full requests.
-pub struct LiveReads(pub outreach_github::transport::Http<Clock>);
-impl ReadTransport for LiveReads {
+pub struct LiveReads<T = outreach_github::transport::Http<Clock>> {
+    pub http: T,
+    pub file_contents: bool,
+}
+impl<T: outreach_github::transport::Transport> ReadTransport for LiveReads<T> {
     fn get(&mut self, r: WireRequest) -> StageResult<WireResponse> {
-        use outreach_github::transport::{Request, Transport};
+        use outreach_github::transport::Request;
         if r.method != "GET" {
             return Err(error("ShadowWriteSuppressed"));
         }
+        if r.provider == "cma" && r.endpoint.contains("/files/content?") && !self.file_contents {
+            return Err(error("ShadowFileContentReadsDisabled"));
+        }
         let v = self
-            .0
+            .http
             .execute(&Request {
                 method: r.method,
                 url: r.endpoint,
@@ -404,6 +443,48 @@ mod tests {
                 body: vec![],
             })
         }
+    }
+    #[test]
+    fn live_file_content_reads_require_explicit_opt_in() {
+        struct Http(usize);
+        impl outreach_github::transport::Transport for Http {
+            fn execute(
+                &mut self,
+                _: &outreach_github::transport::Request,
+            ) -> Result<outreach_github::transport::Response, outreach_github::transport::Failure>
+            {
+                self.0 += 1;
+                Ok(outreach_github::transport::Response {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: vec![],
+                })
+            }
+        }
+        let mut live = LiveReads {
+            http: Http(0),
+            file_contents: false,
+        };
+        for opt_in in [false, true] {
+            live.file_contents = opt_in;
+            let result = live.get(WireRequest {
+                provider: "cma",
+                endpoint: "https://example.invalid/api/v1/agents/agt_a/files/content?path=file"
+                    .into(),
+                method: "GET".into(),
+                key: None,
+                headers: BTreeMap::new(),
+                body: vec![],
+                timeout: None,
+                limit: None,
+                redirects: false,
+            });
+            assert_eq!(result.is_ok(), opt_in);
+            if let Err(e) = result {
+                assert_eq!(e.summary["type"], "ShadowFileContentReadsDisabled");
+            }
+        }
+        assert_eq!(live.http.0, 1);
     }
     #[test]
     fn transport_cannot_send_any_mutation_and_records_exact_bytes() {

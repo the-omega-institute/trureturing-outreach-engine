@@ -396,7 +396,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Agents for Cma<T, C, P> {
         ))?)
     }
     fn artifacts(&mut self, agent: &str, artifacts: &[cma::Artifact]) -> StageResult<Vec<Vec<u8>>> {
-        Ok(self.read_artifacts(agent, artifacts)?)
+        Ok(self.read_artifacts_for_collection(agent, artifacts)?)
     }
 }
 pub(crate) fn id(id: &str) -> Result<&str> {

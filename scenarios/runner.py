@@ -82,7 +82,7 @@ def raise_error(value):
 
 
 def writes(script):
-    methods = {'upload_task_batch', 'retire_sandbox', 'save_draft', 'submit', 'submit_tracked', 'discard_draft', 'delete_draft', 'move_draft_to_deleted', 'create_draft', 'deliver', 'deliver_pre_reviewed', 'withdraw', 'upload', 'create', 'register_note', 'save_state', 'delete_asset', 'commit_tables'}
+    methods = {'preserve_task', 'retire', 'admit', 'upload_task_batch', 'retire_sandbox', 'save_draft', 'submit', 'submit_tracked', 'discard_draft', 'delete_draft', 'move_draft_to_deleted', 'create_draft', 'deliver', 'deliver_pre_reviewed', 'withdraw', 'upload', 'create', 'register_note', 'save_state', 'delete_asset', 'commit_tables'}
     return [{k: v for k, v in e.items() if k in {'adapter', 'method', 'args', 'kwargs'}}
             for e in script if e['method'] in methods or (e['adapter'] in {'cma','github'} and e['method'] == 'request' and len(e['args']) > 1 and e['args'][1] != 'GET')]
 
@@ -91,6 +91,7 @@ class Script:
     def __init__(self, entries, directory):
         self.entries, self.directory, self.index, self.calls = entries, directory, 0, []
         self.failure = False
+        self.clock = [0.0]
     def call(self, adapter, method, args, kwargs):
         def normalized(v):
             if isinstance(v, (set, frozenset)): return sorted(v)
@@ -112,6 +113,7 @@ class Script:
                 entry = self.entries[self.index]
                 self.call('boundary', 'send_call', tuple(entry['args']), {})
                 args[2](entry['args'][0])
+        if 'clock_after' in expected:self.clock[0]=expected['clock_after']
         if 'error' in expected: raise_error(expected['error'])
         value = decode(expected.get('result'), self.directory)
         if method=='upload_task_batch':
@@ -156,7 +158,7 @@ def execute(case, *, capture=False):
             Queue(tasks.path, {'reply': 'e'*64}).close()
         stack.callback(tasks.close); load(tasks, case['initial_rows'])
         used_times = []
-        if case['stage'] in {'pool', 'delivery', 'intake','inbound','formalization','prior-work'}:
+        if case['stage'] in {'pool', 'delivery', 'intake','inbound','formalization','prior-work','collection'}:
             times = iter(case.get('update_times', [])); original_update = tasks.update
             def update(*a, **kw):
                 pair = next(times); used_times.append(pair); clock = tasks.clock; points = iter(pair); tasks.clock = lambda: next(points)
@@ -165,6 +167,7 @@ def execute(case, *, capture=False):
             stack.enter_context(patch.object(tasks, 'update', update))
         script = Script(case['script'], root)
         ledger = SimpleNamespace(folder=folder, clock=lambda: case['now'], tasks=tasks, releases=script.adapter('releases', case['adapter_attributes'].get('releases')), save=lambda *a, **kw: script.call('ledger', 'save', a, kw))
+        ledger._collection_clock = script.clock
         if 'saved_input' in case: ledger._recording_saved_input = case['saved_input']
         if '_recording_baseline' in case: ledger._recording_baseline = case['_recording_baseline']
         for target, value in case.get('constants', {}).items(): stack.enter_context(patch(target, value))
@@ -248,11 +251,20 @@ def execute(case, *, capture=False):
                     assert (entry['lane'], entry['key']) == (lane, key)
                     return entry['allowed']
             ledger.tick = Budget()
+        if case['stage'] == 'collection':
+            stack.enter_context(patch('managed.control.time.sleep', lambda delay: script.call('runtime', 'sleep', (delay,), {})))
         error = None
         result = None
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                if case['stage'] == 'admission':
+                if case['stage'] == 'collection':
+                    from collection import execute as collect
+                    result = collect(case, ledger, root, script.adapter('cma', case['adapter_attributes'].get('cma')))
+                    if not capture:
+                        assert encode(result) == case['expected_result']
+                        assert ledger._collection_runtime == case['runtime'], f"{case['id']}: runtime differs"
+                        assert getattr(ledger,'_collection_tick_state',None) == case['tick_state'], f"{case['id']}: tick state differs"
+                elif case['stage'] == 'admission':
                     from admission import execute as admit
                     result = admit(case, ledger, root)
                     if not capture: assert encode(result) == case['expected_result']

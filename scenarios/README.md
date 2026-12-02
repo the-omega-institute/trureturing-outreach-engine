@@ -22,7 +22,7 @@ logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 
-There are **2,516 scenarios**, including 134 pure mail presentation cases in
+There are **2,746 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
@@ -344,3 +344,35 @@ older adapter observations without requiring an exhaustive hierarchy table.
 New error observations in every stage record their Python bases. Recording tests
 check all nine stages with hooks enabled and unset, and replay the four legacy
 cases with newly recorded ancestry plus the round-three BaseException-only case.
+
+
+`test_collection.py` adds 119 Python-first cases for completed CMA results,
+artifact preservation/readback, packet expansion, metadata admission, repair
+requests, retirement, signed acknowledgements and historical cleanup. Refresh
+only this slice with `python3.12 scenarios/test_collection.py --extract`.
+The runner invokes the unchanged Python functions; unit admission isolates the
+selected coordinator branches. Timed cases preserve separate task and monotonic
+clocks, including unit expiry without slow-call backoff. A failed batch retains
+its successful siblings before its first error is surfaced.
+
+Four `read` cases also run through the merged Rust CMA adapter using a synthetic
+transport and recorded sleeps, checking zero, one and two `file_capacity`
+refusals, plus a retry deferred by its remaining budget. They share the same scripts and byte results with Python's
+`read_agent_artifact`; `rust/scenarios.py` combines those counts with the pure
+core runner. The other 115 cases compare full logical tables, ordered service
+calls, writes, exact errors and update clocks. All 119 fixtures are synthetic.
+Historical cases include a verified `saved_input` receipt, binding their original
+handles to the supplied starting snapshot without inventing a forced Python save.
+
+The collection review adds 22 cases for retirement skips, artifact I/O deadlines,
+slow-call backoff, pool observation, global work tiers, saved deferrals, collection
+window restart and expiry, stage exhaustion and historical quota retention when
+a parent becomes active. Collection and retirement cases now run through
+`control.advance` and Rust `collection::advance` with matching unit admission.
+Runtime observations compare actual deferrals, per-artifact I/O deadlines and
+consumed history slots, alongside pending/resume/exhaustion state. The
+`slot-uncertain-stop` input includes `agent_id`, empty errors and
+`stop_outcome: "uncertain"`, exercising the live-reference branch directly.
+Health/idle and recovery use their independent scenario slices; collection
+fixtures retain the supplied pool entries so retirement's `observe_live` is
+checked at its own boundary.

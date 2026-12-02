@@ -138,10 +138,10 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         tag: &str,
         files: &[SourceFile],
     ) -> StageResult<Vec<Asset>> {
-        if tag == "outreach-control" || !tag.starts_with("outreach-input-") {
+        if !(tag.starts_with("outreach-input-") || tag.starts_with("outreach-task-")) {
             return Err(error(
                 "ValueError",
-                "Expected an attachment-input task Release",
+                "Expected an attachment-input or deliverable task Release",
             ));
         }
         validate_files(files)?;

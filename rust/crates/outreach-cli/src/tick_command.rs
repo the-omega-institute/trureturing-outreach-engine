@@ -14,7 +14,7 @@ use std::{
     process::Command,
 };
 
-pub const HELP: &str = "Usage: outreach tick --shadow --snapshot PATH --root PRIVATE_DATA --now UNIX_SECONDS [--observations GETS.json | --live-reads] [--output NEW_PRIVATE_JSON]\n       outreach tick compare --report SHADOW.json --next-snapshot PATH [--output NEW_PRIVATE_JSON]\n  --seconds N              Tick budget (default OUTREACH_TICK_BUDGET_SECONDS or 540)\n  --engine-root PATH       Public source tree (default checkout discovery)\n  --revision COMMIT        Source pin (default current engine HEAD)\n  --policy-revision COMMIT Private policy pin\n  --key-file PATH          Explicit reviewer key for publication/Mathesis\n  --generation N           Snapshot pointer generation (default 0)\n  --observations PATH      Exact GET observations; missing reads fail closed\n  --live-reads             Permit authenticated GET only; no provider mutation\n  No non-shadow tick, workflow switch or production writer is enabled.\n";
+pub const HELP: &str = "Usage: outreach tick --shadow --snapshot PATH --root PRIVATE_DATA --now UNIX_SECONDS [--observations GETS.json | --live-reads] [--output NEW_PRIVATE_JSON]\n       outreach tick compare --report SHADOW.json --next-snapshot PATH [--output NEW_PRIVATE_JSON]\n  --seconds N              Tick budget (default OUTREACH_TICK_BUDGET_SECONDS or 540)\n  --engine-root PATH       Public source tree (default checkout discovery)\n  --revision COMMIT        Source pin (default current engine HEAD)\n  --policy-revision COMMIT Private policy pin\n  --key-file PATH          Explicit reviewer key for publication/Mathesis\n  --result-seconds N      Result collection window (default 120)\n  --result-unit-seconds N Per-result collection budget (default 240)\n  --generation N           Snapshot pointer generation (default 0)\n  --observations PATH      Exact GET observations; missing reads fail closed\n  --live-reads             Permit authenticated GET only; Agent file content remains disabled\n  --live-file-content-reads Permit Agent workspace content reads; never run during a production coordinator tick\n  No non-shadow tick, workflow switch or production writer is enabled.\n";
 fn required(args: &mut Vec<String>, name: &str) -> Result<String> {
     take(args, name)?.ok_or_else(|| Error::Argument(format!("Missing {name}")))
 }
@@ -141,6 +141,21 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         "OUTREACH_POOL_IDLE_PAUSE_SECONDS",
         "600",
     )?;
+    let result_seconds = number(
+        &mut args,
+        "--result-seconds",
+        "OUTREACH_RESULT_BUDGET_SECONDS",
+        "120",
+    )?;
+    let result_unit_seconds = number(
+        &mut args,
+        "--result-unit-seconds",
+        "OUTREACH_RESULT_UNIT_BUDGET_SECONDS",
+        "240",
+    )?;
+    if result_unit_seconds <= 0. {
+        return Err("Invalid result unit budget seconds".into());
+    }
     let mut caps = BTreeMap::new();
     for (stage, name) in [
         ("advance", "ADVANCE"),
@@ -159,6 +174,10 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         }
     }
     let live_reads = flag(&mut args, "--live-reads")?;
+    let file_contents = flag(&mut args, "--live-file-content-reads")?;
+    if file_contents && !live_reads {
+        return Err("--live-file-content-reads requires --live-reads".into());
+    }
     let observations = take(&mut args, "--observations")?;
     if live_reads && observations.is_some() {
         return Err("Choose --observations or --live-reads".into());
@@ -242,6 +261,8 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         seconds,
         grace,
         pool_idle_seconds,
+        result_seconds,
+        result_unit_seconds,
         caps,
         live_reads,
         generation,
@@ -261,10 +282,11 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     // Scratch exists only for live HTTP read bytes and is removed on drop.
     let scratch = Scratch::new()?;
     let reader = if live_reads {
-        Reads::Live(LiveReads(
-            outreach_github::transport::Http::new(&scratch.0, tick::Clock::new(now, false))
+        Reads::Live(LiveReads {
+            http: outreach_github::transport::Http::new(&scratch.0, tick::Clock::new(now, false))
                 .map_err(|_| "Cannot initialize live read transport")?,
-        ))
+            file_contents,
+        })
     } else {
         Reads::Offline(Observations(
             observations

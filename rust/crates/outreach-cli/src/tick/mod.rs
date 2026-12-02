@@ -2,6 +2,7 @@
 //! A shadow checkpoint acknowledges only an owned memory model; every provider
 //! mutation crosses a recorder that refuses to send or invent a receipt.
 pub mod budget;
+mod collection;
 pub mod compare;
 mod mail;
 pub mod transport;
@@ -34,6 +35,8 @@ pub struct Clock {
     started: Instant,
     wall: f64,
     frozen: bool,
+    artifact_deadline: Arc<Mutex<Option<f64>>>,
+    artifact_start_deadline: Arc<Mutex<Option<f64>>>,
 }
 impl Clock {
     #[allow(clippy::disallowed_methods)]
@@ -42,6 +45,8 @@ impl Clock {
             started: Instant::now(),
             wall,
             frozen,
+            artifact_deadline: Arc::new(Mutex::new(None)),
+            artifact_start_deadline: Arc::new(Mutex::new(None)),
         }
     }
     pub fn elapsed(&self) -> f64 {
@@ -62,7 +67,16 @@ impl outreach_github::transport::Monotonic for Clock {
 }
 impl outreach_github::Runtime for Clock {
     fn timeout(&mut self, default: Option<Duration>) -> StageResult<Option<Duration>> {
-        Ok(default)
+        if let Some(deadline) = *self.artifact_deadline.lock().expect("deadline") {
+            let left = deadline - self.elapsed();
+            if left <= 0. {
+                return Err(error("TimeoutError"));
+            }
+            let left = Duration::from_secs_f64(left);
+            Ok(Some(default.map_or(left, |v| v.min(left))))
+        } else {
+            Ok(default)
+        }
     }
     fn sleep(&mut self, duration: Duration) -> StageResult<()> {
         if !self.frozen {
@@ -89,7 +103,16 @@ impl outreach_mail::Runtime for Clock {
 }
 impl outreach_cma::transport::TimePort for Clock {
     fn remaining(&self) -> Option<Duration> {
-        None
+        self.artifact_deadline
+            .lock()
+            .expect("deadline")
+            .map(|deadline| Duration::from_secs_f64((deadline - self.elapsed()).max(0.)))
+    }
+    fn file_start_remaining(&self) -> Option<Duration> {
+        self.artifact_start_deadline
+            .lock()
+            .expect("deadline")
+            .map(|deadline| Duration::from_secs_f64((deadline - self.elapsed()).max(0.)))
     }
     fn sleep(&self, delay: Duration) {
         if !self.frozen {
@@ -158,7 +181,7 @@ fn releases<T: ReadTransport>(
     branch: &str,
 ) -> StageResult<Releases<T>> {
     outreach_github::Releases::new(
-        wire,
+        wire.clone(),
         Identity {
             live,
             key: "GH_TOKEN",
@@ -325,6 +348,8 @@ pub struct Options {
     pub seconds: f64,
     pub grace: f64,
     pub pool_idle_seconds: f64,
+    pub result_seconds: f64,
+    pub result_unit_seconds: f64,
     pub caps: BTreeMap<String, f64>,
     pub live_reads: bool,
     pub generation: i64,
@@ -623,7 +648,7 @@ pub fn run<T: ReadTransport + Send>(
         .map_err(|_| error("InvalidCmaSettings"))?;
     let mut cma = outreach_cma::Cma::new(
         cma_config,
-        wire,
+        wire.clone(),
         Identity {
             live: options.live_reads,
             key: "CMA_ACCESS_TOKEN",
@@ -631,6 +656,22 @@ pub fn run<T: ReadTransport + Send>(
         clock.clone(),
     )
     .map_err(|_| error("InvalidCmaSettings"))?;
+    let mut collected_files = collection::Files {
+        releases: make_release()?,
+        repo: options.repo.clone(),
+    };
+    let mut collection_time = collection::Time {
+        clock: clock.clone(),
+        budget: budget.clone(),
+        history_remaining: 6,
+        started: 0.,
+        last_save: None,
+        result_seconds: options.result_seconds,
+        unit_seconds: options.result_unit_seconds,
+        recorder: recorder.clone(),
+        gaps: vec![],
+        boundary: None,
+    };
     let mut contacts = env.tables["contacts"].clone();
     let mut store = Contacts {
         original: digest(&contacts)?,
@@ -744,7 +785,9 @@ pub fn run<T: ReadTransport + Send>(
                     }
                 }
                 "advance" => {
-                    gaps.push(gap("advance",replay.rows("tasks"),"Credit/execution recovery, admission gates, creation, result collection and task retirement coordinator policy are not ported; no intents are inferred"));
+                    collection_time.started = clock.elapsed();
+                    collection_time.last_save = Some(clock.elapsed());
+                    collection_time.history_remaining = 6;
                     let config = if truth(&env.config["sandbox_pool"]) {
                         env.config["sandbox_pool"].clone()
                     } else {
@@ -771,8 +814,57 @@ pub fn run<T: ReadTransport + Send>(
                         options.pool_idle_seconds,
                     )?;
                     let rows = replay.rows("tasks").to_vec();
-                    p.health(&mut replay, &mut cma, &mut ports, &rows)?;
-                    p.idle(&mut replay, &mut cma, &mut ports, &rows)?;
+                    let health = p.health(&mut replay, &mut cma, &mut ports, &rows);
+                    // Do not clear the pool's boundary when starting task-local
+                    // projections. Dependent work requires its read evidence.
+                    if recorder.first_effect().is_some() {
+                        return Ok(());
+                    }
+                    if recorder.failures().len() > missing_start {
+                        replay.tables = before.clone();
+                        gaps.push(gap("pool-health-reads", replay.rows("tasks"), "Pool health evidence is unavailable; dependent advance work is deferred"));
+                        return Ok(());
+                    }
+                    health?;
+                    collection::run(
+                        &mut replay,
+                        &mut cma,
+                        &mut collected_files,
+                        &mut ports,
+                        &mut collection_time,
+                        &recorder,
+                        &mut gaps,
+                    )?;
+                    let uncovered: Vec<_> = replay
+                        .rows("tasks")
+                        .iter()
+                        .filter(|r| {
+                            (outreach_core::collection::active(&r["state"])
+                                && !truth(&r["data"]["completed_response"])
+                                && !(["admitting", "admission-unknown"].contains(&s(&r["state"]))
+                                    && truth(&r["data"]["repairs"])))
+                                || r["state"] == "queued"
+                        })
+                        .cloned()
+                        .collect();
+                    if !uncovered.is_empty() {
+                        gaps.push(gap("execution-admission", &uncovered, "Credit/execution recovery, admission gates, prompt preparation and creation remain uncovered"));
+                    }
+                    let rows = replay.rows("tasks").to_vec();
+                    // Task retirement observed live references before stopping
+                    // them. Carry that runtime forward into the same pool's idle
+                    // pass so it cannot overwrite the refreshed idle clock.
+                    p.runtime["entries"] = state(&replay.tables, "sandbox_pool");
+                    let before_idle = replay.tables.clone();
+                    let idle_failures = recorder.failures().len();
+                    let idle = p.idle(&mut replay, &mut cma, &mut ports, &rows);
+                    if recorder.failures().len() > idle_failures {
+                        replay.tables = before_idle;
+                        gaps.push(gap("pool-idle-reads", replay.rows("tasks"), "Pool idle evidence is unavailable; prior task projections are retained"));
+                        recorder.begin_stage("advance", &replay.tables);
+                    } else {
+                        idle?;
+                    }
                 }
                 "delivery" => outreach_core::delivery::advance(
                     &mut replay,
@@ -860,10 +952,10 @@ pub fn run<T: ReadTransport + Send>(
         if let Some(tables) = stopped_at_effect {
             // Adapter errors caused by suppression are not production effects.
             // Carry only the intent checkpoint into later independent phases.
-            replay.tables = tables;
+            tables.restore(&mut replay.tables);
             gaps.push(gap(&name,replay.rows("tasks"),"Dependent path truncated at suppressed write; post-write receipts and transitions were not simulated"));
         }
-        if recorder.failures().len() > missing_start {
+        if recorder.failures().len() > missing_start && name != "advance" {
             replay.tables = before.clone();
             gaps.push(gap(&name,replay.rows("tasks"),"Missing/failed GET observation; no provider failure or downstream transition is inferred from unavailable shadow evidence"));
         }
@@ -880,7 +972,10 @@ pub fn run<T: ReadTransport + Send>(
         } else {
             "evaluated"
         };
-        if status != "evaluated" && status != "truncated-at-effect" && status != "unavailable-read"
+        if status != "evaluated"
+            && status != "truncated-at-effect"
+            && status != "unavailable-read"
+            && !(name == "advance" && status == "partial")
         {
             gaps.push(gap(&name, replay.rows("tasks"), status));
         }
@@ -970,6 +1065,9 @@ pub fn run<T: ReadTransport + Send>(
                     "GitHub upload completion requires exact asset-ID readback with uploaded state, name, size and SHA-256",
                 ),
                 string("GitHub inventories paginate completely and refuse duplicate IDs/names"),
+                string(
+                    "Merged CMA retirement observes accepted stop/delete on later invocations and retains uncertain keys/slots; Python may poll within the original call",
+                ),
                 string(
                     "Shadow stops at the first effect boundary on each dependent path; provider receipts and subsequent effects are unobserved",
                 ),

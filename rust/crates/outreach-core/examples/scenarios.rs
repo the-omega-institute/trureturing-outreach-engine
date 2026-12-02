@@ -42,6 +42,7 @@ fn file(source: &SourceFile) -> Value {
     object([("$file", string(&source.name)), ("base64", string(output))])
 }
 struct Script {
+    clock: f64,
     detailed_errors: bool,
     entries: Vec<Value>,
     index: usize,
@@ -116,6 +117,9 @@ impl Script {
             return Err(StageError {
                 summary: object([("type", string("ScriptMismatch"))]),
             });
+        }
+        if let Some(at) = entry["clock_after"].as_f64() {
+            self.clock = at;
         }
         if let Some(error) = entry.get("error") {
             if error.get("summary").is_some() {
@@ -504,6 +508,7 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
         .filter_map(Value::as_f64)
         .collect();
     let script = Rc::new(RefCell::new(Script {
+        clock: 0.,
         detailed_errors: [
             "pool",
             "delivery",
@@ -511,6 +516,7 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             "inbound",
             "formalization",
             "prior-work",
+            "collection",
         ]
         .contains(&s(&case["stage"])),
         entries: array(&case["script"]).to_vec(),
@@ -561,7 +567,17 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             .collect(),
     };
     let mut files = case["initial_files"].clone();
-    let outcome = if case["stage"] == "admission" {
+    let outcome = if case["stage"] == "collection" {
+        stages::collection::run(&mut replay, case, script.clone(), &mut ports).and_then(|value| {
+            if value == case["expected_result"] {
+                Ok(())
+            } else {
+                Err(StageError {
+                    summary: object([("type", string("AssertionError"))]),
+                })
+            }
+        })
+    } else if case["stage"] == "admission" {
         admission::run(&mut replay, case).and_then(|actual| {
             if actual != case["expected_result"] {
                 return Err(StageError {
@@ -835,7 +851,9 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
                     "inbound",
                     "formalization",
                     "prior-work",
+                    "collection",
                     "admission",
+                    "collection",
                 ]
                 .contains(&s(&case["stage"]))
                     || e.summary.get("message").unwrap_or(&e.summary["reason"])
@@ -867,6 +885,9 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
         "delete_asset",
         "commit_tables",
         "retire_sandbox",
+        "retire",
+        "admit",
+        "preserve_task",
         "save_draft",
         "submit",
         "submit_tracked",
@@ -1028,7 +1049,9 @@ fn main() -> Result<()> {
             "inbound",
             "formalization",
             "prior-work",
+            "collection",
             "admission",
+            "collection",
         ]
         .contains(&s(&case["stage"]))
         {

@@ -1,3 +1,4 @@
+pub mod collection;
 pub mod intake_issues;
 pub mod mail;
 pub mod pool;

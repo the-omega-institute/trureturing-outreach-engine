@@ -19,6 +19,20 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
     /// Resolve the actual Agent worktree once. Reads are sequential by default;
     /// all workers share an abort and every file verifies its exact receipt.
     pub fn read_artifacts(&self, agent: &str, artifacts: &[Artifact]) -> Result<Vec<Vec<u8>>> {
+        self.read_artifacts_for_collection(agent, artifacts)
+            .map_err(|mut e| {
+                // Retain the existing standalone file API's error classification.
+                if e.kind == ProblemKind::FileDeferred {
+                    e.kind = ProblemKind::FileCapacity;
+                }
+                e
+            })
+    }
+    pub(crate) fn read_artifacts_for_collection(
+        &self,
+        agent: &str,
+        artifacts: &[Artifact],
+    ) -> Result<Vec<Vec<u8>>> {
         id(agent)?;
         if artifacts.len() > 100 {
             return Err(Error::invalid("Too many task artifacts"));
@@ -111,10 +125,17 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 Ok(v) => break v,
                 Err(e) if e.kind == ProblemKind::FileCapacity && attempt < 2 => {
                     let delay = Duration::from_secs([3, 10][attempt]);
-                    if abort.load(Ordering::SeqCst)
-                        || self.time.remaining().is_some_and(|left| left <= delay)
-                    {
+                    if abort.load(Ordering::SeqCst) {
                         return Err(e);
+                    }
+                    if self
+                        .time
+                        .file_start_remaining()
+                        .is_some_and(|left| left <= delay)
+                    {
+                        let mut deferred = e;
+                        deferred.kind = ProblemKind::FileDeferred;
+                        return Err(deferred);
                     }
                     self.time.sleep(delay);
                     if abort.load(Ordering::SeqCst) {

@@ -873,8 +873,9 @@ The schema is the existing seven task tables, plus the existing eight queue
 tables when the supplied model includes `items`. No fence columns/tables are
 inserted into the ledger. Event compaction retains its absent / `vacuum` / `done`
 phases and runs VACUUM only during that resumable migration. AUTOINCREMENT
-sequence rows are restored exactly, including older snapshots whose recorded
-sequence trails their explicit event sequence. JSON enters through canon and
+sequence rows retain their high-water marks: an apply that lowers or omits an
+existing sequence, including a mark advanced by event insertion, rolls back.
+Opening an older snapshot preserves its recorded sequence. JSON enters through canon and
 uses Python canonical bytes; opaque empty queue readbacks and historical raw
 review markers retain their SQLite text. SQLite integer cells outside signed
 64-bit range are refused, while arbitrary precision JSON integers stay lossless.
@@ -886,7 +887,8 @@ and the last two prior run finals in `run_history`. Only a checked pointer and
 asset readback advance the acknowledged generation/digest. A failed save leaves
 the prior sealed receipt intact. An uncertain pointer edit retains its original
 candidate and reconciles it before another generation is attempted. Postcommit
-pruning is nonfatal and exposed as `prune_failed` for coordinator diagnostics;
+pruning is nonfatal and exposed as a sticky `prune_failed` observation for
+coordinator diagnostics, so a later successful prune cannot erase a failure;
 the immutable save port cannot mutate core's supplied tables to append Python's
 `pipeline_state.connector_errors` row. The later coordinator composition must
 consume that observation through its normal diagnostic-state update.
@@ -911,7 +913,10 @@ same private release creation arguments; restore, upload and pointer replacement
 use the existing endpoints/CLI arguments. Only release download/view commands
 retry HTTP 5xx at 2 and 5 seconds; API calls, uploads and edits do not retry those
 errors. An explicit `file_count limited` rejection runs the same ordered cleanup
-chain and permits one upload retry. Retention preserves the current pointer and
+chain and permits one upload retry. Before editing the pointer, the adapter
+checks both the expected pointer and the candidate's server-side `sha256:` asset
+digest in the same Release response. Unreconciled candidates remain protected
+through later capacity cleanup. Retention preserves the current pointer and
 two prior run finals, workflow-scoped log windows, and input receipts shared with
 the oldest retained verified snapshot. There is no new snapshot size cap.
 
@@ -924,6 +929,10 @@ the expected generation/digest immediately before the single pointer edit under
 that external serialization, then independently reads the pointer and snapshot.
 It must never be instantiated by an independent writer outside that group.
 The local store additionally performs compare+replace under its own OS lock.
+`check_live_workflows.py` invokes the existing native YAML checker to require
+that group and literal `cancel-in-progress: false` on every Rust writer job.
+The guard recognizes direct writer/coordinator commands; future script or action
+wrappers must declare `OUTREACH_RUST_WRITER: true` in their job or step environment.
 
 Parity source map (Python is unchanged):
 
@@ -943,7 +952,7 @@ Parity source map (Python is unchanged):
 | Optional deadline and capped backoff | `managed/tick.py:20-33` |
 
 `cargo test --locked --offline --release --workspace` includes exact SQLite-cell
-comparisons for synthetic Rust/Python add/update/repin/claim sequences, nine repin
+comparisons for synthetic Rust/Python add/update/repin/claim sequences, fifteen repin
 boundary cases, failed-transaction rollback, migration restart phases, alias
 locks, generation/digest fencing, uncertain commit reconciliation, failed asset
 readback and the actual sealed-port composition. It also creates Python ledgers
@@ -956,8 +965,32 @@ to compare core policy against Python; the writer test never uses expected final
 rows to drive a provider adapter. All network observations use synthetic fake
 transports. No production service or current private ledger is consulted.
 
-Still required for cutover: compose the remaining live ports, feed writer
-observations into coordinator state, preserve the existing concurrency group,
-exercise real provider receipts in the separately authorized acceptance run,
-switch the scheduled entry point, and verify recovery/rollback before retiring
-Python execution. Building or importing these libraries does not perform a tick.
+### Pre-cutover checklist
+
+These remain acceptance and implementation work for the later cutover; this
+slice does not enable a production writer. Building or importing these libraries
+does not perform a tick.
+
+- [ ] **Performance (review 3):** measure apply/save cost on
+  `rust/benchmark_ingest.py`'s 64 MB synthetic ledger; use `PRAGMA table_info` for
+  column metadata; cache the base digest by `(total_changes, data_version)`; and
+  confirm uploads using the server-side asset digest instead of full downloads.
+- [ ] **Cross-implementation acceptance (review 4):** run a pointer-chain round
+  trip from Python `Ledger.save` through Rust restore/save back to Python
+  restore; test a full save sequence across `Checkpoints` and `GitHubSnapshots`;
+  verify raw-byte parity of core edits and reply-draft supersession cell by cell.
+- [ ] **Historical foreign keys (review 7):** check only new foreign-key
+  violations, or pass a pre-cutover check on a copy of a production snapshot.
+- [ ] **Write ownership (review 9):** route all writes through `Checkpoints`.
+- [ ] **Diagnostics (review 11):** introduce a dedicated fence error type and
+  preserve Python `github_failure` diagnostic classifications; feed accumulated
+  writer observations into coordinator state.
+- [ ] **Input registry (review 12):** add an `INPUT_PREFIXES` parity test.
+- [ ] **Restore recovery (review 14):** support retrying restore in the same
+  directory after a failed attempt.
+- [ ] **Provider acceptance (review 15):** check read-after-write consistency
+  during the separately authorized acceptance run and verify actual receipts.
+  Optionally add a CAS fence token using the data repository git ref.
+- [ ] **Composition and rollout:** compose the remaining live ports, preserve
+  the existing single-writer concurrency group, switch the scheduled entry
+  point, and verify recovery/rollback before retiring Python execution.

@@ -309,6 +309,7 @@ fn generation_fence_debounce_restart_and_run_history() {
 struct Uncertain {
     inner: DirectoryStore,
     fail: bool,
+    prune_fail: bool,
 }
 impl SnapshotStore for Uncertain {
     fn pointer(&mut self) -> outreach_ledger::Result<Pointer> {
@@ -329,7 +330,12 @@ impl SnapshotStore for Uncertain {
         Ok(())
     }
     fn prune(&mut self, _: &Pointer) -> outreach_ledger::Result<()> {
-        Err("prune failed".into())
+        if self.prune_fail {
+            self.prune_fail = false;
+            Err("prune failed".into())
+        } else {
+            Ok(())
+        }
     }
 }
 #[test]
@@ -339,6 +345,7 @@ fn uncertain_commit_uses_original_generation_and_never_acknowledges_failed_save(
         Uncertain {
             inner: DirectoryStore::open(&temp.0.join("store")).unwrap(),
             fail: true,
+            prune_fail: true,
         },
         &temp.0.join("work"),
         "run".into(),
@@ -352,6 +359,16 @@ fn uncertain_commit_uses_original_generation_and_never_acknowledges_failed_save(
     assert_eq!(r.generation, 1);
     assert!(saver.prune_failed);
     assert_eq!(saver.pointer().generation(), 1);
+    let mut changed = tables.clone();
+    changed["pipeline_state"]["rows"] = Value::Array(vec![object([
+        ("key", "synthetic".into()),
+        ("payload", "changed".into()),
+    ])]);
+    assert_eq!(saver.force(&changed, 3.0).unwrap().generation, 2);
+    assert!(
+        saver.prune_failed,
+        "a later successful prune must retain the earlier failure"
+    );
 }
 
 #[test]
@@ -364,10 +381,11 @@ from pathlib import Path
 from managed.tasks import Tasks,WORKFLOW_CHANGED,WORKFLOW_PIN_MISMATCH
 from managed.queue import canonical
 root=Path(sys.argv[1])
-for i in range(9):
+for i in range(15):
     p=Tasks(root/f'input-{i}.sqlite3',clock=lambda:1.25)
     r={'schema_version':1,'id':'task','kind':'reply','owner':'contact','source_revision':'a'*40,'workflow_hash':'b'*64,'inputs':{}}
     p.add(r)
+    task_id='task'
     if i==1:p.update('task',1,'held',{'reason':WORKFLOW_CHANGED,'execution_history':[{'original':'handle'}]})
     if i==2:p.update('task',1,'held',{'result':{'outcome':'hold','packet':None,'artifacts':[],'report':'Policy identity mismatch: synthetic'}})
     if i==3:p.update('task',1,'queued',{'credit_waiting':True,'credit_retries':2,'transport_retries':1,'capacity_retries':3,'ignore':'value'})
@@ -377,15 +395,35 @@ for i in range(9):
         p.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)',('result','identity','{}',0,'task'))
     if i==5:p.update('task',1,'held',{'reason':'other hold','unknown':'preserved'})
     if i==8:p.update('task',1,'running',{'operation_id':'original-operation'})
+    if i==9:
+        task_id='legacy-'+('x'*200)
+        r={**r,'id':task_id}
+        from managed.tasks import digest
+        p.db.execute('UPDATE tasks SET id=?,request=?,request_hash=? WHERE id=?',(task_id,canonical(r),digest(r),'task'))
+        p.db.execute('UPDATE task_events SET id=? WHERE id=?',(task_id,'task'))
+    if 10<=i<=13:
+        whitespace=chr(0x1c+i-10)
+        p.update('task',1,'held',{'result':{'outcome':'hold','packet':None,'artifacts':[],
+            'report':whitespace+'Policy-identity-mismatch'+whitespace+': synthetic'}})
+    if i==14:
+        r['inputs']={'thread_id':'synthetic-thread','latest_inbound_message_id':'new',
+            'mailbox_observation':{'message_id':'new','at':'2026-12-02T02:00:00Z'},
+            'user_answers':[{'answer':'retained answer'}]}
+        from managed.tasks import digest
+        p.db.execute('UPDATE tasks SET request=?,request_hash=? WHERE id=?',(canonical(r),digest(r),'task'))
+        p.update('task',1,'held',{'reason':WORKFLOW_CHANGED,'thread_inputs':{
+            'latest_inbound_message_id':'old','mailbox_observation':{'message_id':'old','at':'2026-12-02T01:00:00Z'}}})
     p.snapshot(root/f'oracle-{i}.sqlite3');p.close()
     q=Tasks(root/f'oracle-{i}.sqlite3',clock=lambda:1.25)
-    reason=WORKFLOW_PIN_MISMATCH if i in (2,5) else WORKFLOW_CHANGED
-    expected=99 if i==6 else q.get('task')['revision']
+    reason=WORKFLOW_PIN_MISMATCH if i in (2,5,10,11,12,13) else WORKFLOW_CHANGED
+    expected=99 if i==6 else q.get(task_id)['revision']
     workflow='b'*64 if i==7 else 'c'*64
     policy='e'*40 if i==2 else None
-    try:q.repin('task',expected,workflow,'d'*40,reason,policy_revision=policy);error=None
+    try:q.repin(task_id,expected,workflow,'d'*40,reason,policy_revision=policy);error=None
     except ValueError as exc:error=str(exc)
-    (root/f'edit-{i}.json').write_text(canonical({'expected':expected,'workflow':workflow,'reason':reason,'policy':policy,'error':error}))
+    if i==14:assert error=='Stale task writer',error
+    if i in (9,10,11,12,13):assert error is None,error
+    (root/f'edit-{i}.json').write_text(canonical({'id':task_id,'expected':expected,'workflow':workflow,'reason':reason,'policy':policy,'error':error}))
     q.close()
 "#,
         &[&temp.0],
@@ -397,7 +435,7 @@ for i in range(9):
         workflow: &workflow,
     };
     let resource = |_: &Value| Ok(vec![]);
-    for i in 0..9 {
+    for i in 0..15 {
         let mut writer =
             Writer::open(&temp.0.join(format!("input-{i}.sqlite3")), event_summary).unwrap();
         let edit =
@@ -405,7 +443,7 @@ for i in range(9):
         let before = writer.tables().unwrap();
         let mut replay = Replay::new(before.clone(), 0, 1.25, &env, &resource);
         let result = replay.write_task(Edit::Repin {
-            id: "task",
+            id: edit["id"].as_str().unwrap(),
             expected: edit["expected"].as_i64().unwrap(),
             workflow: edit["workflow"].as_str().unwrap(),
             source: &"d".repeat(40),
@@ -417,6 +455,12 @@ for i in range(9):
             edit["error"].as_str().map(str::to_owned),
             "case {i}"
         );
+        if i == 14 {
+            assert_eq!(
+                replay.tables, before,
+                "supersession during add_task must roll back the repin"
+            );
+        }
         writer
             .apply(&digest(&before).unwrap(), &replay.tables)
             .unwrap();
@@ -426,7 +470,7 @@ for i in range(9):
 import sys,sqlite3
 from pathlib import Path
 root=Path(sys.argv[1])
-for i in range(9):
+for i in range(15):
     a=sqlite3.connect(root/f'input-{i}.sqlite3');b=sqlite3.connect(root/f'oracle-{i}.sqlite3')
     for name, in b.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
         assert list(a.execute(f'SELECT * FROM "{name}" ORDER BY rowid'))==list(b.execute(f'SELECT * FROM "{name}" ORDER BY rowid')),(i,name)
@@ -434,6 +478,69 @@ for i in range(9):
 "#,
         &[&temp.0],
     );
+}
+
+#[test]
+fn sequence_restore_rejects_lower_or_missing_high_water_marks_atomically() {
+    let temp = Temp::new();
+    let mut writer = Writer::open(&temp.0.join("sequence.sqlite3"), event_summary).unwrap();
+    edit(&mut writer, Edit::Add(&request("task")));
+    let initial = writer.tables().unwrap();
+    let mut raised = initial.clone();
+    raised["sqlite_sequence"]["rows"][0]["seq"] = 100.into();
+    writer.apply(&digest(&initial).unwrap(), &raised).unwrap();
+    let before = writer.tables().unwrap();
+    for mode in ["lower", "omit", "duplicate"] {
+        let mut invalid = before.clone();
+        invalid["tasks"]["rows"][0]["data"] = object([("reason", "must roll back".into())]);
+        if mode == "omit" {
+            invalid["sqlite_sequence"]["rows"] = Value::Array(vec![]);
+        } else {
+            invalid["sqlite_sequence"]["rows"][0]["seq"] = 99.into();
+            if mode == "duplicate" {
+                invalid["sqlite_sequence"]["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(before["sqlite_sequence"]["rows"][0].clone());
+            }
+        }
+        assert_eq!(
+            writer
+                .apply(&digest(&before).unwrap(), &invalid)
+                .unwrap_err()
+                .to_string(),
+            "Ledger sequence cannot decrease"
+        );
+        assert_eq!(writer.tables().unwrap(), before);
+    }
+    edit(
+        &mut writer,
+        Edit::Update {
+            id: "task",
+            expected: 1,
+            state: "held",
+            data: object([]),
+        },
+    );
+    let after = writer.tables().unwrap();
+    assert_eq!(after["task_events"]["rows"][1]["seq"], 101);
+    assert_eq!(after["sqlite_sequence"]["rows"][0]["seq"], 101);
+    // Explicit event insertion must not lower the new SQLite high-water mark.
+    let mut invalid = after.clone();
+    let mut event = invalid["task_events"]["rows"][1].clone();
+    event["seq"] = 200.into();
+    invalid["task_events"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(event);
+    assert_eq!(
+        writer
+            .apply(&digest(&after).unwrap(), &invalid)
+            .unwrap_err()
+            .to_string(),
+        "Ledger sequence cannot decrease"
+    );
+    assert_eq!(writer.tables().unwrap(), after);
 }
 
 #[test]
@@ -512,6 +619,7 @@ fn sealed_port_acknowledges_only_read_back_snapshots_and_retains_previous_on_fai
         Uncertain {
             inner: DirectoryStore::open(&store).unwrap(),
             fail: true,
+            prune_fail: true,
         },
         &temp.0.join("work"),
         "run".into(),

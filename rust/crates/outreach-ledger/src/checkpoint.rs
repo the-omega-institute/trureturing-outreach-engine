@@ -91,7 +91,8 @@ impl Pointer {
 /// This is an adapter-side transport boundary, not an alternate permit minter.
 /// Upload must be immutable/idempotent by name+SHA and verify provider readback.
 /// commit must atomically compare expected generation/digest before replacing
-/// the pointer. An unlocked read followed by a blind overwrite is invalid.
+/// the pointer, and verify that the candidate asset has its expected digest.
+/// An unlocked read followed by a blind overwrite is invalid.
 /// Writes are not retried here. An uncertain commit is reconciled by its exact
 /// original candidate on the next save, never by creating another generation.
 pub trait SnapshotStore {
@@ -298,7 +299,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         self.restored = Some((receipt.clone(), logical));
         self.last_saved_at = Some(clock());
         self.saved_version = Some(saved_version);
-        self.prune_failed = self.store.prune(&self.pointer).is_err();
+        self.prune_failed |= self.store.prune(&self.pointer).is_err();
         Ok(Some(receipt))
     }
     pub fn force(&mut self, tables: &Value, now: f64) -> Result<Receipt> {

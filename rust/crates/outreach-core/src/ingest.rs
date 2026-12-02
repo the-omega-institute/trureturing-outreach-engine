@@ -269,8 +269,10 @@ impl<'a> Replay<'a> {
         self.replace_row("tasks", index, c.row)
     }
     pub(crate) fn update(&mut self, row: &Value, state: &str, data: Value) -> Result<()> {
+        let current = self.task(&row["id"])?;
+        require(current["revision"] == row["revision"], "Stale task writer")?;
         let summary = event_summary(&data);
-        let mut row = row.clone();
+        let mut row = current;
         row["revision"] = increment(
             row["revision"]
                 .as_i64()
@@ -1544,4 +1546,46 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
         }
     }
     Ok(tables)
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    #[test]
+    fn an_old_row_cannot_overwrite_an_intervening_update() {
+        let workflow = |_: &str| Ok(Value::Null);
+        let environment = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &workflow,
+        };
+        let resource = |_: &Value| Ok(vec![]);
+        let mut replay = Replay::new(object([]), 0, 1.0, &environment, &resource);
+        replay.restore().unwrap();
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("synthetic")),
+            ("kind", string("reply")),
+            ("owner", string("contact")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            ("inputs", object([])),
+        ]);
+        replay.add_task(&request).unwrap();
+        let old = replay.task(&request["id"]).unwrap();
+        replay
+            .update(&old, "held", object([("reason", string("current"))]))
+            .unwrap();
+        let before = replay.tables.clone();
+        replay.stage_update_times.push_back((2.0, 3.0));
+        assert_eq!(
+            replay
+                .update(&old, "superseded", object([]))
+                .unwrap_err()
+                .to_string(),
+            "Stale task writer"
+        );
+        assert_eq!(replay.tables, before);
+        assert_eq!(replay.stage_update_times.front(), Some(&(2.0, 3.0)));
+    }
 }

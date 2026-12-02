@@ -356,7 +356,7 @@ fn apply_table(
     );
     if name == "sqlite_sequence" {
         // Inserting AUTOINCREMENT events can change this table before its turn.
-        // Restore the supplied sequence exactly, even when it trails max(seq).
+        // Never lower its high-water marks, including by omitting a sequence.
         let desired = rows
             .iter()
             .map(|row| {
@@ -375,6 +375,15 @@ fn apply_table(
         if desired == current {
             return Ok(());
         }
+        ensure(
+            current.iter().all(|old| {
+                desired.iter().any(|new| new[0] == old[0])
+                    && desired.iter().filter(|new| new[0] == old[0]).all(|new| {
+                        matches!((&new[1], &old[1]), (Sql::Integer(a), Sql::Integer(b)) if a >= b)
+                    })
+            }),
+            "Ledger sequence cannot decrease",
+        )?;
         db.execute("DELETE FROM sqlite_sequence", [])?;
         let insert = format!(
             "INSERT INTO sqlite_sequence ({}) VALUES ({})",

@@ -6,6 +6,7 @@ use outreach_ledger::{
     checkpoint::{Pointer, SnapshotStore},
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -171,6 +172,9 @@ pub struct GitHubSnapshots<T, C, B> {
     repo: String,
     tag: String,
     scratch: PathBuf,
+    // A failed edit may have taken effect. Keep its immutable asset until
+    // Checkpoints has reconciled the pointer and asset and calls prune.
+    pending_candidates: BTreeSet<String>,
     _fence: CoordinatorFence,
     _scratch_lock: File,
 }
@@ -211,6 +215,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
             repo,
             tag: "outreach-control".into(),
             scratch: scratch.into(),
+            pending_candidates: BTreeSet::new(),
             _fence: fence,
             _scratch_lock: lock,
         };
@@ -331,16 +336,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
 }
 impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshots<T, C, B> {
     fn pointer(&mut self) -> Result<Pointer> {
-        let release = self.release()?;
-        if release.is_null() {
-            return Ok(Pointer::empty());
-        }
-        Pointer::parse(parse(
-            release["body"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("{}"),
-        )?)
+        release_pointer(&self.release()?)
     }
     fn read(&mut self, name: &str) -> Result<Vec<u8>> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
@@ -397,7 +393,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
             // managed/control.py:287-304: stop after first cleanup that frees space.
             if self.prune_logs(true, None)? == 0
                 && self.prune_logs(false, Some(&self.incoming_log.clone()))? == 0
-                && self.prune_snapshots(name)? == 0
+                && self.prune_snapshots(&BTreeSet::from([name.to_owned()]))? == 0
                 && self.evict_oldest_log(name)? == 0
             {
                 self.prune_ingested()?;
@@ -408,7 +404,8 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
         result
     }
     fn commit(&mut self, expected: &Pointer, candidate: &Pointer) -> Result<()> {
-        if self.pointer()? != *expected {
+        let release = self.release()?;
+        if release_pointer(&release)? != *expected {
             return Err("Stale ledger generation/digest".into());
         }
         if candidate.generation()
@@ -419,8 +416,23 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
         {
             return Err("Invalid next generation".into());
         }
+        let name = candidate.value()["snapshot"]["name"]
+            .as_str()
+            .ok_or("Missing snapshot")?;
+        let expected_digest = format!(
+            "sha256:{}",
+            candidate.digest().ok_or("Missing snapshot digest")?
+        );
+        if !release["assets"].as_array().is_some_and(|assets| {
+            assets
+                .iter()
+                .any(|asset| asset["name"] == name && asset["digest"] == expected_digest)
+        }) {
+            return Err("Control snapshot mismatch".into());
+        }
         let path = self.scratch.join("pointer.json");
         fs::write(&path, canonical(candidate.value())?)?;
+        self.pending_candidates.insert(name.to_owned());
         let result = self.call(
             vec![
                 "release".into(),
@@ -439,13 +451,25 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
         Ok(())
     }
     fn prune(&mut self, pointer: &Pointer) -> Result<()> {
-        self.prune_snapshots(
-            pointer.value()["snapshot"]["name"]
-                .as_str()
-                .ok_or("Missing saved snapshot")?,
-        )?;
+        let name = pointer.value()["snapshot"]["name"]
+            .as_str()
+            .ok_or("Missing saved snapshot")?;
+        // Called only after Checkpoints independently verified both readbacks.
+        self.pending_candidates.remove(name);
+        self.prune_snapshots(&BTreeSet::from([name.to_owned()]))?;
         Ok(())
     }
+}
+fn release_pointer(release: &Value) -> Result<Pointer> {
+    if release.is_null() {
+        return Ok(Pointer::empty());
+    }
+    Pointer::parse(parse(
+        release["body"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("{}"),
+    )?)
 }
 fn http_5xx(raw: &[u8]) -> bool {
     raw.windows(8)
@@ -493,7 +517,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         )?;
         Ok(())
     }
-    fn prune_snapshots(&mut self, protect: &str) -> Result<usize> {
+    fn prune_snapshots(&mut self, protect: &BTreeSet<String>) -> Result<usize> {
         let release = self.release()?;
         if release.is_null() {
             return Ok(0);
@@ -510,8 +534,9 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         else {
             return Ok(0);
         };
-        let mut protected =
-            std::collections::BTreeSet::from([protect.to_owned(), current.to_owned()]);
+        let mut protected = protect.clone();
+        protected.extend(self.pending_candidates.iter().cloned());
+        protected.insert(current.to_owned());
         for item in pointer["run_history"]
             .as_array()
             .into_iter()
@@ -885,7 +910,21 @@ mod tests {
         let mut gh = fixture("stale", vec![ok(&release)]);
         assert!(gh.commit(&expected, &candidate).is_err());
         assert_eq!(gh.transport.calls.len(), 1);
-        gh.transport.outputs = vec![fail("(HTTP 404)"), fail("HTTP 500")].into();
+        let release = canonical(&outreach_core::object([
+            ("body", canonical(expected.value()).unwrap().into()),
+            (
+                "assets",
+                Value::Array(vec![outreach_core::object([
+                    ("name", candidate.value()["snapshot"]["name"].clone()),
+                    (
+                        "digest",
+                        format!("sha256:{}", candidate.digest().unwrap()).into(),
+                    ),
+                ])]),
+            ),
+        ]))
+        .unwrap();
+        gh.transport.outputs = vec![ok(&release), fail("HTTP 500")].into();
         assert!(gh.commit(&expected, &candidate).is_err());
         assert_eq!(gh.transport.calls.len(), 3);
         assert!(gh.backoff.0.is_empty());
@@ -901,6 +940,270 @@ mod tests {
         );
         fs::remove_dir_all(gh.scratch).unwrap();
     }
+    #[test]
+    fn pointer_edit_requires_the_candidate_digest_in_the_same_release_response() {
+        let candidate = Pointer::parse(outreach_core::object([
+            ("schema_version", 1.into()),
+            ("generation", 1.into()),
+            (
+                "snapshot",
+                outreach_core::object([
+                    ("name", "state-candidate.sqlite3".into()),
+                    ("sha256", "a".repeat(64).into()),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let mut gh = fixture("candidate-readback", vec![]);
+        for assets in [
+            Value::Array(vec![]),
+            Value::Array(vec![outreach_core::object([(
+                "name",
+                "state-candidate.sqlite3".into(),
+            )])]),
+            Value::Array(vec![outreach_core::object([
+                ("name", "state-candidate.sqlite3".into()),
+                ("digest", format!("sha256:{}", "b".repeat(64)).into()),
+            ])]),
+            Value::Array(vec![outreach_core::object([
+                ("name", "state-other.sqlite3".into()),
+                ("digest", format!("sha256:{}", "a".repeat(64)).into()),
+            ])]),
+        ] {
+            let release = canonical(&outreach_core::object([
+                ("body", canonical(Pointer::empty().value()).unwrap().into()),
+                ("assets", assets),
+            ]))
+            .unwrap();
+            gh.transport.outputs.push_back(ok(&release));
+            assert_eq!(
+                gh.commit(&Pointer::empty(), &candidate)
+                    .unwrap_err()
+                    .to_string(),
+                "Control snapshot mismatch"
+            );
+        }
+        assert_eq!(gh.transport.calls.len(), 4);
+        assert!(gh.transport.calls.iter().all(|args| args[0] == "api"));
+        assert!(gh.pending_candidates.is_empty());
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+
+    #[test]
+    fn uncertain_candidate_survives_capacity_cleanup_and_the_next_save_reconciles() {
+        use outreach_ledger::{checkpoint::Checkpoints, writer::Writer};
+        use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+        struct ReleaseFake {
+            pointer: Value,
+            assets: BTreeMap<String, (usize, Vec<u8>)>,
+            next_id: usize,
+            timeout_edit: bool,
+            limit_upload: bool,
+            edits: usize,
+            deleted: Vec<String>,
+        }
+        impl GhTransport for ReleaseFake {
+            fn run(&mut self, args: &[String], _: &str, _: Option<f64>) -> Result<GhOutput> {
+                match (args[0].as_str(), args[1].as_str()) {
+                    ("api", "repos/example/private-data") => Ok(ok("true")),
+                    ("api", "repos/example/private-data/releases/tags/outreach-control") => {
+                        Ok(ok(&canonical(&outreach_core::object([
+                            ("id", 1.into()),
+                            ("body", canonical(&self.pointer)?.into()),
+                            (
+                                "assets",
+                                Value::Array(
+                                    self.assets
+                                        .iter()
+                                        .map(|(name, (_, bytes))| {
+                                            outreach_core::object([
+                                                ("name", name.clone().into()),
+                                                (
+                                                    "digest",
+                                                    format!("sha256:{}", sha256(bytes)).into(),
+                                                ),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]))?))
+                    }
+                    ("api", "--paginate") => {
+                        let query = args.last().unwrap();
+                        assert!(query.contains("startswith"));
+                        let listing = self
+                            .assets
+                            .iter()
+                            .filter(|(name, _)| {
+                                query.contains("state-") && name.starts_with("state-")
+                            })
+                            .map(|(name, (id, _))| format!("{id}\t{name}\n"))
+                            .collect::<String>();
+                        Ok(ok(&listing))
+                    }
+                    ("api", "-X") => {
+                        let id: usize = args
+                            .last()
+                            .unwrap()
+                            .rsplit('/')
+                            .next()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let name = self
+                            .assets
+                            .iter()
+                            .find(|(_, (asset_id, _))| *asset_id == id)
+                            .unwrap()
+                            .0
+                            .clone();
+                        self.assets.remove(&name);
+                        self.deleted.push(name);
+                        Ok(ok(""))
+                    }
+                    ("release", "download") => {
+                        let name = &args[args.iter().position(|s| s == "--pattern").unwrap() + 1];
+                        let dir = &args[args.iter().position(|s| s == "--dir").unwrap() + 1];
+                        fs::write(
+                            Path::new(dir).join(name),
+                            &self.assets.get(name).ok_or("Missing fake asset")?.1,
+                        )?;
+                        Ok(ok(""))
+                    }
+                    ("release", "upload") => {
+                        if self.limit_upload {
+                            self.limit_upload = false;
+                            return Ok(fail("file_count limited"));
+                        }
+                        let path = Path::new(&args[3]);
+                        self.assets.insert(
+                            path.file_name().unwrap().to_str().unwrap().into(),
+                            (self.next_id, fs::read(path)?),
+                        );
+                        self.next_id += 1;
+                        Ok(ok(""))
+                    }
+                    ("release", "edit") => {
+                        self.edits += 1;
+                        if self.timeout_edit {
+                            self.timeout_edit = false;
+                            self.limit_upload = true;
+                            return Err("GitHub release operation timed out".into());
+                        }
+                        self.pointer = parse(&fs::read_to_string(args.last().unwrap())?)?;
+                        Ok(ok(""))
+                    }
+                    _ => panic!("Unexpected fake call: {args:?}"),
+                }
+            }
+        }
+        struct Shared(Rc<RefCell<GitHubSnapshots<ReleaseFake, Credentials, Delay>>>);
+        impl SnapshotStore for Shared {
+            fn pointer(&mut self) -> Result<Pointer> {
+                self.0.borrow_mut().pointer()
+            }
+            fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+                self.0.borrow_mut().read(name)
+            }
+            fn upload_retained(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+                self.0.borrow_mut().upload_retained(name, bytes)
+            }
+            fn commit(&mut self, expected: &Pointer, candidate: &Pointer) -> Result<()> {
+                self.0.borrow_mut().commit(expected, candidate)
+            }
+            fn prune(&mut self, pointer: &Pointer) -> Result<()> {
+                self.0.borrow_mut().prune(pointer)
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "github-ledger-{}-pending-capacity",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let writer = Writer::open(
+            &root.join("source.sqlite3"),
+            outreach_core::ingest::event_summary,
+        )
+        .unwrap();
+        let snapshot = writer.snapshot(&root).unwrap();
+        let bytes = fs::read(snapshot.path).unwrap();
+        drop(writer);
+        let pointer = outreach_core::object([
+            ("schema_version", 1.into()),
+            ("generation", 1.into()),
+            ("run_id", "previous-run".into()),
+            (
+                "snapshot",
+                outreach_core::object([
+                    ("name", snapshot.name.clone().into()),
+                    ("sha256", snapshot.sha256.into()),
+                ]),
+            ),
+        ]);
+        let gh = Rc::new(RefCell::new(
+            GitHubSnapshots::new(
+                ReleaseFake {
+                    pointer,
+                    assets: BTreeMap::from([
+                        (snapshot.name, (1, bytes)),
+                        ("state-garbage.sqlite3".into(), (2, b"garbage".to_vec())),
+                    ]),
+                    next_id: 3,
+                    timeout_edit: true,
+                    limit_upload: false,
+                    edits: 0,
+                    deleted: vec![],
+                },
+                Credentials,
+                Delay::default(),
+                "run-log-incoming.log".into(),
+                "example/private-data".into(),
+                &root.join("adapter"),
+                CoordinatorFence::synthetic(),
+            )
+            .unwrap(),
+        ));
+        let mut saver = Checkpoints::restore(
+            Shared(gh.clone()),
+            &root.join("work"),
+            "current-run".into(),
+            outreach_core::ingest::event_summary,
+        )
+        .unwrap();
+        let mut tables = saver.writer().tables().unwrap();
+        tables["pipeline_state"]["rows"] = Value::Array(vec![outreach_core::object([
+            ("key", "synthetic".into()),
+            ("payload", "changed".into()),
+        ])]);
+        assert_eq!(
+            saver.force(&tables, 1.0).unwrap_err().to_string(),
+            "GitHub release operation timed out"
+        );
+        assert_eq!(saver.pointer().generation(), 1);
+        let candidate = gh
+            .borrow()
+            .pending_candidates
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let later = b"later synthetic upload";
+        let later_name = format!("state-{}.sqlite3", sha256(later));
+        gh.borrow_mut().upload_retained(&later_name, later).unwrap();
+        assert!(gh.borrow().transport.assets.contains_key(&candidate));
+        assert_eq!(gh.borrow().transport.deleted, vec!["state-garbage.sqlite3"]);
+        let receipt = saver.force(&tables, 2.0).unwrap();
+        assert_eq!(receipt.generation, 2);
+        assert_eq!(saver.pointer().value()["snapshot"]["name"], candidate);
+        assert_eq!(gh.borrow().transport.edits, 2);
+        assert!(gh.borrow().pending_candidates.is_empty());
+        assert!(gh.borrow().transport.assets.contains_key(&candidate));
+        drop(saver);
+        drop(gh);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn prune_preserves_current_and_two_prior_run_finals() {
         let body = r#"{"schema_version":1,"snapshot":{"name":"state-current.sqlite3"},"run_history":[{"name":"state-previous.sqlite3"},{"name":"state-oldest.sqlite3"}]}"#;
@@ -919,7 +1222,11 @@ mod tests {
                 ok(""),
             ],
         );
-        assert_eq!(gh.prune_snapshots("state-next.sqlite3").unwrap(), 1);
+        assert_eq!(
+            gh.prune_snapshots(&BTreeSet::from(["state-next.sqlite3".into()]))
+                .unwrap(),
+            1
+        );
         assert_eq!(
             gh.transport.calls[2],
             [

@@ -75,7 +75,6 @@ impl Replay<'_> {
                     )?;
                     let identity_hold = identity_hold(&old);
                     let old_request = &old["request"];
-                    request(old_request)?;
                     let mismatched = reason == PIN_MISMATCH
                         && ["queued", "held"].contains(&s(&old["state"]))
                         && (unstarted(&old) || identity_hold)
@@ -243,7 +242,7 @@ fn identity_hold(row: &Value) -> bool {
             r.split([':', '.'])
                 .next()
                 .unwrap_or("")
-                .trim()
+                .trim_matches(crate::text::whitespace)
                 .replace('-', " ")
                 .as_str(),
         ) == "policy identity mismatch"

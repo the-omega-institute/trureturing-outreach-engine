@@ -1088,9 +1088,13 @@ byte parity. No production credentials, provider requests, ledger writes, mail
 sends or private correspondence are used by validation.
 
 This slice supplies reusable live adapter implementations, not a production
-cutover. Remaining gates are the fenced Rust production ledger writer, other live
-provider adapters, scheduled Rust composition, and authorized provider receipt /
-rollback acceptance. The Python scheduled entry point and behavior stay unchanged.
+cutover. Remaining gates are the other live provider adapters, scheduled Rust
+composition with the fenced ledger writer (merged separately), and authorized
+provider receipt / rollback acceptance. Before cutover: pass the curl
+configuration through a named pipe (or a runner-cleaned TMPDIR) so the bearer
+token and upload session URLs never persist after a cancelled job; fold To/Cc so
+the first line holds at least one address; take time in LiveCommands from an
+injected monotonic clock port as outreach-cma does. The Python scheduled entry point and behavior stay unchanged.
 
 Cutover follow-up **10**: add Graph `If-Match` conditions to draft delete/move
 operations, using the observed draft's change key/ETag so an intervening owner

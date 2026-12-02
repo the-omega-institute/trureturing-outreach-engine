@@ -9,6 +9,7 @@ from managed.automation import work
 
 from managed.control import Ledger, advance, CAPACITY_RETRIES, RUNTIME_RETRIES, ROOT
 from test_tasks import CMA, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class FullCMA(CMA):
@@ -31,6 +32,7 @@ class RuntimeCMA(FullCMA):
 
 class CapacityTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
         self.ledger=Ledger(Releases(),self.folder);self.cma=FullCMA()
         self.cfg={'paused':False,'kinds':{'research':True},'max_active':2,'agent_template':{}}

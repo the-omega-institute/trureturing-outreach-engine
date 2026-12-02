@@ -873,6 +873,24 @@ with `Stale task writer`. The connection has a ten-second busy timeout and
 cannot leak partial rows or revisions. Existing raw cells and rowids survive
 ordinary updates; ordered key indexes avoid rescanning history for every row.
 
+Queued admission now repairs workflow pins only after capacity, owner, lane,
+credit and pool-slot checks permit admission. The Python production pass admits
+the successor immediately, without spending the bounded held-task repin allowance.
+`outreach-core::admission` mirrors the queued policy through claim using supplied
+workflow and gate ports; active execution/recovery and production composition
+remain separate. Every new execution requires the immutable request's exact hash
+to match both its pinned source/policy and the current workflow.
+
+Repins persist the predecessor's original SQLite arrival key in task data, and
+updates retain it when replacing retry payloads. The ledger reader supplies real
+row IDs as replay metadata so gaps do not change the key; that metadata is omitted
+from logical dumps. Dispatch preserves existing priorities and interleaving, then
+uses the inherited key within those priorities. Ten Python-first admission cases
+cover 300-note queues, repeated repins, legacy aliases, unavailable/dirty pins and refused slots.
+They stop the actual Python pass at its claim boundary; native Python tests also
+verify the request used by CMA creation. The ledger suite compares exact cells
+through repeated repins, recovery and reopen with noncontiguous SQLite row IDs.
+
 The schema is the existing seven task tables, plus the existing eight queue
 tables when the supplied model includes `items`. No fence columns/tables are
 inserted into the ledger. Event compaction retains its absent / `vacuum` / `done`
@@ -967,7 +985,7 @@ comparisons for synthetic Rust/Python add/update/repin/claim sequences, fifteen 
 boundary cases, failed-transaction rollback, migration restart phases, alias
 locks, generation/digest fencing, uncertain commit reconciliation, failed asset
 readback and the actual sealed-port composition. It also creates Python ledgers
-from **all 2,369 committed scenario fixtures**, applies their final table models
+from **all 2,379 committed scenario fixtures**, applies their final table models
 through Rust SQLite transactions, opens Rust backups through the immutable reader,
 and checks the results with Python. These tests prove SQLite cell / JSON byte and
 logical-table compatibility; SQLite page layout is not asserted identical across

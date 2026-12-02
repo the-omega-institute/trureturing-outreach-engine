@@ -13,6 +13,7 @@ from managed.automation import work
 from managed.control import Ledger, MAIL_PACKET_MAX_BYTES, advance, validate_result
 from managed.queue import canonical, digest
 from test_tasks import CMA, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class PacketReleases(Releases):
@@ -38,6 +39,7 @@ class PacketReleases(Releases):
 
 class PacketArtifactTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.remote=PacketReleases();self.ledger=Ledger(self.remote,self.root)
         self.cma=CMA()

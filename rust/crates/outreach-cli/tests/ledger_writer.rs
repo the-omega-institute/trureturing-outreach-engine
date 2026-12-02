@@ -170,6 +170,90 @@ row=q.get(r['id']);q.update(row['id'],row['revision'],'held',{'reason':'Python a
     assert_eq!(writer.tables().unwrap(), before);
 }
 #[test]
+fn repeated_repins_preserve_sqlite_arrival_key_through_recovery_and_restore() {
+    let temp = Temp::new();
+    python(
+        r#"
+import sys
+from pathlib import Path
+from managed.tasks import Tasks
+root=Path(sys.argv[1]);p=Tasks(root/'rust.sqlite3',clock=lambda:1.25)
+r={'schema_version':1,'id':'first','kind':'reply','owner':'first-owner','source_revision':'a'*40,'workflow_hash':'b'*64,'inputs':{}}
+p.add(r)
+p.db.execute("UPDATE tasks SET rowid=31 WHERE id='first'")
+p.add({**r,'id':'later','owner':'later-owner'})
+p.snapshot(root/'python.sqlite3');p.close()
+q=Tasks(root/'python.sqlite3',clock=lambda:1.25)
+r=q.get('first');r=q.repin(r['id'],r['revision'],'c'*64,'c'*40)
+r=q.update(r['id'],r['revision'],'queued',{})
+r=q.repin(r['id'],r['revision'],'d'*64,'d'*40)
+assert r['queue_order']==31
+q.update(r['id'],r['revision'],'queued',{'queue_order':999,'transport_retries':2})
+assert q.get(r['id'])['queue_order']==31
+q.close()
+"#,
+        &[&temp.0],
+    );
+    let path = temp.0.join("rust.sqlite3");
+    let mut writer = Writer::open(&path, event_summary).unwrap();
+    let first = edit(
+        &mut writer,
+        Edit::Repin {
+            id: "first",
+            expected: 1,
+            workflow: &"c".repeat(64),
+            source: &"c".repeat(40),
+            policy: None,
+            reason: WORKFLOW_CHANGED,
+        },
+    );
+    assert_eq!(first["data"]["queue_order"], 31);
+    let id = first["id"].as_str().unwrap();
+    let first = edit(
+        &mut writer,
+        Edit::Update {
+            id,
+            expected: first["revision"].as_i64().unwrap(),
+            state: "queued",
+            data: object([]),
+        },
+    );
+    drop(writer);
+    let mut writer = Writer::open(&path, event_summary).unwrap();
+    let second = edit(
+        &mut writer,
+        Edit::Repin {
+            id,
+            expected: first["revision"].as_i64().unwrap(),
+            workflow: &"d".repeat(64),
+            source: &"d".repeat(40),
+            policy: None,
+            reason: WORKFLOW_CHANGED,
+        },
+    );
+    let second = edit(
+        &mut writer,
+        Edit::Update {
+            id: second["id"].as_str().unwrap(),
+            expected: second["revision"].as_i64().unwrap(),
+            state: "queued",
+            data: object([("queue_order", 999.into()), ("transport_retries", 2.into())]),
+        },
+    );
+    assert_eq!(second["data"]["queue_order"], 31);
+    drop(writer);
+    python(
+        r#"
+import sys,sqlite3
+from pathlib import Path
+root=Path(sys.argv[1]);a=sqlite3.connect(root/'rust.sqlite3');b=sqlite3.connect(root/'python.sqlite3')
+for name, in b.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
+    assert list(a.execute(f'SELECT rowid,* FROM "{name}" ORDER BY rowid'))==list(b.execute(f'SELECT rowid,* FROM "{name}" ORDER BY rowid')),name
+"#,
+        &[&temp.0],
+    );
+}
+#[test]
 fn all_committed_scenarios_round_trip_python_to_rust_to_python() {
     let temp = Temp::new();
     let cases = engine().join("scenarios/cases");

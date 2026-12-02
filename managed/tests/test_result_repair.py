@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from managed.control import Ledger, advance, validate_result
 from test_tasks import CMA, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 from test_packet_artifact import PacketReleases
 
 
@@ -41,6 +42,7 @@ class RepairCMA(CMA):
 
 class ResultRepairTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name)
         self.remote = Releases(); self.ledger = Ledger(self.remote, self.root)
         self.req = request()

@@ -85,7 +85,7 @@ class LaneSharesTests(unittest.TestCase):
         self.assertEqual(self.state('borrow'),'running')
         self.assertEqual(self.state('owner-blocked'),'queued')
 
-    def test_delayed_or_stale_queue_does_not_reserve_capacity(self):
+    def test_delayed_queue_reserves_no_share_but_repinnable_demand_does(self):
         self.running('one');self.running('two')
         delayed=self.queue('delayed','research')
         self.ledger.tasks.update(delayed['id'],delayed['revision'],'queued',
@@ -94,8 +94,11 @@ class LaneSharesTests(unittest.TestCase):
         self.ledger.tasks.add(stale)
         self.queue('borrow')
         self.tick()
-        self.assertEqual(self.state('borrow'),'running')
+        self.assertEqual(self.state('borrow'),'queued')
         self.assertEqual(self.state('delayed'),'queued')
+        old=self.ledger.tasks.get(stale['id'])
+        self.assertEqual(old['state'],'superseded')
+        self.assertEqual(self.state(old['data']['successor']),'running')
 
     def test_running_tasks_above_new_cap_keep_exact_handles_and_state(self):
         before=[self.running('old-'+str(i)) for i in range(3)]

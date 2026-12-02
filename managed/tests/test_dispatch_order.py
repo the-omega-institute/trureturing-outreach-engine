@@ -21,5 +21,12 @@ class DispatchOrderTests(unittest.TestCase):
         rows=[row('a',owners=[]),row('b'),row('owned',owners=['contact-1']),row('rev','x'),row('c')]
         self.assertEqual([r['id'] for r in dispatch_order(rows)],['rev','owned','a','b','c'])
 
+    def test_inherited_order_precedes_later_rows_within_existing_priority(self):
+        rows=[{**row('later'), 'queue_order': 2},
+              {**row('successor'), 'queue_order': 1},
+              {**row('continuation', 'parent'), 'queue_order': 3}]
+        self.assertEqual([r['id'] for r in dispatch_order(rows)],
+                         ['continuation', 'successor', 'later'])
+
 
 if __name__=='__main__':unittest.main()

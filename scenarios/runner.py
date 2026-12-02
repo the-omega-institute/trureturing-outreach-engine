@@ -252,7 +252,11 @@ def execute(case, *, capture=False):
         result = None
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                if case['stage']=='inbound' and case.get('operation') in {'coverage','build_inbound_request'}:
+                if case['stage'] == 'admission':
+                    from admission import execute as admit
+                    result = admit(case, ledger, root)
+                    if not capture: assert encode(result) == case['expected_result']
+                elif case['stage']=='inbound' and case.get('operation') in {'coverage','build_inbound_request'}:
                     from managed import thread_staging
                     if case['operation']=='coverage':result=thread_staging.require_uncovered_inbound(case['arguments'][0],tasks)
                     else:result=thread_staging.build_inbound_request(*case['arguments'],root,revision=case.get('binding',{}).get('source_revision','b'*40))

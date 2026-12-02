@@ -13,6 +13,7 @@ from managed.queue import canonical
 from managed.sandbox_pool import CAPACITY_BLOCK_SECONDS, POOL_WAIT_SECONDS, SandboxPool, summary
 from managed.tick import Tick
 from test_tasks import CMA, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class PoolCMA(CMA):
@@ -87,6 +88,7 @@ class PoolCMA(CMA):
 
 class PoolFixture:
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
         self.remote=Releases();self.ledger=Ledger(self.remote,self.folder);self.cma=PoolCMA()
         self.now=1000;self.ledger.tasks.clock=lambda:self.now

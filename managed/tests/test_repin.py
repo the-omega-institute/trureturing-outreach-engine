@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from managed import automation, control, pipeline
 from managed.control import Ledger, advance, ROOT
@@ -42,19 +42,20 @@ class RepinTests(unittest.TestCase):
         old=self.ledger.tasks.get(old['id'])
         return self.ledger.tasks.get(old['data']['successor'])
 
-    def test_queued_stale_request_is_replaced_without_starting_cma(self):
+    def test_queued_stale_request_is_replaced_and_started_in_same_pass(self):
         value=request();value['inputs']={'owner_ids':['coauthor'],'scientific_revision':'c'*40}
         old=self.ledger.tasks.add(value);self.tick()
         new=self.successor(old)
         expected={**value,'id':'research-'+digest({'supersedes':old['id'],'workflow_hash':self.current,
                                                   'source_revision':'b'*40})[:32],
                   'source_revision':'b'*40,'workflow_hash':self.current}
-        self.assertEqual(new['request'],expected);self.assertEqual(new['state'],'queued')
+        self.assertEqual(new['request'],expected);self.assertEqual(new['state'],'running')
         old=self.ledger.tasks.get(old['id'])
         self.assertEqual(old['state'],'superseded')
         self.assertEqual(old['data'],{'reason':WORKFLOW_CHANGED,'successor':new['id']})
         self.assertEqual(old['request'],value);self.assertEqual(old['revision'],2)
-        self.assertFalse(self.cma.creates)
+        self.assertEqual(len(self.cma.creates),1)
+        self.assertEqual(new['queue_order'],old['queue_order'])
 
     def test_default_revision_uses_the_same_repository_head_as_request_producers(self):
         old=self.ledger.tasks.add(request())
@@ -127,21 +128,23 @@ class RepinTests(unittest.TestCase):
     def test_two_ticks_and_snapshot_restore_do_not_create_another_successor(self):
         blocker=self.ledger.tasks.add(request('busy','another-owner'))
         self.ledger.tasks.update(blocker['id'],blocker['revision'],'running',{'response_id':'resp_busy'})
-        old=self.ledger.tasks.add(request());self.tick();new=self.successor(old)
+        old=self.ledger.tasks.add(request());self.tick()
         before=copy.deepcopy(self.ledger.tasks.all())
         self.ledger.tasks.close();self.folder=self.folder/'restored';self.folder.mkdir()
         self.ledger=Ledger(self.remote,self.folder)
         self.tick(revision='c'*40)
         self.assertEqual(self.ledger.tasks.all(),before)
-        self.assertEqual(self.ledger.tasks.get(new['id'])['state'],'queued')
+        self.assertEqual(self.ledger.tasks.get(old['id'])['state'],'queued')
         self.assertFalse(self.cma.creates)
 
     def test_successor_can_be_repinned_again_and_only_latest_consumes_capacity(self):
-        old=self.ledger.tasks.add(request());self.tick();first=self.successor(old)
+        old=self.ledger.tasks.add(request())
+        first=self.ledger.tasks.repin(old['id'],old['revision'],self.current,'b'*40)
+        self.committed['b'*40]=self.current
         self.current='c'*64;self.tick(revision='c'*40);last=self.successor(first)
         self.assertEqual(last['request']['source_revision'],'c'*40)
         self.assertEqual(last['request']['inputs'],old['request']['inputs'])
-        self.assertEqual(last['state'],'queued');self.assertNotEqual(first['id'],last['id'])
+        self.assertEqual(last['state'],'running');self.assertNotEqual(first['id'],last['id'])
         self.tick(revision='d'*40)
         rows=self.ledger.tasks.all()
         self.assertEqual([r['state'] for r in rows],['superseded','superseded','running'])
@@ -163,8 +166,8 @@ class RepinTests(unittest.TestCase):
         row=self.ledger.tasks.add(blocker)
         self.ledger.tasks.update(row['id'],row['revision'],'running',{'response_id':'resp_busy'})
         value=request();value['inputs']['owner_ids']=['shared']
-        old=self.ledger.tasks.add(value);self.tick();new=self.successor(old);self.tick()
-        self.assertEqual(self.ledger.tasks.get(new['id'])['state'],'queued')
+        old=self.ledger.tasks.add(value);self.tick();self.tick()
+        self.assertEqual(self.ledger.tasks.get(old['id']),old)
         self.assertFalse(self.cma.creates)
 
     def test_stale_writer_cannot_create_successor_or_change_source_link(self):
@@ -197,7 +200,7 @@ class RepinTests(unittest.TestCase):
         replay=self.successor(row)
         self.assertEqual(replay['request'],successor['request'])
         self.assertEqual(replay['request_hash'],successor['request_hash'])
-        self.assertEqual(replay['state'],'queued')
+        self.assertEqual(replay['state'],'running')
 
     def test_repinned_registered_decision_continuation_restores_parent_registration(self):
         parent = request('decision-parent', 'coauthor', 'reply')
@@ -222,6 +225,145 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(current_parent['data']['continuation_id'], successor['id'])
         automation.parent_gate(successor['request'], self.ledger.tasks)
         self.assertEqual(successor['request']['inputs']['user_answers'][0]['evidence_ref'], 'fixture:answer')
+
+    def test_300_stale_shortnotes_start_in_order_next_pass_without_churning_backlog(self):
+        self.cfg.update(kinds={'shortnote': True}, max_active=12)
+        for mismatch in (False, True):
+            with self.subTest(pin_mismatch=mismatch):
+                # A new ledger for each case keeps the queue exactly 300 deep.
+                folder = self.folder / str(mismatch)
+                folder.mkdir()
+                ledger = Ledger(Releases(), folder)
+                self.addCleanup(ledger.tasks.close)
+                rows = [ledger.tasks.add({**request('note-%03d' % i, 'owner-%03d' % i, 'shortnote'),
+                                           'workflow_hash': self.current if mismatch else self.committed['a'*40]})
+                        for i in range(300)]
+                cma = CMA()
+                started = []
+                def create(body, key):
+                    row = ledger.tasks.get(body['name'].removeprefix('outreach-'))
+                    control.verify_request_workflow(row['request'])
+                    self.assertEqual(row['request']['workflow_hash'], control.workflow(row['kind']))
+                    self.assertEqual(row['request']['source_revision'], 'b'*40)
+                    started.append(row['request']['owner'])
+                    return {'id': 'operation-fixture'}
+                def workflow(kind, revision=None):
+                    return self.committed['a'*40] if revision == 'a'*40 else self.current
+                with patch.object(control, 'workflow', side_effect=workflow), \
+                        patch.object(cma, 'create', side_effect=create):
+                    advance(ledger, cma, self.cfg, folder, revision='b'*40)
+                self.assertEqual(started, ['owner-%03d' % i for i in range(12)])
+                for row in rows[:12]:
+                    old = ledger.tasks.get(row['id'])
+                    self.assertEqual(old['state'], 'superseded')
+                    successor = ledger.tasks.get(old['data']['successor'])
+                    self.assertEqual(successor['state'], 'running')
+                    self.assertEqual(successor['queue_order'], row['queue_order'])
+                self.assertEqual([ledger.tasks.get(row['id']) for row in rows[12:]], rows[12:])
+                self.assertEqual(len(ledger.tasks.all()), 312)
+
+    def test_repeated_repins_keep_position_through_recovery_and_snapshot_restore(self):
+        tasks = self.ledger.tasks
+        old = tasks.add(request('old'))
+        later = tasks.add(request('later', 'later-owner'))
+        first = tasks.repin(old['id'], old['revision'], 'b'*64, 'b'*40)
+        newest = tasks.add(request('newest', 'newest-owner'))
+        second = tasks.repin(first['id'], first['revision'], 'c'*64, 'c'*40)
+        second = tasks.update(second['id'], second['revision'], 'queued', {})
+        self.assertEqual(second['queue_order'], old['queue_order'])
+        self.assertEqual(second['data']['queue_order'], old['queue_order'])
+        self.ledger.save(force=True)
+        tasks.close()
+        self.folder = self.folder / 'restore-order'
+        self.folder.mkdir()
+        self.ledger = Ledger(self.remote, self.folder)
+        self.current = 'c'*64
+        self.committed['c'*40] = self.current
+        self.tick(revision='c'*40)
+        self.assertEqual(self.ledger.tasks.get(second['id'])['state'], 'running')
+        self.assertEqual(self.ledger.tasks.get(later['id']), later)
+        self.assertEqual(self.ledger.tasks.get(newest['id']), newest)
+        self.assertEqual(len(self.cma.creates), 1)
+
+    def test_repin_carries_credit_fields_and_pipeline_source(self):
+        tasks = self.ledger.tasks
+        old = tasks.add(request())
+        credit = {'credit_waiting': True, 'credit_wait_since': 123,
+                  'credit_retries': 2, 'capacity_retries': 3, 'transport_retries': 1}
+        old = tasks.update(old['id'], old['revision'], 'queued', credit)
+        tasks.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)',
+                         ('fixture-result', 'fixture-identity', '{}', 0, old['id']))
+        successor = tasks.repin(old['id'], old['revision'], self.current, 'b'*40)
+        self.assertEqual(successor['data'], {**credit, 'queue_order': old['queue_order']})
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], successor['id'])
+
+    def test_closed_capacity_does_not_even_read_waiting_pins(self):
+        self.cfg['max_active'] = 0
+        rows = [self.ledger.tasks.add(request('waiting-%d' % i)) for i in range(20)]
+        with patch.object(control, 'pinned_workflow_mismatch') as check:
+            self.tick()
+        check.assert_not_called()
+        self.assertEqual(self.ledger.tasks.all(), rows)
+
+    def test_credit_or_sandbox_block_leaves_stale_queue_intact(self):
+        row = self.ledger.tasks.add(request())
+        for gate in ('credit', 'pool'):
+            with self.subTest(gate=gate):
+                if gate == 'credit':
+                    check = patch.object(control.CreditGate, 'allow', return_value=False)
+                else:
+                    self.cfg['sandbox_pool'] = {'max_sandboxes': 1, 'agents_per_sandbox': 1}
+                    check = patch('managed.sandbox_pool.SandboxPool.slot', return_value=(False, None))
+                with check, patch.object(control, 'pinned_workflow_mismatch') as pins:
+                    self.tick()
+                pins.assert_not_called()
+                self.assertEqual(self.ledger.tasks.all(), [row])
+        self.assertFalse(self.cma.creates)
+
+    def test_current_checkout_must_match_committed_repin_before_agent_creation(self):
+        row = self.ledger.tasks.add(request())
+        self.committed['b'*40] = 'c'*64
+        self.tick()
+        self.assertEqual(self.ledger.tasks.all(), [row])
+        self.assertFalse(self.cma.creates)
+
+    def test_legacy_workflow_alias_is_repinned_before_starting_a_new_agent(self):
+        old = self.ledger.tasks.add({**request(), 'workflow_hash': 'd'*64})
+        old = self.ledger.tasks.update(old['id'], old['revision'], 'queued', {
+            'workflow_binding': {'legacy_hash': 'd'*64, 'workflow_hash': self.current}})
+        with patch.object(control, 'legacy_workflow', return_value='d'*64):
+            self.tick()
+        successor = self.successor(old)
+        self.assertEqual(successor['request']['workflow_hash'], self.current)
+        self.assertEqual(successor['request']['source_revision'], 'b'*40)
+        self.assertEqual(successor['state'], 'running')
+
+    def test_repinned_request_still_passes_policy_gates_before_claim(self):
+        old = self.ledger.tasks.add(request())
+        with patch.object(control, 'queued_gates', side_effect=GateError('Synthetic owner hold')):
+            self.tick()
+        successor = self.successor(old)
+        self.assertEqual(successor['state'], 'held')
+        self.assertEqual(successor['data']['reason'], 'Synthetic owner hold')
+        self.assertFalse(self.cma.creates)
+
+    def test_lazy_repin_keeps_correspondence_group_and_lane(self):
+        self.cfg.update(kinds={'shortnote': True, 'reply': True}, sandbox_pool={
+            'max_sandboxes': 2, 'agents_per_sandbox': 2, 'prioritize_correspondence_notes': True,
+            'groups': [{'name': 'notes', 'max_sandboxes': 1, 'kinds': ['shortnote']},
+                       {'name': 'mail', 'max_sandboxes': 1, 'kinds': ['reply']}]})
+        old = self.ledger.tasks.add(request(kind='shortnote'))
+        entry = {'sandbox_id': 'fixture-sandbox', 'workspace_id': 'fixture-workspace',
+                 'group': 'mail', 'agents_placed': 0}
+        with patch.object(control, 'linked_contacts', return_value={old['id']: [{'id': 'fixture-contact'}]}), \
+                patch('managed.sandbox_pool.SandboxPool.health'), \
+                patch('managed.sandbox_pool.SandboxPool.slot', return_value=(True, entry)):
+            self.tick()
+        successor = self.successor(old)
+        self.assertEqual(successor['state'], 'running')
+        self.assertEqual(successor['data']['pool_group'], 'mail')
+        self.assertEqual(successor['data']['pool_lane'], 'correspondence')
+        self.assertEqual(next(iter(self.cma.creates.values()))['workspace_id'], entry['workspace_id'])
 
 
 class WorkflowPinTests(unittest.TestCase):
@@ -253,7 +395,8 @@ class WorkflowPinTests(unittest.TestCase):
         self.ledger = Ledger(self.remote, self.folder)
         self.addCleanup(self.ledger.tasks.close)
         self.cma = CMA()
-        self.config = {'paused': False, 'kinds': {'firstcontact': True}, 'max_active': 1}
+        self.config = {'paused': False, 'kinds': {'firstcontact': True}, 'max_active': 1,
+                       'agent_template': {}}
 
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.root, text=True).strip()
@@ -265,11 +408,15 @@ class WorkflowPinTests(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def request(self, identity, source, **overrides):
-        value = pipeline.request('firstcontact', identity, 'contact-a', {'selection': identity}, source)
+        value = pipeline.request('firstcontact', identity, 'contact-a',
+                                 {'selection': identity, 'recipient_emails': ['author@example.invalid']}, source)
         return {**value, **overrides}
 
     def tick(self):
-        advance(self.ledger, self.cma, self.config, self.folder, revision=self.main)
+        # These fixtures exercise pin reads, not contact/mailbox evidence.
+        with patch.object(control, 'queued_gates'), patch('managed.firstcontact_history.resolve'), \
+                patch.object(control, 'prepare_task_prompt', return_value='Synthetic pin-test prompt'):
+            advance(self.ledger, self.cma, self.config, self.folder, revision=self.main, mailbox=Mock())
 
     def successor(self, row):
         old = self.ledger.tasks.get(row['id'])
@@ -318,13 +465,13 @@ class WorkflowPinTests(unittest.TestCase):
         protected = self.ledger.tasks.update(protected['id'], protected['revision'], 'held',
                                              {'result': result, 'review': {'verdict': 'HOLD'}})
         self.tick()
-        self.assertEqual(self.successor(waiting)['state'], 'queued')
+        self.assertEqual(self.successor(waiting)['state'], 'running')
         self.assertEqual(self.successor(held)['state'], 'queued')
         self.assertEqual(self.successor(ordinary)['data']['reason'], 'Author timing hold')
         self.assertEqual(self.successor(ordinary)['state'], 'held')
         self.assertEqual(self.ledger.tasks.get(protected['id']), protected)
         self.assertEqual(self.ledger.tasks.get(held['id'])['data']['result'], result)
-        self.assertFalse(self.cma.creates)
+        self.assertEqual(len(self.cma.creates), 1)
         task_ids = [row['id'] for row in self.ledger.tasks.all()]
         blocker = self.ledger.tasks.add(self.request('blocker', self.main))
         self.ledger.tasks.update(blocker['id'], blocker['revision'], 'running', {'response_id': 'blocker'})
@@ -332,33 +479,36 @@ class WorkflowPinTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in self.ledger.tasks.all()], [*task_ids, blocker['id']])
         self.assertEqual(self.cma.retired, ['original-agent'])
 
-    def test_shallow_checkout_fetches_old_pin_and_repairs_at_most_eight(self):
+    def test_shallow_checkout_fetches_old_pin_without_limiting_admission_repins(self):
         shallow = self.folder / 'checkout'
         self.git('clone', '-q', '--depth=1', self.root.as_uri(), str(shallow))
-        rows = [self.ledger.tasks.add(self.request(i, self.old, workflow_hash=self.current_hash))
+        rows = [self.ledger.tasks.add(self.request(i, self.old, workflow_hash=self.current_hash,
+                                                 owner='owner-%d' % i))
                 for i in range(control.WORKFLOW_REPIN_LIMIT + 1)]
+        self.config['max_active'] = len(rows)
         self.remote.fetch_workflow_revision = control.Releases().fetch_workflow_revision
         with patch.object(control, 'ENGINE_ROOT', shallow), patch.object(control, 'ROOT', shallow), \
                 patch.object(self.remote, 'fetch_workflow_revision', wraps=self.remote.fetch_workflow_revision) as fetch:
             self.tick()
         fetch.assert_called_once_with(self.old)
-        for row in rows[:-1]:
-            self.assertEqual(self.successor(row)['state'], 'queued')
-        self.assertEqual(self.ledger.tasks.get(rows[-1]['id'])['state'], 'queued')
-        self.assertFalse(self.cma.creates)
+        for row in rows:
+            self.assertEqual(self.successor(row)['state'], 'running')
+        self.assertEqual(len(self.cma.creates), len(rows))
 
 
     def test_unreadable_old_pin_is_repinned_instead_of_starving(self):
         shallow = self.folder / 'checkout-unreadable'
         self.git('clone', '-q', '--depth=1', self.root.as_uri(), str(shallow))
-        rows = [self.ledger.tasks.add(self.request('old-%d' % i, self.old, workflow_hash=self.current_hash))
+        rows = [self.ledger.tasks.add(self.request('old-%d' % i, self.old, workflow_hash=self.current_hash,
+                                                 owner='owner-%d' % i))
                 for i in range(3)]
+        self.config['max_active'] = len(rows)
         self.remote.fetch_workflow_revision = lambda revision: False
         with patch.object(control, 'ENGINE_ROOT', shallow), patch.object(control, 'ROOT', shallow):
             self.tick()
         for row in rows:
             successor = self.successor(row)
-            self.assertEqual(successor['state'], 'queued')
+            self.assertEqual(successor['state'], 'running')
             self.assertEqual(successor['request']['source_revision'], self.main)
             self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'superseded')
 
@@ -387,7 +537,8 @@ class SplitWorkflowPinTests(unittest.TestCase):
         self.cma = CMA()
         self.ledger = Ledger(Releases(), self.folder)
         self.addCleanup(self.ledger.tasks.close)
-        self.config = {'paused': False, 'kinds': {'research': True}, 'max_active': 1}
+        self.config = {'paused': False, 'kinds': {'research': True}, 'max_active': 1,
+                       'agent_template': {}}
 
     @staticmethod
     def git(root, *args):
@@ -451,6 +602,42 @@ class SplitWorkflowPinTests(unittest.TestCase):
             self.assertEqual(control.workflow('research', self.historical_pin),
                              historical)
 
+    def test_data_table_commit_alone_changes_neither_hash_nor_request_binding(self):
+        value = self.request()
+        row = self.ledger.tasks.add(value)
+        self.write(self.data / 'tables/fixture.json', b'{"rows": []}\n')
+        table_pin = self.commit(self.data)
+        self.assertNotEqual(table_pin, self.policy_pin)
+        self.assertEqual(control.current_policy_revision(), table_pin)
+        self.assertEqual(control.workflow('research'), value['workflow_hash'])
+        self.assertEqual(control.request_binding('research', self.engine_pin, table_pin)['workflow_hash'],
+                         value['workflow_hash'])
+        self.assertFalse(control.pinned_workflow_mismatch(row,
+                         lambda kind, source, policy: control.request_binding(kind, source, policy)['workflow_hash']))
+        advance(self.ledger, self.cma, self.config, self.folder, revision=self.engine_pin)
+        self.assertEqual(len(self.ledger.tasks.all()), 1)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['request'], value)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'running')
+
+    def test_unavailable_old_policy_pin_can_repin_after_a_table_only_commit(self):
+        value = self.request()
+        row = self.ledger.tasks.add(value)
+        self.write(self.data / 'tables/fixture.json', b'{"rows": []}\n')
+        table_pin = self.commit(self.data)
+        binding = control.request_binding
+        def read(kind, source, policy):
+            if policy == self.policy_pin:
+                raise ValueError('Synthetic old policy commit unavailable')
+            return binding(kind, source, policy)
+        with patch.object(control, 'request_binding', side_effect=read):
+            advance(self.ledger, self.cma, self.config, self.folder, revision=self.engine_pin)
+        old = self.ledger.tasks.get(row['id'])
+        self.assertEqual(old['data']['reason'], WORKFLOW_PIN_MISMATCH)
+        successor = self.ledger.tasks.get(old['data']['successor'])
+        self.assertEqual(successor['request']['workflow_hash'], value['workflow_hash'])
+        self.assertEqual(successor['request']['policy_revision'], table_pin)
+        self.assertEqual(successor['state'], 'running')
+
     def assert_repin(self, change_engine):
         value = self.request()
         old = self.ledger.tasks.add(value)
@@ -477,7 +664,7 @@ class SplitWorkflowPinTests(unittest.TestCase):
         self.assertNotEqual(successor['workflow_hash'], value['workflow_hash'])
         control.verify_request_workflow(successor)
         self.assertEqual(self.ledger.tasks.get(row['id'])['request'], row['request'])
-        self.assertFalse(self.cma.creates)
+        self.assertEqual(len(self.cma.creates), 1)
 
     def test_engine_change_repins_queued_work_and_stales_review(self):
         self.assert_repin(change_engine=True)

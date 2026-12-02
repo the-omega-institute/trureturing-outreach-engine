@@ -3673,5 +3673,10 @@
     "admission-unavailable-old-pin",
     "admission-unavailable-current-pin-refused",
     "admission-legacy-alias-requires-new-request"
+  ],
+  "test_pre_reviewed.PreReviewedTests.test_collected_noncanonical_files_queue_signed_version_and_finish": [
+    "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-1",
+    "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-2",
+    "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-3"
   ]
 }

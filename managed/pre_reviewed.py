@@ -296,12 +296,12 @@ def readback(client, metadata):
 def queue_public_link(envelope, receipt, root, gh=None):
     """Only enqueue immutable input; the existing note worker owns Release state."""
     from .publication import notes
-    source = re.fullmatch(r'source-v([1-9]\d*)\.zip', envelope['source']['name'])
-    require(source and envelope['pdf']['name'] == f'note-v{source[1]}.pdf',
-            'Select the canonical reviewed note revision for its public reading link')
     metadata = envelope['metadata']
+    revision = metadata.get('version')
+    require(type(revision) is int and revision > 0,
+            'Mathesis reading-link revision must be a positive integer')
     request = {'schema_version': 'short-note-request.v1', 'id': metadata['work_id'],
-               'action': 'link-mathesis', 'revision': int(source[1]), 'receipt': receipt}
+               'action': 'link-mathesis', 'revision': revision, 'receipt': receipt}
     catalog = notes.w.read(Path(root) / 'tables/publications.json')
     gh = recording.adapter('publication', gh or notes.w.GitHub(notes.w.OUTREACH))
     queued = notes.enqueue(catalog, request, gh)

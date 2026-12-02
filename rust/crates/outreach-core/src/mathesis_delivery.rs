@@ -25,6 +25,27 @@ pub struct LinkIntent {
     pub envelope: Value,
     pub receipt: Value,
 }
+impl LinkIntent {
+    /// The signed collection version identifies the reviewed note revision.
+    pub fn request(&self) -> Result<Value> {
+        let metadata = &self.envelope["metadata"];
+        let revision = &metadata["version"];
+        require(
+            crate::validation::integer(revision)
+                && revision
+                    .as_number()
+                    .is_some_and(|n| !n.as_str().starts_with('-') && n.as_str() != "0"),
+            "Mathesis reading-link revision must be a positive integer",
+        )?;
+        Ok(object([
+            ("schema_version", string("short-note-request.v1")),
+            ("id", metadata["work_id"].clone()),
+            ("action", string("link-mathesis")),
+            ("revision", revision.clone()),
+            ("receipt", self.receipt.clone()),
+        ]))
+    }
+}
 pub struct WithdrawIntent {
     pub submission: String,
 }
@@ -1034,6 +1055,55 @@ fn checked_artifact(
         "The preserved artifact differs from the exact PASS",
     )?;
     Ok(source)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn reading_link_uses_signed_version_and_preserves_receipt() {
+        let intent = LinkIntent {
+            envelope: outreach_canon::parse(
+                r#"{"metadata":{"work_id":"example","version":3},"pdf":{"name":"note.pdf"},"source":{"name":"example-v2.zip"}}"#,
+            )
+            .unwrap(),
+            receipt: object([("version", 3.into()), ("source_sha256", string("checked"))]),
+        };
+        assert_eq!(
+            intent.request().unwrap(),
+            object([
+                ("schema_version", string("short-note-request.v1")),
+                ("id", string("example")),
+                ("action", string("link-mathesis")),
+                ("revision", 3.into()),
+                ("receipt", intent.receipt),
+            ])
+        );
+    }
+
+    #[test]
+    fn reading_link_rejects_missing_or_nonpositive_integer_version() {
+        for metadata in [
+            r#"{}"#,
+            r#"{"version":null}"#,
+            r#"{"version":0}"#,
+            r#"{"version":-1}"#,
+            r#"{"version":true}"#,
+            r#"{"version":false}"#,
+            r#"{"version":1.0}"#,
+            r#"{"version":"3"}"#,
+        ] {
+            let intent = LinkIntent {
+                envelope: object([("metadata", outreach_canon::parse(metadata).unwrap())]),
+                receipt: Value::Null,
+            };
+            assert_eq!(
+                intent.request().unwrap_err().to_string(),
+                "Mathesis reading-link revision must be a positive integer"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

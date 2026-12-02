@@ -344,25 +344,9 @@ impl DeliveryServices for Ports {
     }
     fn queue_public_link(&mut self, intent: Persisted<LinkIntent>) -> StageResult<Value> {
         self.script.borrow_mut().depend(&intent);
-        let envelope = &intent.intent().envelope;
-        let receipt = &intent.intent().receipt;
-        let revision = s(&envelope["source"]["name"])
-            .strip_prefix("source-v")
-            .and_then(|s| s.strip_suffix(".zip"))
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| {
-                outreach_canon::Error::new(
-                    "Select the canonical reviewed note revision for its public reading link",
-                )
-            })?;
-        let work = &envelope["metadata"]["work_id"];
-        let request = object([
-            ("schema_version", string("short-note-request.v1")),
-            ("id", work.clone()),
-            ("action", string("link-mathesis")),
-            ("revision", revision.into()),
-            ("receipt", receipt.clone()),
-        ]);
+        let request = intent.intent().request()?;
+        let revision = &request["revision"];
+        let work = &request["id"];
         let encoded = outreach_canon::dumps(
             &request,
             outreach_canon::SerializeOptions {
@@ -383,13 +367,13 @@ impl DeliveryServices for Ports {
             "download",
             vec![
                 tag.clone(),
-                string(format!("note-v{revision}.json")),
+                string(format!("note-v{}.json", outreach_core::py_str(revision))),
                 object([("$directory", true.into())]),
             ],
             object([]),
         )?;
         let package = parse(&String::from_utf8_lossy(&bytes(&manifest["base64"])))?;
-        if package["metadata"]["revision"] != revision {
+        if package["metadata"]["revision"] != *revision {
             return Err(outreach_canon::Error::new(
                 "Staged manifest revision differs from the request",
             )
@@ -435,7 +419,7 @@ impl DeliveryServices for Ports {
         Ok(object([
             ("phase", string("queued")),
             ("request", string(name)),
-            ("revision", revision.into()),
+            ("revision", revision.clone()),
         ]))
     }
 }

@@ -14,7 +14,7 @@ use std::{
     process::Command,
 };
 
-pub const HELP: &str = "Usage: outreach tick --shadow --snapshot PATH --root PRIVATE_DATA --now UNIX_SECONDS [--observations GETS.json | --live-reads] [--output NEW_PRIVATE_JSON]\n       outreach tick compare --report SHADOW.json --next-snapshot PATH [--output NEW_PRIVATE_JSON]\n  --seconds N              Tick budget (default OUTREACH_TICK_BUDGET_SECONDS or 540)\n  --engine-root PATH       Public source tree (default checkout discovery)\n  --revision COMMIT        Source pin (default current engine HEAD)\n  --policy-revision COMMIT Private policy pin\n  --key-file PATH          Explicit reviewer key for publication/Mathesis\n  --generation N           Snapshot pointer generation (default 0)\n  --observations PATH      Exact GET observations; missing reads fail closed\n  --live-reads             Permit authenticated GET only; no provider mutation\n  No non-shadow tick, workflow switch or production writer is enabled.\n";
+pub const HELP: &str = "Usage: outreach tick --shadow --snapshot PATH --root PRIVATE_DATA --now UNIX_SECONDS [--observations GETS.json | --live-reads] [--output NEW_PRIVATE_JSON]\n       outreach tick compare --report SHADOW.json --next-snapshot PATH [--output NEW_PRIVATE_JSON]\n  --seconds N              Tick budget (default OUTREACH_TICK_BUDGET_SECONDS or 540)\n  --engine-root PATH       Public source tree (default checkout discovery)\n  --revision COMMIT        Source pin (default current engine HEAD)\n  --policy-revision COMMIT Private policy pin\n  --key-file PATH          Explicit reviewer key for publication/Mathesis\n  --result-seconds N      Result collection window (default 120)\n  --result-unit-seconds N Per-result collection budget (default 240)\n  --generation N           Snapshot pointer generation (default 0)\n  --observations PATH      Exact GET observations; missing reads fail closed\n  --live-reads             Permit authenticated GET only; no provider mutation\n  No non-shadow tick, workflow switch or production writer is enabled.\n";
 fn required(args: &mut Vec<String>, name: &str) -> Result<String> {
     take(args, name)?.ok_or_else(|| Error::Argument(format!("Missing {name}")))
 }
@@ -141,6 +141,21 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         "OUTREACH_POOL_IDLE_PAUSE_SECONDS",
         "600",
     )?;
+    let result_seconds = number(
+        &mut args,
+        "--result-seconds",
+        "OUTREACH_RESULT_BUDGET_SECONDS",
+        "120",
+    )?;
+    let result_unit_seconds = number(
+        &mut args,
+        "--result-unit-seconds",
+        "OUTREACH_RESULT_UNIT_BUDGET_SECONDS",
+        "240",
+    )?;
+    if result_unit_seconds <= 0. {
+        return Err("Invalid result unit budget seconds".into());
+    }
     let mut caps = BTreeMap::new();
     for (stage, name) in [
         ("advance", "ADVANCE"),
@@ -242,6 +257,8 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         seconds,
         grace,
         pool_idle_seconds,
+        result_seconds,
+        result_unit_seconds,
         caps,
         live_reads,
         generation,

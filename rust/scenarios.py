@@ -13,12 +13,20 @@ def main():
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--workspace', '--all-targets'], cwd=ROOT / 'rust', check=True)
     cases = [json.loads(path.read_text()) for path in sorted((ROOT / 'scenarios/cases').glob('*.json'))]
     assert len(cases) >= 40
-    result = subprocess.run([str(ROOT / 'rust/target/debug/examples/scenarios'), '--jsonl'], input=''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in cases), text=True, capture_output=True)
+    read_cases = [c for c in cases if c['stage'] == 'collection' and c.get('operation') == 'read']
+    core_cases = [c for c in cases if c not in read_cases]
+    result = subprocess.run([str(ROOT / 'rust/target/debug/examples/scenarios'), '--jsonl'], input=''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in core_cases), text=True, capture_output=True)
     if result.returncode:
         sys.stderr.write(result.stderr)
     assert result.returncode == 0
     counts = json.loads(result.stdout)
-    assert counts['equal'] == sum(c['stage'] in {'mathesis','publication','sent','pool','delivery','intake','inbound','formalization','prior-work','admission'} for c in cases) and counts['different'] == 0
+    subprocess.run(['cargo','build','--locked','--offline','-p','outreach-cma','--example','collection_reads'],cwd=ROOT/'rust',check=True)
+    reads = subprocess.run([str(ROOT/'rust/target/debug/examples/collection_reads')],input=''.join(json.dumps(c)+'\n' for c in read_cases),text=True,capture_output=True)
+    if reads.returncode: sys.stderr.write(reads.stderr)
+    assert reads.returncode == 0
+    observed = json.loads(reads.stdout)
+    for key in counts: counts[key] += observed[key]
+    assert counts['equal'] == sum(c['stage'] in {'mathesis','publication','sent','pool','delivery','intake','inbound','formalization','prior-work','admission','collection'} for c in cases) and counts['different'] == 0
     presentation = subprocess.run([str(ROOT / 'rust/target/debug/examples/mail_html_scenarios')],
                                   input=(ROOT / 'scenarios/mail-html.json').read_text(), text=True, capture_output=True)
     if presentation.returncode:

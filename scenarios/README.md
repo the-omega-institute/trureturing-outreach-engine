@@ -344,3 +344,22 @@ older adapter observations without requiring an exhaustive hierarchy table.
 New error observations in every stage record their Python bases. Recording tests
 check all nine stages with hooks enabled and unset, and replay the four legacy
 cases with newly recorded ancestry plus the round-three BaseException-only case.
+
+
+`test_collection.py` adds 97 Python-first cases for completed CMA results,
+artifact preservation/readback, packet expansion, metadata admission, repair
+requests, retirement, signed acknowledgements and historical cleanup. Refresh
+only this slice with `python3.12 scenarios/test_collection.py --extract`.
+The runner invokes the unchanged Python functions; unit admission isolates the
+selected coordinator branches. Timed cases preserve separate task and monotonic
+clocks, including unit expiry without slow-call backoff. A failed batch retains
+its successful siblings before its first error is surfaced.
+
+Four `read` cases also run through the merged Rust CMA adapter using a synthetic
+transport and recorded sleeps, checking zero, one and two `file_capacity`
+refusals, plus a retry deferred by its remaining budget. They share the same scripts and byte results with Python's
+`read_agent_artifact`; `rust/scenarios.py` combines those counts with the pure
+core runner. The other 93 cases compare full logical tables, ordered service
+calls, writes, exact errors and update clocks. All 97 fixtures are synthetic.
+Historical cases include a verified `saved_input` receipt, binding their original
+handles to the supplied starting snapshot without inventing a forced Python save.

@@ -316,7 +316,12 @@ fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
 /// Canonical parse remains strict about nonfinite numbers.
 pub fn decode_input(raw: &[u8]) -> Result<Value> {
     let text = decode_utf8(raw)?.replace("\r\n", "\n").replace('\r', "\n");
-    parse_mode(&text, true, false)
+    decode_json(&text)
+}
+
+/// Decode a response string as json.loads, preserving its original newline positions.
+pub fn decode_json(text: &str) -> Result<Value> {
+    parse_mode(text, true, false)
 }
 
 /// Decode UTF-8 with Python's codec diagnostics, without changing JSON text.

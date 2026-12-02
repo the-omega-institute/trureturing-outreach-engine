@@ -256,3 +256,135 @@ print(json.dumps(traces))
     }
     assert_eq!(outreach_canon::Value::Array(traces), expected);
 }
+
+#[test]
+fn collection_repair_and_retirement_keep_independent_shadow_checkpoints() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let output = Command::new("python3.12").args(["-c",r#"
+import sys,json
+from pathlib import Path
+from managed.tasks import Tasks
+from scenarios.runner import load
+root=Path(sys.argv[1]); config=json.loads((root/'config.json').read_text())
+config.update(paused=False,kinds={'research':True},max_active=3)
+(root/'config.json').write_text(json.dumps(config))
+p=Tasks(root/'snapshot.sqlite3',clock=lambda:1999999900.0)
+p.db.execute('DELETE FROM tasks');p.db.execute('DELETE FROM task_events')
+for name,state in [('collect','running'),('repair','held'),('retire','awaiting-review')]:
+ request=dict(schema_version=1,id=name,kind='research',owner=name,inputs={},source_revision='a'*40,workflow_hash='e'*64)
+ row=p.add(request);data=dict(agent_id='agt_'+name)
+ result=dict(schema_version=1,task_id=name,outcome='completed',report='Checked synthetic result.',artifacts=[],packet=None)
+ if name=='collect':data.update(response_id='resp_collect',completed_response=dict(response_id='resp_collect',text=json.dumps(result)))
+ elif name=='repair':data.update(response_id='resp_repair',reason='Completed CMA result needs repair: original error',repair_error='Exact original error',response_text=json.dumps(result))
+ else:data['result']=result
+ p.update(name,row['revision'],state,data)
+p.add(dict(schema_version=1,id='queued',kind='research',owner='queued',inputs={},source_revision='a'*40,workflow_hash='e'*64))
+p.close()
+reads=[]
+base=config['cma']['token_base_url'].rstrip('/')
+for name in ('collect','repair','retire'):
+ reads.append(dict(provider='cma',method='GET',endpoint=base+'/api/v1/agents/agt_'+name,status=200,json=dict(status='ready')))
+(root/'reads.json').write_text(json.dumps(reads))
+"#]).arg(&temp.0).current_dir(engine()).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before = fs::read(temp.0.join("snapshot.sqlite3")).unwrap();
+    let output = tick(&temp.0, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    let actions = report["actions"].as_array().unwrap();
+    assert!(report["coverage_gaps"].as_array().unwrap().iter().any(|g| {
+        g["stage"] == "execution-admission"
+            && g["task_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "queued")
+    }));
+    assert!(
+        !report["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task_id"] == "collect")
+            .unwrap()["uncovered_stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage == "advance")
+    );
+    for (task, category) in [
+        ("collect", "retirements"),
+        ("repair", "repairs"),
+        ("retire", "retirements"),
+    ] {
+        assert!(
+            actions
+                .iter()
+                .any(|a| a["task_id"] == task && a["category"] == category && a["sent"] == false),
+            "{task}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    assert!(
+        report["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["task_id"] == "collect" && v["after_state"] == "awaiting-review")
+    );
+    assert!(
+        report["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["task_id"] == "repair" && v["after_state"] == "admitting")
+    );
+    assert_eq!(before, fs::read(temp.0.join("snapshot.sqlite3")).unwrap());
+    assert!(
+        actions
+            .iter()
+            .all(|a| a["sent"] == false && a["receipt"].is_null())
+    );
+    let changed=Command::new("python3.12").args(["-c",r#"
+import sys,json
+from pathlib import Path
+from managed.tasks import Tasks
+p=Tasks(Path(sys.argv[1])/'snapshot.sqlite3')
+p.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('sandbox_pool',json.dumps([dict(sandbox_id='sbx_missing',workspace_id='ws_missing',state='active',agents_placed=0)])))
+p.close()
+"#]).arg(&temp.0).current_dir(engine()).output().unwrap();
+    assert!(changed.status.success());
+    let missing = tick(&temp.0, &[]);
+    assert!(missing.status.success());
+    let missing = parse(std::str::from_utf8(&missing.stdout).unwrap()).unwrap();
+    assert!(
+        missing["read_failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["stage"] == "advance")
+    );
+    assert!(
+        !missing["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["stage"] == "advance")
+    );
+    assert!(
+        !missing["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["stage"] == "advance" && v["table"] == "tasks")
+    );
+}

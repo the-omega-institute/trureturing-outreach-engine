@@ -1484,7 +1484,8 @@ operations is still part of cutover acceptance.
 
 Coverage currently includes core input ingestion, mailbox intake, reviewed mail
 delivery, Sent Items reconciliation, pool health/idle, Mathesis delivery,
-publication, formalization filing and prior-work filing. These remain concrete
+publication, completed-result collection/repair, task and historical Agent retirement,
+formalization filing and prior-work filing. These remain concrete
 coverage gaps, listed with task IDs in every report:
 
 - Workflow/home-recipient compatibility migrations and oracle-capacity refresh.
@@ -1493,9 +1494,9 @@ coverage gaps, listed with task IDs in every report:
   status refresh. These coordinator policies have no merged equivalent stage
   function to compose.
 - Active execution/credit recovery, complete admission gate composition, prompt
-  preparation, result collection/repair and task retirement. The merged
-  `admission` module ends at claim; the CMA crate supplies transport ports, not
-  those remaining coordinator policies.
+  preparation and ordinary command admission. The merged `admission` module ends
+  at claim. Failed execution/Sandbox/credit recovery, runtime controls and
+  repair-admission rejection recovery remain separate coordinator policies.
 - Contact registration, table commit/push, public receipt recording and optional
   control-Release pruning. Their effect boundaries are deliberately unavailable
   in this composition. No branch or data checkout is modified.
@@ -1517,3 +1518,90 @@ paired production shadow windows until stage/task differences are explained,
 complete the fenced-writer checklist above, and verify original provider receipts
 and rollback under the existing single-writer group. No execution path has been
 retired by this change.
+
+
+## Completed CMA results, repairs and task retirement
+
+`outreach-core::collection` composes the unchanged Python coordinator's result
+and cleanup branches with the merged `cma::Agents` ports. It saves a completed
+response before collection, reuses that exact text after restoration, validates
+source/parent/paper/owner/thread gates, and stores only a verified portable result
+in `awaiting-review` (or `held` for a hold). Inline packet references are accepted
+only during collection; the existing final validator still requires the expanded
+packet from checksum-verified Release bytes.
+
+Artifact identities include repository, task tag, filename, byte count and hash.
+Progress distinguishes preservation from verified readback and drops obsolete
+identities. The first file creates its private task Release; subsequent admitted
+batches retain successful siblings before surfacing an error. CMA file reads stay
+serialized through the existing adapter, including its 3/10-second file-capacity
+retries. A retry that cannot fit its remaining budget returns an explicit
+deferral to collection without changing the standalone file API. Legacy metadata is checked before its immutable name can be occupied and
+again after readback, even for cached progress; a reviewed handoff takes precedence.
+The final tick pass reads the packet last, removes runtime paths only after full
+verification, and resumes interrupted collections by their original identities.
+The pure stage can execute an admitted batch serially; no live collection speedup
+or equivalence of concurrent timing is claimed.
+
+The stage and per-result deadlines enter through ports, as do deferrals and the
+artifact save clock. The shadow clock shares the active artifact deadline with
+CMA and GitHub I/O. `OUTREACH_RESULT_BUDGET_SECONDS` and
+`OUTREACH_RESULT_UNIT_BUDGET_SECONDS` retain their 120/240-second defaults;
+`--result-seconds` and `--result-unit-seconds` provide explicit shadow inputs.
+A result deferred by its unit deadline avoids slow-call backoff and retains its
+completed response, progress and cumulative collection time.
+
+Malformed results queue at most two corrections on the same Agent, preserving
+exact error text and the original repair command through uncertain admission.
+Pause, enabled-kind, concurrency, owner and deleted-Agent checks precede a new
+repair. Retirement preserves the original Agent, owned-versus-pooled Sandbox,
+execution suffix, refusal retry suffix and signed acknowledgement suffix. Only
+refusals consume the three-attempt budget; accepted deletion keeps observation
+active through that bound and operator checks. Transport backoff is confined to
+cleanup. A signed task acknowledgement binds both check digest and row revision,
+clears its delay/counters and keeps the existing lifecycle keys.
+
+Historical cleanup retains the six-attempt stage bound, skips current/active or
+already deleted executions, and bounds ordinary exceptions independently.
+Its permits are minted from the supplied acknowledged snapshot before current
+rows change. It does not add a forced save to Python's historical branch. A host
+must restore that snapshot receipt before running historical cleanup; shadow
+supplies virtual receipts over its owned model. Current-task retirements and new
+repair admissions retain their existing forced intent checkpoints.
+
+Shadow isolates each task at its own read/effect boundary. Missing evidence or a
+suppressed write in one task cannot erase a different task's completed collection
+or saved repair intent. Report categories distinguish `collections`, `repairs`
+and `retirements`; every mutation still crosses the GET-only guard and has
+`sent: false` and no provider receipt. Unported execution/admission work is listed
+under `execution-admission`, without labelling collection/repair/retirement policy
+as unported. Full-tick parity and production switch readiness remain false.
+The merged CMA adapter's accepted/uncertain-stop observation protocol remains an
+explicit adapter difference from Python's optional in-call polling; no provider
+receipt is inferred from a projected ledger row.
+
+Python source map (the Python production files are unchanged):
+
+| Rule | Python source |
+| --- | --- |
+| Packet references and result contract | `managed/control.py:1278-1287,1331-1522` |
+| Serialized CMA reads and repair diagnostic | `managed/control.py:1530-1549` |
+| Artifact identity, batching, progress, metadata and readback | `managed/control.py:1552-1657` |
+| Task operator acknowledgement | `managed/control.py:1763-1787,1833-1863` |
+| Transport classification/delay and cleanup-only recovery | `managed/control.py:2112-2160` |
+| Observation recovery and bounded repair requests | `managed/control.py:2200-2206,2621-2654` |
+| Work ordering, result windows and historical cleanup | `managed/control.py:2742-2852,2891-2910` |
+| Completed response collection, review state and retirement | `managed/control.py:3325-3495` |
+| Final message extraction | `managed/cma.py:602-608` |
+| Pool live references and owned Sandbox selection | `managed/sandbox_pool.py:99-114,669-673` |
+| Slow observation delays | `managed/recheck.py:16-69` |
+
+`scenarios/test_collection.py --extract` captures **97 Python-first cases**.
+`scenarios/runner.py` replays them against the live Python functions, and
+`rust/scenarios.py` compares 93 core cases plus four file-capacity scripts run
+through the actual merged CMA adapter with a synthetic byte transport. Both
+runners cover all **2,479** committed scenarios. The explicit serial executor in
+one batch-failure case chooses a deterministic legal completion schedule; native
+Python/CMA tests retain real concurrency and serialization assertions. No expected
+rows drive a service fake, no credential is needed, and Python behavior, workflows,
+production writer ownership and `.git` remain unchanged.

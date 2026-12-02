@@ -5,6 +5,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProblemKind {
     FileCapacity,
+    FileDeferred,
     FileRuntimeNotReady,
     Gone,
     Refused,
@@ -167,7 +168,7 @@ fn gone_marker(text: &str, resource: bool) -> bool {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ProblemKind::FileCapacity => "file_capacity",
+            ProblemKind::FileCapacity | ProblemKind::FileDeferred => "file_capacity",
             ProblemKind::FileRuntimeNotReady => "file_runtime_not_ready",
             ProblemKind::Gone => "gone",
             ProblemKind::Refused => "refused",
@@ -197,6 +198,7 @@ impl From<Error> for StageError {
             ProblemKind::Invalid => "ValueError",
             ProblemKind::Transport => "URLError",
             ProblemKind::Deadline => "TimeoutError",
+            ProblemKind::FileDeferred => "ArtifactDeferred",
             _ => "CMARequestError",
         };
         Self {

@@ -73,7 +73,15 @@ impl Recorder {
             "graph" => "deliveries",
             "mathesis" => "mathesis-deliveries",
             "cma" if method == "DELETE" || endpoint.ends_with("/stop") => "retirements",
+            "cma"
+                if key
+                    .or(r.operation.as_deref())
+                    .is_some_and(|k| k.starts_with("outreach-repair-")) =>
+            {
+                "repairs"
+            }
             "cma" => "admissions",
+            "github" if r.stage == "advance" => "collections",
             "github" if r.stage == "mathesis" => "publications",
             "github" if r.stage == "formalization-requests" || r.stage == "prior-work-issues" => {
                 "issues"

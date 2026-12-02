@@ -338,6 +338,16 @@ pub fn triage_actions(result: &Value, row: &Value) -> Result<()> {
 }
 
 pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()> {
+    validate_collection(result, row, env, false)
+}
+/// Collection may accept a portable packet reference before its exact Release
+/// bytes have been read back. Every later consumer requires the inline packet.
+pub fn validate_collection(
+    result: &Value,
+    row: &Value,
+    env: &Environment<'_>,
+    allow_packet_artifact: bool,
+) -> Result<()> {
     let fields = [
         "schema_version",
         "task_id",
@@ -682,7 +692,13 @@ pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()
                 .is_some_and(|n| n <= 25 * 1024 * 1024),
             "Mail packet artifact exceeds 25 MiB",
         )?;
-        return Err(Error::new("Mail packet artifact is not allowed here"));
+        require(
+            allow_packet_artifact
+                && ["reply", "firstcontact"].contains(&kind)
+                && result["outcome"] == "completed",
+            "Mail packet artifact is not allowed here",
+        )?;
+        return Ok(());
     }
     let roles: BTreeSet<_> = array(&result["artifacts"])
         .iter()

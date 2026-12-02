@@ -39,7 +39,8 @@
         "inbound",
         "formalization",
         "prior-work",
-        "admission"
+        "admission",
+        "collection"
       ]
     },
     "initial_rows": {
@@ -158,6 +159,12 @@
       "items": {
         "type": "number"
       }
+    },
+    "tick_seconds": {
+      "type": "number"
+    },
+    "serial_schedule": {
+      "type": "boolean"
     }
   },
   "$defs": {
@@ -268,6 +275,10 @@
             "string",
             "null"
           ]
+        },
+        "clock_after": {
+          "type": "number",
+          "description": "Monotonic observation after this adapter call, independent of ledger task time."
         }
       },
       "oneOf": [

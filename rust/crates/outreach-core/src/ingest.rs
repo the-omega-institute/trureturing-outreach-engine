@@ -182,10 +182,10 @@ impl<'a> Replay<'a> {
         )?;
         Ok(row)
     }
-    fn seen(&self, event: &str) -> bool {
+    pub(crate) fn seen(&self, event: &str) -> bool {
         self.rows("control_events").iter().any(|r| r["id"] == event)
     }
-    fn control(&mut self, v: &Value) -> Result<()> {
+    pub(crate) fn control(&mut self, v: &Value) -> Result<()> {
         self.push_row(
             "control_events",
             object([("id", string(digest(v)?)), ("payload", v.clone())]),

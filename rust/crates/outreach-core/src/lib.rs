@@ -2,6 +2,7 @@
 pub mod admission;
 pub mod builders;
 pub mod cma;
+pub mod collection;
 pub mod creation_recovery;
 pub mod delivery;
 pub mod delivery_outcome;

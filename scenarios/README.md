@@ -22,7 +22,7 @@ logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 
-There are **2,516 scenarios**, including 134 pure mail presentation cases in
+There are **2,746 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

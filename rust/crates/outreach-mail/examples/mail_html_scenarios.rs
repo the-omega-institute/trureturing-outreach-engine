@@ -19,6 +19,32 @@ fn execute(case: &Value) -> Value {
         };
         match s(&case["op"]) {
             "render" => render_body(s(&input["text"]), style).map(Value::from),
+            "html-normalized" => Ok(normalize_html_text(s(&input["text"])).into()),
+            "letter-match" => Ok(letter_matches(
+                s(&input["text"]),
+                s(&input["expected"]),
+                input["html_letter"] == true,
+                &array(&input["quote_suffixes"])
+                    .iter()
+                    .map(|v| s(v).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .into()),
+            "mail-settings" => mail_settings(&input["config"]),
+            "can-quote" => Ok(can_quote(&input["source"], array(&input["recipients"])).into()),
+            "html-text" => Ok(html_text(s(&input["text"])).into()),
+            "quote-suffixes" => quote_suffixes(
+                &input["source"],
+                s(&input["source_text"]),
+                style,
+                zone,
+                input
+                    .get("max_quoted_html_bytes")
+                    .map(validate_quote_limit)
+                    .transpose()?
+                    .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
+            )
+            .map(|v| v.into_iter().map(Value::from).collect::<Vec<_>>().into()),
             "reviewed" => Ok(reviewed_text(s(&input["text"])).into()),
             "normalized" => Ok(normalized_reviewed_text(s(&input["text"])).into()),
             "reviewed-html" => Ok(reviewed_html(s(&input["text"])).into()),
@@ -26,21 +52,34 @@ fn execute(case: &Value) -> Value {
             "style" => validate_style(style).map(Value::from),
             "timezone" => display_offset(zone).map(|_| zone.into()),
             "sent" => format_sent(s(&input["text"]), zone).map(Value::from),
-            "draft" => draft_bodies(
+            "draft" => draft_bodies_bounded(
                 s(&input["body"]),
                 &input["source"],
                 s(&input["source_text"]),
-                input["quote_source"] == true,
+                input["quote_source"] == true
+                    && input
+                        .get("recipients")
+                        .is_none_or(|v| can_quote(&input["source"], array(v))),
                 style,
                 zone,
+                input
+                    .get("max_quoted_html_bytes")
+                    .map(validate_quote_limit)
+                    .transpose()?
+                    .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
             )
             .map(|(plain, html)| Value::Array(vec![plain.into(), html.into()])),
-            "reply" => reply_bodies(
+            "reply" => reply_bodies_bounded(
                 s(&input["body"]),
                 &input["source"],
                 s(&input["source_text"]),
                 style,
                 zone,
+                input
+                    .get("max_quoted_html_bytes")
+                    .map(validate_quote_limit)
+                    .transpose()?
+                    .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
             )
             .map(|(plain, html)| Value::Array(vec![plain.into(), html.into()])),
             _ => panic!("unknown mail presentation operation"),

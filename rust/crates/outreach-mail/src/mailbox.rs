@@ -20,6 +20,7 @@ pub struct GraphMailbox<T, C, R> {
     history: BTreeMap<String, Result<Vec<Value>, Value>>,
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
+    quote_sources: BTreeMap<(String, String), (Value, String)>,
 }
 impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     /// The caller supplies the already reconciled settings from the operations
@@ -37,6 +38,9 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             check(zone.is_string(), "Invalid mail.display_timezone")?;
             crate::presentation::display_offset(s(zone))?;
         }
+        if let Some(limit) = settings.get("max_quoted_html_bytes") {
+            crate::presentation::validate_quote_limit(limit)?;
+        }
         let attempt_started = graph.runtime.now();
         Ok(Self {
             graph,
@@ -47,6 +51,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             history: BTreeMap::new(),
             drafts: None,
             folders: BTreeMap::new(),
+            quote_sources: BTreeMap::new(),
         })
     }
     pub fn into_graph(self) -> Graph<T, C, R> {

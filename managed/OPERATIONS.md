@@ -488,7 +488,10 @@ Delivery renders it to escaped HTML paragraphs in the owner's Outlook style.
 `managed/config.example.json`. The only permitted CSS properties are the ordered
 `font-family`, integer `font-size` (6–36pt), and `color:rgb(r,g,b)` (0–255).
 URLs remain visible text. Changing this presentation setting does not rewrite
-reviewed packets or existing packet hashes.
+reviewed packets or existing packet hashes. Tabs expand at eight-column stops;
+leading spaces and repeated space runs render as `&nbsp;` sequences. Each internal
+blank line (including whitespace-only lines) retains an empty paragraph. Line-end
+spaces and trailing empty paragraphs are deliberately dropped.
 
 New letters use Graph's HTML body. Replies use MIME with plain-text and HTML
 alternatives and preserve `In-Reply-To`, `References`, `Thread-Index`,
@@ -500,16 +503,23 @@ appear as editable letter text. `create_draft` therefore requires an explicit
 `quote_source` keyword: owner saves/replacements pass `False`; engine sends and
 the engine-send acceptance command pass `True`.
 
-Only engine-sent replies include the answered message's quote. The thread read
-supplies the source text; one identity-checked source GET requests HTML using
+Only engine-sent replies whose To/Cc recipients all participated in the source's
+From/To/Cc include the answered message's quote. Adding any new recipient omits
+the source in both MIME alternatives. The thread read supplies the source text; one identity-checked source GET requests HTML using
 `Prefer: outlook.body-content-type="html"`. Owner drafts read that source with
 the ordinary text preference for threading headers. All reads retain immutable
 IDs. The HTML quote matches the owner's Outlook block: `appendonsend`, the 98%
 rule, the Calibri 11pt From/Sent/To/optional Cc/Subject header, its spacer, and a
 `div` containing the original HTML body fragment. Document wrappers and the
-head are removed without reserializing the fragment. Subject has no following
-line break. Empty Cc is omitted in both alternatives. The plain quote uses the
-same fields after 32 underscores. The letter has no trailing empty paragraph.
+head are removed while retaining safe raw fragment tokens. A body or content element
+terminates an unclosed head. The filter removes script/style elements and their
+contents, link/meta/base elements, event attributes, javascript URLs and CID
+images. `mail.max_quoted_html_bytes` defaults to 262144 UTF-8 bytes and accepts
+integers from 0 through 262144; an oversized source or filtered fragment falls
+back to the source's plain-text quote rendered as escaped HTML. The encoded MIME
+request must fit Graph's 4 MiB upload bound or creation stops before upload.
+Subject has no following line break. Empty Cc is omitted in both alternatives.
+The plain quote uses the same fields after 32 underscores. The letter has no trailing empty paragraph.
 
 `mail.display_timezone` defaults to `Asia/Singapore`. Both implementations use
 the same explicit fixed-offset table: `Asia/Singapore` (UTC+08:00), `Etc/UTC`,
@@ -523,9 +533,24 @@ zone, locale or tzdata. Sent uses the source's `sentDateTime`, falling back to
 `Tuesday, December 1, 2026 8:58 AM`, with no leading day/hour zero or seconds.
 An absent timestamp renders empty; a malformed nonempty timestamp is rejected.
 
-Readback, owner-edit checks and draft replacement compare the reviewed portion
-before the Outlook quote. The exact block, the previous quote form, Outlook's
-own replies and legacy plain-text drafts retain the existing packet hashes.
+New HTML letters carry `x-outreach-body-format: html-letter-v1`; engine replies
+with a source quote carry `html-quoted-v1`. This survives Graph's text preference
+and selects the same documented comparison on both packet text and readback:
+CRLF becomes LF, NBSP becomes space, horizontal space/tab runs become one space,
+each line is stripped of edge spaces, every blank-line run becomes one newline,
+and edge newlines are removed. This tolerates Exchange's paragraph projection;
+it does not rewrite packet bytes or hashes. Unmarked legacy plain-text letters
+retain exact comparison after the existing CRLF/trailing-newline handling.
+
+Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
+Only `html-quoted-v1` permits a quote suffix: the source identity is checked and
+both its plain alternative and the visible projection of its rendered, filtered
+HTML alternative are recomputed for that exact source.
+The suffix must match under the HTML normalization; generic email-header patterns
+never truncate letter comparisons. Failed creation/readback removes the newly
+created draft after checking that its immutable ID still denotes a draft,
+regardless of attachment size. A failed cleanup retains an explicit error and
+operation handle.
 Offline tests exercise synthetic Graph requests, parsed MIME and Python-first
 presentation scenarios. The owner's real Outlook observations on 2026-12-03
 establish the target markup and draft behavior; these offline tests verify the

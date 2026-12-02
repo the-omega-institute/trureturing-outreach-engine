@@ -72,11 +72,12 @@ class FakeGraph(mailbox.Graph):
     def mime(self, path, content):
         parsed = BytesParser(policy=policy.default).parsebytes(base64.b64decode(content))
         body = {
-            'subject': parsed['Subject'], 'body': {'contentType': 'text', 'content': parsed.get_body(preferencelist=('plain',)).get_content()},
+            'subject': parsed['Subject'], 'body': {'contentType': 'html', 'content': parsed.get_body(preferencelist=('html',)).get_content()},
             'from': {'emailAddress': {'address': str(parsed['From'])}},
             'toRecipients': [{'emailAddress': {'address': str(parsed['To'])}}], 'ccRecipients': [],
             'internetMessageHeaders': [{'name': 'In-Reply-To', 'value': str(parsed['In-Reply-To'])},
-                                       {'name': 'X-Outreach-Attempt', 'value': str(parsed['X-Outreach-Attempt'])}],
+                                       {'name': 'X-Outreach-Attempt', 'value': str(parsed['X-Outreach-Attempt'])},
+                                       {'name': 'x-outreach-body-format', 'value': str(parsed['x-outreach-body-format'])}],
             'conversationId': 'thread',
             'attachments': [{'@odata.type': mailbox.FILE_ATTACHMENT, 'name': a.get_filename(),
                              'contentType': a.get_content_type(),

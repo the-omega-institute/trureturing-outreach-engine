@@ -8,9 +8,13 @@ from unittest.mock import Mock, patch
 
 from managed import mailbox
 from managed.draft_status import _present, owner_edit
+from managed.delivery import _verify_owned_draft
+from managed.firstcontact_history import _body_text
 from managed.mail_html import (DEFAULT_HTML_STYLE, QUOTE_SEPARATOR, html_fragment,
                                render_body, reply_bodies, reviewed_html, reviewed_text,
-                               format_sent, validate_style, DISPLAY_OFFSETS)
+                               format_sent, validate_style, DISPLAY_OFFSETS, normalize_html_text,
+                               HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED, mail_settings,
+                               DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies)
 from managed.queue import GateError, digest
 from test_reply_threading import DraftGraph
 
@@ -48,8 +52,9 @@ class MailHTMLTests(unittest.TestCase):
     def test_fragment_keeps_raw_body_markup_comments_and_entities(self):
         fragment = '<!-- <body>literal</body> --><div data-x="a>b">&amp; λ</div><script>"<body>"</script>'
         source = '<HTML lang="en"><head><style>.a{color:red}</style></head><BODY class="source">' + fragment + '</BODY></HTML>'
-        self.assertEqual(html_fragment(source), fragment)
-        self.assertEqual(html_fragment(fragment), fragment)
+        safe = fragment[:fragment.index('<script>')]
+        self.assertEqual(html_fragment(source), safe)
+        self.assertEqual(html_fragment(fragment), safe)
 
     def test_owner_draft_contains_only_letter_and_keeps_threading_headers(self):
         receipt = self.box.save_draft(self.packet, 'owner-draft')
@@ -77,7 +82,7 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(self.graph.calls, [])
 
     def test_engine_reply_alternatives_match_exact_outlook_block(self):
-        fragment = '<table data-x="a>b"><tr><td style="color:red">Exact &amp; λ</td></tr></table><!-- original -->'
+        fragment = '<table data-x="a>b"><tr><td style="color:red">Exact &amp; λ<br>Second source line.</td></tr></table><!-- original -->'
         self.graph.inbound_html = '<html><head><title>Hidden</title></head><body>' + fragment + '</body></html>'
         self.graph.inbound['body']['content'] = 'Exact & λ\nSecond source line.'
         self.graph.inbound['from']['emailAddress']['name'] = 'Professor <Example>'
@@ -162,9 +167,10 @@ class MailHTMLTests(unittest.TestCase):
             calls.append((path, method, body))
             if method == 'POST':
                 self.assertEqual(body['body'], {'contentType': 'HTML', 'content': render_body(packet['body'])})
-                self.assertEqual(body['internetMessageHeaders'], [{'name': 'x-outreach-attempt', 'value': 'new-attempt'}])
+                self.assertEqual(body['internetMessageHeaders'], [{'name': 'x-outreach-attempt', 'value': 'new-attempt'},
+                                                               {'name': HTML_FORMAT_HEADER, 'value': HTML_LETTER}])
                 return {'id': 'new'}
-            return {**calls[0][2], 'id': 'new', 'body': {'contentType': 'text', 'content': packet['body']}, 'isDraft': True}
+            return {**calls[0][2], 'id': 'new', 'body': {'contentType': 'text', 'content': _body_text(calls[0][2]['body']['content'], True)}, 'isDraft': True}
         graph.request.side_effect = request
         box = mailbox.GraphMailbox(graph, {'account': packet['sender']})
         receipt = box.save_draft(packet, 'new-attempt')
@@ -196,25 +202,127 @@ class MailHTMLTests(unittest.TestCase):
         with self.assertRaisesRegex(GateError, 'preserve'):
             self.box.own_draft(draft, self.packet, 'current')
 
-    def test_quoted_forms_preserve_legacy_packet_hash_and_detect_owner_edits(self):
-        original_hash = digest(self.packet)
-        source = self.graph.inbound.copy()
-        source['body'] = {'contentType': 'html', 'content': self.graph.inbound_html}
-        plain, html = reply_bodies(self.packet['body'], source, 'Source text.λ')
-        for quote in (plain, self.packet['body'] + '\n\nFrom: Example\nSent: date\nTo: Owner\nSubject: Earlier\nQuoted.',
-                      self.packet['body'] + '\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nCc: \nSubject: Earlier\nQuoted.'):
-            draft = self.graph.message('quoted', 'quoted')
-            draft['body']['content'] = quote
-            self.graph.attachments['quoted'] = self.graph.packet_attachments()
-            self.assertTrue(self.box.matches(draft, self.packet))
-            receipt = {'remote_id': 'quoted', 'attempt_key': 'quoted', 'content_hash': original_hash}
-            self.assertFalse(_present(draft, self.packet, receipt, None)['owner_edited'])
-            self.assertIsNone(owner_edit(self.packet, {**draft, 'sentDateTime': '2033-05-18T03:33:20Z'}))
-            draft['body']['content'] = quote.replace('2 + 3 = 5', '2 + 3 = 6')
-            self.assertFalse(self.box.matches(draft, self.packet))
-        self.assertEqual(reviewed_html(html), render_body(self.packet['body']))
-        self.assertEqual(reviewed_html('<p>Letter.</p><hr><div id="divRplyFwdMsg">Old</div>'), '<p>Letter.</p><hr>')
-        self.assertEqual(digest(self.packet), original_hash)
+    def test_owner_pasted_old_email_is_an_edit_and_cannot_be_replaced(self):
+        receipt = self.box.save_draft(self.packet, 'owner')
+        draft = self.graph.drafts[receipt['remote_id']]
+        for ending in ('\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nOld.',
+                       '\n\nFrom: Example\nSent: date\nTo: Owner\nOld.'):
+            changed = copy.deepcopy(draft)
+            changed['body']['content'] += ending
+            self.assertFalse(self.box.matches(changed, self.packet))
+            self.assertTrue(_present(changed, self.packet, receipt, None)['owner_edited'])
+            with self.assertRaisesRegex(GateError, 'Owner edited'):
+                _verify_owned_draft(self.box, changed, self.packet, receipt)
+            changed['body'] = {'contentType': 'html', 'content': render_body(changed['body']['content'])}
+            self.assertTrue(_present(changed, self.packet, receipt, None)['owner_edited'])
+
+    def test_reviewed_email_headers_are_full_letter_content(self):
+        self.packet['body'] += '\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nReviewed example.'
+        receipt = self.box.save_draft(self.packet, 'headers')
+        draft = self.graph.drafts.pop(receipt['remote_id'])
+        self.assertTrue(self.box.matches(draft, self.packet))
+        self.assertFalse(_present(draft, self.packet, receipt, None)['owner_edited'])
+        self.box.submit(self.packet, 'engine-headers')
+        self.assertEqual(self.box.lookup(self.packet, 'engine-headers').content_hash, digest(self.packet))
+        sent = self.graph.sent[next(iter(self.graph.sent))]
+        sent['body']['content'] += '\nFrom: Unrelated\nSent: date\nTo: Someone\nOther source.'
+        self.assertFalse(self.box.matches(sent, self.packet))
+
+    def test_whitespace_survives_exchange_projection_owner_save_and_engine_readback(self):
+        text = '  Indented  formula: x < y & z 🙂  \n\tα   =   β\n\n\n \t\nAfter.\n' + 'long & < 🙂 ' * 1500
+        self.packet['body'] = text
+        before = copy.deepcopy(self.packet)
+        html = render_body(text)
+        self.assertIn('&nbsp;&nbsp;Indented&nbsp;&nbsp;formula:', html)
+        self.assertIn('<br>' + '&nbsp;' * 8 + 'α&nbsp;&nbsp;&nbsp;=', html)
+        self.assertEqual(html.count('<br></div>'), 3)
+        receipt = self.box.save_draft(self.packet, 'spaces')
+        draft = self.graph.drafts[receipt['remote_id']]
+        self.assertNotEqual(draft['body']['content'], text)
+        self.assertEqual(normalize_html_text(draft['body']['content']), normalize_html_text(text))
+        self.assertFalse(_present(draft, self.packet, receipt, None)['owner_edited'])
+        self.assertEqual(self.box.save_draft(self.packet, 'spaces', recovery=True), receipt)
+        self.graph.drafts.clear()
+        self.box.submit(self.packet, 'spaces-engine')
+        # A fresh adapter must recompute the exact source suffix at recovery.
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertEqual(fresh.lookup(self.packet, 'spaces-engine').content_hash, digest(before))
+        self.assertEqual(self.packet, before)
+        legacy = self.graph.message('legacy', 'legacy')
+        legacy['body']['content'] = normalize_html_text(text)
+        self.assertFalse(self.box.matches(legacy, self.packet))
+
+    def test_any_failed_readback_discards_only_the_created_draft_and_retry_succeeds(self):
+        for attachments in ([], self.packet['attachments']):
+            with self.subTest(attachments=bool(attachments)):
+                self.packet['attachments'] = attachments
+                graph = DraftGraph(self.packet)
+                box = mailbox.GraphMailbox(graph, self.box.settings)
+                original = graph.mime
+                def corrupt(path, content):
+                    result = original(path, content)
+                    graph.drafts[result['id']]['body']['content'] += '\nCorrupted.'
+                    return result
+                with patch.object(graph, 'mime', side_effect=corrupt):
+                    with self.assertRaisesRegex(GateError, 'Created draft differs'):
+                        box.create_draft(self.packet, 'bad', quote_source=False)
+                self.assertEqual(graph.drafts, {})
+                self.assertTrue(any(method == 'DELETE' for _, method, _ in graph.calls))
+                self.assertTrue(box.create_draft(self.packet, 'retry', quote_source=False)['isDraft'])
+
+    def test_source_fragment_removes_active_content_urls_and_cid_images(self):
+        content = ('<html><head><style>div{color:red}</style><meta charset="x"><body>'
+                   '<style>p{display:none}</style><script>bad()</script><link href="x"><base href="x">'
+                   '<p onclick="bad()" ONload=bad data-safe="a>b">Keep &amp; 🙂</p>'
+                   '<a href="java&#x73;cript:bad()">Visible</a><a href="https://example.invalid">Safe</a>'
+                   '<img src="CID:image" alt="missing"><img src="https://example.invalid/image" onerror="bad()">'
+                   '</body></html>')
+        self.assertEqual(html_fragment(content),
+                         '<p data-safe="a>b">Keep &amp; 🙂</p><a>Visible</a>'
+                         '<a href="https://example.invalid">Safe</a><img src="https://example.invalid/image">')
+
+    def test_engine_readback_recomputes_the_rendered_sanitized_quote(self):
+        self.graph.inbound_html = '<head><style>global</style><body><p>Visible &amp; 🙂</p><script>hidden</script></body>'
+        self.graph.inbound['body']['content'] = 'The source projection differs from the filtered fragment.'
+        self.box.submit(self.packet, 'filtered-source')
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertEqual(fresh.lookup(self.packet, 'filtered-source').content_hash, digest(self.packet))
+        self.assertIn('Visible &amp; 🙂', self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
+
+    def test_quote_cap_falls_back_and_new_recipients_receive_no_source(self):
+        self.graph.inbound_html = '<p>' + '🙂' * 100 + '</p>'
+        self.graph.inbound['body']['content'] = 'Plain source.'
+        self.box = mailbox.GraphMailbox(self.graph, {**self.box.settings, 'max_quoted_html_bytes': 64})
+        self.box.submit(self.packet, 'bounded')
+        html = self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content()
+        self.assertIn(render_body('Plain source.'), html)
+        self.assertNotIn('🙂', html)
+        self.packet['cc'].append('new@example.invalid')
+        self.box.submit(self.packet, 'new-participant')
+        mime = self.graph.mimes[-1]
+        self.assertEqual(mime[HTML_FORMAT_HEADER], HTML_LETTER)
+        self.assertNotIn('appendonsend', mime.get_body(preferencelist=('html',)).get_content())
+        self.assertNotIn('Plain source.', mime.get_body(preferencelist=('plain',)).get_content())
+
+    def test_oversized_mime_is_refused_before_graph_creates_a_draft(self):
+        self.packet['body'] = '🙂' * (1024 * 1024)
+        with self.assertRaisesRegex(GateError, 'MIME draft exceeds Graph upload limit'):
+            self.box.create_draft(self.packet, 'oversized', quote_source=True)
+        self.assertEqual(self.graph.mimes, [])
+        self.assertEqual(self.graph.drafts, {})
+
+    def test_mail_configuration_is_strict_and_uses_mail_block(self):
+        custom = 'font-family:Calibri; font-size:14pt; color:rgb(1,2,3)'
+        for mail in (None, [], True, {'unknown': 1}, {'html_style': None},
+                     {'display_timezone': 'UTC'}, {'max_quoted_html_bytes': True},
+                     {'max_quoted_html_bytes': -1}, {'max_quoted_html_bytes': 262145}):
+            with self.subTest(mail=mail), self.assertRaises(GateError):
+                mail_settings({'mail': mail})
+        self.assertEqual(mail_settings({'mail': {'html_style': custom, 'display_timezone': 'Etc/UTC',
+                                                 'max_quoted_html_bytes': 42},
+                                        'mailbox': {'html_style': 'invalid'}}),
+                         {'html_style': custom, 'display_timezone': 'Etc/UTC', 'max_quoted_html_bytes': 42})
+        self.assertEqual(mail_settings({})['max_quoted_html_bytes'], DEFAULT_MAX_QUOTED_HTML_BYTES)
 
     def test_reviewed_text_supports_graph_hr_projection_and_legacy_newlines(self):
         for text in ('α\r\nβ\r\n', 'α\nβ\n'):

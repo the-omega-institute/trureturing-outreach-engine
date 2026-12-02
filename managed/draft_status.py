@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from .firstcontact_history import _body_content, _body_text, own_body_text
-from .mail_html import reviewed_text, normalized_reviewed_text
+from .mail_html import normalized_reviewed_text, is_html_letter, letter_matches
 from .mailbox import DraftsScanDeferred, GraphMailbox
 from .queue import canonical, digest, require
 from .thread_staging import effective_inputs
@@ -168,10 +168,10 @@ def _present(draft, packet, receipt, anchor):
     content, html = _body_content(draft)
     edited = placeholder = event = None
     if content is not None:
-        text = reviewed_text(_body_text(content, html, strip_quotes=True))
+        text = _body_text(content, html)
         original = packet.get('body')
         if isinstance(original, str) and receipt.get('content_hash') == digest(packet):
-            edited = text != _body_text(original, False)
+            edited = not letter_matches(text, _body_text(original, False), html_letter=is_html_letter(draft))
         placeholder = bool(PLACEHOLDER.search(text))
         event = event_date((draft.get('subject') or '') + '\n' + text, anchor)
     return {'draft_status': 'present', 'lastModifiedDateTime': draft.get('lastModifiedDateTime'),

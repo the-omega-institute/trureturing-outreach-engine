@@ -17,6 +17,22 @@ def execute(case):
         style = value.get('style', mail_html.DEFAULT_HTML_STYLE)
         if case['op'] == 'render':
             return mail_html.render_body(value['text'], style)
+        if case['op'] == 'html-normalized':
+            return mail_html.normalize_html_text(value['text'])
+        if case['op'] == 'letter-match':
+            return mail_html.letter_matches(value['text'], value['expected'], html_letter=value.get('html_letter', False),
+                                            quote_suffixes=value.get('quote_suffixes', []))
+        if case['op'] == 'mail-settings':
+            return mail_html.mail_settings(value['config'])
+        if case['op'] == 'can-quote':
+            return mail_html.can_quote(value['source'], value['recipients'])
+        if case['op'] == 'html-text':
+            from managed.firstcontact_history import _body_text
+            return _body_text(value['text'], True)
+        if case['op'] == 'quote-suffixes':
+            return list(mail_html.quote_suffixes(value['source'], value['source_text'], style,
+                        value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
+                        value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES)))
         if case['op'] == 'reviewed':
             return mail_html.reviewed_text(value['text'])
         if case['op'] == 'normalized':
@@ -35,9 +51,10 @@ def execute(case):
         if case['op'] == 'draft':
             return list(mail_html.draft_bodies(value['body'], value['source'], value['source_text'],
                                               quote_source=value['quote_source'], style=style,
-                                              display_timezone=zone))
+                                              display_timezone=zone, max_quoted_html_bytes=value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES),
+                                              recipients=value.get('recipients')))
         if case['op'] == 'reply':
-            return list(mail_html.reply_bodies(value['body'], value['source'], value['source_text'], style, zone))
+            return list(mail_html.reply_bodies(value['body'], value['source'], value['source_text'], style, zone, value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES)))
         raise AssertionError('Unknown presentation scenario')
     except GateError as exc:
         return {'error': 'GateError', 'message': str(exc)}
@@ -62,9 +79,26 @@ def extract():
         ('url', 'https://example.invalid/path?q=1&x=2'), ('unicode', 'λ → ∞\n中文 🙂 café'),
         ('trailing-blank', 'Text\n\n \t\n \t'),
         ('trailing-content-spaces', 'Text  \n \t\n'),
+        ('very-long-line', '🙂 < &  λ ' * 1000), ('indented-formula', '  x  =  y\n\tα   = β  \n\n\n \t\nNext.'),
         ('empty', ''), ('leading-blank', '\n\nText'), ('spaces', 'One  two\n\tthree')]:
         case('render-' + name, 'render', text=text)
     custom = 'font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)'
+    for name, text in [('whitespace', '  x  =  y\n\tα   = β  \n\n\n \t\nNext.'),
+                       ('entities-nonbmp', '< & 🙂 𐐀'), ('long', 'Long  🙂 ' * 1000)]:
+        case('html-normalized-' + name, 'html-normalized', text=text)
+        from managed.firstcontact_history import _body_text
+        case('projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text, html_letter=True)
+        case('legacy-projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text)
+    pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nOld body.'
+    case('owner-pasted-old-mail-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True)
+    case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
+    case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
+    case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    case('mail-default', 'mail-settings', config={})
+    case('mail-custom-overrides-mailbox', 'mail-settings', config={'mail': {'html_style': custom, 'display_timezone': 'Etc/UTC', 'max_quoted_html_bytes': 42}, 'mailbox': {'html_style': 'invalid'}})
+    for i, mail in enumerate([None, [], True, {'unknown': 1}, {'html_style': None}, {'display_timezone': 'UTC'},
+                              {'max_quoted_html_bytes': True}, {'max_quoted_html_bytes': -1}, {'max_quoted_html_bytes': 262145}, {'max_quoted_html_bytes': 1.0}]):
+        case('mail-invalid-' + str(i), 'mail-settings', config={'mail': mail})
     case('render-custom-style', 'render', text='Custom.', style=custom)
     case('style-default', 'style')
     for i, style in enumerate([None, 12, '', mail_html.DEFAULT_HTML_STYLE + '; background:url(x)',
@@ -109,6 +143,11 @@ def extract():
     fragment = '<!-- <body>literal</body> --><table data-x="a>b"><tr><td>λ &amp; β</td></tr></table><script>"<body>"</script>'
     case('fragment-document', 'fragment', text='<HTML><head><style>.a{color:red}</style></head><BODY class="x">' + fragment + '</BODY></HTML>')
     case('fragment-already-fragment', 'fragment', text=fragment)
+    case('fragment-unclosed-head', 'fragment', text='<head><style>global</style>hidden<body><p>Body.</p></body>')
+    case('fragment-unclosed-head-implicit-body', 'fragment', text='<head><title>Hidden</title><style>global</style><div>Body.</div>')
+    case('fragment-active', 'fragment', text='<p onclick=bad ONload=bad style="color:red">Keep</p><style>global</style><script>bad()</script><meta x><base x><link x><a href="java&#x73;cript:bad()">link</a><img src="cid:x"><img src="https://example.invalid" onerror=bad>')
+    case('fragment-malformed-active', 'fragment', text='<script/x>bad()</script><p/onload=x>Keep</p><img/src=cid:x><a/href=javascript:x>Link</a>')
+    case('fragment-obfuscated-urls', 'fragment', text='<a href="java&#115;cript&colon;x">a</a><a href="java&Tab;script:x">b</a><a href="java&#10;script:x">c</a>')
     case('fragment-head-string', 'fragment', text='<html><head><script>"</head>"</script></head><body><p>Body</p></body></html>')
     source = {'body': {'contentType': 'html', 'content': '<html><head><title>Source</title></head><body>' + fragment + '</body></html>'},
               'from': {'emailAddress': {'name': 'Professor <Example>', 'address': 'source@example.invalid'}},
@@ -120,6 +159,23 @@ def extract():
     case('draft-owner-plain-source', 'draft', body='Reviewed.\r\n',
          source={'body': {'contentType': 'text', 'content': 'Source.'}, 'sentDateTime': 'invalid'},
          source_text='Source.', quote_source=False)
+    for name, recipients in [('same', ['source@example.invalid', 'copy@example.invalid']),
+                             ('case', ['SOURCE@example.invalid']), ('new-to', ['new@example.invalid']),
+                             ('new-cc', ['source@example.invalid', 'new@example.invalid'])]:
+        case('can-quote-' + name, 'can-quote', source=source, recipients=recipients)
+        case('draft-recipients-' + name, 'draft', body='Reviewed.', source=source, source_text='Original.', quote_source=True, recipients=recipients)
+    import html.entities
+    case('html-text-all-entities', 'html-text', text='<p>' + ' '.join('&' + key for key in sorted(html.entities.html5)) + '</p>')
+    case('html-text-numeric-entities', 'html-text', text='<p>' + ' '.join('&#' + str(n) + ';' for n in [*range(160), 0xfdd0, 0xfffe, 0x1fffe, 0xd800, 0x10ffff, 0x110000, 0x1f642]) + '</p>')
+    case('html-text-blocks', 'html-text', text='<head>hidden</head><div>A &lt; B &amp; 🙂<br>line</div><div><br></div><p>Next&nbsp;word</p><table><tr><td>Cell</td></tr></table><script>hidden</script>')
+    case('quote-suffixes-filtered-source', 'quote-suffixes', source={**source, 'body': {'contentType': 'html', 'content': '<p>Visible<br>source.</p><script>Hidden</script>'}}, source_text='Original projection differs.')
+    case('quote-suffixes-exact', 'quote-suffixes', source=source, source_text='Original λ\nline.')
+    for name, content, limit in [('unicode-over-limit', '<p>' + '🙂' * 100 + '</p>', 128),
+                                 ('at-limit', '<p>Exact.</p>', 13), ('below-limit', '<p>Exact.</p>', 12),
+                                 ('disabled', '<p>Exact.</p>', 0)]:
+        case('reply-cap-' + name, 'reply', body='Reviewed.', source={**source, 'body': {'contentType': 'html', 'content': content}}, source_text='Plain source.', max_quoted_html_bytes=limit)
+    for i, limit in enumerate([True, -1, 262145, 1.0]):
+        case('reply-invalid-cap-' + str(i), 'reply', body='Reviewed.', source=source, source_text='Original.', max_quoted_html_bytes=limit)
     case('reply-exact-source', 'reply', body='Reviewed λ\nline.\n\nNext.\n', source=source, source_text='Original λ\nline.')
     case('reply-no-cc', 'reply', body='Reviewed.', source={**source, 'ccRecipients': []}, source_text='Original.')
     case('reply-display-timezone', 'reply', body='Reviewed.', source=source, source_text='Original.', display_timezone='Etc/GMT+5')

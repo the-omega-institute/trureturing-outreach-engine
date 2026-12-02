@@ -75,6 +75,7 @@ fn lines(raw: &[u8]) -> String {
         .map(|s| format!("{}\r\n", std::str::from_utf8(s).expect("base64 ASCII")))
         .collect()
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reply(
     packet: &Value,
     key: &str,
@@ -83,6 +84,7 @@ pub(crate) fn reply(
     small: &[(Value, Vec<u8>)],
     now: f64,
     random: u8,
+    quote_source: bool,
 ) -> StageResult<Vec<u8>> {
     let mut out = String::new();
     for (name, value) in [
@@ -141,6 +143,15 @@ pub(crate) fn reply(
             encoded_header(&topic)
         ));
     }
+    out.push_str(&format!(
+        "{}: {}\r\n",
+        crate::presentation::HTML_FORMAT_HEADER,
+        if quote_source {
+            crate::presentation::HTML_QUOTED
+        } else {
+            crate::presentation::HTML_LETTER
+        }
+    ));
     out.push_str("MIME-Version: 1.0\r\n");
     let alternative = format!(
         "outreach-alt-{}",

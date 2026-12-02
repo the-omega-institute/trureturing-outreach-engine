@@ -2,6 +2,7 @@
 //! point or ledger writer is enabled by this crate. JSON enters through canon.
 #![forbid(unsafe_code)]
 mod graph;
+mod html_text;
 mod mailbox;
 mod mime;
 pub mod presentation;

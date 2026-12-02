@@ -1,8 +1,7 @@
 """Pure presentation of reviewed plain text; packet bytes/hashes stay unchanged."""
 import re
 from datetime import datetime, timedelta, timezone
-from html import escape
-from html.parser import HTMLParser
+from html import escape, unescape
 
 from .queue import require
 
@@ -10,6 +9,10 @@ DEFAULT_HTML_STYLE = ('font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,
                       'font-size:12pt; color:rgb(0,0,0)')
 QUOTE_SEPARATOR = '________________________________'
 DEFAULT_DISPLAY_TIMEZONE = 'Asia/Singapore'
+DEFAULT_MAX_QUOTED_HTML_BYTES = 256 * 1024
+HTML_FORMAT_HEADER = 'x-outreach-body-format'
+HTML_LETTER = 'html-letter-v1'
+HTML_QUOTED = 'html-quoted-v1'
 # Explicit modern fixed offsets, shared with Rust; no host tzdata or DST rules.
 DISPLAY_OFFSETS = {'Asia/Singapore': 480, 'Etc/UTC': 0, 'Etc/GMT': 0,
                    **{f'Etc/GMT{sign}{hour}': direction * hour * 60
@@ -37,12 +40,79 @@ def validate_style(style):
 
 
 def render_body(text, style=DEFAULT_HTML_STYLE):
+    """Eight-column tabs; preserve indentation, space/blank runs; drop line-end spaces."""
     style = validate_style(style)
-    text = re.sub(r'\n[ \t\n]*\Z', '', text.replace('\r\n', '\n'))
-    paragraphs = re.split(r'\n[ \t]*\n(?:[ \t]*\n)*', text)
+    lines = [line.expandtabs(8).rstrip(' ') for line in text.replace('\r\n', '\n').split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
     div = '<div style="' + style + '">'
-    return (div + '<br></div>').join(
-        div + escape(paragraph).replace('\n', '<br>') + '</div>' for paragraph in paragraphs)
+    result, paragraph = [], []
+    def flush():
+        if paragraph:
+            result.append(div + '<br>'.join(paragraph) + '</div>')
+            paragraph.clear()
+    for line in lines:
+        if line:
+            line = escape(line)
+            line = re.sub(r'^ +| {2,}', lambda m: '&nbsp;' * len(m[0]), line)
+            paragraph.append(line)
+        else:
+            flush()
+            result.append(div + '<br></div>')
+    flush()
+    return ''.join(result) or div + '<br></div>'
+
+
+def normalize_html_text(text):
+    """HTML comparison only: NBSP/tab/space runs, line ends and blank runs fold.
+
+    Blank-line runs become one newline. Paragraph edges may acquire whitespace in Exchange's text projection. Packet
+    bytes, hashes and legacy plain-text equality never pass through this function.
+    """
+    text = text.replace('\r\n', '\n').replace('\u00a0', ' ')
+    text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip(' ') for line in text.split('\n'))
+    return re.sub(r'\n{2,}', '\n', text).strip('\n')
+
+
+def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
+    normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
+    actual, expected = normalize(actual), normalize(expected)
+    if actual == expected:
+        return True
+    # Only exact, recomputed source suffixes are eligible. Never recognize a
+    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
+    return any(suffix and actual.endswith('\n' + suffix)
+               and normalize(actual[:-len(suffix)]) == expected
+               for suffix in map(normalize, quote_suffixes))
+
+
+def is_html_letter(message):
+    return (str(message.get('body', {}).get('contentType', '')).lower() == 'html'
+            or any(h.get('name', '').lower() == HTML_FORMAT_HEADER
+                   and h.get('value') in (HTML_LETTER, HTML_QUOTED)
+                   for h in message.get('internetMessageHeaders', [])))
+
+
+def validate_quote_limit(value):
+    require(type(value) is int and 0 <= value <= DEFAULT_MAX_QUOTED_HTML_BYTES,
+            'Invalid mail.max_quoted_html_bytes')
+    return value
+
+
+def mail_settings(config):
+    mail = config.get('mail', {})
+    require(isinstance(mail, dict) and set(mail) <= {
+        'html_style', 'display_timezone', 'max_quoted_html_bytes'}, 'Invalid mail configuration')
+    return {'html_style': validate_style(mail.get('html_style', DEFAULT_HTML_STYLE)),
+            'display_timezone': validate_display_timezone(mail.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE)),
+            'max_quoted_html_bytes': validate_quote_limit(mail.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))}
+
+
+def can_quote(source, recipients):
+    participants = {v.get('emailAddress', {}).get('address', '').casefold()
+                    for v in [source.get('from', {}), *source.get('toRecipients', []),
+                              *source.get('ccRecipients', [])]}
+    return all(a.casefold() in participants for a in recipients)
 
 
 def reviewed_text(text):
@@ -63,47 +133,58 @@ def reviewed_html(content):
     return content[:match.start()] if match else content
 
 
-class _Fragment(HTMLParser):
-    """Remove document wrappers by raw offsets, never reserialize the source."""
-    def __init__(self, content):
-        super().__init__(convert_charrefs=False)
-        self.content = content
-        self.offsets = [0]
-        self.offsets.extend(match.end() for match in re.finditer('\n', content))
-        self.removed = []
-        self.head = None
+# Remove active/source-global markup while retaining safe raw fragment bytes.
+_TAGS = re.compile(r"<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9]*)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.I | re.S)
+_ATTRS = re.compile(r"[\s/]+([^\s=/>]+)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+))?")
 
-    def _tag(self, tag, closing=False):
-        start = self.offsets[self.getpos()[0] - 1] + self.getpos()[1]
-        end = (self.content.find('>', start) + 1 if closing
-               else start + len(self.get_starttag_text()))
-        if tag == 'head':
-            if closing:
-                self.removed.append((self.head if self.head is not None else start, end))
-                self.head = None
-            elif self.head is None:
-                self.head = start
-        elif tag in {'html', 'body'} and self.head is None:
-            self.removed.append((start, end))
 
-    def handle_starttag(self, tag, attrs):
-        self._tag(tag)
-
-    def handle_endtag(self, tag):
-        self._tag(tag, True)
+def _url(value):
+    return ''.join(c for c in unescape(value.strip('\"\'')) if ord(c) > 32).lower()
 
 
 def html_fragment(content):
-    parser = _Fragment(content)
-    parser.feed(content)
-    parser.close()
-    if parser.head is not None:
-        parser.removed.append((parser.head, len(content)))
-    result, previous = [], 0
-    for start, end in parser.removed:
-        result.append(content[previous:start])
-        previous = end
-    return ''.join(result) + content[previous:]
+    result, previous, head, hidden = [], 0, False, None
+    for match in _TAGS.finditer(content):
+        closing, tag = match[1], (match[2] or '').lower()
+        if hidden:
+            if closing and tag == hidden:
+                hidden = None
+            previous = match.end()
+            continue
+        if head and (not tag or closing or tag in {
+                'html', 'head', 'title', 'base', 'basefont', 'bgsound', 'link', 'meta',
+                'noscript', 'noframes', 'style', 'script', 'template'}):
+            if closing and tag == 'head':
+                head = False
+            elif not closing and tag in {'script', 'style', 'title'}:
+                hidden = tag
+            previous = match.end()
+            continue
+        if head:  # A body or other content element terminates an unclosed head.
+            head = False
+            previous = match.start()
+        result.append(content[previous:match.start()])
+        previous = match.end()
+        if tag == 'head' and not closing:
+            head = True
+        elif tag in {'script', 'style'}:
+            if not closing:
+                hidden = tag
+        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base'}:
+            pass
+        else:
+            token = match[0]
+            if tag and not closing:
+                attrs = list(_ATTRS.finditer(token))
+                if tag == 'img' and any(a[1].lower() == 'src' and a[2]
+                                        and _url(a[2]).startswith('cid:') for a in attrs):
+                    continue
+                token = _ATTRS.sub(lambda a: '' if a[1].lower().startswith('on')
+                                   or (a[2] and _url(a[2]).startswith('javascript:')) else a[0], token)
+            result.append(token)
+    if not head and not hidden:
+        result.append(content[previous:])
+    return ''.join(result)
 
 
 def validate_display_timezone(zone):
@@ -144,25 +225,43 @@ def quote_fields(source, display_timezone=DEFAULT_DISPLAY_TIMEZONE):
 
 
 def reply_bodies(body, source, source_text, style=DEFAULT_HTML_STYLE,
-                 display_timezone=DEFAULT_DISPLAY_TIMEZONE):
+                 display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                 max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    validate_quote_limit(max_quoted_html_bytes)
     require(str(source.get('body', {}).get('contentType', '')).lower() == 'html',
             'Graph did not return HTML reply source')
     fields = quote_fields(source, display_timezone)
     plain = body + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
         name + ': ' + value + '\n' for name, value in fields) + '\n' + source_text
+    content = source['body'].get('content', '')
+    fragment = (html_fragment(content) if len(content.encode('utf-8')) <= max_quoted_html_bytes
+                else render_body(source_text, style))
+    if len(fragment.encode('utf-8')) > max_quoted_html_bytes:
+        fragment = render_body(source_text, style)
     html = (render_body(body, style) + '<div id="appendonsend"></div>'
             + '<hr tabindex="-1" style="display:inline-block; width:98%">'
             + '<div id="divRplyFwdMsg" dir="ltr">'
             + '<font face="Calibri, sans-serif" color="#000000" style="font-size:11pt">'
             + '<br>'.join('<b>' + name + ':</b> ' + escape(value) for name, value in fields)
             + '</font> <div>&nbsp;</div></div><div>'
-            + html_fragment(source['body'].get('content', '')) + '</div>')
+            + fragment + '</div>')
     return plain, html
 
 
+def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
+                   display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                   max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    from .firstcontact_history import _body_text
+    plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
+    return plain, _body_text(html, True)
+
+
 def draft_bodies(body, source, source_text, *, quote_source: bool,
-                 style=DEFAULT_HTML_STYLE, display_timezone=DEFAULT_DISPLAY_TIMEZONE):
+                 style=DEFAULT_HTML_STYLE, display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                 max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES, recipients=None):
     """Owner composers contain only the letter; engine sends include the source."""
     validate_display_timezone(display_timezone)
-    return (reply_bodies(body, source, source_text, style, display_timezone) if quote_source
+    validate_quote_limit(max_quoted_html_bytes)
+    quote_source = quote_source and (recipients is None or can_quote(source, recipients))
+    return (reply_bodies(body, source, source_text, style, display_timezone, max_quoted_html_bytes) if quote_source
             else (body, render_body(body, style)))

@@ -62,7 +62,10 @@ class DraftGraph:
                            self.force_wrong_conversation or mime['Thread-Index'] is None)
         # Populate the actual content from MIME so assertions exercise matches().
         draft['subject']=str(mime['Subject'])
-        draft['body']['content']=mime.get_body(preferencelist=('plain',)).get_content()
+        from managed.firstcontact_history import _body_text
+        from managed.mail_html import HTML_FORMAT_HEADER
+        draft['body']['content']=_body_text(mime.get_body(preferencelist=('html',)).get_content(), True)
+        draft['internetMessageHeaders'].append({'name': HTML_FORMAT_HEADER, 'value': str(mime[HTML_FORMAT_HEADER])})
         self.attachments[draft['id']]=[
             {'@odata.type':'#microsoft.graph.fileAttachment','name':a.get_filename(),
              'contentType':a.get_content_type(),'contentBytes':base64.b64encode(a.get_payload(decode=True)).decode()}

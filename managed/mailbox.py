@@ -28,7 +28,9 @@ from .cma import NoRedirect
 from .queue import GateError, canonical, digest, require
 from .transports import NotSent, Readback, Submission
 from .mail_html import (DEFAULT_HTML_STYLE, DEFAULT_DISPLAY_TIMEZONE, render_body, draft_bodies,
-                        reviewed_html, reviewed_text, validate_style, validate_display_timezone)
+                        reviewed_html, validate_style, validate_display_timezone,
+                        DEFAULT_MAX_QUOTED_HTML_BYTES, HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED,
+                        is_html_letter, letter_matches, can_quote, validate_quote_limit, mail_settings, quote_suffixes)
 
 
 FILE_ATTACHMENT = '#microsoft.graph.fileAttachment'
@@ -435,6 +437,8 @@ class GraphMailbox:
         self.graph=graph; self.settings=settings; self.clock=clock
         self.html_style = validate_style(settings.get('html_style', DEFAULT_HTML_STYLE))
         self.display_timezone = validate_display_timezone(settings.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE))
+        self.max_quoted_html_bytes = validate_quote_limit(settings.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))
+        self._quote_sources = {}
         self.sent=None; self.inbox=None; self.identity=None
         self._sent_subject_index = None
         self.attempt_started=clock()
@@ -911,12 +915,33 @@ class GraphMailbox:
             self._deleted_items_folder = self.graph.request('/me/mailFolders/deleteditems?$select=id')['id']
         return self._deleted_items_folder
 
+    def _quote_suffixes(self, message, packet):
+        if not any(h.get('name', '').lower() == HTML_FORMAT_HEADER and h.get('value') == HTML_QUOTED
+                   for h in message.get('internetMessageHeaders', [])):
+            return ()
+        identity = (packet.get('thread_id'), packet.get('latest_inbound_message_id'))
+        if identity not in self._quote_sources:
+            rows = self.thread(packet['thread_id'])
+            sources = [m for m in rows if m.get('internetMessageId') == identity[1]
+                       and not m.get('isDraft') and address(m.get('from', {})) != packet['sender']]
+            require(len(sources) == 1, 'Quoted reply source is missing or ambiguous')
+            source = self.message(sources[0]['id'], html_body=True)
+            require(source.get('internetMessageId') == identity[1]
+                    and source.get('conversationId') == identity[0] and not source.get('isDraft')
+                    and address(source.get('from', {})) != packet['sender'], 'Quoted reply source identity changed')
+            self._quote_sources[identity] = source, body_text(sources[0])
+        source, source_text = self._quote_sources[identity]
+        if not can_quote(source, packet['to'] + packet['cc']):
+            return ()
+        return quote_suffixes(source, source_text, self.html_style, self.display_timezone, self.max_quoted_html_bytes)
+
     def matches(self, message, packet, *, exact_large=False):
         if not (address(message.get('from',{}))==packet['sender']
                 and sorted(address(a) for a in message.get('toRecipients',[]))==sorted(packet['to'])
                 and sorted(address(a) for a in message.get('ccRecipients',[]))==sorted(packet['cc'])
                 and message.get('subject')==packet['subject']
-                and reviewed_text(body_text(message))==packet['body'].replace('\r\n','\n').rstrip('\n')):
+                and letter_matches(body_text(message), packet['body'], html_letter=is_html_letter(message),
+                                   quote_suffixes=self._quote_suffixes(message, packet))):
             return False
         expected = {a['name']: (a['media_type'], base64.b64decode(a['content_b64'], validate=True))
                     for a in packet['attachments']}
@@ -1032,6 +1057,9 @@ class GraphMailbox:
                     and source.get('conversationId')==packet['thread_id'] and not source.get('isDraft')
                     and address(source.get('from',{}))!=packet['sender'],
                     'Reply source identity changed while reading threading headers')
+            quote_source = quote_source and can_quote(source, packet['to'] + packet['cc'])
+            if quote_source:
+                self._quote_sources[(packet['thread_id'], packet['latest_inbound_message_id'])] = source, source_text
             headers={h['name'].lower():h['value'] for h in source.get('internetMessageHeaders',[])}
         else:
             for row in self.messages('drafts'):
@@ -1044,7 +1072,8 @@ class GraphMailbox:
               'from':{'emailAddress':{'address':packet['sender']}},
               'toRecipients':[{'emailAddress':{'address':a}} for a in packet['to']],
               'ccRecipients':[{'emailAddress':{'address':a}} for a in packet['cc']],
-              'internetMessageHeaders':[{'name':'x-outreach-attempt','value':key}],
+              'internetMessageHeaders':[{'name':'x-outreach-attempt','value':key},
+                                        {'name':HTML_FORMAT_HEADER,'value':HTML_LETTER}],
               'attachments':[{'@odata.type':FILE_ATTACHMENT,'name':a['name'],
                               'contentType':a['media_type'],'contentBytes':a['content_b64']} for a, _ in small]}
         # Use MIME for replies so the exact source Message-ID remains in both
@@ -1059,6 +1088,7 @@ class GraphMailbox:
                                ('In-Reply-To',packet['latest_inbound_message_id']),
                                ('References',packet['latest_inbound_message_id']),('X-Outreach-Attempt',key)]:
                 if value:mime[name]=value
+            mime[HTML_FORMAT_HEADER] = HTML_QUOTED if quote_source else HTML_LETTER
             if headers.get('thread-index'):
                 # Zimbra and other non-Exchange senders put their own 22-byte value
                 # in Thread-Index (live 2026-11-20: first byte 0xCD, not the 0x01
@@ -1073,7 +1103,8 @@ class GraphMailbox:
                     mime['Thread-Index']=child
                     mime['Thread-Topic']=headers.get('thread-topic') or source.get('subject') or packet['subject']
             plain, html = draft_bodies(packet['body'], source, source_text, quote_source=quote_source,
-                                       style=self.html_style, display_timezone=self.display_timezone)
+                                       style=self.html_style, display_timezone=self.display_timezone,
+                                       max_quoted_html_bytes=self.max_quoted_html_bytes)
             mime.set_content(plain)
             mime.add_alternative(html, subtype='html')
             for a, raw in small:
@@ -1081,8 +1112,9 @@ class GraphMailbox:
                 mime.add_attachment(raw,maintype=main,subtype=sub,filename=a['name'])
             # Keep longer conversation indices as raw base64 header values;
             # the default 78-column folding can turn them into RFC 2047 words.
-            draft=self.graph.mime('/me/messages',base64.b64encode(
-                mime.as_bytes(policy=email.policy.SMTP.clone(max_line_length=998))))
+            encoded = base64.b64encode(mime.as_bytes(policy=email.policy.SMTP.clone(max_line_length=998)))
+            require(len(encoded) <= 4 * 1024 * 1024, 'MIME draft exceeds Graph upload limit')
+            draft=self.graph.mime('/me/messages', encoded)
         else:
             draft=self.graph.request('/me/messages','POST',body)
         draft_id = draft['id']
@@ -1095,11 +1127,10 @@ class GraphMailbox:
             if packet['kind']=='reply':
                 require(replies_in_thread(observed, packet), 'Created reply is not in the original conversation')
         except Exception as exc:
-            if large:
-                try:
-                    self._discard_incomplete_draft(draft_id)
-                except Exception:
-                    raise GateError(f'{exc}; incomplete draft {draft_id} could not be removed') from None
+            try:
+                self._discard_incomplete_draft(draft_id)
+            except Exception:
+                raise GateError(f'{exc}; incomplete draft {draft_id} could not be removed') from None
             raise
         return observed
 
@@ -1183,11 +1214,7 @@ def configured(config, root):
     ops=json.loads((Path(root)/'tables/operations.json').read_text())
     require(ops['processing_boundary'].get('mailbox_reconciled') is True,
             'Imported Inbox/Sent boundary has not been reconciled')
-    mail = config.get('mail', {})
-    require(isinstance(mail, dict) and set(mail) <= {'html_style', 'display_timezone'}, 'Invalid mail configuration')
-    settings={**config.get('mailbox',{}),'reconciled':True,
-              'html_style':validate_style(mail.get('html_style', DEFAULT_HTML_STYLE)),
-              'display_timezone':validate_display_timezone(mail.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE))}
+    settings={**config.get('mailbox',{}),'reconciled':True, **mail_settings(config)}
     require(settings.get('account'), 'Configure and verify the mailbox owner')
     return GraphMailbox(Graph(os.environ.get('OUTREACH_GRAPH_ACCESS_TOKEN')),settings)
 

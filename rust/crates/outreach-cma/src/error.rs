@@ -12,6 +12,7 @@ pub enum ProblemKind {
     Deadline,
     Invalid,
     AdmissionUnknown,
+    WriteUncertain,
 }
 
 /// Provider bodies are private observations, never suitable for public logging.
@@ -20,6 +21,9 @@ pub struct Error {
     pub status: Option<u16>,
     pub body: Value,
     pub kind: ProblemKind,
+    /// False for validation, credential, deadline and local setup failures.
+    /// Transports must clear this when they know no request could be sent.
+    pub request_may_have_been_sent: bool,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -28,6 +32,7 @@ impl Error {
             status: None,
             body: object([("detail", reason.into())]),
             kind: ProblemKind::Invalid,
+            request_may_have_been_sent: false,
         }
     }
     pub(crate) fn deadline() -> Self {
@@ -35,6 +40,7 @@ impl Error {
             status: None,
             body: Value::Null,
             kind: ProblemKind::Deadline,
+            request_may_have_been_sent: false,
         }
     }
     pub(crate) fn sanitized(mut self, token: Option<&str>) -> Self {
@@ -46,6 +52,7 @@ impl Error {
             status: None,
             body: Value::Null,
             kind: ProblemKind::Transport,
+            request_may_have_been_sent: true,
         }
     }
     pub(crate) fn admission_unknown() -> Self {
@@ -53,6 +60,7 @@ impl Error {
             status: None,
             body: Value::Null,
             kind: ProblemKind::AdmissionUnknown,
+            request_may_have_been_sent: true,
         }
     }
     pub(crate) fn refused(status: u16, body: Value) -> Self {
@@ -73,7 +81,28 @@ impl Error {
             status: Some(status),
             body,
             kind,
+            request_may_have_been_sent: true,
         }
+    }
+    pub(crate) fn before_send(mut self) -> Self {
+        self.request_may_have_been_sent = false;
+        self
+    }
+    pub(crate) fn after_send(mut self) -> Self {
+        self.request_may_have_been_sent = true;
+        self
+    }
+    pub(crate) fn uncertain_write(&self) -> bool {
+        self.request_may_have_been_sent
+            && (self.status.is_none() || matches!(self.status, Some(502 | 504)))
+    }
+    pub(crate) fn for_method(mut self, method: &str) -> Self {
+        // Gateway failures cannot establish whether a write reached CMA, even
+        // if the gateway body contains a provider-looking gone marker.
+        if method != "GET" && matches!(self.status, Some(502 | 504)) {
+            self.kind = ProblemKind::WriteUncertain;
+        }
+        self
     }
     pub(crate) fn observation(&self, action: &str) -> Value {
         object([
@@ -146,6 +175,7 @@ impl fmt::Display for Error {
             ProblemKind::Deadline => "deadline",
             ProblemKind::Invalid => "invalid",
             ProblemKind::AdmissionUnknown => "admission_unknown",
+            ProblemKind::WriteUncertain => "write_uncertain",
         };
         write!(f, "CMA {kind} (HTTP {:?})", self.status)
     }
@@ -178,6 +208,10 @@ impl From<Error> for StageError {
                 ),
                 ("reason", e.to_string().into()),
                 ("body_text", canonical(&e.body).unwrap_or_default().into()),
+                (
+                    "request_may_have_been_sent",
+                    e.request_may_have_been_sent.into(),
+                ),
                 ("body", e.body),
             ]),
         }

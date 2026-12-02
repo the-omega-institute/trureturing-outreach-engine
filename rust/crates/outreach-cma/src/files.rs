@@ -6,39 +6,71 @@ use crate::{
 use base64::Engine;
 use outreach_canon::sha256;
 use outreach_core::{cma::Artifact, s};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+/// Bound retained result bytes across the entire batch, not just each file.
+/// The future filesystem sink can lift this while writing each verified file.
+pub const MAX_ARTIFACT_BATCH_BYTES: u64 = 30 * 1024 * 1024;
 
 impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
-    /// Resolve the actual Agent worktree once. The workers share only this
-    /// immutable observation; every file still verifies its own exact receipt.
+    /// Resolve the actual Agent worktree once. Reads are sequential by default;
+    /// all workers share an abort and every file verifies its exact receipt.
     pub fn read_artifacts(&self, agent: &str, artifacts: &[Artifact]) -> Result<Vec<Vec<u8>>> {
         id(agent)?;
         if artifacts.len() > 100 {
             return Err(Error::invalid("Too many task artifacts"));
         }
+        let mut total = 0u64;
         for a in artifacts {
             validate(a)?;
+            total = total
+                .checked_add(a.bytes)
+                .filter(|n| *n <= MAX_ARTIFACT_BATCH_BYTES)
+                .ok_or_else(|| Error::invalid("Agent artifact batch exceeds byte limit"))?;
         }
         if artifacts.is_empty() {
             return Ok(vec![]);
         }
+        let _batch = self
+            .artifact_reads
+            .lock()
+            .map_err(|_| Error::invalid("CMA artifact reader failed"))?;
         let agent_record = self.get(&format!("/api/v1/agents/{agent}"))?;
         let worktree = s(&agent_record["worktree"]["path"]);
         let root = worktree_root(worktree)?;
         // A fixed number of workers pull consecutive indices. Completion order
         // never changes result order and no partial success escapes a failure.
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
         let mut completed = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for _ in 0..self.config.file_workers.min(artifacts.len()) {
                 let next = &next;
+                let abort = &abort;
                 let root = &root;
                 workers.push(scope.spawn(move || {
                     let mut done = Vec::new();
                     loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if abort.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(a) = artifacts.get(index) else { break };
-                        done.push((index, self.read_file(agent, root, a)));
+                        if abort.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let read = self.read_file(agent, root, a, abort);
+                        let failed = read.is_err();
+                        if failed {
+                            abort.store(true, Ordering::SeqCst);
+                        }
+                        done.push((index, read));
+                        if failed {
+                            break;
+                        }
                     }
                     done
                 }));
@@ -56,7 +88,13 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         completed.sort_by_key(|(i, _)| *i);
         completed.into_iter().map(|(_, r)| r).collect()
     }
-    fn read_file(&self, agent: &str, root: &str, a: &Artifact) -> Result<Vec<u8>> {
+    fn read_file(
+        &self,
+        agent: &str,
+        root: &str,
+        a: &Artifact,
+        abort: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         let path = if root == "." {
             a.path.clone()
         } else {
@@ -73,10 +111,15 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 Ok(v) => break v,
                 Err(e) if e.kind == ProblemKind::FileCapacity && attempt < 2 => {
                     let delay = Duration::from_secs([3, 10][attempt]);
-                    if self.time.remaining().is_some_and(|left| left <= delay) {
+                    if abort.load(Ordering::SeqCst)
+                        || self.time.remaining().is_some_and(|left| left <= delay)
+                    {
                         return Err(e);
                     }
                     self.time.sleep(delay);
+                    if abort.load(Ordering::SeqCst) {
+                        return Err(e);
+                    }
                     attempt += 1;
                 }
                 // Preserve the code so the coordinator can request its one
@@ -84,13 +127,19 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 Err(e) => return Err(e),
             }
         };
-        let raw = decode_python_base64(s(&record["content_base64"]))?;
+        // Reject inflated receipts before allocating decoded bytes. Together
+        // with the batch sum and wire cap this bounds retained memory even for
+        // a provider response that ignores max_bytes.
+        let encoded = s(&record["content_base64"]);
         if record["path"] != path
-            || raw.len() as u64 != a.bytes
             || record["size_bytes"].as_u64() != Some(a.bytes)
-            || sha256(&raw) != a.sha256
             || record["sha256"] != a.sha256
+            || encoded.len() as u64 != a.bytes.div_ceil(3) * 4
         {
+            return Err(Error::invalid("Agent artifact readback mismatch"));
+        }
+        let raw = decode_python_base64(encoded)?;
+        if raw.len() as u64 != a.bytes || sha256(&raw) != a.sha256 {
             return Err(Error::invalid("Agent artifact readback mismatch"));
         }
         Ok(raw)

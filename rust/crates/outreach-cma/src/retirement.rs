@@ -26,6 +26,26 @@ fn remove(v: &mut Value, key: &str) {
         v.shift_remove(key);
     }
 }
+fn clear_write_state(result: &mut Value, action: &str) {
+    for suffix in ["outcome", "key", "transport_error"] {
+        remove(result, &format!("{action}_{suffix}"));
+    }
+}
+fn deterministic_refusal(e: &Error) -> bool {
+    e.status
+        .is_some_and(|c| (400..500).contains(&c) && ![408, 425, 429].contains(&c))
+}
+fn sandbox_gone(result: &mut Value, sandbox: &str) {
+    clear_write_state(result, "sandbox_delete");
+    remove(result, "sandbox_transport_error");
+    result["sandbox_id"] = sandbox.into();
+    result["sandbox_retired"] = true.into();
+    result["sandbox_status"] = "gone".into();
+    result["sandbox_gone"] = true.into();
+    result["sandbox_delete_outcome"] = "gone".into();
+    result["sandbox_delete_requested"] = true.into();
+    remove(result, "operator_check");
+}
 fn operator(agent: &str, reason: &str, sandbox: Option<&str>) -> Value {
     let mut v = object([
         ("kind", "cma-agent-cleanup".into()),
@@ -76,6 +96,8 @@ fn set_status(result: &mut Value, status: &Value) {
     result["deleted"] = (status == "deleted").into();
 }
 fn mark_gone(result: &mut Value) {
+    clear_write_state(result, "stop");
+    clear_write_state(result, "delete");
     result["stopped"] = true.into();
     result["deleted"] = true.into();
     result["status"] = "gone".into();
@@ -179,6 +201,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             ) {
                 Ok(v) => {
                     result["stop_outcome"] = "accepted".into();
+                    remove(&mut result, "stop_transport_error");
                     if !s(&v["status"]).is_empty() {
                         set_status(&mut result, &v["status"]);
                     }
@@ -191,6 +214,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     return Ok(observation(result, now, sandbox, None));
                 }
                 Err(e) if e.kind == ProblemKind::Gone => {
+                    clear_write_state(&mut result, "stop");
                     result["operator_check"] = operator(
                         agent_id,
                         "Sandbox disappeared while stopping the Agent",
@@ -198,7 +222,8 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     );
                     return Ok(result);
                 }
-                Err(e) if matches!(e.status, Some(400 | 409 | 422)) => {
+                Err(e) if deterministic_refusal(&e) => {
+                    clear_write_state(&mut result, "stop");
                     let benign = terminal
                         && e.status == Some(409)
                         && outreach_canon::canonical(&e.body)?.contains("agent_not_ready");
@@ -212,7 +237,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                         return Ok(observation(result, now, sandbox, None));
                     }
                 }
-                Err(e) if e.status.is_none() => {
+                Err(e) if e.uncertain_write() => {
                     result["stop_outcome"] = "uncertain".into();
                     result["stop_key"] = previous
                         .get("stop_key")
@@ -239,6 +264,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         ) {
             Ok(_) => {
                 result["delete_outcome"] = "accepted".into();
+                remove(&mut result, "delete_transport_error");
                 result["delete_requested_at"] = now.clone();
                 result["errors"] = Value::Array(vec![]);
                 // DELETE receipts acknowledge admission, not observed deletion.
@@ -249,13 +275,14 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 mark_gone(&mut result);
                 result["delete_outcome"] = "gone".into();
             }
-            Err(e) if matches!(e.status, Some(400 | 409 | 422)) => {
+            Err(e) if deterministic_refusal(&e) => {
+                clear_write_state(&mut result, "delete");
                 result["errors"]
                     .as_array_mut()
                     .expect("errors")
                     .push(e.observation("delete"));
             }
-            Err(e) if e.status.is_none() => {
+            Err(e) if e.uncertain_write() => {
                 result["delete_outcome"] = "uncertain".into();
                 result["delete_key"] = previous
                     .get("delete_key")
@@ -334,9 +361,19 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         } else {
             object([])
         };
+        if truth(&result["sandbox_delete_requested"])
+            && result.get("sandbox_delete_started_at").is_none()
+        {
+            result["sandbox_delete_started_at"] =
+                result.get("cleanup_started_at").unwrap_or(i.now).clone();
+        }
         let sandbox = match self.get(&format!("/api/v1/sandboxes/{}", i.sandbox)) {
             Ok(v) => v,
             Err(e) if e.kind == ProblemKind::Gone => {
+                if truth(&result["sandbox_delete_requested"]) {
+                    sandbox_gone(&mut result, i.sandbox);
+                    return Ok(result);
+                }
                 result["sandbox_id"] = i.sandbox.into();
                 result["sandbox_retired"] = true.into();
                 result["operator_check"] = object([
@@ -619,17 +656,32 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         for k in ["reason", "foreign_agents", "foreign_agents_since"] {
             remove(&mut result, k);
         }
-        // Accepted DELETE is observed by GET on subsequent passes. An uncertain
-        // request replays the original key only when GET is still active.
-        if result["sandbox_delete_outcome"] == "accepted"
-            || (sandbox["status"] == "retiring"
-                && truth(&result["sandbox_delete_requested"])
-                && !truth(&result["sandbox_delete_error"]))
+        // At most one replay per invocation, with the original key. A stale
+        // active GET after admission is not completion. Bound observation and
+        // replay by Python's existing WAIT window, not the refusal budget.
+        if truth(&result["sandbox_delete_requested"])
+            && i.now.as_f64().unwrap_or(0.)
+                - result["sandbox_delete_started_at"].as_f64().unwrap_or(0.)
+                >= WAIT
+        {
+            result["operator_check"] = object([
+                ("kind", "cma-sandbox-cleanup".into()),
+                ("sandbox_id", i.sandbox.into()),
+                (
+                    "reason",
+                    "Sandbox cleanup is still pending after 24 hours of observation".into(),
+                ),
+            ]);
+            return Ok(result);
+        }
+        if sandbox["status"] == "retiring"
+            && truth(&result["sandbox_delete_requested"])
+            && !truth(&result["sandbox_delete_error"])
         {
             return Ok(result);
         }
         let attempts = result["sandbox_delete_attempts"].as_i64().unwrap_or(0);
-        let key = format!(
+        let retry_key = format!(
             "{}-sandbox-delete{}",
             i.key,
             if attempts > 0 {
@@ -638,6 +690,10 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 String::new()
             }
         );
+        let key = result["sandbox_delete_key"]
+            .as_str()
+            .unwrap_or(&retry_key)
+            .to_owned();
         match self.write(
             &format!("/api/v1/sandboxes/{}", i.sandbox),
             "DELETE",
@@ -647,19 +703,29 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             Ok(_) => {
                 result["sandbox_delete_outcome"] = "accepted".into();
                 result["sandbox_delete_requested"] = true.into();
+                result["sandbox_delete_key"] = key.into();
+                if result.get("sandbox_delete_started_at").is_none() {
+                    result["sandbox_delete_started_at"] = i.now.clone();
+                }
+                remove(&mut result, "sandbox_transport_error");
+                remove(&mut result, "sandbox_delete_error");
             }
             Err(e) if e.kind == ProblemKind::Gone => {
-                result["sandbox_retired"] = true.into();
-                result["sandbox_status"] = "gone".into();
-                result["sandbox_gone"] = true.into();
-                result["sandbox_delete_outcome"] = "gone".into();
-                result["sandbox_delete_requested"] = true.into();
+                sandbox_gone(&mut result, i.sandbox);
             }
-            Err(e) if e.status.is_none() => {
+            Err(e) if e.uncertain_write() => {
+                result["sandbox_delete_outcome"] = "uncertain".into();
                 result["sandbox_delete_requested"] = true.into();
+                result["sandbox_delete_key"] = key.into();
+                if result.get("sandbox_delete_started_at").is_none() {
+                    result["sandbox_delete_started_at"] = i.now.clone();
+                }
                 result["sandbox_transport_error"] = e.observation("delete");
             }
-            Err(e) if matches!(e.status, Some(400 | 409 | 422)) => {
+            Err(e) if deterministic_refusal(&e) => {
+                clear_write_state(&mut result, "sandbox_delete");
+                remove(&mut result, "sandbox_transport_error");
+                remove(&mut result, "sandbox_delete_started_at");
                 result["sandbox_delete_attempts"] = (attempts + 1).into();
                 result["sandbox_delete_error"] = e.observation("delete");
                 result["sandbox_delete_requested"] = false.into();

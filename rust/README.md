@@ -715,8 +715,12 @@ receipts before retiring an execution path.
 `outreach-cma` implements `sandbox_pool::CmaPool`. Its only dependency edges into
 this workspace are core and canon; core remains free of I/O. The pool port adds
 `resources(agent)` returning typed Sandbox-wide memory used/limit/peak, kills,
-allocation failures and CPU limit. HTTP 404/422 at this telemetry endpoint yields
-`Unavailable`, never proof of Agent deletion. Admission does not read the metric.
+allocation failures and CPU limit. Every numeric field is `Option<u64>` so null
+or absent measurements remain absent. HTTP 404/410/422 yields `Unavailable`;
+server/transport failures and malformed bodies yield `Unknown`. The port returns
+an observation directly: callers must never propagate telemetry with `?` or let
+it fail a tick. Neither variant proves Agent deletion. Admission does not read
+the metric.
 
 There was no Agent transport trait in the pure core: result validation consumes
 supplied bytes, while Python still owns creation/admission and execution recovery.
@@ -730,7 +734,7 @@ ledger boundary and retain returned cleanup state before its next invocation.
 
 The default `Credentials` port reads `CMA_ACCESS_TOKEN`. With a token, direct
 HTTPS uses `curl` as an HTTP transport; Rust constructs and validates the request,
-provides the bearer header through private stdin, disables curl configuration,
+provides the bearer header through private stdin, disables curl configuration and globbing,
 redirects and retries, parses the response, and reaps its local observer. Without
 a token it invokes exactly `nyxid proxy request cma ... --output json`, with the
 configured optional `--via-service`, original idempotency header and a temporary
@@ -738,7 +742,10 @@ mode-0600 request body. Rust owns both transports and all lifecycle logic; no
 Python process is involved. Runtime needs `curl` for direct mode and `nyxid` for
 proxy mode. Installation settings (`token_base_url`, `proxy_base_url`) are passed
 from the composing engine/data configuration; `CMA_BASE_URL` overrides the direct
-origin as in Python. The proxy CLI selects its configured service origin.
+origin as in Python. Only the selected direct origin is required and validated;
+unused base URLs may be absent. The proxy CLI selects its configured service
+origin and requires no public base URL setting. Both transports send
+`Content-Length: 0` for a body-less POST.
 
 Parity references refer to `managed/cma.py` at the base revision of this slice:
 
@@ -763,19 +770,39 @@ Parity references refer to `managed/cma.py` at the base revision of this slice:
   Agent and additional workspace retention, three refusal attempts, original
   Sandbox keys after uncertain transport, and operator checks.
 
-Two deliberate throughput changes apply only to this Rust adapter. A result
-resolves its worktree once and reads files concurrently through a bounded worker
-pool (default 4, configurable 1–16), returning bytes in descriptor order. It keeps
-`managed/control.py:1523–1551`'s file-capacity retry schedule (3 s, 10 s), with
+A result resolves its worktree once and reads files sequentially by default,
+returning bytes in descriptor order. `Config::file_workers` defaults to **1**;
+raising it requires measured evidence from CMA. Concurrent reads of one Agent's
+files trigger `file_capacity` (409/429), as in the 2026-11-08 collection incident
+documented at `managed/control.py:1531–1537`. Python's `ARTIFACT_WORKERS=4` is for
+Release upload/readback only. Entire Agent read batches are serialized on the
+adapter, so callers do not introduce parallel collection across Agents either.
+The shared abort stops pending work after the first failed file, including
+exhausted file-capacity retries. The retry schedule stays **3 s, 10 s**, with
 remaining time and sleep supplied by a `TimePort`. `file_runtime_not_ready` is
 preserved for the coordinator's existing repair-turn handling on the original
-Agent; the adapter never creates a replacement or edits files. Retirement issues
+Agent. Total retained artifact bytes are capped at **30 MiB per batch**, checked
+before any request; inflated receipts are rejected before base64 decoding. A
+future filesystem sink can lift this aggregate limit by writing each verified
+file before continuing, as Python does.
+
+Retirement issues
 a stop or delete and returns immediately, without a sleep loop or an immediate
 confirmation GET. A later invocation observes the saved handle before advancing;
 an accepted DELETE receipt alone cannot establish deletion. Accepted stops and
 uncertain stop/delete keys are carried in cleanup state so stale inventories and
 lost responses do not create new operations or consume the refusal budget.
-Accepted Sandbox DELETEs likewise require a later GET before completion.
+Pre-send failures (including validation, credential lookup, exhausted deadlines,
+and local transport setup) return `Err` so recovery retains the old cleanup
+record. A genuinely uncertain stop keeps its pool slot occupied, including after
+a failed follow-up GET, until an observation confirms stopping/stopped/deletion.
+HTTP 502/504 on writes also retains uncertainty and the original key. A
+deterministic 4xx refusal clears uncertainty and pinned keys for that operation.
+Accepted Sandbox DELETEs require a later GET: Gone records `sandbox_gone` and
+completes without an operator check, retiring waits, and a still-active Sandbox
+replays the original key at most once per invocation. The existing 24-hour WAIT
+bound limits observation/replay before an operator check; refusals retain their
+separate three-attempt budget.
 
 Additional bounded-input guards reject unsafe resource handles, malformed
 inventories, response JSON above 45 MiB (enough for a 30 MiB file in base64), and
@@ -814,3 +841,5 @@ production calls are intentionally excluded. The remaining cutover requires
 native advance/admission and recovery composition, the other live service
 adapters, a fenced production ledger writer, scheduled-entry switch and rollback
 acceptance with actual provider receipts and saved original operation handles.
+Independent-review follow-ups **L2** and **L6** remain open for that cutover; this
+slice does not claim to resolve either finding.

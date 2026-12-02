@@ -39,10 +39,12 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 pub trait Transport: Sync {
+    /// Errors after a request may have been sent retain uncertainty. Failures
+    /// known to precede sending must set request_may_have_been_sent to false.
     fn execute(&self, request: Request) -> Result<Response>;
 }
 /// Wall/monotonic clocks belong to the composing coordinator. Remaining budget
-/// is sampled before every I/O and retry, including concurrent file reads.
+/// is sampled before every I/O and retry, including sequential file reads.
 pub trait TimePort: Sync {
     fn remaining(&self) -> Option<Duration>;
     fn sleep(&self, delay: Duration);
@@ -91,7 +93,11 @@ impl LiveTransport {
     pub fn new() -> Result<Self> {
         Ok(Self)
     }
-    fn direct(&self, r: Request, base: &str, token: &str) -> Result<Response> {
+    fn direct_command(
+        r: &Request,
+        base: &str,
+        token: &str,
+    ) -> Result<(Command, String, Option<tempfile::NamedTempFile>)> {
         let mut config = format!(
             "header = {}\n",
             curl_quote(&format!("Authorization: Bearer {token}"))?
@@ -115,6 +121,7 @@ impl LiveTransport {
         let mut q = Command::new("curl");
         q.args([
             "--disable",
+            "--globoff",
             "--silent",
             "--show-error",
             "--no-location",
@@ -136,8 +143,10 @@ impl LiveTransport {
             "-",
         ]);
         if let Some(body) = &r.body {
-            let mut f = tempfile::NamedTempFile::new().map_err(|_| Error::transport())?;
-            f.write_all(body).map_err(|_| Error::transport())?;
+            let mut f =
+                tempfile::NamedTempFile::new().map_err(|_| Error::transport().before_send())?;
+            f.write_all(body)
+                .map_err(|_| Error::transport().before_send())?;
             q.args([
                 "--header",
                 "Content-Type: application/json",
@@ -145,14 +154,20 @@ impl LiveTransport {
             ])
             .arg(format!("@{}", f.path().display()));
             file = Some(f);
+        } else if r.method == "POST" {
+            config.push_str("header = \"Content-Length: 0\"\n");
         }
         q.arg(format!("{base}{}", r.path));
+        Ok((q, config, file))
+    }
+    fn direct(&self, r: Request, base: &str, token: &str) -> Result<Response> {
+        let (mut q, config, file) = Self::direct_command(&r, base, token)?;
         let mut child = q
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| Error::transport())?;
+            .map_err(|_| Error::transport().before_send())?;
         let write = child
             .stdin
             .take()
@@ -181,13 +196,15 @@ impl LiveTransport {
         let exit = child.wait().map_err(|_| Error::transport());
         let _ = reader.join();
         drop(file);
-        let response = result.map_err(|_| {
-            if stream {
-                Error::admission_unknown()
-            } else {
-                Error::transport()
-            }
-        })??;
+        let response = result
+            .map_err(|_| {
+                if stream {
+                    Error::admission_unknown()
+                } else {
+                    Error::transport()
+                }
+            })?
+            .map_err(Error::after_send)?;
         if !stream && !exit?.success() {
             return Err(Error::transport());
         }
@@ -213,12 +230,16 @@ impl LiveTransport {
         }
         let mut file = None;
         if let Some(body) = &r.body {
-            let mut f = tempfile::NamedTempFile::new().map_err(|_| Error::transport())?;
-            f.write_all(body).map_err(|_| Error::transport())?;
+            let mut f =
+                tempfile::NamedTempFile::new().map_err(|_| Error::transport().before_send())?;
+            f.write_all(body)
+                .map_err(|_| Error::transport().before_send())?;
             q.arg("--data")
                 .arg(format!("@{}", f.path().display()))
                 .args(["--header", "Content-Type:application/json"]);
             file = Some(f);
+        } else if r.method == "POST" {
+            q.args(["--header", "Content-Length:0"]);
         }
         if r.stream {
             q.arg("--stream");
@@ -228,7 +249,7 @@ impl LiveTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| Error::transport())?;
+            .map_err(|_| Error::transport().before_send())?;
         let stdout = child.stdout.take().ok_or_else(Error::transport)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let stream = r.stream;
@@ -250,13 +271,15 @@ impl LiveTransport {
         let exit = child.wait().map_err(|_| Error::transport());
         let _ = reader.join();
         drop(file);
-        let body = result.map_err(|_| {
-            if stream {
-                Error::admission_unknown()
-            } else {
-                Error::transport()
-            }
-        })??;
+        let body = result
+            .map_err(|_| {
+                if stream {
+                    Error::admission_unknown()
+                } else {
+                    Error::transport()
+                }
+            })?
+            .map_err(Error::after_send)?;
         let status = parse_json(&body)
             .ok()
             .and_then(|v| v["status"].as_u64())
@@ -478,5 +501,29 @@ mod tests {
         for value in ["bad\rheader", "bad\nheader", "bad\0header"] {
             assert!(curl_quote(value).is_err());
         }
+    }
+    #[test]
+    fn bodyless_post_has_zero_content_length_and_curl_disables_globbing() {
+        let r = Request {
+            route: Route::Direct {
+                base: String::new(),
+                token: String::new(),
+            },
+            path: "/api/v1/sandboxes/sbx_a/pause".into(),
+            method: "POST",
+            key: Some("original".into()),
+            body: None,
+            stream: false,
+            timeout: Duration::from_secs(30),
+        };
+        let (command, config, body) =
+            LiveTransport::direct_command(&r, "https://cma.example.invalid", "synthetic").unwrap();
+        assert!(command.get_args().any(|arg| arg == "--globoff"));
+        assert!(config.contains("header = \"Content-Length: 0\"\n"));
+        assert!(body.is_none());
+        let r = Request { method: "GET", ..r };
+        let (_, config, _) =
+            LiveTransport::direct_command(&r, "https://cma.example.invalid", "synthetic").unwrap();
+        assert!(!config.contains("Content-Length"));
     }
 }

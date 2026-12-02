@@ -114,7 +114,7 @@ fn config(workers: usize) -> Config {
     }
 }
 fn client(fake: Fake) -> Cma<Fake, TestCredentials, Clock> {
-    Cma::new(config(4), fake, TestCredentials(true), Clock::default()).unwrap()
+    Cma::new(config(1), fake, TestCredentials(true), Clock::default()).unwrap()
 }
 fn request_body() -> Value {
     object([
@@ -127,7 +127,7 @@ fn request_body() -> Value {
 fn request_contract_and_original_keys_for_both_credential_routes() {
     for direct in [true, false] {
         let c = Cma::new(
-            config(4),
+            config(1),
             Fake::values(&["{}", "{}", "{}"]),
             TestCredentials(direct),
             Clock::default(),
@@ -180,7 +180,7 @@ fn writes_require_keys_and_unsafe_paths_fail_before_transport() {
         assert!(c.request(path, "POST", None, key, false).is_err());
     }
     assert!(c.transport.calls.lock().unwrap().is_empty());
-    let mut conf = config(4);
+    let mut conf = config(1);
     conf.token_base_url = "http://cma.example.invalid".into();
     assert!(
         Cma::new(
@@ -230,7 +230,7 @@ fn operation_observation_and_resource_metrics_do_not_change_admission() {
         r#"{"memory_bytes_used":12,"memory_bytes_limit":100,"memory_bytes_peak":30,"kills":2,"allocation_failures":1,"cpu_millis_limit":900}"#,
     ]));
     assert_eq!(c.operation("op_original").unwrap()["status"], "running");
-    let AgentResources::Available(r) = c.resources("agt_a").unwrap() else {
+    let AgentResources::Available(r) = c.resources("agt_a") else {
         panic!()
     };
     assert_eq!(
@@ -242,7 +242,7 @@ fn operation_observation_and_resource_metrics_do_not_change_admission() {
             r.allocation_failures,
             r.cpu_millis_limit
         ),
-        (12, 100, 30, 2, 1, 900)
+        (Some(12), Some(100), Some(30), Some(2), Some(1), Some(900))
     );
     assert_eq!(
         c.transport.calls.lock().unwrap()[1].path,
@@ -256,19 +256,104 @@ fn operation_observation_and_resource_metrics_do_not_change_admission() {
             .iter()
             .all(|c| c.method == "GET")
     );
-    for status in [404, 422] {
+    for status in [404, 410, 422] {
         let c = client(Fake::new(vec![Ok(Response {
             status,
             headers: BTreeMap::new(),
             body: b"{}".to_vec(),
         })]));
         assert_eq!(
-            c.resource_observation("agt_retired").unwrap(),
+            c.resource_observation("agt_retired"),
             AgentResources::Unavailable { status }
         );
     }
     let c = client(Fake::values(&[r#"{"memory_bytes_used":true}"#]));
-    assert!(c.resource_observation("agt_a").is_err());
+    assert_eq!(
+        c.resource_observation("agt_a"),
+        AgentResources::Unknown { status: None }
+    );
+}
+#[test]
+fn resources_allow_null_fields_and_never_fail_a_tick() {
+    let mut c = client(Fake::values(&[
+        r#"{"memory_bytes_used":null,"memory_bytes_limit":null,"memory_bytes_peak":null,"kills":null,"allocation_failures":null,"cpu_millis_limit":null}"#,
+    ]));
+    let AgentResources::Available(r) = c.resources("agt_a") else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            r.memory_bytes_used,
+            r.memory_bytes_limit,
+            r.memory_bytes_peak,
+            r.kills,
+            r.allocation_failures,
+            r.cpu_millis_limit
+        ),
+        (None, None, None, None, None, None)
+    );
+    for status in [500, 502, 503, 504] {
+        let mut c = client(Fake::new(vec![Ok(Response {
+            status,
+            headers: BTreeMap::new(),
+            body: b"server failure".to_vec(),
+        })]));
+        assert_eq!(
+            c.resources("agt_a"),
+            AgentResources::Unknown {
+                status: Some(status)
+            }
+        );
+    }
+    for body in [
+        b"{bad".to_vec(),
+        b"[]".to_vec(),
+        br#"{"kills":-1}"#.to_vec(),
+    ] {
+        let mut c = client(Fake::new(vec![Ok(Response {
+            status: 200,
+            headers: BTreeMap::new(),
+            body,
+        })]));
+        assert_eq!(
+            c.resources("agt_a"),
+            AgentResources::Unknown { status: None }
+        );
+    }
+    let mut c = client(Fake::new(vec![Err(Error::transport())]));
+    assert_eq!(
+        c.resources("agt_a"),
+        AgentResources::Unknown { status: None }
+    );
+    assert_eq!(
+        c.resources("invalid/agent"),
+        AgentResources::Unknown { status: None }
+    );
+}
+
+#[test]
+fn only_the_selected_transport_origin_is_required() {
+    let mut direct = config(1);
+    direct.proxy_base_url.clear();
+    client_with_config(direct, true).discover().unwrap();
+    let mut proxy = config(1);
+    proxy.token_base_url.clear();
+    proxy.proxy_base_url.clear(); // NyxID owns the service origin.
+    proxy.base_override = Some("http://unused.invalid".into());
+    client_with_config(proxy, false).discover().unwrap();
+    let mut overridden = config(1);
+    overridden.token_base_url.clear();
+    overridden.base_override = Some("https://cma.example.invalid".into());
+    client_with_config(overridden, true).discover().unwrap();
+}
+fn client_with_config(config: Config, direct: bool) -> Cma<Fake, TestCredentials, Clock> {
+    Cma::new(
+        config,
+        Fake::values(&["{}"]),
+        TestCredentials(direct),
+        Clock::default(),
+    )
+    .unwrap()
 }
 fn artifact(path: &str) -> Artifact {
     Artifact {
@@ -394,7 +479,7 @@ fn file_capacity_retries_only_twice_and_runtime_not_ready_returns_original_probl
     );
     assert!(c.time.sleeps.lock().unwrap().is_empty());
     let c = Cma::new(
-        config(4),
+        config(1),
         Fake::new(vec![Ok(response(json(WORKTREE))), refusal()]),
         TestCredentials(true),
         Clock {
@@ -406,56 +491,109 @@ fn file_capacity_retries_only_twice_and_runtime_not_ready_returns_original_probl
     assert!(c.read_artifacts("agt_a", &[artifact("a")]).is_err());
     assert!(c.time.sleeps.lock().unwrap().is_empty());
 }
-struct Concurrent {
-    barrier: Barrier,
-    active: AtomicUsize,
-    peak: AtomicUsize,
-    reads: AtomicUsize,
-}
-impl Transport for Concurrent {
-    fn execute(&self, r: Request) -> Result<Response> {
-        if !r.path.contains("/files/content?") {
-            return Ok(response(json(WORKTREE)));
-        }
-        let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(n, Ordering::SeqCst);
-        self.barrier.wait(); // first pair cannot complete without real overlap
-        let index = self.reads.fetch_add(1, Ordering::SeqCst);
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        assert!(index < 8);
-        let start = r.path.find("%2Ff").unwrap() + 4;
-        let path = format!("f{}", &r.path[start..r.path.find("&max_bytes").unwrap()]);
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let raw = format!("{}xx", path.strip_prefix('f').unwrap());
-        let mut record = file_record(&path);
-        record["sha256"] = sha256(raw.as_bytes()).into();
-        record["content_base64"] = STANDARD.encode(raw).into();
-        Ok(response(record))
-    }
-}
 #[test]
-fn one_result_reads_files_concurrently_with_a_hard_worker_bound() {
-    let t = Concurrent {
-        barrier: Barrier::new(2),
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-        reads: AtomicUsize::new(0),
-    };
-    let c = Cma::new(config(2), t, TestCredentials(true), Clock::default()).unwrap();
-    let artifacts = (0..8)
-        .map(|i| Artifact {
-            path: format!("f{i}"),
-            bytes: 3,
-            sha256: sha256(format!("{i}xx").as_bytes()),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        c.read_artifacts("agt_a", &artifacts).unwrap(),
-        (0..8)
-            .map(|i| format!("{i}xx").into_bytes())
-            .collect::<Vec<_>>()
+fn sequential_reads_per_agent_and_across_agents_by_default() {
+    let settings = Config::from_settings(&object([])).unwrap();
+    assert_eq!(settings.file_workers, 1);
+    let c = client(Fake::new(
+        (0..2)
+            .flat_map(|_| {
+                [
+                    Ok(response(json(WORKTREE))),
+                    Ok(response(file_record("a"))),
+                    Ok(response(file_record("b"))),
+                ]
+            })
+            .collect(),
+    ));
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for agent in ["agt_a", "agt_b"] {
+            let c = &c;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                assert_eq!(
+                    c.read_artifacts(agent, &[artifact("a"), artifact("b")])
+                        .unwrap(),
+                    vec![b"abc".to_vec(), b"abc".to_vec()]
+                );
+            });
+        }
+    });
+    let calls = c.transport.calls.lock().unwrap();
+    for batch in calls.chunks_exact(3) {
+        let agent_path = &batch[0].path;
+        assert!(!agent_path.contains("files/content"));
+        assert!(
+            batch[1]
+                .path
+                .starts_with(&format!("{agent_path}/files/content?"))
+        );
+        assert!(batch[1].path.contains("%2Fa&"));
+        assert!(
+            batch[2]
+                .path
+                .starts_with(&format!("{agent_path}/files/content?"))
+        );
+        assert!(batch[2].path.contains("%2Fb&"));
+    }
+    assert_ne!(calls[0].path, calls[3].path);
+}
+
+#[test]
+fn abort_on_first_failure_or_exhausted_file_capacity() {
+    for status in [409, 429, 422] {
+        let capacity = status != 422;
+        let failure = || {
+            Ok(Response {
+                status,
+                headers: BTreeMap::new(),
+                body: if capacity {
+                    br#"{"code":"file_capacity"}"#.to_vec()
+                } else {
+                    br#"{"code":"file_runtime_not_ready"}"#.to_vec()
+                },
+            })
+        };
+        let mut replies = vec![Ok(response(json(WORKTREE))), failure()];
+        if capacity {
+            replies.extend([failure(), failure()]);
+        }
+        let c = client(Fake::new(replies));
+        let e = c
+            .read_artifacts("agt_a", &[artifact("a"), artifact("b"), artifact("c")])
+            .unwrap_err();
+        assert_eq!(
+            e.kind,
+            if capacity {
+                ProblemKind::FileCapacity
+            } else {
+                ProblemKind::FileRuntimeNotReady
+            }
+        );
+        let calls = c.transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), if capacity { 4 } else { 2 });
+        assert!(calls[1..].iter().all(|call| call.path.contains("%2Fa&")));
+    }
+    let c = client(Fake::new(vec![
+        Ok(response(json(WORKTREE))),
+        Ok(response(object([]))),
+    ]));
+    assert!(
+        c.read_artifacts("agt_a", &[artifact("a"), artifact("b")])
+            .is_err()
     );
-    assert_eq!(c.transport.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(c.transport.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn artifact_batch_bytes_are_bounded_before_any_read() {
+    let c = client(Fake::values(&[]));
+    let mut a = artifact("a");
+    a.bytes = 30 * 1024 * 1024;
+    assert!(c.read_artifacts("agt_a", &[a, artifact("b")]).is_err());
+    assert!(c.transport.calls.lock().unwrap().is_empty());
 }
 #[test]
 fn retirement_requests_then_confirms_later_without_sleep_or_repeating_accepted_writes() {
@@ -644,6 +782,168 @@ fn saved_accepted_cleanup_is_reconciled_when_retired_sandbox_inventory_omits_it(
     );
 }
 #[test]
+fn accepted_sandbox_delete_followed_by_gone_completes_without_operator_check() {
+    for status in [404, 410] {
+        let c = client(Fake::new(vec![
+            Ok(response(json(r#"{"status":"active"}"#))),
+            Ok(response(json(r#"{"items":[]}"#))),
+            Ok(response(json(r#"{"items":[{}]}"#))),
+            Ok(response(object([]))),
+            Ok(Response {
+                status,
+                headers: BTreeMap::new(),
+                body: br#"{"code":"sandbox_not_found"}"#.to_vec(),
+            }),
+        ]));
+        let empty = BTreeSet::new();
+        let a = c
+            .cleanup_sandbox(sweep(&object([]), &empty, &empty, &100.into()))
+            .unwrap();
+        assert_eq!(a["sandbox_delete_outcome"], "accepted");
+        let b = c
+            .cleanup_sandbox(sweep(&a, &empty, &empty, &101.into()))
+            .unwrap();
+        assert_eq!(b["sandbox_retired"], true);
+        assert_eq!(b["sandbox_gone"], true);
+        assert!(b.get("operator_check").is_none());
+        assert_eq!(c.transport.calls.lock().unwrap().len(), 5);
+    }
+}
+
+#[test]
+fn accepted_sandbox_delete_still_active_replays_original_key_until_wait_bound() {
+    let mut replies = vec![];
+    for _ in 0..2 {
+        replies.extend(
+            Fake::values(&[
+                r#"{"status":"active"}"#,
+                r#"{"items":[]}"#,
+                r#"{"items":[{}]}"#,
+                r#"{}"#,
+            ])
+            .replies
+            .into_inner()
+            .unwrap(),
+        );
+    }
+    replies.extend(
+        Fake::values(&[
+            r#"{"status":"active"}"#,
+            r#"{"items":[]}"#,
+            r#"{"items":[{}]}"#,
+        ])
+        .replies
+        .into_inner()
+        .unwrap(),
+    );
+    let c = client(Fake::new(replies));
+    let empty = BTreeSet::new();
+    let a = c
+        .cleanup_sandbox(sweep(&object([]), &empty, &empty, &100.into()))
+        .unwrap();
+    let replay_at = 101.into();
+    let mut i = sweep(&a, &empty, &empty, &replay_at);
+    i.key = "replacement-must-not-be-used";
+    let b = c.cleanup_sandbox(i).unwrap();
+    assert_eq!(b["sandbox_delete_started_at"], 100);
+    assert!(b.get("operator_check").is_none());
+    assert!(b.get("sandbox_delete_attempts").is_none());
+    let d = c
+        .cleanup_sandbox(sweep(&b, &empty, &empty, &86500.into()))
+        .unwrap();
+    assert!(d["operator_check"].is_object());
+    let calls = c.transport.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter_map(|c| c.key.as_deref())
+            .collect::<Vec<_>>(),
+        ["original-sandbox-delete", "original-sandbox-delete"]
+    );
+    assert!(c.time.sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn gateway_write_failures_keep_original_keys_and_deterministic_sandbox_refusal_clears_them() {
+    for status in [502, 504] {
+        for action in ["stop", "delete"] {
+            let state = if action == "stop" { "ready" } else { "stopped" };
+            let c = client(Fake::new(vec![
+                Ok(response(object([("status", state.into())]))),
+                Ok(Response {
+                    status,
+                    headers: BTreeMap::new(),
+                    body: br#"{"code":"agent_not_found"}"#.to_vec(),
+                }),
+                Ok(response(object([("status", state.into())]))),
+                Ok(response(object([]))),
+            ]));
+            let a = c
+                .retire_agent("agt_a", "original", None, None, &object([]), &100.into())
+                .unwrap();
+            assert_eq!(a[format!("{action}_outcome")], "uncertain");
+            assert_eq!(a[format!("{action}_key")], format!("original-{action}"));
+            c.retire_agent("agt_a", "replacement", None, None, &a, &101.into())
+                .unwrap();
+            let calls = c.transport.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter_map(|c| c.key.as_deref())
+                    .collect::<Vec<_>>(),
+                [format!("original-{action}"), format!("original-{action}")]
+            );
+        }
+        let mut replies = vec![];
+        for code in [status, 422] {
+            replies.extend(
+                Fake::values(&[
+                    r#"{"status":"active"}"#,
+                    r#"{"items":[]}"#,
+                    r#"{"items":[{}]}"#,
+                ])
+                .replies
+                .into_inner()
+                .unwrap(),
+            );
+            replies.push(Ok(Response {
+                status: code,
+                headers: BTreeMap::new(),
+                body: b"{}".to_vec(),
+            }));
+        }
+        let c = client(Fake::new(replies));
+        let empty = BTreeSet::new();
+        let a = c
+            .cleanup_sandbox(sweep(&object([]), &empty, &empty, &100.into()))
+            .unwrap();
+        assert_eq!(a["sandbox_delete_outcome"], "uncertain");
+        let replay_at = 101.into();
+        let mut i = sweep(&a, &empty, &empty, &replay_at);
+        i.key = "replacement";
+        let b = c.cleanup_sandbox(i).unwrap();
+        for key in [
+            "sandbox_delete_outcome",
+            "sandbox_delete_key",
+            "sandbox_transport_error",
+        ] {
+            assert!(b.get(key).is_none());
+        }
+        assert_eq!(b["sandbox_delete_requested"], false);
+        assert_eq!(b["sandbox_delete_attempts"], 1);
+        assert_eq!(
+            c.transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c.key.as_deref())
+                .collect::<Vec<_>>(),
+            ["original-sandbox-delete", "original-sandbox-delete"]
+        );
+    }
+}
+#[test]
 fn full_dead_inventory_pages_are_bounded_and_pending_cursor_prevents_sandbox_delete() {
     let mut replies = vec![Ok(response(json(r#"{"status":"active"}"#)))];
     for n in 0..21 {
@@ -725,6 +1025,178 @@ fn uncertain_agent_writes_replay_original_key_without_spending_refusal_attempts(
         ]
     );
     assert!(c.time.sleeps.lock().unwrap().is_empty());
+}
+fn slot_is_live(cleanup: &Value) -> bool {
+    outreach_core::sandbox_pool::live_reference(
+        &object([
+            ("state", "completed".into()),
+            (
+                "data",
+                object([
+                    ("agent_id", "agt_a".into()),
+                    ("pool_sandbox_id", "sbx_a".into()),
+                    ("cleanup", cleanup.clone()),
+                ]),
+            ),
+        ]),
+        &object([("sandbox_id", "sbx_a".into())]),
+    )
+}
+
+#[test]
+fn uncertain_stop_and_failed_followup_get_keep_the_pool_slot_occupied() {
+    let c = client(Fake::new(vec![
+        Ok(response(json(r#"{"status":"ready"}"#))),
+        Err(Error::transport()),
+        Err(Error::transport()),
+        Ok(response(json(r#"{"status":"stopping"}"#))),
+    ]));
+    let a = c
+        .retire_agent("agt_a", "original", None, None, &object([]), &100.into())
+        .unwrap();
+    assert_eq!(a["stop_outcome"], "uncertain");
+    assert!(a["errors"].as_array().unwrap().is_empty());
+    assert!(slot_is_live(&a));
+    let b = c
+        .retire_agent("agt_a", "replacement", None, None, &a, &101.into())
+        .unwrap();
+    assert_eq!(b["stop_outcome"], "uncertain");
+    assert_eq!(b["stop_key"], "original-stop");
+    assert!(b["observation_error"].is_object());
+    assert!(slot_is_live(&b));
+    let d = c
+        .retire_agent("agt_a", "replacement", None, None, &b, &102.into())
+        .unwrap();
+    assert_eq!(d["status"], "stopping");
+    assert!(!slot_is_live(&d));
+    assert_eq!(
+        c.transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.method != "GET")
+            .count(),
+        1
+    );
+}
+
+struct CredentialsFailAfterInit(AtomicUsize);
+impl Credentials for CredentialsFailAfterInit {
+    fn access_token(&self) -> Result<Option<String>> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Some("synthetic-test-token".into()))
+        } else {
+            Err(Error::transport())
+        }
+    }
+}
+#[test]
+fn stop_errors_before_sending_return_err_and_preserve_old_cleanup() {
+    let prior = json(r#"{"cleanup_started_at":10,"transport_retries":2}"#);
+    let saved = prior.clone();
+    let listed = json(r#"{"status":"working"}"#);
+    let c = Cma::new(
+        config(1),
+        Fake::values(&[]),
+        TestCredentials(true),
+        Clock {
+            remaining: Some(Duration::ZERO),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let e = c
+        .retire_agent(
+            "agt_a",
+            "original",
+            Some(&listed),
+            None,
+            &prior,
+            &100.into(),
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ProblemKind::Deadline);
+    assert!(!e.request_may_have_been_sent);
+    assert!(c.transport.calls.lock().unwrap().is_empty());
+    let c = client(Fake::values(&[]));
+    let e = c
+        .retire_agent(
+            "agt_a",
+            "invalid\nkey",
+            Some(&listed),
+            None,
+            &prior,
+            &100.into(),
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ProblemKind::Invalid);
+    assert!(!e.request_may_have_been_sent);
+    assert!(c.transport.calls.lock().unwrap().is_empty());
+    let c = Cma::new(
+        config(1),
+        Fake::values(&[]),
+        CredentialsFailAfterInit(AtomicUsize::new(0)),
+        Clock::default(),
+    )
+    .unwrap();
+    let e = c
+        .retire_agent(
+            "agt_a",
+            "original",
+            Some(&listed),
+            None,
+            &prior,
+            &100.into(),
+        )
+        .unwrap_err();
+    assert!(!e.request_may_have_been_sent);
+    assert!(c.transport.calls.lock().unwrap().is_empty());
+    let c = client(Fake::new(vec![Err(Error::transport().before_send())]));
+    assert!(
+        c.retire_agent(
+            "agt_a",
+            "original",
+            Some(&listed),
+            None,
+            &prior,
+            &100.into()
+        )
+        .is_err()
+    );
+    assert_eq!(prior, saved);
+    assert!(slot_is_live(&prior));
+}
+
+#[test]
+fn deterministic_refusals_clear_uncertainty_and_pinned_agent_keys() {
+    for action in ["stop", "delete"] {
+        for status in [400, 403, 409, 422] {
+            let prior = object([
+                (&format!("{action}_outcome"), "uncertain".into()),
+                (&format!("{action}_key"), "original-key".into()),
+                (&format!("{action}_transport_error"), object([])),
+            ]);
+            let c = client(Fake::new(vec![
+                Ok(response(object([(
+                    "status",
+                    if action == "stop" { "ready" } else { "stopped" }.into(),
+                )]))),
+                Ok(Response {
+                    status,
+                    headers: BTreeMap::new(),
+                    body: b"{}".to_vec(),
+                }),
+            ]));
+            let r = c
+                .retire_agent("agt_a", "new", None, None, &prior, &100.into())
+                .unwrap();
+            for suffix in ["outcome", "key", "transport_error"] {
+                assert!(r.get(format!("{action}_{suffix}")).is_none());
+            }
+            assert_eq!(r["errors"][0]["status"], status);
+        }
+    }
 }
 #[test]
 fn cleanup_refusals_have_three_attempt_budget_but_observations_do_not() {
@@ -936,7 +1408,7 @@ fn actual_pool_lifecycle_consumes_the_core_checkpointed_intent() {
         saved,
         fake: Fake::values(&[r#"{"status":"pausing"}"#]),
     };
-    let mut c = Cma::new(config(4), t, TestCredentials(true), Clock::default()).unwrap();
+    let mut c = Cma::new(config(1), t, TestCredentials(true), Clock::default()).unwrap();
     pool.transition(&mut replay, &mut c, &mut ledger, "sbx_a", "pause")
         .unwrap();
     let calls = c.transport.fake.calls.lock().unwrap();
@@ -958,7 +1430,7 @@ fn credential_echoes_are_redacted_before_private_errors_cross_into_core() {
     assert!(!text.contains("synthetic-proxy-secret"));
     assert!(text.contains("file_capacity"));
     let c = Cma::new(
-        config(4),
+        config(1),
         Fake::values(&[]),
         TestCredentials(true),
         Clock {

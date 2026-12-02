@@ -18,7 +18,9 @@ pub struct Config {
     pub base_override: Option<String>,
     pub service: String,
     pub via_service: Option<String>,
-    /// Bounded per-result parallelism; defaults to Python's worker count (4).
+    /// Per-Agent file read workers, default 1. Raising this requires measured
+    /// evidence from CMA: concurrent reads cause file_capacity (2026-11-08).
+    /// Python's ARTIFACT_WORKERS=4 applies to Release upload/readback only.
     pub file_workers: usize,
 }
 impl Config {
@@ -31,7 +33,7 @@ impl Config {
             base_override: std::env::var("CMA_BASE_URL").ok().filter(|s| !s.is_empty()),
             service: "cma".into(),
             via_service: None,
-            file_workers: 4,
+            file_workers: 1,
         };
         config.validate()?;
         Ok(config)
@@ -40,22 +42,21 @@ impl Config {
         if !(1..=16).contains(&self.file_workers) {
             return Err(Error::invalid("Invalid CMA file concurrency"));
         }
-        for base in [&self.token_base_url, &self.proxy_base_url]
-            .into_iter()
-            .chain(self.base_override.iter())
+        Ok(())
+    }
+    fn validate_direct_origin(&self) -> Result<()> {
+        let base = self.base_override.as_ref().unwrap_or(&self.token_base_url);
+        let origin = base
+            .strip_prefix("https://")
+            .ok_or_else(|| Error::invalid("CMA requires HTTPS"))?;
+        let host = origin.split('/').next().unwrap_or_default();
+        if host.is_empty()
+            || host.contains('@')
+            || base.contains(['?', '#', '\r', '\n', '\"', '\\'])
         {
-            let origin = base
-                .strip_prefix("https://")
-                .ok_or_else(|| Error::invalid("CMA requires HTTPS"))?;
-            let host = origin.split('/').next().unwrap_or_default();
-            if host.is_empty()
-                || host.contains('@')
-                || base.contains(['?', '#', '\r', '\n', '\"', '\\'])
-            {
-                return Err(Error::invalid(
-                    "CMA requires an HTTPS origin without credentials",
-                ));
-            }
+            return Err(Error::invalid(
+                "CMA requires an HTTPS origin without credentials",
+            ));
         }
         Ok(())
     }
@@ -65,15 +66,26 @@ pub struct Cma<T, C, P> {
     pub(crate) credentials: C,
     pub(crate) time: P,
     pub(crate) config: Config,
+    // Python collects Agents serially too. Serialize complete batches, including
+    // retries, even if a caller shares this adapter between threads/Agents.
+    pub(crate) artifact_reads: std::sync::Mutex<()>,
 }
 impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
     pub fn new(config: Config, transport: T, credentials: C, time: P) -> Result<Self> {
         config.validate()?;
+        if credentials
+            .access_token()
+            .map_err(Error::before_send)?
+            .is_some()
+        {
+            config.validate_direct_origin()?;
+        }
         Ok(Self {
             transport,
             credentials,
             time,
             config,
+            artifact_reads: std::sync::Mutex::new(()),
         })
     }
     pub(crate) fn request(
@@ -95,9 +107,13 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         if key.is_some_and(|k| k.contains(['\r', '\n'])) {
             return Err(Error::invalid("Invalid CMA idempotency key"));
         }
-        let token = self.credentials.access_token()?;
+        let token = self
+            .credentials
+            .access_token()
+            .map_err(Error::before_send)?;
         let direct = token.is_some();
         let route = if let Some(token) = &token {
+            self.config.validate_direct_origin()?;
             Route::Direct {
                 base: self
                     .config
@@ -146,9 +162,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     },
                 )?,
             })
-            .map_err(|e| e.sanitized(token.as_deref()))?;
+            .map_err(|e| e.for_method(method).sanitized(token.as_deref()))?;
         if (300..400).contains(&response.status) {
-            return Err(Error::invalid("CMA credentials cannot follow redirects"));
+            return Err(Error::invalid("CMA credentials cannot follow redirects").after_send());
         }
         if response.status >= 400 {
             let body = parse_json(&response.body).unwrap_or_else(|_| {
@@ -164,7 +180,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     ),
                 ])
             });
-            return Err(Error::refused(response.status, body).sanitized(token.as_deref()));
+            return Err(Error::refused(response.status, body)
+                .for_method(method)
+                .sanitized(token.as_deref()));
         }
         if stream
             && let Some(id) = response
@@ -184,13 +202,15 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 ),
             ]));
         }
-        let value = parse_json(&response.body)?;
+        let value = parse_json(&response.body).map_err(Error::after_send)?;
         if let Some(status) = value["status"]
             .as_u64()
             .and_then(|s| u16::try_from(s).ok())
             .filter(|s| *s >= 400)
         {
-            return Err(Error::refused(status, value).sanitized(token.as_deref()));
+            return Err(Error::refused(status, value)
+                .for_method(method)
+                .sanitized(token.as_deref()));
         }
         if stream && s(&value["response_id"]).is_empty() {
             return Err(Error::admission_unknown());
@@ -231,37 +251,51 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
     pub fn workspaces(&self, sandbox: &str) -> Result<Value> {
         self.get(&format!("/api/v1/sandboxes/{}/workspaces", id(sandbox)?))
     }
-    pub fn resource_observation(&self, agent: &str) -> Result<AgentResources> {
-        let v = match self.get(&format!("/api/v1/agents/{}/resources", id(agent)?)) {
+    /// Best-effort telemetry. Callers must never propagate this endpoint with
+    /// `?` or let absent measurements fail a tick.
+    pub fn resource_observation(&self, agent: &str) -> AgentResources {
+        let v = match id(agent)
+            .and_then(|agent| self.get(&format!("/api/v1/agents/{agent}/resources")))
+        {
             Ok(v) => v,
-            Err(e) if matches!(e.status, Some(404 | 422)) => {
-                return Ok(AgentResources::Unavailable {
+            Err(e) if matches!(e.status, Some(404 | 410 | 422)) => {
+                return AgentResources::Unavailable {
                     status: e.status.unwrap_or(404),
-                });
+                };
             }
-            Err(e) => return Err(e),
+            Err(e) => return AgentResources::Unknown { status: e.status },
         };
+        if !v.is_object() {
+            return AgentResources::Unknown { status: None };
+        }
         let n = |key| {
-            v[key]
-                .as_u64()
-                .ok_or_else(|| Error::invalid("Invalid CMA resource measurement"))
+            if v[key].is_null() {
+                Some(None)
+            } else {
+                v[key].as_u64().map(Some)
+            }
         };
-        Ok(AgentResources::Available(SandboxResources {
-            memory_bytes_used: n("memory_bytes_used")?,
-            memory_bytes_limit: n("memory_bytes_limit")?,
-            memory_bytes_peak: n("memory_bytes_peak")?,
-            kills: n("kills")?,
-            allocation_failures: n("allocation_failures")?,
-            cpu_millis_limit: n("cpu_millis_limit")?,
-        }))
+        let measurements = || {
+            Some(SandboxResources {
+                memory_bytes_used: n("memory_bytes_used")?,
+                memory_bytes_limit: n("memory_bytes_limit")?,
+                memory_bytes_peak: n("memory_bytes_peak")?,
+                kills: n("kills")?,
+                allocation_failures: n("allocation_failures")?,
+                cpu_millis_limit: n("cpu_millis_limit")?,
+            })
+        };
+        measurements()
+            .map(AgentResources::Available)
+            .unwrap_or(AgentResources::Unknown { status: None })
     }
 }
 impl<T: Transport, C: Credentials, P: TimePort> CmaPool for Cma<T, C, P> {
     fn sandbox(&mut self, id_: &str) -> StageResult<Value> {
         Ok(self.get(&format!("/api/v1/sandboxes/{}", id(id_)?))?)
     }
-    fn resources(&mut self, agent: &str) -> StageResult<AgentResources> {
-        Ok(self.resource_observation(agent)?)
+    fn resources(&mut self, agent: &str) -> AgentResources {
+        self.resource_observation(agent)
     }
     fn lifecycle(&mut self, permit: Persisted<LifecycleIntent>) -> StageResult<Value> {
         let i = permit.intent();

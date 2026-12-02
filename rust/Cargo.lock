@@ -265,6 +265,9 @@ name = "outreach-mail"
 version = "0.1.0"
 dependencies = [
  "base64",
+name = "outreach-live"
+version = "0.1.0"
+dependencies = [
  "outreach-canon",
  "outreach-core",
  "regex",

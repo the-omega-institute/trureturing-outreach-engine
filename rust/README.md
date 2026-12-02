@@ -80,6 +80,8 @@ inputs or current source snapshots enter committed vectors.
 The dependency audit allows MIT, Apache-2.0, BSD-3-Clause and Zlib licenses and denies
 advisories, yanked dependencies, duplicate dependency versions, wildcard versions,
 and unknown registries/Git sources. Its only license exclusion is the local
+
+and unknown registries/Git sources. Its only license exclusion is the six local
 unpublished workspace packages: this repository has no declared license, and this
 slice does not assign one. All third-party dependencies are audited. There are no
 advisory exceptions.
@@ -1275,3 +1277,83 @@ Remaining cutover work includes converging this crate with the merged
 production composition, the real scheduled entry point, actual provider receipt
 verification and rollback acceptance. An interrupted task-Release upload still
 needs a cleanup entry so its name does not keep returning 422. This slice performs no production request and retires no path.
+
+## Live Mathesis and scientific package adapters (opt-in library)
+
+`outreach-live` now implements `mathesis_delivery::MathesisClient`,
+`mathesis_delivery::DeliveryServices` and `publication::ShortNoteService`.
+This library is not connected to a command, workflow or production ledger.
+The pure core still owns selection, retries/backoff, reservation, version
+predecessors, immutable Zenodo publication requests and receipt reconciliation.
+No Python code or scheduled entry point changes in this slice.
+
+Composition is explicit:
+
+- `Mathesis<T, C>` accepts a byte `Transport`, a small credential port and the
+  verified installation's Mathesis URL/owner. `Curl` is the live HTTPS byte
+  transport; it refuses authenticated redirects, disables implicit retries and
+  curl configuration, and receives sensitive headers on stdin. Tokens follow
+  `MATHESIS_ACCESS_TOKEN` then `CMA_ACCESS_TOKEN`, cached for that client as in
+  Python. It preserves manuscript/submission handles and exact collection
+  envelopes, names, lowercase hashes and source bytes. File reads are bounded
+  to 30 MiB; metadata transport has Python's existing unbounded JSON response
+  behavior. Timeouts are explicit 60-second inactivity intervals (30 seconds
+  for the short-note service's public readback).
+- `Notes<G, V>` reads reviewed Release artifacts, verifies their task/tag/size/
+  hash identity, selects the existing legacy/canonical/handoff package, and
+  prepares byte-identical canonical filenames and manifests in Rust. Non-ZIP
+  short notes retain the current wait for a Mathesis ZIP handoff. The narrowly
+  scoped `PythonValidators` runs existing local metadata/PDF/ZIP validation and
+  ZIP-member inspection only; it cannot run a tick or access a provider.
+  Configure its engine root, temporary root and CPython 3.12 executable explicitly.
+- `Services<P, A, G, C>` composes `DeliveryServices` from a fenced `Persistence`
+  authority, the coordinator's `Admission`, a private catalog port and a
+  Release store. `Gh` supplies live Release reads and the two link effects,
+  consuming the original sealed permit at each write. It preserves existing gh
+  authentication and takes the private repository explicitly; paths and catalog
+  values must be resolved by the composition root using `managed.location`'s
+  existing configuration contract. It neither discovers nor initializes data.
+  `FileCatalog` reads the current table at the queue boundary, preserving pause
+  changes since this tick began.
+- `queue_public_link` stages and reads back the existing hash-named
+  `link-mathesis` request. `record_mathesis` verifies bibliography and both public
+  files before updating the existing Release-body receipt, preserving Zenodo
+  record IDs/DOIs and refusing older versions. It supports the existing public
+  venue receipt and collection receipt channels. The current core continues to
+  stage `publish` requests for the existing short-note worker; this adapter does
+  not create a Zenodo deposit or replace that worker's deposition/Pages loop.
+
+The architecture checker explicitly permits `outreach-live -> core/model/canon`,
+with no reverse dependency or ledger dependency. No port shape or core policy
+changes: only the existing pure package helpers and collection receipt/readback
+checks become public for reuse. No new third-party dependencies are introduced.
+
+Parity source map (line numbers at `3573ba0`): Mathesis endpoints, headers,
+owner verification and upload limits in `managed/mathesis.py:24–158`;
+hosted token selection in `managed/mathesis_delivery.py:507–509,548–550`;
+bounded HTTP error classification in `managed/mathesis_delivery.py:160–179`;
+artifact identity/materialization and package selection in
+`managed/publication.py:44–112,339–433`; local validators and canonical preparation
+in `scripts/short_notes/workflow.py:91–99,301–345`; collection receipt/readback
+and reading-link request in `managed/pre_reviewed.py:275–314`; immutable request
+staging/readback in `scripts/short_notes/service.py:267–303,344–372`; public
+Mathesis receipt recording in `scripts/short_notes/service.py:520–609,639–650`;
+and gh read/write commands in `scripts/short_notes/workflow.py:348–397`.
+MIME boundary generation is deterministic and collision-checked rather than
+UUID-based; boundary bytes are explicitly excluded from the existing recorded
+multipart identity. Metadata, names and file parts remain exact.
+
+Synthetic adapter tests pass real sealed permits from core through the live
+adapters and a fake transport. They compare multipart parts and immutable
+reading-link request bytes with committed Python scenarios, exercise lost POST
+responses, HTTP 409, failed saves, altered artifacts, readback failure/recovery,
+withdrawal ordering, metadata projection, handoff selection and real local ZIP
+validation. No test contacts a provider. Run them with the required workspace
+gates; `python3.12 rust/scenarios.py` compares all 2,369 current scenarios.
+
+Cutover still requires the shared fenced production ledger implementation,
+production composition/configuration, the remaining provider ports (including
+the publication core's `GitHubReleases` registration/staging authority), and the
+real scheduled Rust entry point with shadow/rollback acceptance. Production
+credentials, network/TLS/proxy behavior and actual provider receipts were not
+exercised by this offline slice. No execution path has been retired.

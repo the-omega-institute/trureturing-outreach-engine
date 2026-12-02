@@ -1,6 +1,9 @@
 use crate::*;
 use std::collections::BTreeMap;
+use std::{ffi::OsString, path::PathBuf};
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
+#[cfg(test)]
+mod live_tests;
 
 /// Secrets deliberately have no Debug/Serialize implementation. Runtime custody
 /// exports OUTREACH_GRAPH_ACCESS_TOKEN (managed/mailbox.py:1166-1174).
@@ -48,28 +51,66 @@ pub trait HttpTransport {
     fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 /// No redirects, including session URLs; errors never retain URLs or credentials.
-pub struct LiveTransport;
+pub struct LiveTransport {
+    curl: PathBuf,
+    environment: BTreeMap<OsString, OsString>,
+}
 impl LiveTransport {
     pub fn new() -> StageResult<Self> {
-        Ok(Self)
+        let curl = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|directory| directory.join("curl"))
+            .find(|path| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    path.metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    path.is_file()
+                }
+            })
+            .and_then(|path| path.canonicalize().ok())
+            .ok_or_else(|| error("OSError", "curl executable was not found"))?;
+        Ok(Self {
+            curl,
+            environment: proxy_ca_environment(std::env::vars_os()),
+        })
     }
+}
+fn proxy_ca_environment(
+    variables: impl Iterator<Item = (OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
+    const ALLOWED: &[&str] = &[
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    variables
+        .filter(|(key, _)| key.to_str().is_some_and(|k| ALLOWED.contains(&k)))
+        .collect()
 }
 impl HttpTransport for LiveTransport {
     fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let body = request
-            .body
-            .as_ref()
-            .map(|raw| crate::storage::PrivateFile::new(raw))
-            .transpose()
-            .map_err(|_| TransportError::Connection)?;
         let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-        if request.url.contains(['\r', '\n'])
+        if request.url.contains(['\r', '\n', '\0'])
             || request
                 .headers
                 .iter()
-                .any(|(k, v)| k.contains(['\r', '\n']) || v.contains(['\r', '\n']))
+                .any(|(k, v)| k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']))
         {
             return Err(TransportError::Connection);
         }
@@ -77,13 +118,16 @@ impl HttpTransport for LiveTransport {
         for (k, v) in request.headers {
             config.push_str(&format!("header = \"{}: {}\"\n", escape(&k), escape(&v)));
         }
-        if let Some(body) = &body {
-            config.push_str(&format!(
-                "data-binary = \"@{}\"\n",
-                escape(&body.path.to_string_lossy())
-            ));
+        if request.body.is_some() {
+            config.push_str("data-binary = \"@-\"\n");
         }
-        let mut child = Command::new("curl")
+        // stdin carries arbitrary binary bodies. curl's separate config input
+        // keeps the URL/bearer out of argv; only that config touches disk.
+        let config = crate::storage::PrivateFile::new(config.as_bytes())
+            .map_err(|_| TransportError::Connection)?;
+        let mut child = Command::new(&self.curl)
+            .env_clear()
+            .envs(&self.environment)
             .args([
                 "--disable",
                 "--silent",
@@ -94,35 +138,41 @@ impl HttpTransport for LiveTransport {
                 "--http1.1",
                 "--proto",
                 "=https",
-                "--max-time",
+                "--connect-timeout",
                 &request.timeout_seconds.to_string(),
+                "--speed-limit",
+                "1",
+                "--speed-time",
+                &request.timeout_seconds.to_string(),
+                "--max-time",
+                &request
+                    .timeout_seconds
+                    .saturating_mul(60)
+                    .max(3600)
+                    .to_string(),
                 "--request",
                 &request.method,
                 "--config",
-                "-",
             ])
+            .arg(&config.path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| TransportError::Connection)?;
-        let write = child
-            .stdin
-            .take()
-            .ok_or(TransportError::Connection)?
-            .write_all(config.as_bytes());
-        if write.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(TransportError::Connection);
-        }
+        let mut stdin = child.stdin.take().expect("piped curl stdin");
+        // Drain stdout while writing so early responses cannot fill the pipe.
+        let writer =
+            std::thread::spawn(move || request.body.map_or(Ok(()), |body| stdin.write_all(&body)));
         let output = child
             .wait_with_output()
-            .map_err(|_| TransportError::Connection)?;
+            .map_err(|_| TransportError::Connection);
+        let write = writer.join();
+        let output = output?;
         if output.status.code() == Some(28) {
             return Err(TransportError::Timeout);
         }
-        if !output.status.success() {
+        if !output.status.success() || !matches!(write, Ok(Ok(()))) {
             return Err(TransportError::Connection);
         }
         parse_response(&output.stdout)

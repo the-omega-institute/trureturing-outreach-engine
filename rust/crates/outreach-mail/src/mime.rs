@@ -45,6 +45,28 @@ fn encoded_header(value: &str) -> String {
     }
     parts.join("\r\n ")
 }
+fn address_header(name: &str, value: &str) -> StageResult<String> {
+    let mut out = format!("{name}:");
+    let mut width = out.len();
+    let mut addresses = value.split(", ").peekable();
+    while let Some(address) = addresses.next() {
+        let comma = if addresses.peek().is_some() { "," } else { "" };
+        let token = format!("{}{comma}", encoded_header(address));
+        if width + 1 + token.len() > 78 {
+            out.push_str("\r\n");
+            width = 0;
+        }
+        out.push(' ');
+        out.push_str(&token);
+        width += 1 + token.len();
+    }
+    check(
+        out.split("\r\n").all(|line| line.len() <= 998),
+        "MIME recipient header exceeds the line length limit",
+    )?;
+    out.push_str("\r\n");
+    Ok(out)
+}
 fn lines(raw: &[u8]) -> String {
     let encoded = STANDARD.encode(raw);
     encoded
@@ -93,7 +115,11 @@ pub(crate) fn reply(
     ] {
         safe(&value)?;
         if !value.is_empty() {
-            out.push_str(&format!("{name}: {}\r\n", encoded_header(&value)));
+            if ["To", "Cc"].contains(&name) {
+                out.push_str(&address_header(name, &value)?);
+            } else {
+                out.push_str(&format!("{name}: {}\r\n", encoded_header(&value)));
+            }
         }
     }
     if let Some(index) = header(source, "thread-index")
@@ -102,8 +128,12 @@ pub(crate) fn reply(
     {
         let topic = header(source, "thread-topic")
             .last()
+            .filter(|topic| !topic.is_empty())
             .cloned()
-            .unwrap_or_else(|| s(&source["subject"]).to_owned());
+            .or_else(|| {
+                (!s(&source["subject"]).is_empty()).then(|| s(&source["subject"]).to_owned())
+            })
+            .unwrap_or_else(|| s(&packet["subject"]).to_owned());
         safe(&topic)?;
         out.push_str(&format!(
             "Thread-Index: {index}\r\nThread-Topic: {}\r\n",

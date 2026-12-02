@@ -9,10 +9,11 @@ use outreach_core::{
 };
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 mod render;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -82,7 +83,7 @@ pub(crate) struct PrivateFile {
 impl PrivateFile {
     pub fn new(raw: &[u8]) -> StageResult<Self> {
         let directory = PrivateDir::new()?;
-        let path = directory.file("body", raw)?;
+        let path = directory.file("config", raw)?;
         Ok(Self {
             path,
             _directory: directory,
@@ -103,7 +104,18 @@ pub trait Commands {
     ) -> StageResult<CommandOutput>;
     fn sleep(&mut self, seconds: u64);
 }
-pub struct LiveCommands;
+/// One caller-owned monotonic deadline covers every command and retry in a run.
+pub struct LiveCommands {
+    deadline: Instant,
+}
+impl LiveCommands {
+    pub fn new(deadline: Instant) -> Self {
+        Self { deadline }
+    }
+}
+// The live process adapter samples the caller's monotonic deadline. Pure core
+// stages continue to receive time through their ports.
+#[allow(clippy::disallowed_methods)]
 impl Commands for LiveCommands {
     fn run(
         &mut self,
@@ -111,6 +123,12 @@ impl Commands for LiveCommands {
         args: &[String],
         cwd: Option<&Path>,
     ) -> StageResult<CommandOutput> {
+        if Instant::now() >= self.deadline {
+            return Err(error(
+                "TimeoutError",
+                "Mailbox data command deadline exceeded",
+            ));
+        }
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::null())
@@ -119,17 +137,75 @@ impl Commands for LiveCommands {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let out = cmd
-            .output()
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
+            .spawn()
             .map_err(|_| error("OSError", "Mailbox data command failed"))?;
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut out = vec![];
+                pipe.read_to_end(&mut out).map(|_| out)
+            })
+        };
+        let stdout = read(Box::new(child.stdout.take().expect("piped stdout")));
+        let stderr = read(Box::new(child.stderr.take().expect("piped stderr")));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if stdout.is_finished() && stderr.is_finished() => {
+                    break Ok(status);
+                }
+                Err(_) => break Err(error("OSError", "Mailbox data command failed")),
+                _ if Instant::now() >= self.deadline => {
+                    break Err(error(
+                        "TimeoutError",
+                        "Mailbox data command deadline exceeded",
+                    ));
+                }
+                _ => std::thread::sleep(
+                    self.deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                ),
+            }
+        };
+        if status.is_err() {
+            // git/gh may spawn credential helpers; stop the entire task group so
+            // inherited pipes cannot keep the readers or deadline wait alive.
+            #[cfg(unix)]
+            {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout = stdout.join();
+        let stderr = stderr.join();
+        let status = status?;
+        let bytes = |result: std::thread::Result<std::io::Result<Vec<u8>>>| {
+            result
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| error("OSError", "Mailbox data command read failed"))
+        };
         Ok(CommandOutput {
-            success: out.status.success(),
-            stdout: out.stdout,
-            stderr: out.stderr,
+            success: status.success(),
+            stdout: bytes(stdout)?,
+            stderr: bytes(stderr)?,
         })
     }
     fn sleep(&mut self, seconds: u64) {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        std::thread::sleep(
+            Duration::from_secs(seconds)
+                .min(self.deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 fn strings(args: &[&str]) -> Vec<String> {
@@ -564,8 +640,72 @@ impl<P: Commands> MailRegistry for ContactStore<P> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Live deadline tests measure monotonic elapsed time.
 mod tests {
     use super::*;
+    #[test]
+    fn live_commands_drains_both_pipes_and_preserves_exit_status() {
+        let mut commands = LiveCommands::new(Instant::now() + Duration::from_secs(10));
+        let out = commands.run("/bin/sh", &strings(&["-c", "i=0; while [ $i -lt 5000 ]; do printf 'stdout\\n'; printf 'stderr\\n' >&2; i=$((i+1)); done; exit 7"]), None).expect("process output");
+        assert!(!out.success);
+        assert_eq!(out.stdout, b"stdout\n".repeat(5000));
+        assert_eq!(out.stderr, b"stderr\n".repeat(5000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_commands_kills_gh_git_and_helpers_at_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        for program in ["gh", "git"] {
+            let temp = PrivateDir::new().expect("temp");
+            let script = temp.path.join(program);
+            fs::write(&script, b"#!/bin/sh\nprintf '%s\\n' \"$$\" > parent-pid\n/bin/sleep 30 &\nprintf '%s\\n' \"$!\" > helper-pid\nwait\n").expect("fake command");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("executable");
+            let started = Instant::now();
+            let mut commands = LiveCommands::new(started + Duration::from_secs(2));
+            let e = commands
+                .run(script.to_str().expect("path"), &[], Some(&temp.path))
+                .err()
+                .expect("deadline");
+            assert_eq!(e.summary["type"], "TimeoutError");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "deadline must bound pipe draining too"
+            );
+            for file in ["parent-pid", "helper-pid"] {
+                let pid = fs::read_to_string(temp.path.join(file)).expect("PID");
+                assert!(pid.trim().parse::<u32>().expect("started process ID") > 0);
+            }
+            // Both the shell and its 30-second helper inherit the output
+            // pipes. Bounded return after joining both readers proves EOF
+            // arrived from the entire group; run also reaps the direct child.
+            // The same absolute deadline also forbids starting a later retry.
+            assert_eq!(
+                commands
+                    .run("/no-such-command", &[], None)
+                    .err()
+                    .expect("expired")
+                    .summary["type"],
+                "TimeoutError"
+            );
+        }
+    }
+
+    #[test]
+    fn live_commands_retry_wait_stops_at_caller_deadline() {
+        let started = Instant::now();
+        let mut commands = LiveCommands::new(started + Duration::from_millis(30));
+        commands.sleep(30);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            commands
+                .run("/no-such-command", &[], None)
+                .err()
+                .expect("expired")
+                .summary["type"],
+            "TimeoutError"
+        );
+    }
     #[derive(Default)]
     struct Fake {
         calls: Vec<Vec<String>>,

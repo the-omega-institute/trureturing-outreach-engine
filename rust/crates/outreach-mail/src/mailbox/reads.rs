@@ -230,10 +230,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> intake::Mailbox for GraphMail
                     &[("$search", search), ("$top", "25".into())],
                     false,
                 )?;
-                let latest = rows
-                    .iter()
-                    .filter(|m| m["isDraft"] != true && recipients(m).contains(&recipient))
-                    .max_by_key(|m| instant(&m["sentDateTime"]));
+                let latest = latest_message(
+                    rows.iter()
+                        .filter(|m| m["isDraft"] != true && recipients(m).contains(&recipient)),
+                    "sentDateTime",
+                )?;
                 if let Some(m) = latest {
                     check(
                         !s(&m["conversationId"]).is_empty(),

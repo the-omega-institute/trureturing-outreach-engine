@@ -113,3 +113,29 @@ fn stamp(at: f64) -> StageResult<String> {
 fn instant(v: &Value) -> i64 {
     outreach_core::gates::instant_micros(v).unwrap_or(i64::MIN)
 }
+
+fn checked_instant(v: &Value) -> StageResult<i64> {
+    outreach_core::gates::instant_micros(v).ok_or_else(|| {
+        error(
+            "GateError",
+            "Invalid mailbox timestamp; a timezone is required",
+        )
+    })
+}
+
+/// Like Python's max: retain the first row on ties, and validate every key.
+fn latest_message<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+    field: &str,
+) -> StageResult<Option<&'a Value>> {
+    let mut latest = None;
+    let mut maximum = i64::MIN;
+    for row in rows {
+        let at = checked_instant(&row[field])?;
+        if latest.is_none() || at > maximum {
+            latest = Some(row);
+            maximum = at;
+        }
+    }
+    Ok(latest)
+}

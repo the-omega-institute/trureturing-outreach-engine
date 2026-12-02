@@ -86,6 +86,7 @@ impl Credentials for Credential {
 struct Time {
     sleeps: Vec<u64>,
     defer: bool,
+    random_error: Option<Value>,
 }
 impl Runtime for Time {
     fn now(&mut self) -> f64 {
@@ -95,7 +96,9 @@ impl Runtime for Time {
         self.sleeps.push(s);
     }
     fn random_byte(&mut self) -> StageResult<u8> {
-        Ok(0)
+        self.random_error
+            .clone()
+            .map_or(Ok(0), |summary| Err(StageError { summary }))
     }
     fn before_next_page(&mut self) -> bool {
         !self.defer
@@ -390,7 +393,7 @@ impl delivery::SendBoundary for Refuse {
     }
 }
 #[test]
-fn refused_reviewed_version_and_owner_route_never_reach_send() {
+fn refused_reviewed_version_never_reaches_send() {
     let p = packet();
     let m = message(&p);
     let a = attachment(&p);
@@ -413,20 +416,6 @@ fn refused_reviewed_version_and_owner_route_never_reach_send() {
             .iter()
             .all(|c| !s(&c["url"]).ends_with("/send"))
     );
-    for field in ["routing", "user_decision_ever"] {
-        let mut p = p.clone();
-        if field == "routing" {
-            p["routing"] = object([("mail", "owner".into())]);
-        } else {
-            p[field] = true.into();
-        }
-        let mut b = box_with(vec![]);
-        assert!(
-            b.submit_reviewed(&p, "stable-attempt", &mut boundary)
-                .is_err()
-        );
-        assert!(b.graph.transport.calls.is_empty());
-    }
 }
 #[test]
 fn successful_send_is_single_call_and_only_lookup_returns_verified_receipt() {
@@ -464,6 +453,106 @@ fn successful_send_is_single_call_and_only_lookup_returns_verified_receipt() {
         s(&b.graph.transport.calls.last().expect("send")["url"]).contains("draft%20%2F%2B/send")
     );
 }
+
+fn inbound(p: &Value) -> Value {
+    let mut m = message(p);
+    m["id"] = "source".into();
+    m["internetMessageId"] = p["latest_inbound_message_id"].clone();
+    m["conversationId"] = p["thread_id"].clone();
+    m["isDraft"] = false.into();
+    m["from"]["emailAddress"]["address"] = p["to"][0].clone();
+    m["toRecipients"] = vec![object([(
+        "emailAddress",
+        object([("address", p["sender"].clone())]),
+    )])]
+    .into();
+    m["receivedDateTime"] = "2033-05-18T03:30:00Z".into();
+    m
+}
+fn reply_packet() -> Value {
+    let mut p = packet();
+    p["kind"] = "reply".into();
+    p["thread_id"] = "thread".into();
+    p["latest_inbound_message_id"] = "<inbound>".into();
+    p
+}
+#[test]
+fn auto_routed_reviewed_letter_with_user_decision_history_is_submitted() {
+    // This committed scenario contains a reviewed auto route and real user
+    // decision history, with intact workflow/review bindings.
+    let case = parsed(include_str!(
+        "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_actual_user_answer_produces_new_reviewed_academic_letter-1.json"
+    ));
+    let row = array(&case["initial_rows"]["tasks"]["rows"])
+        .iter()
+        .find(|r| r["state"] == "awaiting-mailbox")
+        .expect("reviewed task");
+    assert_eq!(row["data"]["result"]["routing"]["mail"], "auto");
+    let p = &row["data"]["result"]["packet"];
+    assert_eq!(p["user_decision_ever"], true);
+    let source = inbound(p);
+    let mut draft = message(p);
+    draft["conversationId"] = p["thread_id"].clone();
+    let mut b = box_with(vec![
+        response(object([("mail", p["sender"].clone())])),
+        page(vec![source.clone()]),
+        page(vec![]),
+        page(vec![source.clone()]),
+        response(source),
+        response(object([("id", draft["id"].clone())])),
+        response(draft),
+        page(vec![attachment(p)]),
+        response(object([])),
+    ]);
+    let (tables, refused) = core_delivery(&case, &mut b, false);
+    assert!(!refused);
+    assert!(
+        array(&tables["attempts"]["rows"])
+            .iter()
+            .any(|a| a["status"] == "accepted")
+    );
+    assert_eq!(
+        b.graph
+            .transport
+            .calls
+            .iter()
+            .filter(|c| s(&c["url"]).ends_with("/send"))
+            .count(),
+        1
+    );
+    assert!(b.graph.transport.responses.is_empty());
+}
+
+#[test]
+fn not_sent_preserves_original_preparation_reason_truncated_to_300_characters() {
+    for (message, kind) in [
+        ("Invalid attachment base64".to_owned(), "ValueError"),
+        ("é".repeat(350), "OSError"),
+        (String::new(), "OSError"),
+    ] {
+        let p = reply_packet();
+        let source = inbound(&p);
+        let mut b = box_with(vec![page(vec![source.clone()]), response(source)]);
+        b.graph.runtime.random_error = Some(error(kind, &message).summary);
+        let mut boundary = Refuse { called: 0 };
+        let e = b
+            .submit_reviewed(&p, "stable-attempt", &mut boundary)
+            .expect_err("NotSent");
+        assert_eq!(e.summary["type"], "NotSent");
+        let expected = if message.is_empty() {
+            kind.to_owned()
+        } else {
+            message
+        };
+        assert_eq!(
+            e.summary["message"],
+            expected.chars().take(300).collect::<String>()
+        );
+        assert_eq!(boundary.called, 0);
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
 #[test]
 fn retry_policy_does_not_repeat_writes_or_429_and_secrets_are_not_echoed() {
     for (method, status, count) in [("GET", 503, 3), ("GET", 429, 1), ("POST", 503, 1)] {
@@ -535,8 +624,11 @@ fn changed_attachment_bytes_and_to_cc_swap_cannot_match() {
     assert!(!b.matches(&m, &p, true).expect("compare"));
 }
 
-#[test]
-fn actual_core_send_checkpoint_refusal_prevents_http_send() {
+fn core_delivery(
+    case: &Value,
+    b: &mut GraphMailbox<Fake, Credential, Time>,
+    refuse_checkpoint: bool,
+) -> (Value, bool) {
     use outreach_core::{
         Environment,
         ingest::Replay,
@@ -544,6 +636,7 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
         persistence::{Ledger, Persisted, SavedSnapshot},
     };
     struct Saver {
+        refuse_checkpoint: bool,
         refused: bool,
         saved: usize,
     }
@@ -552,9 +645,10 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
             "synthetic"
         }
         fn save_forced(&mut self, tables: &Value) -> StageResult<SavedSnapshot> {
-            if array(&tables["events"]["rows"])
-                .last()
-                .is_some_and(|e| e["action"] == "send-call")
+            if self.refuse_checkpoint
+                && array(&tables["events"]["rows"])
+                    .last()
+                    .is_some_and(|e| e["action"] == "send-call")
             {
                 self.refused = true;
                 return Err(error("GateError", "Reviewed version checkpoint refused"));
@@ -584,9 +678,6 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
             Ok(None)
         }
     }
-    let case = parsed(include_str!(
-        "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_non_home_domain_with_similar_suffix_still_auto_sends-1.json"
-    ));
     let mut tables = object([]);
     for (path, encoded) in case["initial_files"].as_object().expect("synthetic files") {
         let name = path.trim_start_matches("tables/").trim_end_matches(".json");
@@ -607,6 +698,30 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
         &env,
         &resource,
     );
+    let mut ledger = Ledger::new(Saver {
+        refuse_checkpoint,
+        refused: false,
+        saved: 0,
+    });
+    delivery::advance(
+        &mut replay,
+        b,
+        &mut Registry,
+        &mut ledger,
+        &delivery::Options {
+            queue_now: 2_000_000_000.,
+            ..Default::default()
+        },
+    )
+    .expect("stage handles refusal");
+    (replay.tables, ledger.services().refused)
+}
+
+#[test]
+fn actual_core_send_checkpoint_refusal_prevents_http_send() {
+    let case = parsed(include_str!(
+        "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_non_home_domain_with_similar_suffix_still_auto_sends-1.json"
+    ));
     let p = case["initial_rows"]["tasks"]["rows"][0]["data"]["result"]["packet"].clone();
     let mut source = message(&p);
     source["id"] = "source".into();
@@ -634,25 +749,8 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
         response(m),
         page(vec![a]),
     ]);
-    let mut ledger = Ledger::new(Saver {
-        refused: false,
-        saved: 0,
-    });
-    delivery::advance(
-        &mut replay,
-        &mut b,
-        &mut Registry,
-        &mut ledger,
-        &delivery::Options {
-            queue_now: 2_000_000_000.,
-            ..Default::default()
-        },
-    )
-    .expect("stage handles refusal");
-    assert!(
-        ledger.services().refused,
-        "Actual core SendBoundary must be reached"
-    );
+    let (tables, refused) = core_delivery(&case, &mut b, true);
+    assert!(refused, "Actual core SendBoundary must be reached");
     assert!(
         b.graph
             .transport
@@ -661,7 +759,7 @@ fn actual_core_send_checkpoint_refusal_prevents_http_send() {
             .all(|c| !s(&c["url"]).ends_with("/send"))
     );
     assert!(
-        !array(&replay.tables["tasks"]["rows"])
+        !array(&tables["tasks"]["rows"])
             .iter()
             .any(|r| r["state"] == "completed")
     );
@@ -862,4 +960,240 @@ fn genuine_inbound_thread_index_matches_python_and_long_values_stay_raw() {
     assert_eq!(decoded["mime"]["thread-index"], child);
     assert_eq!(decoded["body"], p["body"]);
     assert!(crate::mime::child_index("invalid!", now, 0).is_none());
+}
+
+#[test]
+fn cross_conversation_guard_holds_task_through_core() {
+    let case = parsed(include_str!(
+        "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_non_home_domain_with_similar_suffix_still_auto_sends-1.json"
+    ));
+    let p = &case["initial_rows"]["tasks"]["rows"][0]["data"]["result"]["packet"];
+    let source = inbound(p);
+    let mut newer = source.clone();
+    newer["id"] = "newer".into();
+    newer["conversationId"] = "another-thread".into();
+    newer["receivedDateTime"] = "2033-05-18T03:31:00Z".into();
+    let mut b = box_with(vec![
+        response(object([("mail", p["sender"].clone())])),
+        page(vec![source]),
+        page(vec![newer]),
+        page(vec![]),
+        page(vec![]),
+    ]);
+    b.settings["cross_conversation_guard"] = true.into();
+    let (tables, _) = core_delivery(&case, &mut b, false);
+    let task = &tables["tasks"]["rows"][0];
+    assert_eq!(task["state"], "held");
+    assert_eq!(task["data"]["hold_kind"], "delivery-terminal");
+    assert_eq!(
+        task["data"]["hold_reason"],
+        format!(
+            "A newer incoming message from {} in another conversation requires a new reply/review",
+            s(&p["to"][0])
+        )
+    );
+    assert!(array(&tables["attempts"]["rows"]).is_empty());
+    assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+}
+
+#[test]
+fn cross_conversation_sent_failure_includes_recipient_exactly() {
+    let p = reply_packet();
+    let source = inbound(&p);
+    let mut sent = message(&p);
+    sent["isDraft"] = false.into();
+    sent["conversationId"] = "another-thread".into();
+    let mut b = box_with(vec![
+        response(object([("mail", p["sender"].clone())])),
+        page(vec![source]),
+        page(vec![]),
+        page(vec![sent]),
+        page(vec![]),
+    ]);
+    b.settings["cross_conversation_guard"] = true.into();
+    let e = b
+        .preflight(&p, &object([("inputs", object([]))]), None)
+        .expect_err("already sent");
+    assert_eq!(
+        e.summary["message"],
+        format!(
+            "Actual Sent to {} after the latest incoming message in another conversation; re-check whether this reply is still needed",
+            s(&p["to"][0])
+        )
+    );
+}
+
+#[test]
+fn preflight_uses_first_maximum_for_incoming_and_sent_ties() {
+    let p = reply_packet();
+    let source = inbound(&p);
+    let mut other = source.clone();
+    other["internetMessageId"] = "<second-incoming>".into();
+    let mut sent = message(&p);
+    sent["isDraft"] = false.into();
+    let mut other_sent = sent.clone();
+    other_sent["internetMessageId"] = "<second-sent>".into();
+    let request = object([(
+        "inputs",
+        object([("latest_sent_message_id", sent["internetMessageId"].clone())]),
+    )]);
+    parity(
+        "preflight",
+        vec![p.clone(), request.clone()],
+        vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![source, other, sent, other_sent]),
+        ],
+        |b| b.preflight(&p, &request, None),
+    );
+}
+
+#[test]
+fn sent_to_uses_first_maximum_on_equal_timestamps() {
+    let p = packet();
+    let mut first = message(&p);
+    first["isDraft"] = false.into();
+    first["conversationId"] = "first".into();
+    let mut second = first.clone();
+    second["conversationId"] = "second".into();
+    let mut b = box_with(vec![
+        page(vec![first.clone(), second]),
+        page(vec![first.clone()]),
+    ]);
+    let rows = intake::Mailbox::read(&mut b, intake::Read::SentTo(s(&p["to"][0]).into()))
+        .expect("Sent context");
+    assert_eq!(rows[0]["conversationId"], "first");
+    assert!(s(&b.graph.transport.calls[1]["url"]).contains("first"));
+}
+
+#[test]
+fn preflight_rejects_invalid_timestamps_in_every_freshness_path() {
+    for invalid in [
+        Value::Null,
+        "".into(),
+        "not-a-date".into(),
+        "2033-05-18T03:30:00".into(),
+    ] {
+        for path in ["incoming", "sent", "other-incoming", "other-sent"] {
+            let p = reply_packet();
+            let source = inbound(&p);
+            let mut bad = if path.ends_with("incoming") {
+                source.clone()
+            } else {
+                message(&p)
+            };
+            bad["isDraft"] = false.into();
+            let field = if path.ends_with("incoming") {
+                "receivedDateTime"
+            } else {
+                "sentDateTime"
+            };
+            bad[field] = invalid.clone();
+            let elsewhere = path.starts_with("other-");
+            let mut rows = vec![source];
+            let mut b = if elsewhere {
+                bad["conversationId"] = "elsewhere".into();
+                // Missing cross-thread dates are skipped by Python; malformed
+                // nonempty dates must fail even when an older valid row exists.
+                if s(&invalid).is_empty() {
+                    continue;
+                }
+                box_with(vec![
+                    response(object([("mail", p["sender"].clone())])),
+                    page(rows),
+                    page(if path.ends_with("incoming") {
+                        vec![bad.clone()]
+                    } else {
+                        vec![]
+                    }),
+                    page(if path.ends_with("sent") {
+                        vec![bad]
+                    } else {
+                        vec![]
+                    }),
+                    page(vec![]),
+                ])
+            } else {
+                rows.push(bad);
+                box_with(vec![
+                    response(object([("mail", p["sender"].clone())])),
+                    page(rows),
+                ])
+            };
+            b.settings["cross_conversation_guard"] = elsewhere.into();
+            let e = b
+                .preflight(&p, &object([("inputs", object([]))]), None)
+                .expect_err("invalid timestamp");
+            assert_eq!(
+                e.summary["message"], "Invalid mailbox timestamp; a timezone is required",
+                "{path}: {invalid:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn thread_contacts_require_conversation_and_body_source_identity() {
+    let p = reply_packet();
+    let mut latest = inbound(&p);
+    latest["conversationId"] = Value::Null;
+    assert!(
+        array(&preflight::thread_contacts(&[latest.clone()], &latest, &p).expect("contacts"))
+            .is_empty()
+    );
+    latest["conversationId"] = "thread".into();
+    latest["id"] = Value::Null;
+    latest["internetMessageId"] = Value::Null;
+    latest["from"] = Value::Null;
+    latest["body"]["content"] = format!("New Person <{}>", s(&p["to"][0])).into();
+    assert!(array(&preflight::thread_contacts(&[], &latest, &p).expect("contacts")).is_empty());
+    // Python also accepts Internet Message-ID as the source identity.
+    latest["internetMessageId"] = "<body-source>".into();
+    assert_eq!(
+        preflight::thread_contacts(&[], &latest, &p).expect("contacts")[0]["name"],
+        "New Person"
+    );
+}
+
+#[test]
+fn mime_thread_topic_uses_packet_subject_and_recipient_headers_fold() {
+    let mut p = reply_packet();
+    for field in ["to", "cc"] {
+        p[field] = (0..100)
+            .map(|i| Value::from(format!("{field}-{i:03}@example.invalid")))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let mut parent = vec![1, 1, 0xdc, 0x4a, 0, 0];
+    parent.extend(0_u8..16);
+    let source = object([
+        ("subject", Value::Null),
+        (
+            "internetMessageHeaders",
+            vec![object([
+                ("name", "Thread-Index".into()),
+                ("value", STANDARD.encode(parent).into()),
+            ])]
+            .into(),
+        ),
+    ]);
+    let raw =
+        crate::mime::reply(&p, "stable-attempt", &source, &[], 2_000_000_000., 0).expect("MIME");
+    let text = std::str::from_utf8(&raw).expect("UTF8");
+    assert!(text.split("\r\n").all(|line| line.len() <= 998));
+    let decoded = oracle(object([
+        ("mime_only", true.into()),
+        ("raw", STANDARD.encode(raw).into()),
+    ]));
+    assert_eq!(decoded["mime"]["thread-topic"], p["subject"]);
+    for field in ["to", "cc"] {
+        let addresses: Vec<_> = s(&decoded["mime"][field])
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            addresses,
+            array(&p[field]).iter().map(s).collect::<Vec<_>>()
+        );
+    }
 }

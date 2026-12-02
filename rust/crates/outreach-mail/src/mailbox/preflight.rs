@@ -44,11 +44,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     .any(|m| m["isDraft"] == true && allow.is_none_or(|id| s(&m["id"]) != id)),
                 "A server draft already exists; preserve the user draft",
             )?;
-            let latest = rows
-                .iter()
-                .filter(|m| m["isDraft"] != true && address(&m["from"]) != account)
-                .max_by_key(|m| instant(&m["receivedDateTime"]))
-                .ok_or_else(|| error("GateError", "Actual reply thread has no incoming message"))?;
+            let latest = latest_message(
+                rows.iter()
+                    .filter(|m| m["isDraft"] != true && address(&m["from"]) != account),
+                "receivedDateTime",
+            )?
+            .ok_or_else(|| error("GateError", "Actual reply thread has no incoming message"))?;
             check(
                 latest["internetMessageId"] == p["latest_inbound_message_id"],
                 "A newer incoming message requires a new reply/review",
@@ -60,10 +61,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 evidence["recipient_exception"] = exception;
             }
             evidence["mail_thread_contacts"] = thread_contacts(&rows, latest, p)?;
-            let sent = rows
-                .iter()
-                .filter(|m| m["isDraft"] != true && address(&m["from"]) == account)
-                .max_by_key(|m| instant(&m["sentDateTime"]));
+            let sent = latest_message(
+                rows.iter()
+                    .filter(|m| m["isDraft"] != true && address(&m["from"]) == account),
+                "sentDateTime",
+            )?;
             check(
                 sent.map(|m| &m["internetMessageId"])
                     .unwrap_or(&Value::Null)
@@ -100,7 +102,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .iter()
             .map(|a| folded(s(a)))
             .collect();
-        let since = instant(&latest["receivedDateTime"]);
+        let since = checked_instant(&latest["receivedDateTime"])?;
         let primary: BTreeSet<_> = array(&p["to"]).iter().map(|a| folded(s(a))).collect();
         let wanted: BTreeSet<_> = array(&p["to"])
             .iter()
@@ -118,8 +120,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                         && r["isDraft"] != true
                         && !s(&r["sentDateTime"]).is_empty()
                 })
-                .map(|r| instant(&r["sentDateTime"]))
-                .collect();
+                .map(|r| checked_instant(&r["sentDateTime"]))
+                .collect::<StageResult<_>>()?;
             if primary.contains(&recipient) {
                 let incoming: Vec<_> = rows
                     .iter()
@@ -127,8 +129,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                         r["folder"] == "inbox"
                             && r["isDraft"] != true
                             && address(&r["from"]) == recipient
-                            && instant(&r["receivedDateTime"]) > since
+                            && !s(&r["receivedDateTime"]).is_empty()
                     })
+                    .map(|r| Ok((r, checked_instant(&r["receivedDateTime"])?)))
+                    .collect::<StageResult<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|(_, at)| *at > since)
                     .collect();
                 for r in rows {
                     if r["folder"] == "sentitems"
@@ -136,14 +142,15 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                         && !s(&r["sentDateTime"]).is_empty()
                         && r["conversationId"] != p["thread_id"]
                     {
-                        let at = instant(&r["sentDateTime"]);
+                        let at = checked_instant(&r["sentDateTime"])?;
                         check(
                             at <= since
-                                || incoming.iter().any(|m| {
-                                    m["conversationId"] == r["conversationId"]
-                                        && instant(&m["receivedDateTime"]) < at
+                                || incoming.iter().any(|(m, received)| {
+                                    m["conversationId"] == r["conversationId"] && *received < at
                                 }),
-                            "Actual Sent after the latest incoming message in another conversation; re-check whether this reply is still needed",
+                            &format!(
+                                "Actual Sent to {recipient} after the latest incoming message in another conversation; re-check whether this reply is still needed"
+                            ),
                         )?;
                     }
                 }
@@ -155,10 +162,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     && address(&r["from"]) == recipient
                     && !s(&r["receivedDateTime"]).is_empty()
                 {
-                    let at = instant(&r["receivedDateTime"]);
+                    let at = checked_instant(&r["receivedDateTime"])?;
                     check(
                         at <= since || replied.iter().any(|sent| *sent > at),
-                        "A newer incoming message in another conversation requires a new reply/review",
+                        &format!(
+                            "A newer incoming message from {recipient} in another conversation requires a new reply/review"
+                        ),
                     )?;
                 }
             }
@@ -260,7 +269,10 @@ fn recipient_exception(
         ),
     ])))
 }
-fn thread_contacts(rows: &[Value], latest: &Value, p: &Value) -> StageResult<Value> {
+pub(super) fn thread_contacts(rows: &[Value], latest: &Value, p: &Value) -> StageResult<Value> {
+    if s(&latest["conversationId"]).is_empty() {
+        return Ok(Value::Array(vec![]));
+    }
     let wanted: BTreeSet<_> = array(&p["to"])
         .iter()
         .chain(array(&p["cc"]))
@@ -310,7 +322,12 @@ fn thread_contacts(rows: &[Value], latest: &Value, p: &Value) -> StageResult<Val
             }
         }
     }
-    for a in wanted.intersection(&body_addresses(latest)) {
+    let mentioned = if s(&latest["id"]).is_empty() && s(&latest["internetMessageId"]).is_empty() {
+        BTreeSet::new()
+    } else {
+        body_addresses(latest)
+    };
+    for a in wanted.intersection(&mentioned) {
         if found.iter().any(|v| v["email"] == *a) {
             continue;
         }

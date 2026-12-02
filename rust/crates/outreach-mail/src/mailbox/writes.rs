@@ -373,17 +373,19 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         key: &str,
         boundary: &mut dyn delivery::SendBoundary,
     ) -> StageResult<Value> {
-        check(
-            p["routing"]["mail"] != "owner"
-                && p["mail"] != "owner"
-                && p["user_decision_ever"] != true,
-            "Owner-routed mail cannot be sent automatically",
-        )?;
-        let draft = self.create(p, key, None).map_err(|_| {
-            error(
-                "NotSent",
-                "Draft preparation failed; reconcile the original attempt",
-            )
+        let draft = self.create(p, key, None).map_err(|e| {
+            let message = e
+                .summary
+                .get("message")
+                .map(s)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| s(&e.summary["reason"]));
+            let reason = if message.is_empty() {
+                s(&e.summary["type"])
+            } else {
+                message
+            };
+            error("NotSent", &reason.chars().take(300).collect::<String>())
         })?;
         let id = s(&draft["id"]);
         boundary.before_send(id)?;

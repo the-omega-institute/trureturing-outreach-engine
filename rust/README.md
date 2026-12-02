@@ -1029,11 +1029,26 @@ The existing hosted credential-custody step remains responsible for renewal.
 
 The Rust transport drives `curl` directly (no shell, Python or old tick).
 Redirects and curl retries are disabled; HTTPS, request headers, request bodies,
-timeouts and retry decisions are set by Rust. The URL and bearer travel through
-stdin, not process arguments. Binary request bodies use mode-0600 files in a
-mode-0700 temporary directory removed on drop. Raw transport errors and response
-bodies never enter error summaries. `gh` and scoped `git` command arguments for
+timeouts and retry decisions are set by Rust. The curl executable is resolved
+to an absolute path once at construction; its environment is cleared and only
+proxy and CA variables are passed. `OUTREACH_GRAPH_ACCESS_TOKEN` and other
+inherited credentials never enter the curl environment. Binary bodies,
+attachments and MIME stream through stdin. A mode-0600 curl config in a mode-0700
+private temporary directory carries the URL and headers (including the bearer),
+keeping them out of process arguments. The config is removed on every normal
+success/error return, including spawn, timeout and response-parse failures.
+Abrupt process termination or a filesystem cleanup failure can leave that
+credential-bearing config behind; the hosted runtime must keep temporary
+storage private and clear abandoned temporary directories. No message content
+is written there. Curl uses connect and low-speed timeouts (30 seconds for MIME,
+60 seconds for other requests), with a generous one-hour total cap so active
+large transfers can continue beyond a single socket timeout interval.
+Raw transport errors and response bodies never enter error summaries.
+`gh` and scoped `git` command arguments for
 private input Releases/contact tables mirror the existing Python boundaries.
+`LiveCommands::new(deadline)` accepts a caller-owned monotonic deadline covering
+all gh/git commands and retry waits; it drains both output pipes concurrently
+and kills/reaps the task process group when that deadline expires.
 `ContactStore` requires an explicit separate private checkout and data branch;
 its push path requires the serialized hosted writer flag. No adapter writes the
 production ledger.
@@ -1076,3 +1091,8 @@ This slice supplies reusable live adapter implementations, not a production
 cutover. Remaining gates are the fenced Rust production ledger writer, other live
 provider adapters, scheduled Rust composition, and authorized provider receipt /
 rollback acceptance. The Python scheduled entry point and behavior stay unchanged.
+
+Cutover follow-up **10**: add Graph `If-Match` conditions to draft delete/move
+operations, using the observed draft's change key/ETag so an intervening owner
+edit refuses the mutation. This remains pending; current readback/ownership
+checks do not close the race between observation and delete/move.

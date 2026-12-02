@@ -824,7 +824,7 @@ fn collection(
     port.save(&replay.tables)
 }
 
-fn collection_receipt(receipt: &Value, metadata: &Value) -> StageResult<Value> {
+pub fn collection_receipt(receipt: &Value, metadata: &Value) -> StageResult<Value> {
     check(
         receipt["schema"] == "mathesis.pre-reviewed-receipt.v1"
             && receipt["status"] == "collected"
@@ -845,7 +845,7 @@ fn person_name(name: &str) -> String {
     );
     crate::casefold(&name.split_whitespace().collect::<Vec<_>>().join(" "))
 }
-fn readback(client: &mut impl MathesisClient, metadata: &Value) -> StageResult<Value> {
+pub fn readback(client: &mut impl MathesisClient, metadata: &Value) -> StageResult<Value> {
     let paper = client.collected(s(&metadata["work_id"]), &metadata["version"])?;
     check(
         paper["id"] == metadata["work_id"]

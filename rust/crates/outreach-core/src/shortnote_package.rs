@@ -23,7 +23,7 @@ const EVIDENCE_FIELDS: [&str; 5] = [
     "written_proofs",
 ];
 
-pub(crate) fn reviewed_metadata(metadata: &Value) -> Result<(Value, Value)> {
+pub fn reviewed_metadata(metadata: &Value) -> Result<(Value, Value)> {
     require(metadata.is_object(), "metadata.json must contain an object")?;
     let fields: BTreeSet<_> = metadata
         .as_object()
@@ -72,7 +72,7 @@ pub(crate) fn reviewed_metadata(metadata: &Value) -> Result<(Value, Value)> {
     ))
 }
 
-pub(crate) fn uses_legacy_metadata(result: &Value) -> Result<bool> {
+pub fn uses_legacy_metadata(result: &Value) -> Result<bool> {
     let manifest = crate::regex(r"^note-v[1-9][0-9]*\.json$")?;
     Ok(!array(&result["artifacts"])
         .iter()
@@ -242,7 +242,7 @@ fn idna_label_length(label: &str) -> Option<usize> {
     Some(length)
 }
 
-pub(crate) fn validate_metadata(metadata: &Value) -> Result<()> {
+pub fn validate_metadata(metadata: &Value) -> Result<()> {
     require(
         crate::validation::keys(metadata, &METADATA_FIELDS, &[]),
         "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic",
@@ -305,7 +305,7 @@ pub(crate) fn validate_metadata(metadata: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn handoff_pair(artifacts: &Value, files: &Value) -> Result<(String, String)> {
+pub fn handoff_pair(artifacts: &Value, files: &Value) -> Result<(String, String)> {
     require(
         files.is_object(),
         "handoff.json files must contain a member/hash object",

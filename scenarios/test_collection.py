@@ -196,6 +196,43 @@ def candidates():
             c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
         c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
         yield c
+    for name in ('free-slot','full-group','budget','quarter','legacy','default','saved','saved-full-group','reserved','disabled','paused','max-active','unobserved','other-group','mixed-groups','no-queue','slow-error','held','failed','owner-busy','retry-wait'):
+        c=base('admission-'+name,'advance','awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_notes',pool_sandbox_id='sbx_notes',result=result()))
+        c['tick_seconds']=100;c['trace_order']=True;c['config']['max_active']=10
+        c['config']['sandbox_pool']={'max_sandboxes':2,'agents_per_sandbox':2 if name in {'full-group','saved-full-group','mixed-groups'} else 3 if name=='reserved' else 10,
+            'groups':[{'name':'notes','kinds':['research'],'max_sandboxes':1},{'name':'mail','kinds':['reply'],'max_sandboxes':1}]}
+        if name!='legacy':c['config']['advance']={} if name=='default' else {'retire_budget_fraction':0.5}
+        if name=='quarter':c['config']['advance']['retire_budget_fraction']=0.25
+        original=row(c)
+        if name in {'held','failed'}:original['state']=name
+        def add(task,state,data,kind='research'):
+            rr=copy.deepcopy(original);rr.update(id=task,owner=task,state=state,data=data,kind=kind)
+            rr['request'].update(id=task,owner=task,kind=kind);rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
+        if name!='no-queue':add('queued','queued',{})
+        for i in range(3 if name in {'budget','slow-error'} else 1):
+            add('retire-'+str(i),'awaiting-review',dict(agent_id='agt_retire_'+str(i),pool_sandbox_id='sbx_notes',result=result('retire-'+str(i))))
+        add('running','running',dict(agent_id='agt_running',response_id='resp_running'))
+        if name=='owner-busy':c['initial_rows']['tasks']['rows'][-1]['owner']='queued'
+        if name=='retry-wait':c['initial_rows']['tasks']['rows'][1]['data']['recovery']={'status':'retry-scheduled','next_at':runner.NOW+60}
+        add('history','superseded',dict(execution_history=[{'agent_id':'agt_history'}]))
+        if name in {'other-group','mixed-groups'}:
+            c['config']['kinds']['reply']=True
+            add('mail-retire','awaiting-review',dict(agent_id='agt_mail',pool_sandbox_id='sbx_mail',result=result('mail-retire')),'reply')
+            if name=='mixed-groups':add('mail-queued','queued',{},'reply')
+        if name=='saved':c['previous_units']={'advance':['collection-task','history-history-0']}
+        if name=='saved-full-group':c['previous_units']={'advance':['collection-task']}
+        if name=='reserved':c['reserve_review_slots']=1
+        if name=='disabled':c['config']['kinds']['research']=False
+        if name=='paused':c['config']['paused']=True
+        if name=='max-active':c['config']['max_active']=1
+        c['pool_available']=['sbx_notes','sbx_mail']
+        if name=='unobserved':c['pool_available']=[]
+        for state in c['initial_rows']['pipeline_state']['rows']:
+            if state['key']=='sandbox_pool':state['payload']=[{'sandbox_id':'sbx_'+group,'workspace_id':'ws_'+group,'group':group,'state':'active','agents_placed':1,'idle_since':0} for group in ('notes','mail')]
+        c['provider']['retire_seconds']=25 if name in {'budget','quarter','slow-error','legacy','no-queue'} else 0
+        if name=='slow-error':c['provider']['retire_error']={'type':'TimeoutError','message':'Synthetic slow retirement'}
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        yield c
     c=base('history-reactivated','advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',execution_history=[{'agent_id':'agt_history_old'}]))
     rr=copy.deepcopy(row(c));rr.update(id='other-history',state='superseded',owner='other',data={'execution_history':[{'agent_id':'agt_other_'+str(i)} for i in range(6)]});rr['request'].update(id='other-history',owner='other');rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
     c['provider']['response_status']='in_progress';c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])};yield c
@@ -257,6 +294,7 @@ class Provider:
         (Path(args[args.index('--dir')+1])/name).write_bytes(raw)
     def retire(self,*args,**kw):
         self.clock[0]=self.case['provider'].get('retire_elapsed',self.clock[0])
+        self.clock[0]+=self.case['provider'].get('retire_seconds',0)
         if 'retire_error' in self.case['provider']:runner.raise_error(self.case['provider']['retire_error'])
         return copy.deepcopy(self.case['provider']['retire'])
 
@@ -298,6 +336,45 @@ def extract():
 
 
 class CollectionTests(unittest.TestCase):
+    def test_admissions_and_retirement_share(self):
+        for case in candidates():
+            if not case['id'].startswith('collection-admission-'):continue
+            with self.subTest(case=case['id']):
+                capture(case)
+                self.assertIsNone(case['error'])
+                name=case['id'].removeprefix('collection-admission-')
+                visits=[r[1] for r in case['runtime'] if r[0]=='visit']
+                if name in {'free-slot','budget','quarter','default','other-group','slow-error','held','failed'}:
+                    self.assertEqual(visits[0],'running')
+                    self.assertLess(visits.index('queued'),visits.index('collection-task'))
+                    self.assertLess(visits.index('running',1),visits.index('collection-task'))
+                if name in {'full-group','legacy','reserved','disabled','paused','max-active','unobserved','owner-busy','retry-wait'}:
+                    self.assertLess(visits.index('collection-task'),visits.index('queued'))
+                if name=='saved':self.assertEqual(visits[:2],['collection-task','history-history-0'])
+                if name=='saved-full-group':
+                    self.assertEqual(visits[0],'collection-task')
+                    self.assertLess(visits.index('queued'),visits.index('retire-0'))
+                if name=='other-group':self.assertLess(visits.index('queued'),visits.index('mail-retire'))
+                if name=='mixed-groups':
+                    self.assertLess(visits.index('mail-queued'),visits.index('collection-task'))
+                    self.assertLess(visits.index('collection-task'),visits.index('queued'))
+                    self.assertLess(visits.index('mail-queued'),visits.index('mail-retire'))
+                retired=[e for e in case['script'] if e['adapter']=='cma' and e['method']=='retire']
+                if name in {'budget','slow-error'}:
+                    self.assertEqual(len(retired),2)
+                    self.assertEqual(case['tick_state'],{'pending':{'advance':['retire-0','retire-1','retire-2','history-history-0']},'exhausted':False,'resume':None})
+                    rows=case['expected_final_rows']['tasks']['rows']
+                    for rr in rows:
+                        if rr['id'].startswith('retire-'):self.assertNotIn('cleanup',rr['data'])
+                    states=case['expected_final_rows']['pipeline_state']['rows']
+                    self.assertFalse(any(r['key'].startswith('recheck:retire:retire-') for r in states))
+                if name in {'legacy','no-queue'}:
+                    self.assertEqual(len(retired),4)
+                    self.assertFalse(case['tick_state']['pending'])
+                if name=='quarter':
+                    self.assertEqual(len(retired),1)
+                    self.assertEqual(case['tick_state']['pending']['advance'],['collection-task','retire-0','history-history-0'])
+
     def test_uncertain_stop_uses_python_transport_recovery_record(self):
         case=next(c for c in candidates() if c['id']=='collection-slot-uncertain-stop')
         expected=row(case)['data']['cleanup']

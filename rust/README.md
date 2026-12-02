@@ -1537,7 +1537,7 @@ retired by this change.
 
 ## Completed CMA results, repairs and task retirement
 
-`outreach-core::collection` composes the unchanged Python coordinator's result
+`outreach-core::collection` composes the Python coordinator's result
 and cleanup branches with the merged `cma::Agents` ports. It saves a completed
 response before collection, reuses that exact text after restoration, validates
 source/parent/paper/owner/thread gates, and stores only a verified portable result
@@ -1587,7 +1587,19 @@ repair admissions retain their existing forced intent checkpoints.
 
 One global advance queue preserves saved deferrals, running work, slot holders,
 queued work, deferred collections, remaining tasks, unhealthy Sandbox rows and
-history rows. Deferred collections restart the result window after the queued
+history rows. The optional `advance` configuration enables admission before
+cleanup for queued groups that have verified free capacity; its
+`retire_budget_fraction` defaults to 0.5. An absent section preserves the legacy
+order and budget. Core rechecks group capacity after saved deferrals and live
+observations, using health's pool runtime supplied by the shadow host and the
+pool's live-reference/review-reservation rules. Free groups admit before cleanup
+in any group; full groups retain slot-releasing cleanup before their own queued
+pass. Current and historical retirements share elapsed time up to the
+configured fraction of the advance window at entry; while queued work has free
+admission capacity, further cleanup is deferred without failures, backoff or
+history-slot consumption. An in-flight request may cross this cooperative limit.
+Missing pool observations never establish capacity.
+Deferred collections restart the result window after the queued
 pass. Shadow isolates each queue unit at its own read/effect boundary, restoring
 its history allowance, pending units, resume/exhaustion state and artifact save
 clock together with rolled-back tables. Missing evidence or a
@@ -1601,7 +1613,7 @@ The merged CMA adapter's accepted/uncertain-stop observation protocol remains an
 explicit adapter difference from Python's optional in-call polling; no provider
 receipt is inferred from a projected ledger row.
 
-Python source map (the Python production files are unchanged):
+Python source map:
 
 | Rule | Python source |
 | --- | --- |
@@ -1611,21 +1623,22 @@ Python source map (the Python production files are unchanged):
 | Task operator acknowledgement | `managed/control.py:1763-1787,1833-1863` |
 | Transport classification/delay and cleanup-only recovery | `managed/control.py:2112-2160` |
 | Observation recovery and bounded repair requests | `managed/control.py:2200-2206,2621-2654` |
-| Work ordering, result windows and historical cleanup | `managed/control.py:2742-2852,2891-2910` |
-| Completed response collection, review state and retirement | `managed/control.py:3325-3495` |
+| Work ordering, result windows and historical cleanup | `managed/control.py:2789-2910,2958-2980` |
+| Completed response collection, review state and retirement | `managed/control.py:3392-3566` |
 | Final message extraction | `managed/cma.py:602-608` |
 | Pool live references and owned Sandbox selection | `managed/sandbox_pool.py:99-114,669-673` |
 | Slow observation delays | `managed/recheck.py:16-69` |
 
-`scenarios/test_collection.py --extract` captures **119 Python-first cases**.
+`scenarios/test_collection.py --extract` captures **140 Python-first cases**.
 `scenarios/runner.py` replays them against the live Python functions, and
-`rust/scenarios.py` compares 115 core cases plus four file-capacity scripts run
+`rust/scenarios.py` compares 136 core cases plus four file-capacity scripts run
 through the actual merged CMA adapter with a synthetic byte transport. Both
-runners cover all **2,501** committed scenarios. The explicit serial executor in
+runners cover all **2,522** committed scenarios. The explicit serial executor in
 one batch-failure case chooses a deterministic legal completion schedule; native
 Python/CMA tests retain real concurrency and serialization assertions. No expected
-rows drive a service fake, no credential is needed, and Python behavior, workflows,
-production writer ownership and `.git` remain unchanged.
+rows drive a service fake and no credential is needed. Legacy behavior without
+the optional advance configuration, workflows, production writer ownership and
+`.git` remain unchanged.
 
 Collection review regressions include failed-response credit retention, scheduled
 mailbox retries, slow incomplete responses and hold readbacks, retirement recheck

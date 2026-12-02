@@ -18,9 +18,30 @@ use outreach_core::{
 };
 
 pub(crate) fn error(kind: &str, reason: &str) -> StageError {
-    StageError {
-        summary: object([("type", string(kind)), ("reason", string(reason))]),
+    let mut summary = object([("type", string(kind))]);
+    // managed.mathesis_delivery.error_summary: only ValueError subclasses
+    // include a bounded, whitespace-normalized reason.
+    if (StageError {
+        summary: summary.clone(),
+    })
+    .is_a("ValueError")
+    {
+        let reason = compact(reason, 200);
+        if !reason.is_empty() {
+            summary["reason"] = string(reason);
+        }
     }
+    StageError { summary }
+}
+pub(crate) fn compact(value: &str, limit: usize) -> String {
+    value
+        .split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(limit)
+        .collect()
 }
 pub(crate) fn check(ok: bool, kind: &str, reason: &str) -> StageResult<()> {
     if ok { Ok(()) } else { Err(error(kind, reason)) }

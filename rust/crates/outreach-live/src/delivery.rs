@@ -71,6 +71,6 @@ impl<P: Persistence, A: Admission, G: ReleaseStore, C: Catalog> DeliveryServices
         self.admission.previous(lane)
     }
     fn queue_public_link(&mut self, permit: Persisted<LinkIntent>) -> StageResult<Value> {
-        shortnotes::queue_public_link(&mut self.releases, &self.catalog.load()?, permit)
+        shortnotes::queue_public_link(&mut self.releases, &mut self.catalog, permit)
     }
 }

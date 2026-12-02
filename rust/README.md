@@ -1297,8 +1297,10 @@ Composition is explicit:
   Python. It preserves manuscript/submission handles and exact collection
   envelopes, names, lowercase hashes and source bytes. File reads are bounded
   to 30 MiB; metadata transport has Python's existing unbounded JSON response
-  behavior. Timeouts are explicit 60-second inactivity intervals (30 seconds
-  for the short-note service's public readback).
+  behavior. Connection and transfer-progress timeouts are 60 seconds (30 seconds
+  for the short-note service's public readback). Curl uses a 1 byte/second
+  low-speed threshold over that interval for uploads, response processing and
+  downloads; a longer stdout watchdog only backs up a stuck curl process.
 - `Notes<G, V>` reads reviewed Release artifacts, verifies their task/tag/size/
   hash identity, selects the existing legacy/canonical/handoff package, and
   prepares byte-identical canonical filenames and manifests in Rust. Non-ZIP
@@ -1309,17 +1311,20 @@ Composition is explicit:
 - `Services<P, A, G, C>` composes `DeliveryServices` from a fenced `Persistence`
   authority, the coordinator's `Admission`, a private catalog port and a
   Release store. `Gh` supplies live Release reads and the two link effects,
-  consuming the original sealed permit at each write. It preserves existing gh
+  consuming the original sealed permit to enqueue and a validated queued
+  request to record a collection receipt. It preserves existing gh
   authentication and takes the private repository explicitly; paths and catalog
   values must be resolved by the composition root using `managed.location`'s
   existing configuration contract. It neither discovers nor initializes data.
   `FileCatalog` reads the current table at the queue boundary, preserving pause
   changes since this tick began.
 - `queue_public_link` stages and reads back the existing hash-named
-  `link-mathesis` request. `record_mathesis` verifies bibliography and both public
-  files before updating the existing Release-body receipt, preserving Zenodo
-  record IDs/DOIs and refusing older versions. It supports the existing public
-  venue receipt and collection receipt channels. The current core continues to
+  `link-mathesis` request. `QueuedLink::load` independently reads and validates
+  that immutable queued request, authorizing `record_mathesis` to verify the
+  collection bibliography and both public files before updating the existing
+  Release-body receipt, preserving Zenodo record IDs/DOIs and refusing older
+  versions. Recording is a separate worker operation; the core retains the
+  queue result with phase `queued`. The current core continues to
   stage `publish` requests for the existing short-note worker; this adapter does
   not create a Zenodo deposit or replace that worker's deposition/Pages loop.
 

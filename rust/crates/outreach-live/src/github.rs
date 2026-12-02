@@ -1,10 +1,13 @@
 //! Narrow Release storage for package reads and immutable reading-link requests.
 //! Uses Python's existing gh CLI, private-data repo, and branch-independent tags.
-use crate::{check, credentials::Credentials, error, http, io_error, local::Scratch, matches};
+use crate::{
+    check, credentials::Credentials, error, http, io_error, local::Scratch, matches,
+    shortnotes::QueuedLink,
+};
 use outreach_canon::Value;
 use outreach_core::{
     mathesis_delivery::{LinkIntent, Persisted, SourceFile, StageResult},
-    s,
+    s, string,
 };
 use std::{
     io::Read,
@@ -24,7 +27,7 @@ pub trait ReleaseStore {
     ) -> StageResult<()>;
     fn save_link_receipt(
         &mut self,
-        permit: Persisted<LinkIntent>,
+        request: QueuedLink,
         tag: &str,
         state: &Value,
     ) -> StageResult<()>;
@@ -36,9 +39,18 @@ pub struct Gh<C> {
 }
 impl<C: Credentials> Gh<C> {
     fn run(&mut self, args: &[&str], missing: bool) -> StageResult<Option<Vec<u8>>> {
-        let mut command = Command::new("gh");
+        self.run_with(Command::new("gh"), args, missing)
+    }
+    fn run_with(
+        &mut self,
+        mut command: Command,
+        args: &[&str],
+        missing: bool,
+    ) -> StageResult<Option<Vec<u8>>> {
         command
             .args(args)
+            .env_remove("MATHESIS_ACCESS_TOKEN")
+            .env_remove("CMA_ACCESS_TOKEN")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
@@ -53,7 +65,7 @@ impl<C: Credentials> Gh<C> {
         if missing && String::from_utf8_lossy(&output.stderr).contains("(HTTP 404)") {
             return Ok(None);
         }
-        Err(error("RuntimeError", "GitHub operation failed"))
+        Err(failure(&String::from_utf8_lossy(&output.stderr), args))
     }
     fn safe(&self, tag: &str, name: &str) -> StageResult<()> {
         check(
@@ -134,15 +146,16 @@ impl<C: Credentials> ReleaseStore for Gh<C> {
     }
     fn save_link_receipt(
         &mut self,
-        _permit: Persisted<LinkIntent>,
+        request: QueuedLink,
         tag: &str,
         state: &Value,
     ) -> StageResult<()> {
         self.safe(tag, "state.json")?;
         check(
-            state["id"]
-                .as_str()
-                .is_some_and(|id| tag == format!("short-note-{id}")),
+            state["id"] == request.request()["id"]
+                && state["id"]
+                    .as_str()
+                    .is_some_and(|id| tag == format!("short-note-{id}")),
             "ValueError",
             "Private release receipt identity mismatch",
         )?;
@@ -174,6 +187,53 @@ impl<C: Credentials> ReleaseStore for Gh<C> {
     }
 }
 
+/// managed.github_diagnostics.stderr_failure: content-free, bounded facts only.
+pub(crate) fn stderr_failure(stderr: &str, args: &[&str]) -> String {
+    let stderr = stderr.to_lowercase();
+    let status = [r"\(http ([1-5][0-9]{2})\)", r"\bhttp ([1-5][0-9]{2})\b"]
+        .into_iter()
+        .find_map(|pattern| {
+            regex::Regex::new(pattern)
+                .ok()?
+                .captures(&stderr)
+                .map(|c| c[1].to_owned())
+        });
+    let detail = status.map_or_else(
+        || {
+            ["already_exists", "release not found", "no assets match"]
+                .into_iter()
+                .find(|word| stderr.contains(word))
+                .unwrap_or("operation failed")
+                .to_owned()
+        },
+        |status| format!("HTTP {status}"),
+    );
+    if args.first() == Some(&"api") {
+        format!("gh api {detail}")
+    } else if args.first() == Some(&"release")
+        && args.get(1).is_some_and(|action| {
+            [
+                "create",
+                "delete-asset",
+                "download",
+                "edit",
+                "upload",
+                "view",
+            ]
+            .contains(action)
+        })
+    {
+        format!("gh release {} {detail}", args[1])
+    } else {
+        format!("GitHub {detail}")
+    }
+}
+pub(crate) fn failure(stderr: &str, args: &[&str]) -> outreach_core::mathesis_delivery::StageError {
+    let mut failure = error("RuntimeError", "GitHub operation failed");
+    failure.summary["diagnostic"] = string(stderr_failure(stderr, args));
+    failure
+}
+
 /// A descriptor's name/tag/size/hash are all reviewed identity, not hints.
 pub(crate) fn source(store: &mut impl ReleaseStore, descriptor: &Value) -> StageResult<SourceFile> {
     let file = store.download(s(&descriptor["release_tag"]), s(&descriptor["name"]))?;
@@ -185,4 +245,61 @@ pub(crate) fn source(store: &mut impl ReleaseStore, descriptor: &Value) -> Stage
         "Mathesis source readback differs from the reviewed artifact",
     )?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Identity;
+    impl Credentials for Identity {
+        fn mathesis(&mut self) -> StageResult<crate::credentials::Secret> {
+            panic!("GitHub does not need the submitting identity")
+        }
+        fn github(&mut self) -> StageResult<Option<crate::credentials::Secret>> {
+            Ok(Some(crate::credentials::Secret::new(
+                "synthetic-github".into(),
+            )?))
+        }
+    }
+    #[test]
+    fn gh_child_removes_submitting_credentials_and_returns_content_free_diagnostic() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let script = scratch
+            .write(
+                "gh.py",
+                br#"import os,sys
+assert 'MATHESIS_ACCESS_TOKEN' not in os.environ
+assert 'CMA_ACCESS_TOKEN' not in os.environ
+assert os.environ['GH_TOKEN']=='synthetic-github'
+sys.stderr.write('private header and path (HTTP 404)')
+sys.exit(1)
+"#,
+            )
+            .unwrap();
+        let mut gh = Gh {
+            repository: "example/outreach".into(),
+            credentials: Identity,
+            temporary_root: std::env::temp_dir(),
+        };
+        for missing in [false, true] {
+            let mut command = Command::new("python3.12");
+            command
+                .arg("-P")
+                .arg(&script)
+                .env("MATHESIS_ACCESS_TOKEN", "synthetic-unused")
+                .env("CMA_ACCESS_TOKEN", "synthetic-unused");
+            let result = gh.run_with(command, &["release", "download"], missing);
+            if missing {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().summary,
+                    outreach_core::object([
+                        ("type", string("RuntimeError")),
+                        ("diagnostic", string("gh release download HTTP 404")),
+                    ])
+                );
+            }
+        }
+    }
 }

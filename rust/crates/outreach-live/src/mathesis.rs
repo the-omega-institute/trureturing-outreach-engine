@@ -90,7 +90,7 @@ impl<T: Transport, C: Credentials> Mathesis<T, C> {
             read_limit: limit,
         })?;
         check(
-            !matches!(response.status, 301 | 302 | 303 | 307 | 308),
+            !(response.has_location && matches!(response.status, 301 | 302 | 303 | 307 | 308)),
             "RuntimeError",
             "CMA credentials cannot follow redirects",
         )?;

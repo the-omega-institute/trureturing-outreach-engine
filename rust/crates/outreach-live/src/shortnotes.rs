@@ -43,12 +43,34 @@ impl Validators for PythonValidators {
         scratch.write("source.zip", &source.bytes)?;
         // This is the documented validation boundary, not Python orchestration:
         // no package selection, provider, queue, ledger, or publication calls.
-        const VALIDATE: &str = "import sys,zipfile,zlib\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1])\nfrom scripts.short_notes import workflow as w\np=Path(sys.argv[2])\ntry:\n w.prepare(p/'metadata.json',p/'note.pdf',p/'source.zip',p/'prepared')\n with zipfile.ZipFile(p/'source.zip') as z: lean=any(n.endswith('.lean') for n in z.namelist())\n print('lean' if lean else 'plain')\nexcept (ValueError,TypeError,zipfile.BadZipFile,zlib.error,NotImplementedError,RuntimeError,EOFError) as e:\n sys.stdout.buffer.write(w.encode({'error':str(e)}))\n sys.exit(2)\n";
+        const VALIDATE: &str = r#"import sys,json,zipfile,zlib
+from pathlib import Path
+try:
+ sys.path.insert(0,sys.argv[1])
+ from scripts.short_notes import workflow as w
+ p=Path(sys.argv[2])
+ try:
+  w.prepare(p/'metadata.json',p/'note.pdf',p/'source.zip',p/'prepared')
+ except (ValueError,zipfile.BadZipFile,zlib.error,NotImplementedError,RuntimeError,EOFError) as e:
+  print(json.dumps({'error':str(e)}))
+  sys.exit(2)
+ with zipfile.ZipFile(p/'source.zip') as z: lean=any(n.endswith('.lean') for n in z.namelist())
+ print('lean' if lean else 'plain')
+except Exception as e:
+ result={'type':type(e).__name__}
+ if isinstance(e,ValueError): result['reason']=str(e)
+ print(json.dumps(result))
+ sys.exit(1)
+"#;
         let output = Command::new(&self.python)
-            .args(["-c", VALIDATE])
+            .args(["-P", "-c", VALIDATE])
             .arg(&self.engine_root)
             .arg(scratch.path())
+            .current_dir(scratch.path())
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("MATHESIS_ACCESS_TOKEN")
+            .env_remove("CMA_ACCESS_TOKEN")
+            .env_remove("GH_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -56,16 +78,27 @@ impl Validators for PythonValidators {
             .map_err(io_error)?;
         if !output.status.success() {
             let result = http::json(&output.stdout).unwrap_or(Value::Null);
+            if output.status.code() == Some(2)
+                && result.as_object().is_some_and(|o| o.len() == 1)
+                && let Some(reason) = result["error"].as_str()
+            {
+                return Err(error("InvalidPackage", reason));
+            }
             return Err(error(
-                "InvalidPackage",
-                result["error"]
+                result["type"]
                     .as_str()
-                    .unwrap_or("Scientific PDF/source package validation failed"),
+                    .filter(|kind| {
+                        output.status.code() == Some(1)
+                            && *kind != "InvalidPackage"
+                            && matches(r"\A[A-Za-z_][A-Za-z0-9_]*\z", kind)
+                    })
+                    .unwrap_or("RuntimeError"),
+                s(&result["reason"]),
             ));
         }
         check(
             output.stdout == b"lean\n" || output.stdout == b"plain\n",
-            "InvalidPackage",
+            "RuntimeError",
             "Invalid scientific validator result",
         )?;
         Ok(output.stdout == b"lean\n")
@@ -344,10 +377,28 @@ fn check_links(note: &Value, metadata: &Value) -> StageResult<()> {
 /// managed/pre_reviewed.py:296–314 and scripts/short_notes/service.py:344–372.
 pub fn queue_public_link(
     store: &mut impl ReleaseStore,
-    catalog: &Value,
+    catalog: &mut impl crate::delivery::Catalog,
     permit: Persisted<LinkIntent>,
 ) -> StageResult<Value> {
     let envelope = &permit.intent().envelope;
+    let (revision, catalog) = link_catalog(envelope, catalog)?;
+    let id = s(&envelope["metadata"]["work_id"]);
+    collection_version(&permit.intent().receipt, id)?;
+    let note = catalog_note(&catalog, id, true)?;
+    let request = object([
+        ("schema_version", string("short-note-request.v1")),
+        ("id", string(id)),
+        ("action", string("link-mathesis")),
+        ("revision", Value::from(revision)),
+        ("receipt", permit.intent().receipt.clone()),
+    ]);
+    queue_link_request(store, note, request, permit)
+}
+
+fn link_catalog(
+    envelope: &Value,
+    catalog: &mut impl crate::delivery::Catalog,
+) -> StageResult<(u64, Value)> {
     let source = s(&envelope["source"]["name"]);
     let revision = source
         .strip_prefix("source-v")
@@ -360,17 +411,18 @@ pub fn queue_public_link(
         "GateError",
         "Select the canonical reviewed note revision for its public reading link",
     )?;
-    let revision = revision.unwrap_or(0);
-    let id = s(&envelope["metadata"]["work_id"]);
-    collection_version(&permit.intent().receipt, id)?;
-    let note = catalog_note(catalog, id, true)?;
-    let request = object([
-        ("schema_version", string("short-note-request.v1")),
-        ("id", string(id)),
-        ("action", string("link-mathesis")),
-        ("revision", Value::from(revision)),
-        ("receipt", permit.intent().receipt.clone()),
-    ]);
+    // Match pre_reviewed.queue_public_link: filename validation precedes I/O.
+    Ok((revision.unwrap_or(0), catalog.load()?))
+}
+
+fn queue_link_request(
+    store: &mut impl ReleaseStore,
+    note: &Value,
+    request: Value,
+    permit: Persisted<LinkIntent>,
+) -> StageResult<Value> {
+    let id = s(&request["id"]);
+    let revision = request["revision"].as_u64().unwrap_or(0);
     let tag = format!("short-note-{id}");
     let release = store.release(&tag)?;
     check(
@@ -394,7 +446,7 @@ pub fn queue_public_link(
             .download(&tag, &format!("note-v{revision}.json"))?
             .bytes,
     )?;
-    selection::validate_metadata(&package["metadata"])?;
+    selection::validate_metadata(&package["metadata"]).map_err(metadata_error)?;
     check_links(note, &package["metadata"])?;
     check(
         package["metadata"]["revision"] == revision,
@@ -451,6 +503,54 @@ fn collection_version(receipt: &Value, id: &str) -> StageResult<u64> {
     Ok(version.unwrap_or(0))
 }
 
+fn metadata_error(e: outreach_canon::Error) -> outreach_core::mathesis_delivery::StageError {
+    error("ValueError", &e.to_string())
+}
+
+/// Receipt-write authority comes from an immutable queued link-mathesis request,
+/// independently of the core's permit to enqueue it. No public constructor can
+/// bypass the worker request validation and Release readback.
+pub struct QueuedLink {
+    request: Value,
+}
+impl QueuedLink {
+    pub(crate) fn request(&self) -> &Value {
+        &self.request
+    }
+    pub fn load(store: &mut impl ReleaseStore, id: &str, name: &str) -> StageResult<Self> {
+        check(
+            matches(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\z", id)
+                && matches(r"\Arequest-[0-9a-f]{24}\.json\z", name),
+            "ValueError",
+            "Select an immutable Mathesis link request",
+        )?;
+        let tag = format!("short-note-{id}");
+        let release = store.release(&tag)?;
+        check(
+            array(&release["assets"]).iter().any(|a| a["name"] == name),
+            "ValueError",
+            "Missing queued Mathesis link request",
+        )?;
+        let request = http::json(&store.download(&tag, name)?.bytes)?;
+        check(
+            request.as_object().is_some_and(|o| o.len() == 5)
+                && request["schema_version"] == "short-note-request.v1"
+                && request["id"] == id
+                && request["action"] == "link-mathesis"
+                && request["revision"].as_u64().is_some_and(|n| n > 0),
+            "ValueError",
+            "Mathesis link requests need an exact staged revision and public receipt",
+        )?;
+        collection_version(&request["receipt"], id)?;
+        check(
+            name == format!("request-{}.json", &sha256(&encoded(&request)?)[..24]),
+            "ValueError",
+            "Immutable request content differs",
+        )?;
+        Ok(Self { request })
+    }
+}
+
 /// Public read transport for record_mathesis: service.py:536–543 intentionally
 /// uses its own user agent, 30s timeout and public (credential-free) reads.
 pub struct PublicMathesis<T> {
@@ -504,69 +604,22 @@ fn same_authors(expected: &Value, observed: &Value) -> bool {
             .all(|(a, b)| b["name"].is_string() && normalized(a) == normalized(b))
 }
 
-/// service.py:546–609. A supplied single-use reading-link permit fences the
+/// service.py:546–609. A validated immutable queued request authorizes the
 /// Release-body write; verify public bibliography and BOTH files before saving.
 /// Zenodo records/DOIs in the same receipt are preserved without issuing deposits.
 pub fn record_mathesis(
     store: &mut impl ReleaseStore,
     catalog: &Value,
     public: &mut PublicMathesis<impl http::Transport>,
-    permit: Persisted<LinkIntent>,
+    queued: QueuedLink,
 ) -> StageResult<Value> {
-    let receipt = &permit.intent().receipt;
-    let envelope = &permit.intent().envelope;
-    let id = s(&envelope["metadata"]["work_id"]);
-    let collected = receipt["schema"] == "mathesis.pre-reviewed-receipt.v1";
-    let version = if collected {
-        collection_version(receipt, id)?
-    } else {
-        0
-    };
-    let selected = s(&envelope["source"]["name"])
-        .strip_prefix("source-v")
-        .and_then(|v| v.strip_suffix(".zip"))
-        .and_then(|n| n.parse::<u64>().ok());
-    let (revision, record, path) = if collected {
-        (
-            selected.unwrap_or(version),
-            id.to_owned(),
-            s(&receipt["public_path"]).to_owned(),
-        )
-    } else {
-        check(
-            receipt["schema"] == "mathesis.manuscript-receipt.v1"
-                && receipt["producer"] == "trureturing-outreach"
-                && receipt["work_id"] == id,
-            "ValueError",
-            "Mathesis receipt does not identify this Outreach note",
-        )?;
-        check(
-            receipt["publication"]["public"] == true
-                && receipt["publication"]["version"] == receipt["version"],
-            "ValueError",
-            "Mathesis has not returned a public publication for this version",
-        )?;
-        let revision = s(&receipt["upstream_version"])
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0 && n.to_string() == s(&receipt["upstream_version"]));
-        check(
-            revision.is_some() && selected.is_none_or(|n| Some(n) == revision),
-            "ValueError",
-            "Mathesis upstream revision must identify an immutable note",
-        )?;
-        let record = s(&receipt["publication"]["record"]).to_owned();
-        (
-            revision.unwrap_or(0),
-            record.clone(),
-            format!("/papers/{record}"),
-        )
-    };
-    check(
-        revision > 0,
-        "ValueError",
-        "Select the exact immutable Outreach note revision",
-    )?;
+    let request = queued.request();
+    let receipt = &request["receipt"];
+    let id = s(&request["id"]);
+    let version = collection_version(receipt, id)?;
+    let revision = request["revision"].as_u64().unwrap_or(0);
+    let record = id.to_owned();
+    let path = s(&receipt["public_path"]).to_owned();
     let note = catalog_note(catalog, id, false)?;
     let tag = format!("short-note-{id}");
     let package = http::json(
@@ -575,7 +628,7 @@ pub fn record_mathesis(
             .bytes,
     )?;
     let meta = &package["metadata"];
-    selection::validate_metadata(meta)?;
+    selection::validate_metadata(meta).map_err(metadata_error)?;
     check_links(note, meta)?;
     check(
         meta["revision"] == revision
@@ -583,7 +636,7 @@ pub fn record_mathesis(
         "ValueError",
         "Mathesis did not publish the staged note source",
     )?;
-    if collected {
+    {
         check(
             package["files"][format!("note-v{revision}.pdf")] == receipt["pdf_sha256"],
             "ValueError",
@@ -620,19 +673,13 @@ pub fn record_mathesis(
     ]);
     // Public URL validation is part of existing Python metadata validation.
     check(
-        if collected {
-            path == format!("/papers/{id}?version={version}")
-        } else {
-            matches(r"\A/papers/WP-[0-9]{4}-[0-9]{4,}\z", &path)
-        },
+        path == format!("/papers/{id}?version={version}"),
         "ValueError",
         "Use a public Mathesis paper page, never a private submission",
     )?;
-    if collected {
-        result["channel"] = string("collection");
-        result["mathesis_version"] = version.into();
-        result["pdf_sha256"] = receipt["pdf_sha256"].clone();
-    }
+    result["channel"] = string("collection");
+    result["mathesis_version"] = version.into();
+    result["pdf_sha256"] = receipt["pdf_sha256"].clone();
     let release = store.release(&tag)?;
     check(
         !release.is_null(),
@@ -668,8 +715,7 @@ pub fn record_mathesis(
         "Do not replace a newer public Mathesis note with an older receipt",
     )?;
     check(
-        !(collected
-            && state["mathesis_publication"]["revision"] == revision
+        !(state["mathesis_publication"]["revision"] == revision
             && state["mathesis_publication"]["mathesis_version"]
                 .as_u64()
                 .unwrap_or(0)
@@ -678,6 +724,48 @@ pub fn record_mathesis(
         "Do not replace a newer Mathesis collection version with an older receipt",
     )?;
     state["mathesis_publication"] = result.clone();
-    store.save_link_receipt(permit, &tag, &state)?;
+    store.save_link_receipt(queued, &tag, &state)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct FailingCatalog;
+    impl crate::delivery::Catalog for FailingCatalog {
+        fn load(&mut self) -> StageResult<Value> {
+            Err(error("FileNotFoundError", "synthetic catalog failure"))
+        }
+    }
+    #[test]
+    fn source_filename_is_checked_before_catalog_read_and_versions_are_strict() {
+        for version in ["+1", "01", "0", "-1", "1 "] {
+            let envelope = object([
+                (
+                    "source",
+                    object([("name", string(format!("source-v{version}.zip")))]),
+                ),
+                (
+                    "pdf",
+                    object([("name", string(format!("note-v{version}.pdf")))]),
+                ),
+            ]);
+            let error = link_catalog(&envelope, &mut FailingCatalog).unwrap_err();
+            assert_eq!(error.summary["type"], "GateError");
+            assert_eq!(
+                error.summary["reason"],
+                "Select the canonical reviewed note revision for its public reading link"
+            );
+        }
+        let envelope = object([
+            ("source", object([("name", string("source-v1.zip"))])),
+            ("pdf", object([("name", string("note-v1.pdf"))])),
+        ]);
+        assert_eq!(
+            link_catalog(&envelope, &mut FailingCatalog)
+                .unwrap_err()
+                .summary["type"],
+            "FileNotFoundError"
+        );
+    }
 }

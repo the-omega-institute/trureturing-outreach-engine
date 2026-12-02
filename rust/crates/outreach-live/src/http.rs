@@ -28,6 +28,7 @@ pub struct Request {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    pub has_location: bool,
 }
 pub trait Transport {
     fn send(&mut self, request: Request) -> StageResult<Response>;
@@ -38,6 +39,11 @@ pub struct Curl {
 }
 impl Transport for Curl {
     fn send(&mut self, request: Request) -> StageResult<Response> {
+        self.send_with(request, Command::new("curl"))
+    }
+}
+impl Curl {
+    fn send_with(&mut self, request: Request, mut command: Command) -> StageResult<Response> {
         check(
             request.url.starts_with("https://") && !request.url.contains(['\r', '\n', '\0']),
             "GateError",
@@ -45,7 +51,6 @@ impl Transport for Curl {
         )?;
         let scratch = Scratch::new(&self.temporary_root)?;
         let headers = scratch.path().join("headers");
-        let mut command = Command::new("curl");
         // --disable is first: never inherit ~/.curlrc redirects/retries/logging.
         command
             .args([
@@ -63,14 +68,22 @@ impl Transport for Curl {
                 "--connect-timeout",
             ])
             .arg(request.timeout_seconds.to_string())
+            .args(["--speed-limit", "1", "--speed-time"])
+            .arg(request.timeout_seconds.to_string())
             .args(["--request", request.method, "--dump-header"])
             .arg(&headers)
             .args(["--config", "-"])
+            .env_remove("MATHESIS_ACCESS_TOKEN")
+            .env_remove("CMA_ACCESS_TOKEN")
+            .env_remove("GH_TOKEN")
+            // urllib's ProxyHandler does not use an all-schemes proxy.
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if request.follow_redirects {
-            command.arg("--location");
+            command.args(["--location", "--max-redirs", "10"]);
         }
         if let Some(body) = &request.body {
             command
@@ -114,8 +127,10 @@ impl Transport for Curl {
             .stdout
             .take()
             .ok_or_else(|| error("OSError", "Missing transport output"))?;
-        // urllib's timeout is a socket inactivity timeout, not a total request
-        // deadline. Reset the wait after each unbuffered transport read.
+        // curl monitors upload and download progress, including the wait for
+        // response headers. stdout alone cannot observe those operations; this
+        // longer watchdog is only a backstop for a stuck transport process.
+        let watchdog = Duration::from_secs(request.timeout_seconds.saturating_mul(10).max(300));
         let mut body = Vec::new();
         let result = std::thread::scope(|scope| {
             let (sender, receiver) = mpsc::sync_channel(1);
@@ -135,7 +150,7 @@ impl Transport for Curl {
                 }
             });
             let result = loop {
-                match receiver.recv_timeout(Duration::from_secs(request.timeout_seconds)) {
+                match receiver.recv_timeout(watchdog) {
                     Ok(Ok(buffer)) if buffer.is_empty() => break Ok(()),
                     Ok(Ok(buffer)) => {
                         let take = request
@@ -174,13 +189,24 @@ impl Transport for Curl {
             ));
         }
         let raw = std::fs::read_to_string(headers).map_err(io_error)?;
-        let code = raw
-            .lines()
-            .filter(|line| line.starts_with("HTTP/"))
-            .filter_map(|line| line.split_whitespace().nth(1)?.parse().ok())
-            .next_back()
-            .ok_or_else(|| error("URLError", "Missing HTTP response status"))?;
-        Ok(Response { status: code, body })
+        let mut code = None;
+        let mut has_location = false;
+        for line in raw.lines() {
+            if line.starts_with("HTTP/") {
+                code = line.split_whitespace().nth(1).and_then(|n| n.parse().ok());
+                has_location = false;
+            } else if line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("location"))
+            {
+                has_location = true;
+            }
+        }
+        Ok(Response {
+            status: code.ok_or_else(|| error("URLError", "Missing HTTP response status"))?,
+            body,
+            has_location,
+        })
     }
 }
 
@@ -197,15 +223,7 @@ pub(crate) fn success(response: Response, secret: Option<&str>) -> StageResult<V
         for key in ["code", "title"] {
             if let Some(value) = problem[key].as_str() {
                 let value = redact(value, secret);
-                summary[key] = string(
-                    value
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(160)
-                        .collect::<String>(),
-                );
+                summary[key] = string(crate::compact(&value, 160));
             }
         }
     }
@@ -218,7 +236,7 @@ fn redact(value: &str, token: Option<&str>) -> String {
             .bytes()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let variants = [
+        let mut variants = vec![
             token.to_owned(),
             quote(token, false),
             quote(token, true),
@@ -227,18 +245,11 @@ fn redact(value: &str, token: Option<&str>) -> String {
             hex.to_uppercase(),
             hex,
         ];
+        variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
         for variant in variants {
             if !variant.is_empty() {
                 value = value.replace(&variant, "[REDACTED]");
             }
-        }
-    }
-    for pattern in [
-        r#"(?i)\b(bearer|basic)\s+[^\s\"'<>]+"#,
-        r#"(?i)(access_token|token|api_key|password)=[^&\s\"']+"#,
-    ] {
-        if let Ok(regex) = regex::Regex::new(pattern) {
-            value = regex.replace_all(&value, "[REDACTED]").into_owned();
         }
     }
     value
@@ -264,4 +275,65 @@ pub(crate) fn quote(value: &str, plus: bool) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn curl_transport_bounds_progress_and_redirects_without_inheriting_credentials_or_all_proxy() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let script = scratch.write("curl.py", br#"import os,sys,time
+from pathlib import Path
+args=sys.argv[1:]
+assert args[0]=='--disable'
+assert args[args.index('--speed-limit')+1]=='1'
+assert args[args.index('--speed-time')+1]=='1'
+assert args[args.index('--connect-timeout')+1]=='1'
+assert '--max-time' not in args
+assert args[args.index('--max-redirs')+1]=='10'
+assert '--location' in args
+assert all(k not in os.environ for k in ('MATHESIS_ACCESS_TOKEN','CMA_ACCESS_TOKEN','GH_TOKEN','ALL_PROXY','all_proxy'))
+assert 'Authorization: Bearer synthetic-header' in sys.stdin.read()
+body=Path(args[args.index('--data-binary')+1][1:]).read_bytes()
+assert body==b'upload'
+# Upload and server processing can progress without any response stdout.
+time.sleep(1.2)
+Path(args[args.index('--dump-header')+1]).write_text('HTTP/1.1 200 Connection established\r\nLocation: proxy-only\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /next\r\n\r\nHTTP/1.1 200 OK\r\n\r\n')
+sys.stdout.buffer.write(b'checked')
+"#).unwrap();
+        let mut command = Command::new("python3.12");
+        command.arg("-P").arg(script);
+        for key in [
+            "MATHESIS_ACCESS_TOKEN",
+            "CMA_ACCESS_TOKEN",
+            "GH_TOKEN",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(key, "synthetic-unused-secret");
+        }
+        let response = Curl {
+            temporary_root: std::env::temp_dir(),
+        }
+        .send_with(
+            Request {
+                url: "https://example.invalid".into(),
+                method: "POST",
+                headers: BTreeMap::from([(
+                    "Authorization".into(),
+                    "Bearer synthetic-header".into(),
+                )]),
+                body: Some(b"upload".to_vec()),
+                timeout_seconds: 1,
+                follow_redirects: true,
+                read_limit: None,
+            },
+            command,
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(!response.has_location);
+        assert_eq!(response.body, b"checked");
+    }
 }

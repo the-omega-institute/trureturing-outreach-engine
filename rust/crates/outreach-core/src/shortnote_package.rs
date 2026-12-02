@@ -97,7 +97,7 @@ fn slug(value: &Value) -> Result<()> {
     )
 }
 
-fn https_url(value: &Value) -> Result<()> {
+pub(crate) fn https_url(value: &Value) -> Result<()> {
     text(value)?;
     let url = s(value);
     let whitespace = "Expected a public HTTPS URL without whitespace or controls";

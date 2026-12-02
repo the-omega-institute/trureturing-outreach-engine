@@ -26,6 +26,22 @@ pub struct UploadIntent {
     pub tag: String,
     pub file: SourceFile,
 }
+/// Existing package validation shared by the live registration adapter. These
+/// expose the same pure gates; no port or policy behavior changes.
+pub fn validate_metadata(metadata: &Value) -> outreach_canon::Result<()> {
+    crate::shortnote_package::validate_metadata(metadata)
+}
+pub fn validate_https_url(url: &Value) -> outreach_canon::Result<()> {
+    crate::shortnote_package::https_url(url)
+}
+pub fn python_lower(value: &str) -> String {
+    crate::text::lower(value)
+}
+pub fn nonempty_text(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim_matches(crate::text::whitespace).is_empty())
+}
 pub trait GitHubReleases {
     fn register_note(&mut self, intent: Persisted<Registration>) -> StageResult<Value>;
     fn release(&mut self, tag: &str) -> StageResult<Value>;

@@ -1100,3 +1100,108 @@ Cutover follow-up **10**: add Graph `If-Match` conditions to draft delete/move
 operations, using the observed draft's change key/ETag so an intervening owner
 edit refuses the mutation. This remains pending; current readback/ownership
 checks do not close the race between observation and delete/move.
+
+## Live GitHub adapter slice (not scheduled cutover)
+
+`outreach-github` implements `publication::GitHubReleases` (`Releases`) and
+`formalization_requests::GitHubIssues` (`Issues`, also used by prior-work filing).
+It is an opt-in library: no CLI, workflow, Python behavior, ledger ownership or
+scheduled entry point changes. The crate depends on core/canon; core remains
+free of I/O. A small public facade reuses core's existing metadata/URL gates and
+CPython text operations without changing the ports or pure stage behavior.
+No third-party dependency or existing dependency version is added/changed.
+
+Compose `Releases::new(transport, credentials, runtime, data_repo, data_branch)`
+with `EnvironmentCredentials::GitHub` (the hosted `GH_TOKEN` already populated
+from `OUTREACH_DATA_TOKEN`). Compose `Issues::new` with
+`EnvironmentCredentials::NyxId` (`CMA_ACCESS_TOKEN`) and `Proxy::new` populated
+from the existing credentials/github settings, including service and
+user_service_id. No token is discovered from a local gh authentication store.
+The host resolves repositories/branch using the existing location contract.
+`Runtime` supplies deadline observations, sleeps and today's UTC day;
+`transport::Monotonic` supplies elapsed time for a shared download deadline
+across redirects. Neither adapter reads a process clock.
+
+`transport::Http::new(private_scratch_directory, clock)` is a real HTTP/TLS
+backend using **curl >= 8.4**, checked locally at construction. Rust owns URL
+construction, decoding, retries, pagination and validation; curl only exchanges
+bytes and has retries/automatic redirects disabled. Its config, URL and headers
+(including Authorization) enter via stdin. Request bodies and response headers
+use exclusive mode-0600 scratch files, removed on return. The scratch directory
+must be private; SIGKILL recovery/cleanup belongs to the host. Curl stderr,
+request bodies and arbitrary provider error text never enter public diagnostics.
+Provider secrets are removed from the child environment. Download redirects
+require HTTPS and strip authorization/cookies permanently on a change of origin.
+The maximum response bytes comes from the selected asset/range; existing
+package-specific 30 MiB/mail 25 MiB gates remain with their core/package callers.
+JSON API responses have no new global size cap, matching the replaced helpers.
+Direct requests use token authentication and GitHub v3 JSON Accept; the native
+client identifies itself as `trureturing-outreach/github` rather than gh's
+version-dependent User-Agent. NyxID retains the exact credentials User-Agent,
+Bearer authorization and JSON content type. The direct User-Agent and curl's
+wire-level defaults are deliberate client differences; no live wire capture
+was used to assert byte identity with gh.
+
+`CoordinatorReleases` checks the private-repository flag before storage access.
+It supplies fully paginated asset inventories, immutable upload/preservation,
+full/ranged downloads, deletion by the original asset ID, tag lookup, task
+release creation and pointer edit with readback. It also exposes distinct
+workflow dispatch and repository dispatch primitives: the existing Pages path
+uses repository dispatch. Dispatch acceptance is not a run/build receipt.
+These are storage operations for a future fenced ledger writer, and cannot
+mint `Persisted` permits or acknowledge durable SQLite state. Retention policy
+(`upload_retained`, snapshot/log/input pruning) stays in the future coordinator
+composition; a fixed `file_count limited` classification is returned to it.
+
+Parity sources (line numbers refer to the unchanged Python tree):
+
+- `managed/control.py:194-221,279-286,372-409`: tag lookup, private guard,
+  immutable replay, private task release flags, pointer edit. Only coordinator
+  binary downloads retry HTTP 5xx after 2/5 seconds; API reads and writes do not.
+  `managed/tick.py:28-33` supplies the artifact timeout contract.
+- `managed/control.py:232-235,299-301,359-360`: asset lists follow GitHub Link
+  pagination exactly, including short pages with a next link. No synthetic page
+  size/empty-page stopping rule replaces the provider continuation. The new
+  adapter deliberately fills the entire `assets` field rather than relying on
+  the embedded first window; repeated/foreign Link targets fail closed.
+- `scripts/short_notes/workflow.py:348-397` and `managed/publication.py:114-138`:
+  publication operations, missing-404 handling and no retries. Immutable private
+  uploads check existing content; publication uploads preserve a 422
+  `already_exists` failure. A raced private upload also returns 422 and does not
+  clobber, retry or infer success. A later call can reconcile its existing asset.
+- `managed/data_writes.py:40-52`, `scripts/short_notes/service.py:122-144,194-217`:
+  catalog GET with branch ref, base64 content, enrollment-only transformation,
+  no-op preservation, pause and explicit next-problem links, PUT with current
+  SHA/branch. Conflicts return to the core; there is no in-adapter conflict retry.
+- `managed/credentials.py:39-73,95-100` and
+  `managed/formalization_requests.py:102-115,135-170`: NyxID origin/query/headers,
+  30-second requests, GET/PUT retries only for 502/503/504 or URLError after
+  2/5 seconds; POST and socket timeouts never repeat. Issue paging keeps
+  state=all, created/ascending, per_page=100 and the original marker/payload.
+- `scripts/short_notes/workflow.py:1144-1146`: repository dispatch event body.
+
+Successful upload POSTs additionally require exact name/size/sha256 and metadata
+readback at the returned asset ID; downloads check size and any supplied digest.
+This is the slice's required strengthening of the old helper. Ranges are a new
+transport capability: require HTTP 206, exact Content-Range and exact byte count;
+a whole-file hash cannot authenticate an isolated range. Provider 403/429 primary
+and secondary limits are returned without an extra adapter retry, preserving
+Python's core-level backoff. Safe numeric Retry-After/reset/remaining fields are
+retained, together with the core's `http_status` and fixed diagnostics.
+No idempotency header is invented for GitHub: immutable names/IDs, Contents SHA,
+the core's hidden issue markers and single-use persisted intents supply the
+existing reconciliation identities.
+
+Offline fake-transport tests cover pagination, original-handle readback,
+422 races, no uncertain write replay, rate limits, ranges, digest mismatches,
+branch/SHA conflicts, private guard, dispatch distinction, redirect credentials,
+header/config parsing and private scratch cleanup. A committed Python-first
+issue fixture runs through the real core and sealed ledger: failed persistence
+prevents POST, and a lost POST is reconciled by its original hidden marker.
+Tests never open a provider connection. Run the workspace gates above plus
+`cargo test --locked --offline --release --workspace` and both Python suites.
+
+Remaining cutover work includes the other live providers, production composition
+and complete retention policy, one fenced production ledger writer, the real
+scheduled entry point, actual provider receipt verification and rollback
+acceptance. This slice performs no production request and retires no path.

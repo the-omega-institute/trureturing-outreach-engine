@@ -243,6 +243,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "outreach-github"
+version = "0.1.0"
+dependencies = [
+ "outreach-canon",
+ "outreach-core",
+ "regex",
+]
+
+[[package]]
 name = "outreach-ledger"
 version = "0.1.0"
 dependencies = [

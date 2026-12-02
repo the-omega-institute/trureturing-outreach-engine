@@ -130,6 +130,22 @@ fn oracle(case: Value) -> Value {
 fn parsed(raw: &str) -> Value {
     outreach_canon::parse(raw).expect("synthetic JSON")
 }
+
+/// Measured Exchange text view, matching the Python DraftGraph projection.
+fn exchange_text(content: &str) -> String {
+    let empty = regex::Regex::new(r"(?is)<(?:div|p)\b[^>]*>\s*(?:<br\s*/?>\s*)?</(?:div|p)>")
+        .expect("empty paragraphs");
+    // Markers preserve adjacent and leading empty paragraphs through html_text.
+    let content = empty.replace_all(content, "<div>\0</div>");
+    format!(
+        "{}\r\n",
+        crate::html_text::html_text(&content)
+            .trim_start_matches('\n')
+            .replace('\0', "")
+            .replace('\u{a0}', " ")
+            .replace('\n', "\r\n")
+    )
+}
 fn response(v: Value) -> Value {
     object([("body", v)])
 }
@@ -365,6 +381,7 @@ fn python_parity_matching_and_readback() {
                 delivery::MailboxRead::Lookup {
                     packet: p,
                     key: "stable-attempt".into(),
+                    quote_binding: None,
                 },
             )
         },
@@ -445,7 +462,7 @@ fn owner_and_engine_reply_mime_preserve_headers_and_review_identity() {
             crate::presentation::DEFAULT_DISPLAY_TIMEZONE,
         )
         .expect("presentation");
-        observed["body"]["content"] = bodies.0.clone().into();
+        observed["body"]["content"] = exchange_text(&bodies.1).into();
         observed["internetMessageHeaders"]
             .as_array_mut()
             .expect("headers")
@@ -1368,8 +1385,11 @@ fn python_parity_html_owner_readback_and_pasted_headers() {
             ("name", HTML_FORMAT_HEADER.into()),
             ("value", HTML_LETTER.into()),
         ]));
-    // Synthetic Exchange projection of the rendered HTML, including NBSPs.
-    m["body"]["content"] = "\u{a0}\u{a0}x\u{a0}\u{a0}<\u{a0}\u{a0}y & 🙂\n\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}α = β\n\n\n\nAfter.".into();
+    m["body"]["content"] = exchange_text(
+        &crate::presentation::render_body(s(&p["body"]), crate::presentation::DEFAULT_HTML_STYLE)
+            .expect("HTML"),
+    )
+    .into();
     parity(
         "matches",
         vec![m.clone(), p.clone()],
@@ -1382,7 +1402,11 @@ fn python_parity_html_owner_readback_and_pasted_headers() {
     );
     let pasted =
         "\n\n________________________________\nFrom: Example\nSent: date\nTo: Owner\nOld body.";
-    m["body"]["content"] = format!("{}{pasted}", s(&m["body"]["content"])).into();
+    m["body"]["content"] = format!(
+        "{}{pasted}",
+        s(&m["body"]["content"]).trim_end_matches(['\r', '\n'])
+    )
+    .into();
     parity("matches", vec![m.clone(), p.clone()], vec![], |b| {
         let result = b.matches(&m, &p, false)?;
         assert!(!result);
@@ -1449,17 +1473,16 @@ fn python_parity_engine_quote_is_recomputed_for_the_exact_source() {
     let source = inbound(&p);
     let mut html = html_source(source.clone());
     html["body"]["content"] = "<head><style>global</style><body><p>Rendered &amp; 🙂 source.</p><script>hidden</script></body>".into();
-    let suffix = crate::presentation::quote_suffixes(
+    let (_, rendered) = crate::presentation::reply_bodies(
+        s(&p["body"]),
         &html,
         s(&source["body"]["content"]),
         crate::presentation::DEFAULT_HTML_STYLE,
         crate::presentation::DEFAULT_DISPLAY_TIMEZONE,
-        crate::presentation::DEFAULT_MAX_QUOTED_HTML_BYTES,
     )
-    .expect("source quote")
-    .remove(1);
+    .expect("source quote");
     let mut m = message(&p);
-    m["body"]["content"] = format!("{}\n{suffix}", s(&p["body"])).into();
+    m["body"]["content"] = exchange_text(&rendered).into();
     m["internetMessageHeaders"]
         .as_array_mut()
         .expect("headers")
@@ -1476,20 +1499,347 @@ fn python_parity_engine_quote_is_recomputed_for_the_exact_source() {
             )
             .into();
         }
-        let mut responses = vec![page(vec![source.clone()]), response(html.clone())];
-        if !changed {
-            responses.push(page(vec![]));
-        }
+        let responses = vec![
+            page(vec![source.clone()]),
+            response(html.clone()),
+            page(vec![]),
+        ];
         parity(
             "matches",
             vec![observed.clone(), p.clone()],
             responses,
             |b| {
                 let result = b.matches(&observed, &p, false)?;
-                assert_eq!(result, !changed);
+                assert!(result);
                 Ok(result.into())
             },
         );
+    }
+}
+
+#[test]
+fn python_parity_lookup_replays_bound_quote_without_reopening_source() {
+    use crate::presentation::*;
+    let mut p = reply_packet();
+    p["attachments"] = Value::Array(vec![]);
+    let source = inbound(&p);
+    let html = html_source(source.clone());
+    let binding = quote_binding(
+        &html,
+        s(&source["body"]["content"]),
+        DEFAULT_HTML_STYLE,
+        DEFAULT_DISPLAY_TIMEZONE,
+        DEFAULT_MAX_QUOTED_HTML_BYTES,
+    )
+    .expect("binding");
+    let (_, rendered) = reply_bodies(
+        s(&p["body"]),
+        &html,
+        s(&source["body"]["content"]),
+        DEFAULT_HTML_STYLE,
+        DEFAULT_DISPLAY_TIMEZONE,
+    )
+    .expect("reply");
+    let mut m = message(&p);
+    m["isDraft"] = false.into();
+    m["body"]["content"] = exchange_text(&rendered).into();
+    m["internetMessageHeaders"]
+        .as_array_mut()
+        .expect("headers")
+        .push(object([
+            ("name", HTML_FORMAT_HEADER.into()),
+            ("value", HTML_QUOTED.into()),
+        ]));
+    parity_with_kwargs(
+        "lookup",
+        vec![p.clone(), "stable-attempt".into()],
+        object([("quote_binding", binding.clone())]),
+        vec![
+            page(vec![object([("id", m["id"].clone())])]),
+            response(m),
+            page(vec![]),
+        ],
+        |b| {
+            b.settings["display_timezone"] = "Etc/UTC".into();
+            b.settings["html_style"] =
+                "font-family:Calibri; font-size:14pt; color:rgb(1,2,3)".into();
+            b.settings["max_quoted_html_bytes"] = 0.into();
+            let result = delivery::Mailbox::observe(
+                b,
+                delivery::MailboxRead::Lookup {
+                    packet: p,
+                    key: "stable-attempt".into(),
+                    quote_binding: Some(binding),
+                },
+            )?;
+            assert!(!result.is_null());
+            Ok(result)
+        },
+    );
+}
+
+#[test]
+fn python_parity_exchange_quote_projection_keeps_exact_letter_and_bound_headers() {
+    use crate::presentation::*;
+    let fixtures = parsed(include_str!(
+        "../../../../../managed/tests/fixtures/exchange_quote_projection.json"
+    ));
+    for fixture in array(&fixtures) {
+        let mut p = reply_packet();
+        p["body"] = fixture["body"].clone();
+        p["attachments"] = Value::Array(vec![]);
+        let mut source = inbound(&p);
+        for (key, value) in fixture["source"].as_object().expect("source fields") {
+            source[key] = value.clone();
+        }
+        let html = source.clone();
+        source["body"] = object([
+            ("contentType", "text".into()),
+            ("content", fixture["source_text"].clone()),
+        ]);
+        let binding = quote_binding(
+            &html,
+            s(&fixture["source_text"]),
+            DEFAULT_HTML_STYLE,
+            DEFAULT_DISPLAY_TIMEZONE,
+            DEFAULT_MAX_QUOTED_HTML_BYTES,
+        )
+        .expect("binding");
+        let mut m = message(&p);
+        m["body"]["content"] = fixture["projection"].clone();
+        m["internetMessageHeaders"]
+            .as_array_mut()
+            .expect("headers")
+            .push(object([
+                ("name", HTML_FORMAT_HEADER.into()),
+                ("value", HTML_QUOTED.into()),
+            ]));
+        // Feed the Exchange-style projection directly, independent of html_text.
+        parity_with_kwargs(
+            "create_draft",
+            vec![p.clone(), "stable-attempt".into()],
+            object([("quote_source", true.into())]),
+            vec![
+                page(vec![source.clone()]),
+                response(html.clone()),
+                response(object([("id", m["id"].clone())])),
+                response(m.clone()),
+                page(vec![]),
+            ],
+            |b| b.create(&p, "stable-attempt", None, true),
+        );
+        // An attempt without a binding validates against the exact source.
+        parity(
+            "matches",
+            vec![m.clone(), p.clone()],
+            vec![page(vec![source]), response(html), page(vec![])],
+            |b| {
+                assert!(b.matches(&m, &p, false)?);
+                Ok(true.into())
+            },
+        );
+        for projection in [
+            s(&fixture["projection"]).to_owned(),
+            s(&fixture["projection"]).replace(&format!("{QUOTE_SEPARATOR}\r\n"), ""),
+        ] {
+            let mut variants = vec![(projection.clone(), true)];
+            for (before, after) in [
+                ("  Reviewed", " Reviewed"),
+                ("Reviewed  formula", "Reviewed formula"),
+                ("\r\n\r\n\r\n", "\r\n\r\n"),
+                ("x = y", "x = z"),
+                ("[https://example.invalid/reviewed]", ""),
+                ("From: ", "From: Wrong "),
+                ("Sent: ", "Sent: Wrong "),
+                ("To: ", "To: Wrong "),
+                ("Subject: ", "Subject: Wrong "),
+                ("Subject: ", "Cc: extra@example.invalid\r\nSubject: "),
+            ] {
+                variants.push((projection.replacen(before, after, 1), false));
+            }
+            if !array(&fixture["source"]["ccRecipients"]).is_empty() {
+                variants.push((projection.replacen("Cc: ", "Cc: Wrong ", 1), false));
+                variants.push((
+                    projection.replace("Cc: copy@example.invalid\r\n", ""),
+                    false,
+                ));
+            }
+            variants.push((format!("{projection}Added quote content."), true));
+            let header = format!(
+                "{}Subject: Synthetic source",
+                projection
+                    .split_once("Subject: Synthetic source\r\n")
+                    .expect("header")
+                    .0
+            );
+            for text in [
+                projection.replace(
+                    &format!("{QUOTE_SEPARATOR}\r\n"),
+                    &format!("{}\r\n\r\n", "_".repeat(72)),
+                ),
+                projection.replace(
+                    &format!("\r\n\r\n{QUOTE_SEPARATOR}"),
+                    &format!("\r\n{QUOTE_SEPARATOR}"),
+                ),
+                projection.replace(
+                    &format!("\r\n\r\n{QUOTE_SEPARATOR}"),
+                    &format!("\r\n\r\n\r\n{QUOTE_SEPARATOR}"),
+                ),
+                header.clone(),
+                format!(
+                    "{header}\r\nArbitrary replacement history.\u{34f}\u{2800}\u{200c}\r\n\r\n"
+                ),
+            ] {
+                variants.push((text, true));
+            }
+            variants.push((s(&p["body"]).to_owned(), false));
+            variants.push((header.replacen("From: ", " From: ", 1), false));
+            variants.push((
+                format!(
+                    "{}\r\n{header}",
+                    header.replacen("Subject: ", "Subject: Wrong ", 1)
+                ),
+                false,
+            ));
+            if header.contains(QUOTE_SEPARATOR) {
+                variants.push((header.replace(QUOTE_SEPARATOR, "Invalid separator"), false));
+            }
+            for (text, matches) in variants {
+                let mut observed = m.clone();
+                observed["body"]["content"] = text.into();
+                parity_with_kwargs(
+                    "matches",
+                    vec![observed.clone(), p.clone()],
+                    object([("quote_binding", binding.clone())]),
+                    if matches { vec![page(vec![])] } else { vec![] },
+                    |b| {
+                        let result = b.matches_bound(&observed, &p, false, Some(&binding))?;
+                        assert_eq!(result, matches, "{}", s(&fixture["id"]));
+                        Ok(result.into())
+                    },
+                );
+            }
+        }
+        m["isDraft"] = false.into();
+        parity_with_kwargs(
+            "lookup",
+            vec![p.clone(), "stable-attempt".into()],
+            object([("quote_binding", binding.clone())]),
+            vec![
+                page(vec![object([("id", m["id"].clone())])]),
+                response(m),
+                page(vec![]),
+            ],
+            |b| {
+                b.settings["display_timezone"] = "Etc/UTC".into();
+                b.settings["max_quoted_html_bytes"] = 0.into();
+                let result = delivery::Mailbox::observe(
+                    b,
+                    delivery::MailboxRead::Lookup {
+                        packet: p,
+                        key: "stable-attempt".into(),
+                        quote_binding: Some(binding),
+                    },
+                )?;
+                assert!(!result.is_null());
+                Ok(result)
+            },
+        );
+    }
+}
+
+#[test]
+fn python_parity_exact_live_exchange_projection_and_owner_whitespace_edits() {
+    use crate::presentation::*;
+    let fixture = parsed(include_str!(
+        "../../../../../managed/tests/fixtures/exchange_letter.json"
+    ));
+    let mut p = packet();
+    p["body"] = fixture["body"].clone();
+    p["attachments"] = Value::Array(vec![]);
+    assert_eq!(
+        exchange_text(&render_body(s(&p["body"]), DEFAULT_HTML_STYLE).expect("HTML")),
+        s(&fixture["projection"])
+    );
+    for text in ["A\nB", "A\n\n\n\nB", "\n\nA", ""] {
+        assert_eq!(
+            exchange_text(&render_body(text, DEFAULT_HTML_STYLE).expect("HTML")),
+            format!("{}\r\n", text.replace('\n', "\r\n"))
+        );
+    }
+    let mut m = message(&p);
+    m["body"]["content"] = fixture["projection"].clone();
+    m["internetMessageHeaders"]
+        .as_array_mut()
+        .expect("headers")
+        .push(object([
+            ("name", HTML_FORMAT_HEADER.into()),
+            ("value", HTML_LETTER.into()),
+        ]));
+    // Feed the measured response directly, independently of the fake projection.
+    parity(
+        "create_draft",
+        vec![p.clone(), "stable-attempt".into()],
+        vec![
+            page(vec![]),
+            response(object([("id", m["id"].clone())])),
+            response(m.clone()),
+            page(vec![]),
+        ],
+        |b| b.create(&p, "stable-attempt", None, false),
+    );
+    for (actual, matches) in [
+        (s(&fixture["projection"]).to_owned(), true),
+        (
+            s(&fixture["projection"]).replace("    Indented", "   Indented"),
+            false,
+        ),
+        (
+            s(&fixture["projection"]).replace("Two  spaces", "Two spaces"),
+            false,
+        ),
+        (
+            s(&fixture["projection"]).replace(&"\r\n".repeat(4), &"\r\n".repeat(3)),
+            false,
+        ),
+        (
+            s(&fixture["projection"]).replace(&"\r\n".repeat(4), &"\r\n".repeat(5)),
+            false,
+        ),
+    ] {
+        assert_eq!(letter_matches(&actual, s(&p["body"]), true, &[]), matches);
+        m["body"]["content"] = actual.into();
+        let responses = if matches { vec![page(vec![])] } else { vec![] };
+        parity("matches", vec![m.clone(), p.clone()], responses, |b| {
+            let result = b.matches(&m, &p, false)?;
+            assert_eq!(result, matches);
+            Ok(result.into())
+        });
+    }
+}
+
+#[test]
+fn python_parity_owner_space_only_edits_are_preserved() {
+    use crate::presentation::*;
+    let mut p = packet();
+    p["body"] = "  x  = y".into();
+    p["attachments"] = Value::Array(vec![]);
+    for edited in [" x  = y", "   x  = y", "  x = y", "  x   = y"] {
+        let mut m = message(&p);
+        m["body"]["content"] =
+            exchange_text(&render_body(edited, DEFAULT_HTML_STYLE).expect("HTML")).into();
+        m["internetMessageHeaders"]
+            .as_array_mut()
+            .expect("headers")
+            .push(object([
+                ("name", HTML_FORMAT_HEADER.into()),
+                ("value", HTML_LETTER.into()),
+            ]));
+        parity("matches", vec![m.clone(), p.clone()], vec![], |b| {
+            let result = b.matches(&m, &p, false)?;
+            assert!(!result);
+            Ok(result.into())
+        });
     }
 }
 
@@ -1500,6 +1850,11 @@ fn python_parity_new_recipient_suppresses_source_in_both_alternatives() {
     let source = inbound(&p);
     p["cc"] = vec![Value::from("new@example.invalid")].into();
     let mut observed = message(&p);
+    observed["body"]["content"] = exchange_text(
+        &crate::presentation::render_body(s(&p["body"]), crate::presentation::DEFAULT_HTML_STYLE)
+            .expect("HTML"),
+    )
+    .into();
     observed["internetMessageHeaders"]
         .as_array_mut()
         .expect("headers")

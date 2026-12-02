@@ -19,14 +19,15 @@ def participant(value):
 
 
 def exchange_text(content):
-    """Model empty Outlook paragraphs as one blank line in Graph's text view.
-
-    The history extractor's literal BR appends an extra newline after a P block.
-    Exchange treats an empty DIV/BR as a paragraph break, just like an empty P.
-    """
+    """Measured Exchange text view: exact spaces/blank runs, CRLF and final CRLF."""
     from managed.firstcontact_history import _body_text
-    content = re.sub(r'<div\b[^>]*>\s*<br\s*/?>\s*</div>', '<p></p>', content, flags=re.I)
-    return _body_text(content, True).lstrip('\n')
+    # A marker prevents the history extractor from coalescing adjacent empty
+    # paragraphs. Remove its artificial opening break before removing markers,
+    # so genuine leading blank lines survive too.
+    content = re.sub(r'<(?:div|p)\b[^>]*>\s*(?:<br\s*/?>\s*)?</(?:div|p)>',
+                     '<div>\0</div>', content, flags=re.I)
+    text = _body_text(content, True).lstrip('\n').replace('\0', '').replace('\u00a0', ' ')
+    return text.replace('\n', '\r\n') + '\r\n'
 
 
 class DraftGraph:

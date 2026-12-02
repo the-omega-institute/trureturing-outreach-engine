@@ -1,0 +1,98 @@
+[
+  {
+    "id": "table-blank-line",
+    "body": "  Reviewed  formula: x = y\n\n\nNext.\n[https://example.invalid/reviewed]",
+    "source": {
+      "from": {
+        "emailAddress": {
+          "name": "Professor Example",
+          "address": "author@example.invalid"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "address": "sender@example.invalid"
+          }
+        }
+      ],
+      "ccRecipients": [],
+      "subject": "Synthetic source",
+      "sentDateTime": "2026-12-01T00:58:59Z",
+      "body": {
+        "contentType": "html",
+        "content": "<table><tr><td>Table cell.</td></tr></table><p>After the table.</p>"
+      }
+    },
+    "source_text": "Table cell.\n\nAfter the table.",
+    "projection": "  Reviewed  formula: x = y\r\n\r\n\r\nNext.\r\n[https://example.invalid/reviewed]\r\n\r\n________________________________\r\nFrom: Professor Example <author@example.invalid>\r\nSent: Tuesday, December 1, 2026 8:58 AM\r\nTo: sender@example.invalid\r\nSubject: Synthetic source\r\n\r\nTable cell.\r\nAfter the table.\r\n"
+  },
+  {
+    "id": "tracking-image-url",
+    "body": "  Reviewed  formula: x = y\n\n\nNext.\n[https://example.invalid/reviewed]",
+    "source": {
+      "from": {
+        "emailAddress": {
+          "name": "Professor Example",
+          "address": "author@example.invalid"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "address": "sender@example.invalid"
+          }
+        }
+      ],
+      "ccRecipients": [
+        {
+          "emailAddress": {
+            "address": "copy@example.invalid"
+          }
+        }
+      ],
+      "subject": "Synthetic source",
+      "sentDateTime": "2026-12-01T00:58:59Z",
+      "body": {
+        "contentType": "html",
+        "content": "<p>Source text.</p><img src=\"https://example.invalid/pixel.gif\"><p>Source ending.</p>"
+      }
+    },
+    "source_text": "Source text.\n[https://example.invalid/pixel.gif]\nSource ending.",
+    "projection": "  Reviewed  formula: x = y\r\n\r\n\r\nNext.\r\n[https://example.invalid/reviewed]\r\n\r\n________________________________\r\nFrom: Professor Example <author@example.invalid>\r\nSent: Tuesday, December 1, 2026 8:58 AM\r\nTo: sender@example.invalid\r\nCc: copy@example.invalid\r\nSubject: Synthetic source\r\n\r\nSource text.\r\nSource ending.\r\n"
+  },
+  {
+    "id": "newsletter-images-preheader-tracked-links",
+    "body": "  Reviewed  formula: x = y\n\n\nNext.\n[https://example.invalid/reviewed]",
+    "source": {
+      "from": {
+        "emailAddress": {
+          "name": "Professor Example",
+          "address": "author@example.invalid"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "address": "sender@example.invalid"
+          }
+        }
+      ],
+      "ccRecipients": [
+        {
+          "emailAddress": {
+            "address": "copy@example.invalid"
+          }
+        }
+      ],
+      "subject": "Synthetic source",
+      "sentDateTime": "2026-12-01T00:58:59Z",
+      "body": {
+        "contentType": "html",
+        "content": "<html><head><style>.preview{display:none}</style></head><body><div class=\"preview\" style=\"display:none;max-height:0;overflow:hidden\">Synthetic preview.\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c</div><table><tr><td><a href=\"https://example.invalid/track/0?campaign=synthetic&amp;image=0\"><img src=\"https://example.invalid/image/0.png\" alt=\"Logo\"></a><a href=\"https://example.invalid/track/1?campaign=synthetic&amp;image=1\"><img src=\"https://example.invalid/image/1.png\" alt=\"Article 1\"></a><a href=\"https://example.invalid/track/2?campaign=synthetic&amp;image=2\"><img src=\"https://example.invalid/image/2.png\" alt=\"Article 2\"></a><a href=\"https://example.invalid/track/3?campaign=synthetic&amp;image=3\"><img src=\"https://example.invalid/image/3.png\" alt=\"Article 3\"></a><a href=\"https://example.invalid/track/4?campaign=synthetic&amp;image=4\"><img src=\"https://example.invalid/image/4.png\" alt=\"Article 4\"></a><a href=\"https://example.invalid/track/5?campaign=synthetic&amp;image=5\"><img src=\"https://example.invalid/image/5.png\" alt=\"Article 5\"></a><a href=\"https://example.invalid/track/6?campaign=synthetic&amp;image=6\"><img src=\"https://example.invalid/image/6.png\" alt=\"Article 6\"></a><a href=\"https://example.invalid/track/7?campaign=synthetic&amp;image=7\"><img src=\"https://example.invalid/image/7.png\" alt=\"Article 7\"></a><a href=\"https://example.invalid/track/8?campaign=synthetic&amp;image=8\"><img src=\"https://example.invalid/image/8.png\" alt=\"Article 8\"></a><a href=\"https://example.invalid/track/9?campaign=synthetic&amp;image=9\"><img src=\"https://example.invalid/image/9.png\" alt=\"Article 9\"></a><a href=\"https://example.invalid/track/10?campaign=synthetic&amp;image=10\"><img src=\"https://example.invalid/image/10.png\" alt=\"Article 10\"></a><a href=\"https://example.invalid/track/11?campaign=synthetic&amp;image=11\"><img src=\"https://example.invalid/image/11.png\" alt=\"Article 11\"></a><a href=\"https://example.invalid/track/12?campaign=synthetic&amp;image=12\"><img src=\"https://example.invalid/image/12.png\" alt=\"Article 12\"></a><a href=\"https://example.invalid/track/13?campaign=synthetic&amp;image=13\"><img src=\"https://example.invalid/image/13.png\" alt=\"Article 13\"></a><a href=\"https://example.invalid/track/14?campaign=synthetic&amp;image=14\"><img src=\"https://example.invalid/image/14.png\" alt=\"Article 14\"></a><a href=\"https://example.invalid/track/15?campaign=synthetic&amp;image=15\"><img src=\"https://example.invalid/image/15.png\" alt=\"Article 15\"></a><a href=\"https://example.invalid/track/16?campaign=synthetic&amp;image=16\"><img src=\"https://example.invalid/image/16.png\" alt=\"Article 16\"></a><a href=\"https://example.invalid/track/17?campaign=synthetic&amp;image=17\"><img src=\"https://example.invalid/image/17.png\" alt=\"Article 17\"></a><a href=\"https://example.invalid/track/18?campaign=synthetic&amp;image=18\"><img src=\"https://example.invalid/image/18.png\" alt=\"Article 18\"></a><a href=\"https://example.invalid/track/19?campaign=synthetic&amp;image=19\"><img src=\"https://example.invalid/image/19.png\" alt=\"Article 19\"></a><a href=\"https://example.invalid/track/20?campaign=synthetic&amp;image=20\"><img src=\"https://example.invalid/image/20.png\" alt=\"Article 20\"></a><a href=\"https://example.invalid/track/21?campaign=synthetic&amp;image=21\"><img src=\"https://example.invalid/image/21.png\" alt=\"Article 21\"></a><a href=\"https://example.invalid/track/22?campaign=synthetic&amp;image=22\"><img src=\"https://example.invalid/image/22.png\" alt=\"Article 22\"></a><a href=\"https://example.invalid/track/23?campaign=synthetic&amp;image=23\"><img src=\"https://example.invalid/image/23.png\" alt=\"Article 23\"></a><a href=\"https://example.invalid/track/24?campaign=synthetic&amp;image=24\"><img src=\"https://example.invalid/image/24.png\" alt=\"Article 24\"></a><a href=\"https://example.invalid/track/25?campaign=synthetic&amp;image=25\"><img src=\"https://example.invalid/image/25.png\" alt=\"Article 25\"></a><a href=\"https://example.invalid/track/26?campaign=synthetic&amp;image=26\"><img src=\"https://example.invalid/image/26.png\" alt=\"Article 26\"></a><a href=\"https://example.invalid/track/27?campaign=synthetic&amp;image=27\"><img src=\"https://example.invalid/image/27.png\" alt=\"Article 27\"></a><a href=\"https://example.invalid/track/28?campaign=synthetic&amp;image=28\"><img src=\"https://example.invalid/image/28.png\" alt=\"Article 28\"></a><a href=\"https://example.invalid/track/29?campaign=synthetic&amp;image=29\"><img src=\"https://example.invalid/image/29.png\" alt=\"Article 29\"></a><a href=\"https://example.invalid/track/30?campaign=synthetic&amp;image=30\"><img src=\"https://example.invalid/image/30.png\" alt=\"Article 30\"></a><a href=\"https://example.invalid/track/31?campaign=synthetic&amp;image=31\"><img src=\"https://example.invalid/image/31.png\" alt=\"Article 31\"></a><a href=\"https://example.invalid/track/32?campaign=synthetic&amp;image=32\"><img src=\"https://example.invalid/image/32.png\" alt=\"Article 32\"></a><a href=\"https://example.invalid/track/33?campaign=synthetic&amp;image=33\"><img src=\"https://example.invalid/image/33.png\" alt=\"Article 33\"></a><a href=\"https://example.invalid/track/34?campaign=synthetic&amp;image=34\"><img src=\"https://example.invalid/image/34.png\" alt=\"Article 34\"></a><a href=\"https://example.invalid/track/35?campaign=synthetic&amp;image=35\"><img src=\"https://example.invalid/image/35.png\" alt=\"Article 35\"></a><a href=\"https://example.invalid/track/36?campaign=synthetic&amp;image=36\"><img src=\"https://example.invalid/image/36.png\" alt=\"Article 36\"></a></td></tr></table><ul><li><a href=\"https://example.invalid/track/read?campaign=synthetic\">Read the issue</a></li></ul></body></html>"
+      }
+    },
+    "source_text": "Synthetic preview.\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\n\n[Logo]<https://example.invalid/track/0?campaign=synthetic&image=0>\n\n[Article 1]<https://example.invalid/track/1?campaign=synthetic&image=1>\n\n[Article 2]<https://example.invalid/track/2?campaign=synthetic&image=2>\n\n[Article 3]<https://example.invalid/track/3?campaign=synthetic&image=3>\n\n[Article 4]<https://example.invalid/track/4?campaign=synthetic&image=4>\n\n[Article 5]<https://example.invalid/track/5?campaign=synthetic&image=5>\n\n[Article 6]<https://example.invalid/track/6?campaign=synthetic&image=6>\n\n[Article 7]<https://example.invalid/track/7?campaign=synthetic&image=7>\n\n[Article 8]<https://example.invalid/track/8?campaign=synthetic&image=8>\n\n[Article 9]<https://example.invalid/track/9?campaign=synthetic&image=9>\n\n[Article 10]<https://example.invalid/track/10?campaign=synthetic&image=10>\n\n[Article 11]<https://example.invalid/track/11?campaign=synthetic&image=11>\n\n[Article 12]<https://example.invalid/track/12?campaign=synthetic&image=12>\n\n[Article 13]<https://example.invalid/track/13?campaign=synthetic&image=13>\n\n[Article 14]<https://example.invalid/track/14?campaign=synthetic&image=14>\n\n[Article 15]<https://example.invalid/track/15?campaign=synthetic&image=15>\n\n[Article 16]<https://example.invalid/track/16?campaign=synthetic&image=16>\n\n[Article 17]<https://example.invalid/track/17?campaign=synthetic&image=17>\n\n[Article 18]<https://example.invalid/track/18?campaign=synthetic&image=18>\n\n[Article 19]<https://example.invalid/track/19?campaign=synthetic&image=19>\n\n[Article 20]<https://example.invalid/track/20?campaign=synthetic&image=20>\n\n[Article 21]<https://example.invalid/track/21?campaign=synthetic&image=21>\n\n[Article 22]<https://example.invalid/track/22?campaign=synthetic&image=22>\n\n[Article 23]<https://example.invalid/track/23?campaign=synthetic&image=23>\n\n[Article 24]<https://example.invalid/track/24?campaign=synthetic&image=24>\n\n[Article 25]<https://example.invalid/track/25?campaign=synthetic&image=25>\n\n[Article 26]<https://example.invalid/track/26?campaign=synthetic&image=26>\n\n[Article 27]<https://example.invalid/track/27?campaign=synthetic&image=27>\n\n[Article 28]<https://example.invalid/track/28?campaign=synthetic&image=28>\n\n[Article 29]<https://example.invalid/track/29?campaign=synthetic&image=29>\n\n[Article 30]<https://example.invalid/track/30?campaign=synthetic&image=30>\n\n[Article 31]<https://example.invalid/track/31?campaign=synthetic&image=31>\n\n[Article 32]<https://example.invalid/track/32?campaign=synthetic&image=32>\n\n[Article 33]<https://example.invalid/track/33?campaign=synthetic&image=33>\n\n[Article 34]<https://example.invalid/track/34?campaign=synthetic&image=34>\n\n[Article 35]<https://example.invalid/track/35?campaign=synthetic&image=35>\n\n[Article 36]<https://example.invalid/track/36?campaign=synthetic&image=36>\n\nRead the issue<https://example.invalid/track/read?campaign=synthetic>",
+    "projection": "  Reviewed  formula: x = y\r\n\r\n\r\nNext.\r\n[https://example.invalid/reviewed]\r\n\r\n________________________________\r\nFrom: Professor Example <author@example.invalid>\r\nSent: Tuesday, December 1, 2026 8:58 AM\r\nTo: sender@example.invalid\r\nCc: copy@example.invalid\r\nSubject: Synthetic source\r\n\r\nSynthetic preview.\r\n\u034f\u2800\u200c\u034f\u2800\u200c\u034f\u2800\u200c\r\n\r\n\r\n[Logo]\r\nArticle 5<https://example.invalid/redirect/5>\r\nUnrelated Exchange image annotation.\r\nRead the issue\r\n\r\n"
+  }
+]

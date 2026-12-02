@@ -367,7 +367,7 @@ def _capture(adapter_name, method, function, args, kwargs):
     try:
         if method == 'submit_tracked' and frame.get('stage') == 'delivery':
             before = args[2]
-            result = function(*args[:2], lambda draft: _capture('boundary', 'send_call', before, (draft,), {}), **kwargs)
+            result = function(*args[:2], lambda *draft: _capture('boundary', 'send_call', before, draft, {}), **kwargs)
         else: result = function(*args, **kwargs)
     except BaseException as error:
         # Do not read/seek HTTPError: observers must not change its body cursor.

@@ -492,6 +492,9 @@ reviewed packets or existing packet hashes. Tabs expand at eight-column stops;
 leading spaces and repeated space runs render as `&nbsp;` sequences. Each internal
 blank line (including whitespace-only lines) retains an empty paragraph. Line-end
 spaces and trailing empty paragraphs are deliberately dropped.
+Before rendering either MIME alternative, C0 controls U+0000–U+001F are removed
+except tab, LF and CR. Comparisons remove the same controls. Reviewed packet
+bytes and hashes remain unchanged.
 
 New letters use Graph's HTML body. Replies use MIME with plain-text and HTML
 alternatives and preserve `In-Reply-To`, `References`, `Thread-Index`,
@@ -515,8 +518,9 @@ head are removed while retaining safe raw fragment tokens. A body or content ele
 terminates an unclosed head. The tokenizer drops all HTML5 comments (including
 abrupt, bogus and unterminated comments) and escapes malformed tag openers.
 It removes script, style, textarea, title, xmp, iframe, noembed, noframes,
-noscript and plaintext elements with their whole contents, as well as
-link/meta/base elements, event attributes, javascript URLs and CID images.
+noscript, plaintext, object, applet, form, button, select and frameset elements
+with their whole contents. It also drops link/meta/base/embed/input/frame tags,
+all style and event attributes, javascript URLs and CID images.
 `mail.max_quoted_html_bytes` defaults to 262144 UTF-8 bytes and accepts
 integers from 0 through 262144; an oversized source or filtered fragment falls
 back to the source's plain-text quote rendered as escaped HTML. The encoded MIME
@@ -539,30 +543,44 @@ An absent timestamp renders empty; a malformed nonempty timestamp is rejected.
 New HTML letters carry `x-outreach-body-format: html-letter-v1`; engine replies
 with a source quote carry `html-quoted-v1`. This survives Graph's text preference
 and selects the same documented comparison on both packet text and readback:
-CRLF becomes LF, NBSP becomes space, horizontal space/tab runs become one space,
-each line is stripped of edge spaces, every run of one or more blank lines
-becomes exactly one blank line (`\n\n`), and edge newlines are removed. Single
-newlines stay single, so paragraph merges and splits remain owner edits.
-Leading indentation is ignored because Exchange's text projection may add
-spaces at paragraph edges. This does not rewrite packet bytes or hashes.
+NBSP becomes an ordinary space on both sides, CRLF and CR become LF, trailing
+whitespace is removed from each line, and trailing whitespace/newlines are
+removed from the whole text. Leading indentation, interior space runs, leading
+blank lines and internal blank-line runs retain their exact counts. The expected
+packet text uses the renderer's own transformations, including eight-column tab
+expansion and C0 control removal, without passing through the history extractor.
+The owner's live Exchange measurement on 2026-12-03 confirmed that Graph's text
+view converts every NBSP to an ordinary space with exact counts, preserves each
+internal blank line, uses CRLF, and adds one trailing CRLF. The offline Graph fake
+models this projection, including one blank line per empty paragraph. Indentation,
+interior spacing, paragraph merges/splits and blank-line-count edits are detected.
+Packet bytes and hashes remain unchanged.
 Unmarked legacy plain-text letters
 retain exact comparison after the existing CRLF/trailing-newline handling.
 
 Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
 Only `html-quoted-v1` permits a quote suffix: the source identity is checked and
 both its plain alternative and the visible projection of its rendered, filtered
-HTML alternative are recomputed for that exact source.
+HTML alternative are eligible suffixes for that exact source.
 The suffix must match under the HTML normalization; generic email-header patterns
 never truncate letter comparisons. Failed creation/readback removes the newly
 created draft after checking that its immutable ID still denotes a draft,
 regardless of attachment size. A failed cleanup retains an explicit error and
 operation handle.
 
-Follow-up: the quote suffix is recomputed at readback from the current
-configuration and code. Changing `mail.display_timezone`, `mail.html_style` or
-the sanitizer between send and a crash-recovery lookup can change that suffix;
-a resulting readback mismatch leaves the entry for operator check rather than
-resending. Retain this behavior when changing presentation settings or code.
+Quoted engine sends checkpoint a `quote_binding` in the attempt's existing
+`send-call` event before `/send`. It records the exact ordered From/Sent/To/
+optional Cc/Subject display strings, style, timezone, quote byte limit,
+`quote-sanitizer-v2`, and the plain and sanitized HTML projection tails under
+`quote-readback-v1`. Recovery selects that original attempt's binding and
+reconstructs both suffixes from its recorded fields and tails. It does not reopen
+the source or run the current sanitizer, and changes to timezone, style, quote
+limit or sanitizer cannot alter the sent suffix. The versioned header projection
+must remain available when presentation code changes. This evidence stays in the
+private ledger; no quote binding is added to mail headers or public output.
+Old attempts without a binding retain source-checked recomputation with current
+settings. A legacy mismatch still requires operator check and never authorizes
+resending. Invalid versioned bindings fail closed.
 
 Offline tests exercise synthetic Graph requests, parsed MIME and Python-first
 presentation scenarios. The owner's real Outlook observations on 2026-12-03

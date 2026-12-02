@@ -85,7 +85,7 @@ class StageCapture(Capture):
         try:
             if method == 'submit_tracked':
                 before = args[2]
-                wrapped = (*args[:2], lambda draft: self.call('boundary', 'send_call', before, (draft,), {}))
+                wrapped = (*args[:2], lambda *draft: self.call('boundary', 'send_call', before, draft, {}))
                 result = value(*wrapped, **kwargs)
             else: result = value(*args, **kwargs)
             entry['result'] = encode({'$type': type(result).__name__, **asdict(result)} if is_dataclass(result) else result)
@@ -138,11 +138,17 @@ def mail_policy(out, mapping):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--test', help='Regenerate only this exact source test identity')
+    selected = parser.parse_args().test
     out = Path(__file__).parent / 'cases'
     mapping_path = Path(__file__).parent / 'test-map.json'
     mapping = json.loads(mapping_path.read_text())
     for path in out.glob('*.json'):
-        if json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
+        case = json.loads(path.read_text())
+        if case['stage'] in {'pool', 'delivery'} and (not selected or case.get('source_test') == selected):
+            path.unlink()
     modules = ['test_sandbox_pool', 'test_sandbox_groups', 'test_pool_adopt', 'test_cleanup_recovery',
                'test_automation', 'test_owner_sent', 'test_draft_revision', 'test_stale_owner_draft',
                'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit']
@@ -158,6 +164,7 @@ def main():
         for test in flatten(suite):
             identity = test.id()
             if not identity.startswith(module_name + '.'): continue
+            if selected and identity != selected: continue
             mapping[identity] = []
             depth = 0
             def capture_operation(stage, operation, function, pool, ledger, cfg, root, args, kwargs):
@@ -296,7 +303,8 @@ def main():
                 result = unittest.TestResult(); test.run(result)
                 if result.errors or result.failures:
                     raise AssertionError(identity + '\n' + str(result.errors + result.failures))
-    mail_policy(out, mapping)
+    if not selected:
+        mail_policy(out, mapping)
     mapping_path.write_text(json.dumps(mapping, indent=2) + '\n')
     print(json.dumps({'new_scenarios': total, 'converted_tests': sum(bool(v) for k,v in mapping.items() if k.split('.')[0] in modules)}))
 

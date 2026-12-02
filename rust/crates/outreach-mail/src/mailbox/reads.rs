@@ -307,13 +307,19 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
                 request,
                 allow_draft,
             } => self.preflight(&packet, &request, allow_draft.as_deref()),
-            Read::Lookup { packet, key } => {
+            Read::Lookup {
+                packet,
+                key,
+                quote_binding,
+            } => {
                 let m = self.find("sentitems", &key)?;
                 if m.is_null() {
                     return Ok(m);
                 }
+                let binding = quote_binding.or_else(|| self.quote_bindings.get(&key).cloned());
                 check(
-                    m["isDraft"] != true && self.matches(&m, &packet, true)?,
+                    m["isDraft"] != true
+                        && self.matches_bound(&m, &packet, true, binding.as_ref())?,
                     "Actual Sent differs from the reviewed packet",
                 )?;
                 check(

@@ -22,7 +22,7 @@ logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 
-There are **2,746 scenarios**, including 245 pure mail presentation cases in
+There are **3,106 scenarios**, including 603 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
@@ -30,9 +30,29 @@ production helpers, then both runners check them; Rust invokes the mail crate's
 cases cover paragraph/line-break rendering, escaping, literal URLs, Unicode,
 strict style/zone rejection, fixed-offset time conversion, noon/midnight and
 date boundaries, source HTML preservation, owner drafts without quotes, exact
-engine-send Outlook quotes, legacy reviewed-text extraction and whitespace
-normalization. The adapter's native fake-Graph
+reviewed letters and bound engine-send quote headers, legacy reviewed-text extraction and whitespace
+normalization. Quote sanitization also covers hidden inline styles and attributes,
+nested hidden containers, common mail preheaders, form-control text, option-only
+selects and unclosed controls that retain the remaining quote. Hidden scopes follow
+implied paragraph, list-item, cell, row and option endings and stop at ancestor
+closures. CSS declarations respect quoted/function semicolons and escapes;
+visibility and zero-font inheritance permit explicit visible descendants while
+display-none ancestors still suppress their whole subtree. Zero font size hides
+text without requiring zero line height; zero height or max-height with hidden
+overflow also hides preheaders. The 101 follow-up cases change only two existing
+expectations: `fragment-visible-style-font-only` and
+`fragment-visible-style-line-nonzero` now return an empty fragment because their
+text has zero font size. The adapter's native fake-Graph
 tests additionally parse both MIME parts and verify readback/receipt behavior.
+Synthetic Exchange quote projections include tables and a newsletter with 37 linked
+images, alt text, hidden preheader fillers and tracked links. For quoted HTML letters,
+readback compares the reviewed letter with strict whitespace rules and the generated
+From/Sent/To/optional Cc/Subject lines against the send binding or source. The HR may
+disappear or become underscores, with varying surrounding blank lines. Everything
+after the generated Subject line is excluded from comparison; header changes and
+edits above the quote still fail. Owner drafts retain full comparison, and legacy
+plain-text comparisons and hashes are unchanged. Recovery replays the original send
+binding without reopening the source.
 
 Python runs every case before the Rust comparison,
 including queued admission, mailbox intake, staged inbound hydration,

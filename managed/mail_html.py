@@ -29,6 +29,12 @@ _STYLE = re.compile(
 _QUOTE = re.compile(
     r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
+_C0 = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def clean_body(text):
+    """Remove C0 controls except HT, LF and CR without changing reviewed bytes."""
+    return _C0.sub('', text)
 
 
 def validate_style(style):
@@ -39,12 +45,18 @@ def validate_style(style):
     return style
 
 
+def _body_lines(text):
+    """The renderer's text transformations, shared with HTML-letter comparison."""
+    lines = [line.expandtabs(8).rstrip(' ') for line in clean_body(text).replace('\r\n', '\n').split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
 def render_body(text, style=DEFAULT_HTML_STYLE):
     """Eight-column tabs; preserve indentation, space/blank runs; drop line-end spaces."""
     style = validate_style(style)
-    lines = [line.expandtabs(8).rstrip(' ') for line in text.replace('\r\n', '\n').split('\n')]
-    while lines and not lines[-1]:
-        lines.pop()
+    lines = _body_lines(text)
     div = '<div style="' + style + '">'
     result, paragraph = [], []
     def flush():
@@ -64,28 +76,43 @@ def render_body(text, style=DEFAULT_HTML_STYLE):
 
 
 def normalize_html_text(text):
-    """HTML comparison only: NBSP/tab/space runs, line ends and blank runs fold.
+    """Exchange folds NBSP to space; retain indentation, space and blank runs."""
+    text = clean_body(text).replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    return '\n'.join(line.rstrip() for line in text.split('\n')).rstrip()
 
-    Blank-line runs become one blank line; single newlines remain distinct.
-    Exchange may add spaces at paragraph edges, so leading indentation is ignored
-    along with trailing spaces. Packet bytes, hashes and legacy plain-text
-    equality never pass through this function.
-    """
-    text = text.replace('\r\n', '\n').replace('\u00a0', ' ')
-    text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip(' ') for line in text.split('\n'))
-    return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
+
+_QUOTE_HEADER = re.compile(
+    r'^(?:[ \t]*_{20,}\n+)?(?P<fields>From:[^\n]*\nSent:[^\n]*\nTo:[^\n]*\n'
+    r'(?:Cc:[^\n]*\n)?Subject:[^\n]*)')
 
 
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
-    normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
+    normalize = normalize_html_text if html_letter else lambda t: clean_body(t).replace('\r\n', '\n').rstrip('\n')
+    if html_letter:
+        expected = '\n'.join(_body_lines(expected))
     actual, expected = normalize(actual), normalize(expected)
-    if actual == expected:
-        return True
-    # Only exact, recomputed source suffixes are eligible. Never recognize a
-    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
-    return any(suffix and actual.endswith('\n' + suffix)
-               and normalize(actual[:-len(suffix)]) == expected
-               for suffix in map(normalize, quote_suffixes))
+    if not html_letter or not quote_suffixes:
+        return actual == expected or any(
+            suffix and actual.endswith('\n' + suffix) and normalize(actual[:-len(suffix)]) == expected
+            for suffix in map(normalize, quote_suffixes))
+    # Only supplied source/bound suffixes authorize a quote. Compare the whole
+    # reviewed prefix exactly, even when it contains example email headers.
+    if not actual.startswith(expected):
+        return False
+    quoted = actual[len(expected):]
+    if expected and not quoted.startswith('\n'):
+        return False
+    observed = _QUOTE_HEADER.match(quoted.lstrip('\n'))
+    if observed is None:
+        return False
+    for suffix in map(normalize, quote_suffixes):
+        header = _QUOTE_HEADER.match(suffix.lstrip('\n'))
+        # Exchange may omit the HR or project it as underscores with surrounding
+        # blank lines. Every generated field must still match the send binding
+        # (or source). Third-party history after Subject is outside this guard.
+        if header is not None and observed['fields'] == header['fields']:
+            return True
+    return False
 
 
 def is_html_letter(message):
@@ -138,7 +165,138 @@ def reviewed_html(content):
 # HTML token boundaries use ASCII whitespace, including form feed, not \s.
 _HTML_SPACE = ' \t\r\n\f'
 _RAW_TEXT = {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
-             'noframes', 'noscript', 'plaintext'}
+             'noframes', 'noscript', 'plaintext', 'object', 'applet', 'frameset'}
+_VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+         'meta', 'param', 'source', 'track', 'wbr', 'frame', 'basefont', 'bgsound', 'keygen'}
+_UNWRAP = {'form', 'button', 'select', 'input', 'option', 'optgroup', 'label'}
+_CSS_IMPORTANT = re.compile(r'![ \t\r\n\f]*important[ \t\r\n\f]*$')
+_CSS_ZERO = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)(?:px|pt|pc|em|rem|ex|ch|in|cm|mm|q|vh|vw|vmin|vmax|%)?')
+_CSS_ZERO_OPACITY = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)%?')
+_CSS_ESCAPE = re.compile(r'\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|(.))', re.S)
+_CSS_FONT_ABSOLUTE = re.compile(r'\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px|pt|pc|rem|in|cm|mm|q|vh|vw|vmin|vmax)')
+_P_BLOCK = {'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog',
+            'dir', 'div', 'dl', 'dt', 'dd', 'fieldset', 'figcaption', 'figure', 'footer',
+            'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'li',
+            'main', 'menu', 'nav', 'ol', 'p', 'pre', 'search', 'section', 'summary', 'table', 'ul'}
+
+
+def _css_unescape(value):
+    def replace(match):
+        if match[1]:
+            code = int(match[1], 16)
+            return chr(code) if 0 < code <= 0x10ffff and not 0xd800 <= code <= 0xdfff else '\ufffd'
+        return '' if match[2] else match[3]
+    return _CSS_ESCAPE.sub(replace, value)
+
+
+def _css_declarations(value):
+    """Split before decoding escapes: quoted/function/escaped semicolons are data."""
+    declaration, quote, depth, i = [], None, 0, 0
+    while i < len(value):
+        c = value[i]
+        if c == '\\' and i + 1 < len(value):
+            declaration.extend(value[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in '\"\'':
+            quote = c
+        elif value.startswith('/*', i):
+            end = value.find('*/', i + 2)
+            i = len(value) if end == -1 else end + 2
+            declaration.append(' ')
+            continue
+        elif c == '(':
+            depth += 1
+        elif c == ')' and depth:
+            depth -= 1
+        elif c == ';' and not depth:
+            yield ''.join(declaration)
+            declaration.clear()
+            i += 1
+            continue
+        declaration.append(c)
+        i += 1
+    yield ''.join(declaration)
+
+
+def _style_visibility(value):
+    """Return subtree hiding and inheritable visibility/font-size overrides."""
+    if len(value) >= 2 and value[0] in '\"\'' and value[-1] == value[0]:
+        value = value[1:-1]
+    properties = {}
+    for declaration in _css_declarations(unescape(value)):
+        name, colon, value = declaration.partition(':')
+        if not colon:
+            continue
+        name, value = (_css_unescape(part).lower().strip(_HTML_SPACE) for part in (name, value))
+        important = _CSS_IMPORTANT.search(value)
+        if important:
+            value = value[:important.start()].rstrip(_HTML_SPACE)
+        # Keep CSS's last declaration at the winning importance level.
+        if name not in properties or important or not properties[name][1]:
+            properties[name] = value, bool(important)
+    css = {name: value for name, (value, _) in properties.items()}
+    zero = lambda name: _CSS_ZERO.fullmatch(css.get(name, '')) is not None
+    hard = (css.get('display') == 'none'
+            or css.get('mso-hide') == 'all'
+            or (zero('height') or zero('max-height')) and css.get('overflow') in {'hidden', 'hidden hidden'}
+            or _CSS_ZERO_OPACITY.fullmatch(css.get('opacity', '')) is not None)
+    visibility = {'hidden': True, 'collapse': True, 'visible': False, 'initial': False}.get(css.get('visibility'))
+    font = None
+    if zero('font-size'):
+        font = True
+    elif (_CSS_FONT_ABSOLUTE.fullmatch(css.get('font-size', '')) or css.get('font-size') in {
+            'xx-small', 'x-small', 'small', 'medium', 'large', 'x-large', 'xx-large', 'xxx-large', 'initial'}):
+        font = False
+    return hard, visibility, font
+
+
+def _element_visibility(attrs, parent):
+    hard, visibility, font = parent
+    # aria-hidden alone affects accessibility, not visual visibility.
+    for _, _, name, value in attrs:
+        if name == 'hidden':
+            hard = True
+        elif name == 'style':
+            own_hard, own_visibility, own_font = _style_visibility(value)
+            hard |= own_hard
+            if own_visibility is not None:
+                visibility = own_visibility
+            if own_font is not None:
+                font = own_font
+    return hard, visibility, font
+
+
+def _implied_ends(stack, tag, closing):
+    """Pop optional-end-tag scopes, including their unclosed hidden descendants."""
+    def pop(names, boundaries):
+        for index in range(len(stack) - 1, -1, -1):
+            name = stack[index][0]
+            if name in names:
+                del stack[index:]
+                break
+            if name in boundaries:
+                break
+    if not closing and tag in _P_BLOCK:
+        pop({'p'}, {'html', 'table', 'td', 'th', 'button'})
+    if not closing and tag == 'li' or closing and tag in {'ul', 'ol', 'menu'}:
+        pop({'li'}, {'ul', 'ol', 'menu'})
+    if (not closing and tag in {'td', 'th', 'tr', 'tbody', 'thead', 'tfoot'}
+            or closing and tag in {'tr', 'table', 'tbody', 'thead', 'tfoot'}):
+        pop({'td', 'th'}, {'tr', 'table'})
+    if (not closing and tag in {'tr', 'tbody', 'thead', 'tfoot'}
+            or closing and tag in {'table', 'tbody', 'thead', 'tfoot'}):
+        pop({'tr'}, {'table'})
+    if not closing and tag in {'tbody', 'thead', 'tfoot'}:
+        pop({'tbody', 'thead', 'tfoot'}, {'table'})
+    if (not closing and tag in {'option', 'optgroup'}
+            or closing and tag in {'optgroup', 'select'}):
+        pop({'option'}, {'optgroup', 'select'})
+    if not closing and tag == 'optgroup':
+        pop({'optgroup'}, {'select'})
 
 
 def _comment_end(content, start):
@@ -235,14 +393,22 @@ def _url(value):
 def html_fragment(content):
     """Drop comments and active/global markup; retain safe raw fragment tokens."""
     result, i, head, hidden = [], 0, False, None
+    stack = []  # (tag, (subtree hidden, visibility hidden, zero font size))
+    def current():
+        return stack[-1][1] if stack else (False, False, False)
+    select_start, option, option_text = None, False, []
+    def append(text):
+        result.append(text)
+        if select_start is not None and option:
+            option_text.append(text)
     while i < len(content):
         start = content.find('<', i)
         if start == -1:
-            if not head and not hidden:
-                result.append(content[i:])
+            if not head and not hidden and not any(current()):
+                append(content[i:])
             break
-        if not head and not hidden:
-            result.append(content[i:start])
+        if not head and not hidden and not any(current()):
+            append(content[i:start])
         i = start
         if hidden:
             # Raw text ignores comments and nested tags. Only its own complete
@@ -265,8 +431,8 @@ def html_fragment(content):
             continue
         token = _tag(content, i)
         if token is None:
-            if not head:
-                result.append('&lt;')
+            if not head and not any(current()):
+                append('&lt;')
             i += 1
             continue
         end, tag, closing, attrs = token
@@ -280,14 +446,42 @@ def html_fragment(content):
                 hidden = tag
             continue
         head = False  # A body or other content element terminates an unclosed head.
+        if select_start is not None and tag in {'option', 'optgroup'}:
+            option = False
+        _implied_ends(stack, tag, closing)
+        state = current()
+        if closing:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == tag:
+                    state = stack[index][1]
+                    del stack[index:]
+                    break
+        elif tag not in _RAW_TEXT and tag != 'head':
+            state = _element_visibility(attrs, state)
+            if tag not in _VOID:
+                stack.append((tag, state))
         if tag == 'head' and not closing:
-            head = True
+            head = not any(state)
         elif tag in _RAW_TEXT:
             if not closing:
                 if tag == 'plaintext':
                     break
                 hidden = tag
-        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base'}:
+        elif any(state) and not (tag == 'img' and not closing and not any(state[:2])):
+            # Font size hides text, not replaced content such as an image.
+            # Closing a visible select must still finalize its option projection.
+            if tag == 'select' and closing and select_start is not None:
+                result[select_start:] = option_text
+                select_start, option, option_text = None, False, []
+        elif tag == 'select':
+            if closing and select_start is not None:
+                result[select_start:] = option_text
+                select_start, option, option_text = None, False, []
+            elif not closing and select_start is None:
+                select_start, option, option_text = len(result), False, []
+        elif tag == 'option':
+            option = not closing
+        elif tag in _UNWRAP or tag in {'html', 'head', 'body', 'link', 'meta', 'base', 'embed', 'frame'}:
             pass
         else:
             if tag == 'img' and not closing and any(
@@ -295,10 +489,12 @@ def html_fragment(content):
                 continue
             previous = start
             for attr_start, attr_end, name, value in attrs:
-                if name.startswith('on') or _url(value).startswith('javascript:'):
+                if name == 'style' or name.startswith('on') or _url(value).startswith('javascript:'):
                     result.append(content[previous:attr_start])
                     previous = attr_end
             result.append(content[previous:end])
+    # An unclosed select retains its sanitized text, including text outside an
+    # option, rather than suppressing the remaining source through EOF.
     return ''.join(result)
 
 
@@ -346,7 +542,7 @@ def reply_bodies(body, source, source_text, style=DEFAULT_HTML_STYLE,
     require(str(source.get('body', {}).get('contentType', '')).lower() == 'html',
             'Graph did not return HTML reply source')
     fields = quote_fields(source, display_timezone)
-    plain = body + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
+    plain = clean_body(body) + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
         name + ': ' + value + '\n' for name, value in fields) + '\n' + source_text
     content = source['body'].get('content', '')
     fragment = (html_fragment(content) if len(content.encode('utf-8')) <= max_quoted_html_bytes
@@ -371,6 +567,47 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
     return plain, _body_text(html, True)
 
 
+def _quote_header_projection_v1(fields):
+    """Frozen readback format; presentation changes must not alter this version."""
+    from .firstcontact_history import _body_text
+    return _body_text('<br>'.join('<b>' + name + ':</b> ' + escape(value)
+                                  for name, value in fields), True)
+
+
+def quote_binding(source, source_text, style=DEFAULT_HTML_STYLE,
+                  display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                  max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    """Capture private attempt evidence, never a message header or public output.
+
+    Keep the filtered HTML's visible tail so future sanitizer changes cannot
+    change what was sent. Header fields are replayed verbatim, including Sent.
+    """
+    fields = quote_fields(source, display_timezone)
+    _, html = quote_suffixes(source, source_text, style, display_timezone, max_quoted_html_bytes)
+    prefix = '\n\n' + _quote_header_projection_v1(fields)
+    require(html.startswith(prefix), 'Quoted header projection changed')
+    return {'version': 'quote-readback-v1', 'fields': [list(f) for f in fields],
+            'html_style': style, 'display_timezone': display_timezone,
+            'sanitizer_version': 'quote-sanitizer-v2', 'max_quoted_html_bytes': max_quoted_html_bytes,
+            'plain_tail': source_text, 'html_tail': html[len(prefix):]}
+
+
+def bound_quote_suffixes(binding):
+    """Replay the recorded header and tails without current settings/sanitizer."""
+    require(isinstance(binding, dict) and binding.get('version') == 'quote-readback-v1',
+            'Invalid quote readback binding')
+    fields = binding.get('fields')
+    require(isinstance(fields, list) and all(isinstance(f, list) and len(f) == 2
+            and all(isinstance(v, str) for v in f) for f in fields)
+            and [f[0] for f in fields] in (['From', 'Sent', 'To', 'Subject'],
+                                         ['From', 'Sent', 'To', 'Cc', 'Subject'])
+            and all(isinstance(binding.get(k), str) for k in ('plain_tail', 'html_tail')),
+            'Invalid quote readback binding')
+    plain = '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
+        name + ': ' + value + '\n' for name, value in fields) + '\n' + binding['plain_tail']
+    return plain, '\n\n' + _quote_header_projection_v1(fields) + binding['html_tail']
+
+
 def draft_bodies(body, source, source_text, *, quote_source: bool,
                  style=DEFAULT_HTML_STYLE, display_timezone=DEFAULT_DISPLAY_TIMEZONE,
                  max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES, recipients=None):
@@ -379,4 +616,4 @@ def draft_bodies(body, source, source_text, *, quote_source: bool,
     validate_quote_limit(max_quoted_html_bytes)
     quote_source = quote_source and (recipients is None or can_quote(source, recipients))
     return (reply_bodies(body, source, source_text, style, display_timezone, max_quoted_html_bytes) if quote_source
-            else (body, render_body(body, style)))
+            else (clean_body(body), render_body(body, style)))

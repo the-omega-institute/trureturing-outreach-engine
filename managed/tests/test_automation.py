@@ -971,6 +971,36 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls),1)
         self.assertFalse(any(c[1]=='DELETE' for c in graph.calls))
 
+    def test_sent_quote_binding_recovers_after_presentation_changes_and_restart(self):
+        from managed.mailbox import GraphMailbox
+        class ProcessDeath(BaseException):pass
+        row,result,graph,box = self.graph_reply()
+        request = graph.request
+        def lost_response(path, *args, **kwargs):
+            result = request(path, *args, **kwargs)
+            if path.endswith('/send'):
+                raise ProcessDeath()
+            return result
+        with patch.object(graph, 'request', side_effect=lost_response), self.assertRaises(ProcessDeath):
+            delivery.advance(self.ledger,self.cfg,self.root,box)
+        self.ledger.tasks.close()
+        self.folder = self.root/'restored'; self.folder.mkdir()
+        self.ledger = Ledger(self.remote,self.folder)
+        fresh = GraphMailbox(graph, {**box.settings, 'display_timezone': 'Etc/UTC',
+                    'html_style': 'font-family:Calibri; font-size:14pt; color:rgb(1,2,3)',
+                    'max_quoted_html_bytes': 0}, clock=box.clock)
+        reads = list(graph.html_reads)
+        with patch('managed.mail_html.html_fragment', side_effect=AssertionError('current sanitizer called')):
+            delivery.advance(self.ledger,self.cfg,self.root,fresh)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'verified')
+        self.assertEqual(graph.html_reads, reads)
+        self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls), 1)
+        q = self.mail_queue()
+        try:
+            event = next(json.loads(e['data']) for e in q.events(row['id']) if e['action'] == 'send-call')
+            self.assertEqual(event['quote_binding']['display_timezone'], 'Asia/Singapore')
+        finally:q.close()
+
     def test_legacy_recovery_preserves_edited_draft_and_same_conversation_unknown(self):
         row,result,graph,box=self.graph_reply();self.strand_legacy_reply(row,result,graph)
         original=copy.deepcopy(graph.drafts['stranded'])

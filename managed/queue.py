@@ -394,10 +394,13 @@ class Queue:
                                             "authority": authority.__dict__,
                                             "tracks_send_call":bool(getattr(transport,'tracks_send_call',False))})
         self.checkpoint()  # The remote ledger must preserve intent before submit.
-        def before_send(draft_id):
+        def before_send(draft_id, quote_binding=None):
             with self._tx():
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
-                self._event(item,'send-call',{'key':key,'draft_id':draft_id})
+                data = {'key':key,'draft_id':draft_id}
+                if quote_binding is not None:
+                    data['quote_binding'] = quote_binding
+                self._event(item,'send-call',data)
             self.checkpoint()  # No /send can precede durable send-call evidence.
         try:
             if getattr(transport,'tracks_send_call',False):
@@ -442,7 +445,10 @@ class Queue:
         require(row["state"] in {"sending", "send-unknown", "sent", "not-sent"}, "No original attempt to reconcile")
         attempt = self.db.execute("SELECT * FROM attempts WHERE item=?", (item,)).fetchone()
         require(attempt and attempt["transport"] == transport.name and transport.kind == row["kind"], "Wrong original transport")
-        observed = transport.lookup(row["packet"], attempt["key"])
+        send_call = next((json.loads(e['data']) for e in reversed(self.events(item))
+                          if e['action'] == 'send-call' and json.loads(e['data']).get('key') == attempt['key']), {})
+        kwargs = {'quote_binding': send_call['quote_binding']} if 'quote_binding' in send_call else {}
+        observed = transport.lookup(row["packet"], attempt["key"], **kwargs)
         if observed is None:
             events=self.events(item)
             intent=next(e for e in reversed(events) if e['action']=='send-intent')

@@ -45,6 +45,19 @@ fn execute(case: &Value) -> Value {
                     .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
             )
             .map(|v| v.into_iter().map(Value::from).collect::<Vec<_>>().into()),
+            "quote-binding" => quote_binding(
+                &input["source"],
+                s(&input["source_text"]),
+                style,
+                zone,
+                input
+                    .get("max_quoted_html_bytes")
+                    .map(validate_quote_limit)
+                    .transpose()?
+                    .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
+            ),
+            "bound-quote-suffixes" => bound_quote_suffixes(&input["binding"])
+                .map(|v| v.into_iter().map(Value::from).collect::<Vec<_>>().into()),
             "reviewed" => Ok(reviewed_text(s(&input["text"])).into()),
             "normalized" => Ok(normalized_reviewed_text(s(&input["text"])).into()),
             "reviewed-html" => Ok(reviewed_html(s(&input["text"])).into()),

@@ -182,7 +182,7 @@ class Channel:
 
     def __init__(self, mailbox, kind):self.mailbox=mailbox;self.kind=kind
     def submit(self, packet, key):return self.mailbox.submit(packet,key)
-    def lookup(self, packet, key):return self.mailbox.lookup(packet,key)
+    def lookup(self, packet, key, **kwargs):return self.mailbox.lookup(packet,key,**kwargs)
     @property
     def tracks_send_call(self):return callable(getattr(self.mailbox,'submit_tracked',None))
     def submit_tracked(self, packet, key, before_send):

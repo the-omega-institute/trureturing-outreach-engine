@@ -1,0 +1,4 @@
+{
+  "body": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+  "projection": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n    Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo  spaces and   three spaces.\r\n\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n"
+}

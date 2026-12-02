@@ -33,6 +33,12 @@ def execute(case):
             return list(mail_html.quote_suffixes(value['source'], value['source_text'], style,
                         value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
                         value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES)))
+        if case['op'] == 'quote-binding':
+            return mail_html.quote_binding(value['source'], value['source_text'], style,
+                        value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
+                        value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES))
+        if case['op'] == 'bound-quote-suffixes':
+            return list(mail_html.bound_quote_suffixes(value['binding']))
         if case['op'] == 'reviewed':
             return mail_html.reviewed_text(value['text'])
         if case['op'] == 'normalized':
@@ -67,12 +73,107 @@ def check():
     return len(cases)
 
 
+def hidden_followup_cases():
+    """Explicit Python expectations for hidden HTML scope and CSS token boundaries."""
+    cases = [
+        ('hidden-cell-unclosed-div', '<td><div style="display:none">pre<td>visible cell</td></tr></table><p>after</p>', '<td><td>visible cell</td></tr></table><p>after</p>'),
+        ('hidden-p-next-p', '<p style="display:none">hidden<p>visible para</p><p>after</p>', '<p>visible para</p><p>after</p>'),
+        ('hidden-li-next-li', '<ul><li style=display:none>h<li>visible item</ul><p>after</p>', '<ul><li>visible item</ul><p>after</p>'),
+        ('hidden-cell-next-th', '<table><tr><td hidden>h<th>Visible</th></tr></table><p>After</p>', '<table><tr><th>Visible</th></tr></table><p>After</p>'),
+        ('hidden-th-next-td', '<table><tr><th hidden>h<td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('hidden-cell-next-tr', '<table><tr><td hidden>h<tr><td>Visible</td></tr></table>', '<table><tr><tr><td>Visible</td></tr></table>'),
+        ('hidden-tr-next-tr', '<table><tr hidden><td>h<tr><td>Visible</td></tr></table><p>After</p>', '<table><tr><td>Visible</td></tr></table><p>After</p>'),
+        ('hidden-option-next-option', '<select><option style=display:none>h<option>Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('hidden-option-next-optgroup', '<select><option style=display:none>h<optgroup><option>Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('hidden-option-select-end', '<select><option style=display:none>h</select><p>After</p>', '<p>After</p>'),
+        ('hidden-ancestor-close', '<section>Before<div hidden><span>h</section><p>After</p>', '<section>Before</section><p>After</p>'),
+        ('hidden-ancestor-close-same-name', '<div>Before<span hidden><div>h</div></div><p>After</p>', '<div>Before</div><p>After</p>'),
+        ('hidden-parent-close-raw', '<section><div hidden><script>"</section>"</script><!-- </section> -->h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('hidden-nested-list-scope', '<ul><li hidden>h<ul><li>Still hidden</li></ul>h<li>Visible</ul>', '<ul><li>Visible</ul>'),
+        ('hidden-nested-table-scope', '<table><tr hidden><td><table><tr><td>h</td></tr></table>h</td><tr><td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('visibility-child-visible', '<div style="visibility:hidden">h<span style="visibility:visible">Visible<b> child</b></span>h</div><p>After</p>', '<span>Visible<b> child</b></span><p>After</p>'),
+        ('visibility-nested-overrides', '<div style="visibility:hidden"><span style="visibility:visible">A<i style="visibility:hidden">h<b style="visibility:visible">B</b>h</i>C</span>h</div>', '<span>A<b>B</b>C</span>'),
+        ('visibility-important-child', '<div style="visibility:hidden!important"><span style="visibility:visible">Visible</span>h</div>', '<span>Visible</span>'),
+        ('display-blocks-visibility-override', '<div style="display:none"><span style="visibility:visible;display:block">h</span></div><p>After</p>', '<p>After</p>'),
+        ('hidden-attribute-blocks-visibility-override', '<div hidden><span style="visibility:visible">h</span></div>', ''),
+        ('font-child-size-override', '<div style="font-size:0">h<span style="font-size:12px">Visible<b> child</b></span>h</div>', '<span>Visible<b> child</b></span>'),
+        ('font-visibility-independent', '<div style="font-size:0;visibility:hidden"><span style="font-size:12px">h</span><b style="font-size:12px;visibility:visible">Visible</b></div>', '<b>Visible</b>'),
+        ('font-display-blocks-override', '<div style="display:none;font-size:0"><span style="font-size:12px">h</span></div>', ''),
+        ('font-inherited-zero', '<div style="font-size:0">h<span>h</span><b style="font-size:inherit">h</b></div><p>After</p>', '<p>After</p>'),
+        ('font-relative-zero', '<div style="font-size:0"><span style="font-size:2em">h</span><b style="font-size:120%">h</b></div>', ''),
+        ('font-zero-image-visible', '<div style="font-size:0">h<img src="https://example.invalid/image"><span>h</span></div>', '<img src="https://example.invalid/image">'),
+        ('font-zero-empty-break', '<div style="font-size:0">h<br></div><p>After</p>', '<p>After</p>'),
+        ('visibility-select-override', '<select style="visibility:hidden"><option>h<option style="visibility:visible">Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('visibility-unclosed-parent', '<section><span style="visibility:hidden">h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('font-unclosed-parent', '<section><span style="font-size:0">h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('hidden-tr-next-section', '<table><tbody><tr hidden><td>h<tbody><tr><td>Visible</td></tr></tbody></table>', '<table><tbody><tbody><tr><td>Visible</td></tr></tbody></table>'),
+        ('hidden-cell-nested-visibility', '<table><tr><td style="visibility:hidden">h<div>h<td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('visibility-escaped-child', r'<div style="visibility:hidden">h<span style="visib\69lity:vis\69 ble">Visible</span>h</div>', '<span>Visible</span>'),
+    ]
+    for tag in ('ul', 'ol', 'menu'):
+        cases.append(('hidden-li-end-orphan-' + tag, f'<li hidden>h</{tag}><p>After</p>', f'</{tag}><p>After</p>'))
+    for tag in ('address', 'article', 'aside', 'blockquote', 'div', 'dl', 'fieldset', 'footer',
+                'form', 'h1', 'header', 'hr', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul'):
+        tail = f'<{tag}>Visible' + ('' if tag == 'hr' else f'</{tag}>') + '<p>After</p>'
+        expected = tail.replace('<form>', '').replace('</form>', '')
+        cases.append(('hidden-p-block-' + tag, '<p hidden>h<span>h' + tail, expected))
+    for tag, parent in [('p', 'section'), ('li', 'ul'), ('li', 'ol'), ('td', 'tr'),
+                        ('th', 'tr'), ('td', 'table'), ('th', 'table'), ('tr', 'table')]:
+        for hidden_tag in (tag, 'div'):
+            prefix = f'<{parent}>' + ('' if hidden_tag == tag else f'<{tag}>')
+            # Implied starts recover the containing cell/item even when a nested div is hidden.
+            text = prefix + f'<{hidden_tag} hidden>h<span>h</{parent}><p>After</p>'
+            cases.append((f'hidden-{tag}-{hidden_tag}-end-{parent}', text, prefix + f'</{parent}><p>After</p>'))
+    for name, style in [
+        ('quoted-semicolon', "font-family:'a;display:none'"),
+        ('double-quoted-semicolon', 'font-family:&quot;a;display:none&quot;'),
+        ('parenthesized-semicolon', 'background:url(a;display:none)'),
+        ('nested-parentheses', 'background:fn(inner(a;display:none);visibility:hidden)'),
+        ('escaped-semicolon', r'font-family:a\;display:none'),
+        ('escaped-quote', r"font-family:'a\';display:none'"),
+        ('escaped-paren', r'background:url(a\);display:none)'),
+        ('hex-semicolon', r'font-family:a\3b display:none'),
+        ('font-last-override', 'font-size:0;font-size:12px'),
+        ('font-important-override', 'font-size:0;font-size:12px!important'),
+        ('comment-semicolon', 'font-family:a/*;display:none*/'),
+        ('comment-quotes', 'font-family:a/*\';display:none*/'),
+        ('zero-escaped-property-data', r'font-family:a\00003b display:none'),
+        ('invalid-escaped-codepoint', r'displ\110000 ay:none'),
+        ('height-no-overflow', 'height:0'),
+    ]:
+        cases.append(('css-visible-' + name, f'<div style="{style}">Visible</div>', '<div>Visible</div>'))
+    for name, style in [
+        ('escaped-name', r'displ\61y:none'),
+        ('escaped-name-space', r'displ\000061 y:none'),
+        ('escaped-value', r'display:n\6f ne'),
+        ('escaped-important', r'display:none!\69mportant;display:block'),
+        ('escaped-visibility', r'visib\69lity:h\69 dden'),
+        ('after-comment', 'color:red/*;display:block*/;display:none'),
+        ('escaped-name-crlf', 'displ\\61\r\ny:none'),
+        ('after-quoted-semicolon', "font-family:'a;display:block';display:none"),
+        ('after-parentheses', 'background:url(a;display:block);display:none'),
+        ('height-overflow', 'height:0;overflow:hidden'),
+        ('height-overflow-units', 'height:0.00px;overflow:hidden hidden'),
+        ('height-overflow-important', 'height:0!important;height:12px;overflow:hidden'),
+        ('font-zero', 'font-size:0'),
+        ('font-zero-line-nonzero', 'font-size:0;line-height:12px'),
+    ]:
+        cases.append(('css-hidden-' + name, f'<div style="{style}">h</div><p>After</p>', '<p>After</p>'))
+    return cases
+
+
 def extract():
+    sys.path.insert(0, str(ROOT / 'managed/tests'))
+    from test_reply_threading import exchange_text
     cases = []
     def case(name, op, **value):
         item = {'id': name, 'op': op, 'input': value}
         item['expected'] = execute(item)
         cases.append(item)
+    def fragment_case(name, text, expected):
+        # Assert the intended result before recording Python's production output.
+        assert mail_html.html_fragment(text) == expected, name
+        case('fragment-' + name, 'fragment', text=text)
     for name, text in [
         ('paragraphs', 'First.\n\nSecond.\nLine.\n'), ('blank-lines', 'First\r\n \t\r\n\r\nSecond'),
         ('escape', '<tag> & "quotes" and \'apostrophes\''),
@@ -86,14 +187,107 @@ def extract():
     for name, text in [('whitespace', '  x  =  y\n\tα   = β  \n\n\n \t\nNext.'),
                        ('entities-nonbmp', '< & 🙂 𐐀'), ('long', 'Long  🙂 ' * 1000)]:
         case('html-normalized-' + name, 'html-normalized', text=text)
-        from managed.firstcontact_history import _body_text
-        case('projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text, html_letter=True)
-        case('legacy-projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text)
-    pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nOld body.'
+        case('projection-' + name, 'letter-match', text=exchange_text(mail_html.render_body(text)), expected=text, html_letter=True)
+        case('legacy-projection-' + name, 'letter-match', text=exchange_text(mail_html.render_body(text)), expected=text)
+    live = json.loads((ROOT / 'managed/tests/fixtures/exchange_letter.json').read_text())
+    case('exact-live-exchange-projection', 'letter-match', text=live['projection'], expected=live['body'], html_letter=True)
+    for name, actual in [('indent-only', live['projection'].replace('    Indented', '   Indented')),
+                         ('spaces-only', live['projection'].replace('Two  spaces', 'Two spaces')),
+                         ('blank-lines-less', live['projection'].replace('\r\n' * 4, '\r\n' * 3)),
+                         ('blank-lines-more', live['projection'].replace('\r\n' * 4, '\r\n' * 5))]:
+        case('live-owner-' + name, 'letter-match', text=actual, expected=live['body'], html_letter=True)
+    pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nSubject: Earlier\nOld body.'
     case('owner-pasted-old-mail-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True)
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
-    case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    case('engine-other-quote-body-matches', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    reviewed = 'Reviewed.' + pasted + '\n' + mail_html.QUOTE_SEPARATOR
+    for name, separator in [('hr', mail_html.QUOTE_SEPARATOR + '\n'), ('omitted-hr', '')]:
+        text = reviewed + '\n' + separator + pasted.split(mail_html.QUOTE_SEPARATOR + '\n', 1)[1]
+        assert mail_html.letter_matches(text, reviewed, html_letter=True, quote_suffixes=[pasted])
+        case('reviewed-headers-and-rule-' + name, 'letter-match', text=text, expected=reviewed,
+             html_letter=True, quote_suffixes=[pasted])
+        changed = text.replace(mail_html.QUOTE_SEPARATOR, '_' * 31, 1)
+        assert not mail_html.letter_matches(changed, reviewed, html_letter=True, quote_suffixes=[pasted])
+        case('reviewed-headers-and-rule-edit-' + name, 'letter-match', text=changed, expected=reviewed,
+             html_letter=True, quote_suffixes=[pasted])
+    for name, text in [('exact', 'Reviewed.' + pasted), ('body-edit', 'Reviewed.' + pasted + 'Different.')]:
+        matches = mail_html.letter_matches(text, 'Reviewed.', quote_suffixes=[pasted.lstrip('\n')])
+        assert matches == (name == 'exact')
+        case('legacy-quote-' + name, 'letter-match', text=text, expected='Reviewed.', quote_suffixes=[pasted.lstrip('\n')])
+    quote_fixtures = json.loads((ROOT / 'managed/tests/fixtures/exchange_quote_projection.json').read_text())
+    for fixture in quote_fixtures:
+        suffixes = mail_html.quote_suffixes(fixture['source'], fixture['source_text'])
+        binding = mail_html.quote_binding(fixture['source'], fixture['source_text'])
+        assert mail_html.bound_quote_suffixes(binding) == suffixes
+        for projection in ('plain', 'html'):
+            text = fixture['projection']
+            if projection == 'html':
+                text = text.replace(mail_html.QUOTE_SEPARATOR + '\r\n', '')
+            values = {'text': text, 'expected': fixture['body'], 'html_letter': True,
+                      'quote_suffixes': list(suffixes)}
+            assert mail_html.letter_matches(text, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+            prefix = 'engine-projection-' + fixture['id'] + '-' + projection
+            case(prefix, 'letter-match', **values)
+            for name, before, after in [
+                    ('letter-indent', '  Reviewed', ' Reviewed'),
+                    ('letter-spaces', 'Reviewed  formula', 'Reviewed formula'),
+                    ('letter-blank-lines', '\r\n' * 3, '\r\n' * 2),
+                    ('letter-content', 'x = y', 'x = z'),
+                    ('letter-url', '[https://example.invalid/reviewed]', ''),
+                    ('header-from', 'From: ', 'From: Wrong '),
+                    ('header-sent', 'Sent: ', 'Sent: Wrong '),
+                    ('header-to', 'To: ', 'To: Wrong '),
+                    ('header-subject', 'Subject: ', 'Subject: Wrong '),
+                    ('header-extra-cc', 'Subject: ', 'Cc: extra@example.invalid\r\nSubject: ')]:
+                changed = text.replace(before, after, 1)
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            if fixture['source']['ccRecipients']:
+                for name, changed in [('cc-edited', text.replace('Cc: ', 'Cc: Wrong ', 1)),
+                                      ('cc-removed', text.replace('Cc: copy@example.invalid\r\n', '', 1))]:
+                    assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                    case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            header = text.split('Subject: Synthetic source\r\n', 1)[0] + 'Subject: Synthetic source'
+            for name, changed in [
+                    ('body-edit', text + 'Added quote content.'),
+                    ('body-removed', header),
+                    ('body-replaced', header + '\r\nArbitrary replacement history.\u034f\u2800\u200c\r\n\r\n'),
+                    ('long-hr-blank-after', text.replace(mail_html.QUOTE_SEPARATOR + '\r\n', '_' * 72 + '\r\n\r\n')),
+                    ('blank-before-less', text.replace('\r\n\r\n' + mail_html.QUOTE_SEPARATOR, '\r\n' + mail_html.QUOTE_SEPARATOR)),
+                    ('blank-before-more', text.replace('\r\n\r\n' + mail_html.QUOTE_SEPARATOR, '\r\n' * 3 + mail_html.QUOTE_SEPARATOR))]:
+                assert mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            for name, changed in [
+                    ('missing-header', fixture['body']),
+                    ('header-from-indent', header.replace('From: ', ' From: ', 1)),
+                    ('changed-header-then-correct-history', header.replace('Subject: ', 'Subject: Wrong ', 1) + '\r\n' + header)]:
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-' + name, 'letter-match', **{**values, 'text': changed})
+            if projection == 'plain':
+                changed = header.replace(mail_html.QUOTE_SEPARATOR, 'Invalid separator')
+                assert not mail_html.letter_matches(changed, fixture['body'], html_letter=True, quote_suffixes=suffixes)
+                case(prefix + '-invalid-separator', 'letter-match', **{**values, 'text': changed})
+            case(prefix + '-not-authorized-for-owner', 'letter-match', **{**values, 'quote_suffixes': []})
+    for name, reviewed, edited in [('indent-less', '  x = y', ' x = y'),
+                                  ('indent-more', '  x = y', '   x = y'),
+                                  ('interior-more', 'x  = y', 'x   = y'),
+                                  ('interior-less', 'x  = y', 'x = y'),
+                                  ('tab-stop', '\tx = y', '        x = y')]:
+        case('owner-spaces-' + name, 'letter-match', text=exchange_text(mail_html.render_body(edited)),
+             expected=reviewed, html_letter=True)
+    case('ordinary-exchange-spaces', 'letter-match', text=' \tα  = \tβ \t', expected='α = β', html_letter=True)
+    case('nbsp-exchange-edge-spaces', 'letter-match', text='\u00a0\u00a0α\u00a0\u00a0= β \t', expected='  α  = β', html_letter=True)
+    case('nbsp-reviewed-to-space-projection', 'letter-match', text='  α  = β\r\n', expected='\u00a0\u00a0α\u00a0\u00a0= β', html_letter=True)
+    case('exchange-trailing-whitespace', 'letter-match', text='  α  = β \t\r\n\r\n\t', expected='  α  = β', html_letter=True)
+    case('exchange-leading-blank-lines', 'letter-match', text='\r\n\r\nA\r\n', expected='\n\nA', html_letter=True)
+    case('owner-leading-blank-line-is-edit', 'letter-match', text='\r\nA\r\n', expected='\n\nA', html_letter=True)
+    case('exchange-cr-line-endings', 'letter-match', text='  A\r\rB\r', expected='  A\n\nB', html_letter=True)
+    controls = ''.join(chr(i) for i in range(32) if i not in (9, 10, 13))
+    case('render-c0-controls', 'render', text='  α' + controls + '\tβ\r\nNext.')
+    case('normalize-c0-controls', 'html-normalized', text='\u00a0\u00a0α' + controls + '\tβ\r\nNext.')
+    case('compare-c0-controls', 'letter-match', text='α' + controls, expected='α' + controls, html_letter=True)
+    case('compare-c0-legacy', 'letter-match', text='α', expected='α' + controls)
     for name, actual, expected in [('paragraph-merge', 'A\nB', 'A\n\nB'),
                                     ('paragraph-split', 'A\n\nB', 'A\nB'),
                                     ('blank-run', 'A\n\nB', 'A\n\n\n\nB'),
@@ -152,6 +346,8 @@ def extract():
     case('fragment-unclosed-head', 'fragment', text='<head><style>global</style>hidden<body><p>Body.</p></body>')
     case('fragment-unclosed-head-implicit-body', 'fragment', text='<head><title>Hidden</title><style>global</style><div>Body.</div>')
     case('fragment-active', 'fragment', text='<p onclick=bad ONload=bad style="color:red">Keep</p><style>global</style><script>bad()</script><meta x><base x><link x><a href="java&#x73;cript:bad()">link</a><img src="cid:x"><img src="https://example.invalid" onerror=bad>')
+    case('fragment-drop-void-elements', 'fragment', text='<embed src="data:x"><input value=x><frame src=x><base href=x><p>Keep</p>')
+    case('fragment-drop-all-style-attributes', 'fragment', text='<p STYLE="display:none" style=color:red data-safe=x>Keep</p>')
     case('fragment-malformed-active', 'fragment', text='<script/x>bad()</script><p/onload=x>Keep</p><img/src=cid:x><a/href=javascript:x>Link</a>')
     case('fragment-obfuscated-urls', 'fragment', text='<a href="java&#115;cript&colon;x">a</a><a href="java&Tab;script:x">b</a><a href="java&#10;script:x">c</a>')
     case('fragment-head-string', 'fragment', text='<html><head><script>"</head>"</script></head><body><p>Body</p></body></html>')
@@ -189,10 +385,85 @@ def extract():
         ('raw-end-unbalanced', '<script>bad()</script a="><p>hidden</p>'),
         ('raw-plaintext', '<plaintext>hidden</plaintext><p>hidden</p>')]:
         case('fragment-' + name, 'fragment', text=text)
-    for tag in sorted(mail_html._RAW_TEXT - {'plaintext'}):
+    # Preserve the original case IDs while form/button/select cease to be raw text.
+    for tag in sorted((mail_html._RAW_TEXT | {'form', 'button', 'select'}) - {'plaintext'}):
         case('fragment-raw-' + tag, 'fragment',
              text=f'<{tag}>hidden <img src=x onerror=bad> <!--></{tag}><p>Keep</p>')
         case('fragment-raw-unclosed-' + tag, 'fragment', text=f'Keep<{tag}>unterminated <p>hidden</p>')
+    for name, style in [
+        ('display', 'display:none'),
+        ('display-case-space-important', ' DiSpLaY \t: \nNoNe ! ImPoRtAnT '),
+        ('display-encoded', '&#68;isplay&colon;no&#110;e&#59;'),
+        ('display-unquoted', 'DISPLAY&colon;none!important'),
+        ('visibility', 'visibility:hidden'),
+        ('visibility-encoded', 'VISIBILITY&colon;HIDDEN&#32;!&#32;IMPORTANT'),
+        ('mso', 'mso-hide:all'),
+        ('mso-important', ' MSO-HIDE : ALL ! important ; color: red'),
+        ('height-overflow', 'max-height:0;overflow:hidden'),
+        ('height-overflow-units', 'overflow: hidden !important; max-height: 0.0px'),
+        ('height-overflow-encoded', 'max-height&colon;0pt;overflow&colon;hidden'),
+        ('height-overflow-pair', 'max-height:0;overflow:hidden hidden'),
+        ('font-line', 'font-size:0;line-height:0'),
+        ('font-line-units', ' FONT-SIZE : 0px !IMPORTANT; LINE-HEIGHT: .0pt ! important'),
+        ('font-line-encoded', 'font-size&colon;0px;line-height&colon;0&#37;'),
+        ('opacity', 'opacity:0'),
+        ('opacity-decimal', ' OPACITY : +0.00 ! IMPORTANT'),
+        ('opacity-percent', 'opacity:0%'),
+        ('opacity-encoded', 'opacity&colon;&#48;&#32;!important'),
+        ('display-important-wins', 'display:none!important;display:block'),
+        ('display-last-wins', 'display:block;display:none'),
+        ('display-last-important-wins', 'display:block!important;display:none!important')]:
+        attribute = 'style=' + style if name == 'display-unquoted' else 'style="' + style + '"'
+        fragment_case('hidden-' + name, '<div ' + attribute + '>Hidden preheader</div><p>Visible</p>', '<p>Visible</p>')
+    for name, style in [
+        ('display', 'display:block'), ('visibility', 'visibility:visible'),
+        ('mso', 'mso-hide:none'), ('height-only', 'max-height:0'),
+        ('overflow-only', 'overflow:hidden'), ('height-visible-overflow', 'max-height:0;overflow:visible'),
+        ('height-nonzero', 'max-height:1px;overflow:hidden'),
+        ('font-only', 'font-size:0'), ('line-only', 'line-height:0'),
+        ('font-nonzero', 'font-size:1px;line-height:0'), ('line-nonzero', 'font-size:0;line-height:1px'),
+        ('opacity', 'opacity:0.01'), ('opacity-invalid-unit', 'opacity:0px'),
+        ('height-invalid-unit', 'max-height:0invalid;overflow:hidden'),
+        ('display-override', 'display:none;display:block'),
+        ('display-important-override', 'display:none;display:block!important'),
+        ('display-important-kept', 'display:block!important;display:none')]:
+        # Retain existing IDs: nonzero line height cannot make zero-size text visible.
+        expected = '' if name in {'font-only', 'line-nonzero'} else '<div>Visible</div>'
+        fragment_case('visible-style-' + name, '<div style="' + style + '">Visible</div>', expected)
+    for name, text, expected in hidden_followup_cases():
+        fragment_case(name, text, expected)
+    for name, text, expected in [
+        ('hidden-attribute', '<div hidden>Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-attribute-false', '<div HiDdEn="false">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-attribute-until-found', '<div hidden="until-found">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('aria-visible', '<div aria-hidden="true">Visible</div>', '<div aria-hidden="true">Visible</div>'),
+        ('aria-visible-style', '<div aria-hidden="true" style="color:red">Visible</div>', '<div aria-hidden="true">Visible</div>'),
+        ('aria-hidden-style', '<div ARIA-HIDDEN="TRUE" style="display:none">Hidden</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-nested-div', '<div>Before<div style="display:none">Hidden<div>Nested</div>Tail</div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-unclosed-span', '<div>Before<div hidden><span>Hidden</div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-raw', '<div>Before<div hidden><script>"</div>"</script><!-- </div> --><div>Hidden</div></div>After</div>', '<div>BeforeAfter</div>'),
+        ('hidden-nested-void', '<div hidden>Hidden<br><img src=x><input><frame><hr>Tail</div><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-void', '<img hidden src=x><input style="display:none"><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-body', '<html><body hidden><p>Hidden</p></body></html><p>Visible</p>', '<p>Visible</p>'),
+        ('hidden-unclosed', 'Before<div hidden>Hidden<p>Also hidden</p>', 'Before'),
+        ('preheader-mailchimp', '<span class="mcnPreviewText" style="display:none; font-size:0px; line-height:0px; max-height:0px; max-width:0px; opacity:0; overflow:hidden; visibility:hidden; mso-hide:all;">Preview&nbsp;only</span><p>Visible</p>', '<p>Visible</p>'),
+        ('preheader-mjml', '<div style="display:none;font-size:1px;color:#ffffff;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;">Preview only</div><p>Visible</p>', '<p>Visible</p>'),
+        ('preheader-outlook', '<div style="mso-hide:all;max-height:0;overflow:hidden" aria-hidden="true">Preview<div>Nested</div>&zwnj;&nbsp;</div><p>Visible</p>', '<p>Visible</p>'),
+        ('form-controls', '<form action="https://example.invalid"><label for=x>Choose</label><input id=x value="Attribute only"><button type=submit>Submit</button></form><p>After</p>', 'ChooseSubmit<p>After</p>'),
+        ('button-nested-markup', '<button onclick=bad><b>Button</b> text</button><p>After</p>', '<b>Button</b> text<p>After</p>'),
+        ('select-options-only', '<select name="Attribute only">Discard<option value="Attribute only">One &amp; λ</option>Discard<optgroup label="Attribute only"><option>Two</option></optgroup></select><p>After</p>', 'One &amp; λTwo<p>After</p>'),
+        ('select-option-markup', '<select><option><b>One</b><script>Hidden</script></option><option hidden>Hidden</option><option>Two</select><p>After</p>', 'OneTwo<p>After</p>'),
+        ('select-unclosed-option', '<select><option>One<option>Two</select><p>After</p>', 'OneTwo<p>After</p>'),
+        ('select-unclosed-text', '<select>Visible<p>After</p>', 'Visible<p>After</p>'),
+        ('select-unclosed-with-option', '<select><option>One</option><p>After</p>', 'One<p>After</p>'),
+        ('select-hidden-implicit-options', '<select><option hidden>Hidden<option>One<option style="display:none">Hidden</select><p>After</p>', 'One<p>After</p>'),
+        ('select-hidden-implicit-optgroups', '<select><optgroup hidden><option>Hidden<optgroup><option>One</select><p>After</p>', 'One<p>After</p>'),
+        ('option-standalone', '<option value="Attribute only">One</option><p>After</p>', 'One<p>After</p>'),
+        ('button-hidden', '<button style="display:none">Hidden</button><p>After</p>', '<p>After</p>')]:
+        fragment_case(name, text, expected)
+    for tag in ('form', 'button', 'select', 'input', 'option', 'label'):
+        fragment_case('control-unclosed-' + tag, f'Before<{tag}>Text<p>After</p>',
+                      'BeforeText<p>After</p>')
     source = {'body': {'contentType': 'html', 'content': '<html><head><title>Source</title></head><body>' + fragment + '</body></html>'},
               'from': {'emailAddress': {'name': 'Professor <Example>', 'address': 'source@example.invalid'}},
               'sentDateTime': '2033-05-18T03:30:00Z', 'toRecipients': [{'emailAddress': {'address': 'owner@example.invalid'}}],
@@ -214,6 +485,15 @@ def extract():
     case('html-text-blocks', 'html-text', text='<head>hidden</head><div>A &lt; B &amp; 🙂<br>line</div><div><br></div><p>Next&nbsp;word</p><table><tr><td>Cell</td></tr></table><script>hidden</script>')
     case('quote-suffixes-filtered-source', 'quote-suffixes', source={**source, 'body': {'contentType': 'html', 'content': '<p>Visible<br>source.</p><script>Hidden</script>'}}, source_text='Original projection differs.')
     case('quote-suffixes-exact', 'quote-suffixes', source=source, source_text='Original λ\nline.')
+    case('quote-binding-exact', 'quote-binding', source=source, source_text='Original λ\nline.')
+    binding = mail_html.quote_binding(source, 'Original λ\nline.')
+    case('quote-binding-replay-after-settings-change', 'bound-quote-suffixes', binding=binding,
+         style=custom, display_timezone='Etc/UTC', max_quoted_html_bytes=0)
+    case('quote-binding-invalid-version', 'bound-quote-suffixes', binding={**binding, 'version': 'unknown'})
+    case('quote-binding-invalid-fields', 'bound-quote-suffixes', binding={**binding, 'fields': []})
+    case('quote-binding-invalid-tail', 'bound-quote-suffixes', binding={**binding, 'html_tail': None})
+    case('draft-c0-owner', 'draft', body='α' + controls, source=source, source_text='Original.', quote_source=False)
+    case('draft-c0-engine', 'draft', body='α' + controls, source=source, source_text='Original.', quote_source=True)
     for name, content, limit in [('unicode-over-limit', '<p>' + '🙂' * 100 + '</p>', 128),
                                  ('at-limit', '<p>Exact.</p>', 13), ('below-limit', '<p>Exact.</p>', 12),
                                  ('disabled', '<p>Exact.</p>', 0)]:

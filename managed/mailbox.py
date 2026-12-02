@@ -30,7 +30,8 @@ from .transports import NotSent, Readback, Submission
 from .mail_html import (DEFAULT_HTML_STYLE, DEFAULT_DISPLAY_TIMEZONE, render_body, draft_bodies,
                         reviewed_html, validate_style, validate_display_timezone,
                         DEFAULT_MAX_QUOTED_HTML_BYTES, HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED,
-                        is_html_letter, letter_matches, can_quote, validate_quote_limit, mail_settings, quote_suffixes)
+                        is_html_letter, letter_matches, can_quote, validate_quote_limit, mail_settings, quote_suffixes,
+                        quote_binding, bound_quote_suffixes)
 
 
 FILE_ATTACHMENT = '#microsoft.graph.fileAttachment'
@@ -439,6 +440,7 @@ class GraphMailbox:
         self.display_timezone = validate_display_timezone(settings.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE))
         self.max_quoted_html_bytes = validate_quote_limit(settings.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))
         self._quote_sources = {}
+        self._quote_bindings = {}
         self.sent=None; self.inbox=None; self.identity=None
         self._sent_subject_index = None
         self.attempt_started=clock()
@@ -915,10 +917,12 @@ class GraphMailbox:
             self._deleted_items_folder = self.graph.request('/me/mailFolders/deleteditems?$select=id')['id']
         return self._deleted_items_folder
 
-    def _quote_suffixes(self, message, packet):
+    def _quote_suffixes(self, message, packet, binding=None):
         if not any(h.get('name', '').lower() == HTML_FORMAT_HEADER and h.get('value') == HTML_QUOTED
                    for h in message.get('internetMessageHeaders', [])):
             return ()
+        if binding is not None:
+            return bound_quote_suffixes(binding)
         identity = (packet.get('thread_id'), packet.get('latest_inbound_message_id'))
         if identity not in self._quote_sources:
             rows = self.thread(packet['thread_id'])
@@ -935,13 +939,13 @@ class GraphMailbox:
             return ()
         return quote_suffixes(source, source_text, self.html_style, self.display_timezone, self.max_quoted_html_bytes)
 
-    def matches(self, message, packet, *, exact_large=False):
+    def matches(self, message, packet, *, exact_large=False, quote_binding=None):
         if not (address(message.get('from',{}))==packet['sender']
                 and sorted(address(a) for a in message.get('toRecipients',[]))==sorted(packet['to'])
                 and sorted(address(a) for a in message.get('ccRecipients',[]))==sorted(packet['cc'])
                 and message.get('subject')==packet['subject']
                 and letter_matches(body_text(message), packet['body'], html_letter=is_html_letter(message),
-                                   quote_suffixes=self._quote_suffixes(message, packet))):
+                                   quote_suffixes=self._quote_suffixes(message, packet, quote_binding))):
             return False
         expected = {a['name']: (a['media_type'], base64.b64decode(a['content_b64'], validate=True))
                     for a in packet['attachments']}
@@ -1040,6 +1044,7 @@ class GraphMailbox:
                 raise
 
     def create_draft(self, packet, key, replacing=None, *, quote_source: bool):
+        self._quote_bindings.pop(key, None)
         decoded = [(a, base64.b64decode(a['content_b64'], validate=True)) for a in packet['attachments']]
         self._check_attachment_limit(sum(len(raw) for _, raw in decoded))
         small = [(a, raw) for a, raw in decoded if len(raw) < UPLOAD_THRESHOLD]
@@ -1105,6 +1110,9 @@ class GraphMailbox:
             plain, html = draft_bodies(packet['body'], source, source_text, quote_source=quote_source,
                                        style=self.html_style, display_timezone=self.display_timezone,
                                        max_quoted_html_bytes=self.max_quoted_html_bytes)
+            if quote_source:
+                self._quote_bindings[key] = quote_binding(source, source_text, self.html_style,
+                                                         self.display_timezone, self.max_quoted_html_bytes)
             mime.set_content(plain)
             mime.add_alternative(html, subtype='html')
             for a, raw in small:
@@ -1135,7 +1143,7 @@ class GraphMailbox:
         return observed
 
     def submit(self, packet, key):
-        return self.submit_tracked(packet,key,lambda draft:None)
+        return self.submit_tracked(packet,key,lambda *draft:None)
 
     def submit_tracked(self, packet, key, before_send):
         try:
@@ -1144,7 +1152,11 @@ class GraphMailbox:
             raise NotSent((str(exc) or type(exc).__name__)[:300]) from exc
         # The queue checkpoints this marker before /send. A crash after the
         # marker is always uncertain, even if the HTTP call never returned.
-        before_send(draft['id'])
+        binding = self._quote_bindings.get(key)
+        if binding is None:
+            before_send(draft['id'])
+        else:
+            before_send(draft['id'], binding)
         self._reply_draft_rows = None
         self.graph.request('/me/messages/'+quote(draft['id'],safe='')+'/send','POST',{})
         self.sent=None
@@ -1188,10 +1200,11 @@ class GraphMailbox:
         return self.graph.request('/me/messages/'+quote(remote_id, safe='')+'/move',
                                   'POST', {'destinationId':'deleteditems'})
 
-    def lookup(self, packet, key):
+    def lookup(self, packet, key, *, quote_binding=None):
         message=self.find('sentitems',key)
         if message is None:return None
-        require(not message.get('isDraft') and self.matches(message,packet,exact_large=True),
+        binding = quote_binding if quote_binding is not None else self._quote_bindings.get(key)
+        require(not message.get('isDraft') and self.matches(message,packet,exact_large=True,quote_binding=binding),
                 'Actual Sent differs from the reviewed packet')
         return Readback(key,digest(packet),message['id'],'graph:sent:'+message['internetMessageId'],message['sentDateTime'])
 

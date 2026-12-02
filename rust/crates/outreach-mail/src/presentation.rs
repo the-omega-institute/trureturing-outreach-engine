@@ -2,7 +2,8 @@
 use crate::*;
 pub use outreach_core::delivery::mathesis::reviewed_html;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub const DEFAULT_HTML_STYLE: &str = "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)";
 pub const QUOTE_SEPARATOR: &str = "________________________________";
@@ -73,27 +74,24 @@ pub fn is_html_letter(message: &Value) -> bool {
             .any(|v| [HTML_LETTER, HTML_QUOTED].contains(&v.as_str()))
 }
 
-/// HTML equality alone folds NBSP, horizontal runs, line ends and blank runs.
-/// Blank runs become one blank line, preserving single-newline boundaries.
-/// Exchange may add spaces at paragraph edges, so indentation is ignored too.
-/// Never use this for packet hashes or legacy plain-text letters.
+/// Remove C0 controls except HT, LF and CR without changing packet identity.
+pub fn clean_body(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+/// Exchange folds NBSP to space; retain indentation, space and blank runs.
 pub fn normalize_html_text(text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\u{a0}', " ");
-    let horizontal = Regex::new(r"[ \t]+").expect("constant regex");
-    let text = text
-        .split('\n')
-        .map(|line| {
-            horizontal
-                .replace_all(line, " ")
-                .trim_matches(' ')
-                .to_owned()
-        })
+    let text = clean_body(text)
+        .replace('\u{a0}', " ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    text.split('\n')
+        .map(str::trim_end)
         .collect::<Vec<_>>()
-        .join("\n");
-    Regex::new(r"\n{2,}")
-        .expect("constant regex")
-        .replace_all(&text, "\n\n")
-        .trim_matches('\n')
+        .join("\n")
+        .trim_end()
         .into()
 }
 
@@ -107,18 +105,54 @@ pub fn letter_matches(
         if html_letter {
             normalize_html_text(text)
         } else {
-            text.replace("\r\n", "\n").trim_end_matches('\n').into()
+            clean_body(text)
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .into()
         }
     };
     let actual = normalize(actual);
-    let expected = normalize(expected);
-    actual == expected
-        || quote_suffixes.iter().any(|suffix| {
-            let suffix = normalize(suffix);
-            !suffix.is_empty()
-                && actual.ends_with(&format!("\n{suffix}"))
-                && normalize(&actual[..actual.len() - suffix.len()]) == expected
-        })
+    let expected = if html_letter {
+        normalize(&body_lines(expected).join("\n"))
+    } else {
+        normalize(expected)
+    };
+    if !html_letter || quote_suffixes.is_empty() {
+        return actual == expected
+            || quote_suffixes.iter().any(|suffix| {
+                let suffix = normalize(suffix);
+                !suffix.is_empty()
+                    && actual.ends_with(&format!("\n{suffix}"))
+                    && normalize(&actual[..actual.len() - suffix.len()]) == expected
+            });
+    }
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[ \t]*_{20,}\n+)?(?P<fields>From:[^\n]*\nSent:[^\n]*\nTo:[^\n]*\n(?:Cc:[^\n]*\n)?Subject:[^\n]*)"
+        )
+        .expect("constant regex")
+    });
+    // Only source/bound suffixes authorize a quote; never infer its boundary
+    // from a generic From/Sent/To pattern inside the reviewed letter.
+    let Some(quoted) = actual.strip_prefix(&expected) else {
+        return false;
+    };
+    if !expected.is_empty() && !quoted.starts_with('\n') {
+        return false;
+    }
+    let Some(observed) = HEADER.captures(quoted.trim_start_matches('\n')) else {
+        return false;
+    };
+    quote_suffixes.iter().any(|suffix| {
+        let suffix = normalize(suffix);
+        let suffix = suffix.trim_start_matches('\n');
+        // Exchange may omit the HR or project it as underscores with surrounding
+        // blank lines. Every generated field must still match the send binding
+        // (or source). Third-party history after Subject is outside this guard.
+        HEADER
+            .captures(suffix)
+            .is_some_and(|header| observed["fields"] == header["fields"])
+    })
 }
 
 /// Explicit modern fixed offsets shared with Python; no host zone or DST data.
@@ -224,9 +258,9 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
 }
-pub fn render_body(text: &str, style: &str) -> StageResult<String> {
-    validate_style(style)?;
-    let text = text.replace("\r\n", "\n");
+/// The renderer's text transformations, shared with HTML-letter comparison.
+fn body_lines(text: &str) -> Vec<String> {
+    let text = clean_body(text).replace("\r\n", "\n");
     let mut lines: Vec<String> = text
         .split('\n')
         .map(|line| {
@@ -248,6 +282,12 @@ pub fn render_body(text: &str, style: &str) -> StageResult<String> {
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
+    lines
+}
+
+pub fn render_body(text: &str, style: &str) -> StageResult<String> {
+    validate_style(style)?;
+    let lines = body_lines(text);
     let div = format!("<div style=\"{style}\">");
     let spaces = Regex::new(r"^ +| {2,}").expect("constant regex");
     let mut result = String::new();
@@ -312,7 +352,308 @@ const RAW_TEXT: &[&str] = &[
     "noframes",
     "noscript",
     "plaintext",
+    "object",
+    "applet",
+    "frameset",
 ];
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr", "frame", "basefont", "bgsound", "keygen",
+];
+const UNWRAP: &[&str] = &[
+    "form", "button", "select", "input", "option", "optgroup", "label",
+];
+
+fn css_trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\r', '\n', '\x0c'])
+}
+
+fn css_unescape(value: &str) -> String {
+    static ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\x0c])?|(\r\n|[\r\n\x0c])|([\s\S]))")
+            .expect("constant regex")
+    });
+    ESCAPE
+        .replace_all(value, |c: &regex::Captures<'_>| {
+            if let Some(hex) = c.get(1) {
+                let code = u32::from_str_radix(hex.as_str(), 16).expect("hex escape");
+                char::from_u32(code)
+                    .filter(|c| *c != '\0')
+                    .unwrap_or('\u{fffd}')
+                    .to_string()
+            } else {
+                c.get(3).map_or("", |m| m.as_str()).to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Split before decoding escapes: quoted/function/escaped semicolons are data.
+fn css_declarations(value: &str) -> Vec<String> {
+    let mut declarations = Vec::new();
+    let mut declaration = String::new();
+    let mut quote = None;
+    let mut depth = 0;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some() {
+            declaration.push(c);
+            declaration.push(chars.next().expect("escaped character"));
+            continue;
+        }
+        if let Some(active) = quote {
+            if c == active {
+                quote = None;
+            }
+        } else if matches!(c, '\"' | '\'') {
+            quote = Some(c);
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            declaration.push(' ');
+            continue;
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' && depth > 0 {
+            depth -= 1;
+        } else if c == ';' && depth == 0 {
+            declarations.push(std::mem::take(&mut declaration));
+            continue;
+        }
+        declaration.push(c);
+    }
+    declarations.push(declaration);
+    declarations
+}
+
+/// Subtree hiding and inheritable visibility/font-size overrides.
+fn style_visibility(value: &str) -> (bool, Option<bool>, Option<bool>) {
+    static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"![ \t\r\n\x0c]*important[ \t\r\n\x0c]*\z").expect("constant regex")
+    });
+    static ZERO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A[+-]?(?:0+(?:\.0*)?|\.0+)(?:px|pt|pc|em|rem|ex|ch|in|cm|mm|q|vh|vw|vmin|vmax|%)?\z",
+        )
+        .expect("constant regex")
+    });
+    static ZERO_OPACITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[+-]?(?:0+(?:\.0*)?|\.0+)%?\z").expect("constant regex"));
+    static FONT_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px|pt|pc|rem|in|cm|mm|q|vh|vw|vmin|vmax)\z",
+        )
+        .expect("constant regex")
+    });
+    let bytes = value.as_bytes();
+    let value = if bytes.len() >= 2 && b"\"'".contains(&bytes[0]) && bytes.last() == bytes.first() {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let decoded = crate::html_text::unescape(value);
+    let mut properties = BTreeMap::new();
+    for declaration in css_declarations(&decoded) {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = css_trim(&css_unescape(name).to_lowercase()).to_owned();
+        let value = css_unescape(value).to_lowercase();
+        let value = css_trim(&value);
+        let important = IMPORTANT.find(value);
+        let value = important.map_or(value, |m| css_trim(&value[..m.start()]));
+        // Keep CSS's last declaration at the winning importance level.
+        if !properties.contains_key(&name)
+            || important.is_some()
+            || !properties.get(&name).is_some_and(|(_, priority)| *priority)
+        {
+            properties.insert(name, (value.to_owned(), important.is_some()));
+        }
+    }
+    let css = |name: &str| properties.get(name).map_or("", |(value, _)| value.as_str());
+    let zero = |name| ZERO.is_match(css(name));
+    let hard = css("display") == "none"
+        || css("mso-hide") == "all"
+        || (zero("height") || zero("max-height"))
+            && ["hidden", "hidden hidden"].contains(&css("overflow"))
+        || ZERO_OPACITY.is_match(css("opacity"));
+    let visibility = match css("visibility") {
+        "hidden" | "collapse" => Some(true),
+        "visible" | "initial" => Some(false),
+        _ => None,
+    };
+    let font = if zero("font-size") {
+        Some(true)
+    } else if FONT_ABSOLUTE.is_match(css("font-size"))
+        || [
+            "xx-small",
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+            "initial",
+        ]
+        .contains(&css("font-size"))
+    {
+        Some(false)
+    } else {
+        None
+    };
+    (hard, visibility, font)
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentVisibility {
+    hard: bool,
+    visibility: bool,
+    font: bool,
+}
+
+impl FragmentVisibility {
+    fn text_visible(self) -> bool {
+        !self.hard && !self.visibility && !self.font
+    }
+
+    fn element(mut self, attrs: &[FragmentAttribute<'_>]) -> Self {
+        // aria-hidden alone affects accessibility, not visual visibility.
+        for a in attrs {
+            if a.name.eq_ignore_ascii_case("hidden") {
+                self.hard = true;
+            } else if a.name.eq_ignore_ascii_case("style") {
+                let (hard, visibility, font) = style_visibility(a.value);
+                self.hard |= hard;
+                if let Some(visibility) = visibility {
+                    self.visibility = visibility;
+                }
+                if let Some(font) = font {
+                    self.font = font;
+                }
+            }
+        }
+        self
+    }
+}
+
+struct OpenElement {
+    tag: String,
+    state: FragmentVisibility,
+}
+
+fn current_visibility(stack: &[OpenElement]) -> FragmentVisibility {
+    stack
+        .last()
+        .map_or_else(FragmentVisibility::default, |element| element.state)
+}
+
+fn pop_scope(stack: &mut Vec<OpenElement>, names: &[&str], boundaries: &[&str]) {
+    for index in (0..stack.len()).rev() {
+        let tag = stack[index].tag.as_str();
+        if names.contains(&tag) {
+            stack.truncate(index);
+            break;
+        }
+        if boundaries.contains(&tag) {
+            break;
+        }
+    }
+}
+
+/// Pop optional-end-tag scopes, including their unclosed hidden descendants.
+fn implied_ends(stack: &mut Vec<OpenElement>, tag: &str, closing: bool) {
+    if !closing
+        && [
+            "address",
+            "article",
+            "aside",
+            "blockquote",
+            "center",
+            "details",
+            "dialog",
+            "dir",
+            "div",
+            "dl",
+            "dt",
+            "dd",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "header",
+            "hgroup",
+            "hr",
+            "li",
+            "main",
+            "menu",
+            "nav",
+            "ol",
+            "p",
+            "pre",
+            "search",
+            "section",
+            "summary",
+            "table",
+            "ul",
+        ]
+        .contains(&tag)
+    {
+        pop_scope(stack, &["p"], &["html", "table", "td", "th", "button"]);
+    }
+    if !closing && tag == "li" || closing && ["ul", "ol", "menu"].contains(&tag) {
+        pop_scope(stack, &["li"], &["ul", "ol", "menu"]);
+    }
+    if !closing && ["td", "th", "tr", "tbody", "thead", "tfoot"].contains(&tag)
+        || closing && ["tr", "table", "tbody", "thead", "tfoot"].contains(&tag)
+    {
+        pop_scope(stack, &["td", "th"], &["tr", "table"]);
+    }
+    if !closing && ["tr", "tbody", "thead", "tfoot"].contains(&tag)
+        || closing && ["table", "tbody", "thead", "tfoot"].contains(&tag)
+    {
+        pop_scope(stack, &["tr"], &["table"]);
+    }
+    if !closing && ["tbody", "thead", "tfoot"].contains(&tag) {
+        pop_scope(stack, &["tbody", "thead", "tfoot"], &["table"]);
+    }
+    if !closing && ["option", "optgroup"].contains(&tag)
+        || closing && ["optgroup", "select"].contains(&tag)
+    {
+        pop_scope(stack, &["option"], &["optgroup", "select"]);
+    }
+    if !closing && tag == "optgroup" {
+        pop_scope(stack, &["optgroup"], &["select"]);
+    }
+}
+
+#[derive(Default)]
+struct SelectText {
+    start: Option<usize>,
+    option: bool,
+    text: String,
+}
+
+impl SelectText {
+    fn append(&mut self, out: &mut String, text: &str) {
+        out.push_str(text);
+        if self.start.is_some() && self.option {
+            self.text.push_str(text);
+        }
+    }
+}
 
 fn html_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
@@ -460,15 +801,17 @@ pub fn html_fragment(content: &str) -> String {
     let mut i = 0;
     let mut head = false;
     let mut hidden: Option<String> = None;
+    let mut stack = Vec::new();
+    let mut select = SelectText::default();
     while i < content.len() {
         let Some(start) = content[i..].find('<').map(|offset| i + offset) else {
-            if !head && hidden.is_none() {
-                out.push_str(&content[i..]);
+            if !head && hidden.is_none() && current_visibility(&stack).text_visible() {
+                select.append(&mut out, &content[i..]);
             }
             break;
         };
-        if !head && hidden.is_none() {
-            out.push_str(&content[i..start]);
+        if !head && hidden.is_none() && current_visibility(&stack).text_visible() {
+            select.append(&mut out, &content[i..start]);
         }
         i = start;
         if let Some(active) = &hidden {
@@ -506,8 +849,8 @@ pub fn html_fragment(content: &str) -> String {
             continue;
         }
         let Some(token) = fragment_tag(content, i) else {
-            if !head {
-                out.push_str("&lt;");
+            if !head && current_visibility(&stack).text_visible() {
+                select.append(&mut out, "&lt;");
             }
             i += 1;
             continue;
@@ -532,8 +875,27 @@ pub fn html_fragment(content: &str) -> String {
         }
         // A body or content element terminates an unclosed head.
         head = false;
+        if select.start.is_some() && ["option", "optgroup"].contains(&tag) {
+            select.option = false;
+        }
+        implied_ends(&mut stack, tag, closing);
+        let mut state = current_visibility(&stack);
+        if closing {
+            if let Some(index) = stack.iter().rposition(|element| element.tag == tag) {
+                state = stack[index].state;
+                stack.truncate(index);
+            }
+        } else if !RAW_TEXT.contains(&tag) && tag != "head" {
+            state = state.element(&token.attrs);
+            if !VOID.contains(&tag) {
+                stack.push(OpenElement {
+                    tag: tag.into(),
+                    state,
+                });
+            }
+        }
         if tag == "head" && !closing {
-            head = true;
+            head = state.text_visible();
         } else if RAW_TEXT.contains(&tag) {
             if !closing {
                 if tag == "plaintext" {
@@ -541,7 +903,39 @@ pub fn html_fragment(content: &str) -> String {
                 }
                 hidden = Some(tag.into());
             }
-        } else if !["html", "head", "body", "link", "meta", "base"].contains(&tag) {
+        } else if !(state.text_visible()
+            || tag == "img" && !closing && !state.hard && !state.visibility)
+        {
+            // Font size hides text, not replaced content such as an image.
+            // A visible select must still finalize its option projection.
+            if tag == "select"
+                && closing
+                && let Some(start) = select.start
+            {
+                out.truncate(start);
+                out.push_str(&select.text);
+                select = SelectText::default();
+            }
+        } else if tag == "select" {
+            if closing {
+                if let Some(start) = select.start {
+                    out.truncate(start);
+                    out.push_str(&select.text);
+                    select = SelectText::default();
+                }
+            } else if select.start.is_none() {
+                select.start = Some(out.len());
+                select.option = false;
+                select.text.clear();
+            }
+        } else if tag == "option" {
+            select.option = !closing;
+        } else if ![
+            "html", "head", "body", "link", "meta", "base", "embed", "frame",
+        ]
+        .contains(&tag)
+            && !UNWRAP.contains(&tag)
+        {
             if tag == "img"
                 && !closing
                 && token
@@ -553,7 +947,8 @@ pub fn html_fragment(content: &str) -> String {
             }
             let mut previous = start;
             for a in &token.attrs {
-                if a.name.to_ascii_lowercase().starts_with("on")
+                if a.name.eq_ignore_ascii_case("style")
+                    || a.name.to_ascii_lowercase().starts_with("on")
                     || url(a.value).starts_with("javascript:")
                 {
                     out.push_str(&content[previous..a.start]);
@@ -563,6 +958,8 @@ pub fn html_fragment(content: &str) -> String {
             out.push_str(&content[previous..token.end]);
         }
     }
+    // An unclosed select retains sanitized text outside options too, rather
+    // than suppressing the remaining source through EOF.
     out
 }
 fn recipient(value: &Value) -> String {
@@ -649,7 +1046,7 @@ pub fn reply_bodies_bounded(
     let fields = quote_fields(source, display_timezone)?;
     let plain = format!(
         "{}\n\n{QUOTE_SEPARATOR}\n{}\n{source_text}",
-        body,
+        clean_body(body),
         fields
             .iter()
             .map(|(k, v)| format!("{k}: {v}\n"))
@@ -675,6 +1072,81 @@ pub fn reply_bodies_bounded(
         fragment
     );
     Ok((plain, html))
+}
+
+// Frozen header projection for quote-readback-v1; never use current settings.
+fn quote_header_projection_v1(fields: &Value) -> String {
+    html_text(
+        &array(fields)
+            .iter()
+            .map(|f| format!("<b>{}:</b> {}", s(&f[0]), escape(s(&f[1]))))
+            .collect::<Vec<_>>()
+            .join("<br>"),
+    )
+}
+
+/// Private send-call evidence: exact headers and the filtered HTML's visible tail.
+pub fn quote_binding(
+    source: &Value,
+    source_text: &str,
+    style: &str,
+    zone: &str,
+    limit: u64,
+) -> StageResult<Value> {
+    let fields: Value = quote_fields(source, zone)?
+        .into_iter()
+        .map(|(name, value)| Value::Array(vec![name.into(), value.into()]))
+        .collect::<Vec<_>>()
+        .into();
+    let suffixes = quote_suffixes(source, source_text, style, zone, limit)?;
+    let prefix = format!("\n\n{}", quote_header_projection_v1(&fields));
+    let tail = suffixes[1]
+        .strip_prefix(&prefix)
+        .ok_or_else(|| error("GateError", "Quoted header projection changed"))?;
+    Ok(object([
+        ("version", "quote-readback-v1".into()),
+        ("fields", fields),
+        ("html_style", style.into()),
+        ("display_timezone", zone.into()),
+        ("sanitizer_version", "quote-sanitizer-v2".into()),
+        ("max_quoted_html_bytes", limit.into()),
+        ("plain_tail", source_text.into()),
+        ("html_tail", tail.into()),
+    ]))
+}
+
+/// Replay the recorded fields and tails without current settings or sanitizer.
+pub fn bound_quote_suffixes(binding: &Value) -> StageResult<Vec<String>> {
+    let fields = &binding["fields"];
+    let names: Vec<_> = array(fields).iter().map(|f| s(&f[0])).collect();
+    check(
+        binding["version"] == "quote-readback-v1"
+            && fields.is_array()
+            && array(fields).iter().all(|f| {
+                f.is_array() && array(f).len() == 2 && array(f).iter().all(Value::is_string)
+            })
+            && (names == ["From", "Sent", "To", "Subject"]
+                || names == ["From", "Sent", "To", "Cc", "Subject"])
+            && binding["plain_tail"].is_string()
+            && binding["html_tail"].is_string(),
+        "Invalid quote readback binding",
+    )?;
+    let plain = format!(
+        "\n\n{QUOTE_SEPARATOR}\n{}\n{}",
+        array(fields)
+            .iter()
+            .map(|f| format!("{}: {}\n", s(&f[0]), s(&f[1])))
+            .collect::<String>(),
+        s(&binding["plain_tail"])
+    );
+    Ok(vec![
+        plain,
+        format!(
+            "\n\n{}{}",
+            quote_header_projection_v1(fields),
+            s(&binding["html_tail"])
+        ),
+    ])
 }
 
 /// Owner composers contain only the letter; engine sends include the source.
@@ -711,6 +1183,6 @@ pub fn draft_bodies_bounded(
     if quote_source {
         reply_bodies_bounded(body, source, source_text, style, display_timezone, limit)
     } else {
-        Ok((body.into(), render_body(body, style)?))
+        Ok((clean_body(body), render_body(body, style)?))
     }
 }

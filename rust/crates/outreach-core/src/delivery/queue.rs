@@ -356,17 +356,18 @@ struct Boundary<'a, 'b, P> {
 }
 impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
     fn before_send(&mut self, draft: &str) -> StageResult<()> {
+        self.before_send_with_quote(draft, &Value::Null)
+    }
+    fn before_send_with_quote(&mut self, draft: &str, binding: &Value) -> StageResult<()> {
         check(
             get(self.replay, &self.id)?["state"] == "sending",
             "Attempt changed before send",
         )?;
-        event(
-            self.replay,
-            self.now,
-            &self.id,
-            "send-call",
-            object([("key", string(&self.key)), ("draft_id", string(draft))]),
-        )?;
+        let mut data = object([("key", string(&self.key)), ("draft_id", string(draft))]);
+        if !binding.is_null() {
+            data["quote_binding"] = binding.clone();
+        }
+        event(self.replay, self.now, &self.id, "send-call", data)?;
         self.ports.save_forced(&self.replay.tables)?;
         Ok(())
     }
@@ -615,9 +616,14 @@ pub(crate) fn reconcile(
         "No original attempt to reconcile",
     )?;
     let a = attempt(r, id);
+    let quote_binding = events(r, id)
+        .rfind(|e| e["action"] == "send-call" && e["data"]["key"] == a["key"])
+        .and_then(|e| e["data"].get("quote_binding"))
+        .cloned();
     let read = box_.observe(MailboxRead::Lookup {
         packet: row["packet"].clone(),
         key: s(&a["key"]).into(),
+        quote_binding,
     })?;
     if read.is_null() {
         let intent = events(r, id)

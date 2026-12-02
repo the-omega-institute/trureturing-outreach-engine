@@ -28,12 +28,20 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         self.attachment_limit(decoded.iter().map(|(_, r)| r.len()).sum())?;
         Ok(decoded)
     }
-    fn quote_suffixes(&mut self, m: &Value, p: &Value) -> StageResult<Vec<String>> {
+    fn quote_suffixes(
+        &mut self,
+        m: &Value,
+        p: &Value,
+        binding: Option<&Value>,
+    ) -> StageResult<Vec<String>> {
         if !header(m, HTML_FORMAT_HEADER)
             .iter()
             .any(|v| v == HTML_QUOTED)
         {
             return Ok(vec![]);
+        }
+        if let Some(binding) = binding {
+            return presentation::bound_quote_suffixes(binding);
         }
         let identity = (
             s(&p["thread_id"]).to_owned(),
@@ -99,6 +107,15 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         )
     }
     pub(super) fn matches(&mut self, m: &Value, p: &Value, exact: bool) -> StageResult<bool> {
+        self.matches_bound(m, p, exact, None)
+    }
+    pub(super) fn matches_bound(
+        &mut self,
+        m: &Value,
+        p: &Value,
+        exact: bool,
+        binding: Option<&Value>,
+    ) -> StageResult<bool> {
         let sorted = |v: &Value, graph: bool| {
             let mut out: Vec<_> = array(v)
                 .iter()
@@ -118,7 +135,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             lower(s(&m["body"]["contentType"])) == "text",
             "Graph did not return plain-text body",
         )?;
-        let suffixes = self.quote_suffixes(m, p)?;
+        let suffixes = self.quote_suffixes(m, p, binding)?;
         if !presentation::letter_matches(
             s(&m["body"]["content"]),
             s(&p["body"]),
@@ -201,6 +218,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         replacing: Option<&str>,
         mut quote_source: bool,
     ) -> StageResult<Value> {
+        self.quote_bindings.remove(key);
         let decoded = self.decoded(p)?;
         let source = if p["kind"] == "reply" {
             let rows = self.thread(s(&p["thread_id"]), false)?;
@@ -307,6 +325,22 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     .unwrap_or(presentation::DEFAULT_MAX_QUOTED_HTML_BYTES),
             )?;
             let now = self.graph.runtime.now();
+            if quote_source {
+                self.quote_bindings.insert(
+                    key.into(),
+                    presentation::quote_binding(
+                        &source,
+                        &source_text,
+                        style,
+                        zone,
+                        self.settings
+                            .get("max_quoted_html_bytes")
+                            .map(presentation::validate_quote_limit)
+                            .transpose()?
+                            .unwrap_or(presentation::DEFAULT_MAX_QUOTED_HTML_BYTES),
+                    )?,
+                );
+            }
             let random = self.graph.runtime.random_byte()?;
             let encoded = STANDARD.encode(crate::mime::reply(
                 p,
@@ -524,7 +558,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             error("NotSent", &reason.chars().take(300).collect::<String>())
         })?;
         let id = s(&draft["id"]);
-        boundary.before_send(id)?;
+        if let Some(binding) = self.quote_bindings.get(key) {
+            boundary.before_send_with_quote(id, binding)?;
+        } else {
+            boundary.before_send(id)?;
+        }
         self.drafts = None;
         self.graph.request(
             &format!("/me/messages/{}/send", quote(id)),

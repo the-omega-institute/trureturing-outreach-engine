@@ -31,11 +31,6 @@ def live_vectors():
 
 
 def main():
-    # Use the existing native YAML parser so job boundaries, aliases and inline
-    # mappings cannot bypass the hosted writer fence. No live writer exists yet.
-    subprocess.run(['cargo', 'run', '--locked', '--offline', '--quiet',
-                    '--manifest-path', str(ROOT / 'tools/workflow-check/Cargo.toml'),
-                    '--', 'rust-writers', str(ROOT / '.github/workflows')], check=True)
     vectors = live_vectors()
     subprocess.run(['cargo', 'run', '--locked', '--quiet', '-p', 'outreach-canon',
                     '--example', 'check_workflows'],

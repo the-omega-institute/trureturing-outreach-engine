@@ -929,10 +929,17 @@ the expected generation/digest immediately before the single pointer edit under
 that external serialization, then independently reads the pointer and snapshot.
 It must never be instantiated by an independent writer outside that group.
 The local store additionally performs compare+replace under its own OS lock.
-`check_live_workflows.py` invokes the existing native YAML checker to require
-that group and literal `cancel-in-progress: false` on every Rust writer job.
-The guard recognizes direct writer/coordinator commands; future script or action
-wrappers must declare `OUTREACH_RUST_WRITER: true` in their job or step environment.
+Foundation checks run the native YAML checker's `rust-writers` rule online on
+every pull request, including changes confined to workflow files. The rule
+requires that group and literal `cancel-in-progress: false` on every Rust writer
+job. Only job entries in the checker's existing `REGISTERED` list may host a
+Rust writer: `outreach-control.yml` jobs `coordinator` and `delivery`, and
+`result-coverage.yml` job `coverage`. The workflow-level registrations for
+`short-notes.yml` and `methodology-publish.yml` do not authorize additional Rust
+writer jobs. The guard treats direct writer/coordinator commands and all
+`outreach` invocations as writers except `control status`, `control reviews`,
+`control review-digest` and `control exceptions`. Future script or action wrappers
+must declare `OUTREACH_RUST_WRITER: true` in their job or step environment.
 
 Parity source map (Python is unchanged):
 
@@ -977,7 +984,9 @@ does not perform a tick.
   confirm uploads using the server-side asset digest instead of full downloads.
 - [ ] **Cross-implementation acceptance (review 4):** run a pointer-chain round
   trip from Python `Ledger.save` through Rust restore/save back to Python
-  restore; test a full save sequence across `Checkpoints` and `GitHubSnapshots`;
+  restore; extend the existing uncertain-commit composition test across
+  `Checkpoints` and `GitHubSnapshots` to cover normal saves, stale-pointer
+  rejection and readback failures;
   verify raw-byte parity of core edits and reply-draft supersession cell by cell.
 - [ ] **Historical foreign keys (review 7):** check only new foreign-key
   violations, or pass a pre-cutover check on a copy of a production snapshot.

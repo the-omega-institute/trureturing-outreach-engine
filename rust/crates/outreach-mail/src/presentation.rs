@@ -73,27 +73,24 @@ pub fn is_html_letter(message: &Value) -> bool {
             .any(|v| [HTML_LETTER, HTML_QUOTED].contains(&v.as_str()))
 }
 
-/// HTML equality alone folds NBSP, horizontal runs, line ends and blank runs.
-/// Blank runs become one blank line, preserving single-newline boundaries.
-/// Exchange may add spaces at paragraph edges, so indentation is ignored too.
-/// Never use this for packet hashes or legacy plain-text letters.
+/// Remove C0 controls except HT, LF and CR without changing packet identity.
+pub fn clean_body(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+/// Exchange folds NBSP to space; retain indentation, space and blank runs.
 pub fn normalize_html_text(text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\u{a0}', " ");
-    let horizontal = Regex::new(r"[ \t]+").expect("constant regex");
-    let text = text
-        .split('\n')
-        .map(|line| {
-            horizontal
-                .replace_all(line, " ")
-                .trim_matches(' ')
-                .to_owned()
-        })
+    let text = clean_body(text)
+        .replace('\u{a0}', " ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    text.split('\n')
+        .map(str::trim_end)
         .collect::<Vec<_>>()
-        .join("\n");
-    Regex::new(r"\n{2,}")
-        .expect("constant regex")
-        .replace_all(&text, "\n\n")
-        .trim_matches('\n')
+        .join("\n")
+        .trim_end()
         .into()
 }
 
@@ -107,14 +104,24 @@ pub fn letter_matches(
         if html_letter {
             normalize_html_text(text)
         } else {
-            text.replace("\r\n", "\n").trim_end_matches('\n').into()
+            clean_body(text)
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .into()
         }
     };
     let actual = normalize(actual);
-    let expected = normalize(expected);
+    let expected = if html_letter {
+        normalize(&body_lines(expected).join("\n"))
+    } else {
+        normalize(expected)
+    };
     actual == expected
         || quote_suffixes.iter().any(|suffix| {
-            let suffix = normalize(suffix);
+            let mut suffix = normalize(suffix);
+            if html_letter {
+                suffix = suffix.trim_start_matches('\n').into();
+            }
             !suffix.is_empty()
                 && actual.ends_with(&format!("\n{suffix}"))
                 && normalize(&actual[..actual.len() - suffix.len()]) == expected
@@ -224,9 +231,9 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
 }
-pub fn render_body(text: &str, style: &str) -> StageResult<String> {
-    validate_style(style)?;
-    let text = text.replace("\r\n", "\n");
+/// The renderer's text transformations, shared with HTML-letter comparison.
+fn body_lines(text: &str) -> Vec<String> {
+    let text = clean_body(text).replace("\r\n", "\n");
     let mut lines: Vec<String> = text
         .split('\n')
         .map(|line| {
@@ -248,6 +255,12 @@ pub fn render_body(text: &str, style: &str) -> StageResult<String> {
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
+    lines
+}
+
+pub fn render_body(text: &str, style: &str) -> StageResult<String> {
+    validate_style(style)?;
+    let lines = body_lines(text);
     let div = format!("<div style=\"{style}\">");
     let spaces = Regex::new(r"^ +| {2,}").expect("constant regex");
     let mut result = String::new();
@@ -312,6 +325,12 @@ const RAW_TEXT: &[&str] = &[
     "noframes",
     "noscript",
     "plaintext",
+    "object",
+    "applet",
+    "form",
+    "button",
+    "select",
+    "frameset",
 ];
 
 fn html_space(c: u8) -> bool {
@@ -541,7 +560,11 @@ pub fn html_fragment(content: &str) -> String {
                 }
                 hidden = Some(tag.into());
             }
-        } else if !["html", "head", "body", "link", "meta", "base"].contains(&tag) {
+        } else if ![
+            "html", "head", "body", "link", "meta", "base", "embed", "input", "frame",
+        ]
+        .contains(&tag)
+        {
             if tag == "img"
                 && !closing
                 && token
@@ -553,7 +576,8 @@ pub fn html_fragment(content: &str) -> String {
             }
             let mut previous = start;
             for a in &token.attrs {
-                if a.name.to_ascii_lowercase().starts_with("on")
+                if a.name.eq_ignore_ascii_case("style")
+                    || a.name.to_ascii_lowercase().starts_with("on")
                     || url(a.value).starts_with("javascript:")
                 {
                     out.push_str(&content[previous..a.start]);
@@ -649,7 +673,7 @@ pub fn reply_bodies_bounded(
     let fields = quote_fields(source, display_timezone)?;
     let plain = format!(
         "{}\n\n{QUOTE_SEPARATOR}\n{}\n{source_text}",
-        body,
+        clean_body(body),
         fields
             .iter()
             .map(|(k, v)| format!("{k}: {v}\n"))
@@ -675,6 +699,81 @@ pub fn reply_bodies_bounded(
         fragment
     );
     Ok((plain, html))
+}
+
+// Frozen header projection for quote-readback-v1; never use current settings.
+fn quote_header_projection_v1(fields: &Value) -> String {
+    html_text(
+        &array(fields)
+            .iter()
+            .map(|f| format!("<b>{}:</b> {}", s(&f[0]), escape(s(&f[1]))))
+            .collect::<Vec<_>>()
+            .join("<br>"),
+    )
+}
+
+/// Private send-call evidence: exact headers and the filtered HTML's visible tail.
+pub fn quote_binding(
+    source: &Value,
+    source_text: &str,
+    style: &str,
+    zone: &str,
+    limit: u64,
+) -> StageResult<Value> {
+    let fields: Value = quote_fields(source, zone)?
+        .into_iter()
+        .map(|(name, value)| Value::Array(vec![name.into(), value.into()]))
+        .collect::<Vec<_>>()
+        .into();
+    let suffixes = quote_suffixes(source, source_text, style, zone, limit)?;
+    let prefix = format!("\n\n{}", quote_header_projection_v1(&fields));
+    let tail = suffixes[1]
+        .strip_prefix(&prefix)
+        .ok_or_else(|| error("GateError", "Quoted header projection changed"))?;
+    Ok(object([
+        ("version", "quote-readback-v1".into()),
+        ("fields", fields),
+        ("html_style", style.into()),
+        ("display_timezone", zone.into()),
+        ("sanitizer_version", "quote-sanitizer-v2".into()),
+        ("max_quoted_html_bytes", limit.into()),
+        ("plain_tail", source_text.into()),
+        ("html_tail", tail.into()),
+    ]))
+}
+
+/// Replay the recorded fields and tails without current settings or sanitizer.
+pub fn bound_quote_suffixes(binding: &Value) -> StageResult<Vec<String>> {
+    let fields = &binding["fields"];
+    let names: Vec<_> = array(fields).iter().map(|f| s(&f[0])).collect();
+    check(
+        binding["version"] == "quote-readback-v1"
+            && fields.is_array()
+            && array(fields).iter().all(|f| {
+                f.is_array() && array(f).len() == 2 && array(f).iter().all(Value::is_string)
+            })
+            && (names == ["From", "Sent", "To", "Subject"]
+                || names == ["From", "Sent", "To", "Cc", "Subject"])
+            && binding["plain_tail"].is_string()
+            && binding["html_tail"].is_string(),
+        "Invalid quote readback binding",
+    )?;
+    let plain = format!(
+        "\n\n{QUOTE_SEPARATOR}\n{}\n{}",
+        array(fields)
+            .iter()
+            .map(|f| format!("{}: {}\n", s(&f[0]), s(&f[1])))
+            .collect::<String>(),
+        s(&binding["plain_tail"])
+    );
+    Ok(vec![
+        plain,
+        format!(
+            "\n\n{}{}",
+            quote_header_projection_v1(fields),
+            s(&binding["html_tail"])
+        ),
+    ])
 }
 
 /// Owner composers contain only the letter; engine sends include the source.
@@ -711,6 +810,6 @@ pub fn draft_bodies_bounded(
     if quote_source {
         reply_bodies_bounded(body, source, source_text, style, display_timezone, limit)
     } else {
-        Ok((body.into(), render_body(body, style)?))
+        Ok((clean_body(body), render_body(body, style)?))
     }
 }

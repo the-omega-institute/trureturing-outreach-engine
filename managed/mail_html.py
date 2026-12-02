@@ -29,6 +29,12 @@ _STYLE = re.compile(
 _QUOTE = re.compile(
     r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
+_C0 = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def clean_body(text):
+    """Remove C0 controls except HT, LF and CR without changing reviewed bytes."""
+    return _C0.sub('', text)
 
 
 def validate_style(style):
@@ -39,12 +45,18 @@ def validate_style(style):
     return style
 
 
+def _body_lines(text):
+    """The renderer's text transformations, shared with HTML-letter comparison."""
+    lines = [line.expandtabs(8).rstrip(' ') for line in clean_body(text).replace('\r\n', '\n').split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
 def render_body(text, style=DEFAULT_HTML_STYLE):
     """Eight-column tabs; preserve indentation, space/blank runs; drop line-end spaces."""
     style = validate_style(style)
-    lines = [line.expandtabs(8).rstrip(' ') for line in text.replace('\r\n', '\n').split('\n')]
-    while lines and not lines[-1]:
-        lines.pop()
+    lines = _body_lines(text)
     div = '<div style="' + style + '">'
     result, paragraph = [], []
     def flush():
@@ -64,20 +76,15 @@ def render_body(text, style=DEFAULT_HTML_STYLE):
 
 
 def normalize_html_text(text):
-    """HTML comparison only: NBSP/tab/space runs, line ends and blank runs fold.
-
-    Blank-line runs become one blank line; single newlines remain distinct.
-    Exchange may add spaces at paragraph edges, so leading indentation is ignored
-    along with trailing spaces. Packet bytes, hashes and legacy plain-text
-    equality never pass through this function.
-    """
-    text = text.replace('\r\n', '\n').replace('\u00a0', ' ')
-    text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip(' ') for line in text.split('\n'))
-    return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
+    """Exchange folds NBSP to space; retain indentation, space and blank runs."""
+    text = clean_body(text).replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    return '\n'.join(line.rstrip() for line in text.split('\n')).rstrip()
 
 
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
-    normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
+    normalize = normalize_html_text if html_letter else lambda t: clean_body(t).replace('\r\n', '\n').rstrip('\n')
+    if html_letter:
+        expected = '\n'.join(_body_lines(expected))
     actual, expected = normalize(actual), normalize(expected)
     if actual == expected:
         return True
@@ -85,7 +92,8 @@ def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
     # generic From/Sent/To pattern in the reviewed letter or an owner draft.
     return any(suffix and actual.endswith('\n' + suffix)
                and normalize(actual[:-len(suffix)]) == expected
-               for suffix in map(normalize, quote_suffixes))
+               for suffix in (normalize(s).lstrip('\n') if html_letter else normalize(s)
+                              for s in quote_suffixes))
 
 
 def is_html_letter(message):
@@ -138,7 +146,8 @@ def reviewed_html(content):
 # HTML token boundaries use ASCII whitespace, including form feed, not \s.
 _HTML_SPACE = ' \t\r\n\f'
 _RAW_TEXT = {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
-             'noframes', 'noscript', 'plaintext'}
+             'noframes', 'noscript', 'plaintext', 'object', 'applet', 'form',
+             'button', 'select', 'frameset'}
 
 
 def _comment_end(content, start):
@@ -287,7 +296,7 @@ def html_fragment(content):
                 if tag == 'plaintext':
                     break
                 hidden = tag
-        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base'}:
+        elif tag in {'html', 'head', 'body', 'link', 'meta', 'base', 'embed', 'input', 'frame'}:
             pass
         else:
             if tag == 'img' and not closing and any(
@@ -295,7 +304,7 @@ def html_fragment(content):
                 continue
             previous = start
             for attr_start, attr_end, name, value in attrs:
-                if name.startswith('on') or _url(value).startswith('javascript:'):
+                if name == 'style' or name.startswith('on') or _url(value).startswith('javascript:'):
                     result.append(content[previous:attr_start])
                     previous = attr_end
             result.append(content[previous:end])
@@ -346,7 +355,7 @@ def reply_bodies(body, source, source_text, style=DEFAULT_HTML_STYLE,
     require(str(source.get('body', {}).get('contentType', '')).lower() == 'html',
             'Graph did not return HTML reply source')
     fields = quote_fields(source, display_timezone)
-    plain = body + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
+    plain = clean_body(body) + '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
         name + ': ' + value + '\n' for name, value in fields) + '\n' + source_text
     content = source['body'].get('content', '')
     fragment = (html_fragment(content) if len(content.encode('utf-8')) <= max_quoted_html_bytes
@@ -371,6 +380,47 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
     return plain, _body_text(html, True)
 
 
+def _quote_header_projection_v1(fields):
+    """Frozen readback format; presentation changes must not alter this version."""
+    from .firstcontact_history import _body_text
+    return _body_text('<br>'.join('<b>' + name + ':</b> ' + escape(value)
+                                  for name, value in fields), True)
+
+
+def quote_binding(source, source_text, style=DEFAULT_HTML_STYLE,
+                  display_timezone=DEFAULT_DISPLAY_TIMEZONE,
+                  max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
+    """Capture private attempt evidence, never a message header or public output.
+
+    Keep the filtered HTML's visible tail so future sanitizer changes cannot
+    change what was sent. Header fields are replayed verbatim, including Sent.
+    """
+    fields = quote_fields(source, display_timezone)
+    _, html = quote_suffixes(source, source_text, style, display_timezone, max_quoted_html_bytes)
+    prefix = '\n\n' + _quote_header_projection_v1(fields)
+    require(html.startswith(prefix), 'Quoted header projection changed')
+    return {'version': 'quote-readback-v1', 'fields': [list(f) for f in fields],
+            'html_style': style, 'display_timezone': display_timezone,
+            'sanitizer_version': 'quote-sanitizer-v2', 'max_quoted_html_bytes': max_quoted_html_bytes,
+            'plain_tail': source_text, 'html_tail': html[len(prefix):]}
+
+
+def bound_quote_suffixes(binding):
+    """Replay the recorded header and tails without current settings/sanitizer."""
+    require(isinstance(binding, dict) and binding.get('version') == 'quote-readback-v1',
+            'Invalid quote readback binding')
+    fields = binding.get('fields')
+    require(isinstance(fields, list) and all(isinstance(f, list) and len(f) == 2
+            and all(isinstance(v, str) for v in f) for f in fields)
+            and [f[0] for f in fields] in (['From', 'Sent', 'To', 'Subject'],
+                                         ['From', 'Sent', 'To', 'Cc', 'Subject'])
+            and all(isinstance(binding.get(k), str) for k in ('plain_tail', 'html_tail')),
+            'Invalid quote readback binding')
+    plain = '\n\n' + QUOTE_SEPARATOR + '\n' + ''.join(
+        name + ': ' + value + '\n' for name, value in fields) + '\n' + binding['plain_tail']
+    return plain, '\n\n' + _quote_header_projection_v1(fields) + binding['html_tail']
+
+
 def draft_bodies(body, source, source_text, *, quote_source: bool,
                  style=DEFAULT_HTML_STYLE, display_timezone=DEFAULT_DISPLAY_TIMEZONE,
                  max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES, recipients=None):
@@ -379,4 +429,4 @@ def draft_bodies(body, source, source_text, *, quote_source: bool,
     validate_quote_limit(max_quoted_html_bytes)
     quote_source = quote_source and (recipients is None or can_quote(source, recipients))
     return (reply_bodies(body, source, source_text, style, display_timezone, max_quoted_html_bytes) if quote_source
-            else (body, render_body(body, style)))
+            else (clean_body(body), render_body(body, style)))

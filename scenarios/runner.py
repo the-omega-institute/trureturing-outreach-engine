@@ -112,7 +112,7 @@ class Script:
             while self.index < len(self.entries) and self.entries[self.index]['adapter'] == 'boundary' and self.entries[self.index]['method'] == 'send_call':
                 entry = self.entries[self.index]
                 self.call('boundary', 'send_call', tuple(entry['args']), {})
-                args[2](entry['args'][0])
+                args[2](*entry['args'])
         if 'clock_after' in expected:self.clock[0]=expected['clock_after']
         if 'error' in expected: raise_error(expected['error'])
         value = decode(expected.get('result'), self.directory)

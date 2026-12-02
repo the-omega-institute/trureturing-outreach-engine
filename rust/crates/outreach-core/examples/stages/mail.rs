@@ -53,7 +53,17 @@ impl mail::Mailbox for Mailbox {
                     .map(|id| object([("allow_draft_id", string(id))]))
                     .unwrap_or_else(|| object([])),
             ),
-            R::Lookup { packet, key } => ("lookup", vec![packet, string(key)], object([])),
+            R::Lookup {
+                packet,
+                key,
+                quote_binding,
+            } => (
+                "lookup",
+                vec![packet, string(key)],
+                quote_binding
+                    .map(|b| object([("quote_binding", b)]))
+                    .unwrap_or_else(|| object([])),
+            ),
             R::LegacyNotSent { packet, key } => {
                 ("legacy_not_sent", vec![packet, string(key)], object([]))
             }
@@ -123,7 +133,11 @@ impl mail::Mailbox for Mailbox {
                 array(&entry["args"]).to_vec(),
                 object([]),
             )?;
-            boundary.before_send(s(&entry["args"][0]))?;
+            if let Some(binding) = entry["args"].get(1) {
+                boundary.before_send_with_quote(s(&entry["args"][0]), binding)?;
+            } else {
+                boundary.before_send(s(&entry["args"][0]))?;
+            }
         }
         outcome
     }

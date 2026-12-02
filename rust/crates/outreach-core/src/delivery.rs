@@ -67,6 +67,7 @@ pub enum MailboxRead {
     Lookup {
         packet: Value,
         key: String,
+        quote_binding: Option<Value>,
     },
     LegacyNotSent {
         packet: Value,
@@ -120,6 +121,9 @@ pub struct DraftId {
 }
 pub trait SendBoundary {
     fn before_send(&mut self, draft: &str) -> StageResult<()>;
+    fn before_send_with_quote(&mut self, _draft: &str, _binding: &Value) -> StageResult<()> {
+        check(false, "Quote binding persistence unavailable")
+    }
 }
 /// Draft writes and automatic sends have separate capabilities. All writes
 /// consume a snapshot-bound permit; reads cannot authorize an automatic retry.
@@ -772,6 +776,7 @@ pub fn advance(
                 let sent = box_.observe(MailboxRead::Lookup {
                     packet: p.clone(),
                     key: s(&intent["key"]).into(),
+                    quote_binding: None,
                 })?;
                 if !sent.is_null() {
                     check(

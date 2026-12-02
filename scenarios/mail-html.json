@@ -101,13 +101,13 @@
     "input": {
       "text": "  x  =  y\n\tα   = β  \n\n\n \t\nNext."
     },
-    "expected": "x = y\nα = β\n\nNext."
+    "expected": "  x  =  y\n\tα   = β\n\n\n\nNext."
   },
   {
     "id": "projection-whitespace",
     "op": "letter-match",
     "input": {
-      "text": "\n  x  =  y\n        α   = β\n\n\n\nNext.",
+      "text": "  x  =  y\r\n        α   = β\r\n\r\n\r\n\r\nNext.\r\n",
       "expected": "  x  =  y\n\tα   = β  \n\n\n \t\nNext.",
       "html_letter": true
     },
@@ -117,7 +117,7 @@
     "id": "legacy-projection-whitespace",
     "op": "letter-match",
     "input": {
-      "text": "\n  x  =  y\n        α   = β\n\n\n\nNext.",
+      "text": "  x  =  y\r\n        α   = β\r\n\r\n\r\n\r\nNext.\r\n",
       "expected": "  x  =  y\n\tα   = β  \n\n\n \t\nNext."
     },
     "expected": false
@@ -134,7 +134,7 @@
     "id": "projection-entities-nonbmp",
     "op": "letter-match",
     "input": {
-      "text": "\n< & 🙂 𐐀",
+      "text": "< & 🙂 𐐀\r\n",
       "expected": "< & 🙂 𐐀",
       "html_letter": true
     },
@@ -144,10 +144,10 @@
     "id": "legacy-projection-entities-nonbmp",
     "op": "letter-match",
     "input": {
-      "text": "\n< & 🙂 𐐀",
+      "text": "< & 🙂 𐐀\r\n",
       "expected": "< & 🙂 𐐀"
     },
-    "expected": false
+    "expected": true
   },
   {
     "id": "html-normalized-long",
@@ -155,13 +155,13 @@
     "input": {
       "text": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 "
     },
-    "expected": "Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂 Long 🙂"
+    "expected": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂"
   },
   {
     "id": "projection-long",
     "op": "letter-match",
     "input": {
-      "text": "\nLong  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂",
+      "text": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂\r\n",
       "expected": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 ",
       "html_letter": true
     },
@@ -171,8 +171,58 @@
     "id": "legacy-projection-long",
     "op": "letter-match",
     "input": {
-      "text": "\nLong  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂",
+      "text": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂\r\n",
       "expected": "Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 Long  🙂 "
+    },
+    "expected": false
+  },
+  {
+    "id": "exact-live-exchange-projection",
+    "op": "letter-match",
+    "input": {
+      "text": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n    Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo  spaces and   three spaces.\r\n\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n",
+      "expected": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "live-owner-indent-only",
+    "op": "letter-match",
+    "input": {
+      "text": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n   Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo  spaces and   three spaces.\r\n\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n",
+      "expected": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "live-owner-spaces-only",
+    "op": "letter-match",
+    "input": {
+      "text": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n    Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo spaces and   three spaces.\r\n\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n",
+      "expected": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "live-owner-blank-lines-less",
+    "op": "letter-match",
+    "input": {
+      "text": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n    Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo  spaces and   three spaces.\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n",
+      "expected": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "live-owner-blank-lines-more",
+    "op": "letter-match",
+    "input": {
+      "text": "Dear Colleague,\r\n\r\nSelf-addressed format test. Please ignore.\r\n    Indented formula: f(x) = x^2 + 1\r\n        Deeper indent\r\n        Tabbed line\r\nTwo  spaces and   three spaces.\r\n\r\n\r\n\r\n\r\nAfter three blank lines.\r\n\r\nBest regards,\r\nSender\r\n",
+      "expected": "Dear Colleague,\n\nSelf-addressed format test. Please ignore.\n    Indented formula: f(x) = x^2 + 1\n        Deeper indent\n\tTabbed line\nTwo  spaces and   three spaces.\n\n\n\nAfter three blank lines.\n\nBest regards,\nSender",
+      "html_letter": true
     },
     "expected": false
   },
@@ -223,6 +273,161 @@
     "expected": false
   },
   {
+    "id": "owner-spaces-indent-less",
+    "op": "letter-match",
+    "input": {
+      "text": " x = y\r\n",
+      "expected": "  x = y",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "owner-spaces-indent-more",
+    "op": "letter-match",
+    "input": {
+      "text": "   x = y\r\n",
+      "expected": "  x = y",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "owner-spaces-interior-more",
+    "op": "letter-match",
+    "input": {
+      "text": "x   = y\r\n",
+      "expected": "x  = y",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "owner-spaces-interior-less",
+    "op": "letter-match",
+    "input": {
+      "text": "x = y\r\n",
+      "expected": "x  = y",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "owner-spaces-tab-stop",
+    "op": "letter-match",
+    "input": {
+      "text": "        x = y\r\n",
+      "expected": "\tx = y",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "ordinary-exchange-spaces",
+    "op": "letter-match",
+    "input": {
+      "text": " \tα  = \tβ \t",
+      "expected": "α = β",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "nbsp-exchange-edge-spaces",
+    "op": "letter-match",
+    "input": {
+      "text": "  α  = β \t",
+      "expected": "  α  = β",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "nbsp-reviewed-to-space-projection",
+    "op": "letter-match",
+    "input": {
+      "text": "  α  = β\r\n",
+      "expected": "  α  = β",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "exchange-trailing-whitespace",
+    "op": "letter-match",
+    "input": {
+      "text": "  α  = β \t\r\n\r\n\t",
+      "expected": "  α  = β",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "exchange-leading-blank-lines",
+    "op": "letter-match",
+    "input": {
+      "text": "\r\n\r\nA\r\n",
+      "expected": "\n\nA",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "owner-leading-blank-line-is-edit",
+    "op": "letter-match",
+    "input": {
+      "text": "\r\nA\r\n",
+      "expected": "\n\nA",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "exchange-cr-line-endings",
+    "op": "letter-match",
+    "input": {
+      "text": "  A\r\rB\r",
+      "expected": "  A\n\nB",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "render-c0-controls",
+    "op": "render",
+    "input": {
+      "text": "  α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\tβ\r\nNext."
+    },
+    "expected": "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">&nbsp;&nbsp;α&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;β<br>Next.</div>"
+  },
+  {
+    "id": "normalize-c0-controls",
+    "op": "html-normalized",
+    "input": {
+      "text": "  α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\tβ\r\nNext."
+    },
+    "expected": "  α\tβ\nNext."
+  },
+  {
+    "id": "compare-c0-controls",
+    "op": "letter-match",
+    "input": {
+      "text": "α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+      "expected": "α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+      "html_letter": true
+    },
+    "expected": true
+  },
+  {
+    "id": "compare-c0-legacy",
+    "op": "letter-match",
+    "input": {
+      "text": "α",
+      "expected": "α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"
+    },
+    "expected": true
+  },
+  {
     "id": "html-paragraph-merge",
     "op": "letter-match",
     "input": {
@@ -268,7 +473,7 @@
       "expected": "A\n\n\n\nB",
       "html_letter": true
     },
-    "expected": true
+    "expected": false
   },
   {
     "id": "legacy-blank-run",
@@ -1517,7 +1722,23 @@
     "input": {
       "text": "<p onclick=bad ONload=bad style=\"color:red\">Keep</p><style>global</style><script>bad()</script><meta x><base x><link x><a href=\"java&#x73;cript:bad()\">link</a><img src=\"cid:x\"><img src=\"https://example.invalid\" onerror=bad>"
     },
-    "expected": "<p style=\"color:red\">Keep</p><a>link</a><img src=\"https://example.invalid\">"
+    "expected": "<p>Keep</p><a>link</a><img src=\"https://example.invalid\">"
+  },
+  {
+    "id": "fragment-drop-void-elements",
+    "op": "fragment",
+    "input": {
+      "text": "<embed src=\"data:x\"><input value=x><frame src=x><base href=x><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-drop-all-style-attributes",
+    "op": "fragment",
+    "input": {
+      "text": "<p STYLE=\"display:none\" style=color:red data-safe=x>Keep</p>"
+    },
+    "expected": "<p data-safe=x>Keep</p>"
   },
   {
     "id": "fragment-malformed-active",
@@ -1800,6 +2021,70 @@
     "expected": ""
   },
   {
+    "id": "fragment-raw-applet",
+    "op": "fragment",
+    "input": {
+      "text": "<applet>hidden <img src=x onerror=bad> <!--></applet><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-applet",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<applet>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-button",
+    "op": "fragment",
+    "input": {
+      "text": "<button>hidden <img src=x onerror=bad> <!--></button><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-button",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<button>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-form",
+    "op": "fragment",
+    "input": {
+      "text": "<form>hidden <img src=x onerror=bad> <!--></form><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-form",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<form>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-frameset",
+    "op": "fragment",
+    "input": {
+      "text": "<frameset>hidden <img src=x onerror=bad> <!--></frameset><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-frameset",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<frameset>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
     "id": "fragment-raw-iframe",
     "op": "fragment",
     "input": {
@@ -1864,6 +2149,22 @@
     "expected": "Keep"
   },
   {
+    "id": "fragment-raw-object",
+    "op": "fragment",
+    "input": {
+      "text": "<object>hidden <img src=x onerror=bad> <!--></object><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-object",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<object>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
     "id": "fragment-raw-script",
     "op": "fragment",
     "input": {
@@ -1876,6 +2177,22 @@
     "op": "fragment",
     "input": {
       "text": "Keep<script>unterminated <p>hidden</p>"
+    },
+    "expected": "Keep"
+  },
+  {
+    "id": "fragment-raw-select",
+    "op": "fragment",
+    "input": {
+      "text": "<select>hidden <img src=x onerror=bad> <!--></select><p>Keep</p>"
+    },
+    "expected": "<p>Keep</p>"
+  },
+  {
+    "id": "fragment-raw-unclosed-select",
+    "op": "fragment",
+    "input": {
+      "text": "Keep<select>unterminated <p>hidden</p>"
     },
     "expected": "Keep"
   },
@@ -2489,6 +2806,303 @@
     "expected": [
       "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
       "\n\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \nλ & β"
+    ]
+  },
+  {
+    "id": "quote-binding-exact",
+    "op": "quote-binding",
+    "input": {
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original λ\nline."
+    },
+    "expected": {
+      "version": "quote-readback-v1",
+      "fields": [
+        [
+          "From",
+          "Professor <Example> <source@example.invalid>"
+        ],
+        [
+          "Sent",
+          "Wednesday, May 18, 2033 11:30 AM"
+        ],
+        [
+          "To",
+          "owner@example.invalid"
+        ],
+        [
+          "Cc",
+          "Copy <copy@example.invalid>"
+        ],
+        [
+          "Subject",
+          "A < B & λ"
+        ]
+      ],
+      "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)",
+      "display_timezone": "Asia/Singapore",
+      "sanitizer_version": "quote-sanitizer-v2",
+      "max_quoted_html_bytes": 262144,
+      "plain_tail": "Original λ\nline.",
+      "html_tail": " \nλ & β"
+    }
+  },
+  {
+    "id": "quote-binding-replay-after-settings-change",
+    "op": "bound-quote-suffixes",
+    "input": {
+      "binding": {
+        "version": "quote-readback-v1",
+        "fields": [
+          [
+            "From",
+            "Professor <Example> <source@example.invalid>"
+          ],
+          [
+            "Sent",
+            "Wednesday, May 18, 2033 11:30 AM"
+          ],
+          [
+            "To",
+            "owner@example.invalid"
+          ],
+          [
+            "Cc",
+            "Copy <copy@example.invalid>"
+          ],
+          [
+            "Subject",
+            "A < B & λ"
+          ]
+        ],
+        "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)",
+        "display_timezone": "Asia/Singapore",
+        "sanitizer_version": "quote-sanitizer-v2",
+        "max_quoted_html_bytes": 262144,
+        "plain_tail": "Original λ\nline.",
+        "html_tail": " \nλ & β"
+      },
+      "style": "font-family:Calibri,Helvetica,sans-serif; font-size:14pt; color:rgb(1,2,255)",
+      "display_timezone": "Etc/UTC",
+      "max_quoted_html_bytes": 0
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
+      "\n\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \nλ & β"
+    ]
+  },
+  {
+    "id": "quote-binding-invalid-version",
+    "op": "bound-quote-suffixes",
+    "input": {
+      "binding": {
+        "version": "unknown",
+        "fields": [
+          [
+            "From",
+            "Professor <Example> <source@example.invalid>"
+          ],
+          [
+            "Sent",
+            "Wednesday, May 18, 2033 11:30 AM"
+          ],
+          [
+            "To",
+            "owner@example.invalid"
+          ],
+          [
+            "Cc",
+            "Copy <copy@example.invalid>"
+          ],
+          [
+            "Subject",
+            "A < B & λ"
+          ]
+        ],
+        "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)",
+        "display_timezone": "Asia/Singapore",
+        "sanitizer_version": "quote-sanitizer-v2",
+        "max_quoted_html_bytes": 262144,
+        "plain_tail": "Original λ\nline.",
+        "html_tail": " \nλ & β"
+      }
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid quote readback binding"
+    }
+  },
+  {
+    "id": "quote-binding-invalid-fields",
+    "op": "bound-quote-suffixes",
+    "input": {
+      "binding": {
+        "version": "quote-readback-v1",
+        "fields": [],
+        "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)",
+        "display_timezone": "Asia/Singapore",
+        "sanitizer_version": "quote-sanitizer-v2",
+        "max_quoted_html_bytes": 262144,
+        "plain_tail": "Original λ\nline.",
+        "html_tail": " \nλ & β"
+      }
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid quote readback binding"
+    }
+  },
+  {
+    "id": "quote-binding-invalid-tail",
+    "op": "bound-quote-suffixes",
+    "input": {
+      "binding": {
+        "version": "quote-readback-v1",
+        "fields": [
+          [
+            "From",
+            "Professor <Example> <source@example.invalid>"
+          ],
+          [
+            "Sent",
+            "Wednesday, May 18, 2033 11:30 AM"
+          ],
+          [
+            "To",
+            "owner@example.invalid"
+          ],
+          [
+            "Cc",
+            "Copy <copy@example.invalid>"
+          ],
+          [
+            "Subject",
+            "A < B & λ"
+          ]
+        ],
+        "html_style": "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)",
+        "display_timezone": "Asia/Singapore",
+        "sanitizer_version": "quote-sanitizer-v2",
+        "max_quoted_html_bytes": 262144,
+        "plain_tail": "Original λ\nline.",
+        "html_tail": null
+      }
+    },
+    "expected": {
+      "error": "GateError",
+      "message": "Invalid quote readback binding"
+    }
+  },
+  {
+    "id": "draft-c0-owner",
+    "op": "draft",
+    "input": {
+      "body": "α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original.",
+      "quote_source": false
+    },
+    "expected": [
+      "α",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">α</div>"
+    ]
+  },
+  {
+    "id": "draft-c0-engine",
+    "op": "draft",
+    "input": {
+      "body": "α\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\u000b\f\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+      "source": {
+        "body": {
+          "contentType": "html",
+          "content": "<html><head><title>Source</title></head><body><!-- <body>literal</body> --><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table><script>\"<body>\"</script></body></html>"
+        },
+        "from": {
+          "emailAddress": {
+            "name": "Professor <Example>",
+            "address": "source@example.invalid"
+          }
+        },
+        "sentDateTime": "2033-05-18T03:30:00Z",
+        "toRecipients": [
+          {
+            "emailAddress": {
+              "address": "owner@example.invalid"
+            }
+          }
+        ],
+        "ccRecipients": [
+          {
+            "emailAddress": {
+              "name": "Copy",
+              "address": "copy@example.invalid"
+            }
+          }
+        ],
+        "subject": "A < B & λ"
+      },
+      "source_text": "Original.",
+      "quote_source": true
+    },
+    "expected": [
+      "α\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal.",
+      "<div style=\"font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)\">α</div><div id=\"appendonsend\"></div><hr tabindex=\"-1\" style=\"display:inline-block; width:98%\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\" color=\"#000000\" style=\"font-size:11pt\"><b>From:</b> Professor &lt;Example&gt; &lt;source@example.invalid&gt;<br><b>Sent:</b> Wednesday, May 18, 2033 11:30 AM<br><b>To:</b> owner@example.invalid<br><b>Cc:</b> Copy &lt;copy@example.invalid&gt;<br><b>Subject:</b> A &lt; B &amp; λ</font> <div>&nbsp;</div></div><div><table data-x=\"a>b\"><tr><td>λ &amp; β</td></tr></table></div>"
     ]
   },
   {

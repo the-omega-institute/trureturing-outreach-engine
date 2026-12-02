@@ -21,6 +21,7 @@ pub struct GraphMailbox<T, C, R> {
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
     quote_sources: BTreeMap<(String, String), (Value, String)>,
+    quote_bindings: BTreeMap<String, Value>,
 }
 impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     /// The caller supplies the already reconciled settings from the operations
@@ -52,6 +53,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             drafts: None,
             folders: BTreeMap::new(),
             quote_sources: BTreeMap::new(),
+            quote_bindings: BTreeMap::new(),
         })
     }
     pub fn into_graph(self) -> Graph<T, C, R> {

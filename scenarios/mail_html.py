@@ -33,6 +33,12 @@ def execute(case):
             return list(mail_html.quote_suffixes(value['source'], value['source_text'], style,
                         value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
                         value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES)))
+        if case['op'] == 'quote-binding':
+            return mail_html.quote_binding(value['source'], value['source_text'], style,
+                        value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
+                        value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES))
+        if case['op'] == 'bound-quote-suffixes':
+            return list(mail_html.bound_quote_suffixes(value['binding']))
         if case['op'] == 'reviewed':
             return mail_html.reviewed_text(value['text'])
         if case['op'] == 'normalized':
@@ -68,6 +74,8 @@ def check():
 
 
 def extract():
+    sys.path.insert(0, str(ROOT / 'managed/tests'))
+    from test_reply_threading import exchange_text
     cases = []
     def case(name, op, **value):
         item = {'id': name, 'op': op, 'input': value}
@@ -86,14 +94,39 @@ def extract():
     for name, text in [('whitespace', '  x  =  y\n\tα   = β  \n\n\n \t\nNext.'),
                        ('entities-nonbmp', '< & 🙂 𐐀'), ('long', 'Long  🙂 ' * 1000)]:
         case('html-normalized-' + name, 'html-normalized', text=text)
-        from managed.firstcontact_history import _body_text
-        case('projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text, html_letter=True)
-        case('legacy-projection-' + name, 'letter-match', text=_body_text(mail_html.render_body(text), True), expected=text)
+        case('projection-' + name, 'letter-match', text=exchange_text(mail_html.render_body(text)), expected=text, html_letter=True)
+        case('legacy-projection-' + name, 'letter-match', text=exchange_text(mail_html.render_body(text)), expected=text)
+    live = json.loads((ROOT / 'managed/tests/fixtures/exchange_letter.json').read_text())
+    case('exact-live-exchange-projection', 'letter-match', text=live['projection'], expected=live['body'], html_letter=True)
+    for name, actual in [('indent-only', live['projection'].replace('    Indented', '   Indented')),
+                         ('spaces-only', live['projection'].replace('Two  spaces', 'Two spaces')),
+                         ('blank-lines-less', live['projection'].replace('\r\n' * 4, '\r\n' * 3)),
+                         ('blank-lines-more', live['projection'].replace('\r\n' * 4, '\r\n' * 5))]:
+        case('live-owner-' + name, 'letter-match', text=actual, expected=live['body'], html_letter=True)
     pasted = '\n\n________________________________\nFrom: Old\nSent: Yesterday\nTo: Owner\nOld body.'
     case('owner-pasted-old-mail-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True)
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
     case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    for name, reviewed, edited in [('indent-less', '  x = y', ' x = y'),
+                                  ('indent-more', '  x = y', '   x = y'),
+                                  ('interior-more', 'x  = y', 'x   = y'),
+                                  ('interior-less', 'x  = y', 'x = y'),
+                                  ('tab-stop', '\tx = y', '        x = y')]:
+        case('owner-spaces-' + name, 'letter-match', text=exchange_text(mail_html.render_body(edited)),
+             expected=reviewed, html_letter=True)
+    case('ordinary-exchange-spaces', 'letter-match', text=' \tα  = \tβ \t', expected='α = β', html_letter=True)
+    case('nbsp-exchange-edge-spaces', 'letter-match', text='\u00a0\u00a0α\u00a0\u00a0= β \t', expected='  α  = β', html_letter=True)
+    case('nbsp-reviewed-to-space-projection', 'letter-match', text='  α  = β\r\n', expected='\u00a0\u00a0α\u00a0\u00a0= β', html_letter=True)
+    case('exchange-trailing-whitespace', 'letter-match', text='  α  = β \t\r\n\r\n\t', expected='  α  = β', html_letter=True)
+    case('exchange-leading-blank-lines', 'letter-match', text='\r\n\r\nA\r\n', expected='\n\nA', html_letter=True)
+    case('owner-leading-blank-line-is-edit', 'letter-match', text='\r\nA\r\n', expected='\n\nA', html_letter=True)
+    case('exchange-cr-line-endings', 'letter-match', text='  A\r\rB\r', expected='  A\n\nB', html_letter=True)
+    controls = ''.join(chr(i) for i in range(32) if i not in (9, 10, 13))
+    case('render-c0-controls', 'render', text='  α' + controls + '\tβ\r\nNext.')
+    case('normalize-c0-controls', 'html-normalized', text='\u00a0\u00a0α' + controls + '\tβ\r\nNext.')
+    case('compare-c0-controls', 'letter-match', text='α' + controls, expected='α' + controls, html_letter=True)
+    case('compare-c0-legacy', 'letter-match', text='α', expected='α' + controls)
     for name, actual, expected in [('paragraph-merge', 'A\nB', 'A\n\nB'),
                                     ('paragraph-split', 'A\n\nB', 'A\nB'),
                                     ('blank-run', 'A\n\nB', 'A\n\n\n\nB'),
@@ -152,6 +185,8 @@ def extract():
     case('fragment-unclosed-head', 'fragment', text='<head><style>global</style>hidden<body><p>Body.</p></body>')
     case('fragment-unclosed-head-implicit-body', 'fragment', text='<head><title>Hidden</title><style>global</style><div>Body.</div>')
     case('fragment-active', 'fragment', text='<p onclick=bad ONload=bad style="color:red">Keep</p><style>global</style><script>bad()</script><meta x><base x><link x><a href="java&#x73;cript:bad()">link</a><img src="cid:x"><img src="https://example.invalid" onerror=bad>')
+    case('fragment-drop-void-elements', 'fragment', text='<embed src="data:x"><input value=x><frame src=x><base href=x><p>Keep</p>')
+    case('fragment-drop-all-style-attributes', 'fragment', text='<p STYLE="display:none" style=color:red data-safe=x>Keep</p>')
     case('fragment-malformed-active', 'fragment', text='<script/x>bad()</script><p/onload=x>Keep</p><img/src=cid:x><a/href=javascript:x>Link</a>')
     case('fragment-obfuscated-urls', 'fragment', text='<a href="java&#115;cript&colon;x">a</a><a href="java&Tab;script:x">b</a><a href="java&#10;script:x">c</a>')
     case('fragment-head-string', 'fragment', text='<html><head><script>"</head>"</script></head><body><p>Body</p></body></html>')
@@ -214,6 +249,15 @@ def extract():
     case('html-text-blocks', 'html-text', text='<head>hidden</head><div>A &lt; B &amp; 🙂<br>line</div><div><br></div><p>Next&nbsp;word</p><table><tr><td>Cell</td></tr></table><script>hidden</script>')
     case('quote-suffixes-filtered-source', 'quote-suffixes', source={**source, 'body': {'contentType': 'html', 'content': '<p>Visible<br>source.</p><script>Hidden</script>'}}, source_text='Original projection differs.')
     case('quote-suffixes-exact', 'quote-suffixes', source=source, source_text='Original λ\nline.')
+    case('quote-binding-exact', 'quote-binding', source=source, source_text='Original λ\nline.')
+    binding = mail_html.quote_binding(source, 'Original λ\nline.')
+    case('quote-binding-replay-after-settings-change', 'bound-quote-suffixes', binding=binding,
+         style=custom, display_timezone='Etc/UTC', max_quoted_html_bytes=0)
+    case('quote-binding-invalid-version', 'bound-quote-suffixes', binding={**binding, 'version': 'unknown'})
+    case('quote-binding-invalid-fields', 'bound-quote-suffixes', binding={**binding, 'fields': []})
+    case('quote-binding-invalid-tail', 'bound-quote-suffixes', binding={**binding, 'html_tail': None})
+    case('draft-c0-owner', 'draft', body='α' + controls, source=source, source_text='Original.', quote_source=False)
+    case('draft-c0-engine', 'draft', body='α' + controls, source=source, source_text='Original.', quote_source=True)
     for name, content, limit in [('unicode-over-limit', '<p>' + '🙂' * 100 + '</p>', 128),
                                  ('at-limit', '<p>Exact.</p>', 13), ('below-limit', '<p>Exact.</p>', 12),
                                  ('disabled', '<p>Exact.</p>', 0)]:

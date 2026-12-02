@@ -13,7 +13,8 @@ from managed.mail_html import (DEFAULT_HTML_STYLE, QUOTE_SEPARATOR, html_fragmen
                                render_body, reply_bodies, reviewed_html, reviewed_text,
                                format_sent, validate_style, DISPLAY_OFFSETS, normalize_html_text,
                                HTML_FORMAT_HEADER, HTML_LETTER, HTML_QUOTED, mail_settings,
-                               DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies, letter_matches)
+                               DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies, letter_matches,
+                               clean_body, quote_binding, bound_quote_suffixes, quote_suffixes)
 from managed.queue import GateError, digest
 from test_reply_threading import DraftGraph, exchange_text
 
@@ -106,7 +107,7 @@ class MailHTMLTests(unittest.TestCase):
                          + '<b>From:</b> Professor &lt;Example&gt; &lt;author@example.invalid&gt;<br>'
                          + '<b>Sent:</b> Tuesday, December 1, 2026 8:58 AM<br>'
                          + '<b>To:</b> Owner &lt;sender@example.invalid&gt;<br><b>Cc:</b> copy@example.invalid<br>'
-                         + '<b>Subject:</b> Original topic</font> <div>&nbsp;</div></div><div>' + fragment + '</div>\n')
+            + '<b>Subject:</b> Original topic</font> <div>&nbsp;</div></div><div>' + html_fragment(fragment) + '</div>\n')
         self.assertEqual(mime['In-Reply-To'], '<in>')
         self.assertEqual(mime['References'], '<in>')
         self.assertEqual(mime['X-Outreach-Attempt'], 'same-attempt')
@@ -118,7 +119,7 @@ class MailHTMLTests(unittest.TestCase):
     def test_engine_tracked_reply_omits_cc_when_empty_and_calls_boundary(self):
         before_send = Mock()
         self.box.submit_tracked(self.packet, 'tracked', before_send)
-        before_send.assert_called_once_with('draft-1')
+        before_send.assert_called_once_with('draft-1', self.box._quote_bindings['tracked'])
         mime = self.graph.mimes[-1]
         plain = mime.get_body(preferencelist=('plain',)).get_content()
         html = mime.get_body(preferencelist=('html',)).get_content()
@@ -238,7 +239,7 @@ class MailHTMLTests(unittest.TestCase):
         receipt = self.box.save_draft(self.packet, 'spaces')
         draft = self.graph.drafts[receipt['remote_id']]
         self.assertNotEqual(draft['body']['content'], text)
-        self.assertEqual(normalize_html_text(draft['body']['content']), normalize_html_text(text))
+        self.assertTrue(letter_matches(draft['body']['content'], text, html_letter=True))
         self.assertFalse(_present(draft, self.packet, receipt, None)['owner_edited'])
         self.assertEqual(self.box.save_draft(self.packet, 'spaces', recovery=True), receipt)
         self.graph.drafts.clear()
@@ -252,12 +253,111 @@ class MailHTMLTests(unittest.TestCase):
         self.assertFalse(self.box.matches(legacy, self.packet))
 
     def test_exchange_empty_paragraph_projects_to_one_blank_line(self):
-        for tag in ('div', 'p'):
+        for empty in ('<div><br></div>', '<p></p>', '<p><br></p>'):
+            with self.subTest(empty=empty):
+                self.assertEqual(exchange_text(f'<div>A</div>{empty}<div>B</div>'),
+                                 'A\r\n\r\nB\r\n')
+        for text in ('A\nB', 'A\n\n\n\nB', '\n\nA', ''):
+            self.assertEqual(exchange_text(render_body(text)), text.replace('\n', '\r\n') + '\r\n')
+        self.assertEqual(normalize_html_text('A\n\n\n\nB'), 'A\n\n\n\nB')
+
+    def test_exchange_projection_preserves_indentation_and_space_count_owner_edits(self):
+        reviewed = '  x  =  y\n\tα   = β'
+        projected = exchange_text(render_body(reviewed))
+        self.assertEqual(projected, '  x  =  y\r\n        α   = β\r\n')
+        self.assertTrue(letter_matches(projected.replace('\r\n', ' \t\r\n'), reviewed, html_letter=True))
+        self.assertTrue(letter_matches(projected.replace(' ', '\u00a0'), reviewed, html_letter=True))
+        self.assertFalse(letter_matches(' ' + projected, reviewed, html_letter=True))
+        self.packet['body'] = reviewed
+        receipt = self.box.save_draft(self.packet, 'indent')
+        draft = self.graph.drafts[receipt['remote_id']]
+        for edited in (' x  =  y\n\tα   = β', '   x  =  y\n\tα   = β',
+                       '  x   =  y\n\tα   = β', '  x =  y\n\tα   = β'):
+            with self.subTest(edited=edited):
+                draft['body']['content'] = exchange_text(render_body(edited))
+                self.assertFalse(self.box.matches(draft, self.packet))
+                self.assertTrue(_present(draft, self.packet, receipt, None)['owner_edited'])
+                with self.assertRaisesRegex(GateError, 'Owner edited'):
+                    _verify_owned_draft(self.box, draft, self.packet, receipt)
+        self.assertFalse(any(method == 'DELETE' for _, method, _ in self.graph.calls))
+
+    def test_exact_live_exchange_projection_passes_graph_readback_and_owner_edits_fail(self):
+        fixture = json.loads((Path(__file__).parent / 'fixtures/exchange_letter.json').read_text())
+        self.packet['body'] = fixture['body']
+        self.assertEqual(exchange_text(render_body(fixture['body'])), fixture['projection'])
+        self.assertTrue(letter_matches(fixture['projection'], fixture['body'], html_letter=True))
+        # Supply the measured response directly, independently of the fake's
+        # projection, so changes to the fake cannot hide this regression.
+        with patch('test_reply_threading.exchange_text', return_value=fixture['projection']):
+            receipt = self.box.save_draft(self.packet, 'live-projection')
+        draft = self.graph.drafts[receipt['remote_id']]
+        self.assertEqual(draft['body']['content'], fixture['projection'])
+        self.assertTrue(self.box.matches(draft, self.packet))
+        self.assertEqual(receipt['content_hash'], digest(self.packet))
+        for actual in (fixture['projection'].replace('    Indented', '   Indented'),
+                       fixture['projection'].replace('Two  spaces', 'Two spaces'),
+                       fixture['projection'].replace('\r\n' * 4, '\r\n' * 3),
+                       fixture['projection'].replace('\r\n' * 4, '\r\n' * 5)):
+            with self.subTest(actual=actual):
+                draft['body']['content'] = actual
+                self.assertFalse(letter_matches(actual, fixture['body'], html_letter=True))
+                self.assertFalse(self.box.matches(draft, self.packet))
+                self.assertTrue(_present(draft, self.packet, receipt, None)['owner_edited'])
+                with self.assertRaisesRegex(GateError, 'Owner edited'):
+                    _verify_owned_draft(self.box, draft, self.packet, receipt)
+        self.assertFalse(any(method == 'DELETE' for _, method, _ in self.graph.calls))
+
+    def test_all_disallowed_c0_controls_are_removed_before_render_and_comparison(self):
+        controls = ''.join(chr(i) for i in range(32) if i not in (9, 10, 13))
+        text = '  α' + controls + '\tβ\r\nNext.'
+        self.assertEqual(clean_body(text), '  α\tβ\r\nNext.')
+        self.assertEqual(render_body(text), render_body(clean_body(text)))
+        self.assertTrue(letter_matches('α' + controls, 'α'))
+        self.packet['body'] = text
+        original = copy.deepcopy(self.packet)
+        self.box.submit(self.packet, 'controls')
+        for part in self.graph.mimes[-1].iter_parts():
+            if part.get_content_type() == 'multipart/alternative':
+                for alternative in part.iter_parts():
+                    self.assertFalse(any(c in alternative.get_content() for c in controls))
+        self.assertEqual(self.box.lookup(self.packet, 'controls').content_hash, digest(original))
+        self.assertEqual(self.packet, original)
+
+    def test_quote_drops_objects_forms_void_elements_and_every_style_attribute(self):
+        for tag in ('object', 'applet', 'form', 'button', 'select', 'textarea', 'frameset'):
             with self.subTest(tag=tag):
-                self.assertEqual(exchange_text(f'<{tag}>A</{tag}><div><br></div><{tag}>B</{tag}>'),
-                                 'A\n\nB')
-        self.assertEqual(exchange_text(render_body('A\nB')), 'A\nB')
-        self.assertEqual(normalize_html_text('A\n\n\n\nB'), 'A\n\nB')
+                self.assertEqual(html_fragment(f'<{tag} data="data:x"><p>Hidden</p></{tag}><p STYLE=bad>Keep</p>'),
+                                 '<p>Keep</p>')
+        self.assertEqual(html_fragment('<embed src="data:x"><input value=x><frame src=x><base href=x>'
+                                       '<p style="display:none" StYlE=color:red data-safe=x>Keep</p>'),
+                         '<p data-safe=x>Keep</p>')
+
+    def test_bound_recovery_survives_config_source_and_sanitizer_changes(self):
+        boundary = Mock()
+        self.graph.inbound_html = '<p style="color:red">Visible.</p><object>Hidden.</object>'
+        self.box.submit_tracked(self.packet, 'bound', boundary)
+        draft_id, binding = boundary.call_args.args
+        self.assertEqual(draft_id, 'draft-1')
+        self.assertEqual(dict(binding['fields'])['Sent'], 'Sunday, November 1, 2026 1:00 PM')
+        self.assertEqual(binding['sanitizer_version'], 'quote-sanitizer-v2')
+        fresh = mailbox.GraphMailbox(self.graph, {**self.box.settings, 'display_timezone': 'Etc/UTC',
+                    'html_style': 'font-family:Calibri; font-size:14pt; color:rgb(1,2,3)', 'max_quoted_html_bytes': 0})
+        with patch('managed.mail_html.html_fragment', side_effect=AssertionError('current sanitizer called')), \
+             patch.object(fresh, 'thread', side_effect=AssertionError('source reopened')):
+            self.assertEqual(fresh.lookup(self.packet, 'bound', quote_binding=binding).content_hash, digest(self.packet))
+        sent = self.graph.sent[draft_id]
+        sent['body']['content'] += '\nOwner addition.'
+        with self.assertRaisesRegex(GateError, 'Actual Sent differs'):
+            fresh.lookup(self.packet, 'bound', quote_binding=binding)
+
+    def test_quote_binding_replays_both_suffixes_and_rejects_invalid_evidence(self):
+        source = {**self.graph.inbound, 'body': {'contentType': 'html', 'content': self.graph.inbound_html}}
+        binding = quote_binding(source, 'Source text.λ')
+        self.assertEqual(bound_quote_suffixes(binding), quote_suffixes(source, 'Source text.λ'))
+        for changed in ({}, {**binding, 'version': 'unknown'}, {**binding, 'fields': []},
+                        {**binding, 'html_tail': None}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(GateError, 'quote readback binding'):
+                bound_quote_suffixes(changed)
 
     def test_owner_paragraph_merge_and_split_preserve_the_draft(self):
         for name, reviewed, edited in [('merge', 'A\n\nB', 'A\nB'), ('split', 'A\nB', 'A\n\nB')]:

@@ -102,6 +102,35 @@ class QueueTests(unittest.TestCase):
         actions = [e["action"] for e in self.q.events("a")]
         self.assertEqual(actions, ["drafted", "research-checked", "in-review", "approved", "send-intent", "sent", "verified"])
 
+    def test_quote_binding_is_checkpointed_before_send_and_reused_after_restart(self):
+        from managed.mail_html import quote_binding
+        binding = quote_binding({'body': {'contentType': 'html', 'content': '<p>Source.</p>'}}, 'Source.')
+        test = self
+        class Tracked(FakeTransport):
+            tracks_send_call = True
+            def submit_tracked(self, packet, key, before_send):
+                before_send('draft-id', binding)
+                # Reopen the database at the boundary, before any possible send.
+                durable = Queue(test.path, POLICIES, clock=lambda: test.now)
+                try:
+                    call = next(e for e in durable.events('a') if e['action'] == 'send-call')
+                    test.assertEqual(json.loads(call['data'])['quote_binding'], binding)
+                finally:
+                    durable.close()
+                self.submissions.append((packet, key))
+                raise TimeoutError('Lost send response')
+            def lookup(self, packet, key, *, quote_binding):
+                test.assertEqual(quote_binding, binding)
+                return super().lookup(packet, key)
+        transport = Tracked()
+        self.approve()
+        self.assertEqual(self.q.dispatch('a', transport, self.authority())['state'], 'send-unknown')
+        transport.observe()
+        self.q.close()
+        self.q = Queue(self.path, POLICIES, clock=lambda: self.now)
+        self.assertEqual(self.q.reconcile('a', transport)['state'], 'verified')
+        self.assertEqual(len(transport.submissions), 1)
+
     def test_reply_with_user_decision_history_can_send_after_exact_pass(self):
         packet = {**self.letter, 'kind': 'reply', 'thread_id': 'thread',
                   'latest_inbound_message_id': '<latest>', 'user_decision_ever': True}

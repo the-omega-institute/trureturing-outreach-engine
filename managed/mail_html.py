@@ -172,16 +172,66 @@ _UNWRAP = {'form', 'button', 'select', 'input', 'option', 'optgroup', 'label'}
 _CSS_IMPORTANT = re.compile(r'![ \t\r\n\f]*important[ \t\r\n\f]*$')
 _CSS_ZERO = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)(?:px|pt|pc|em|rem|ex|ch|in|cm|mm|q|vh|vw|vmin|vmax|%)?')
 _CSS_ZERO_OPACITY = re.compile(r'[+-]?(?:0+(?:\.0*)?|\.0+)%?')
+_CSS_ESCAPE = re.compile(r'\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|(.))', re.S)
+_CSS_FONT_ABSOLUTE = re.compile(r'\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px|pt|pc|rem|in|cm|mm|q|vh|vw|vmin|vmax)')
+_P_BLOCK = {'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog',
+            'dir', 'div', 'dl', 'dt', 'dd', 'fieldset', 'figcaption', 'figure', 'footer',
+            'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'li',
+            'main', 'menu', 'nav', 'ol', 'p', 'pre', 'search', 'section', 'summary', 'table', 'ul'}
 
 
-def _hidden_style(value):
-    """Recognize inline mail hiding patterns before discarding presentation CSS."""
+def _css_unescape(value):
+    def replace(match):
+        if match[1]:
+            code = int(match[1], 16)
+            return chr(code) if 0 < code <= 0x10ffff and not 0xd800 <= code <= 0xdfff else '\ufffd'
+        return '' if match[2] else match[3]
+    return _CSS_ESCAPE.sub(replace, value)
+
+
+def _css_declarations(value):
+    """Split before decoding escapes: quoted/function/escaped semicolons are data."""
+    declaration, quote, depth, i = [], None, 0, 0
+    while i < len(value):
+        c = value[i]
+        if c == '\\' and i + 1 < len(value):
+            declaration.extend(value[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in '\"\'':
+            quote = c
+        elif value.startswith('/*', i):
+            end = value.find('*/', i + 2)
+            i = len(value) if end == -1 else end + 2
+            declaration.append(' ')
+            continue
+        elif c == '(':
+            depth += 1
+        elif c == ')' and depth:
+            depth -= 1
+        elif c == ';' and not depth:
+            yield ''.join(declaration)
+            declaration.clear()
+            i += 1
+            continue
+        declaration.append(c)
+        i += 1
+    yield ''.join(declaration)
+
+
+def _style_visibility(value):
+    """Return subtree hiding and inheritable visibility/font-size overrides."""
+    if len(value) >= 2 and value[0] in '\"\'' and value[-1] == value[0]:
+        value = value[1:-1]
     properties = {}
-    for declaration in unescape(value.strip('\"\'')).lower().split(';'):
+    for declaration in _css_declarations(unescape(value)):
         name, colon, value = declaration.partition(':')
         if not colon:
             continue
-        name, value = name.strip(_HTML_SPACE), value.strip(_HTML_SPACE)
+        name, value = (_css_unescape(part).lower().strip(_HTML_SPACE) for part in (name, value))
         important = _CSS_IMPORTANT.search(value)
         if important:
             value = value[:important.start()].rstrip(_HTML_SPACE)
@@ -190,17 +240,63 @@ def _hidden_style(value):
             properties[name] = value, bool(important)
     css = {name: value for name, (value, _) in properties.items()}
     zero = lambda name: _CSS_ZERO.fullmatch(css.get(name, '')) is not None
-    return (css.get('display') == 'none' or css.get('visibility') == 'hidden'
+    hard = (css.get('display') == 'none'
             or css.get('mso-hide') == 'all'
-            or zero('max-height') and css.get('overflow') in {'hidden', 'hidden hidden'}
-            or zero('font-size') and zero('line-height')
+            or (zero('height') or zero('max-height')) and css.get('overflow') in {'hidden', 'hidden hidden'}
             or _CSS_ZERO_OPACITY.fullmatch(css.get('opacity', '')) is not None)
+    visibility = {'hidden': True, 'collapse': True, 'visible': False, 'initial': False}.get(css.get('visibility'))
+    font = None
+    if zero('font-size'):
+        font = True
+    elif (_CSS_FONT_ABSOLUTE.fullmatch(css.get('font-size', '')) or css.get('font-size') in {
+            'xx-small', 'x-small', 'small', 'medium', 'large', 'x-large', 'xx-large', 'xxx-large', 'initial'}):
+        font = False
+    return hard, visibility, font
 
 
-def _hidden_element(attrs):
+def _element_visibility(attrs, parent):
+    hard, visibility, font = parent
     # aria-hidden alone affects accessibility, not visual visibility.
-    return any(name == 'hidden' or name == 'style' and _hidden_style(value)
-               for _, _, name, value in attrs)
+    for _, _, name, value in attrs:
+        if name == 'hidden':
+            hard = True
+        elif name == 'style':
+            own_hard, own_visibility, own_font = _style_visibility(value)
+            hard |= own_hard
+            if own_visibility is not None:
+                visibility = own_visibility
+            if own_font is not None:
+                font = own_font
+    return hard, visibility, font
+
+
+def _implied_ends(stack, tag, closing):
+    """Pop optional-end-tag scopes, including their unclosed hidden descendants."""
+    def pop(names, boundaries):
+        for index in range(len(stack) - 1, -1, -1):
+            name = stack[index][0]
+            if name in names:
+                del stack[index:]
+                break
+            if name in boundaries:
+                break
+    if not closing and tag in _P_BLOCK:
+        pop({'p'}, {'html', 'table', 'td', 'th', 'button'})
+    if not closing and tag == 'li' or closing and tag in {'ul', 'ol', 'menu'}:
+        pop({'li'}, {'ul', 'ol', 'menu'})
+    if (not closing and tag in {'td', 'th', 'tr', 'tbody', 'thead', 'tfoot'}
+            or closing and tag in {'tr', 'table', 'tbody', 'thead', 'tfoot'}):
+        pop({'td', 'th'}, {'tr', 'table'})
+    if (not closing and tag in {'tr', 'tbody', 'thead', 'tfoot'}
+            or closing and tag in {'table', 'tbody', 'thead', 'tfoot'}):
+        pop({'tr'}, {'table'})
+    if not closing and tag in {'tbody', 'thead', 'tfoot'}:
+        pop({'tbody', 'thead', 'tfoot'}, {'table'})
+    if (not closing and tag in {'option', 'optgroup'}
+            or closing and tag in {'optgroup', 'select'}):
+        pop({'option'}, {'optgroup', 'select'})
+    if not closing and tag == 'optgroup':
+        pop({'optgroup'}, {'select'})
 
 
 def _comment_end(content, start):
@@ -297,7 +393,9 @@ def _url(value):
 def html_fragment(content):
     """Drop comments and active/global markup; retain safe raw fragment tokens."""
     result, i, head, hidden = [], 0, False, None
-    suppressed = []
+    stack = []  # (tag, (subtree hidden, visibility hidden, zero font size))
+    def current():
+        return stack[-1][1] if stack else (False, False, False)
     select_start, option, option_text = None, False, []
     def append(text):
         result.append(text)
@@ -306,10 +404,10 @@ def html_fragment(content):
     while i < len(content):
         start = content.find('<', i)
         if start == -1:
-            if not head and not hidden and not suppressed:
+            if not head and not hidden and not any(current()):
                 append(content[i:])
             break
-        if not head and not hidden and not suppressed:
+        if not head and not hidden and not any(current()):
             append(content[i:start])
         i = start
         if hidden:
@@ -333,31 +431,12 @@ def html_fragment(content):
             continue
         token = _tag(content, i)
         if token is None:
-            if not head and not suppressed:
+            if not head and not any(current()):
                 append('&lt;')
             i += 1
             continue
         end, tag, closing, attrs = token
         i = end
-        # Option and optgroup end tags are optional in real select markup.
-        if suppressed and ((suppressed[0] == 'option' and
-                (not closing and tag in {'option', 'optgroup'}
-                 or closing and tag in {'select', 'optgroup'}))
-                or suppressed[0] == 'optgroup' and tag in {'select', 'optgroup'}
-                and (closing or tag == 'optgroup')):
-            suppressed.clear()
-        if suppressed:
-            # Hidden containers are ordinary HTML, so count nested elements and
-            # let an ancestor's end tag recover from unclosed descendants.
-            if not closing and tag in _RAW_TEXT:
-                if tag == 'plaintext':
-                    break
-                hidden = tag
-            elif closing and tag in suppressed:
-                del suppressed[len(suppressed) - 1 - suppressed[::-1].index(tag):]
-            elif not closing and tag not in _VOID:
-                suppressed.append(tag)
-            continue
         if head and (closing or tag in {
                 'html', 'head', 'title', 'base', 'basefont', 'bgsound', 'link', 'meta',
                 'noscript', 'noframes', 'style', 'script', 'template'}):
@@ -369,16 +448,31 @@ def html_fragment(content):
         head = False  # A body or other content element terminates an unclosed head.
         if select_start is not None and tag in {'option', 'optgroup'}:
             option = False
+        _implied_ends(stack, tag, closing)
+        state = current()
+        if closing:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == tag:
+                    state = stack[index][1]
+                    del stack[index:]
+                    break
+        elif tag not in _RAW_TEXT and tag != 'head':
+            state = _element_visibility(attrs, state)
+            if tag not in _VOID:
+                stack.append((tag, state))
         if tag == 'head' and not closing:
-            head = True
+            head = not any(state)
         elif tag in _RAW_TEXT:
             if not closing:
                 if tag == 'plaintext':
                     break
                 hidden = tag
-        elif not closing and _hidden_element(attrs):
-            if tag not in _VOID:
-                suppressed.append(tag)
+        elif any(state) and not (tag == 'img' and not closing and not any(state[:2])):
+            # Font size hides text, not replaced content such as an image.
+            # Closing a visible select must still finalize its option projection.
+            if tag == 'select' and closing and select_start is not None:
+                result[select_start:] = option_text
+                select_start, option, option_text = None, False, []
         elif tag == 'select':
             if closing and select_start is not None:
                 result[select_start:] = option_text

@@ -73,6 +73,95 @@ def check():
     return len(cases)
 
 
+def hidden_followup_cases():
+    """Explicit Python expectations for hidden HTML scope and CSS token boundaries."""
+    cases = [
+        ('hidden-cell-unclosed-div', '<td><div style="display:none">pre<td>visible cell</td></tr></table><p>after</p>', '<td><td>visible cell</td></tr></table><p>after</p>'),
+        ('hidden-p-next-p', '<p style="display:none">hidden<p>visible para</p><p>after</p>', '<p>visible para</p><p>after</p>'),
+        ('hidden-li-next-li', '<ul><li style=display:none>h<li>visible item</ul><p>after</p>', '<ul><li>visible item</ul><p>after</p>'),
+        ('hidden-cell-next-th', '<table><tr><td hidden>h<th>Visible</th></tr></table><p>After</p>', '<table><tr><th>Visible</th></tr></table><p>After</p>'),
+        ('hidden-th-next-td', '<table><tr><th hidden>h<td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('hidden-cell-next-tr', '<table><tr><td hidden>h<tr><td>Visible</td></tr></table>', '<table><tr><tr><td>Visible</td></tr></table>'),
+        ('hidden-tr-next-tr', '<table><tr hidden><td>h<tr><td>Visible</td></tr></table><p>After</p>', '<table><tr><td>Visible</td></tr></table><p>After</p>'),
+        ('hidden-option-next-option', '<select><option style=display:none>h<option>Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('hidden-option-next-optgroup', '<select><option style=display:none>h<optgroup><option>Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('hidden-option-select-end', '<select><option style=display:none>h</select><p>After</p>', '<p>After</p>'),
+        ('hidden-ancestor-close', '<section>Before<div hidden><span>h</section><p>After</p>', '<section>Before</section><p>After</p>'),
+        ('hidden-ancestor-close-same-name', '<div>Before<span hidden><div>h</div></div><p>After</p>', '<div>Before</div><p>After</p>'),
+        ('hidden-parent-close-raw', '<section><div hidden><script>"</section>"</script><!-- </section> -->h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('hidden-nested-list-scope', '<ul><li hidden>h<ul><li>Still hidden</li></ul>h<li>Visible</ul>', '<ul><li>Visible</ul>'),
+        ('hidden-nested-table-scope', '<table><tr hidden><td><table><tr><td>h</td></tr></table>h</td><tr><td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('visibility-child-visible', '<div style="visibility:hidden">h<span style="visibility:visible">Visible<b> child</b></span>h</div><p>After</p>', '<span>Visible<b> child</b></span><p>After</p>'),
+        ('visibility-nested-overrides', '<div style="visibility:hidden"><span style="visibility:visible">A<i style="visibility:hidden">h<b style="visibility:visible">B</b>h</i>C</span>h</div>', '<span>A<b>B</b>C</span>'),
+        ('visibility-important-child', '<div style="visibility:hidden!important"><span style="visibility:visible">Visible</span>h</div>', '<span>Visible</span>'),
+        ('display-blocks-visibility-override', '<div style="display:none"><span style="visibility:visible;display:block">h</span></div><p>After</p>', '<p>After</p>'),
+        ('hidden-attribute-blocks-visibility-override', '<div hidden><span style="visibility:visible">h</span></div>', ''),
+        ('font-child-size-override', '<div style="font-size:0">h<span style="font-size:12px">Visible<b> child</b></span>h</div>', '<span>Visible<b> child</b></span>'),
+        ('font-visibility-independent', '<div style="font-size:0;visibility:hidden"><span style="font-size:12px">h</span><b style="font-size:12px;visibility:visible">Visible</b></div>', '<b>Visible</b>'),
+        ('font-display-blocks-override', '<div style="display:none;font-size:0"><span style="font-size:12px">h</span></div>', ''),
+        ('font-inherited-zero', '<div style="font-size:0">h<span>h</span><b style="font-size:inherit">h</b></div><p>After</p>', '<p>After</p>'),
+        ('font-relative-zero', '<div style="font-size:0"><span style="font-size:2em">h</span><b style="font-size:120%">h</b></div>', ''),
+        ('font-zero-image-visible', '<div style="font-size:0">h<img src="https://example.invalid/image"><span>h</span></div>', '<img src="https://example.invalid/image">'),
+        ('font-zero-empty-break', '<div style="font-size:0">h<br></div><p>After</p>', '<p>After</p>'),
+        ('visibility-select-override', '<select style="visibility:hidden"><option>h<option style="visibility:visible">Visible</select><p>After</p>', 'Visible<p>After</p>'),
+        ('visibility-unclosed-parent', '<section><span style="visibility:hidden">h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('font-unclosed-parent', '<section><span style="font-size:0">h</section><p>After</p>', '<section></section><p>After</p>'),
+        ('hidden-tr-next-section', '<table><tbody><tr hidden><td>h<tbody><tr><td>Visible</td></tr></tbody></table>', '<table><tbody><tbody><tr><td>Visible</td></tr></tbody></table>'),
+        ('hidden-cell-nested-visibility', '<table><tr><td style="visibility:hidden">h<div>h<td>Visible</td></tr></table>', '<table><tr><td>Visible</td></tr></table>'),
+        ('visibility-escaped-child', r'<div style="visibility:hidden">h<span style="visib\69lity:vis\69 ble">Visible</span>h</div>', '<span>Visible</span>'),
+    ]
+    for tag in ('ul', 'ol', 'menu'):
+        cases.append(('hidden-li-end-orphan-' + tag, f'<li hidden>h</{tag}><p>After</p>', f'</{tag}><p>After</p>'))
+    for tag in ('address', 'article', 'aside', 'blockquote', 'div', 'dl', 'fieldset', 'footer',
+                'form', 'h1', 'header', 'hr', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul'):
+        tail = f'<{tag}>Visible' + ('' if tag == 'hr' else f'</{tag}>') + '<p>After</p>'
+        expected = tail.replace('<form>', '').replace('</form>', '')
+        cases.append(('hidden-p-block-' + tag, '<p hidden>h<span>h' + tail, expected))
+    for tag, parent in [('p', 'section'), ('li', 'ul'), ('li', 'ol'), ('td', 'tr'),
+                        ('th', 'tr'), ('td', 'table'), ('th', 'table'), ('tr', 'table')]:
+        for hidden_tag in (tag, 'div'):
+            prefix = f'<{parent}>' + ('' if hidden_tag == tag else f'<{tag}>')
+            # Implied starts recover the containing cell/item even when a nested div is hidden.
+            text = prefix + f'<{hidden_tag} hidden>h<span>h</{parent}><p>After</p>'
+            cases.append((f'hidden-{tag}-{hidden_tag}-end-{parent}', text, prefix + f'</{parent}><p>After</p>'))
+    for name, style in [
+        ('quoted-semicolon', "font-family:'a;display:none'"),
+        ('double-quoted-semicolon', 'font-family:&quot;a;display:none&quot;'),
+        ('parenthesized-semicolon', 'background:url(a;display:none)'),
+        ('nested-parentheses', 'background:fn(inner(a;display:none);visibility:hidden)'),
+        ('escaped-semicolon', r'font-family:a\;display:none'),
+        ('escaped-quote', r"font-family:'a\';display:none'"),
+        ('escaped-paren', r'background:url(a\);display:none)'),
+        ('hex-semicolon', r'font-family:a\3b display:none'),
+        ('font-last-override', 'font-size:0;font-size:12px'),
+        ('font-important-override', 'font-size:0;font-size:12px!important'),
+        ('comment-semicolon', 'font-family:a/*;display:none*/'),
+        ('comment-quotes', 'font-family:a/*\';display:none*/'),
+        ('zero-escaped-property-data', r'font-family:a\00003b display:none'),
+        ('invalid-escaped-codepoint', r'displ\110000 ay:none'),
+        ('height-no-overflow', 'height:0'),
+    ]:
+        cases.append(('css-visible-' + name, f'<div style="{style}">Visible</div>', '<div>Visible</div>'))
+    for name, style in [
+        ('escaped-name', r'displ\61y:none'),
+        ('escaped-name-space', r'displ\000061 y:none'),
+        ('escaped-value', r'display:n\6f ne'),
+        ('escaped-important', r'display:none!\69mportant;display:block'),
+        ('escaped-visibility', r'visib\69lity:h\69 dden'),
+        ('after-comment', 'color:red/*;display:block*/;display:none'),
+        ('escaped-name-crlf', 'displ\\61\r\ny:none'),
+        ('after-quoted-semicolon', "font-family:'a;display:block';display:none"),
+        ('after-parentheses', 'background:url(a;display:block);display:none'),
+        ('height-overflow', 'height:0;overflow:hidden'),
+        ('height-overflow-units', 'height:0.00px;overflow:hidden hidden'),
+        ('height-overflow-important', 'height:0!important;height:12px;overflow:hidden'),
+        ('font-zero', 'font-size:0'),
+        ('font-zero-line-nonzero', 'font-size:0;line-height:12px'),
+    ]:
+        cases.append(('css-hidden-' + name, f'<div style="{style}">h</div><p>After</p>', '<p>After</p>'))
+    return cases
+
+
 def extract():
     sys.path.insert(0, str(ROOT / 'managed/tests'))
     from test_reply_threading import exchange_text
@@ -338,7 +427,11 @@ def extract():
         ('display-override', 'display:none;display:block'),
         ('display-important-override', 'display:none;display:block!important'),
         ('display-important-kept', 'display:block!important;display:none')]:
-        fragment_case('visible-style-' + name, '<div style="' + style + '">Visible</div>', '<div>Visible</div>')
+        # Retain existing IDs: nonzero line height cannot make zero-size text visible.
+        expected = '' if name in {'font-only', 'line-nonzero'} else '<div>Visible</div>'
+        fragment_case('visible-style-' + name, '<div style="' + style + '">Visible</div>', expected)
+    for name, text, expected in hidden_followup_cases():
+        fragment_case(name, text, expected)
     for name, text, expected in [
         ('hidden-attribute', '<div hidden>Hidden</div><p>Visible</p>', '<p>Visible</p>'),
         ('hidden-attribute-false', '<div HiDdEn="false">Hidden</div><p>Visible</p>', '<p>Visible</p>'),

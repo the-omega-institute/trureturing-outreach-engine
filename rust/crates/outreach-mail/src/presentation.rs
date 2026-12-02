@@ -368,8 +368,71 @@ fn css_trim(text: &str) -> &str {
     text.trim_matches([' ', '\t', '\r', '\n', '\x0c'])
 }
 
-/// Recognize inline mail hiding patterns before discarding presentation CSS.
-fn hidden_style(value: &str) -> bool {
+fn css_unescape(value: &str) -> String {
+    static ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\x0c])?|(\r\n|[\r\n\x0c])|([\s\S]))")
+            .expect("constant regex")
+    });
+    ESCAPE
+        .replace_all(value, |c: &regex::Captures<'_>| {
+            if let Some(hex) = c.get(1) {
+                let code = u32::from_str_radix(hex.as_str(), 16).expect("hex escape");
+                char::from_u32(code)
+                    .filter(|c| *c != '\0')
+                    .unwrap_or('\u{fffd}')
+                    .to_string()
+            } else {
+                c.get(3).map_or("", |m| m.as_str()).to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Split before decoding escapes: quoted/function/escaped semicolons are data.
+fn css_declarations(value: &str) -> Vec<String> {
+    let mut declarations = Vec::new();
+    let mut declaration = String::new();
+    let mut quote = None;
+    let mut depth = 0;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some() {
+            declaration.push(c);
+            declaration.push(chars.next().expect("escaped character"));
+            continue;
+        }
+        if let Some(active) = quote {
+            if c == active {
+                quote = None;
+            }
+        } else if matches!(c, '\"' | '\'') {
+            quote = Some(c);
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            declaration.push(' ');
+            continue;
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' && depth > 0 {
+            depth -= 1;
+        } else if c == ';' && depth == 0 {
+            declarations.push(std::mem::take(&mut declaration));
+            continue;
+        }
+        declaration.push(c);
+    }
+    declarations.push(declaration);
+    declarations
+}
+
+/// Subtree hiding and inheritable visibility/font-size overrides.
+fn style_visibility(value: &str) -> (bool, Option<bool>, Option<bool>) {
     static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"![ \t\r\n\x0c]*important[ \t\r\n\x0c]*\z").expect("constant regex")
     });
@@ -381,40 +444,199 @@ fn hidden_style(value: &str) -> bool {
     });
     static ZERO_OPACITY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\A[+-]?(?:0+(?:\.0*)?|\.0+)%?\z").expect("constant regex"));
-    let decoded = crate::html_text::unescape(value.trim_matches(['\"', '\''])).to_lowercase();
+    static FONT_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:px|pt|pc|rem|in|cm|mm|q|vh|vw|vmin|vmax)\z",
+        )
+        .expect("constant regex")
+    });
+    let bytes = value.as_bytes();
+    let value = if bytes.len() >= 2 && b"\"'".contains(&bytes[0]) && bytes.last() == bytes.first() {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let decoded = crate::html_text::unescape(value);
     let mut properties = BTreeMap::new();
-    for declaration in decoded.split(';') {
+    for declaration in css_declarations(&decoded) {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
-        let name = css_trim(name);
-        let value = css_trim(value);
+        let name = css_trim(&css_unescape(name).to_lowercase()).to_owned();
+        let value = css_unescape(value).to_lowercase();
+        let value = css_trim(&value);
         let important = IMPORTANT.find(value);
         let value = important.map_or(value, |m| css_trim(&value[..m.start()]));
         // Keep CSS's last declaration at the winning importance level.
-        if !properties.contains_key(name)
+        if !properties.contains_key(&name)
             || important.is_some()
-            || !properties.get(name).is_some_and(|(_, priority)| *priority)
+            || !properties.get(&name).is_some_and(|(_, priority)| *priority)
         {
-            properties.insert(name, (value, important.is_some()));
+            properties.insert(name, (value.to_owned(), important.is_some()));
         }
     }
-    let css = |name| properties.get(name).map_or("", |(value, _)| *value);
+    let css = |name: &str| properties.get(name).map_or("", |(value, _)| value.as_str());
     let zero = |name| ZERO.is_match(css(name));
-    css("display") == "none"
-        || css("visibility") == "hidden"
+    let hard = css("display") == "none"
         || css("mso-hide") == "all"
-        || zero("max-height") && ["hidden", "hidden hidden"].contains(&css("overflow"))
-        || zero("font-size") && zero("line-height")
-        || ZERO_OPACITY.is_match(css("opacity"))
+        || (zero("height") || zero("max-height"))
+            && ["hidden", "hidden hidden"].contains(&css("overflow"))
+        || ZERO_OPACITY.is_match(css("opacity"));
+    let visibility = match css("visibility") {
+        "hidden" | "collapse" => Some(true),
+        "visible" | "initial" => Some(false),
+        _ => None,
+    };
+    let font = if zero("font-size") {
+        Some(true)
+    } else if FONT_ABSOLUTE.is_match(css("font-size"))
+        || [
+            "xx-small",
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+            "initial",
+        ]
+        .contains(&css("font-size"))
+    {
+        Some(false)
+    } else {
+        None
+    };
+    (hard, visibility, font)
 }
 
-fn hidden_element(attrs: &[FragmentAttribute<'_>]) -> bool {
-    // aria-hidden alone affects accessibility, not visual visibility.
-    attrs.iter().any(|a| {
-        a.name.eq_ignore_ascii_case("hidden")
-            || a.name.eq_ignore_ascii_case("style") && hidden_style(a.value)
-    })
+#[derive(Clone, Copy, Default)]
+struct FragmentVisibility {
+    hard: bool,
+    visibility: bool,
+    font: bool,
+}
+
+impl FragmentVisibility {
+    fn text_visible(self) -> bool {
+        !self.hard && !self.visibility && !self.font
+    }
+
+    fn element(mut self, attrs: &[FragmentAttribute<'_>]) -> Self {
+        // aria-hidden alone affects accessibility, not visual visibility.
+        for a in attrs {
+            if a.name.eq_ignore_ascii_case("hidden") {
+                self.hard = true;
+            } else if a.name.eq_ignore_ascii_case("style") {
+                let (hard, visibility, font) = style_visibility(a.value);
+                self.hard |= hard;
+                if let Some(visibility) = visibility {
+                    self.visibility = visibility;
+                }
+                if let Some(font) = font {
+                    self.font = font;
+                }
+            }
+        }
+        self
+    }
+}
+
+struct OpenElement {
+    tag: String,
+    state: FragmentVisibility,
+}
+
+fn current_visibility(stack: &[OpenElement]) -> FragmentVisibility {
+    stack
+        .last()
+        .map_or_else(FragmentVisibility::default, |element| element.state)
+}
+
+fn pop_scope(stack: &mut Vec<OpenElement>, names: &[&str], boundaries: &[&str]) {
+    for index in (0..stack.len()).rev() {
+        let tag = stack[index].tag.as_str();
+        if names.contains(&tag) {
+            stack.truncate(index);
+            break;
+        }
+        if boundaries.contains(&tag) {
+            break;
+        }
+    }
+}
+
+/// Pop optional-end-tag scopes, including their unclosed hidden descendants.
+fn implied_ends(stack: &mut Vec<OpenElement>, tag: &str, closing: bool) {
+    if !closing
+        && [
+            "address",
+            "article",
+            "aside",
+            "blockquote",
+            "center",
+            "details",
+            "dialog",
+            "dir",
+            "div",
+            "dl",
+            "dt",
+            "dd",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "header",
+            "hgroup",
+            "hr",
+            "li",
+            "main",
+            "menu",
+            "nav",
+            "ol",
+            "p",
+            "pre",
+            "search",
+            "section",
+            "summary",
+            "table",
+            "ul",
+        ]
+        .contains(&tag)
+    {
+        pop_scope(stack, &["p"], &["html", "table", "td", "th", "button"]);
+    }
+    if !closing && tag == "li" || closing && ["ul", "ol", "menu"].contains(&tag) {
+        pop_scope(stack, &["li"], &["ul", "ol", "menu"]);
+    }
+    if !closing && ["td", "th", "tr", "tbody", "thead", "tfoot"].contains(&tag)
+        || closing && ["tr", "table", "tbody", "thead", "tfoot"].contains(&tag)
+    {
+        pop_scope(stack, &["td", "th"], &["tr", "table"]);
+    }
+    if !closing && ["tr", "tbody", "thead", "tfoot"].contains(&tag)
+        || closing && ["table", "tbody", "thead", "tfoot"].contains(&tag)
+    {
+        pop_scope(stack, &["tr"], &["table"]);
+    }
+    if !closing && ["tbody", "thead", "tfoot"].contains(&tag) {
+        pop_scope(stack, &["tbody", "thead", "tfoot"], &["table"]);
+    }
+    if !closing && ["option", "optgroup"].contains(&tag)
+        || closing && ["optgroup", "select"].contains(&tag)
+    {
+        pop_scope(stack, &["option"], &["optgroup", "select"]);
+    }
+    if !closing && tag == "optgroup" {
+        pop_scope(stack, &["optgroup"], &["select"]);
+    }
 }
 
 #[derive(Default)]
@@ -579,16 +801,16 @@ pub fn html_fragment(content: &str) -> String {
     let mut i = 0;
     let mut head = false;
     let mut hidden: Option<String> = None;
-    let mut suppressed: Vec<String> = Vec::new();
+    let mut stack = Vec::new();
     let mut select = SelectText::default();
     while i < content.len() {
         let Some(start) = content[i..].find('<').map(|offset| i + offset) else {
-            if !head && hidden.is_none() && suppressed.is_empty() {
+            if !head && hidden.is_none() && current_visibility(&stack).text_visible() {
                 select.append(&mut out, &content[i..]);
             }
             break;
         };
-        if !head && hidden.is_none() && suppressed.is_empty() {
+        if !head && hidden.is_none() && current_visibility(&stack).text_visible() {
             select.append(&mut out, &content[i..start]);
         }
         i = start;
@@ -627,7 +849,7 @@ pub fn html_fragment(content: &str) -> String {
             continue;
         }
         let Some(token) = fragment_tag(content, i) else {
-            if !head && suppressed.is_empty() {
+            if !head && current_visibility(&stack).text_visible() {
                 select.append(&mut out, "&lt;");
             }
             i += 1;
@@ -636,34 +858,6 @@ pub fn html_fragment(content: &str) -> String {
         let tag = token.name.as_str();
         let closing = token.closing;
         i = token.end;
-        // Option and optgroup end tags are optional in real select markup.
-        if suppressed.first().is_some_and(|root| {
-            root == "option"
-                && (!closing && ["option", "optgroup"].contains(&tag)
-                    || closing && ["select", "optgroup"].contains(&tag))
-                || root == "optgroup"
-                    && ["select", "optgroup"].contains(&tag)
-                    && (closing || tag == "optgroup")
-        }) {
-            suppressed.clear();
-        }
-        if !suppressed.is_empty() {
-            // Hidden containers are ordinary HTML: count nesting and recover
-            // unclosed descendants at the matching ancestor's end tag.
-            if !closing && RAW_TEXT.contains(&tag) {
-                if tag == "plaintext" {
-                    break;
-                }
-                hidden = Some(tag.into());
-            } else if closing {
-                if let Some(index) = suppressed.iter().rposition(|name| name == tag) {
-                    suppressed.truncate(index);
-                }
-            } else if !VOID.contains(&tag) {
-                suppressed.push(tag.into());
-            }
-            continue;
-        }
         if head
             && (closing
                 || [
@@ -684,8 +878,24 @@ pub fn html_fragment(content: &str) -> String {
         if select.start.is_some() && ["option", "optgroup"].contains(&tag) {
             select.option = false;
         }
+        implied_ends(&mut stack, tag, closing);
+        let mut state = current_visibility(&stack);
+        if closing {
+            if let Some(index) = stack.iter().rposition(|element| element.tag == tag) {
+                state = stack[index].state;
+                stack.truncate(index);
+            }
+        } else if !RAW_TEXT.contains(&tag) && tag != "head" {
+            state = state.element(&token.attrs);
+            if !VOID.contains(&tag) {
+                stack.push(OpenElement {
+                    tag: tag.into(),
+                    state,
+                });
+            }
+        }
         if tag == "head" && !closing {
-            head = true;
+            head = state.text_visible();
         } else if RAW_TEXT.contains(&tag) {
             if !closing {
                 if tag == "plaintext" {
@@ -693,9 +903,18 @@ pub fn html_fragment(content: &str) -> String {
                 }
                 hidden = Some(tag.into());
             }
-        } else if !closing && hidden_element(&token.attrs) {
-            if !VOID.contains(&tag) {
-                suppressed.push(tag.into());
+        } else if !(state.text_visible()
+            || tag == "img" && !closing && !state.hard && !state.visibility)
+        {
+            // Font size hides text, not replaced content such as an image.
+            // A visible select must still finalize its option projection.
+            if tag == "select"
+                && closing
+                && let Some(start) = select.start
+            {
+                out.truncate(start);
+                out.push_str(&select.text);
+                select = SelectText::default();
             }
         } else if tag == "select" {
             if closing {

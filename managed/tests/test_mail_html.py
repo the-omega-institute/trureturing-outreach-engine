@@ -349,6 +349,12 @@ class MailHTMLTests(unittest.TestCase):
                    '<span aria-hidden="true">Visible</span>After</div>')
         self.assertEqual(html_fragment(content), '<div>Before<span aria-hidden="true">Visible</span>After</div>')
 
+    def test_hidden_quote_html_scopes_and_css_followup_scenarios(self):
+        from scenarios.mail_html import hidden_followup_cases
+        for name, content, expected in hidden_followup_cases():
+            with self.subTest(name=name):
+                self.assertEqual(html_fragment(content), expected)
+
     def test_bound_recovery_survives_config_source_and_sanitizer_changes(self):
         boundary = Mock()
         self.graph.inbound_html = '<p style="color:red">Visible.</p><object>Hidden.</object>'

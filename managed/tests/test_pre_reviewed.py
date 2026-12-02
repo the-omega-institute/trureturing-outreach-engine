@@ -15,6 +15,7 @@ from fixture_config import test_config
 from fixture_config import use_example_config
 from managed import automation, mathesis, mathesis_delivery as delivery, pre_reviewed as p
 from managed.control import Ledger
+from managed.queue import GateError
 import test_publication as fixtures
 from mathesis_collection_fake import CollectionClient
 
@@ -110,6 +111,65 @@ class PreReviewedTests(unittest.TestCase):
                  if r['operation']['action'] == 'link-mathesis']
         self.assertEqual(len(links), 1)
         self.assertEqual(self.client.posts, 1)
+
+    def test_collected_noncanonical_files_queue_signed_version_and_finish(self):
+        for name, version, source_name in [('first', 3, 'source-v3.zip'),
+                                            ('second', 2, 'source-v2.zip'),
+                                            ('third', 3, 'example-note-v3.zip')]:
+            with self.subTest(source_name=source_name):
+                metadata = {**self.metadata, 'id': name, 'revision': version}
+                row = self.prepared(name, metadata=metadata)
+                tag = 'outreach-task-' + name
+                artifacts = []
+                handoff = json.loads(self.remote.files[tag, 'handoff.json'])
+                for artifact in row['data']['result']['artifacts']:
+                    old_name = artifact['name']
+                    new_name = {'note-pdf': 'note.pdf', 'source-archive': source_name}.get(artifact['role'])
+                    if new_name:
+                        artifacts.append(self.artifact(row, new_name, self.remote.files[tag, old_name],
+                                                       artifact['role']))
+                        handoff['files'][new_name] = handoff['files'].pop(old_name)
+                    elif old_name != 'handoff.json':
+                        artifacts.append(artifact)
+                artifacts.append(self.artifact(row, 'handoff.json', fixtures.p.notes.w.encode(handoff), 'handoff'))
+                row = fixtures.PublicationTests.review_artifacts(self, row, artifacts)
+                self.ledger.tasks.update(name, row['revision'], 'handoff-ready', row['data'])
+                self.run_publication()
+                row = self.row(name)
+                state = copy.deepcopy(row['data']['mathesis_delivery'])
+                envelope = state['envelope']
+                receipt = self.client.deliver_pre_reviewed(envelope['metadata'],
+                    self.root / name / 'note.pdf', self.root / name / 'prepared' / f'source-v{version}.zip')
+                state.update(phase='pending', receipt=receipt, last_error={
+                    'type': 'GateError',
+                    'reason': 'Select the canonical reviewed note revision for its public reading link'})
+                self.ledger.tasks.update(name, row['revision'], row['state'],
+                                         {**row['data'], 'mathesis_delivery': state})
+                posts = self.client.posts
+                self.run_delivery()
+                row = self.row(name)
+                state = row['data']['mathesis_delivery']
+                self.assertEqual(row['state'], 'verified')
+                self.assertEqual(state['phase'], 'delivered')
+                self.assertNotIn('last_error', state)
+                self.assertEqual(state['public_link']['phase'], 'queued')
+                self.assertEqual(state['public_link']['revision'], version)
+                request = json.loads(self.gh.releases['short-note-' + name][state['public_link']['request']])
+                self.assertEqual(request, {'schema_version': 'short-note-request.v1', 'id': name,
+                    'action': 'link-mathesis', 'revision': version, 'receipt': receipt})
+                self.assertEqual(self.client.posts, posts)
+
+    def test_public_link_rejects_missing_or_nonpositive_integer_version(self):
+        # Canonical names cannot substitute for an invalid signed version.
+        envelope = {'metadata': {'work_id': 'alpha'}, 'pdf': {'name': 'note-v1.pdf'},
+                    'source': {'name': 'source-v1.zip'}}
+        for fields in [{}, *({'version': v} for v in (None, 0, -1, True, False, 1.0, '3'))]:
+            with self.subTest(fields=fields):
+                invalid = {**envelope, 'metadata': {**envelope['metadata'], **fields}}
+                with patch.object(fixtures.p.notes, 'enqueue') as enqueue:
+                    with self.assertRaisesRegex(GateError, 'positive integer'):
+                        p.queue_public_link(invalid, {}, self.root, self.gh)
+                    enqueue.assert_not_called()
 
     def test_release_file_mutation_never_posts(self):
         self.prepared(); self.run_publication()

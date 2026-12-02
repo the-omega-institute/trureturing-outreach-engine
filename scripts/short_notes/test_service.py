@@ -1647,6 +1647,25 @@ class ServiceTests(unittest.TestCase):
             s.record_mathesis(self.catalog, 'alpha', stale, self.gh, revision=1, fetch=responses.__getitem__)
         self.assertEqual(self.state()['mathesis_publication']['mathesis_version'], 3)
 
+    def test_collection_link_cannot_record_hashes_from_another_staged_revision(self):
+        self.package(); self.catalog = catalog('alpha')
+        receipt, responses = self.collection(2)
+        files = self.gh.releases[w.tag_for('alpha')]
+        original = json.loads(files['note-v1.json'])
+        for kind, filename, message in [('source', 'source-v2.zip', 'staged note source'),
+                                        ('pdf', 'note-v2.pdf', 'staged note PDF')]:
+            with self.subTest(kind=kind):
+                package = copy.deepcopy(original)
+                package['metadata']['revision'] = 2
+                package['files'] = {name.replace('v1.', 'v2.'): digest
+                                    for name, digest in original['files'].items()}
+                package['files'][filename] = hashlib.sha256(b'another reviewed revision').hexdigest()
+                files['note-v2.json'] = w.encode(package)
+                with patch.object(s, 'public_mathesis', side_effect=AssertionError('hash check must precede public reads')):
+                    with self.assertRaisesRegex(ValueError, message):
+                        s.record_mathesis(self.catalog, 'alpha', receipt, self.gh, revision=2)
+                self.assertIsNone(self.state())
+
     def test_collected_reading_urls_require_matching_work_and_exact_version(self):
         self.package(); self.catalog = catalog('alpha')
         receipt, responses = self.collection()

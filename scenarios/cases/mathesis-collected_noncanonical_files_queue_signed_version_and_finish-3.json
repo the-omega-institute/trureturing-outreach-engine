@@ -1,0 +1,3228 @@
+{
+  "schema_version": 1,
+  "id": "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-3",
+  "source_test": "test_pre_reviewed.PreReviewedTests.test_collected_noncanonical_files_queue_signed_version_and_finish",
+  "stage": "mathesis",
+  "now": 1999999900.0,
+  "workflow": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "installation": {
+    "repositories": {
+      "data": "example/outreach"
+    },
+    "schema_version": 1,
+    "paused": true,
+    "max_active": 24,
+    "prompt_max_characters": 120000,
+    "kind_quota": "equal",
+    "followup_lane": true,
+    "holding_pool": {
+      "stall_hours": 48,
+      "lookback_days": 21,
+      "uncovered_hours": 12,
+      "max_entries": 500
+    },
+    "triage": {
+      "enabled": false,
+      "hour_utc": 1,
+      "max_items": 15
+    },
+    "sandbox_pool": {
+      "max_sandboxes": 4,
+      "agents_per_sandbox": 6,
+      "rotate_after_agents": 24,
+      "quota_blocked_max_agents_placed": 192,
+      "prioritize_correspondence_notes": true,
+      "groups": [
+        {
+          "name": "notes",
+          "kinds": [
+            "shortnote",
+            "mathesis",
+            "firstcontact"
+          ],
+          "max_sandboxes": 1
+        },
+        {
+          "name": "mail",
+          "kinds": [
+            "reply",
+            "research",
+            "submission",
+            "daily"
+          ],
+          "max_sandboxes": 1
+        }
+      ]
+    },
+    "pipeline": {
+      "enabled": false,
+      "max_new_tasks_per_tick": 4,
+      "backfill_result_ids": [],
+      "daily": false,
+      "auto_backfill": false,
+      "backfill_per_tick": 1,
+      "backfill_pending_limit": 16
+    },
+    "kinds": {
+      "firstcontact": false,
+      "reply": false,
+      "research": false,
+      "shortnote": false,
+      "daily": false,
+      "mathesis": false,
+      "submission": false
+    },
+    "automation": {
+      "enabled": false,
+      "automatic_mail": false,
+      "max_new_tasks_per_tick": 6,
+      "max_revisions": 3,
+      "shortnote_extra_uplift_rounds": 2,
+      "routine_academic_mail": "automatic after exact independent review and fresh mailbox checks",
+      "user_decision_mail": "ask, then preserve as user-owned draft for manual sending"
+    },
+    "agent_template": {
+      "profile": {
+        "model": "gpt-6.1-sol",
+        "reasoning_effort": "high",
+        "permissions": {
+          "services": [
+            "api-github-pat",
+            "oracle"
+          ]
+        }
+      }
+    },
+    "mailbox_adapter": "unconfigured",
+    "home_domains": [
+      "campus.example.invalid",
+      "alumni.example.invalid"
+    ],
+    "mailbox": {
+      "account": "owner@example.invalid",
+      "live_since": "2000-01-01T00:00:00Z",
+      "cross_conversation_guard": true,
+      "max_total_attachment_bytes": 26214400,
+      "service_attention_domains": [
+        "overleaf.com"
+      ],
+      "editorial_domains": [
+        "editorialmanager.com",
+        "manuscriptcentral.com",
+        "aps.org",
+        "msp.org",
+        "arxiv.org",
+        "springernature.com",
+        "iop.org",
+        "ams.org",
+        "elsevier.com",
+        "wiley.com"
+      ],
+      "team_addresses": [
+        "coauthor@example.invalid"
+      ],
+      "team_addresses_note": "Configured coauthors",
+      "acceptance_recipients": [
+        "contributor@example.invalid"
+      ]
+    },
+    "claude_loop": "local, started by the user later",
+    "publication_selection": "explicit per note; review alone never publishes",
+    "mathesis": {
+      "mode": "disabled",
+      "submission_credentials": "configured session",
+      "author_confirmation": "required by the existing Mathesis contract",
+      "base_url": "https://mathesis.example.invalid",
+      "completion": "verified durable receipt; downstream review and presentation are Mathesis responsibilities",
+      "legacy_migration_per_tick": 3,
+      "acceptance_submission": "00000000-0000-0000-0000-000000000000"
+    },
+    "github": {
+      "service": "api-github-pat",
+      "user_service_id": "00000000-0000-0000-0000-000000000000"
+    },
+    "identity": {
+      "team_authors": [
+        "Blaire Mercer",
+        "Avery Reed"
+      ],
+      "owner_labels": [
+        "owner",
+        "Avery Reed"
+      ],
+      "first_names": [
+        "Avery",
+        "Blaire"
+      ],
+      "firstcontact_signature": "Best regards,\nAvery and Blaire\nExample University; Example Research Group",
+      "firstcontact_opening_terms": [
+        "avery reed",
+        "blaire mercer",
+        "example university",
+        "example research group"
+      ],
+      "reply_affiliation_markers": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_patterns": [
+        "example university",
+        "example research group",
+        "omega institute"
+      ],
+      "affiliation_prefixes": [
+        "EU"
+      ],
+      "author_facts": {
+        "Avery Reed": {
+          "affiliation": "Example University",
+          "email": "owner@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country",
+          "google_scholar": "https://scholar.example.invalid/profile"
+        },
+        "Blaire Mercer": {
+          "affiliation": "Example Research Group",
+          "email": "coauthor@example.invalid",
+          "orcid": "0000-0000-0000-0000",
+          "country": "Example country"
+        },
+        "ai_statement": "Configured in the private data repository.",
+        "funding": "Configured in the private data repository.",
+        "competing_interests": "Configured in the private data repository.",
+        "originality": "Configured in the private data repository.",
+        "unknown_ask_once": "Configured in the private data repository.",
+        "defaults": "Configured in the private data repository.",
+        "who_are_you_answer": "Configured in the private data repository.",
+        "affiliation_note": "Configured in the private data repository.",
+        "coauthor_background_answer": "Configured in the private data repository."
+      },
+      "direct_display_decision_ref": "example-direct-display",
+      "shortnote_creators": [
+        {
+          "name": "Blaire Mercer",
+          "affiliation": "Example Research Group"
+        },
+        {
+          "name": "Avery Reed",
+          "affiliation": "Example University"
+        }
+      ],
+      "submission_scope": "independent-team"
+    },
+    "credentials": {
+      "nyx_base_url": "https://auth.example.invalid",
+      "nyx_legacy_issuer": "https://legacy-auth.example.invalid",
+      "nyx_owner": "example-owner",
+      "graph_tenant": "example-tenant",
+      "graph_client": "example-client"
+    },
+    "cma": {
+      "token_base_url": "https://worker.example.invalid",
+      "proxy_base_url": "https://auth.example.invalid/api/v1/proxy/s/cma"
+    },
+    "independent_review": {
+      "enabled": false,
+      "max_active": 2,
+      "github": {
+        "service": "github-review-read",
+        "user_service_id": "dedicated-read-only-input-connection",
+        "read_only": true
+      },
+      "profile": {
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high"
+      },
+      "register_author_contacts": true,
+      "max_active_per_group": 1
+    }
+  },
+  "config": {
+    "paused": false,
+    "kinds": {
+      "mathesis": true,
+      "shortnote": true
+    },
+    "mathesis": {
+      "mode": "deliver"
+    }
+  },
+  "initial_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "818ec58ea617d5d26a3d0384bca69af08938bc2cd77506e2a0b0fff9e5c93488",
+          "payload": {
+            "binding": {
+              "result_hash": "c06f66627a6b2026749cb625d8c6918df462891adb58f7aff0c35853d01ce7e0",
+              "task_id": "first",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "4173674039c04329cd9a346da9631160e8ef75a255c5c4d2cc6f30be0585bbde",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "d165dd4d9f5a599e767364b9892ed5867221c05d7ec3430cd0da686c36a85c26",
+          "payload": {
+            "binding": {
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+              "task_id": "first",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "108302bbf5df6caadcc6b048a55d811af68f81889859bb95bcf2118f2eeb6e13",
+          "payload": {
+            "binding": {
+              "result_hash": "784cfc9d449e6f476a4a69c0228dbf5d9d402edc6b710a16baa8c837d3aebe1b",
+              "task_id": "second",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "355eb435ae4a3dddea161c36578a2ee6f86e1cec35596643c22d991dff8d5900",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "72480e59e3342682d3866b6c529faa008b8977b9e8664e874b032eafccf99afd",
+          "payload": {
+            "binding": {
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+              "task_id": "second",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "e4d2481d3f5d267dc7a20806d462fbf2dd7652951e682c4a80e0cd0a9462f3d2",
+          "payload": {
+            "binding": {
+              "result_hash": "913c8574493252dcc0f11ea0fecc72c6b962e8ce8d6141ab88fda577625c93f3",
+              "task_id": "third",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "75a63d4ab600862a23a0c7440a3a84822e36063b39f317d8f70743bb64ce8dcc",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "990a223a29a3fa4fdd3f99b33089387e46dc90b819d9a725202573af6a78c10c",
+          "payload": {
+            "binding": {
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+              "task_id": "third",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": [
+        {
+          "key": "publication-selection:50d33538f0d25a9e40e38426c6e3e27d9d17e0578416151ebe23d272d31fe9e8",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "source-v3.zip"
+            },
+            "package_id": "8a37d1befbf066f8275be5f2850fa0cf5bc8293d08d52ecb64775e280fffb0eb"
+          }
+        },
+        {
+          "key": "mathesis-collection:14269b8f6bc4b6534140553fdc69c50300a90d346ef366109c144778736c848f",
+          "payload": {
+            "receipt": {
+              "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+              "public_path": "/papers/first?version=3",
+              "schema": "mathesis.pre-reviewed-receipt.v1",
+              "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+              "status": "collected",
+              "version": 3,
+              "work_id": "first"
+            },
+            "request_hash": "512794046811fd23f7f5b73441b5317d77652db8bcf5209a57a8f77ddb4e929f",
+            "task_id": "first"
+          }
+        },
+        {
+          "key": "publication-selection:d600291de61dbf85c87731e3397dd375cff5729ad2ddabd4bb941540ef8fc067",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "source-v2.zip"
+            },
+            "package_id": "82b60a3f865403640158f1b73b105f6a6055c6e31f7ed190abf0f0b0cc758461"
+          }
+        },
+        {
+          "key": "mathesis-collection:ba41c8fcdcd7c08b11f72995e56ee2e2d6596d32f9128493c03a318227e474fd",
+          "payload": {
+            "receipt": {
+              "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+              "public_path": "/papers/second?version=2",
+              "schema": "mathesis.pre-reviewed-receipt.v1",
+              "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+              "status": "collected",
+              "version": 2,
+              "work_id": "second"
+            },
+            "request_hash": "075f6ad0d74631f1bbe9a571fc1ec0e59ef92fe394a898a3b02d96cc0056a51a",
+            "task_id": "second"
+          }
+        },
+        {
+          "key": "publication-selection:4ff41c6cdbebf8cc4dd3aaf92d9e093e507784664946047e2c19662b066c5ea6",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "example-note-v3.zip"
+            },
+            "package_id": "a87f236129adcbe3729c03bc1b6dc16168411d9d27c566be5b30c4bdb72392b8"
+          }
+        }
+      ]
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 40
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "seq": 1,
+          "id": "first",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 2,
+          "id": "first",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 3,
+          "id": "first",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "818ec58ea617d5d26a3d0384bca69af08938bc2cd77506e2a0b0fff9e5c93488"
+          }
+        },
+        {
+          "seq": 4,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 5,
+          "id": "first",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 6,
+          "id": "first",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "d165dd4d9f5a599e767364b9892ed5867221c05d7ec3430cd0da686c36a85c26"
+          }
+        },
+        {
+          "seq": 7,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 8,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 9,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 10,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 10,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 11,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 11,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 12,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 12,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 13,
+          "id": "first",
+          "state": "handoff-ready",
+          "revision": 13,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 14,
+          "id": "first",
+          "state": "verified",
+          "revision": 14,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 15,
+          "id": "second",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 16,
+          "id": "second",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 17,
+          "id": "second",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "108302bbf5df6caadcc6b048a55d811af68f81889859bb95bcf2118f2eeb6e13"
+          }
+        },
+        {
+          "seq": 18,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 19,
+          "id": "second",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 20,
+          "id": "second",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "72480e59e3342682d3866b6c529faa008b8977b9e8664e874b032eafccf99afd"
+          }
+        },
+        {
+          "seq": 21,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 22,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 23,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 24,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 10,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 25,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 11,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 26,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 12,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 27,
+          "id": "second",
+          "state": "handoff-ready",
+          "revision": 13,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 28,
+          "id": "second",
+          "state": "verified",
+          "revision": 14,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 29,
+          "id": "third",
+          "state": "queued",
+          "revision": 1,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 30,
+          "id": "third",
+          "state": "awaiting-review",
+          "revision": 2,
+          "at": 1999999900.0,
+          "data": {}
+        },
+        {
+          "seq": 31,
+          "id": "third",
+          "state": "approved",
+          "revision": 3,
+          "at": 1999999900.0,
+          "data": {
+            "review": "e4d2481d3f5d267dc7a20806d462fbf2dd7652951e682c4a80e0cd0a9462f3d2"
+          }
+        },
+        {
+          "seq": 32,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 4,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 33,
+          "id": "third",
+          "state": "awaiting-review",
+          "revision": 5,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 34,
+          "id": "third",
+          "state": "approved",
+          "revision": 6,
+          "at": 1999999900.0,
+          "data": {
+            "review": "990a223a29a3fa4fdd3f99b33089387e46dc90b819d9a725202573af6a78c10c"
+          }
+        },
+        {
+          "seq": 35,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 7,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 36,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 8,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 37,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 9,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 38,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 10,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 39,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 11,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        },
+        {
+          "seq": 40,
+          "id": "third",
+          "state": "handoff-ready",
+          "revision": 12,
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "first",
+          "request": {
+            "id": "first",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "95ee58a9ebc235aea56974929623624c9eeb5683ce3ceb472464978fd3869c77",
+          "owner": "scholar-a",
+          "kind": "mathesis",
+          "state": "verified",
+          "revision": 14,
+          "data": {
+            "mathesis_delivery": {
+              "collected_paper": {
+                "abstract": "The precise result.",
+                "authors": [
+                  {
+                    "name": "Avery Reed"
+                  },
+                  {
+                    "name": "Blaire Mercer"
+                  }
+                ],
+                "id": "first",
+                "license": "CC-BY-4.0",
+                "pdf": {
+                  "url": "/api/v1/collected-papers/first/files/pdf?version=3"
+                },
+                "previous_version": null,
+                "revision": "3",
+                "source": {
+                  "url": "/api/v1/collected-papers/first/files/source?version=3"
+                },
+                "title": "Proof of the conjecture"
+              },
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-first",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                        "task_id": "first",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                          "task_id": "first",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "first"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 3,
+                  "work_id": "first"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-first",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "f335f5be86fca4bf1f0a27c2016201a4dfc505fc0053abf60e665928b4380555",
+                "source": {
+                  "bytes": 173,
+                  "name": "source-v3.zip",
+                  "release_tag": "outreach-task-first",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "first",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "phase": "delivered",
+              "public_link": {
+                "phase": "queued",
+                "request": "request-dd7b912546da0c0621ae6889.json",
+                "revision": 3
+              },
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/first?version=3",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 3,
+                "work_id": "first"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-first",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "task_id": "first",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "first",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-173a71c8109b882473c297bd.json",
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+              "revision": 3
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-first",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v3.zip",
+                  "release_tag": "outreach-task-first",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-first",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 787,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-first",
+                  "role": "handoff",
+                  "sha256": "fd1e4340ff0cd582e7e4bd98e20169b41978e6895eafe2be1cf7e8c0abb0abc6"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "first"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "task_id": "first",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "second",
+          "request": {
+            "id": "second",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "a7f979f0f49706c10dbaf7e4cbf2d301486d76e8cb0e9b4b37d5dded0f03edaa",
+          "owner": "scholar-a",
+          "kind": "mathesis",
+          "state": "verified",
+          "revision": 14,
+          "data": {
+            "mathesis_delivery": {
+              "collected_paper": {
+                "abstract": "The precise result.",
+                "authors": [
+                  {
+                    "name": "Avery Reed"
+                  },
+                  {
+                    "name": "Blaire Mercer"
+                  }
+                ],
+                "id": "second",
+                "license": "CC-BY-4.0",
+                "pdf": {
+                  "url": "/api/v1/collected-papers/second/files/pdf?version=2"
+                },
+                "previous_version": null,
+                "revision": "2",
+                "source": {
+                  "url": "/api/v1/collected-papers/second/files/source?version=2"
+                },
+                "title": "Proof of the conjecture"
+              },
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-second",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                        "task_id": "second",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                          "task_id": "second",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "second"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 2,
+                  "work_id": "second"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-second",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "ae64503924afb1cbb3d0034ad0cfaa0dc0cbf85b6dd7918e6f363ce6c2d6de51",
+                "source": {
+                  "bytes": 173,
+                  "name": "source-v2.zip",
+                  "release_tag": "outreach-task-second",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "second",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "phase": "delivered",
+              "public_link": {
+                "phase": "queued",
+                "request": "request-9270c7d349806d507b9da0e0.json",
+                "revision": 2
+              },
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/second?version=2",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 2,
+                "work_id": "second"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-second",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "task_id": "second",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "second",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-7c4fcf06878d2e1c9abd904c.json",
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+              "revision": 2
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-second",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v2.zip",
+                  "release_tag": "outreach-task-second",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-second",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 788,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-second",
+                  "role": "handoff",
+                  "sha256": "b163c3e422cd9778886906b0dad35b8de41303dd4f7b34835dbca27c7404ba2c"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "second"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "task_id": "second",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        },
+        {
+          "id": "third",
+          "request": {
+            "id": "third",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b623cfb65e3bac9966801b3e5321769c6656a02355f10690b1c51db4c846228b",
+          "owner": "scholar-a",
+          "kind": "mathesis",
+          "state": "handoff-ready",
+          "revision": 12,
+          "data": {
+            "mathesis_delivery": {
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-third",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                        "task_id": "third",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                          "task_id": "third",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "third"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 3,
+                  "work_id": "third"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-third",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "b901c0d7de095c9c76efc0bbde9f26b5eaa4a1b31493f7f1b5f14cfc6034fada",
+                "source": {
+                  "bytes": 173,
+                  "name": "example-note-v3.zip",
+                  "release_tag": "outreach-task-third",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "third",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "last_error": {
+                "reason": "Select the canonical reviewed note revision for its public reading link",
+                "type": "GateError"
+              },
+              "phase": "pending",
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/third?version=3",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 3,
+                "work_id": "third"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-third",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "task_id": "third",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "third",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-ee43a13b3a15e1c8976197b6.json",
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+              "revision": 3
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-third",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "example-note-v3.zip",
+                  "release_tag": "outreach-task-third",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-third",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 793,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-third",
+                  "role": "handoff",
+                  "sha256": "8624ed2c4be13bf2d767ef3483d4e6c1e2ec75c29f8deca429c1d3a60bc66548"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "third"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "task_id": "third",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+              "verdict": "PASS"
+            }
+          },
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "initial_files": {
+    "tables/contacts.json": "eyJjb250YWN0cyI6W119",
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/positive.json": "eyJlbnRyaWVzIjpbXX0=",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFt7ImlkIjogImZpcnN0IiwgInByb2JsZW1faWRzIjogWyJwcm9ibGVtLWFscGhhIl0sICJwYXVzZWQiOiBmYWxzZX0sIHsiaWQiOiAic2Vjb25kIiwgInByb2JsZW1faWRzIjogWyJwcm9ibGVtLWFscGhhIl0sICJwYXVzZWQiOiBmYWxzZX0sIHsiaWQiOiAidGhpcmQiLCAicHJvYmxlbV9pZHMiOiBbInByb2JsZW0tYWxwaGEiXSwgInBhdXNlZCI6IGZhbHNlfV19",
+    "tables/refusals.json": "eyJyZWZ1c2FscyI6W119",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "adapter_attributes": {
+    "releases": {
+      "repo": "fixture/repo",
+      "tag": "outreach-control"
+    }
+  },
+  "options": {
+    "previous": []
+  },
+  "admissions": [],
+  "script": [
+    {
+      "adapter": "mathesis",
+      "method": "verify_owner",
+      "args": [],
+      "kwargs": {},
+      "result": "verified-owner"
+    },
+    {
+      "adapter": "ledger",
+      "method": "save",
+      "args": [],
+      "kwargs": {
+        "force": true
+      },
+      "result": true,
+      "saved_snapshot": {
+        "generation": 15,
+        "digest": "369cd4ecef5f9213a270e66dddc2659ac39cbf9c4a24fc8f4fc87dcf4905b6f0"
+      }
+    },
+    {
+      "adapter": "mathesis",
+      "method": "collected",
+      "args": [
+        "third",
+        3
+      ],
+      "kwargs": {},
+      "result": {
+        "id": "third",
+        "revision": "3",
+        "previous_version": null,
+        "abstract": "The precise result.",
+        "authors": [
+          {
+            "name": "Avery Reed"
+          },
+          {
+            "name": "Blaire Mercer"
+          }
+        ],
+        "license": "CC-BY-4.0",
+        "title": "Proof of the conjecture",
+        "pdf": {
+          "url": "/api/v1/collected-papers/third/files/pdf?version=3"
+        },
+        "source": {
+          "url": "/api/v1/collected-papers/third/files/source?version=3"
+        }
+      }
+    },
+    {
+      "adapter": "mathesis",
+      "method": "collected_file",
+      "args": [
+        "third",
+        3,
+        "pdf"
+      ],
+      "kwargs": {},
+      "result": {
+        "$bytes": "JVBERi0xLjQKU3ludGhldGljIGNoZWNrZWQgbm90ZQ=="
+      }
+    },
+    {
+      "adapter": "mathesis",
+      "method": "collected_file",
+      "args": [
+        "third",
+        3,
+        "source"
+      ],
+      "kwargs": {},
+      "result": {
+        "$bytes": "UEsDBBQAAAAAAAAAIQDnKJGaOwAAADsAAAAIAAAAbm90ZS50ZXhcZG9jdW1lbnRjbGFzc3thcnRpY2xlfVxiZWdpbntkb2N1bWVudH1Qcm9vZi5cZW5ke2RvY3VtZW50fVBLAQIUAxQAAAAAAAAAIQDnKJGaOwAAADsAAAAIAAAAAAAAAAAAAACAAQAAAABub3RlLnRleFBLBQYAAAAAAQABADYAAABhAAAAAAA="
+      }
+    },
+    {
+      "adapter": "publication",
+      "method": "release",
+      "args": [
+        "short-note-third"
+      ],
+      "kwargs": {},
+      "result": {
+        "assets": [
+          {
+            "name": "note-v3.pdf"
+          },
+          {
+            "name": "source-v3.zip"
+          },
+          {
+            "name": "note-v3.json"
+          },
+          {
+            "name": "request-ee43a13b3a15e1c8976197b6.json"
+          }
+        ],
+        "body": "Versioned short-note artifacts and publication receipts."
+      }
+    },
+    {
+      "adapter": "publication",
+      "method": "download",
+      "args": [
+        "short-note-third",
+        "note-v3.json",
+        {
+          "$directory": true
+        }
+      ],
+      "kwargs": {},
+      "result": {
+        "$file": "note-v3.json",
+        "base64": "ewogICJmaWxlcyI6IHsKICAgICJub3RlLXYzLnBkZiI6ICJiYWViOTNlMjUyNGIzM2I0YjY3MzU3NDQ0MjY4NGQxMTE2Mzc5ZDBmNTI1YzIxZjI3NjY2NWYwYjZiZWE4MDVlIiwKICAgICJzb3VyY2UtdjMuemlwIjogIjBmY2Q2OTFhYWE5NWNjYzFhMDQ5MTYyMzY4MzExZDk4ZjNjNjZlNWRmNzk2MmE5ZTcwZTMyNjgzMTM0ZWQ1OGUiCiAgfSwKICAibWV0YWRhdGEiOiB7CiAgICAiYWJzdHJhY3QiOiAiVGhlIHByZWNpc2UgcmVzdWx0LiIsCiAgICAiY3JlYXRvcnMiOiBbCiAgICAgIHsKICAgICAgICAibmFtZSI6ICJBdmVyeSBSZWVkIgogICAgICB9LAogICAgICB7CiAgICAgICAgIm5hbWUiOiAiQmxhaXJlIE1lcmNlciIKICAgICAgfQogICAgXSwKICAgICJldmlkZW5jZV91cmwiOiAiaHR0cHM6Ly9zYW1wbGUuZXhhbXBsZS5pbnZhbGlkL2NvbW1pdC9wcm9vZi5sZWFuIiwKICAgICJpZCI6ICJ0aGlyZCIsCiAgICAibGljZW5zZSI6ICJjYy1ieS00LjAiLAogICAgInByb2JsZW1faWRzIjogWwogICAgICAicHJvYmxlbS1hbHBoYSIKICAgIF0sCiAgICAicmV2aXNpb24iOiAzLAogICAgInN1bW1hcnkiOiAiVGhlIG9yaWdpbmFsIGNvbmplY3R1cmUgaXMgcHJvdmVkLiIsCiAgICAidGl0bGUiOiAiUHJvb2Ygb2YgdGhlIGNvbmplY3R1cmUiLAogICAgInRvcGljIjogIk9yaWdpbmFsIGNvbmplY3R1cmUiCiAgfSwKICAic2NoZW1hX3ZlcnNpb24iOiAic2hvcnQtbm90ZS52MSIKfQo="
+      }
+    },
+    {
+      "adapter": "publication",
+      "method": "upload",
+      "args": [
+        "short-note-third",
+        {
+          "$file": "request-de90b6fa8a9ab4885f6d4902.json",
+          "base64": "ewogICJhY3Rpb24iOiAibGluay1tYXRoZXNpcyIsCiAgImlkIjogInRoaXJkIiwKICAicmVjZWlwdCI6IHsKICAgICJwZGZfc2hhMjU2IjogImJhZWI5M2UyNTI0YjMzYjRiNjczNTc0NDQyNjg0ZDExMTYzNzlkMGY1MjVjMjFmMjc2NjY1ZjBiNmJlYTgwNWUiLAogICAgInB1YmxpY19wYXRoIjogIi9wYXBlcnMvdGhpcmQ/dmVyc2lvbj0zIiwKICAgICJzY2hlbWEiOiAibWF0aGVzaXMucHJlLXJldmlld2VkLXJlY2VpcHQudjEiLAogICAgInNvdXJjZV9zaGEyNTYiOiAiMGZjZDY5MWFhYTk1Y2NjMWEwNDkxNjIzNjgzMTFkOThmM2M2NmU1ZGY3OTYyYTllNzBlMzI2ODMxMzRlZDU4ZSIsCiAgICAic3RhdHVzIjogImNvbGxlY3RlZCIsCiAgICAidmVyc2lvbiI6IDMsCiAgICAid29ya19pZCI6ICJ0aGlyZCIKICB9LAogICJyZXZpc2lvbiI6IDMsCiAgInNjaGVtYV92ZXJzaW9uIjogInNob3J0LW5vdGUtcmVxdWVzdC52MSIKfQo="
+        }
+      ],
+      "kwargs": {},
+      "result": null
+    },
+    {
+      "adapter": "publication",
+      "method": "download",
+      "args": [
+        "short-note-third",
+        "request-de90b6fa8a9ab4885f6d4902.json",
+        {
+          "$directory": true
+        }
+      ],
+      "kwargs": {},
+      "result": {
+        "$file": "request-de90b6fa8a9ab4885f6d4902.json",
+        "base64": "ewogICJhY3Rpb24iOiAibGluay1tYXRoZXNpcyIsCiAgImlkIjogInRoaXJkIiwKICAicmVjZWlwdCI6IHsKICAgICJwZGZfc2hhMjU2IjogImJhZWI5M2UyNTI0YjMzYjRiNjczNTc0NDQyNjg0ZDExMTYzNzlkMGY1MjVjMjFmMjc2NjY1ZjBiNmJlYTgwNWUiLAogICAgInB1YmxpY19wYXRoIjogIi9wYXBlcnMvdGhpcmQ/dmVyc2lvbj0zIiwKICAgICJzY2hlbWEiOiAibWF0aGVzaXMucHJlLXJldmlld2VkLXJlY2VpcHQudjEiLAogICAgInNvdXJjZV9zaGEyNTYiOiAiMGZjZDY5MWFhYTk1Y2NjMWEwNDkxNjIzNjgzMTFkOThmM2M2NmU1ZGY3OTYyYTllNzBlMzI2ODMxMzRlZDU4ZSIsCiAgICAic3RhdHVzIjogImNvbGxlY3RlZCIsCiAgICAidmVyc2lvbiI6IDMsCiAgICAid29ya19pZCI6ICJ0aGlyZCIKICB9LAogICJyZXZpc2lvbiI6IDMsCiAgInNjaGVtYV92ZXJzaW9uIjogInNob3J0LW5vdGUtcmVxdWVzdC52MSIKfQo="
+      }
+    },
+    {
+      "adapter": "ledger",
+      "method": "save",
+      "args": [],
+      "kwargs": {},
+      "result": false,
+      "saved_snapshot": {
+        "generation": 15,
+        "digest": "369cd4ecef5f9213a270e66dddc2659ac39cbf9c4a24fc8f4fc87dcf4905b6f0"
+      }
+    }
+  ],
+  "expected_final_rows": {
+    "control_events": {
+      "columns": [
+        "id",
+        "payload"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "id": "108302bbf5df6caadcc6b048a55d811af68f81889859bb95bcf2118f2eeb6e13",
+          "payload": {
+            "binding": {
+              "result_hash": "784cfc9d449e6f476a4a69c0228dbf5d9d402edc6b710a16baa8c837d3aebe1b",
+              "task_id": "second",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "355eb435ae4a3dddea161c36578a2ee6f86e1cec35596643c22d991dff8d5900",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "72480e59e3342682d3866b6c529faa008b8977b9e8664e874b032eafccf99afd",
+          "payload": {
+            "binding": {
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+              "task_id": "second",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "818ec58ea617d5d26a3d0384bca69af08938bc2cd77506e2a0b0fff9e5c93488",
+          "payload": {
+            "binding": {
+              "result_hash": "c06f66627a6b2026749cb625d8c6918df462891adb58f7aff0c35853d01ce7e0",
+              "task_id": "first",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "4173674039c04329cd9a346da9631160e8ef75a255c5c4d2cc6f30be0585bbde",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "990a223a29a3fa4fdd3f99b33089387e46dc90b819d9a725202573af6a78c10c",
+          "payload": {
+            "binding": {
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+              "task_id": "third",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "d165dd4d9f5a599e767364b9892ed5867221c05d7ec3430cd0da686c36a85c26",
+          "payload": {
+            "binding": {
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+              "task_id": "first",
+              "task_revision": 5,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Review the changed synthetic artifacts",
+            "reviewer": "local-claude-loop",
+            "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+            "verdict": "PASS"
+          }
+        },
+        {
+          "id": "e4d2481d3f5d267dc7a20806d462fbf2dd7652951e682c4a80e0cd0a9462f3d2",
+          "payload": {
+            "binding": {
+              "result_hash": "913c8574493252dcc0f11ea0fecc72c6b962e8ce8d6141ab88fda577625c93f3",
+              "task_id": "third",
+              "task_revision": 2,
+              "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "evidence_ref": "test:review",
+            "reason": "Independent exact review",
+            "reviewer": "local-claude-loop",
+            "signature": "75a63d4ab600862a23a0c7440a3a84822e36063b39f317d8f70743bb64ce8dcc",
+            "verdict": "PASS"
+          }
+        }
+      ]
+    },
+    "input_asset_receipts": {
+      "columns": [
+        "identity",
+        "generation"
+      ],
+      "primary_key": [
+        "identity"
+      ],
+      "rows": []
+    },
+    "pipeline_sources": {
+      "columns": [
+        "result_id",
+        "identity",
+        "payload",
+        "baseline",
+        "task_id"
+      ],
+      "primary_key": [
+        "result_id"
+      ],
+      "rows": []
+    },
+    "pipeline_state": {
+      "columns": [
+        "key",
+        "payload"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "rows": [
+        {
+          "key": "mathesis-collection:14269b8f6bc4b6534140553fdc69c50300a90d346ef366109c144778736c848f",
+          "payload": {
+            "receipt": {
+              "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+              "public_path": "/papers/first?version=3",
+              "schema": "mathesis.pre-reviewed-receipt.v1",
+              "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+              "status": "collected",
+              "version": 3,
+              "work_id": "first"
+            },
+            "request_hash": "512794046811fd23f7f5b73441b5317d77652db8bcf5209a57a8f77ddb4e929f",
+            "task_id": "first"
+          }
+        },
+        {
+          "key": "mathesis-collection:b0fb360e3742f17a77ddbf8d5c0d57b2323ac3e269c10d9d2a3fb473476da961",
+          "payload": {
+            "receipt": {
+              "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+              "public_path": "/papers/third?version=3",
+              "schema": "mathesis.pre-reviewed-receipt.v1",
+              "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+              "status": "collected",
+              "version": 3,
+              "work_id": "third"
+            },
+            "request_hash": "ef6f2ea4a9e378fe1264c8b25d3076e715e8533c5faf5dcabe14f63e09ce90df",
+            "task_id": "third"
+          }
+        },
+        {
+          "key": "mathesis-collection:ba41c8fcdcd7c08b11f72995e56ee2e2d6596d32f9128493c03a318227e474fd",
+          "payload": {
+            "receipt": {
+              "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+              "public_path": "/papers/second?version=2",
+              "schema": "mathesis.pre-reviewed-receipt.v1",
+              "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+              "status": "collected",
+              "version": 2,
+              "work_id": "second"
+            },
+            "request_hash": "075f6ad0d74631f1bbe9a571fc1ec0e59ef92fe394a898a3b02d96cc0056a51a",
+            "task_id": "second"
+          }
+        },
+        {
+          "key": "publication-selection:4ff41c6cdbebf8cc4dd3aaf92d9e093e507784664946047e2c19662b066c5ea6",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "example-note-v3.zip"
+            },
+            "package_id": "a87f236129adcbe3729c03bc1b6dc16168411d9d27c566be5b30c4bdb72392b8"
+          }
+        },
+        {
+          "key": "publication-selection:50d33538f0d25a9e40e38426c6e3e27d9d17e0578416151ebe23d272d31fe9e8",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "source-v3.zip"
+            },
+            "package_id": "8a37d1befbf066f8275be5f2850fa0cf5bc8293d08d52ecb64775e280fffb0eb"
+          }
+        },
+        {
+          "key": "publication-selection:d600291de61dbf85c87731e3397dd375cff5729ad2ddabd4bb941540ef8fc067",
+          "payload": {
+            "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+            "decisions": {
+              "ai_disclosure": {
+                "level": "assisted",
+                "statement": "In preparing this manuscript, the authors used AI tools (ChatGPT Pro, Codex and Claude) for literature search, computation, checking and formal verification in Lean. All proofs can be checked by hand, and the computations can be reproduced from the accompanying verification package. The authors take full responsibility for the content."
+              },
+              "decision_ref": "test:standing-decision",
+              "make_public_after_acceptance": true,
+              "processing_consent": "test:consent",
+              "purpose": "publication",
+              "source_file": "source-v2.zip"
+            },
+            "package_id": "82b60a3f865403640158f1b73b105f6a6055c6e31f7ed190abf0f0b0cc758461"
+          }
+        }
+      ]
+    },
+    "sqlite_sequence": {
+      "columns": [
+        "name",
+        "seq"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "task_events",
+          "seq": 42
+        }
+      ]
+    },
+    "task_events": {
+      "columns": [
+        "seq",
+        "id",
+        "state",
+        "revision",
+        "at",
+        "data"
+      ],
+      "primary_key": [
+        "seq"
+      ],
+      "rows": [
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "first",
+          "revision": 1,
+          "seq": 1,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "first",
+          "revision": 2,
+          "seq": 2,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "818ec58ea617d5d26a3d0384bca69af08938bc2cd77506e2a0b0fff9e5c93488"
+          },
+          "id": "first",
+          "revision": 3,
+          "seq": 3,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 4,
+          "seq": 4,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 5,
+          "seq": 5,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "d165dd4d9f5a599e767364b9892ed5867221c05d7ec3430cd0da686c36a85c26"
+          },
+          "id": "first",
+          "revision": 6,
+          "seq": 6,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 7,
+          "seq": 7,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 8,
+          "seq": 8,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 9,
+          "seq": 9,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 10,
+          "seq": 10,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 11,
+          "seq": 11,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 12,
+          "seq": 12,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 13,
+          "seq": 13,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "first",
+          "revision": 14,
+          "seq": 14,
+          "state": "verified"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "second",
+          "revision": 1,
+          "seq": 15,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "second",
+          "revision": 2,
+          "seq": 16,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "108302bbf5df6caadcc6b048a55d811af68f81889859bb95bcf2118f2eeb6e13"
+          },
+          "id": "second",
+          "revision": 3,
+          "seq": 17,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 4,
+          "seq": 18,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 5,
+          "seq": 19,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "72480e59e3342682d3866b6c529faa008b8977b9e8664e874b032eafccf99afd"
+          },
+          "id": "second",
+          "revision": 6,
+          "seq": 20,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 7,
+          "seq": 21,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 8,
+          "seq": 22,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 9,
+          "seq": 23,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 10,
+          "seq": 24,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 11,
+          "seq": 25,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 12,
+          "seq": 26,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 13,
+          "seq": 27,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "second",
+          "revision": 14,
+          "seq": 28,
+          "state": "verified"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "third",
+          "revision": 1,
+          "seq": 29,
+          "state": "queued"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {},
+          "id": "third",
+          "revision": 2,
+          "seq": 30,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "e4d2481d3f5d267dc7a20806d462fbf2dd7652951e682c4a80e0cd0a9462f3d2"
+          },
+          "id": "third",
+          "revision": 3,
+          "seq": 31,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 4,
+          "seq": 32,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 5,
+          "seq": 33,
+          "state": "awaiting-review"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "review": "990a223a29a3fa4fdd3f99b33089387e46dc90b819d9a725202573af6a78c10c"
+          },
+          "id": "third",
+          "revision": 6,
+          "seq": 34,
+          "state": "approved"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 7,
+          "seq": 35,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 8,
+          "seq": 36,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 9,
+          "seq": 37,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 10,
+          "seq": 38,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 11,
+          "seq": 39,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 12,
+          "seq": 40,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 13,
+          "seq": 41,
+          "state": "handoff-ready"
+        },
+        {
+          "at": 1999999900.0,
+          "data": {
+            "verdict": "PASS"
+          },
+          "id": "third",
+          "revision": 14,
+          "seq": 42,
+          "state": "verified"
+        }
+      ]
+    },
+    "task_migrations": {
+      "columns": [
+        "name",
+        "phase"
+      ],
+      "primary_key": [
+        "name"
+      ],
+      "rows": [
+        {
+          "name": "compact-task-events-v1",
+          "phase": "done"
+        }
+      ]
+    },
+    "tasks": {
+      "columns": [
+        "id",
+        "request",
+        "request_hash",
+        "owner",
+        "kind",
+        "state",
+        "revision",
+        "data",
+        "updated"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "rows": [
+        {
+          "data": {
+            "mathesis_delivery": {
+              "collected_paper": {
+                "abstract": "The precise result.",
+                "authors": [
+                  {
+                    "name": "Avery Reed"
+                  },
+                  {
+                    "name": "Blaire Mercer"
+                  }
+                ],
+                "id": "first",
+                "license": "CC-BY-4.0",
+                "pdf": {
+                  "url": "/api/v1/collected-papers/first/files/pdf?version=3"
+                },
+                "previous_version": null,
+                "revision": "3",
+                "source": {
+                  "url": "/api/v1/collected-papers/first/files/source?version=3"
+                },
+                "title": "Proof of the conjecture"
+              },
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-first",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                        "task_id": "first",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                          "task_id": "first",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "first"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 3,
+                  "work_id": "first"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-first",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "f335f5be86fca4bf1f0a27c2016201a4dfc505fc0053abf60e665928b4380555",
+                "source": {
+                  "bytes": 173,
+                  "name": "source-v3.zip",
+                  "release_tag": "outreach-task-first",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "first",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "phase": "delivered",
+              "public_link": {
+                "phase": "queued",
+                "request": "request-dd7b912546da0c0621ae6889.json",
+                "revision": 3
+              },
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/first?version=3",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 3,
+                "work_id": "first"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-first",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "task_id": "first",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "first",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-173a71c8109b882473c297bd.json",
+              "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+              "revision": 3
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-first",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v3.zip",
+                  "release_tag": "outreach-task-first",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-first",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 787,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-first",
+                  "role": "handoff",
+                  "sha256": "fd1e4340ff0cd582e7e4bd98e20169b41978e6895eafe2be1cf7e8c0abb0abc6"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "first"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "67c7bf3ccb71df91e53ebe0a45e4d97b3e0d7b8b06351c5d962ce930cf4da367",
+                "task_id": "first",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "22354f5acbfd19fa0eaa2ec13fccbae99e7170a82b5c4181046dda16274272b3",
+              "verdict": "PASS"
+            }
+          },
+          "id": "first",
+          "kind": "mathesis",
+          "owner": "scholar-a",
+          "request": {
+            "id": "first",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "95ee58a9ebc235aea56974929623624c9eeb5683ce3ceb472464978fd3869c77",
+          "revision": 14,
+          "state": "verified",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "mathesis_delivery": {
+              "collected_paper": {
+                "abstract": "The precise result.",
+                "authors": [
+                  {
+                    "name": "Avery Reed"
+                  },
+                  {
+                    "name": "Blaire Mercer"
+                  }
+                ],
+                "id": "second",
+                "license": "CC-BY-4.0",
+                "pdf": {
+                  "url": "/api/v1/collected-papers/second/files/pdf?version=2"
+                },
+                "previous_version": null,
+                "revision": "2",
+                "source": {
+                  "url": "/api/v1/collected-papers/second/files/source?version=2"
+                },
+                "title": "Proof of the conjecture"
+              },
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-second",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                        "task_id": "second",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                          "task_id": "second",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "second"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 2,
+                  "work_id": "second"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-second",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "ae64503924afb1cbb3d0034ad0cfaa0dc0cbf85b6dd7918e6f363ce6c2d6de51",
+                "source": {
+                  "bytes": 173,
+                  "name": "source-v2.zip",
+                  "release_tag": "outreach-task-second",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "second",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "phase": "delivered",
+              "public_link": {
+                "phase": "queued",
+                "request": "request-9270c7d349806d507b9da0e0.json",
+                "revision": 2
+              },
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/second?version=2",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 2,
+                "work_id": "second"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-second",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "task_id": "second",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "second",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-7c4fcf06878d2e1c9abd904c.json",
+              "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+              "revision": 2
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-second",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "source-v2.zip",
+                  "release_tag": "outreach-task-second",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-second",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 788,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-second",
+                  "role": "handoff",
+                  "sha256": "b163c3e422cd9778886906b0dad35b8de41303dd4f7b34835dbca27c7404ba2c"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "second"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "5095378b0d63c1312ab2c3dadb9cc995a92572a8dfaad0cfe1bab8e8281441c7",
+                "task_id": "second",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "efe59a6edc8f3a47d7a4459246ac1d0e06203002e731c6b6a28756e2eacd6fae",
+              "verdict": "PASS"
+            }
+          },
+          "id": "second",
+          "kind": "mathesis",
+          "owner": "scholar-a",
+          "request": {
+            "id": "second",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "a7f979f0f49706c10dbaf7e4cbf2d301486d76e8cb0e9b4b37d5dded0f03edaa",
+          "revision": 14,
+          "state": "verified",
+          "updated": 1999999900.0
+        },
+        {
+          "data": {
+            "mathesis_delivery": {
+              "collected_paper": {
+                "abstract": "The precise result.",
+                "authors": [
+                  {
+                    "name": "Avery Reed"
+                  },
+                  {
+                    "name": "Blaire Mercer"
+                  }
+                ],
+                "id": "third",
+                "license": "CC-BY-4.0",
+                "pdf": {
+                  "url": "/api/v1/collected-papers/third/files/pdf?version=3"
+                },
+                "previous_version": null,
+                "revision": "3",
+                "source": {
+                  "url": "/api/v1/collected-papers/third/files/source?version=3"
+                },
+                "title": "Proof of the conjecture"
+              },
+              "envelope": {
+                "decision_ref": "test:standing-decision",
+                "metadata": {
+                  "authorize_publication": true,
+                  "paper": {
+                    "abstract": "The precise result.",
+                    "authors": [
+                      {
+                        "name": "Avery Reed"
+                      },
+                      {
+                        "name": "Blaire Mercer"
+                      }
+                    ],
+                    "license": "CC-BY-4.0",
+                    "title": "Proof of the conjecture"
+                  },
+                  "previous_version": null,
+                  "producer": "trureturing-outreach",
+                  "review": {
+                    "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                    "record": {
+                      "prior_work_check": {
+                        "evidence": {
+                          "bytes": 88,
+                          "name": "evidence.md",
+                          "release_tag": "outreach-task-third",
+                          "role": "evidence",
+                          "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                        },
+                        "oracle_pro_check": true,
+                        "oracle_response_ref": "test:oracle",
+                        "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                        "task_id": "third",
+                        "verdict": "first-known"
+                      },
+                      "problem_ids": [
+                        "problem-alpha"
+                      ],
+                      "publication_authorization": {
+                        "decision_ref": "test:standing-decision",
+                        "direct_display_decision_ref": "example-direct-display"
+                      },
+                      "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                      "signed_pass": {
+                        "binding": {
+                          "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                          "task_id": "third",
+                          "task_revision": 5,
+                          "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        },
+                        "evidence_ref": "test:review",
+                        "reason": "Review the changed synthetic artifacts",
+                        "reviewer": "local-claude-loop",
+                        "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+                        "verdict": "PASS"
+                      },
+                      "task_id": "third"
+                    },
+                    "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                    "verdict": "PASS"
+                  },
+                  "schema": "mathesis.pre-reviewed-delivery.v1",
+                  "version": 3,
+                  "work_id": "third"
+                },
+                "pdf": {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-third",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "reviewer": "local-claude-loop",
+                "schema_version": 1,
+                "signature": "b901c0d7de095c9c76efc0bbde9f26b5eaa4a1b31493f7f1b5f14cfc6034fada",
+                "source": {
+                  "bytes": 173,
+                  "name": "example-note-v3.zip",
+                  "release_tag": "outreach-task-third",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                "task_id": "third",
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "phase": "delivered",
+              "public_link": {
+                "phase": "queued",
+                "request": "request-de90b6fa8a9ab4885f6d4902.json",
+                "revision": 3
+              },
+              "receipt": {
+                "pdf_sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e",
+                "public_path": "/papers/third?version=3",
+                "schema": "mathesis.pre-reviewed-receipt.v1",
+                "source_sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e",
+                "status": "collected",
+                "version": 3,
+                "work_id": "third"
+              }
+            },
+            "mathesis_prior_work": {
+              "check": {
+                "evidence": {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-third",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                "oracle_pro_check": true,
+                "oracle_response_ref": "test:oracle",
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "task_id": "third",
+                "verdict": "first-known"
+              },
+              "phase": "ready",
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744"
+            },
+            "publication_loop": {
+              "creators": [
+                {
+                  "name": "Avery Reed"
+                },
+                {
+                  "name": "Blaire Mercer"
+                }
+              ],
+              "decision_hash": "cb011f88b37c60aec8694a54cf9e71dcc542a804efac8e0fde4421dbddee5a4d",
+              "decision_ref": "test:standing-decision",
+              "note_id": "third",
+              "phase": "queued",
+              "problem_ids": [
+                "problem-alpha"
+              ],
+              "request": "request-ee43a13b3a15e1c8976197b6.json",
+              "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+              "revision": 3
+            },
+            "result": {
+              "artifacts": [
+                {
+                  "bytes": 31,
+                  "name": "note.pdf",
+                  "release_tag": "outreach-task-third",
+                  "role": "note-pdf",
+                  "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                },
+                {
+                  "bytes": 173,
+                  "name": "example-note-v3.zip",
+                  "release_tag": "outreach-task-third",
+                  "role": "source-archive",
+                  "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                },
+                {
+                  "bytes": 88,
+                  "name": "evidence.md",
+                  "release_tag": "outreach-task-third",
+                  "role": "evidence",
+                  "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                },
+                {
+                  "bytes": 793,
+                  "name": "handoff.json",
+                  "release_tag": "outreach-task-third",
+                  "role": "handoff",
+                  "sha256": "8624ed2c4be13bf2d767ef3483d4e6c1e2ec75c29f8deca429c1d3a60bc66548"
+                }
+              ],
+              "outcome": "completed",
+              "packet": null,
+              "report": "Checked result",
+              "schema_version": 1,
+              "task_id": "third"
+            },
+            "review": {
+              "binding": {
+                "result_hash": "bbdb4b5675181cbb67727d734d046849a5a54563f02cc84d409140d8df6b9744",
+                "task_id": "third",
+                "task_revision": 5,
+                "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "evidence_ref": "test:review",
+              "reason": "Review the changed synthetic artifacts",
+              "reviewer": "local-claude-loop",
+              "signature": "e93121be6de79d190eca555451475960c244a9abbb2ab0d9f246a49bace091a6",
+              "verdict": "PASS"
+            }
+          },
+          "id": "third",
+          "kind": "mathesis",
+          "owner": "scholar-a",
+          "request": {
+            "id": "third",
+            "inputs": {},
+            "kind": "mathesis",
+            "owner": "scholar-a",
+            "schema_version": 1,
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "workflow_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "request_hash": "b623cfb65e3bac9966801b3e5321769c6656a02355f10690b1c51db4c846228b",
+          "revision": 14,
+          "state": "verified",
+          "updated": 1999999900.0
+        }
+      ]
+    }
+  },
+  "expected_final_files": {
+    "tables/contacts.json": "eyJjb250YWN0cyI6W119",
+    "tables/decisions.json": "eyJob2xkcyI6IFt7InRhc2tfaWQiOiAic2hvcnRub3RlLTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImRlY2lzaW9uIjogIkhPTEQifV0sICJzaG9ydF9ub3RlX3B1YmxpY2F0aW9uIjogeyJlbmFibGVkIjogdHJ1ZSwgImRlY2lzaW9uX3JlZiI6ICJ0ZXN0OnN0YW5kaW5nLWRlY2lzaW9uIiwgInB1cnBvc2UiOiAicHVibGljYXRpb24iLCAicHJvY2Vzc2luZ19jb25zZW50IjogInRlc3Q6Y29uc2VudCIsICJtYWtlX3B1YmxpY19hZnRlcl9hY2NlcHRhbmNlIjogdHJ1ZSwgImluZGVwZW5kZW50X2F1dGhvcnMiOiBbIkF2ZXJ5IFJlZWQiLCAiQmxhaXJlIE1lcmNlciJdLCAiYWlfZGlzY2xvc3VyZSI6IHsibGV2ZWwiOiAiYXNzaXN0ZWQiLCAic3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwgInN0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4ifX19",
+    "tables/positive.json": "eyJlbnRyaWVzIjpbXX0=",
+    "tables/publications.json": "eyJzY2hlbWFfdmVyc2lvbiI6ICJyZXNlYXJjaC1wdWJsaWNhdGlvbi52MSIsICJwdWJsaWNhdGlvbnMiOiBbXSwgImNvbGxhYm9yYXRpb25zIjogW10sICJub3RlcyI6IFt7ImlkIjogImZpcnN0IiwgInByb2JsZW1faWRzIjogWyJwcm9ibGVtLWFscGhhIl0sICJwYXVzZWQiOiBmYWxzZX0sIHsiaWQiOiAic2Vjb25kIiwgInByb2JsZW1faWRzIjogWyJwcm9ibGVtLWFscGhhIl0sICJwYXVzZWQiOiBmYWxzZX0sIHsiaWQiOiAidGhpcmQiLCAicHJvYmxlbV9pZHMiOiBbInByb2JsZW0tYWxwaGEiXSwgInBhdXNlZCI6IGZhbHNlfV19",
+    "tables/refusals.json": "eyJyZWZ1c2FscyI6W119",
+    "managed/submission/author-policy.json": "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInNvdXJjZV9yZXZpc2lvbiI6ICJhYzczNDA2MWM0MzA3NjgwMGFkMjEwYWY2MWI4MWQyNGFlNTE4MWJiIiwKICAic291cmNlX3BhdGgiOiAic2NyaXB0cy9tYWlsZmxvdy9yZWYvQUktU1RBVEVNRU5ULVRFTVBMQVRFLm1kIiwKICAiYXV0aG9yX2ZhY3RzIjogIlJlYWQgUDU2LWluZGVwZW5kZW50LWJvYXJkLmF1dGhvcl9mYWN0cyBpbiBtYW5hZ2VkL3JlcGxpZXMvd29ya2Zsb3cuanNvbi4gUHJlc2VydmUgYWN0dWFsIGF1dGhvciBhZ3JlZW1lbnRzIGFuZCBjb250cmlidXRpb25zOyBtaXNzaW5nIHBlcnNvbmFsIGZhY3RzIGFyZSBub3QgaW5mZXJyZWQgZnJvbSBhIGJ5bGluZS4iLAogICJsb2NrZWRfc3RhdGVtZW50X3dpdGhfbGVhbiI6ICJJbiBwcmVwYXJpbmcgdGhpcyBtYW51c2NyaXB0LCB0aGUgYXV0aG9ycyB1c2VkIEFJIHRvb2xzIChDaGF0R1BUIFBybywgQ29kZXggYW5kIENsYXVkZSkgZm9yIGxpdGVyYXR1cmUgc2VhcmNoLCBjb21wdXRhdGlvbiwgY2hlY2tpbmcgYW5kIGZvcm1hbCB2ZXJpZmljYXRpb24gaW4gTGVhbi4gQWxsIHByb29mcyBjYW4gYmUgY2hlY2tlZCBieSBoYW5kLCBhbmQgdGhlIGNvbXB1dGF0aW9ucyBjYW4gYmUgcmVwcm9kdWNlZCBmcm9tIHRoZSBhY2NvbXBhbnlpbmcgdmVyaWZpY2F0aW9uIHBhY2thZ2UuIFRoZSBhdXRob3JzIHRha2UgZnVsbCByZXNwb25zaWJpbGl0eSBmb3IgdGhlIGNvbnRlbnQuIiwKICAibG9ja2VkX3N0YXRlbWVudF93aXRob3V0X2xlYW4iOiAiSW4gcHJlcGFyaW5nIHRoaXMgbWFudXNjcmlwdCwgdGhlIGF1dGhvcnMgdXNlZCBBSSB0b29scyAoQ2hhdEdQVCBQcm8sIENvZGV4IGFuZCBDbGF1ZGUpIGZvciBsaXRlcmF0dXJlIHNlYXJjaCwgY29tcHV0YXRpb24gYW5kIGNoZWNraW5nLiBBbGwgcHJvb2ZzIGNhbiBiZSBjaGVja2VkIGJ5IGhhbmQsIGFuZCB0aGUgY29tcHV0YXRpb25zIGNhbiBiZSByZXByb2R1Y2VkIGZyb20gdGhlIGFjY29tcGFueWluZyB2ZXJpZmljYXRpb24gcGFja2FnZS4gVGhlIGF1dGhvcnMgdGFrZSBmdWxsIHJlc3BvbnNpYmlsaXR5IGZvciB0aGUgY29udGVudC4iLAogICJhcHBsaWNhdGlvbiI6ICJQcmVzZXJ2ZSB0aGUgMjAyNi0xMC0yOCB1c2VyLWFwcHJvdmVkIHdvcmRpbmcgZm9yIG91ciBhY3R1YWwgY29udHJpYnV0aW9uIGFuZCB2ZXJpZmljYXRpb24gc2NvcGUuIFVzZSB0aGUgTGVhbiB2YXJpYW50IG9ubHkgd2hlbiBhcHBsaWNhYmxlLiBQcmVzZXJ2ZSBjb2F1dGhvcnMnIHN1cHBsaWVkIGRlY2xhcmF0aW9ucy4gVmVyaWZ5IGN1cnJlbnQgdmVudWUgcmVxdWlyZW1lbnRzIGFuZCBhY3R1YWwgdG9vbCB1c2U7IGZsYWcgYW55IHJlcXVpcmVkIHRydXRoZnVsIGFkZGl0aW9uYWwgZGlzY2xvc3VyZSBvciBpbmNvbXBhdGlibGUgdmVudWUgcnVsZSByYXRoZXIgdGhhbiBjbGFpbWluZyBub25leGlzdGVudCBodW1hbi1vbmx5IGF1dGhvcnNoaXAuIERvIG5vdCBpbnNlcnQgbWFudXNjcmlwdCBkaXNjbG9zdXJlIGJvaWxlcnBsYXRlIGluIG9yZGluYXJ5IGFjYWRlbWljIGVtYWlscy4iCn0K"
+  },
+  "expected_writes": [
+    {
+      "adapter": "publication",
+      "method": "upload",
+      "args": [
+        "short-note-third",
+        {
+          "$file": "request-de90b6fa8a9ab4885f6d4902.json",
+          "base64": "ewogICJhY3Rpb24iOiAibGluay1tYXRoZXNpcyIsCiAgImlkIjogInRoaXJkIiwKICAicmVjZWlwdCI6IHsKICAgICJwZGZfc2hhMjU2IjogImJhZWI5M2UyNTI0YjMzYjRiNjczNTc0NDQyNjg0ZDExMTYzNzlkMGY1MjVjMjFmMjc2NjY1ZjBiNmJlYTgwNWUiLAogICAgInB1YmxpY19wYXRoIjogIi9wYXBlcnMvdGhpcmQ/dmVyc2lvbj0zIiwKICAgICJzY2hlbWEiOiAibWF0aGVzaXMucHJlLXJldmlld2VkLXJlY2VpcHQudjEiLAogICAgInNvdXJjZV9zaGEyNTYiOiAiMGZjZDY5MWFhYTk1Y2NjMWEwNDkxNjIzNjgzMTFkOThmM2M2NmU1ZGY3OTYyYTllNzBlMzI2ODMxMzRlZDU4ZSIsCiAgICAic3RhdHVzIjogImNvbGxlY3RlZCIsCiAgICAidmVyc2lvbiI6IDMsCiAgICAid29ya19pZCI6ICJ0aGlyZCIKICB9LAogICJyZXZpc2lvbiI6IDMsCiAgInNjaGVtYV92ZXJzaW9uIjogInNob3J0LW5vdGUtcmVxdWVzdC52MSIKfQo="
+        }
+      ],
+      "kwargs": {}
+    }
+  ]
+}

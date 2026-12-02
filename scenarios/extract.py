@@ -41,6 +41,7 @@ SELECTION = {
  'exact_envelope_pass_authors_hashes_decisions_and_pinned_lean',
  'unattempted_old_handoff_upgrades_without_mutating_signed_selection',
  'lost_link_queue_response_retries_without_another_collection_post',
+ 'collected_noncanonical_files_queue_signed_version_and_finish',
  'release_file_mutation_never_posts', 'checkpoint_failure_prevents_collection_post',
  'conflicts_keep_the_original_version_without_allocating_another',
  'lost_post_response_replays_identical_selection_after_restore',

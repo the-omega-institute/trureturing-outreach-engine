@@ -1,0 +1,258 @@
+//! Full command against synthetic Python-created SQLite; no network transport.
+use outreach_canon::{parse, sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "shadow-tick-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn engine() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+fn fixture(root: &Path) {
+    let result=Command::new("python3.12").args(["-c",r#"
+import sys,json
+from pathlib import Path
+from managed.tasks import Tasks
+from scenarios.runner import load
+root=Path(sys.argv[1]); engine=Path.cwd()
+case=json.loads((engine/'scenarios/cases/formalization-review-round2-post-ConnectionResetError.json').read_text())
+config=case['installation']; config.update(case['config']); config['sandbox_pool']=None
+(root/'config.json').write_text(json.dumps(config)); (root/'tables').mkdir()
+for name in ('contacts','refusals','decisions','threads','submissions','results','operations','publications','positive'):
+ (root/'tables'/f'{name}.json').write_text(json.dumps({name:[]}))
+p=Tasks(root/'snapshot.sqlite3',clock=lambda:case['now']); load(p,case['initial_rows']); p.close()
+proxy=config['credentials']['nyx_base_url']+'/api/v1/proxy/s/'+config['github']['service']
+endpoint=proxy+'/repos/the-omega-institute/trureturing-requests/issues?state=all&sort=created&direction=asc&per_page=100&page=1&_nyxid_via='+config['github']['user_service_id']
+reads=[{'provider':'github','method':'GET','endpoint':endpoint,'status':200,'json':[]}]
+(root/'reads.json').write_text(json.dumps(reads))
+"#]).arg(root).current_dir(engine()).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+fn tick(root: &Path, extra: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outreach"));
+    cmd.args(["tick", "--shadow", "--snapshot"])
+        .arg(root.join("snapshot.sqlite3"))
+        .arg("--root")
+        .arg(root)
+        .arg("--engine-root")
+        .arg(engine())
+        .args(["--now", "1999999900", "--observations"])
+        .arg(root.join("reads.json"))
+        .args(extra);
+    cmd.output().unwrap()
+}
+#[test]
+fn shadow_e2e_preserves_snapshot_private_files_and_original_handles() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let snapshot = temp.0.join("snapshot.sqlite3");
+    let before = fs::read(&snapshot).unwrap();
+    let config = fs::read(temp.0.join("config.json")).unwrap();
+    let result = tick(&temp.0, &[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    assert_eq!(report["snapshot_sha256"], sha256(&before));
+    assert_eq!(report["mode"], "shadow");
+    assert_eq!(report["complete"], false);
+    let stages: Vec<_> = report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "ingest",
+            "oracle-capacity",
+            "mailbox-intake",
+            "reply-holding",
+            "pipeline",
+            "advance",
+            "automation",
+            "delivery",
+            "sent-events",
+            "mathesis",
+            "formalization-requests",
+            "prior-work-issues",
+            "maintenance",
+            "owner-drafts",
+            "final-save"
+        ]
+    );
+    let actions = report["actions"].as_array().unwrap();
+    assert!(
+        !actions.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(
+        actions
+            .iter()
+            .all(|v| v["sent"] == false && v["receipt"].is_null())
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["stage"] == "formalization-requests"
+                && a["task_id"] == "bounded-0"
+                && a["method"] == "POST")
+    );
+    assert_eq!(before, fs::read(&snapshot).unwrap());
+    assert_eq!(config, fs::read(temp.0.join("config.json")).unwrap());
+    assert!(!snapshot.with_extension("sqlite3-wal").exists());
+    assert!(!snapshot.with_extension("sqlite3-journal").exists());
+    let report_path = temp.0.join("report.json");
+    fs::write(&report_path, result.stdout).unwrap();
+    let compared = Command::new(env!("CARGO_BIN_EXE_outreach"))
+        .args(["tick", "compare", "--report"])
+        .arg(report_path)
+        .arg("--next-snapshot")
+        .arg(snapshot)
+        .output()
+        .unwrap();
+    assert!(
+        compared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compared.stderr)
+    );
+    let compared = parse(std::str::from_utf8(&compared.stdout).unwrap()).unwrap();
+    assert_eq!(compared["acceptance_complete"], false);
+    assert!(
+        compared["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "provider-receipt-unverified")
+    );
+}
+#[test]
+fn nonshadow_and_output_aliases_refused_without_snapshot_mutation() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let snapshot = temp.0.join("snapshot.sqlite3");
+    let before = fs::read(&snapshot).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_outreach"))
+        .args(["tick", "--snapshot"])
+        .arg(&snapshot)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let result = tick(&temp.0, &["--output", snapshot.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(before, fs::read(snapshot).unwrap());
+}
+#[test]
+fn missing_read_evidence_is_visible_and_never_invents_empty_inventory() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    fs::write(temp.0.join("reads.json"), "[]").unwrap();
+    let result = tick(&temp.0, &[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    assert!(!report["read_failures"].as_array().unwrap().is_empty());
+    assert!(report["actions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn reserve_and_rotation_trace_matches_real_python_tick() {
+    use outreach_cli::tick::budget::Budget;
+    use outreach_core::{object, string};
+    use std::collections::BTreeMap;
+    let output=Command::new("python3.12").args(["-c",r#"
+import json
+from managed.tick import Tick
+from managed.control import stage_reserves
+traces=[]
+for seconds in (0,30,540):
+ now=[0.0]; t=Tick(seconds=seconds,clock=lambda:now[0]);t.resume='delivery'
+ t.order(['advance','automation','delivery','sent-events','mathesis','formalization-requests','prior-work-issues','maintenance'])
+ for stage,n in stage_reserves(seconds).items():
+  t.reserve(stage,n,floor=stage=='sent-events',dedicated=stage in {'mailbox-intake','pipeline'},hold=stage!='pipeline')
+ t.reserve('reply-holding',10,dedicated=True,hold=False)
+ trace=[]
+ for stage,at in [('mailbox-intake',0.0),('mailbox-intake',200.0),('delivery',200.0),('sent-events',seconds+1.0),('maintenance',seconds+31.0)]:
+  t.current=stage;now[0]=at
+  trace.append({'stage':stage,'limit':t.limit(),'allowed':t.allow(stage,'task'),'resume':t.resume})
+  if stage!='mailbox-intake' or at==200: t.finished.add(stage)
+ traces.append(trace)
+print(json.dumps(traces))
+"#]).current_dir(engine()).envs([
+    ("OUTREACH_ADVANCE_RESERVE_SECONDS","270"),("OUTREACH_DELIVERY_RESERVE_SECONDS","90"),
+    ("OUTREACH_MATHESIS_RESERVE_SECONDS","90"),("OUTREACH_SENT_EVENTS_RESERVE_SECONDS","30"),
+    ("OUTREACH_INTAKE_RESERVE_SECONDS","60"),("OUTREACH_PIPELINE_RESERVE_SECONDS","30"),
+    ("OUTREACH_RESERVE_GRACE_SECONDS","30"),
+]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    let mut traces = vec![];
+    for seconds in [0., 30., 540.] {
+        let mut b =
+            Budget::new(0., seconds, 30., &object([("resume", string("delivery"))])).unwrap();
+        b.configure(&object([]), &[], &BTreeMap::new()).unwrap();
+        let mut trace = vec![];
+        for (stage, at) in [
+            ("mailbox-intake", 0.),
+            ("mailbox-intake", 200.),
+            ("delivery", 200.),
+            ("sent-events", seconds + 1.),
+            ("maintenance", seconds + 31.),
+        ] {
+            b.enter(stage);
+            let limit = b.limit(at);
+            let allowed = b.allow(stage, "task", at);
+            trace.push(object([
+                ("stage", string(stage)),
+                ("limit", outreach_canon::float(limit).unwrap()),
+                ("allowed", allowed.into()),
+                (
+                    "resume",
+                    b.resume
+                        .as_ref()
+                        .map(string)
+                        .unwrap_or(outreach_canon::Value::Null),
+                ),
+            ]));
+            if stage != "mailbox-intake" || at == 200. {
+                b.finish_stage();
+            }
+        }
+        traces.push(outreach_canon::Value::Array(trace));
+    }
+    assert_eq!(outreach_canon::Value::Array(traces), expected);
+}

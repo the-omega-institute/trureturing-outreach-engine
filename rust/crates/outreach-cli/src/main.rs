@@ -8,6 +8,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 mod offline;
+mod tick_command;
 #[derive(Debug)]
 enum Error {
     Io(std::io::Error),
@@ -80,6 +81,9 @@ fn take(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 }
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("tick") {
+        return tick_command::run(args);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
         return Ok(());

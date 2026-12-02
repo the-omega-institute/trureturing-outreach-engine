@@ -1360,3 +1360,129 @@ the publication core's `GitHubReleases` registration/staging authority), and the
 real scheduled Rust entry point with shadow/rollback acceptance. Production
 credentials, network/TLS/proxy behavior and actual provider receipts were not
 exercised by this offline slice. No execution path has been retired.
+
+## Shadow tick composition (manual, incomplete coverage)
+
+`outreach tick --shadow` is a manual Rust entry point over an explicitly supplied,
+closed production snapshot. No workflow invokes it. There is no non-shadow tick
+command, and the Python scheduled coordinator remains authoritative. This is a
+**partial shadow composition**, not full tick parity or a completed cutover gate:
+`complete` and `production_switch_ready` are always false. Read the report's
+`coverage_gaps` and `read_failures` before interpreting any comparison.
+
+Build and run from the repository root:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --offline --release --bin outreach
+rust/target/release/outreach tick --shadow \
+  --snapshot /private/snapshots/state-N.sqlite3 \
+  --root /private/outreach-data --engine-root /path/outreach-engine \
+  --generation 123 --now 1796212800 \
+  --live-reads --output /private/shadow-N.json
+rust/target/release/outreach tick compare \
+  --report /private/shadow-N.json \
+  --next-snapshot /private/snapshots/state-N-plus-1.sqlite3 \
+  --output /private/comparison-N.json
+```
+
+Download N using the existing production pointer/asset protocol before invoking
+this command; the command does not restore or create a ledger. Supply the pointer's
+actual generation, the Python tick's wall-clock boundary, the matching private
+checkout/overlay and (for signed ingestion/publication) `--key-file`. Source HEAD
+is resolved locally; `--revision` and `--policy-revision` override the reported
+binding. A comparison needs the same input window and observations as Python;
+independent live GETs can observe later provider state and cannot prove tick parity.
+Outputs contain private task identifiers, operation handles and provider endpoints.
+`--output` creates a new mode-0600 file; it never overwrites an existing file,
+including the snapshot or an alias. Without it JSON goes to stdout.
+
+Live reads use the existing runtime credentials (`GH_TOKEN`,
+`OUTREACH_GRAPH_ACCESS_TOKEN`, `CMA_ACCESS_TOKEN`, and Mathesis's existing token
+selection). Network access is optional. Replace `--live-reads` with
+`--observations /private/gets.json` for a reproducible offline pass. Each GET
+observation is keyed by exact provider (`github`, `graph`, `cma`, `mathesis`),
+method and full endpoint, with a numeric HTTP status, optional response headers,
+and either JSON or base64 response bytes:
+
+```json
+[
+  {
+    "provider": "github",
+    "method": "GET",
+    "endpoint": "https://api.github.com/repos/example/private-data/releases/tags/outreach-control",
+    "status": 404,
+    "headers": {},
+    "json": {}
+  }
+]
+```
+
+No observations means no implicit live access. Missing or ambiguous GET evidence
+fails closed and is reported; it never becomes an empty provider inventory.
+Offline time is frozen at `--now`; this reproduces policy with supplied values,
+not production elapsed times. Live time uses one injected monotonic clock. Tick
+budget/reserve environment overrides follow `managed/tick.py` and
+`control.stage_reserves`; `--seconds` overrides the overall budget. The scheduler
+preserves fixed ingest/setup/intake/reply-holding/pipeline order, rotates the
+remaining phases using `tick_deferred.resume`, supplies deferred unit priorities,
+and retains dedicated slices and the Sent Items floor. Mathesis runs existing
+pending deliveries, publication, then the second delivery pass with a shared
+attempt set.
+
+The CLI links all merged adapter crates. Core runs against an owned memory model;
+the original SQLite file is opened through the immutable reader and hashed before
+and after the pass. Virtual forced checkpoints permit only this isolated
+composition. Every outgoing HTTP method passes through one guard: only literal
+GET reaches its read transport. Every other method records endpoint, method,
+original operation key when available, exact body SHA-256/length, stage and task,
+then returns an error without sending. Graph's original attempt key also survives
+when it is carried inside MIME. No provider receipt is synthesized. Dependent
+paths stop at effects; the report retains the preceding intent checkpoint and
+excludes transitions caused by the suppression error. Read evidence failures
+invalidate that phase's projected transitions. The runner never constructs a
+`Writer`, `Checkpoints`, `GitHubSnapshots` writer fence, `ContactStore` or an
+unrestricted gh/git effect transport.
+
+`GitHubSnapshots`/`Checkpoints` retain sole ownership of the control-Release
+protocol. Shadow uses native GitHub **reads** for its inventory and original-ID
+bound input downloads. It never instantiates `CoordinatorReleases` for control
+writes. The added native task-asset facades are restricted to attachment-input
+and short-note reading-link requests; they cannot edit the control pointer.
+Production convergence of the existing gh snapshot transport with native HTTP
+operations is still part of cutover acceptance.
+
+Coverage currently includes core input ingestion, mailbox intake, reviewed mail
+delivery, Sent Items reconciliation, pool health/idle, Mathesis delivery,
+publication, formalization filing and prior-work filing. These remain concrete
+coverage gaps, listed with task IDs in every report:
+
+- Workflow/home-recipient compatibility migrations and oracle-capacity refresh.
+- Reply-holding reconciliation, pipeline source/coverage derivation, automatic
+  continuations, hosted independent review/author registration and owner-draft
+  status refresh. These coordinator policies have no merged equivalent stage
+  function to compose.
+- Active execution/credit recovery, complete admission gate composition, prompt
+  preparation, result collection/repair and task retirement. The merged
+  `admission` module ends at claim; the CMA crate supplies transport ports, not
+  those remaining coordinator policies.
+- Contact registration, table commit/push, public receipt recording and optional
+  control-Release pruning. Their effect boundaries are deliberately unavailable
+  in this composition. No branch or data checkout is modified.
+
+Snapshot comparison uses task cells, task events, pipeline state/sources, queue
+rows and recorded original handles. It removes adapter-only `_replay_*` metadata
+from hashes and compares the final projection per table/key, retaining stage
+history. Python-only changes whose stage cannot be established from ledger
+evidence are labelled `unattributed`, with task IDs and candidate uncovered
+stages. Clock differences, changed inputs and provider observations remain
+visible differences. Request matches are always `provider-receipt-unverified`:
+a ledger transition alone cannot prove exact HTTP bytes or successful delivery.
+Known native-adapter strengthenings are listed explicitly in
+`expected_python_differences`; they never silently waive a mismatch.
+
+Before any switch, implement the uncovered Rust coordinator policies, compose
+complete capacity/credit/pin gates and all fenced persistence boundaries, run
+paired production shadow windows until stage/task differences are explained,
+complete the fenced-writer checklist above, and verify original provider receipts
+and rollback under the existing single-writer group. No execution path has been
+retired by this change.

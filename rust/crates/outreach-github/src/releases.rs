@@ -103,6 +103,63 @@ pub struct Releases<T, C, R> {
     repository_id: Option<String>,
 }
 impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
+    /// Preserve a core-authorized reading-link request on its task Release.
+    pub fn upload_reading_link(
+        &mut self,
+        permit: Persisted<outreach_core::mathesis_delivery::LinkIntent>,
+        tag: &str,
+        file: &SourceFile,
+    ) -> StageResult<Asset> {
+        let request = permit.intent().request()?;
+        if tag != format!("short-note-{}", request["id"].as_str().unwrap_or(""))
+            || decode(&file.bytes)? != request
+            || file.name != format!("request-{}.json", &sha256(&file.bytes)[..24])
+        {
+            return Err(error(
+                "ValueError",
+                "Reading-link request differs from its permit",
+            ));
+        }
+        self.upload_file(tag, file, true)
+    }
+    /// Bind a download to an original inventory handle, including on the
+    /// read-only shadow path. Same-name replacement never adopts another ID.
+    pub fn download_observed_asset(&mut self, tag: &str, original: &Asset) -> StageResult<Vec<u8>> {
+        let current = self.named(tag, &original.name)?;
+        if &current != original {
+            return Err(error("ValueError", "Original asset handle changed"));
+        }
+        self.download_bytes(original, None, Retry::Download)
+    }
+    /// Task artifacts only. Control-Release writes belong to Checkpoints and
+    /// GitHubSnapshots; this facade cannot publish its pointer or snapshots.
+    pub fn preserve_task_files(
+        &mut self,
+        tag: &str,
+        files: &[SourceFile],
+    ) -> StageResult<Vec<Asset>> {
+        if tag == "outreach-control" || !tag.starts_with("outreach-input-") {
+            return Err(error(
+                "ValueError",
+                "Expected an attachment-input task Release",
+            ));
+        }
+        validate_files(files)?;
+        let mut release = self.full_release(tag)?;
+        if release.is_null() {
+            release = self.create_release(
+                tag,
+                tag,
+                "Private task deliverables; no scientific publication.",
+                true,
+            )?;
+            release["assets"] = Value::Array(vec![]);
+        }
+        files
+            .iter()
+            .map(|f| self.upload_to_release(&release, f, true))
+            .collect()
+    }
     /// Branch is resolved by the host from OUTREACH_DATA_BRANCH (default main),
     /// matching managed.location. No engine-repo/private-data fallback here.
     pub fn new(

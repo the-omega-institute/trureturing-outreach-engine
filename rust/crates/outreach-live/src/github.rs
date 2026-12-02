@@ -235,7 +235,7 @@ pub(crate) fn failure(stderr: &str, args: &[&str]) -> outreach_core::mathesis_de
 }
 
 /// A descriptor's name/tag/size/hash are all reviewed identity, not hints.
-pub(crate) fn source(store: &mut impl ReleaseStore, descriptor: &Value) -> StageResult<SourceFile> {
+pub fn source(store: &mut impl ReleaseStore, descriptor: &Value) -> StageResult<SourceFile> {
     let file = store.download(s(&descriptor["release_tag"]), s(&descriptor["name"]))?;
     check(
         file.name == descriptor["name"]

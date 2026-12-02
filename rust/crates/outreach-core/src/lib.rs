@@ -29,6 +29,7 @@ pub mod transitions;
 pub mod validation;
 pub use digest::review_digest;
 pub use exceptions::{exceptions, render_exceptions};
+pub use lanes::linked as linked_contacts;
 pub use lanes::validate as validate_lanes;
 use outreach_canon::{Error, Result, Value};
 pub use reviews::{reviewable, reviews};

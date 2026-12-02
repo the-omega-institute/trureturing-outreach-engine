@@ -1830,3 +1830,46 @@ fn catalog_keeps_existing_public_entries_and_rejects_duplicate_aliases_and_futur
         assert_eq!(upload_content_type(name), expected);
     }
 }
+
+#[test]
+fn task_input_facade_cannot_write_control_release() {
+    let mut client = fixture(vec![]);
+    assert!(
+        client
+            .preserve_task_files("outreach-control", &[file()])
+            .is_err()
+    );
+    assert!(
+        client
+            .preserve_task_files("short-note-unrelated", &[file()])
+            .is_err()
+    );
+    assert!(client.into_parts().0.requests.is_empty());
+}
+
+#[test]
+fn observed_asset_download_refuses_same_name_replacement_before_reading_bytes() {
+    let original = Asset::from_inventory(&asset()).unwrap();
+    let mut replacement = asset();
+    replacement["id"] = 8.into();
+    let mut client = fixture(vec![
+        json_response(&object([
+            ("id", 1.into()),
+            ("tag_name", string("outreach-control")),
+        ])),
+        json_response(&Value::Array(vec![replacement])),
+    ]);
+    assert!(
+        client
+            .download_observed_asset("outreach-control", &original)
+            .is_err()
+    );
+    let requests = client.into_parts().0.requests;
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.ends_with("/releases/assets/8"))
+    );
+}

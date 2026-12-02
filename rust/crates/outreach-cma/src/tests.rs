@@ -1044,7 +1044,7 @@ fn slot_is_live(cleanup: &Value) -> bool {
 }
 
 #[test]
-fn uncertain_stop_retains_original_key_and_uses_python_slot_accounting() {
+fn uncertain_stop_and_failed_followup_get_keep_the_pool_slot_occupied() {
     let c = client(Fake::new(vec![
         Ok(response(json(r#"{"status":"ready"}"#))),
         Err(Error::transport()),
@@ -1056,16 +1056,14 @@ fn uncertain_stop_retains_original_key_and_uses_python_slot_accounting() {
         .unwrap();
     assert_eq!(a["stop_outcome"], "uncertain");
     assert!(a["errors"].as_array().unwrap().is_empty());
-    // Python-first collection-slot-uncertain-stop exercises this exact record:
-    // agent_id without errors counts as retiring, independent of stop_outcome.
-    assert!(!slot_is_live(&a));
+    assert!(slot_is_live(&a));
     let b = c
         .retire_agent("agt_a", "replacement", None, None, &a, &101.into())
         .unwrap();
     assert_eq!(b["stop_outcome"], "uncertain");
     assert_eq!(b["stop_key"], "original-stop");
     assert!(b["observation_error"].is_object());
-    assert!(!slot_is_live(&b));
+    assert!(slot_is_live(&b));
     let d = c
         .retire_agent("agt_a", "replacement", None, None, &b, &102.into())
         .unwrap();

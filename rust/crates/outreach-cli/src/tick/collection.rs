@@ -1,6 +1,71 @@
 //! Task artifact storage and deadline projection for the pure collection stage.
+use super::budget::AdvanceBudget;
 use super::*;
 use outreach_core::collection::{Artifacts, Runtime};
+
+/// Collection changes one task, appends events, and updates only these state
+/// keys and the event sequence. Keep unrelated rows out of per-task snapshots.
+#[derive(Clone)]
+pub(super) struct TaskTables {
+    id: Value,
+    task: Vec<(usize, Value)>,
+    events: usize,
+    states: Vec<(usize, Value)>,
+    sequence: Vec<(usize, Value)>,
+}
+impl TaskTables {
+    pub(super) fn capture(id: &Value, tables: &Value) -> Self {
+        let selected = |table: &str, matches: &dyn Fn(&Value) -> bool| {
+            array(&tables[table]["rows"])
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| matches(row))
+                .map(|(index, row)| (index, row.clone()))
+                .collect()
+        };
+        Self {
+            id: id.clone(),
+            task: selected("tasks", &|row| row["id"] == *id),
+            events: array(&tables["task_events"]["rows"]).len(),
+            states: selected("pipeline_state", &|row| Self::state_key(id, &row["key"])),
+            sequence: selected("sqlite_sequence", &|row| row["name"] == "task_events"),
+        }
+    }
+    fn state_key(id: &Value, key: &Value) -> bool {
+        key == "sandbox_pool"
+            || key == "credit_block"
+            || s(key)
+                .strip_prefix("recheck:result:")
+                .or_else(|| s(key).strip_prefix("recheck:retire:"))
+                == Some(s(id))
+    }
+    pub(super) fn refresh(&self, tables: &Value) -> Self {
+        Self::capture(&self.id, tables)
+    }
+    pub(super) fn restore(self, tables: &mut Value) {
+        let restore = |tables: &mut Value,
+                       table: &str,
+                       saved: Vec<(usize, Value)>,
+                       matches: &dyn Fn(&Value) -> bool| {
+            if let Some(rows) = tables[table]["rows"].as_array_mut() {
+                rows.retain(|row| !matches(row));
+                for (index, row) in saved {
+                    rows.insert(index.min(rows.len()), row);
+                }
+            }
+        };
+        restore(tables, "tasks", self.task, &|row| row["id"] == self.id);
+        if let Some(events) = tables["task_events"]["rows"].as_array_mut() {
+            events.truncate(self.events);
+        }
+        restore(tables, "pipeline_state", self.states, &|row| {
+            Self::state_key(&self.id, &row["key"])
+        });
+        restore(tables, "sqlite_sequence", self.sequence, &|row| {
+            row["name"] == "task_events"
+        });
+    }
+}
 pub(super) struct Files<T> {
     pub releases: Releases<T>,
     pub repo: String,
@@ -39,10 +104,10 @@ pub(super) struct Time {
     pub boundary: Option<Boundary>,
 }
 pub(super) struct Boundary {
-    before: Value,
+    before: TaskTables,
     task: Vec<Value>,
     failures: usize,
-    budget: Budget,
+    budget: AdvanceBudget,
     history_remaining: usize,
     last_save: Option<f64>,
 }
@@ -93,18 +158,18 @@ impl Runtime for Time {
     fn begin_task(&mut self, row: &Value, tables: &Value) {
         let task_id = row.get("history_task").unwrap_or(&row["id"]);
         self.boundary = Some(Boundary {
-            before: tables.clone(),
+            before: TaskTables::capture(task_id, tables),
             task: array(&tables["tasks"]["rows"])
                 .iter()
                 .filter(|r| r["id"] == *task_id)
                 .cloned()
                 .collect(),
             failures: self.recorder.failures().len(),
-            budget: self.budget.lock().expect("budget").clone(),
+            budget: self.budget.lock().expect("budget").begin_advance(),
             history_remaining: self.history_remaining,
             last_save: self.last_save,
         });
-        self.recorder.begin_stage("advance", tables);
+        self.recorder.begin_task(task_id, tables);
     }
     fn end_task(&mut self, tables: &mut Value, outcome: &StageResult<()>) -> bool {
         let Some(before) = self.boundary.take() else {
@@ -114,12 +179,15 @@ impl Runtime for Time {
         let effect = self.recorder.first_effect();
         let rolled_back = failed_read || effect.is_some();
         if rolled_back {
-            *tables = if failed_read {
-                before.before
+            if failed_read {
+                before.before.restore(tables);
             } else {
-                effect.expect("effect")
-            };
-            *self.budget.lock().expect("budget") = before.budget;
+                effect.expect("effect").restore(tables);
+            }
+            self.budget
+                .lock()
+                .expect("budget")
+                .restore_advance(before.budget);
             self.history_remaining = before.history_remaining;
             self.last_save = before.last_save;
             self.gaps.push(gap(
@@ -263,16 +331,49 @@ print(json.dumps([timeout,start,tick.pending,tick.exhausted,tick.resume]))
                 .unwrap()
                 .pending
                 .insert("advance".into(), vec!["saved".into()]);
-            let before = object([("tasks", object([("rows", Value::Array(vec![]))]))]);
+            let before = outreach_canon::parse(
+                r#"{
+                "tasks":{"rows":[{"id":"other","data":{"validated":true}},
+                    {"id":"task","data":{}}]},
+                "task_events":{"rows":[{"id":"other","seq":1}]},
+                "pipeline_state":{"rows":[{"key":"unrelated","payload":42},
+                    {"key":"credit_block","payload":{"probe_task":"task"}},
+                    {"key":"sandbox_pool","payload":[]}]},
+                "sqlite_sequence":{"rows":[{"name":"task_events","seq":1},
+                    {"name":"other","seq":7}]}
+            }"#,
+            )
+            .unwrap();
             let mut tables = before.clone();
             time.begin_task(&object([("id", string("task"))]), &tables);
             assert!(time.history_slot());
             time.artifact_saved(40.);
             time.defer("task");
-            tables["changed"] = true.into();
+            tables["tasks"]["rows"][1]["data"]["observed"] = true.into();
+            tables["task_events"]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(object([("id", string("task")), ("seq", 2.into())]));
+            tables["sqlite_sequence"]["rows"][0]["seq"] = 2.into();
+            tables["pipeline_state"]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .remove(1);
+            tables["pipeline_state"]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(object([
+                    ("key", string("recheck:result:task")),
+                    ("payload", 1800.into()),
+                ]));
+            let mut expected = before;
             if failed_read {
                 time.recorder.failed("ShadowReadMissing");
             } else {
+                // A forced save retains validated pre-effect changes for this
+                // task without copying another task or its historical events.
+                time.recorder.checkpoint(&tables);
+                expected = tables.clone();
                 time.recorder.record(
                     "cma",
                     "https://example.invalid/stop",
@@ -281,14 +382,22 @@ print(json.dumps([timeout,start,tick.pending,tick.exhausted,tick.resume]))
                     b"",
                 );
             }
+            tables["tasks"]["rows"][1]["data"]["unobserved"] = true.into();
+            tables["task_events"]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(object([("id", string("task")), ("seq", 3.into())]));
+            tables["sqlite_sequence"]["rows"][0]["seq"] = 3.into();
+            tables["pipeline_state"]["rows"][1]["payload"] = string("unobserved");
             assert!(time.end_task(&mut tables, &Ok(())));
-            assert_eq!(tables, before);
+            assert_eq!(tables, expected);
             assert_eq!(time.history_remaining, 6);
             assert_eq!(time.last_save, Some(0.));
             let budget = time.budget.lock().unwrap();
             assert_eq!(budget.pending["advance"], ["saved"]);
             assert!(!budget.exhausted);
             assert_eq!(budget.resume, None);
+            assert!(budget.unit.is_empty());
         }
     }
 }

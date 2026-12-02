@@ -952,7 +952,7 @@ pub fn run<T: ReadTransport + Send>(
         if let Some(tables) = stopped_at_effect {
             // Adapter errors caused by suppression are not production effects.
             // Carry only the intent checkpoint into later independent phases.
-            replay.tables = tables;
+            tables.restore(&mut replay.tables);
             gaps.push(gap(&name,replay.rows("tasks"),"Dependent path truncated at suppressed write; post-write receipts and transitions were not simulated"));
         }
         if recorder.failures().len() > missing_start && name != "advance" {

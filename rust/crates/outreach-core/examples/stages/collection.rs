@@ -284,7 +284,26 @@ pub(crate) fn run(
             case["secret"].as_str().unwrap_or("secret").as_bytes(),
         )?,
         "slot" => {
-            return Ok(outreach_core::sandbox_pool::live_reference(&row, &case["entry"]).into());
+            let python_record_live =
+                outreach_core::sandbox_pool::live_reference(&row, &case["entry"]);
+            let mut rust_row = row.clone();
+            if let Some(cleanup) = case.get("rust_cleanup") {
+                // Map the Python transport-exception record to the Rust adapter's
+                // uncertain-stop record. Both must retain the same occupied slot.
+                assert!(row["data"]["cleanup"].get("agent_id").is_none());
+                assert_eq!(cleanup["agent_id"], row["data"]["agent_id"]);
+                assert_eq!(cleanup["errors"], Value::Array(vec![]));
+                assert_eq!(cleanup["stop_outcome"], "uncertain");
+                rust_row["data"]["cleanup"] = cleanup.clone();
+                let rust_record_live =
+                    outreach_core::sandbox_pool::live_reference(&rust_row, &case["entry"]);
+                assert!(python_record_live && rust_record_live);
+                assert_eq!(rust_record_live, python_record_live);
+                assert_eq!(rust_record_live, case["expected_result"] == true);
+            }
+            return Ok(
+                outreach_core::sandbox_pool::live_reference(&rust_row, &case["entry"]).into(),
+            );
         }
         _ => unreachable!(),
     }

@@ -151,8 +151,12 @@ def candidates():
     for status in (401,408,429,500,502,503,504,403):
         c=base('retire-http-'+str(status),'retire','awaiting-review',dict(agent_id='agt_original',result=result()))
         c['provider']['retire_error']={'type':'HTTPError','message':f'HTTP Error {status}: Synthetic refusal','status':status,'body':''};yield c
-    for name,cleanup in [('active',{}),('uncertain-stop',{'agent_id':'agt_original','errors':[],'stop_outcome':'uncertain','transport_retries':1,'transport_error_class':'network','transport_error':'TimeoutError: stop response lost'}),('accepted-stop',{'agent_id':'agt_original','errors':[]}),('stopped',{'stopped':True}),('stopping',{'status':'stopping'}),('error',{'agent_id':'agt_original','errors':['refused']})]:
-        c=base('slot-'+name,'slot','running' if name=='active' else 'awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_pool',cleanup=cleanup));c['entry']={'sandbox_id':'sbx_pool'};yield c
+    for name,cleanup in [('active',{}),('uncertain-stop',{'transport_retries':1,'transport_error_class':'network','transport_error':'TimeoutError: stop response lost','next_at':runner.NOW+60}),('accepted-stop',{'agent_id':'agt_original','errors':[]}),('stopped',{'stopped':True}),('stopping',{'status':'stopping'}),('error',{'agent_id':'agt_original','errors':['refused']})]:
+        c=base('slot-'+name,'slot','running' if name=='active' else 'awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_pool',cleanup=cleanup));c['entry']={'sandbox_id':'sbx_pool'}
+        if name=='uncertain-stop':
+            # Python raises before returning cleanup; Rust retains the lost stop's handle.
+            c['rust_cleanup']=dict(agent_id='agt_original',stopped=False,deleted=False,errors=[],cleanup_started_at=runner.NOW,status='ready',stop_outcome='uncertain',stop_key='original-stop',stop_transport_error={'action':'stop','status':None,'error':'null'})
+        yield c
     for name,count,state in [('one',1,'superseded'),('bound',8,'superseded'),('errors',2,'held'),('deleted',1,'held'),('current',1,'held'),('active',1,'running')]:
         history=[{'agent_id':'agt_history_'+str(i)} for i in range(count)]
         if name=='errors':history[0]['cleanup_errors']=3
@@ -294,6 +298,20 @@ def extract():
 
 
 class CollectionTests(unittest.TestCase):
+    def test_uncertain_stop_uses_python_transport_recovery_record(self):
+        case=next(c for c in candidates() if c['id']=='collection-slot-uncertain-stop')
+        expected=row(case)['data']['cleanup']
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            tasks=Tasks(Path(directory)/'state.sqlite3',clock=lambda:case['now'])
+            stack.callback(tasks.close)
+            runner.load(tasks,case['initial_rows'])
+            original=tasks.get(case['task_id']);original['data'].pop('cleanup')
+            ledger=SimpleNamespace(tasks=tasks,save=lambda:None)
+            self.assertTrue(control.recover_cleanup_transport_exception(ledger,original,TimeoutError('stop response lost'),case['config']))
+            self.assertEqual(tasks.get(case['task_id'])['data']['cleanup'],expected)
+        self.assertNotIn('agent_id',expected)
+        self.assertTrue(capture(case)['expected_result'])
+
     def test_python_first_cases(self):
         for case in candidates():
             with self.subTest(case=case['id']):

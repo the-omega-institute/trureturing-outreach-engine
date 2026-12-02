@@ -36,7 +36,39 @@ pub struct Budget {
     finished: BTreeSet<String>,
     stage_started: BTreeMap<String, f64>,
 }
+/// Only these fields can change while collection processes one advance unit.
+pub(super) struct AdvanceBudget {
+    unit: String,
+    pending: Option<Vec<String>>,
+    resume: Option<String>,
+    exhausted: bool,
+    started: Option<f64>,
+}
 impl Budget {
+    pub(super) fn begin_advance(&self) -> AdvanceBudget {
+        AdvanceBudget {
+            unit: self.unit.clone(),
+            pending: self.pending.get("advance").cloned(),
+            resume: self.resume.clone(),
+            exhausted: self.exhausted,
+            started: self.stage_started.get("advance").copied(),
+        }
+    }
+    pub(super) fn restore_advance(&mut self, before: AdvanceBudget) {
+        self.unit = before.unit;
+        if let Some(pending) = before.pending {
+            self.pending.insert("advance".into(), pending);
+        } else {
+            self.pending.remove("advance");
+        }
+        self.resume = before.resume;
+        self.exhausted = before.exhausted;
+        if let Some(started) = before.started {
+            self.stage_started.insert("advance".into(), started);
+        } else {
+            self.stage_started.remove("advance");
+        }
+    }
     pub fn new(started: f64, seconds: f64, grace: f64, deferred: &Value) -> Result<Self> {
         if ![started, seconds, grace].iter().all(|n| n.is_finite()) || seconds < 0. || grace < 0. {
             return Err(outreach_canon::Error::new("Invalid tick budget"));

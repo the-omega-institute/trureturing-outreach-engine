@@ -76,6 +76,11 @@ upper/NFKC tables from the selected interpreter.
 Canon tests read committed JSON directly; ledger tests invoke Python to create
 a temporary synthetic database through the existing Python writer. No private
 inputs or current source snapshots enter committed vectors.
+The `outreach-cli` unit test
+`tick::collection::tests::io_deadline_and_exhaustion_match_python_tick_ports`
+also invokes `python3.12` and imports `managed.tick` from the engine checkout to
+compare the production Python deadlines and deferred-budget state with Rust.
+Running the workspace tests requires that interpreter and the `managed/` sources.
 
 The dependency audit allows MIT, Apache-2.0, BSD-3-Clause and Zlib licenses and denies
 advisories, yanked dependencies, duplicate dependency versions, wildcard versions,

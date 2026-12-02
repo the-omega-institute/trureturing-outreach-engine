@@ -1,6 +1,6 @@
 //! All network paths cross this gate. Mutation bytes reach only the recorder.
 //! A blocked write returns an error, never a fabricated provider receipt.
-use super::{Clock, error};
+use super::{Clock, collection::TaskTables, error};
 use outreach_canon::{Value, sha256};
 use outreach_core::{array, mathesis_delivery::StageResult, object, s, string};
 use std::{
@@ -17,10 +17,23 @@ struct Record {
     actions: Vec<Value>,
     reads: Vec<Value>,
     tasks: Vec<String>,
-    checkpoint: Option<Value>,
-    first_effect: Option<Value>,
+    checkpoint: Option<Checkpoint>,
+    first_effect: Option<Checkpoint>,
     failures: Vec<Value>,
     operation: Option<String>,
+}
+#[derive(Clone)]
+pub(super) enum Checkpoint {
+    Stage(Value),
+    Task(TaskTables),
+}
+impl Checkpoint {
+    pub(super) fn restore(self, tables: &mut Value) {
+        match self {
+            Self::Stage(before) => *tables = before,
+            Self::Task(before) => before.restore(tables),
+        }
+    }
 }
 impl Recorder {
     pub fn operation(&self, key: Option<&str>) {
@@ -31,16 +44,28 @@ impl Recorder {
         r.stage = stage.into();
         r.task.clear();
         r.first_effect = None;
-        r.checkpoint = Some(tables.clone());
+        r.checkpoint = Some(Checkpoint::Stage(tables.clone()));
         r.tasks = array(&tables["tasks"]["rows"])
             .iter()
             .map(|r| s(&r["id"]).into())
             .collect();
     }
-    pub fn checkpoint(&self, tables: &Value) {
-        self.0.lock().expect("recorder").checkpoint = Some(tables.clone());
+    pub(super) fn begin_task(&self, id: &Value, tables: &Value) {
+        let mut r = self.0.lock().expect("recorder");
+        r.stage = "advance".into();
+        r.task = s(id).into();
+        r.first_effect = None;
+        r.checkpoint = Some(Checkpoint::Task(TaskTables::capture(id, tables)));
+        r.tasks = vec![s(id).into()];
     }
-    pub fn first_effect(&self) -> Option<Value> {
+    pub fn checkpoint(&self, tables: &Value) {
+        let mut r = self.0.lock().expect("recorder");
+        r.checkpoint = Some(match &r.checkpoint {
+            Some(Checkpoint::Task(before)) => Checkpoint::Task(before.refresh(tables)),
+            _ => Checkpoint::Stage(tables.clone()),
+        });
+    }
+    pub(super) fn first_effect(&self) -> Option<Checkpoint> {
         self.0.lock().expect("recorder").first_effect.clone()
     }
     pub fn failures(&self) -> Vec<Value> {

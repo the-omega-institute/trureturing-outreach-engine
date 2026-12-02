@@ -132,7 +132,7 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
     let retiring = truth(&c["deleted"])
         || truth(&c["stopped"])
         || ["stopping", "stopped", "deleting", "deleted"].contains(&s(&c["status"]))
-        || (truth(&c["agent_id"]) && !truth(&c["errors"]));
+        || (truth(&c["agent_id"]) && !truth(&c["errors"]) && c["stop_outcome"] != "uncertain");
     references(d, entry) && (active(&row["state"]) || (truth(&d["agent_id"]) && !retiring))
 }
 pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
@@ -1377,7 +1377,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uncertain_stop_with_agent_and_no_errors_matches_python_retiring_marker() {
+    fn uncertain_stop_keeps_slot_until_a_confirmed_stop_observation() {
         let entry = object([("sandbox_id", "sbx_a".into())]);
         for status in [
             "ready", "working", "stopping", "stopped", "deleting", "deleted",
@@ -1401,9 +1401,10 @@ mod tests {
                     ]),
                 ),
             ]);
-            // Python-first collection-slot-uncertain-stop fixes this marker's
-            // behavior independently of the provider observation status.
-            assert!(!live_reference(&row, &entry));
+            assert_eq!(
+                live_reference(&row, &entry),
+                ["ready", "working"].contains(&status)
+            );
         }
     }
 

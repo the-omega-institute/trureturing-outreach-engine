@@ -61,7 +61,7 @@ def candidates():
         c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}]*refusals
         yield c
     c=base('final-message-only');c['provider']['output']=[{'type':'message','content':[{'type':'output_text','text':'old progress'}]},{'type':'tool','content':[]},{'type':'message','content':[{'type':'output_text','text':json.dumps(result())}]}];yield c
-    c=base('read-capacity-deferred','read');c['artifact']=artifact();c['read_remaining']=2;c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}];yield c
+    c=base('read-capacity-deferred','read');c['artifact']=artifact();c['read_remaining']=2;c['read_unit_remaining']=240;c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}];yield c
     for name in ('corrected','repair-limit','lost-repair','replay-repair'):
         c=base('advance-'+name,'advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',repair_attempts=1 if name=='repair-limit' else 0))
         if name=='repair-limit':c['provider']['result']['unexpected']=True
@@ -151,7 +151,7 @@ def candidates():
     for status in (401,408,429,500,502,503,504,403):
         c=base('retire-http-'+str(status),'retire','awaiting-review',dict(agent_id='agt_original',result=result()))
         c['provider']['retire_error']={'type':'HTTPError','message':f'HTTP Error {status}: Synthetic refusal','status':status,'body':''};yield c
-    for name,cleanup in [('active',{}),('uncertain-stop',{'transport_retries':1,'transport_error_class':'network','transport_error':'TimeoutError: stop response lost'}),('accepted-stop',{'agent_id':'agt_original','errors':[]}),('stopped',{'stopped':True}),('stopping',{'status':'stopping'}),('error',{'agent_id':'agt_original','errors':['refused']})]:
+    for name,cleanup in [('active',{}),('uncertain-stop',{'agent_id':'agt_original','errors':[],'stop_outcome':'uncertain','transport_retries':1,'transport_error_class':'network','transport_error':'TimeoutError: stop response lost'}),('accepted-stop',{'agent_id':'agt_original','errors':[]}),('stopped',{'stopped':True}),('stopping',{'status':'stopping'}),('error',{'agent_id':'agt_original','errors':['refused']})]:
         c=base('slot-'+name,'slot','running' if name=='active' else 'awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_pool',cleanup=cleanup));c['entry']={'sandbox_id':'sbx_pool'};yield c
     for name,count,state in [('one',1,'superseded'),('bound',8,'superseded'),('errors',2,'held'),('deleted',1,'held'),('current',1,'held'),('active',1,'running')]:
         history=[{'agent_id':'agt_history_'+str(i)} for i in range(count)]
@@ -161,6 +161,59 @@ def candidates():
         if name=='current':d['agent_id']=history[0]['agent_id'];d['cleanup']={'deleted':True}
         if name=='active':d.update(agent_id='agt_original',response_id='resp_original')
         c=base('history-'+name,'advance',state,d);c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])};yield c
+    for name in ('tiers','saved-deferrals','priority-queued','saved-completion','slow-observation','window-reset','window-expired','stage-limit','history-quota','pool-observe'):
+        c=base('order-'+name,'advance','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'stopped':True}))
+        c['tick_seconds']=30 if name=='stage-limit' else 540
+        original=row(c)
+        def add(task,state,data):
+            rr=copy.deepcopy(original);rr.update(id=task,owner=task,state=state,data=data)
+            rr['request'].update(id=task,owner=task);rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
+        add('queued','queued',{})
+        add('slot-holder','awaiting-review',dict(agent_id='agt_slot',result=result('slot-holder')))
+        add('running','running',dict(agent_id='agt_running',response_id='resp_running'))
+        add('history','superseded',dict(execution_history=[dict(agent_id='agt_history_'+str(i)) for i in range(8 if name=='history-quota' else 1)]))
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        if name in {'saved-deferrals','priority-queued','saved-completion'}:c['previous_units']={'advance':['history-history-0','collection-task','running']}
+        if name=='priority-queued':c['config']['sandbox_pool']={'max_sandboxes':1,'agents_per_sandbox':6,'prioritize_correspondence_notes':True,'groups':[{'name':'mail','kinds':['reply','research'],'max_sandboxes':1}]}
+        if name=='slow-observation':c['provider']['response_elapsed']=25
+        if name=='saved-completion':
+            c['initial_rows']['tasks']['rows'][-2]['data']['completed_response']={'response_id':'resp_running','text':json.dumps(result('running'))}
+        if name in {'window-reset','window-expired','stage-limit'}:
+            add('later','running',dict(agent_id='agt_later',response_id='resp_later',completed_response={'response_id':'resp_later','text':json.dumps(result('later'))}))
+
+            c['queued_elapsed']=130 if name=='window-reset' else 1
+            a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+            c['provider']['artifact_elapsed']=150 if name=='window-expired' else 40 if name=='stage-limit' else 131
+        if name in {'tiers','pool-observe'}:
+            add('unhealthy','awaiting-review',dict(agent_id='agt_unhealthy',result=result('unhealthy'),pool_sandbox_id='sbx_unhealthy'))
+            c['config']['sandbox_pool']={'max_sandboxes':2,'agents_per_sandbox':6}
+            for state in c['initial_rows']['pipeline_state']['rows']:
+                if state['key']=='sandbox_pool':state['payload']=[{'sandbox_id':'sbx_unhealthy','state':'credential_rotating','agents_placed':1,'idle_since':0}]
+            c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        yield c
+    c=base('history-reactivated','advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',execution_history=[{'agent_id':'agt_history_old'}]))
+    rr=copy.deepcopy(row(c));rr.update(id='other-history',state='superseded',owner='other',data={'execution_history':[{'agent_id':'agt_other_'+str(i)} for i in range(6)]});rr['request'].update(id='other-history',owner='other');rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
+    c['provider']['response_status']='in_progress';c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])};yield c
+    for checked in (False,True):
+        c=base('failed-credit-'+str(checked),'retire','failed',dict(agent_id='agt_original',response_id='resp_original',reason='Original CMA response ended failed',credit_checked=checked))
+        # Recovery itself is outside this slice; decline its read unit.
+        yield c
+    for kind in ('reply','firstcontact','research'):
+        c=base('mailbox-wait-'+kind,'advance','held',dict(agent_id='agt_original',result=result(),mailbox_retry={'status':'scheduled','next_at':runner.NOW+30}))
+        rr=row(c);rr['kind']=kind;rr['request']['kind']=kind;rr['request_hash']=digest(rr['request']);c['config']['kinds']={kind:True};yield c
+    for name in ('hold','incomplete','retire','retire-timeout','cross-stage','cross-unit'):
+        c=base('slow-'+name,'retire' if name.startswith('retire') else 'collect','awaiting-review' if name.startswith('retire') else 'running')
+        c['tick_seconds']=30 if name=='cross-stage' else 540
+        if name.startswith('retire'):row(c)['data']['result']=result();c['provider']['retire_elapsed']=25
+        elif name=='incomplete':c['provider'].update(response_status='in_progress',response_elapsed=25)
+        else:
+            a=artifact();c['provider']['result']['artifacts']=[a];c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}
+            c['provider']['artifact_elapsed']=25 if name=='hold' else 20
+            c['provider']['read_elapsed']=40 if name=='cross-stage' else 240 if name=='cross-unit' else 25
+            if name=='hold':c['provider']['result']['outcome']='hold';c['provider']['corrupt']=True
+        if name=='retire-timeout':c['provider']['retire_error']={'type':'TimeoutError','message':'Synthetic slow retirement'}
+        yield c
     for name in ('valid','stale-digest','stale-revision','bad-signature','duplicate'):
         check={'kind':'cma-agent-cleanup','reason':'verify original Agent'}
         c=base('ack-'+name,'ack','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'operator_check':check,'cleanup_attempts':3,'transport_retries':3,'next_at':runner.NOW+60,'cleanup_started_at':1,'stop_key':'original-stop','stop_outcome':'uncertain'}))
@@ -177,8 +230,12 @@ class Provider:
     def __init__(self, case):self.clock=[0.0];self.case=copy.deepcopy(case);self.errors=list(case['provider'].get('artifact_errors',[]));self.repo='fixture/repo'
     def request(self,path):return {'status':'ready'}
     def response(self,response):
-        p=self.case['provider'];v=p['result'];text=v if isinstance(v,str) else json.dumps(v)
-        return {'status':'completed','output':p.get('output',[{'type':'message','content':[{'type':'output_text','text':text}]}])}
+        p=self.case['provider'];self.clock[0]=p.get('response_elapsed',self.clock[0]);v=copy.deepcopy(p['result']);
+        if response=='resp_running' and isinstance(v,dict):
+            v['task_id']='running'
+            for a in v['artifacts']:a['release_tag']='outreach-task-running'
+        text=v if isinstance(v,str) else json.dumps(v)
+        return {'status':p.get('response_status','completed'),'output':p.get('output',[{'type':'message','content':[{'type':'output_text','text':text}]}])}
     def admit(self,agent,prompt,key):
         if 'admit_error' in self.case['provider']:runner.raise_error(self.case['provider']['admit_error'])
         return {'response_id':'resp_repaired'}
@@ -195,6 +252,7 @@ class Provider:
         name=args[args.index('--pattern')+1];raw=base64.b64decode(p['files'][name]);raw=b'X'*len(raw) if p.get('corrupt') else raw
         (Path(args[args.index('--dir')+1])/name).write_bytes(raw)
     def retire(self,*args,**kw):
+        self.clock[0]=self.case['provider'].get('retire_elapsed',self.clock[0])
         if 'retire_error' in self.case['provider']:runner.raise_error(self.case['provider']['retire_error'])
         return copy.deepcopy(self.case['provider']['retire'])
 
@@ -222,7 +280,7 @@ def capture(case):
         try:
             with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):value=execute(case,ledger,root,cap.proxy('cma',p))
         except BaseException as e:error=runner.error_value(e)
-        case.update(script=cap.entries,update_times=used,error=error,expected_result=runner.encode(value),expected_final_rows=runner.logical(runner.dump(tasks)),expected_final_files=runner.files(root),expected_writes=runner.writes(cap.entries))
+        case.update(runtime=ledger._collection_runtime,tick_state=getattr(ledger,'_collection_tick_state',None),script=cap.entries,update_times=used,error=error,expected_result=runner.encode(value),expected_final_rows=runner.logical(runner.dump(tasks)),expected_final_files=runner.files(root),expected_writes=runner.writes(cap.entries))
     runner.execute(case)
     return case
 

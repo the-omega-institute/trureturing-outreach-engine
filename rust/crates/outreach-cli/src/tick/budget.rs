@@ -20,6 +20,7 @@ pub struct Reserve {
     pub dedicated: bool,
     pub hold: bool,
 }
+#[derive(Clone)]
 pub struct Budget {
     pub started: f64,
     pub deadline: f64,

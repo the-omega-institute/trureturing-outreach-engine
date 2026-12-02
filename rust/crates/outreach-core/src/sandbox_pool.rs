@@ -132,8 +132,15 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
     let retiring = truth(&c["deleted"])
         || truth(&c["stopped"])
         || ["stopping", "stopped", "deleting", "deleted"].contains(&s(&c["status"]))
-        || (truth(&c["agent_id"]) && !truth(&c["errors"]) && c["stop_outcome"] != "uncertain");
+        || (truth(&c["agent_id"]) && !truth(&c["errors"]));
     references(d, entry) && (active(&row["state"]) || (truth(&d["agent_id"]) && !retiring))
+}
+pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
+    for e in entries.as_array_mut().into_iter().flatten() {
+        if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
+            e["idle_since"] = now.clone();
+        }
+    }
 }
 pub fn placements(rows: &[Value], entry: &Value) -> i64 {
     let mut count = 0;
@@ -560,11 +567,7 @@ impl SandboxPool {
         Ok(e)
     }
     fn observe_live(&mut self, r: &mut Replay<'_>, rows: &[Value]) -> StageResult<()> {
-        for e in self.runtime["entries"].as_array_mut().into_iter().flatten() {
-            if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
-                e["idle_since"] = r.clock_value.clone();
-            }
-        }
+        observe_entries(&mut self.runtime["entries"], rows, &r.clock_value);
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         Ok(())
     }
@@ -1374,7 +1377,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uncertain_stop_keeps_slot_until_a_confirmed_stop_observation() {
+    fn uncertain_stop_with_agent_and_no_errors_matches_python_retiring_marker() {
         let entry = object([("sandbox_id", "sbx_a".into())]);
         for status in [
             "ready", "working", "stopping", "stopped", "deleting", "deleted",
@@ -1398,10 +1401,9 @@ mod tests {
                     ]),
                 ),
             ]);
-            assert_eq!(
-                live_reference(&row, &entry),
-                ["ready", "working"].contains(&status)
-            );
+            // Python-first collection-slot-uncertain-stop fixes this marker's
+            // behavior independently of the provider observation status.
+            assert!(!live_reference(&row, &entry));
         }
     }
 

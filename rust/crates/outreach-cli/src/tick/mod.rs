@@ -36,6 +36,7 @@ pub struct Clock {
     wall: f64,
     frozen: bool,
     artifact_deadline: Arc<Mutex<Option<f64>>>,
+    artifact_start_deadline: Arc<Mutex<Option<f64>>>,
 }
 impl Clock {
     #[allow(clippy::disallowed_methods)]
@@ -45,6 +46,7 @@ impl Clock {
             wall,
             frozen,
             artifact_deadline: Arc::new(Mutex::new(None)),
+            artifact_start_deadline: Arc::new(Mutex::new(None)),
         }
     }
     pub fn elapsed(&self) -> f64 {
@@ -102,6 +104,12 @@ impl outreach_mail::Runtime for Clock {
 impl outreach_cma::transport::TimePort for Clock {
     fn remaining(&self) -> Option<Duration> {
         self.artifact_deadline
+            .lock()
+            .expect("deadline")
+            .map(|deadline| Duration::from_secs_f64((deadline - self.elapsed()).max(0.)))
+    }
+    fn file_start_remaining(&self) -> Option<Duration> {
+        self.artifact_start_deadline
             .lock()
             .expect("deadline")
             .map(|deadline| Duration::from_secs_f64((deadline - self.elapsed()).max(0.)))
@@ -660,6 +668,9 @@ pub fn run<T: ReadTransport + Send>(
         last_save: None,
         result_seconds: options.result_seconds,
         unit_seconds: options.result_unit_seconds,
+        recorder: recorder.clone(),
+        gaps: vec![],
+        boundary: None,
     };
     let mut contacts = env.tables["contacts"].clone();
     let mut store = Contacts {
@@ -840,6 +851,10 @@ pub fn run<T: ReadTransport + Send>(
                         gaps.push(gap("execution-admission", &uncovered, "Credit/execution recovery, admission gates, prompt preparation and creation remain uncovered"));
                     }
                     let rows = replay.rows("tasks").to_vec();
+                    // Task retirement observed live references before stopping
+                    // them. Carry that runtime forward into the same pool's idle
+                    // pass so it cannot overwrite the refreshed idle clock.
+                    p.runtime["entries"] = state(&replay.tables, "sandbox_pool");
                     let before_idle = replay.tables.clone();
                     let idle_failures = recorder.failures().len();
                     let idle = p.idle(&mut replay, &mut cma, &mut ports, &rows);

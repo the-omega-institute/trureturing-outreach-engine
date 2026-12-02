@@ -47,6 +47,11 @@ pub trait Transport: Sync {
 /// is sampled before every I/O and retry, including sequential file reads.
 pub trait TimePort: Sync {
     fn remaining(&self) -> Option<Duration>;
+    /// Starting/retrying a file read may also be bounded by a stage slice.
+    /// An already-started I/O uses only `remaining` (the unit deadline).
+    fn file_start_remaining(&self) -> Option<Duration> {
+        self.remaining()
+    }
     fn sleep(&self, delay: Duration);
 }
 pub struct UnboundedTime;

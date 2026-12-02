@@ -260,7 +260,10 @@ def execute(case, *, capture=False):
                 if case['stage'] == 'collection':
                     from collection import execute as collect
                     result = collect(case, ledger, root, script.adapter('cma', case['adapter_attributes'].get('cma')))
-                    if not capture: assert encode(result) == case['expected_result']
+                    if not capture:
+                        assert encode(result) == case['expected_result']
+                        assert ledger._collection_runtime == case['runtime'], f"{case['id']}: runtime differs"
+                        assert getattr(ledger,'_collection_tick_state',None) == case['tick_state'], f"{case['id']}: tick state differs"
                 elif case['stage'] == 'admission':
                     from admission import execute as admit
                     result = admit(case, ledger, root)

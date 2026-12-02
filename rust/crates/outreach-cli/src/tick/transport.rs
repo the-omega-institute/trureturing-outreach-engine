@@ -195,15 +195,21 @@ impl ReadTransport for Observations {
 }
 /// Live reads use the merged GitHub HTTP backend for byte exchange. The merged
 /// CMA/Graph/Mathesis adapters still construct/validate their own full requests.
-pub struct LiveReads(pub outreach_github::transport::Http<Clock>);
-impl ReadTransport for LiveReads {
+pub struct LiveReads<T = outreach_github::transport::Http<Clock>> {
+    pub http: T,
+    pub file_contents: bool,
+}
+impl<T: outreach_github::transport::Transport> ReadTransport for LiveReads<T> {
     fn get(&mut self, r: WireRequest) -> StageResult<WireResponse> {
-        use outreach_github::transport::{Request, Transport};
+        use outreach_github::transport::Request;
         if r.method != "GET" {
             return Err(error("ShadowWriteSuppressed"));
         }
+        if r.provider == "cma" && r.endpoint.contains("/files/content?") && !self.file_contents {
+            return Err(error("ShadowFileContentReadsDisabled"));
+        }
         let v = self
-            .0
+            .http
             .execute(&Request {
                 method: r.method,
                 url: r.endpoint,
@@ -412,6 +418,48 @@ mod tests {
                 body: vec![],
             })
         }
+    }
+    #[test]
+    fn live_file_content_reads_require_explicit_opt_in() {
+        struct Http(usize);
+        impl outreach_github::transport::Transport for Http {
+            fn execute(
+                &mut self,
+                _: &outreach_github::transport::Request,
+            ) -> Result<outreach_github::transport::Response, outreach_github::transport::Failure>
+            {
+                self.0 += 1;
+                Ok(outreach_github::transport::Response {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: vec![],
+                })
+            }
+        }
+        let mut live = LiveReads {
+            http: Http(0),
+            file_contents: false,
+        };
+        for opt_in in [false, true] {
+            live.file_contents = opt_in;
+            let result = live.get(WireRequest {
+                provider: "cma",
+                endpoint: "https://example.invalid/api/v1/agents/agt_a/files/content?path=file"
+                    .into(),
+                method: "GET".into(),
+                key: None,
+                headers: BTreeMap::new(),
+                body: vec![],
+                timeout: None,
+                limit: None,
+                redirects: false,
+            });
+            assert_eq!(result.is_ok(), opt_in);
+            if let Err(e) = result {
+                assert_eq!(e.summary["type"], "ShadowFileContentReadsDisabled");
+            }
+        }
+        assert_eq!(live.http.0, 1);
     }
     #[test]
     fn transport_cannot_send_any_mutation_and_records_exact_bytes() {

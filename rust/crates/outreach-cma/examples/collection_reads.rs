@@ -17,7 +17,11 @@ use std::{
     time::Duration,
 };
 #[derive(Clone)]
-struct Script(Arc<Mutex<(Vec<Value>, usize)>>, Option<Duration>);
+struct Script(
+    Arc<Mutex<(Vec<Value>, usize)>>,
+    Option<Duration>,
+    Option<Duration>,
+);
 impl Script {
     fn call(&self, adapter: &str, method: &str, args: Vec<Value>) -> Value {
         let mut state = self.0.lock().unwrap();
@@ -87,6 +91,9 @@ impl Credentials for Key {
 }
 impl TimePort for Script {
     fn remaining(&self) -> Option<Duration> {
+        self.2.or(self.1)
+    }
+    fn file_start_remaining(&self) -> Option<Duration> {
         self.1
     }
     fn sleep(&self, d: Duration) {
@@ -101,6 +108,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let script = Script(
             Arc::new(Mutex::new((array(&c["script"]).to_vec(), 0))),
             c["read_remaining"].as_f64().map(Duration::from_secs_f64),
+            c["read_unit_remaining"]
+                .as_f64()
+                .map(Duration::from_secs_f64),
         );
         let a = c["artifact"].clone();
         let agent = s(&c["initial_rows"]["tasks"]["rows"][0]["data"]["agent_id"]).to_owned();

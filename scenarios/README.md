@@ -346,7 +346,7 @@ check all nine stages with hooks enabled and unset, and replay the four legacy
 cases with newly recorded ancestry plus the round-three BaseException-only case.
 
 
-`test_collection.py` adds 97 Python-first cases for completed CMA results,
+`test_collection.py` adds 119 Python-first cases for completed CMA results,
 artifact preservation/readback, packet expansion, metadata admission, repair
 requests, retirement, signed acknowledgements and historical cleanup. Refresh
 only this slice with `python3.12 scenarios/test_collection.py --extract`.
@@ -359,7 +359,20 @@ Four `read` cases also run through the merged Rust CMA adapter using a synthetic
 transport and recorded sleeps, checking zero, one and two `file_capacity`
 refusals, plus a retry deferred by its remaining budget. They share the same scripts and byte results with Python's
 `read_agent_artifact`; `rust/scenarios.py` combines those counts with the pure
-core runner. The other 93 cases compare full logical tables, ordered service
-calls, writes, exact errors and update clocks. All 97 fixtures are synthetic.
+core runner. The other 115 cases compare full logical tables, ordered service
+calls, writes, exact errors and update clocks. All 119 fixtures are synthetic.
 Historical cases include a verified `saved_input` receipt, binding their original
 handles to the supplied starting snapshot without inventing a forced Python save.
+
+The collection review adds 22 cases for retirement skips, artifact I/O deadlines,
+slow-call backoff, pool observation, global work tiers, saved deferrals, collection
+window restart and expiry, stage exhaustion and historical quota retention when
+a parent becomes active. Collection and retirement cases now run through
+`control.advance` and Rust `collection::advance` with matching unit admission.
+Runtime observations compare actual deferrals, per-artifact I/O deadlines and
+consumed history slots, alongside pending/resume/exhaustion state. The
+`slot-uncertain-stop` input includes `agent_id`, empty errors and
+`stop_outcome: "uncertain"`, exercising the live-reference branch directly.
+Health/idle and recovery use their independent scenario slices; collection
+fixtures retain the supplied pool entries so retirement's `observe_live` is
+checked at its own boundary.

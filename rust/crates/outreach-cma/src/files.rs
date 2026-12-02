@@ -128,7 +128,11 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     if abort.load(Ordering::SeqCst) {
                         return Err(e);
                     }
-                    if self.time.remaining().is_some_and(|left| left <= delay) {
+                    if self
+                        .time
+                        .file_start_remaining()
+                        .is_some_and(|left| left <= delay)
+                    {
                         let mut deferred = e;
                         deferred.kind = ProblemKind::FileDeferred;
                         return Err(deferred);

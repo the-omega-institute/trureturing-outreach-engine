@@ -12,7 +12,7 @@ use outreach_core::{
     s, string,
 };
 use std::{cell::RefCell, rc::Rc};
-struct AgentsFake(Fake);
+struct AgentsFake(Fake, Option<(u64, String)>);
 impl Agents for AgentsFake {
     fn create(&mut self, _: Persisted<CreateIntent>) -> StageResult<Value> {
         unreachable!()
@@ -36,8 +36,16 @@ impl Agents for AgentsFake {
         unreachable!()
     }
     fn retire(&mut self, p: Persisted<RetireIntent>) -> StageResult<Value> {
-        self.0.0.borrow_mut().depend(&p);
         let i = p.intent();
+        if i.key.starts_with("outreach-retire-history-") {
+            if self.1.as_ref().is_none_or(|(generation, digest)| {
+                *generation != p.generation() || digest != p.snapshot_digest()
+            }) {
+                self.0.0.borrow_mut().failure = true;
+            }
+        } else {
+            self.0.0.borrow_mut().depend(&p);
+        }
         self.0.call(
             "retire",
             vec![
@@ -126,18 +134,78 @@ impl Artifacts for Files {
         Ok(bytes(&e["download"]["base64"]))
     }
 }
-struct Time(Rc<RefCell<Script>>, bool, f64);
+struct Time {
+    script: Rc<RefCell<Script>>,
+    tick: bool,
+    limit: f64,
+    observations: Vec<Value>,
+    pending: Vec<String>,
+    exhausted: bool,
+    resume: Value,
+    stages: Vec<String>,
+    history: usize,
+    queued_elapsed: Option<f64>,
+    last_save: f64,
+}
 impl Runtime for Time {
     fn now(&self) -> f64 {
-        self.0.borrow().clock
+        self.script.borrow().clock
     }
     fn limit(&self) -> f64 {
-        self.2
+        self.limit
     }
     fn tick(&self) -> bool {
-        self.1
+        self.tick
     }
-    fn defer(&mut self, _: &str) {}
+    fn defer(&mut self, key: &str) {
+        if self.tick {
+            if self.now() >= self.limit && !self.exhausted {
+                self.exhausted = true;
+                if let Some(i) = self.stages.iter().position(|s| s == "advance") {
+                    self.resume =
+                        string(&self.stages[if i + 1 == self.stages.len() { i } else { i + 1 }]);
+                }
+            }
+            if !self.pending.iter().any(|v| v == key) {
+                self.observations
+                    .push(Value::Array(vec![string("defer"), string(key)]));
+                self.pending.push(key.into());
+            }
+        }
+    }
+    fn artifact_deadline(&mut self, deadline: Option<f64>) {
+        self.observations.push(Value::Array(vec![
+            string("artifact_deadline"),
+            deadline
+                .map(|v| outreach_canon::float(v).expect("deadline"))
+                .unwrap_or(Value::Null),
+        ]));
+    }
+    fn begin_task(&mut self, row: &Value, _: &Value) {
+        if self.tick && self.now() < self.limit {
+            self.pending.retain(|v| v != s(&row["id"]));
+        }
+        if row["id"] == "queued"
+            && self.now() < self.limit
+            && let Some(at) = self.queued_elapsed
+        {
+            let now = self.now();
+            self.script.borrow_mut().clock = now.max(at);
+        }
+    }
+    fn last_artifact_save(&self) -> Option<f64> {
+        Some(self.last_save)
+    }
+    fn artifact_saved(&mut self, at: f64) {
+        self.last_save = at;
+    }
+    fn history_slot(&mut self) -> bool {
+        let allowed = self.history > 0;
+        self.history = self.history.saturating_sub(1);
+        self.observations
+            .push(Value::Array(vec![string("history_slot"), allowed.into()]));
+        allowed
+    }
 }
 pub(crate) fn run(
     r: &mut Replay<'_>,
@@ -151,18 +219,38 @@ pub(crate) fn run(
         .find(|r| r["id"] == case["task_id"])
         .expect("scenario row")
         .clone();
-    let mut agents = AgentsFake(Fake(script.clone(), "cma".into()));
+    let mut agents = AgentsFake(
+        Fake(script.clone(), "cma".into()),
+        case.get("saved_input").map(|v| {
+            (
+                v["generation"].as_u64().unwrap_or(0),
+                s(&v["digest"]).into(),
+            )
+        }),
+    );
     let mut files = Files {
         fake: Fake(script.clone(), "releases".into()),
         repo: case["adapter_attributes"]["releases"]["repo"]
             .as_str()
             .map(str::to_owned),
     };
-    let mut rt = Time(
+    script.borrow_mut().clock = case["clock_start"].as_f64().unwrap_or(0.);
+    let mut rt = Time {
         script,
-        case.get("tick_seconds").is_some(),
-        case["tick_seconds"].as_f64().unwrap_or(f64::INFINITY),
-    );
+        tick: case.get("tick_seconds").is_some(),
+        limit: case["tick_seconds"].as_f64().unwrap_or(f64::INFINITY),
+        observations: vec![],
+        pending: vec![],
+        exhausted: false,
+        resume: Value::Null,
+        stages: case
+            .get("stages")
+            .map(|v| array(v).iter().map(|v| s(v).to_owned()).collect())
+            .unwrap_or_else(|| vec!["advance".into(), "delivery".into()]),
+        history: 6,
+        queued_elapsed: case["queued_elapsed"].as_f64(),
+        last_save: case["clock_start"].as_f64().unwrap_or(0.),
+    };
     if ["collect", "retire", "advance"].contains(&s(&case["operation"])) {
         p.save(&r.tables)?;
     }
@@ -170,10 +258,15 @@ pub(crate) fn run(
         artifact_workers: case["constants"]["managed.control.ARTIFACT_WORKERS"]
             .as_u64()
             .unwrap_or(4) as usize,
+        collect_results: case["operation"] != "retire",
+        repair_results: case["operation"] != "collect",
+        retire_tasks: case["operation"] != "collect",
         ..Default::default()
     };
     match s(&case["operation"]) {
-        "advance" => collection::advance(r, &mut agents, &mut files, p, &mut rt, &options)?,
+        "advance" | "collect" | "retire" => {
+            collection::advance(r, &mut agents, &mut files, p, &mut rt, &options)?
+        }
         "repair" => {
             collection::queue_repair(
                 r,
@@ -193,12 +286,42 @@ pub(crate) fn run(
         "slot" => {
             return Ok(outreach_core::sandbox_pool::live_reference(&row, &case["entry"]).into());
         }
-        "retire" => collection::retire(r, &mut agents, p, &row)?,
-        "collect" => {
-            agents.agent(s(&row["data"]["agent_id"]))?;
-            collection::collect_task(r, &mut agents, &mut files, p, &mut rt, &row, &options)?;
-        }
         _ => unreachable!(),
+    }
+    let tick_state = if rt.tick {
+        object([
+            (
+                "pending",
+                if rt.pending.is_empty() {
+                    object([])
+                } else {
+                    object([(
+                        "advance",
+                        Value::Array(rt.pending.iter().map(string).collect()),
+                    )])
+                },
+            ),
+            ("exhausted", rt.exhausted.into()),
+            ("resume", rt.resume),
+        ])
+    } else {
+        Value::Null
+    };
+    if Value::Array(rt.observations.clone()) != case["runtime"] || tick_state != case["tick_state"]
+    {
+        if std::env::var_os("OUTREACH_SCENARIO_DEBUG").is_some() {
+            eprintln!(
+                "runtime actual={:?} expected={:?} tick actual={:?} expected={:?}",
+                rt.observations, case["runtime"], tick_state, case["tick_state"]
+            );
+        }
+        // Runtime records participate in the same strict parity result.
+        return Err(outreach_core::mathesis_delivery::StageError {
+            summary: object([
+                ("type", string("AssertionError")),
+                ("message", string("Collection runtime differs")),
+            ]),
+        });
     }
     Ok(Value::Null)
 }

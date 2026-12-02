@@ -1,0 +1,110 @@
+//! Synthetic observations only; all queue transitions run in the production core.
+use outreach_canon::{Error, Result, Value};
+use outreach_core::{
+    admission::{self, Binding, Gates, Workflows},
+    array,
+    ingest::Replay,
+    mathesis_delivery::{StageError, StageResult},
+    object, s, string,
+    task_writes::{Edit, WORKFLOW_CHANGED},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Pins<'a>(&'a Value);
+impl Workflows for Pins<'_> {
+    fn current(&mut self, _: &str) -> Result<String> {
+        Ok(s(&self.0["workflow"]).into())
+    }
+    fn pinned(&mut self, request: &Value) -> Result<Option<String>> {
+        Ok(self.0["pin_workflows"][s(&request["source_revision"])]
+            .as_str()
+            .map(str::to_owned))
+    }
+    fn legacy(&mut self, _: &str, _: &str) -> Result<Option<String>> {
+        Ok(self.0["legacy_workflow"].as_str().map(str::to_owned))
+    }
+    fn binding(&mut self, _: &str) -> Result<Binding> {
+        let source = s(&self.0["revision"]);
+        let workflow = self.0["pin_workflows"][source]
+            .as_str()
+            .ok_or_else(|| Error::new("Synthetic workflow commit unavailable"))?;
+        Ok(Binding {
+            source: source.into(),
+            policy: None,
+            workflow: workflow.into(),
+        })
+    }
+}
+struct Slots<'a>(&'a Value);
+impl Gates for Slots<'_> {
+    fn slot(&mut self, row: &Value, _: &[Value]) -> Result<bool> {
+        Ok(!array(&self.0["slot_blocked"]).contains(&row["id"]))
+    }
+    fn queued(&mut self, _: &Value, _: &[Value]) -> Result<()> {
+        Ok(())
+    }
+}
+pub fn run(replay: &mut Replay<'_>, case: &Value) -> StageResult<Value> {
+    let mut execute = || -> Result<Value> {
+        let mut last = String::new();
+        for step in array(&case["steps"]) {
+            let id = if step["id"] == "$last" {
+                &last
+            } else {
+                s(&step["id"])
+            };
+            let row = replay
+                .rows("tasks")
+                .iter()
+                .find(|r| r["id"] == id)
+                .cloned()
+                .ok_or_else(|| Error::new("Unknown task"))?;
+            let expected = row["revision"].as_i64().unwrap_or(0);
+            match s(&step["op"]) {
+                "repin" => {
+                    let successor = replay.write_task(Edit::Repin {
+                        id,
+                        expected,
+                        workflow: s(&step["workflow"]),
+                        source: s(&step["source"]),
+                        policy: step["policy"].as_str(),
+                        reason: step["reason"].as_str().unwrap_or(WORKFLOW_CHANGED),
+                    })?;
+                    last = s(&successor["id"]).into();
+                }
+                "update" => {
+                    replay.write_task(Edit::Update {
+                        id,
+                        expected,
+                        state: s(&step["state"]),
+                        data: step["data"].clone(),
+                    })?;
+                }
+                _ => return Err(Error::new("unknown admission setup step")),
+            }
+        }
+        admission::admit(
+            replay,
+            &mut Pins(case),
+            &mut Slots(case),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .map(Value::Array)
+    };
+    execute().map_err(|e| StageError {
+        summary: object([
+            (
+                "type",
+                string(
+                    if e.to_string() == "Synthetic workflow commit unavailable" {
+                        "ValueError"
+                    } else {
+                        "GateError"
+                    },
+                ),
+            ),
+            ("message", string(e.to_string())),
+        ]),
+    })
+}

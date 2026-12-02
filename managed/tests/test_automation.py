@@ -1,5 +1,6 @@
 """Business-scenario acceptance with isolated CMA, Releases and mailbox fixtures."""
 import copy
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -1505,7 +1506,10 @@ class AutomationTests(unittest.TestCase):
         row=self.add();self.review(row,self.result(row,route='owner'),'BOUNCE');self.continue_work()
         child=self.ledger.tasks.all()[-1]
         for current in ['b'*64,'c'*64]:
-            with patch('managed.control.workflow',return_value=current):
+            # Defer at claim so the next policy edit still targets unstarted work.
+            with patch('managed.control.workflow',return_value=current), patch.object(control,'ROOT',self.root), \
+                    patch.object(control,'unit',side_effect=lambda ledger,lane,key,step=None:
+                                 nullcontext(step!='claim')):
                 advance(self.ledger,CMA(),self.cfg,self.folder,revision='c'*40)
             old=self.ledger.tasks.get(child['id'])
             child=self.ledger.tasks.get(old['data']['successor'])
@@ -1594,8 +1598,9 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(unmapped[0]['intake_reason'],'unregistered sender, no link to our Sent')
         # Intake still finds the original source-derived ID after a workflow
         # replacement, even when a later tick uses a different repository HEAD.
-        with patch('managed.control.workflow',return_value='c'*64):
-            advance(self.ledger,CMA(),self.cfg,self.folder,revision='c'*40)
+        with patch('managed.control.workflow',return_value='c'*64), patch.object(control,'ROOT',self.root), \
+                patch('managed.firstcontact_history.resolve_reply'):
+            advance(self.ledger,CMA(),self.cfg,self.folder,revision='c'*40,mailbox=box)
         old=self.ledger.tasks.get(row['id']);self.assertEqual(old['state'],'superseded')
         mailbox.intake(self.ledger,self.cfg,self.root,box,revision='d'*40,now=when)
         self.assertEqual(len(self.ledger.tasks.all()),2)

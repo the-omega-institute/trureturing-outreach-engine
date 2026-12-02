@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from datetime import datetime
 import hashlib
 import hmac
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from fixture_config import use_example_config
+from managed import control
 from managed.control import Ledger, advance
 from managed.pipeline import reconcile, source_gate, status, note_coverage, ZONE
 from managed.queue import canonical, digest
@@ -268,7 +270,9 @@ class PipelineTests(unittest.TestCase):
     def test_repin_relinks_source_and_approved_successor_derives_downstream(self):
         self.contacts=[self.contact()];self.write_tables();note=self.new_note()
         for current in ['b'*64,'c'*64]:
-            with patch('managed.control.workflow',return_value=current):
+            with patch('managed.control.workflow',return_value=current), patch.object(control,'ROOT',self.root), \
+                    patch.object(control,'unit',side_effect=lambda ledger,lane,key,step=None:
+                                 nullcontext(step!='claim')):
                 advance(self.ledger,CMA(),self.config,self.folder,revision='d'*40)
             old=self.ledger.tasks.get(note['id'])
             self.assertEqual(old['state'],'superseded')

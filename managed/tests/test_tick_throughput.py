@@ -22,10 +22,12 @@ import test_publication as publication_tests
 import test_sandbox_pool as pool_tests
 import test_tick_budget as budget_tests
 from test_tasks import request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class ThroughputTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name)
         self.clock = budget_tests.Clock()
@@ -331,11 +333,14 @@ class ThroughputTests(unittest.TestCase):
         self.config['max_active'] = 1
         self.running('done'); self.ledger.tasks.add(request('queued', 'other'))
         self.cma.completed = True
-        matches = control.matches_workflow
-        def slow_admission_check(row, *args, **kwargs):
-            if row['id'] == 'queued': self.clock.advance(6)
-            return matches(row, *args, **kwargs)
-        with patch('managed.control.matches_workflow', side_effect=slow_admission_check):
+        # Capacity remains a cheap admission check even when pins are deferred.
+        # Spend this synthetic deadline in capacity checking, not workflow IO.
+        execute = type(self.ledger.tasks.db).execute
+        def slow_capacity_check(db, sql, *args, **kwargs):
+            if sql.startswith('SELECT COUNT(*) FROM tasks WHERE state IN ('):
+                self.clock.advance(6)
+            return execute(db, sql, *args, **kwargs)
+        with patch.object(type(self.ledger.tasks.db), 'execute', new=slow_capacity_check):
             self.advance(seconds=5)
             self.assertEqual(self.ledger.tasks.get('done')['state'], 'running')
             self.assertIn('completed_response', self.ledger.tasks.get('done')['data'])

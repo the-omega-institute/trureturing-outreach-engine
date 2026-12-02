@@ -116,6 +116,10 @@ impl Replay<'_> {
                     }
                     request(&successor)?;
                     this.add_task(&successor)?;
+                    let queued = this.task(&string(&successor_id))?;
+                    let mut queued_data = queued["data"].clone();
+                    queued_data["queue_order"] = this.queue_order(&old)?;
+                    this.update(&queued, s(&queued["state"]), queued_data)?;
                     if truth(&old["data"]["credit_waiting"]) {
                         let queued = this.task(&string(&successor_id))?;
                         if queued["state"] == "queued" && unstarted(&queued) {
@@ -210,6 +214,23 @@ impl Replay<'_> {
             };
             this.task(&string(id))
         })
+    }
+    /// Supplied SQLite arrival keys take precedence over a replay's contiguous
+    /// synthetic arrival order. Repins always retain their first ancestor's key.
+    pub fn queue_order(&self, row: &Value) -> Result<Value> {
+        if let Some(key) = row["data"]
+            .get("queue_order")
+            .or_else(|| row.get("_replay_queue_order"))
+            .or_else(|| row.get("queue_order"))
+        {
+            return Ok(key.clone());
+        }
+        let index = self
+            .rows("tasks")
+            .iter()
+            .position(|r| r["id"] == row["id"])
+            .ok_or_else(|| outreach_canon::Error::new("Unknown task"))?;
+        Ok((index + 1).into())
     }
 }
 fn identity_hold(row: &Value) -> bool {

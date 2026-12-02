@@ -3661,5 +3661,17 @@
     "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-1",
     "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-2",
     "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-3"
+  ],
+  "test_admission.AdmissionTests.test_python_first_cases": [
+    "admission-queue-300-workflow-change",
+    "admission-queue-300-pin-mismatch",
+    "admission-successor-keeps-position",
+    "admission-repeated-repins-and-recovery",
+    "admission-unreached-queue-unchanged",
+    "admission-credit-refusal-no-churn",
+    "admission-dirty-current-pin-refused",
+    "admission-unavailable-old-pin",
+    "admission-unavailable-current-pin-refused",
+    "admission-legacy-alias-requires-new-request"
   ]
 }

@@ -10,10 +10,12 @@ from managed import control, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class MetadataAcceptanceTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.remote = PacketReleases()

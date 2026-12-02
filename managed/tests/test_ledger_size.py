@@ -14,6 +14,7 @@ from managed.queue import canonical, digest
 from managed.tasks import EVENT_COMPACTION, Tasks
 from test_review_binding import sign
 from test_tasks import CMA, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class CompactionTests(unittest.TestCase):
@@ -105,6 +106,7 @@ class CountingReleases(Releases):
 
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
         self.remote=CountingReleases();self.now=0
         self.ledger=Ledger(self.remote,self.folder,clock=lambda:self.now)

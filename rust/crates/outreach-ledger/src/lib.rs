@@ -80,14 +80,16 @@ pub(crate) fn read_tables(db: &Connection) -> Result<Value> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut pk: Vec<_> = columns.iter().filter(|(_, n)| *n > 0).collect();
         pk.sort_by_key(|(_, n)| *n);
-        let mut statement = db.prepare(&format!("SELECT * FROM {quoted} ORDER BY rowid"))?;
+        let mut statement = db.prepare(&format!(
+            "SELECT rowid AS _arrival,* FROM {quoted} ORDER BY rowid"
+        ))?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
         while let Some(row) = query.next()? {
             let mut values = Vec::new();
             for (i, (column, _)) in columns.iter().enumerate() {
                 use rusqlite::types::ValueRef;
-                let v = match row.get_ref(i)? {
+                let v = match row.get_ref(i + 1)? {
                     ValueRef::Null => Value::Null,
                     ValueRef::Integer(n) => n.into(),
                     ValueRef::Real(n) => outreach_canon::float(n)?,
@@ -131,6 +133,9 @@ pub(crate) fn read_tables(db: &Connection) -> Result<Value> {
             if name == "task_events" {
                 let raw: String = row.get("data")?;
                 values.push(("_replay_raw_data".into(), Value::String(raw)));
+            }
+            if name == "tasks" {
+                values.push(("_replay_queue_order".into(), row.get::<_, i64>(0)?.into()));
             }
             rows.push(Value::Object(values.into_iter().collect()));
         }

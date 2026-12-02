@@ -268,9 +268,12 @@ impl<'a> Replay<'a> {
             .ok_or_else(|| Error::new("Unknown task"))?;
         self.replace_row("tasks", index, c.row)
     }
-    pub(crate) fn update(&mut self, row: &Value, state: &str, data: Value) -> Result<()> {
+    pub(crate) fn update(&mut self, row: &Value, state: &str, mut data: Value) -> Result<()> {
         let current = self.task(&row["id"])?;
         require(current["revision"] == row["revision"], "Stale task writer")?;
+        if let Some(order) = current["data"].get("queue_order") {
+            data["queue_order"] = order.clone();
+        }
         let summary = event_summary(&data);
         let mut row = current;
         row["revision"] = increment(
@@ -450,7 +453,7 @@ impl<'a> Replay<'a> {
                 "Task ID already has different inputs; use a new revision ID",
             );
         }
-        let row = object([
+        let mut row = object([
             ("id", v["id"].clone()),
             ("request", v.clone()),
             ("request_hash", string(digest(v)?)),
@@ -461,6 +464,14 @@ impl<'a> Replay<'a> {
             ("data", object([])),
             ("updated", outreach_canon::float(self.now)?),
         ]);
+        if let Some(last) = self
+            .rows("tasks")
+            .iter()
+            .filter_map(|r| r["_replay_queue_order"].as_i64())
+            .max()
+        {
+            row["_replay_queue_order"] = increment(last)?.into();
+        }
         self.push_row("tasks", row.clone())?;
         self.event(&row, object([]))?;
         self.supersede(&row)
@@ -1468,6 +1479,13 @@ pub fn unstarted(row: &Value) -> bool {
 /// Sort rows by declared primary key and replace time values with their global
 /// dense rank. Equal times remain equal; every cross-table ordering is checked.
 pub fn logical_dump(mut tables: Value) -> Result<Value> {
+    if let Some(rows) = tables["tasks"]["rows"].as_array_mut() {
+        for r in rows {
+            if let Some(o) = r.as_object_mut() {
+                o.shift_remove("_replay_queue_order");
+            }
+        }
+    }
     if let Some(rows) = tables["task_events"]["rows"].as_array_mut() {
         for r in rows {
             if let Some(o) = r.as_object_mut() {

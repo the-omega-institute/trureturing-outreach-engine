@@ -49,7 +49,6 @@ TAG='outreach-control'
 MAIL_PACKET_MAX_BYTES=25*1024*1024
 RESULT_REPAIR_LIMIT=2
 WORKFLOW_REPIN_LIMIT=8
-WORKFLOW_UNAVAILABLE_REPIN_LIMIT=64
 TRANSIENT_HTTP={401,408,429,500,502,503,504}
 RESOLUTION_RETRIES=8
 RESULT_REPAIR_REASON='Completed CMA result needs repair: '
@@ -2523,7 +2522,8 @@ def dispatch_order(rows, config=None, correspondence=(), deferred=None):
     # Sandboxes frees CMA capacity before any queued task tries to start.
     ordered=sorted(rows,key=lambda r:(r['state']=='queued',
                                      0 if r['request']['inputs'].get('automation_parent') else 1,
-                                     0 if r['request']['inputs'].get('owner_ids') else 1))
+                                     0 if r['request']['inputs'].get('owner_ids') else 1,
+                                     r.get('queue_order',0)))
     config = config or {}
     ordered = interleave(ordered, config, correspondence)
     if correspondence_priority(config):
@@ -2610,7 +2610,8 @@ def lane_demand(row,tasks,config,active,ignore,revisions=None):
     recovery=row['data'].get('recovery',{})
     if recovery.get('status')=='lookup-pending':return False
     if recovery.get('status')=='retry-scheduled' and tasks.clock()<recovery['next_at']:return False
-    if not matches_workflow(row,workflow(row['kind'])):return False
+    # Unstarted demand can bind the current workflow when its slot opens.
+    if not unstarted(row) and not matches_workflow(row,workflow(row['kind'])):return False
     if any(owners(r,ignore)&owners(row,ignore) for r in active):return False
     try:queued_gates(row,tasks,revisions)
     except ValueError:return False
@@ -2708,7 +2709,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     fetched_revisions = set()
     pin_checks = {}
     repins = 0
-    unavailable_repins = 0
 
     current_policy = current_policy_revision()
 
@@ -2969,50 +2969,28 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             continue
         waiting = row['state'] in {'queued', 'held'} and unstarted(row)
         identity_hold = policy_mismatch_hold(row)
-        if waiting or identity_hold or row['state'] == 'queued':
+        if row['state'] == 'queued':
             if config['paused'] or not config['kinds'].get(row['kind'],False):continue
-            mismatch = pinned_workflow_mismatch(row, read_pinned_workflow) if waiting or identity_hold else False
-            stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS and row['state'] == 'held'
+            if not waiting and not matches_workflow(row, workflow(row['kind'])):
+                # Uncertain creation/admission intents keep their original keys.
+                tasks.update(row['id'],row['revision'],'held',{**data,'reason':WORKFLOW_CHANGED})
+                ledger.save();updates.append(row['id']);continue
+        elif waiting or identity_hold:
+            if config['paused'] or not config['kinds'].get(row['kind'],False):continue
+            mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
+            stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS
                           and data.get('reason') == WORKFLOW_CHANGED)
-            stale_queue = row['state'] == 'queued' and not matches_workflow(row, workflow(row['kind']))
-            if mismatch or stale_hold or stale_queue:
+            if mismatch or stale_hold:
                 if mismatch and repins >= WORKFLOW_REPIN_LIMIT:
                     continue
-                if waiting or identity_hold:
-                    revision = revision or source_head(ENGINE_ROOT)
-                    current_hash = request_binding(row['kind'], revision, current_policy)['workflow_hash']
-                    if mismatch or stale_hold or not matches_workflow(row, current_hash):
-                        if (row['state']=='held' and row['kind'] in CORRESPONDENCE_KINDS
-                                and supersede_if_covered(row)):continue
-                        reason = WORKFLOW_PIN_MISMATCH if mismatch else WORKFLOW_CHANGED
-                        tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
-                                    policy_revision=current_policy)
-                        repins += int(bool(mismatch))
-                        ledger.save();updates.append(row['id']);continue
-                else:
-                    tasks.update(row['id'],row['revision'],'held',{**data,'reason':WORKFLOW_CHANGED})
-                    ledger.save();updates.append(row['id']);continue
-            if mismatch is None and row['state'] == 'queued' and (fetch_revision or row['request'].get('policy_revision')):
-                # The pinned commit cannot be read in this checkout, so the
-                # pair cannot be verified. Skipping starved every older queued
-                # task (2026-11-20: 224 short notes, 0 active). Repin unstarted
-                # work to the tick's own commit, where the pair is consistent.
                 revision = revision or source_head(ENGINE_ROOT)
-                old_request = row['request']
-                old_pins = (old_request['source_revision'], old_request.get('policy_revision'))
-                if (unstarted(row) and old_pins != (revision, current_policy)
-                        and unavailable_repins < WORKFLOW_UNAVAILABLE_REPIN_LIMIT):
-                    binding = request_binding(row['kind'], revision, current_policy)
-                    tasks.repin(row['id'], row['revision'], binding['workflow_hash'], revision,
-                                reason=WORKFLOW_PIN_MISMATCH, policy_revision=current_policy)
-                    unavailable_repins += 1
-                    ledger.save();updates.append(row['id']);continue
-                skips['workflow-source-unavailable'] += 1
-                recording.admission(row['id'],'workflow-source-unavailable',False)
-                if tick and ((old_pins[0], bool(old_pins[1])) not in fetched_revisions
-                             or (old_pins[1] and (old_pins[1], False) not in fetched_revisions)):
-                    tick.pending.setdefault('advance', []).append(row['id'])
-                continue
+                current_hash = request_binding(row['kind'], revision, current_policy)['workflow_hash']
+                if row['kind'] in CORRESPONDENCE_KINDS and supersede_if_covered(row):continue
+                reason = WORKFLOW_PIN_MISMATCH if mismatch else WORKFLOW_CHANGED
+                tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
+                            policy_revision=current_policy)
+                repins += int(bool(mismatch))
+                ledger.save();updates.append(row['id']);continue
         if row['state']=='queued':
             # The account Sandbox limit only blocks creating a Sandbox. With a
             # pool, free slots in existing Sandboxes still admit work (checked
@@ -3021,12 +2999,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if group in capacity_limited and not pool:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
             # Cheap global capacity check before gates and full-ledger scans.
             if active_count()>=config['max_active']:skips['max-active']+=1;recording.admission(row['id'],'max-active',False);continue
-            try:
-                queued_gates(row,tasks,revisions)
-            except ValueError as exc:
-                skips['gate-held']+=1
-                recording.admission(row['id'],'gate-held',False)
-                tasks.update(row['id'],row['revision'],'held',{**data,'reason':str(exc)});ledger.save();continue
             current=current_rows();active=[r for r in current if r['state'] in ACTIVE]
             if any(owners(r,mailbox_self)&owners(row,mailbox_self) for r in active):skips['owner-busy']+=1;recording.admission(row['id'],'owner-busy',False);continue
             if len(active)>=config['max_active']:skips['max-active']+=1;recording.admission(row['id'],'max-active',False);continue
@@ -3035,12 +3007,59 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         correspondence):
                 reason='lane-share:'+lane_of(row,config,correspondence)
                 skips[reason]+=1;recording.admission(row['id'],reason,False);continue
-            if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
+            if not credit.allow(row,reserve=False):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
             pool_entry=None
             if pool:
                 available,pool_entry=pool.slot(row,cma=cma,rows=current_rows())
                 if not available:skips['pool-slot']+=1;recording.admission(row['id'],'pool-slot',False);continue
                 if group in capacity_limited and pool_entry is None:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
+            # Only work with an admission slot pays for pin validation/repair.
+            # Dispatch this successor in place, without a per-tick repin cap.
+            if unstarted(row):
+                mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
+                # Legacy review compatibility must not issue a new Agent with
+                # an old digest in its immutable request.
+                stale = row['request']['workflow_hash'] != workflow(row['kind'])
+                unavailable = mismatch is None
+                if mismatch or stale or unavailable:
+                    revision = revision or source_head(ENGINE_ROOT)
+                    binding = request_binding(row['kind'], revision, current_policy)
+                    if binding['workflow_hash'] != workflow(row['kind']):
+                        skips['workflow-changed'] += 1
+                        recording.admission(row['id'],'workflow-changed',False)
+                        continue
+                    if mismatch or stale or (unavailable and
+                            (row['request']['source_revision'], row['request'].get('policy_revision'))
+                            != (revision, current_policy)):
+                        old_id = row['id']
+                        row = tasks.repin(old_id, row['revision'], binding['workflow_hash'], revision,
+                                          reason=WORKFLOW_PIN_MISMATCH if mismatch or unavailable else WORKFLOW_CHANGED,
+                                          policy_revision=current_policy)
+                        data = dict(row['data'])
+                        if old_id in correspondence:
+                            correspondence[row['id']] = correspondence[old_id]
+                        if credit.block and credit.block.get('probe_task') == old_id:
+                            credit.block['probe_task'] = row['id']
+                            credit.save()
+                        ledger.save();updates.append(old_id)
+                    elif unavailable:
+                        skips['workflow-source-unavailable'] += 1
+                        recording.admission(row['id'],'workflow-source-unavailable',False)
+                        if tick:tick.pending.setdefault('advance', []).append(row['id'])
+                        continue
+                # Every fresh Agent needs an exact, verified immutable binding.
+                # Review migration aliases cannot authorize a new execution.
+                verify_request_workflow(row['request'])
+                require(row['request']['workflow_hash'] == workflow(row['kind']),WORKFLOW_CHANGED)
+            try:
+                # Repinning can restore a continuation's parent registration;
+                # validate the resulting request and lineage before claiming it.
+                queued_gates(row,tasks,revisions)
+            except ValueError as exc:
+                skips['gate-held']+=1
+                recording.admission(row['id'],'gate-held',False)
+                tasks.update(row['id'],row['revision'],'held',{**data,'reason':str(exc)});ledger.save();continue
+            if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
             skips['passed-gates:'+row['kind']]+=1
             recording.admission(row['id'],'passed-gates',True)
             inputs=row['request']['inputs']

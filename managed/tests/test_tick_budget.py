@@ -15,6 +15,7 @@ from managed import control, delivery, mathesis_delivery
 from managed.queue import canonical, digest
 from managed.tick import Tick, units
 from test_tasks import CMA, Ledger, Releases, request
+from test_tasks import use_fixture_workflow_revisions
 
 
 class Clock:
@@ -63,6 +64,7 @@ class Worker(CMA):
 
 class TickBudgetTests(unittest.TestCase):
     def setUp(self):
+        use_fixture_workflow_revisions(self)
         self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
         self.clock=Clock();self.remote=Remote();self.cma=Worker(self.clock)
         (self.folder / 'tables').mkdir()

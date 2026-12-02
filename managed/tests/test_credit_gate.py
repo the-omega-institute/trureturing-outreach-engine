@@ -258,12 +258,17 @@ class CreditGateTests(PoolFixture,unittest.TestCase):
         self.tick();self.cma.response=lambda _: {'status':'in_progress'}
         with patch('managed.control.workflow',return_value='f'*64):
             self.tick()
+            # The survivor owns the billing probe, so queued work stays intact.
+            waiting=self.ledger.tasks.get(row['id'])
+            self.assertEqual(waiting['state'],'queued')
+            self.assertTrue(waiting['data']['credit_waiting'])
+            self.assertNotIn('successor',waiting['data'])
+            self.cma.response=lambda rid: self.completed('survivor') if rid.endswith('-credit-1') else {'status':'in_progress'}
+            self.tick()
             old=self.ledger.tasks.get(row['id']);self.assertEqual(old['state'],'superseded')
             successor=self.ledger.tasks.get(old['data']['successor'])
             self.assertTrue(successor['data']['credit_waiting'])
             self.assertEqual(successor['request']['inputs'],row['request']['inputs'])
-            self.cma.response=lambda rid: self.completed('survivor') if rid.endswith('-credit-1') else {'status':'in_progress'}
-            self.tick()
         self.assertEqual(self.ledger.tasks.get(successor['id'])['state'],'running')
         self.assertFalse(self.state('credit_block'))
         self.assertEqual(self.ledger.tasks.get(successor['id'])['data']['transport_retries'],2)

@@ -392,21 +392,24 @@ class Tasks:
                 self.db.execute('SELECT generation FROM temp.task_rows_version').fetchone()[0],
                 self.db.execute('PRAGMA data_version').fetchone()[0])
     def get(self,task_id):
-        row=self.db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+        row=self.db.execute('SELECT rowid AS queue_order,* FROM tasks WHERE id=?',(task_id,)).fetchone()
         require(row is not None,'Unknown task')
         return self._decode(row)
     @staticmethod
     def _decode(row):
         result=dict(row)
         for key in ['request','data']:result[key]=json.loads(result[key])
+        if 'queue_order' in result['data']:result['queue_order']=result['data']['queue_order']
         return result
     def all(self):
-        return [self._decode(row) for row in self.db.execute('SELECT * FROM tasks ORDER BY rowid')]
+        # Views retain physical arrival order; dispatch uses inherited queue_order.
+        return [self._decode(row) for row in self.db.execute(
+            'SELECT rowid AS queue_order,* FROM tasks ORDER BY rowid')]
 
     def of_kinds(self,*kinds):
         marks=','.join('?' for _ in kinds)
         return [self._decode(row) for row in self.db.execute(
-            f'SELECT * FROM tasks WHERE kind IN ({marks}) ORDER BY rowid',kinds)]
+            f'SELECT rowid AS queue_order,* FROM tasks WHERE kind IN ({marks}) ORDER BY rowid',kinds)]
 
     def counts(self,column='state'):
         require(column in {'state','kind'},'Unknown task count column')
@@ -612,12 +615,16 @@ class Tasks:
         require(state in STATES,'Unknown task state')
         old=self.get(task_id)
         require(old['revision']==expected,'Stale task writer')
+        # Queue lineage is coordinator metadata, retained even when recovery
+        # replaces the execution payload with a fresh set of retry fields.
+        if 'queue_order' in old['data']:
+            data={**data,'queue_order':old['queue_order']}
         self.db.execute('UPDATE tasks SET state=?,revision=revision+1,data=?,updated=? WHERE id=?',
             (state,canonical(data),self.clock(),task_id))
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(event_summary(data))))
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
-        """Atomically replace a stale request, retaining its intake identity."""
+        """Atomically replace a stale request, retaining identity and dispatch order."""
         with self.tx():
             old=self.get(task_id)
             require(old['revision']==expected,'Stale task writer')
@@ -640,6 +647,9 @@ class Tasks:
                 successor.pop('policy_revision', None)
             validate_request(successor)
             self._add(successor)
+            queued=self.get(successor['id'])
+            self._update(queued['id'],queued['revision'],queued['state'],
+                         {**queued['data'],'queue_order':old['queue_order']})
             if old['data'].get('credit_waiting'):
                 queued=self.get(successor['id'])
                 if queued['state']=='queued' and unstarted(queued):

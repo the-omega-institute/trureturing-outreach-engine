@@ -186,6 +186,9 @@ class TaskTests(unittest.TestCase):
 
 
 class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        use_fixture_workflow_revisions(self)
+
     def test_snapshot_pointer_failure_restores_prior_committed_state(self):
         remote=Releases()
         with tempfile.TemporaryDirectory() as temp:

@@ -1,4 +1,6 @@
 //! Local scenario adapters; no network, SQLite writer or child process.
+#[path = "stages/admission.rs"]
+mod admission;
 mod stages;
 use outreach_canon::{Result, Value, canonical, parse};
 use outreach_core::{Environment, array, ingest::Replay, mathesis_delivery::*, object, s, string};
@@ -575,7 +577,16 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             .collect(),
     };
     let mut files = case["initial_files"].clone();
-    let outcome = if case["stage"] == "inbound"
+    let outcome = if case["stage"] == "admission" {
+        admission::run(&mut replay, case).and_then(|actual| {
+            if actual != case["expected_result"] {
+                return Err(StageError {
+                    summary: object([("type", string("AssertionError"))]),
+                });
+            }
+            Ok(())
+        })
+    } else if case["stage"] == "inbound"
         && ["coverage", "build_inbound_request"].contains(&s(&case["operation"]))
     {
         let actual: StageResult<Value> = if case["operation"] == "coverage" {
@@ -835,8 +846,14 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
                 eprintln!("stage-error {}", canonical(&e.summary)?);
             }
             e.summary["type"] == case["error"]["type"]
-                && (!["intake", "inbound", "formalization", "prior-work"]
-                    .contains(&s(&case["stage"]))
+                && (![
+                    "intake",
+                    "inbound",
+                    "formalization",
+                    "prior-work",
+                    "admission",
+                ]
+                .contains(&s(&case["stage"]))
                     || e.summary.get("message").unwrap_or(&e.summary["reason"])
                         == &case["error"]["message"])
         }
@@ -1027,6 +1044,7 @@ fn main() -> Result<()> {
             "inbound",
             "formalization",
             "prior-work",
+            "admission",
         ]
         .contains(&s(&case["stage"]))
         {

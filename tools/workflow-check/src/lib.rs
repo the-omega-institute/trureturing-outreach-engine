@@ -6,6 +6,7 @@ use std::{
 };
 use yaml_rust2::{Yaml, YamlLoader};
 pub mod coverage;
+pub mod rust_writers;
 
 pub type Result<T> = std::result::Result<T, String>;
 const WRITER: &str = "outreach-control-single-writer";

@@ -4,14 +4,15 @@
 ordered, lossless read models; `outreach-ledger` opens closed SQLite snapshots
 with `mode=ro&immutable=1`. `outreach-core` builds operator views from supplied
 values, and `outreach-cli` exposes `outreach control status --compact`, `reviews`,
-`review-digest`, and `exceptions`. Python remains the only ledger writer. These
-commands perform local reads and never download Releases, initialize a database,
+`review-digest`, and `exceptions`. The scheduled coordinator still gives Python production write authority. The
+explicit Rust writer and snapshot composition are described under "Fenced ledger
+writer" below. These commands perform local reads and never download Releases, initialize a database,
 run migrations, stage inputs, or perform external effects.
 
 Phase 2 adds local envelope builders and an in-memory replay of 13 supported ingestion
 families, including exact operator-signed resets of parked hosted reviews.
-The SQLite adapter still has no writer. Python under `managed/` is
-unchanged and remains the only production ledger writer. No Rust command uploads
+The replay remains an in-memory operation. Python under `managed/` is
+unchanged and remains the scheduled production ledger writer. No Rust command uploads
 to a Release, edits GitHub, sends mail, or runs a coordinator tick.
 
 The toolchain is pinned to the locally installed stable **Rust 1.95.0**. Dependencies
@@ -704,8 +705,9 @@ The control never retries or creates a deposit and never sends correspondence.
 
 This migrates the outcome authority only. The scheduled tick, persistence and
 provider adapters still run through Python and are not Rust-complete. The next
-cutover must implement live adapters for the existing pure Rust ports and one
-fenced production ledger writer, then switch the real scheduled entry point.
+cutover must compose the fenced ledger writer below with the remaining live
+adapters for the existing pure Rust ports, then switch the real scheduled entry
+point under its existing single-writer concurrency group.
 A Rust process launching the old Python tick is not an implementation of that
 cutover. Preserve original operation handles and verify the actual provider
 receipts before retiring an execution path.
@@ -843,3 +845,161 @@ adapters, a fenced production ledger writer, scheduled-entry switch and rollback
 acceptance with actual provider receipts and saved original operation handles.
 Independent-review follow-ups **L2** and **L6** remain open for that cutover; this
 slice does not claim to resolve either finding.
+
+
+## Fenced ledger writer (2026-12-02)
+
+`outreach-ledger::writer::Writer` now owns a writable SQLite connection behind
+an exclusive, crash-released OS lock. `outreach-cli::persistence::SqliteServices`
+connects it to the existing sealed `outreach-core::persistence::Ledger` through
+`DeliveryServices`. No production command, scheduled entry point, Python behavior,
+workflow, or concurrency group changes in this slice. Earlier phase descriptions
+above describe their original read-only/replay boundaries; Python still owns the
+actual scheduled writer until the later composition and cutover.
+
+Task policy stays in core: `task_writes::Edit` exposes add, optimistic update,
+repin and claim, reusing the existing request validation, supersession, carried
+answers, audit summaries and row journal. Repin adds the missing pure transition
+for credit state, workflow/policy identity holds, pipeline-source retargeting and
+continuation-parent registration. The adapter applies the resulting table model
+in `BEGIN IMMEDIATE`, checks the complete base digest (including queue writes),
+and commits row deltas with deferred foreign-key validation. A stale base fails
+with `Stale task writer`. The connection has a ten-second busy timeout and
+`synchronous=FULL`. There is no public SQL/connection escape hatch. A rollback
+cannot leak partial rows or revisions. Existing raw cells and rowids survive
+ordinary updates; ordered key indexes avoid rescanning history for every row.
+
+The schema is the existing seven task tables, plus the existing eight queue
+tables when the supplied model includes `items`. No fence columns/tables are
+inserted into the ledger. Event compaction retains its absent / `vacuum` / `done`
+phases and runs VACUUM only during that resumable migration. AUTOINCREMENT
+sequence rows retain their high-water marks: an apply that lowers or omits an
+existing sequence, including a mark advanced by event insertion, rolls back.
+Opening an older snapshot preserves its recorded sequence. JSON enters through canon and
+uses Python canonical bytes; opaque empty queue readbacks and historical raw
+review markers retain their SQLite text. SQLite integer cells outside signed
+64-bit range are refused, while arbitrary precision JSON integers stay lossless.
+
+`checkpoint::Checkpoints` verifies restored closed snapshot bytes before running
+migrations. Saves use SQLite's backup API, SHA-256 naming, a 45-second ordinary
+save debounce, forced saves before effects, same-run identical-byte suppression,
+and the last two prior run finals in `run_history`. Only a checked pointer and
+asset readback advance the acknowledged generation/digest. A failed save leaves
+the prior sealed receipt intact. An uncertain pointer edit retains its original
+candidate and reconciles it before another generation is attempted. Postcommit
+pruning is nonfatal and exposed as a sticky `prune_failed` observation for
+coordinator diagnostics, so a later successful prune cannot erase a failure;
+the immutable save port cannot mutate core's supplied tables to append Python's
+`pipeline_state.connector_errors` row. The later coordinator composition must
+consume that observation through its normal diagnostic-state update.
+
+`SnapshotStore` is the small typed adapter boundary needed for immutable upload,
+readback and expected-pointer commit; the sealed core port itself is unchanged.
+`DirectoryStore` supplies a real local implementation with locked comparison,
+fsynced immutable assets and atomic pointer replacement. Its locks are stable
+sidecars. Locking the SQLite inode itself conflicts with SQLite's locks on macOS,
+so the writer resolves symlink aliases and rejects hard-link aliases before
+opening the connection. Caller-owned run/scratch directories isolate temporary
+files, and interrupted local replacements retain the committed pointer.
+
+`outreach-cli::github_snapshots` supplies the live `gh` transport and a fakeable
+Release snapshot store. The caller supplies the private repository, data branch,
+run ID, incoming run-log name, monotonic clock and optional artifact deadline;
+there is no engine/private-data path inference. `EnvironmentCredential` reads
+`GH_TOKEN` / `GITHUB_TOKEN`, as the existing workflow does, and supplies it only
+to the process environment. No credential or raw provider stderr is logged.
+The adapter verifies that the repository is private. `ensure_release` uses the
+same private release creation arguments; restore, upload and pointer replacement
+use the existing endpoints/CLI arguments. Only release download/view commands
+retry HTTP 5xx at 2 and 5 seconds; API calls, uploads and edits do not retry those
+errors. An explicit `file_count limited` rejection runs the same ordered cleanup
+chain and permits one upload retry. Before editing the pointer, the adapter
+checks both the expected pointer and the candidate's server-side `sha256:` asset
+digest in the same Release response. Unreconciled candidates remain protected
+through later capacity cleanup. Retention preserves the current pointer and
+two prior run finals, workflow-scoped log windows, and input receipts shared with
+the oldest retained verified snapshot. There is no new snapshot size cap.
+
+The hosted fence **requires** the existing Actions job concurrency group
+`outreach-control-single-writer` (`.github/workflows/outreach-control.yml:52-55`,
+`:100-103`, and the existing publication/coverage workflows). `CoordinatorFence`
+is an explicit composition assertion after entering that group, not a GitHub
+server lock. GitHub Releases has no compare-and-swap endpoint: the adapter checks
+the expected generation/digest immediately before the single pointer edit under
+that external serialization, then independently reads the pointer and snapshot.
+It must never be instantiated by an independent writer outside that group.
+The local store additionally performs compare+replace under its own OS lock.
+Foundation checks run the native YAML checker's `rust-writers` rule online on
+every pull request, including changes confined to workflow files. The rule
+requires that group and literal `cancel-in-progress: false` on every Rust writer
+job. Only job entries in the checker's existing `REGISTERED` list may host a
+Rust writer: `outreach-control.yml` jobs `coordinator` and `delivery`, and
+`result-coverage.yml` job `coverage`. The workflow-level registrations for
+`short-notes.yml` and `methodology-publish.yml` do not authorize additional Rust
+writer jobs. The guard treats direct writer/coordinator commands and all
+`outreach` invocations as writers except `control status`, `control reviews`,
+`control review-digest` and `control exceptions`. Future script or action wrappers
+must declare `OUTREACH_RUST_WRITER: true` in their job or step environment.
+
+Parity source map (Python is unchanged):
+
+| Behavior | Python source |
+| --- | --- |
+| Audit summaries | `managed/tasks.py:28-50` |
+| Schema, connection settings, migration and transactions | `managed/tasks.py:326-387` |
+| Add, deduplication, supersession and carried answers | `managed/tasks.py:499-605` |
+| Revisions, optimistic update, repin and claim | `managed/tasks.py:607-675` |
+| SQLite backup | `managed/tasks.py:677-680` |
+| Queue schema and reservations | `managed/queue.py:173-202` |
+| GitHub command/error/retry and private Release setup | `managed/control.py:195-224` |
+| Log retention, immutable upload and capacity recovery | `managed/control.py:226-304` |
+| Snapshot retention, verified receipts, input pruning and download | `managed/control.py:305-375` |
+| Pointer edit and retention/debounce constants | `managed/control.py:406-414` |
+| Restore, generation/digest, debounce/force, history and nonfatal pruning | `managed/control.py:432-514` |
+| Optional deadline and capped backoff | `managed/tick.py:20-33` |
+
+`cargo test --locked --offline --release --workspace` includes exact SQLite-cell
+comparisons for synthetic Rust/Python add/update/repin/claim sequences, fifteen repin
+boundary cases, failed-transaction rollback, migration restart phases, alias
+locks, generation/digest fencing, uncertain commit reconciliation, failed asset
+readback and the actual sealed-port composition. It also creates Python ledgers
+from **all 2,369 committed scenario fixtures**, applies their final table models
+through Rust SQLite transactions, opens Rust backups through the immutable reader,
+and checks the results with Python. These tests prove SQLite cell / JSON byte and
+logical-table compatibility; SQLite page layout is not asserted identical across
+SQLite library versions. The committed provider scenarios independently continue
+to compare core policy against Python; the writer test never uses expected final
+rows to drive a provider adapter. All network observations use synthetic fake
+transports. No production service or current private ledger is consulted.
+
+### Pre-cutover checklist
+
+These remain acceptance and implementation work for the later cutover; this
+slice does not enable a production writer. Building or importing these libraries
+does not perform a tick.
+
+- [ ] **Performance (review 3):** measure apply/save cost on
+  `rust/benchmark_ingest.py`'s 64 MB synthetic ledger; use `PRAGMA table_info` for
+  column metadata; cache the base digest by `(total_changes, data_version)`; and
+  confirm uploads using the server-side asset digest instead of full downloads.
+- [ ] **Cross-implementation acceptance (review 4):** run a pointer-chain round
+  trip from Python `Ledger.save` through Rust restore/save back to Python
+  restore; extend the existing uncertain-commit composition test across
+  `Checkpoints` and `GitHubSnapshots` to cover normal saves, stale-pointer
+  rejection and readback failures;
+  verify raw-byte parity of core edits and reply-draft supersession cell by cell.
+- [ ] **Historical foreign keys (review 7):** check only new foreign-key
+  violations, or pass a pre-cutover check on a copy of a production snapshot.
+- [ ] **Write ownership (review 9):** route all writes through `Checkpoints`.
+- [ ] **Diagnostics (review 11):** introduce a dedicated fence error type and
+  preserve Python `github_failure` diagnostic classifications; feed accumulated
+  writer observations into coordinator state.
+- [ ] **Input registry (review 12):** add an `INPUT_PREFIXES` parity test.
+- [ ] **Restore recovery (review 14):** support retrying restore in the same
+  directory after a failed attempt.
+- [ ] **Provider acceptance (review 15):** check read-after-write consistency
+  during the separately authorized acceptance run and verify actual receipts.
+  Optionally add a CAS fence token using the data repository git ref.
+- [ ] **Composition and rollout:** compose the remaining live ports, preserve
+  the existing single-writer concurrency group, switch the scheduled entry
+  point, and verify recovery/rollback before retiring Python execution.

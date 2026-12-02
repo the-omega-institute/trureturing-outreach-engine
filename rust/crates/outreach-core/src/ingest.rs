@@ -77,7 +77,12 @@ impl<'a> Replay<'a> {
         self.rows_mut(table)?.push(value);
         Ok(())
     }
-    fn replace_row(&mut self, table: &'static str, index: usize, value: Value) -> Result<()> {
+    pub(crate) fn replace_row(
+        &mut self,
+        table: &'static str,
+        index: usize,
+        value: Value,
+    ) -> Result<()> {
         let previous = std::mem::replace(&mut self.rows_mut(table)?[index], value);
         if let Some(undo) = &mut self.undo {
             undo.push(Undo::Replace(table, index, previous));
@@ -264,8 +269,10 @@ impl<'a> Replay<'a> {
         self.replace_row("tasks", index, c.row)
     }
     pub(crate) fn update(&mut self, row: &Value, state: &str, data: Value) -> Result<()> {
+        let current = self.task(&row["id"])?;
+        require(current["revision"] == row["revision"], "Stale task writer")?;
         let summary = event_summary(&data);
-        let mut row = row.clone();
+        let mut row = current;
         row["revision"] = increment(
             row["revision"]
                 .as_i64()
@@ -297,6 +304,27 @@ impl<'a> Replay<'a> {
             environment: self.environment,
             now: self.now,
         }
+    }
+    pub(crate) fn transaction<T>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        require(self.undo.is_none(), "Nested task transaction")?;
+        self.undo = Some(Vec::new());
+        let result = action(self);
+        let undo = self
+            .undo
+            .take()
+            .ok_or_else(|| Error::new("Missing replay transaction"))?;
+        if result.is_err() {
+            for entry in undo.into_iter().rev() {
+                match entry {
+                    Undo::Append(table, len) => self.rows_mut(table)?.truncate(len),
+                    Undo::Replace(table, index, value) => self.rows_mut(table)?[index] = value,
+                }
+            }
+        }
+        result
     }
     pub fn apply(&mut self, family: &str, v: &Value, secret: &[u8]) -> Result<()> {
         // Journal only changed rows and appended lengths. A refused batch
@@ -412,6 +440,10 @@ impl<'a> Replay<'a> {
         request(v)?;
         crate::results::firstcontact_gate(v, self.environment)?;
         self.uncovered(v)?;
+        self.add_task(v)
+    }
+    pub(crate) fn add_task(&mut self, v: &Value) -> Result<()> {
+        request(v)?;
         if let Some(old) = self.rows("tasks").iter().find(|r| r["id"] == v["id"]) {
             return require(
                 old["request_hash"] == digest(v)?,
@@ -489,7 +521,7 @@ impl<'a> Replay<'a> {
         }
         Ok(())
     }
-    fn supersede(&mut self, row: &Value) -> Result<()> {
+    pub(crate) fn supersede(&mut self, row: &Value) -> Result<()> {
         if row["kind"] != "reply" {
             return Ok(());
         }
@@ -1514,4 +1546,46 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
         }
     }
     Ok(tables)
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    #[test]
+    fn an_old_row_cannot_overwrite_an_intervening_update() {
+        let workflow = |_: &str| Ok(Value::Null);
+        let environment = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &workflow,
+        };
+        let resource = |_: &Value| Ok(vec![]);
+        let mut replay = Replay::new(object([]), 0, 1.0, &environment, &resource);
+        replay.restore().unwrap();
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("synthetic")),
+            ("kind", string("reply")),
+            ("owner", string("contact")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            ("inputs", object([])),
+        ]);
+        replay.add_task(&request).unwrap();
+        let old = replay.task(&request["id"]).unwrap();
+        replay
+            .update(&old, "held", object([("reason", string("current"))]))
+            .unwrap();
+        let before = replay.tables.clone();
+        replay.stage_update_times.push_back((2.0, 3.0));
+        assert_eq!(
+            replay
+                .update(&old, "superseded", object([]))
+                .unwrap_err()
+                .to_string(),
+            "Stale task writer"
+        );
+        assert_eq!(replay.tables, before);
+        assert_eq!(replay.stage_update_times.front(), Some(&(2.0, 3.0)));
+    }
 }

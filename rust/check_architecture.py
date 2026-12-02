@@ -11,6 +11,7 @@ ALLOWED = {
     'outreach-model': {'outreach-canon'},
     'outreach-core': {'outreach-model', 'outreach-canon'},
     'outreach-ledger': {'outreach-model', 'outreach-canon'},
+    'outreach-cma': {'outreach-core', 'outreach-canon'},
     'outreach-cli': {'outreach-canon', 'outreach-model', 'outreach-core', 'outreach-ledger'},
 }
 

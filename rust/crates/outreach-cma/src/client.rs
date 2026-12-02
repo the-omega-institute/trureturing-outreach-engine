@@ -1,0 +1,391 @@
+use crate::{
+    Error, Result,
+    transport::{Credentials, Request, Route, TimePort, Transport, parse_json, timeout},
+};
+use outreach_canon::{SerializeOptions, Value, dumps};
+use outreach_core::{
+    cma::{self, Agents},
+    mathesis_delivery::StageResult,
+    object,
+    persistence::Persisted,
+    s,
+    sandbox_pool::{AgentResources, CmaPool, LifecycleIntent, RetirementIntent, SandboxResources},
+};
+
+pub struct Config {
+    pub token_base_url: String,
+    pub proxy_base_url: String,
+    pub base_override: Option<String>,
+    pub service: String,
+    pub via_service: Option<String>,
+    /// Bounded per-result parallelism; defaults to Python's worker count (4).
+    pub file_workers: usize,
+}
+impl Config {
+    /// The caller resolves installation settings with the engine/data location
+    /// contract. Credentials never come from these public settings.
+    pub fn from_settings(settings: &Value) -> Result<Self> {
+        let config = Self {
+            token_base_url: s(&settings["token_base_url"]).into(),
+            proxy_base_url: s(&settings["proxy_base_url"]).into(),
+            base_override: std::env::var("CMA_BASE_URL").ok().filter(|s| !s.is_empty()),
+            service: "cma".into(),
+            via_service: None,
+            file_workers: 4,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+    fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.file_workers) {
+            return Err(Error::invalid("Invalid CMA file concurrency"));
+        }
+        for base in [&self.token_base_url, &self.proxy_base_url]
+            .into_iter()
+            .chain(self.base_override.iter())
+        {
+            let origin = base
+                .strip_prefix("https://")
+                .ok_or_else(|| Error::invalid("CMA requires HTTPS"))?;
+            let host = origin.split('/').next().unwrap_or_default();
+            if host.is_empty()
+                || host.contains('@')
+                || base.contains(['?', '#', '\r', '\n', '\"', '\\'])
+            {
+                return Err(Error::invalid(
+                    "CMA requires an HTTPS origin without credentials",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+pub struct Cma<T, C, P> {
+    pub(crate) transport: T,
+    pub(crate) credentials: C,
+    pub(crate) time: P,
+    pub(crate) config: Config,
+}
+impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
+    pub fn new(config: Config, transport: T, credentials: C, time: P) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            transport,
+            credentials,
+            time,
+            config,
+        })
+    }
+    pub(crate) fn request(
+        &self,
+        path: &str,
+        method: &'static str,
+        body: Option<&Value>,
+        key: Option<&str>,
+        stream: bool,
+    ) -> Result<Value> {
+        if !path.starts_with("/api/") || path.contains("..") || path.contains(['\r', '\n', '#']) {
+            return Err(Error::invalid("Use the documented CMA API path"));
+        }
+        if method != "GET" && key.is_none_or(str::is_empty) {
+            return Err(Error::invalid(
+                "Every CMA write needs its original idempotency key",
+            ));
+        }
+        if key.is_some_and(|k| k.contains(['\r', '\n'])) {
+            return Err(Error::invalid("Invalid CMA idempotency key"));
+        }
+        let token = self.credentials.access_token()?;
+        let direct = token.is_some();
+        let route = if let Some(token) = &token {
+            Route::Direct {
+                base: self
+                    .config
+                    .base_override
+                    .as_ref()
+                    .unwrap_or(&self.config.token_base_url)
+                    .trim_end_matches('/')
+                    .into(),
+                token: token.clone(),
+            }
+        } else {
+            Route::Proxy {
+                service: self.config.service.clone(),
+                via_service: self.config.via_service.clone(),
+            }
+        };
+        let body = body
+            .map(|v| {
+                dumps(
+                    v,
+                    SerializeOptions {
+                        ensure_ascii: false,
+                        ..Default::default()
+                    },
+                )
+                .map(String::into_bytes)
+            })
+            .transpose()?;
+        let response = self
+            .transport
+            .execute(Request {
+                route,
+                path: path.into(),
+                method,
+                key: key.map(str::to_owned),
+                body,
+                stream,
+                timeout: timeout(
+                    &self.time,
+                    if stream {
+                        25
+                    } else if direct {
+                        30
+                    } else {
+                        35
+                    },
+                )?,
+            })
+            .map_err(|e| e.sanitized(token.as_deref()))?;
+        if (300..400).contains(&response.status) {
+            return Err(Error::invalid("CMA credentials cannot follow redirects"));
+        }
+        if response.status >= 400 {
+            let body = parse_json(&response.body).unwrap_or_else(|_| {
+                object([
+                    ("status", response.status.into()),
+                    (
+                        "detail",
+                        String::from_utf8_lossy(&response.body)
+                            .chars()
+                            .take(500)
+                            .collect::<String>()
+                            .into(),
+                    ),
+                ])
+            });
+            return Err(Error::refused(response.status, body).sanitized(token.as_deref()));
+        }
+        if stream
+            && let Some(id) = response
+                .headers
+                .get("x-cma-response-id")
+                .filter(|id| !id.is_empty())
+        {
+            return Ok(object([
+                ("response_id", id.as_str().into()),
+                (
+                    "command_id",
+                    response
+                        .headers
+                        .get("x-cma-command-id")
+                        .map(|s| s.as_str().into())
+                        .unwrap_or(Value::Null),
+                ),
+            ]));
+        }
+        let value = parse_json(&response.body)?;
+        if let Some(status) = value["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|s| *s >= 400)
+        {
+            return Err(Error::refused(status, value).sanitized(token.as_deref()));
+        }
+        if stream && s(&value["response_id"]).is_empty() {
+            return Err(Error::admission_unknown());
+        }
+        Ok(value)
+    }
+    pub fn discover(&self) -> Result<Value> {
+        self.get("/api/v2")
+    }
+    pub(crate) fn get(&self, path: &str) -> Result<Value> {
+        self.request(path, "GET", None, None, false)
+    }
+    pub(crate) fn write(
+        &self,
+        path: &str,
+        method: &'static str,
+        body: Option<&Value>,
+        key: &str,
+    ) -> Result<Value> {
+        self.request(path, method, body, Some(key), false)
+    }
+    pub fn sandbox_of(&self, agent: &str) -> Result<String> {
+        let agent = self.get(&format!("/api/v1/agents/{}", id(agent)?))?;
+        let sandbox = s(&agent["sandbox"]["id"]);
+        if !sandbox.starts_with("sbx_") {
+            return Err(Error::invalid("Missing original Agent Sandbox identity"));
+        }
+        Ok(sandbox.into())
+    }
+    pub fn sandboxes(&self, cursor: Option<&str>) -> Result<Value> {
+        self.get(&format!(
+            "/api/v1/sandboxes{}",
+            cursor
+                .map(|v| format!("?cursor={}", encode(v)))
+                .unwrap_or_default()
+        ))
+    }
+    pub fn workspaces(&self, sandbox: &str) -> Result<Value> {
+        self.get(&format!("/api/v1/sandboxes/{}/workspaces", id(sandbox)?))
+    }
+    pub fn resource_observation(&self, agent: &str) -> Result<AgentResources> {
+        let v = match self.get(&format!("/api/v1/agents/{}/resources", id(agent)?)) {
+            Ok(v) => v,
+            Err(e) if matches!(e.status, Some(404 | 422)) => {
+                return Ok(AgentResources::Unavailable {
+                    status: e.status.unwrap_or(404),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let n = |key| {
+            v[key]
+                .as_u64()
+                .ok_or_else(|| Error::invalid("Invalid CMA resource measurement"))
+        };
+        Ok(AgentResources::Available(SandboxResources {
+            memory_bytes_used: n("memory_bytes_used")?,
+            memory_bytes_limit: n("memory_bytes_limit")?,
+            memory_bytes_peak: n("memory_bytes_peak")?,
+            kills: n("kills")?,
+            allocation_failures: n("allocation_failures")?,
+            cpu_millis_limit: n("cpu_millis_limit")?,
+        }))
+    }
+}
+impl<T: Transport, C: Credentials, P: TimePort> CmaPool for Cma<T, C, P> {
+    fn sandbox(&mut self, id_: &str) -> StageResult<Value> {
+        Ok(self.get(&format!("/api/v1/sandboxes/{}", id(id_)?))?)
+    }
+    fn resources(&mut self, agent: &str) -> StageResult<AgentResources> {
+        Ok(self.resource_observation(agent)?)
+    }
+    fn lifecycle(&mut self, permit: Persisted<LifecycleIntent>) -> StageResult<Value> {
+        let i = permit.intent();
+        if !["pause", "revive"].contains(&i.action.as_str()) {
+            return Err(Error::invalid("Invalid Sandbox lifecycle action").into());
+        }
+        Ok(self.write(
+            &format!("/api/v1/sandboxes/{}/{}", id(&i.sandbox)?, i.action),
+            "POST",
+            None,
+            &i.key,
+        )?)
+    }
+    fn retire_sandbox(&mut self, permit: Persisted<RetirementIntent>) -> StageResult<Value> {
+        let i = permit.intent();
+        Ok(self.cleanup_sandbox(crate::retirement::Sweep {
+            agent: None,
+            sandbox: &i.sandbox,
+            key: &i.key,
+            previous: &i.previous,
+            dead_ok: true,
+            finished: &i.finished,
+            task_ids: &i.task_ids,
+            max_deletions: Some(i.max_agent_deletions),
+            sweep_owned: true,
+            now: &i.now,
+        })?)
+    }
+}
+impl<T: Transport, C: Credentials, P: TimePort> Agents for Cma<T, C, P> {
+    fn create(&mut self, p: Persisted<cma::CreateIntent>) -> StageResult<Value> {
+        let i = p.intent();
+        Ok(self.write("/api/v1/agents", "POST", Some(&i.body), &i.key)?)
+    }
+    fn message(&mut self, p: Persisted<cma::MessageIntent>) -> StageResult<Value> {
+        let i = p.intent();
+        id(&i.agent)?;
+        Ok(self.request(
+            "/api/v2/responses",
+            "POST",
+            Some(&object([
+                ("conversation", i.agent.as_str().into()),
+                ("input", i.prompt.clone()),
+                ("stream", true.into()),
+            ])),
+            Some(&i.key),
+            true,
+        )?)
+    }
+    fn control(&mut self, p: Persisted<cma::ControlIntent>) -> StageResult<Value> {
+        let i = p.intent();
+        Ok(self.write(
+            &format!(
+                "/api/v2/agents/{}/responses/{}/controls",
+                id(&i.agent)?,
+                id(&i.response)?
+            ),
+            "POST",
+            Some(&i.body),
+            &i.key,
+        )?)
+    }
+    fn stop(&mut self, p: Persisted<cma::AgentIntent>) -> StageResult<Value> {
+        let i = p.intent();
+        Ok(self.write(
+            &format!("/api/v1/agents/{}/stop", id(&i.agent)?),
+            "POST",
+            Some(&object([])),
+            &i.key,
+        )?)
+    }
+    fn delete(&mut self, p: Persisted<cma::AgentIntent>) -> StageResult<Value> {
+        let i = p.intent();
+        Ok(self.write(
+            &format!("/api/v1/agents/{}", id(&i.agent)?),
+            "DELETE",
+            None,
+            &i.key,
+        )?)
+    }
+    fn retire(&mut self, p: Persisted<cma::RetireIntent>) -> StageResult<Value> {
+        Ok(self.retire_task(p.intent())?)
+    }
+    fn operation(&mut self, operation: &str) -> StageResult<Value> {
+        Ok(self.get(&format!("/api/v1/agent-lifecycle/{}", id(operation)?))?)
+    }
+    fn agent(&mut self, agent: &str) -> StageResult<Value> {
+        Ok(self.get(&format!("/api/v1/agents/{}", id(agent)?))?)
+    }
+    fn response(&mut self, response: &str) -> StageResult<Value> {
+        Ok(self.get(&format!("/api/v2/responses/{}", id(response)?))?)
+    }
+    fn controls(&mut self, agent: &str, response: &str) -> StageResult<Value> {
+        Ok(self.get(&format!(
+            "/api/v2/agents/{}/responses/{}/controls",
+            id(agent)?,
+            id(response)?
+        ))?)
+    }
+    fn artifacts(&mut self, agent: &str, artifacts: &[cma::Artifact]) -> StageResult<Vec<Vec<u8>>> {
+        Ok(self.read_artifacts(agent, artifacts)?)
+    }
+}
+pub(crate) fn id(id: &str) -> Result<&str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    {
+        return Err(Error::invalid("Invalid CMA resource handle"));
+    }
+    Ok(id)
+}
+/// urllib.parse.urlencode uses quote_plus and encodes path separators.
+pub(crate) fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'~' => {
+                out.push(char::from(b))
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

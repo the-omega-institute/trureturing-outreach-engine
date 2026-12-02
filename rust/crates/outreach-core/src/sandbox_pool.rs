@@ -37,11 +37,36 @@ pub struct RetirementIntent {
 }
 /// Retirement implementations must stop Agents before deleting them, reconcile
 /// accepted deletes by their original IDs, retain foreign work, and return
-/// bounded ownership sweeps/operator checks. No live Rust implementation exists.
+/// bounded ownership sweeps/operator checks.
 pub trait CmaPool {
     fn sandbox(&mut self, id: &str) -> StageResult<Value>;
+    /// Sandbox-wide measurements reached through an Agent handle. This is
+    /// telemetry only; admission policy does not consult it yet.
+    fn resources(&mut self, _agent: &str) -> StageResult<AgentResources> {
+        Err(outreach_canon::Error::new("CMA resources unavailable").into())
+    }
     fn lifecycle(&mut self, intent: Persisted<LifecycleIntent>) -> StageResult<Value>;
     fn retire_sandbox(&mut self, intent: Persisted<RetirementIntent>) -> StageResult<Value>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentResources {
+    Available(SandboxResources),
+    /// The resource endpoint returns 404/422 for retired Sandboxes. This does
+    /// not establish deletion of the Agent or authorize any cleanup write.
+    Unavailable {
+        status: u16,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxResources {
+    pub memory_bytes_used: u64,
+    pub memory_bytes_limit: u64,
+    pub memory_bytes_peak: u64,
+    pub kills: u64,
+    pub allocation_failures: u64,
+    pub cpu_millis_limit: u64,
 }
 pub(crate) fn remove(v: &mut Value, key: &str) {
     if let Some(o) = v.as_object_mut() {

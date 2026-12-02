@@ -1,5 +1,6 @@
 //! Pure read-only operator views. Adapters supply data, configuration and time.
 pub mod builders;
+pub mod cma;
 pub mod creation_recovery;
 pub mod delivery;
 pub mod delivery_outcome;

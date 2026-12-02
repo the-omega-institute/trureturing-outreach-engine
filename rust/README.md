@@ -17,8 +17,8 @@ to a Release, edits GitHub, sends mail, or runs a coordinator tick.
 The toolchain is pinned to the locally installed stable **Rust 1.95.0**. Dependencies
 are centralized and pinned in `Cargo.toml`; `Cargo.lock` is checked in. Production
 workspace dependencies follow `canon <- model <- core`; ledger depends only on
-model and canon, and CLI composes them. `check_architecture.py` checks these
-edges and forbids serde JSON decoders outside canon. Canon remains a leaf and
+model and canon, and CLI composes them. The live CMA adapter depends only on
+core and canon. `check_architecture.py` checks these edges and forbids serde JSON decoders outside canon. Canon remains a leaf and
 the graph is acyclic. All
 packages forbid unsafe code. Clippy requires time through explicit inputs/ports
 and bans `HashMap`/`HashSet`; use ordered collections such as `BTreeMap`/`BTreeSet`
@@ -74,7 +74,7 @@ inputs or current source snapshots enter committed vectors.
 
 The dependency audit allows MIT, Apache-2.0, BSD-3-Clause and Zlib licenses and denies
 advisories, yanked dependencies, duplicate dependency versions, wildcard versions,
-and unknown registries/Git sources. Its only license exclusion is the five local
+and unknown registries/Git sources. Its only license exclusion is the local
 unpublished workspace packages: this repository has no declared license, and this
 slice does not assign one. All third-party dependencies are audited. There are no
 advisory exceptions.
@@ -709,3 +709,137 @@ fenced production ledger writer, then switch the real scheduled entry point.
 A Rust process launching the old Python tick is not an implementation of that
 cutover. Preserve original operation handles and verify the actual provider
 receipts before retiring an execution path.
+
+## Live CMA adapter (cutover slice, not scheduled yet)
+
+`outreach-cma` implements `sandbox_pool::CmaPool`. Its only dependency edges into
+this workspace are core and canon; core remains free of I/O. The pool port adds
+`resources(agent)` returning typed Sandbox-wide memory used/limit/peak, kills,
+allocation failures and CPU limit. Every numeric field is `Option<u64>` so null
+or absent measurements remain absent. HTTP 404/410/422 yields `Unavailable`;
+server/transport failures and malformed bodies yield `Unknown`. The port returns
+an observation directly: callers must never propagate telemetry with `?` or let
+it fail a tick. Neither variant proves Agent deletion. Admission does not read
+the metric.
+
+There was no Agent transport trait in the pure core: result validation consumes
+supplied bytes, while Python still owns creation/admission and execution recovery.
+The small `core::cma::Agents` trait supplies creation, message admission, controls,
+stop/delete/retire, original operation/Agent/response observations and result file
+reads. Its write methods consume the existing sealed `Persisted<I>` capability;
+no raw write method is public on the adapter. This adds transport contracts without
+moving creation/admission policy or changing the existing pool ports' semantics.
+A future Rust coordinator must checkpoint these intents through the existing
+ledger boundary and retain returned cleanup state before its next invocation.
+
+The default `Credentials` port reads `CMA_ACCESS_TOKEN`. With a token, direct
+HTTPS uses `curl` as an HTTP transport; Rust constructs and validates the request,
+provides the bearer header through private stdin, disables curl configuration and globbing,
+redirects and retries, parses the response, and reaps its local observer. Without
+a token it invokes exactly `nyxid proxy request cma ... --output json`, with the
+configured optional `--via-service`, original idempotency header and a temporary
+mode-0600 request body. Rust owns both transports and all lifecycle logic; no
+Python process is involved. Runtime needs `curl` for direct mode and `nyxid` for
+proxy mode. Installation settings (`token_base_url`, `proxy_base_url`) are passed
+from the composing engine/data configuration; `CMA_BASE_URL` overrides the direct
+origin as in Python. Only the selected direct origin is required and validated;
+unused base URLs may be absent. The proxy CLI selects its configured service
+origin and requires no public base URL setting. Both transports send
+`Content-Length: 0` for a body-less POST.
+
+Parity references refer to `managed/cma.py` at the base revision of this slice:
+
+- Lines 41–97: HTTPS, credential custody, documented API paths, every write's
+  original key, User-Agent/Accept/Content-Type, UTF-8 JSON, 30 s direct / 35 s proxy
+  I/O budgets, empty bodies and problem statuses. JSON decoding stays in canon.
+- Lines 70–143: preserve direct response/command headers, otherwise observe only
+  the durable `response.created` SSE event. Observation is bounded at 25 s and
+  1 MiB in both modes; closing the local observer never stops a server turn.
+  No missing receipt authorizes admission with a new key.
+- Lines 146–188: the same v1 lifecycle and v2 response/control paths, original
+  Agent Sandbox identity, worktree-relative file API, 30 MiB maximum per file,
+  strict base64, exact path, decoded length, provider size, computed SHA-256 and
+  provider SHA-256. A result is returned only if every selected receipt matches.
+- Lines 202–284: explicit gone markers (a bare routing 404 is insufficient),
+  500-character private error observations, refusal versus observation handling,
+  and the 24-hour observation/operator-check boundary.
+- Lines 286–408: stop before delete, terminal `agent_not_ready` handling,
+  accepted-delete observation by original Agent ID, task-owned Sandbox checks.
+- Lines 419–599: ownership by saved IDs/exact task names, bounded Agent sweeps,
+  first-seen outcome order, up to 21 inventory pages for a dead Sandbox, foreign
+  Agent and additional workspace retention, three refusal attempts, original
+  Sandbox keys after uncertain transport, and operator checks.
+
+A result resolves its worktree once and reads files sequentially by default,
+returning bytes in descriptor order. `Config::file_workers` defaults to **1**;
+raising it requires measured evidence from CMA. Concurrent reads of one Agent's
+files trigger `file_capacity` (409/429), as in the 2026-11-08 collection incident
+documented at `managed/control.py:1531–1537`. Python's `ARTIFACT_WORKERS=4` is for
+Release upload/readback only. Entire Agent read batches are serialized on the
+adapter, so callers do not introduce parallel collection across Agents either.
+The shared abort stops pending work after the first failed file, including
+exhausted file-capacity retries. The retry schedule stays **3 s, 10 s**, with
+remaining time and sleep supplied by a `TimePort`. `file_runtime_not_ready` is
+preserved for the coordinator's existing repair-turn handling on the original
+Agent. Total retained artifact bytes are capped at **30 MiB per batch**, checked
+before any request; inflated receipts are rejected before base64 decoding. A
+future filesystem sink can lift this aggregate limit by writing each verified
+file before continuing, as Python does.
+
+Retirement issues
+a stop or delete and returns immediately, without a sleep loop or an immediate
+confirmation GET. A later invocation observes the saved handle before advancing;
+an accepted DELETE receipt alone cannot establish deletion. Accepted stops and
+uncertain stop/delete keys are carried in cleanup state so stale inventories and
+lost responses do not create new operations or consume the refusal budget.
+Pre-send failures (including validation, credential lookup, exhausted deadlines,
+and local transport setup) return `Err` so recovery retains the old cleanup
+record. A genuinely uncertain stop keeps its pool slot occupied, including after
+a failed follow-up GET, until an observation confirms stopping/stopped/deletion.
+HTTP 502/504 on writes also retains uncertainty and the original key. A
+deterministic 4xx refusal clears uncertainty and pinned keys for that operation.
+Accepted Sandbox DELETEs require a later GET: Gone records `sandbox_gone` and
+completes without an operator check, retiring waits, and a still-active Sandbox
+replays the original key at most once per invocation. The existing 24-hour WAIT
+bound limits observation/replay before an operator check; refusals retain their
+separate three-attempt budget.
+
+Additional bounded-input guards reject unsafe resource handles, malformed
+inventories, response JSON above 45 MiB (enough for a 30 MiB file in base64), and
+HTTP headers above 64 KiB. Python does not cap general JSON/header reads. These
+fail closed and preserve the original operation for recovery. The 1 MiB SSE cap
+also bounds proxy observations, whose Python byte accumulation was unbounded.
+Known token echoes and credential fields are redacted from errors. Error
+Display/Debug omit provider bodies and credentials; detailed returned
+observations belong only in the private data ledger, never public stdout.
+
+All adapter tests use synthetic data and a fake transport or in-memory wire
+responses; they never invoke curl/NyxID or make a network call. Run the slice and
+existing acceptance gates from `rust/`:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --offline --release --workspace
+python3.12 check_architecture.py
+python3.12 ../scenarios/runner.py
+python3.12 scenarios.py
+```
+
+From the repository root, build the existing native short-note admission helper
+before the Python tests in a fresh checkout:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --offline --release --bin outreach-creation-recovery
+python3.12 -m unittest discover -s managed/tests
+python3.12 -m managed.hosted delivery-tests
+```
+
+The production tick and Python adapters remain unchanged. This slice does not
+claim a measured improvement of the live 50 s result / 30 s retirement timings:
+production calls are intentionally excluded. The remaining cutover requires
+native advance/admission and recovery composition, the other live service
+adapters, a fenced production ledger writer, scheduled-entry switch and rollback
+acceptance with actual provider receipts and saved original operation handles.
+Independent-review follow-ups **L2** and **L6** remain open for that cutover; this
+slice does not claim to resolve either finding.

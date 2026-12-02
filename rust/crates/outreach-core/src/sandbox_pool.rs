@@ -37,11 +37,41 @@ pub struct RetirementIntent {
 }
 /// Retirement implementations must stop Agents before deleting them, reconcile
 /// accepted deletes by their original IDs, retain foreign work, and return
-/// bounded ownership sweeps/operator checks. No live Rust implementation exists.
+/// bounded ownership sweeps/operator checks.
 pub trait CmaPool {
     fn sandbox(&mut self, id: &str) -> StageResult<Value>;
+    /// Sandbox-wide measurements reached through an Agent handle. This is
+    /// telemetry only; admission policy does not consult it yet. Never fail a
+    /// tick or propagate telemetry with `?`; handle Unknown as missing evidence.
+    fn resources(&mut self, _agent: &str) -> AgentResources {
+        AgentResources::Unknown { status: None }
+    }
     fn lifecycle(&mut self, intent: Persisted<LifecycleIntent>) -> StageResult<Value>;
     fn retire_sandbox(&mut self, intent: Persisted<RetirementIntent>) -> StageResult<Value>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentResources {
+    Available(SandboxResources),
+    /// The resource endpoint returns 404/410/422 for retired Sandboxes. This does
+    /// not establish deletion of the Agent or authorize any cleanup write.
+    Unavailable {
+        status: u16,
+    },
+    /// Transport, server or decoding failure; never an admission/cleanup gate.
+    Unknown {
+        status: Option<u16>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxResources {
+    pub memory_bytes_used: Option<u64>,
+    pub memory_bytes_limit: Option<u64>,
+    pub memory_bytes_peak: Option<u64>,
+    pub kills: Option<u64>,
+    pub allocation_failures: Option<u64>,
+    pub cpu_millis_limit: Option<u64>,
 }
 pub(crate) fn remove(v: &mut Value, key: &str) {
     if let Some(o) = v.as_object_mut() {
@@ -102,7 +132,7 @@ pub fn live_reference(row: &Value, entry: &Value) -> bool {
     let retiring = truth(&c["deleted"])
         || truth(&c["stopped"])
         || ["stopping", "stopped", "deleting", "deleted"].contains(&s(&c["status"]))
-        || (truth(&c["agent_id"]) && !truth(&c["errors"]));
+        || (truth(&c["agent_id"]) && !truth(&c["errors"]) && c["stop_outcome"] != "uncertain");
     references(d, entry) && (active(&row["state"]) || (truth(&d["agent_id"]) && !retiring))
 }
 pub fn placements(rows: &[Value], entry: &Value) -> i64 {
@@ -1342,6 +1372,38 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_stop_keeps_slot_until_a_confirmed_stop_observation() {
+        let entry = object([("sandbox_id", "sbx_a".into())]);
+        for status in [
+            "ready", "working", "stopping", "stopped", "deleting", "deleted",
+        ] {
+            let row = object([
+                ("state", "completed".into()),
+                (
+                    "data",
+                    object([
+                        ("agent_id", "agt_a".into()),
+                        ("pool_sandbox_id", "sbx_a".into()),
+                        (
+                            "cleanup",
+                            object([
+                                ("agent_id", "agt_a".into()),
+                                ("errors", Value::Array(vec![])),
+                                ("stop_outcome", "uncertain".into()),
+                                ("status", status.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]);
+            assert_eq!(
+                live_reference(&row, &entry),
+                ["ready", "working"].contains(&status)
+            );
+        }
+    }
 
     #[test]
     fn queued_triage_uses_the_reply_group() {

@@ -14,6 +14,9 @@ pub struct Asset {
 }
 impl Asset {
     fn parse(value: &Value) -> StageResult<Self> {
+        if value["state"] != "uploaded" {
+            return Err(error("ValueError", "GitHub asset is not uploaded"));
+        }
         let id = identifier(&value["id"])?;
         let name = value["name"]
             .as_str()
@@ -30,10 +33,14 @@ impl Asset {
         })
     }
     fn verify(&self, name: &str, bytes: &[u8]) -> StageResult<()> {
-        if self.name != name
-            || self.size != bytes.len() as u64
-            || self.digest.as_deref() != Some(&format!("sha256:{}", sha256(bytes)))
-        {
+        self.verify_metadata(name, bytes)?;
+        if self.digest.as_deref() != Some(&format!("sha256:{}", sha256(bytes))) {
+            return Err(error("ValueError", "Existing immutable asset differs"));
+        }
+        Ok(())
+    }
+    fn verify_metadata(&self, name: &str, bytes: &[u8]) -> StageResult<()> {
+        if self.name != name || self.size != bytes.len() as u64 {
             return Err(error("ValueError", "Existing immutable asset differs"));
         }
         Ok(())
@@ -47,6 +54,7 @@ fn identifier(value: &Value) -> StageResult<String> {
     id.filter(|v| {
         !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.bytes().any(|b| b != b'0')
     })
+    .map(|v| v.trim_start_matches('0').to_owned())
     .ok_or_else(|| error("ValueError", "Invalid GitHub resource ID"))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +75,7 @@ pub struct Releases<T, C, R> {
     github: GitHub<T, C, R>,
     repo: String,
     branch: String,
+    repository_id: Option<String>,
 }
 impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     /// Branch is resolved by the host from OUTREACH_DATA_BRANCH (default main),
@@ -85,6 +94,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
             github: GitHub::direct(transport, credentials, runtime),
             repo: repository(repo)?,
             branch: branch.into(),
+            repository_id: None,
         })
     }
     pub fn into_parts(self) -> (T, C, R) {
@@ -106,55 +116,83 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         )
     }
     fn tag(&mut self, tag: &str) -> StageResult<Value> {
-        self.api(
+        self.tag_retry(tag, Retry::Never)
+    }
+    fn tag_retry(&mut self, tag: &str, retry: Retry) -> StageResult<Value> {
+        self.github.json_retry(
             "GET",
-            &format!("releases/tags/{}", segment(tag)),
+            &format!("{}/releases/tags/{}", self.repo, segment(tag)),
             None,
             true,
+            "gh api",
+            retry,
         )
     }
     /// Do not trust the embedded release.assets window: use the same Link
     /// pagination as gh api --paginate, preserving server order and next query.
+    /// The coordinator must hold its exclusive writer lease while reading and
+    /// consuming inventories; pages are not an atomic snapshot.
     pub fn assets(&mut self, release_id: &str) -> StageResult<Vec<Value>> {
+        self.assets_retry(release_id, Retry::Never)
+    }
+    fn assets_retry(&mut self, release_id: &str, retry: Retry) -> StageResult<Vec<Value>> {
         let id = identifier(&string(release_id))?;
         let path = format!("{}/releases/{id}/assets", self.repo);
-        let mut next = path.clone();
+        let mut next = format!("{path}?per_page=100");
         let mut visited = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
         let mut assets = Vec::new();
         loop {
             if !visited.insert(next.clone()) {
                 return Err(error("ValueError", "Repeated GitHub pagination link"));
             }
-            let response = self.github.request(
-                "GET",
-                &next,
-                Vec::new(),
-                "",
-                Retry::Never,
-                false,
-                None,
-                None,
-            )?;
+            let response =
+                self.github
+                    .request("GET", &next, Vec::new(), "", retry, false, None, None)?;
             let response = self.github.checked(response, "gh api")?;
             let batch = decode(&response.body)?;
             let batch = batch
                 .as_array()
                 .ok_or_else(|| error("ValueError", "Invalid GitHub asset listing"))?;
             for asset in batch {
-                Asset::parse(asset)?;
+                let asset = Asset::parse(asset)?;
+                if !ids.insert(asset.id) || !names.insert(asset.name) {
+                    return Err(error("ValueError", "Duplicate GitHub asset ID or name"));
+                }
             }
             assets.extend(batch.iter().cloned());
-            match next_page(response.header("link"), &path)? {
-                Some(link) => next = link,
+            match next_page(response.header("link"), &path, &id)? {
+                Some((link, repository_id)) => {
+                    if let Some(repository_id) = repository_id {
+                        if self.repository_id.is_none() {
+                            let repo = self.repo.clone();
+                            let value = self
+                                .github
+                                .json_retry("GET", &repo, None, false, "gh api", retry)?;
+                            self.repository_id = Some(identifier(&value["id"])?);
+                        }
+                        if self.repository_id.as_deref() != Some(&repository_id) {
+                            return Err(error(
+                                "ValueError",
+                                "Unexpected GitHub pagination repository",
+                            ));
+                        }
+                    }
+                    next = link;
+                }
                 None => return Ok(assets),
             }
         }
     }
     fn full_release(&mut self, tag: &str) -> StageResult<Value> {
-        let mut release = self.tag(tag)?;
+        self.full_release_retry(tag, Retry::Never)
+    }
+    fn full_release_retry(&mut self, tag: &str, retry: Retry) -> StageResult<Value> {
+        let mut release = self.tag_retry(tag, retry)?;
         if !release.is_null() {
             let id = identifier(&release["id"])?;
-            release["assets"] = Value::Array(self.assets(&id)?);
+            release["assets"] = Value::Array(self.assets_retry(&id, retry)?);
         }
         Ok(release)
     }
@@ -198,7 +236,17 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         Ok(release)
     }
     fn upload_file(&mut self, tag: &str, file: &SourceFile, immutable: bool) -> StageResult<Asset> {
+        asset_name(&file.name)?;
         let release = self.full_release(tag)?;
+        self.upload_to_release(&release, file, immutable)
+    }
+    fn upload_to_release(
+        &mut self,
+        release: &Value,
+        file: &SourceFile,
+        immutable: bool,
+    ) -> StageResult<Asset> {
+        asset_name(&file.name)?;
         let release_id = identifier(&release["id"])?;
         let existing = release["assets"]
             .as_array()
@@ -228,7 +276,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         )?;
         let response = self.github.checked(response, "gh release upload")?;
         let receipt = Asset::parse(&decode(&response.body)?)?;
-        receipt.verify(&file.name, &file.bytes)?;
+        receipt.verify_metadata(&file.name, &file.bytes)?;
         // An accepted POST alone cannot prove that durable bytes match. Read
         // the exact returned handle, not a same-name replacement or listing.
         let readback = Asset::parse(&self.api(
@@ -243,7 +291,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         readback.verify(&file.name, &file.bytes)?;
         Ok(readback)
     }
-    fn download_asset(
+    fn download_bytes(
         &mut self,
         asset: &Asset,
         range: Option<ByteRange>,
@@ -288,13 +336,8 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         if response.body.len() as u64 != length {
             return Err(error("ValueError", "GitHub asset download size differs"));
         }
-        if range.is_none()
-            && asset
-                .digest
-                .as_ref()
-                .is_some_and(|d| d != &format!("sha256:{}", sha256(&response.body)))
-        {
-            return Err(error("ValueError", "GitHub asset download digest differs"));
+        if range.is_none() {
+            asset.verify(&asset.name, &response.body)?;
         }
         Ok(response.body)
     }
@@ -381,7 +424,7 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHubReleases for Releases<T, C,
         let asset = self.named(tag, name)?;
         Ok(SourceFile {
             name: name.into(),
-            bytes: self.download_asset(&asset, None, Retry::Never)?,
+            bytes: self.download_bytes(&asset, None, Retry::Never)?,
         })
     }
 }
@@ -389,6 +432,8 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHubReleases for Releases<T, C,
 /// Low-level Release storage for the future fenced ledger writer. These methods
 /// do not acknowledge a snapshot or mint Persisted capabilities. The writer
 /// must bind pointer publication to its exclusive lease and verify its readback.
+/// All inventories and operations that consume them must run under that lease:
+/// GitHub's paginated inventory is not an atomic snapshot of concurrent writes.
 pub struct CoordinatorReleases<T, C, R> {
     releases: Releases<T, C, R>,
     tag: String,
@@ -415,6 +460,7 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
                     "Private data operations require a private repository",
                 ));
             }
+            self.releases.repository_id = Some(identifier(&value["id"])?);
             self.private_checked = true;
         }
         Ok(())
@@ -428,7 +474,8 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         self.releases.full_release(tag)
     }
     pub fn ensure(&mut self) -> StageResult<()> {
-        if self.release()?.is_null() {
+        self.private()?;
+        if self.releases.tag(&self.tag)?.is_null() {
             self.releases.create_release(
                 &self.tag,
                 "Private Outreach task ledger",
@@ -448,14 +495,43 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         )
     }
     pub fn upload(&mut self, file: &SourceFile) -> StageResult<Asset> {
-        self.private()?;
-        self.releases.upload_file(&self.tag, file, true)
+        Ok(self.upload_batch(std::slice::from_ref(file))?.remove(0))
+    }
+    pub fn upload_batch(&mut self, files: &[SourceFile]) -> StageResult<Vec<Asset>> {
+        validate_files(files)?;
+        let release = self.release()?;
+        self.upload_inventory(release, files)
     }
     pub fn preserve_task(&mut self, tag: &str, file: &SourceFile) -> StageResult<Asset> {
-        if self.lookup_tag(tag)?.is_null() {
-            self.create_task_release(tag)?;
+        Ok(self
+            .preserve_task_batch(tag, std::slice::from_ref(file))?
+            .remove(0))
+    }
+    pub fn preserve_task_batch(
+        &mut self,
+        tag: &str,
+        files: &[SourceFile],
+    ) -> StageResult<Vec<Asset>> {
+        validate_files(files)?;
+        let mut release = self.lookup_tag(tag)?;
+        if release.is_null() {
+            release = self.create_task_release(tag)?;
+            release["assets"] = Value::Array(vec![]);
         }
-        self.releases.upload_file(tag, file, true)
+        self.upload_inventory(release, files)
+    }
+    fn upload_inventory(
+        &mut self,
+        release: Value,
+        files: &[SourceFile],
+    ) -> StageResult<Vec<Asset>> {
+        let mut receipts = Vec::new();
+        for file in files {
+            // File names are unique within a batch. The original inventory
+            // suffices for replay checks under the exclusive writer lease.
+            receipts.push(self.releases.upload_to_release(&release, file, true)?);
+        }
+        Ok(receipts)
     }
     pub fn download(&mut self, name: &str, range: Option<ByteRange>) -> StageResult<Vec<u8>> {
         self.download_task(&self.tag.clone(), name, range)
@@ -467,14 +543,86 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         range: Option<ByteRange>,
     ) -> StageResult<Vec<u8>> {
         self.private()?;
-        let asset = self.releases.named(tag, name)?;
-        self.releases.download_asset(&asset, range, Retry::Download)
+        let release = self.releases.full_release_retry(tag, Retry::Download)?;
+        let asset = release["assets"]
+            .as_array()
+            .and_then(|assets| assets.iter().find(|a| a["name"] == name))
+            .ok_or_else(|| error("RuntimeError", "No assets match"))?;
+        let asset = Asset::parse(asset)?;
+        self.download_from_inventory(&release, &asset, range)
+    }
+    /// Download the original inventory handle; never retarget a same-name
+    /// replacement. The caller's metadata and digest remain the authority.
+    pub fn download_asset(
+        &mut self,
+        asset: &Asset,
+        range: Option<ByteRange>,
+    ) -> StageResult<Vec<u8>> {
+        self.private()?;
+        let release = self
+            .releases
+            .full_release_retry(&self.tag, Retry::Download)?;
+        self.download_from_inventory(&release, asset, range)
+    }
+    fn download_from_inventory(
+        &mut self,
+        release: &Value,
+        asset: &Asset,
+        range: Option<ByteRange>,
+    ) -> StageResult<Vec<u8>> {
+        let current = release["assets"]
+            .as_array()
+            .and_then(|assets| {
+                assets
+                    .iter()
+                    .find(|a| identifier(&a["id"]).is_ok_and(|id| id == asset.id))
+            })
+            .ok_or_else(|| error("ValueError", "Original GitHub asset is missing"))?;
+        if Asset::parse(current)? != *asset {
+            return Err(error(
+                "ValueError",
+                "Original GitHub asset metadata differs",
+            ));
+        }
+        self.releases.download_bytes(asset, range, Retry::Download)
     }
     /// Caller supplies a verified listing/receipt and its retention decision.
     /// Deletion uses its original immutable ID; name reuse cannot retarget it.
     pub fn delete_disposable(&mut self, asset: &Asset) -> StageResult<()> {
-        self.private()?;
         let id = identifier(&string(&asset.id))?;
+        let release = self.release()?;
+        let present = release["assets"].as_array().is_some_and(|assets| {
+            assets.iter().any(|a| {
+                identifier(&a["id"]).is_ok_and(|current| current == id) && a["name"] == asset.name
+            })
+        });
+        if !present || !disposable(&asset.name) {
+            return Err(error(
+                "ValueError",
+                "Asset is not a current disposable control asset",
+            ));
+        }
+        let pointer = decode(
+            release["body"]
+                .as_str()
+                .ok_or_else(|| error("ValueError", "Missing control pointer"))?
+                .as_bytes(),
+        )?;
+        if pointer["schema_version"] != 1
+            || !pointer.is_object()
+            || !(pointer["snapshot"].is_object() || pointer.get("snapshot") == Some(&Value::Null))
+        {
+            return Err(error("ValueError", "Invalid control pointer"));
+        }
+        if !pointer["snapshot"].is_null() {
+            let current = pointer["snapshot"]["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| error("ValueError", "Invalid current snapshot"))?;
+            if current == asset.name {
+                return Err(error("ValueError", "Cannot delete the current snapshot"));
+            }
+        }
         self.releases
             .api("DELETE", &format!("releases/assets/{id}"), None, false)?;
         Ok(())
@@ -484,43 +632,26 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         let release = self.releases.tag(&self.tag)?;
         let id = identifier(&release["id"])?;
         let body = canonical(pointer)?;
-        self.releases.api(
+        let receipt = self.releases.api(
             "PATCH",
             &format!("releases/{id}"),
             Some(&object([("body", string(&body))])),
             false,
         )?;
-        let readback = self.releases.tag(&self.tag)?;
-        if readback["body"] != body {
+        if identifier(&receipt["id"])? != id || receipt["body"] != body {
+            return Err(error("ValueError", "Control pointer PATCH receipt differs"));
+        }
+        let readback = self
+            .releases
+            .api("GET", &format!("releases/{id}"), None, false)?;
+        if identifier(&readback["id"])? != id || readback["body"] != body {
             return Err(error("ValueError", "Control pointer readback differs"));
         }
         Ok(())
     }
-    /// GitHub acceptance has no workflow-run receipt. Do not treat it as a
-    /// successful build or dispatch again after an uncertain response.
-    pub fn workflow_dispatch(
-        &mut self,
-        workflow: &str,
-        reference: &str,
-        inputs: &Value,
-    ) -> StageResult<()> {
-        self.private()?;
-        if !inputs.is_object() || reference.is_empty() || workflow.is_empty() {
-            return Err(error("ValueError", "Invalid workflow dispatch"));
-        }
-        self.releases.api(
-            "POST",
-            &format!("actions/workflows/{}/dispatches", segment(workflow)),
-            Some(&object([
-                ("ref", string(reference)),
-                ("inputs", inputs.clone()),
-            ])),
-            false,
-        )?;
-        Ok(())
-    }
-    /// The existing Pages path uses repository_dispatch, not workflow_dispatch:
-    /// scripts/short_notes/workflow.py:1144-1146. Preserve that distinction.
+    /// Existing Pages dispatch: scripts/short_notes/workflow.py:1144-1146.
+    /// Acceptance has no workflow-run receipt. Reconcile uncertain responses
+    /// through the caller; do not dispatch again as an automatic retry.
     pub fn repository_dispatch(&mut self, repo: &str, event_type: &str) -> StageResult<()> {
         let path = format!("{}/dispatches", repository(repo)?);
         self.releases.github.json(
@@ -537,7 +668,58 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
     }
 }
 
-fn next_page(link: Option<&str>, path: &str) -> StageResult<Option<String>> {
+fn asset_name(name: &str) -> StageResult<()> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(error("ValueError", "Invalid GitHub asset name"));
+    }
+    Ok(())
+}
+fn validate_files(files: &[SourceFile]) -> StageResult<()> {
+    let mut names = BTreeSet::new();
+    for file in files {
+        asset_name(&file.name)?;
+        if !names.insert(&file.name) {
+            return Err(error("ValueError", "Duplicate GitHub upload name"));
+        }
+    }
+    Ok(())
+}
+// managed/control.py:413, including both imported backfill prefixes.
+const INPUT_PREFIXES: &[&str] = &[
+    "request-",
+    "local-result-",
+    "submission-review-",
+    "review-",
+    "decision-",
+    "draft-revision-",
+    "mathesis-",
+    "prompt-requeue-",
+    "failed-requeue-",
+    "pool-adopt-",
+    "pool-clear-check-",
+    "task-clear-check-",
+    "independent-review-reset-",
+    "formalization-backfill-",
+    "prior-work-backfill-",
+];
+fn disposable(name: &str) -> bool {
+    ["tick-log-", "run-log-", "state-"]
+        .iter()
+        .chain(INPUT_PREFIXES)
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn next_page(
+    link: Option<&str>,
+    path: &str,
+    release_id: &str,
+) -> StageResult<Option<(String, Option<String>)>> {
     let Some(link) = link else {
         return Ok(None);
     };
@@ -557,20 +739,30 @@ fn next_page(link: Option<&str>, path: &str) -> StageResult<Option<String>> {
             .ok_or_else(|| error("ValueError", "Invalid GitHub pagination URL"))?;
         let (host, tail) = https_parts(url)?;
         let (next_path, query) = tail.split_once('?').unwrap_or((tail, ""));
+        let numeric_repository = next_path.strip_prefix("/repositories/").and_then(|p| {
+            let (repo, rest) = p.split_once('/')?;
+            (rest == format!("releases/{release_id}/assets"))
+                .then(|| identifier(&string(repo)).ok())
+                .flatten()
+        });
         if host != "api.github.com"
             || tail.contains('#')
-            || next_path != format!("/{path}")
+            || (next_path != format!("/{path}") && numeric_repository.is_none())
             || next.is_some()
         {
             return Err(error("ValueError", "Unexpected GitHub pagination target"));
         }
-        next = Some(format!(
-            "{path}{}",
-            if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{query}")
-            }
+        next = Some((
+            format!(
+                "{}{}",
+                next_path.trim_start_matches('/'),
+                if query.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{query}")
+                }
+            ),
+            numeric_repository,
         ));
     }
     Ok(next)

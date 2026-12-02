@@ -300,6 +300,17 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
         } else {
             Retry::Never
         };
+        self.json_retry(method, path, body, missing, diagnostic, retry)
+    }
+    fn json_retry(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        missing: bool,
+        diagnostic: &str,
+        retry: Retry,
+    ) -> StageResult<Value> {
         let raw = body
             .map(canonical)
             .transpose()?

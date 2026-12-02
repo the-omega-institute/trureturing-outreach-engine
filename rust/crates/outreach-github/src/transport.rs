@@ -1,6 +1,7 @@
 //! HTTP bytes only. Rust owns authentication, retries and policy. Curl supplies
 //! TLS/HTTP; no gh/Python pipeline or implicit retry/auth store is involved.
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -90,9 +91,39 @@ pub struct Http<C> {
     scratch: PathBuf,
     clock: C,
     program: PathBuf,
+    environment: Vec<(OsString, OsString)>,
 }
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Only transport configuration is inherited. In particular, loader hooks,
+// curl config locations and arbitrary current/future provider secrets are not.
+const ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SYSTEMROOT",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 impl<C: Monotonic> Http<C> {
     pub fn new(scratch: &Path, clock: C) -> Result<Self, Failure> {
+        Self::with_environment(scratch, clock, std::env::vars_os().collect())
+    }
+    fn with_environment(
+        scratch: &Path,
+        clock: C,
+        environment: Vec<(OsString, OsString)>,
+    ) -> Result<Self, Failure> {
         let metadata = scratch
             .symlink_metadata()
             .map_err(|_| Failure::InvalidRequest)?;
@@ -106,11 +137,25 @@ impl<C: Monotonic> Http<C> {
                 return Err(Failure::InvalidRequest);
             }
         }
-        let version = Command::new("curl")
-            .args(["-q", "--version"])
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("CMA_ACCESS_TOKEN")
+        let search = environment
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .ok_or(Failure::InvalidRequest)?;
+        let program = resolve_curl(search)?;
+        let environment = environment
+            .into_iter()
+            .filter(|(key, _)| ENVIRONMENT.iter().any(|allowed| key == allowed))
+            .collect::<Vec<_>>();
+        let version = curl_command(&program, &environment)
+            .args([
+                "-q",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "300",
+                "--version",
+            ])
             .output()
             .map_err(|_| Failure::InvalidRequest)?;
         if !version.status.success() || !supported_curl(&version.stdout) {
@@ -119,7 +164,8 @@ impl<C: Monotonic> Http<C> {
         Ok(Self {
             scratch: scratch.into(),
             clock,
-            program: "curl".into(),
+            program,
+            environment,
         })
     }
     fn once(&mut self, request: &Request) -> Result<Response, Failure> {
@@ -148,24 +194,7 @@ impl<C: Monotonic> Http<C> {
                 quoted(&format!("{key}: {value}"))?
             ));
         }
-        let mut command = Command::new(&self.program);
-        // Curl has no reason to inherit the coordinator's provider secrets.
-        for key in [
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "CMA_ACCESS_TOKEN",
-            "OUTREACH_DATA_TOKEN",
-            "OUTREACH_GRAPH_ACCESS_TOKEN",
-            "MATHESIS_ACCESS_TOKEN",
-            "OUTREACH_REVIEW_KEY",
-            "OUTREACH_NYX_SESSION",
-            "OUTREACH_GRAPH_CACHE",
-            "OUTREACH_NOTE_REQUEST",
-            "ZENODO_TOKEN",
-            "PAGES_TOKEN",
-        ] {
-            command.env_remove(key);
-        }
+        let mut command = curl_command(&self.program, &self.environment);
         command
             .args([
                 "-q",
@@ -184,14 +213,15 @@ impl<C: Monotonic> Http<C> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(timeout) = request.timeout {
-            if timeout.is_zero() {
-                return Err(Failure::Timeout);
-            }
-            command
-                .arg("--max-time")
-                .arg(timeout.as_secs_f64().to_string());
+        let timeout = request.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(Failure::Timeout);
         }
+        command
+            .arg("--connect-timeout")
+            .arg(CONNECT_TIMEOUT.min(timeout).as_secs_f64().to_string())
+            .arg("--max-time")
+            .arg(timeout.as_secs_f64().to_string());
         if let Some(limit) = request.max_response_bytes {
             // Error bodies need their own allowance so a small binary request
             // receiving a 5xx still reaches the adapter's retry classifier.
@@ -247,60 +277,75 @@ impl<C: Monotonic> Http<C> {
 impl<C: Monotonic> Transport for Http<C> {
     fn execute(&mut self, request: &Request) -> Result<Response, Failure> {
         let started = self.clock.now();
-        let timeout = request.timeout;
+        let timeout = request.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let mut redirected;
         let mut current = request;
         for _ in 0..=5 {
-            if let Some(limit) = timeout {
-                let elapsed = self
-                    .clock
-                    .now()
-                    .checked_sub(started)
-                    .ok_or(Failure::Timeout)?;
-                let remaining = limit
-                    .checked_sub(elapsed)
-                    .filter(|d| !d.is_zero())
-                    .ok_or(Failure::Timeout)?;
-                // Every redirect shares the original request's total deadline.
-                let bounded = Request {
-                    method: current.method.clone(),
-                    url: current.url.clone(),
-                    headers: current.headers.clone(),
-                    body: current.body.clone(),
-                    timeout: Some(remaining),
-                    max_response_bytes: current.max_response_bytes,
-                    follow_download_redirects: current.follow_download_redirects,
-                };
-                let response = self.once(&bounded)?;
-                if [301, 302, 303, 307, 308].contains(&response.status)
-                    && current.follow_download_redirects
-                {
-                    redirected = download_redirect(
-                        current,
-                        response
-                            .header("location")
-                            .ok_or(Failure::InvalidResponse)?,
-                    )?;
-                    current = &redirected;
-                    continue;
-                }
-                return Ok(response);
-            }
-            let response = self.once(current)?;
+            let elapsed = self
+                .clock
+                .now()
+                .checked_sub(started)
+                .ok_or(Failure::Timeout)?;
+            let remaining = timeout
+                .checked_sub(elapsed)
+                .filter(|d| !d.is_zero())
+                .ok_or(Failure::Timeout)?;
+            // Every redirect shares the original request's total deadline.
+            let bounded = Request {
+                method: current.method.clone(),
+                url: current.url.clone(),
+                headers: current.headers.clone(),
+                body: current.body.clone(),
+                timeout: Some(remaining),
+                max_response_bytes: current.max_response_bytes,
+                follow_download_redirects: current.follow_download_redirects,
+            };
+            let response = self.once(&bounded)?;
             if [301, 302, 303, 307, 308].contains(&response.status)
                 && current.follow_download_redirects
             {
-                let location = response
-                    .header("location")
-                    .ok_or(Failure::InvalidResponse)?;
-                redirected = download_redirect(current, location)?;
+                redirected = download_redirect(
+                    current,
+                    response
+                        .header("location")
+                        .ok_or(Failure::InvalidResponse)?,
+                )?;
                 current = &redirected;
-            } else {
-                return Ok(response);
+                continue;
             }
+            return Ok(response);
         }
         Err(Failure::InvalidResponse)
     }
+}
+fn curl_command(program: &Path, environment: &[(OsString, OsString)]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(environment.iter().map(|(key, value)| (key, value)));
+    command
+}
+fn resolve_curl(search: &std::ffi::OsStr) -> Result<PathBuf, Failure> {
+    for directory in std::env::split_paths(search) {
+        let candidate = directory.join("curl");
+        let Ok(metadata) = candidate.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return candidate
+            .canonicalize()
+            .map_err(|_| Failure::InvalidRequest);
+    }
+    Err(Failure::InvalidRequest)
 }
 fn supported_curl(bytes: &[u8]) -> bool {
     let version = std::str::from_utf8(bytes)
@@ -453,7 +498,8 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn real_process_boundary_uses_stdin_and_strips_redirect_credentials_without_network() {
+    fn curl_path_environment_timeouts_and_redirect_credentials_are_checked_without_network() {
+        use std::collections::VecDeque;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         struct Directory(PathBuf);
         impl Drop for Directory {
@@ -461,27 +507,46 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        struct Clock;
+        struct Clock(VecDeque<Duration>);
         impl Monotonic for Clock {
             fn now(&mut self) -> Duration {
-                Duration::ZERO
+                self.0.pop_front().expect("unexpected clock observation")
             }
         }
-        let root = Directory(std::env::temp_dir().join(format!(
-            "github-transport-test-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root.0)
-            .unwrap();
-        let program = root.0.join("curl-fake");
-        std::fs::write(&program, r##"#!/bin/sh
+        for timeout in [None, Some(Duration::from_secs(3))] {
+            let root = Directory(std::env::temp_dir().join(format!(
+                "github-transport-test-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            )));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root.0)
+                .unwrap();
+            let program = root.0.join("curl");
+            std::fs::write(&program, r##"#!/bin/sh
 set -eu
 root=${0%/*}
-if test -f "$root/config-one"; then capture="$root/config-two"; else capture="$root/config-one"; fi
-cat > "$capture"
+# Check the version probe too, before it can return early.
+test "${HOME+x}" != x
+test "${GH_TOKEN+x}" != x
+test "${AWS_SECRET_ACCESS_KEY+x}" != x
+test "${UNLISTED_FUTURE_SECRET+x}" != x
+test "${CURL_HOME+x}" != x
+test "${RUST_LOG+x}" != x
+test "$LANG" = C
+test "$HTTPS_PROXY" = https://proxy.example.invalid
+test "$SSL_CERT_FILE" = /synthetic/ca.pem
+if test "$#" = 6; then
+  printf '%s\n' "$@" > "$root/version-args"
+  /usr/bin/env > "$root/version-env"
+  printf 'curl 8.4.0 synthetic\n'
+  exit 0
+fi
+if test -f "$root/config-one"; then capture=two; else capture=one; fi
+cat > "$root/config-$capture"
+printf '%s\n' "$@" > "$root/args-$capture"
+/usr/bin/env > "$root/env-$capture"
 for arg in "$@"; do
   case "$arg" in *synthetic-credential*|*https://*) exit 90;; esac
 done
@@ -489,42 +554,98 @@ while test "$#" -gt 0; do
   case "$1" in --dump-header) shift; headers=$1;; esac
   shift
 done
-if test "$capture" = "$root/config-one"; then
+if test "$capture" = one; then
   printf 'HTTP/2 302\r\nLocation: https://release-assets.githubusercontent.com/bytes\r\n\r\n' > "$headers"
 else
   printf 'HTTP/2 200\r\nContent-Length: 3\r\n\r\n' > "$headers"
   printf abc
 fi
 "##).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut http = Http {
-            scratch: root.0.clone(),
-            clock: Clock,
-            program,
-        };
-        let request = Request {
-            method: "GET".into(),
-            url: "https://api.github.com/repos/o/r/releases/assets/7".into(),
-            headers: BTreeMap::from([(
-                "Authorization".into(),
-                "token synthetic-credential".into(),
-            )]),
-            body: vec![],
-            timeout: Some(Duration::from_secs(30)),
-            max_response_bytes: Some(3),
-            follow_download_redirects: true,
-        };
-        let response = http.execute(&request).unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"abc");
-        let one = std::fs::read_to_string(root.0.join("config-one")).unwrap();
-        let two = std::fs::read_to_string(root.0.join("config-two")).unwrap();
-        assert!(one.contains("token synthetic-credential"));
-        assert!(!two.contains("synthetic-credential"));
-        assert_eq!(
-            std::fs::read_dir(&root.0).unwrap().count(),
-            3,
-            "all transient body/header files removed"
-        );
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let search =
+                std::env::join_paths([root.0.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap();
+            let environment = vec![
+                ("PATH".into(), search),
+                ("LANG".into(), "C".into()),
+                ("HTTPS_PROXY".into(), "https://proxy.example.invalid".into()),
+                ("SSL_CERT_FILE".into(), "/synthetic/ca.pem".into()),
+                ("GH_TOKEN".into(), "synthetic-secret".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "synthetic-secret".into()),
+                ("UNLISTED_FUTURE_SECRET".into(), "synthetic-secret".into()),
+                ("CURL_HOME".into(), "/synthetic/config".into()),
+                ("RUST_LOG".into(), "synthetic-secret".into()),
+            ];
+            let clock = Clock([Duration::ZERO, Duration::ZERO, Duration::from_secs(1)].into());
+            let mut http = Http::with_environment(&root.0, clock, environment).unwrap();
+            assert!(http.program.is_absolute());
+            assert_eq!(http.program, program.canonicalize().unwrap());
+            assert_eq!(http.environment.len(), 4);
+            // Change the PATH available to subsequent children. The transport
+            // must keep the absolute executable validated at construction.
+            let alternate = root.0.join("alternate");
+            std::fs::create_dir(&alternate).unwrap();
+            let trap = alternate.join("curl");
+            std::fs::write(&trap, "#!/bin/sh\nexit 99\n").unwrap();
+            std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let search = std::env::join_paths([
+                alternate.as_path(),
+                Path::new("/usr/bin"),
+                Path::new("/bin"),
+            ])
+            .unwrap();
+            assert_eq!(resolve_curl(&search).unwrap(), trap.canonicalize().unwrap());
+            http.environment
+                .iter_mut()
+                .find(|(key, _)| key == "PATH")
+                .unwrap()
+                .1 = search;
+            let request = Request {
+                method: "GET".into(),
+                url: "https://api.github.com/repos/o/r/releases/assets/7".into(),
+                headers: BTreeMap::from([(
+                    "Authorization".into(),
+                    "token synthetic-credential".into(),
+                )]),
+                body: vec![],
+                timeout,
+                max_response_bytes: Some(3),
+                follow_download_redirects: true,
+            };
+            let response = http.execute(&request).unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, b"abc");
+            let one = std::fs::read_to_string(root.0.join("config-one")).unwrap();
+            let two = std::fs::read_to_string(root.0.join("config-two")).unwrap();
+            assert!(one.contains("token synthetic-credential"));
+            assert!(!two.contains("synthetic-credential"));
+            let version = std::fs::read_to_string(root.0.join("version-args")).unwrap();
+            assert!(version.contains("--connect-timeout\n10\n--max-time\n300\n--version"));
+            for (capture, seconds) in [
+                ("one", timeout.unwrap_or(DEFAULT_TIMEOUT).as_secs()),
+                ("two", timeout.unwrap_or(DEFAULT_TIMEOUT).as_secs() - 1),
+            ] {
+                let args = std::fs::read_to_string(root.0.join(format!("args-{capture}"))).unwrap();
+                assert!(args.contains(&format!(
+                    "--connect-timeout\n{}\n--max-time\n{seconds}\n",
+                    seconds.min(10)
+                )));
+            }
+            for capture in ["version-env", "env-one", "env-two"] {
+                let environment = std::fs::read_to_string(root.0.join(capture)).unwrap();
+                assert!(!environment.contains("synthetic-secret"));
+                assert!(!environment.contains("HOME="));
+                assert!(environment.contains("LANG=C"));
+                assert!(environment.contains("SSL_CERT_FILE=/synthetic/ca.pem"));
+            }
+            assert!(
+                std::fs::read_dir(&root.0).unwrap().all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("github-")),
+                "all transient body/header files removed"
+            );
+        }
     }
 }

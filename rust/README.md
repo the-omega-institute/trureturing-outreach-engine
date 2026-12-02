@@ -1130,7 +1130,13 @@ bytes and has retries/automatic redirects disabled. Its config, URL and headers
 use exclusive mode-0600 scratch files, removed on return. The scratch directory
 must be private; SIGKILL recovery/cleanup belongs to the host. Curl stderr,
 request bodies and arbitrary provider error text never enter public diagnostics.
-Provider secrets are removed from the child environment. Download redirects
+The curl executable is resolved to an absolute path once at construction. Both
+the version probe and HTTP children use `env_clear()` and a transport-only
+allowlist: PATH, locale variables, SYSTEMROOT, proxy settings and TLS certificate
+paths. Provider secrets, loader hooks and curl config locations are excluded.
+Every HTTP request has a 10-second connect timeout and a total limit (the host's
+deadline, or 300 seconds when it supplies none), shared across redirects.
+Download redirects
 require HTTPS and strip authorization/cookies permanently on a change of origin.
 The maximum response bytes comes from the selected asset/range; existing
 package-specific 30 MiB/mail 25 MiB gates remain with their core/package callers.
@@ -1144,10 +1150,28 @@ was used to assert byte identity with gh.
 
 `CoordinatorReleases` checks the private-repository flag before storage access.
 It supplies fully paginated asset inventories, immutable upload/preservation,
-full/ranged downloads, deletion by the original asset ID, tag lookup, task
-release creation and pointer edit with readback. It also exposes distinct
-workflow dispatch and repository dispatch primitives: the existing Pages path
-uses repository dispatch. Dispatch acceptance is not a run/build receipt.
+full/ranged downloads, guarded deletion by the original asset ID, tag lookup,
+task release creation and pointer edit with readback. Inventories begin with
+`per_page=100`, accept GitHub's numeric `/repositories/{id}/...` next links only
+for the verified repository ID, and reject duplicate asset IDs or names. The
+host must hold the exclusive writer lease while reading and consuming these
+inventories: GitHub pagination does not provide an atomic snapshot. Single and
+batch uploads reuse one inventory; `ensure` only looks up the tag.
+
+Upload names use only ASCII letters, digits, dots, underscores and hyphens,
+with no leading/trailing dot. Receipts must have `state == "uploaded"`; the
+exact upload handle is read back and its name, size and SHA-256 verified there.
+`download_asset(&Asset, Option<ByteRange>)` checks the original handle against a
+fresh control inventory (name, size, digest) and verifies full bytes with the
+caller's digest. It refuses a same-name replacement with a different ID.
+Coordinator downloads retry tag lookup, inventory pages and binary reads after
+5xx responses with delays of 2 and 5 seconds. Deletion checks a fresh control
+inventory, accepts only the log/snapshot/input classes from `managed/control.py`,
+and protects the pointer's current snapshot. Pointer publication checks the
+PATCH receipt before reading back the exact release ID.
+
+The only dispatch primitive is repository dispatch, used by the existing Pages
+path. Dispatch acceptance is not a run/build receipt.
 These are storage operations for a future fenced ledger writer, and cannot
 mint `Persisted` permits or acknowledge durable SQLite state. Retention policy
 (`upload_retained`, snapshot/log/input pruning) stays in the future coordinator
@@ -1156,8 +1180,9 @@ composition; a fixed `file_count limited` classification is returned to it.
 Parity sources (line numbers refer to the unchanged Python tree):
 
 - `managed/control.py:194-221,279-286,372-409`: tag lookup, private guard,
-  immutable replay, private task release flags, pointer edit. Only coordinator
-  binary downloads retry HTTP 5xx after 2/5 seconds; API reads and writes do not.
+  immutable replay, private task release flags, pointer edit. Coordinator
+  downloads retry HTTP 5xx after 2/5 seconds, including tag and inventory reads
+  needed to download. Other API reads and writes do not retry.
   `managed/tick.py:28-33` supplies the artifact timeout contract.
 - `managed/control.py:232-235,299-301,359-360`: asset lists follow GitHub Link
   pagination exactly, including short pages with a next link. No synthetic page
@@ -1180,8 +1205,10 @@ Parity sources (line numbers refer to the unchanged Python tree):
   state=all, created/ascending, per_page=100 and the original marker/payload.
 - `scripts/short_notes/workflow.py:1144-1146`: repository dispatch event body.
 
-Successful upload POSTs additionally require exact name/size/sha256 and metadata
-readback at the returned asset ID; downloads check size and any supplied digest.
+Successful upload POSTs require exact name/size and uploaded state, followed by
+name/size/sha256 verification at the returned asset ID. The POST receipt may
+omit its digest; readback must supply it. Full downloads require the caller's
+digest and verify both size and SHA-256.
 This is the slice's required strengthening of the old helper. Ranges are a new
 transport capability: require HTTP 206, exact Content-Range and exact byte count;
 a whole-file hash cannot authenticate an isolated range. Provider 403/429 primary
@@ -1194,8 +1221,9 @@ existing reconciliation identities.
 
 Offline fake-transport tests cover pagination, original-handle readback,
 422 races, no uncertain write replay, rate limits, ranges, digest mismatches,
-branch/SHA conflicts, private guard, dispatch distinction, redirect credentials,
-header/config parsing and private scratch cleanup. A committed Python-first
+branch/SHA conflicts, private guard, repository dispatch, redirect credentials,
+curl path/environment/time limits, header/config parsing and private scratch
+cleanup. A committed Python-first
 issue fixture runs through the real core and sealed ledger: failed persistence
 prevents POST, and a lost POST is reconciled by its original hidden marker.
 Tests never open a provider connection. Run the workspace gates above plus

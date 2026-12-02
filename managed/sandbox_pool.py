@@ -245,7 +245,11 @@ class SandboxPool:
             saved = prune(self.ledger)
             if self.memory is not None:
                 self.memory.saved = {sid: state for sid, state in self.memory.saved.items() if sid in saved}
-                self.memory.forget(set(self.memory.states) - set(saved))
+                # Forget only Sandboxes with a real state that left the saved set;
+                # a None state marks a failed observation this tick and must stay
+                # so the Sandbox is not observed again on every placement.
+                self.memory.forget({sid for sid, state in self.memory.states.items()
+                                    if state is not None and sid not in saved})
 
     def group(self, row):
         if not self.group_limits or row is None:

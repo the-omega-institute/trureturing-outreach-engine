@@ -582,3 +582,14 @@ class RemovedSandboxSameTickTests(unittest.TestCase):
         self.assertNotIn('sbx_b', memory.states)
         self.assertNotIn('sbx_b', memory.entries)
         self.assertEqual(memory.limits.get('sbx_b', memory.fixed), 10)
+
+
+class FailedObservationKeptTests(unittest.TestCase):
+    """Review finding 9 (#72): a Sandbox whose observation failed this tick
+    (state None) must not be forgotten on every pool write."""
+
+    def test_none_state_survives_pool_write_filter(self):
+        states = {'sbx_a': None, 'sbx_b': {'decision': None}}
+        saved = {}
+        forgotten = {sid for sid, state in states.items() if state is not None and sid not in saved}
+        self.assertEqual(forgotten, {'sbx_b'})

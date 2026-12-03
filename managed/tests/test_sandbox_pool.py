@@ -178,12 +178,57 @@ class AdmissionRetirementTests(PoolFixture,unittest.TestCase):
         queued=[self.queue('queued-'+str(i)) for i in range(3)]
         self.cfg['advance']['retire_budget_fraction']=0.025  # 10 s; one retirement spends 25 s.
         tick=self.timed_tick([first['id']])
-        self.assertEqual([event[0] for event in self.events],['retire','admit','admit','retire','admit'])
-        self.assertEqual(self.retirement_loads,[2,3])
+        self.assertEqual([event[0] for event in self.events],['admit','retire','admit','retire','admit'])
+        self.assertEqual(self.retirement_loads,[3,3])
         self.assertTrue(self.ledger.tasks.get(second['id'])['data']['cleanup']['deleted'])
         self.assertTrue(all(self.ledger.tasks.get(r['id'])['state']=='running' for r in queued))
         self.assertTrue(all(body.get('workspace_id')==self.entry['workspace_id'] for body in self.cma.creates.values()))
         self.assertFalse(any(tick.pending.values()))
+
+    def bookkeeping(self,deleted):
+        rows=[]
+        for i in range(300):
+            row=self.queue('bookkeeping-'+str(i).zfill(3))
+            state=('revising','round-complete','verified','held')[i%4]
+            data={'agent_id':'agt_bookkeeping_'+str(i),'pool_sandbox_id':self.entry['sandbox_id'],
+                  'result':{'schema_version':1,'task_id':row['id'],'outcome':'completed',
+                            'report':'Checked synthetic result.','artifacts':[],'packet':None},
+                  'cleanup':{'stopped':True,'deleted':deleted}}
+            if state=='revising':data['continuation_id']='continuation-'+str(i)
+            rows.append(self.ledger.tasks.update(row['id'],row['revision'],state,data))
+        return rows
+
+    def test_deleted_bookkeeping_spends_no_units_or_cma_calls(self):
+        rows=self.bookkeeping(deleted=True);queued=self.queue('queued')
+        tick=self.timed_tick([r['id'] for r in rows]+[queued['id']])
+        self.assertEqual(self.ledger.tasks.get(queued['id'])['state'],'running')
+        self.assertEqual([event[0] for event in self.events],['admit'])
+        self.assertLess(tick.count,20)
+        self.assertFalse(any(tick.pending.values()))
+
+    def test_saved_deletion_backlog_admits_before_cleanup(self):
+        rows=self.bookkeeping(deleted=False);queued=self.queue('queued')
+        self.cfg['sandbox_pool']['prioritize_correspondence_notes']=True
+        self.cfg['sandbox_pool']['groups'][0]['kinds']=['reply','research','shortnote','mathesis','firstcontact']
+        self.timed_tick([r['id'] for r in rows]+[queued['id']])
+        self.assertEqual(self.events[0][0],'admit')
+        self.assertEqual(self.ledger.tasks.get(queued['id'])['state'],'running')
+        self.assertEqual(len(self.cma.retire_calls),16)  # No queued demand remains; tick still bounds cleanup.
+
+    def test_saved_deletion_backlog_keeps_full_and_legacy_order(self):
+        for mode in ('full','legacy'):
+            with self.subTest(mode=mode):
+                # Use a fresh fixture: these ticks deliberately exhaust advance.
+                case=AdmissionRetirementTests(self._testMethodName);case.setUp()
+                try:
+                    rows=case.bookkeeping(deleted=False);queued=case.queue('queued')
+                    if mode=='legacy':case.cfg.pop('advance')
+                    else:
+                        for i in range(3):case.occupy(case.entry,i)
+                    case.timed_tick([r['id'] for r in rows]+[queued['id']])
+                    self.assertEqual(case.ledger.tasks.get(queued['id'])['state'],'queued')
+                    self.assertEqual([e[0] for e in case.events],['retire']*16)
+                finally:case.tearDown()
 
 
 class PoolTests(PoolFixture,unittest.TestCase):

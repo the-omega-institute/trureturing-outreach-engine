@@ -47,15 +47,20 @@ To keep slow finished-Agent cleanup from consuming admission capacity, configure
 advance order and cleanup budget. The fraction must be a finite number greater
 than zero and at most one. No private configuration is changed by the engine.
 
-With this option, saved deferrals and running observations keep their existing
-priority. After those units, enabled queued tasks in groups with verified free pool
-slots get an admission pass before cleanup in any group. Their own cleanup-only
-rows follow the existing result collection/retry pass. Live slot references and
-the reserved review slot count toward capacity. A full group keeps its
-slot-releasing retirements before its own admission pass;
+With this option, saved live observations, result collection and slot-holding
+work that still needs its Agent keep first priority. Enabled queued tasks in
+groups with verified free pool slots get an admission pass before saved
+bookkeeping and cleanup deferrals. Fresh cleanup-only rows in free groups follow
+the existing result collection/retry pass. Live slot references and the reserved
+review slot count toward capacity. Full groups retain their saved order and
+slot-releasing retirements before their own admission pass;
 unobserved capacity does not establish a free slot. All ordinary admission gates
 still apply, including the global active limit, owner exclusions and saved retry
 delays. Historical executions remain last unless they have a saved deferral.
+Confirmed Agent deletion removes settled rows from advance before they consume a
+unit, while retaining unfinished owned-Sandbox cleanup, historical Agent cleanup
+and local hold/repin checks. A saved retirement that releases a slot retries queued
+work in that group before the next retirement checks its budget allowance.
 
 The retirement allowance is the configured fraction of the advance window
 remaining at stage entry, after other phases' reserves. Current-task and historical

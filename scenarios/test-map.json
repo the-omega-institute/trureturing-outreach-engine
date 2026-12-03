@@ -3680,6 +3680,18 @@
     "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-3"
   ],
   "test_collection.CollectionTests.test_python_first_cases": [
+    "collection-deferrals-free",
+    "collection-deferrals-full",
+    "collection-deferrals-legacy",
+    "collection-deferrals-free-unprioritized",
+    "collection-deferrals-full-unprioritized",
+    "collection-deferrals-legacy-unprioritized",
+    "collection-deferrals-settled",
+    "collection-deferrals-settled-full",
+    "collection-deferrals-settled-legacy",
+    "collection-deferrals-settled-history",
+    "collection-deferrals-urgent",
+    "collection-deferrals-owned-sandbox",
     "collection-completed-empty",
     "collection-read-capacity-0",
     "collection-read-capacity-1",

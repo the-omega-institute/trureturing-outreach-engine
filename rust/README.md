@@ -1610,11 +1610,16 @@ queued work, deferred collections, remaining tasks, unhealthy Sandbox rows and
 history rows. The optional `advance` configuration enables admission before
 cleanup for queued groups that have verified free capacity; its
 `retire_budget_fraction` defaults to 0.5. An absent section preserves the legacy
-order and budget. Core rechecks group capacity after saved deferrals and live
-observations, using health's pool runtime supplied by the shadow host and the
-pool's live-reference/review-reservation rules. Free groups admit before cleanup
-in any group; full groups retain slot-releasing cleanup before their own queued
-pass. Current and historical retirements share elapsed time up to the
+order and budget. Saved live observations, completed-result collection and
+slot-holding work that still needs its Agent keep first priority. When health's
+pool runtime establishes free capacity, the queued admission pass precedes saved
+bookkeeping and cleanup deferrals. Core rechecks capacity after observations,
+using the pool's live-reference/review-reservation rules. Full groups retain their
+saved order and slot-releasing cleanup before their own queued pass. Settled rows
+with confirmed Agent deletion consume no advance units; unfinished owned-Sandbox
+cleanup, historical Agents and local hold/repin checks remain eligible. Saved
+slot-releasing cleanup retries queued work in its group before the next retirement
+checks its allowance. Current and historical retirements share elapsed time up to the
 configured fraction of the advance window at entry; while queued work has free
 admission capacity, further cleanup is deferred without failures, backoff or
 history-slot consumption. An in-flight request may cross this cooperative limit.

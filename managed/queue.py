@@ -397,8 +397,10 @@ class Queue:
         def before_send(draft_id):
             with self._tx():
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
+                self._policy(row['packet'], authority)
                 self._event(item,'send-call',{'key':key,'draft_id':draft_id})
             self.checkpoint()  # No /send can precede durable send-call evidence.
+            self._policy(row['packet'], authority)
         try:
             if getattr(transport,'tracks_send_call',False):
                 accepted = transport.submit_tracked(row['packet'],key,before_send)

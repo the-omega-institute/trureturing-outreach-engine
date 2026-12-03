@@ -219,6 +219,35 @@ fn binding(row: &Value) -> Value {
         ),
     ])
 }
+fn blocker_binding(row: &Value, workflow: &Value) -> StageResult<Value> {
+    Ok(object([
+        ("task_revision", row["revision"].clone()),
+        ("packet_hash", string(digest(&packet(row))?)),
+        ("review_hash", string(digest(&row["data"]["review"])?)),
+        ("workflow", workflow.clone()),
+        (
+            "mailbox_observation",
+            results::effective_inputs(row)["mailbox_observation"].clone(),
+        ),
+        (
+            "mailbox_history_hash",
+            string(digest(&row["data"]["mailbox_history"])?),
+        ),
+    ]))
+}
+fn deterministic_blocker(e: &StageError) -> bool {
+    if e.summary["type"] != "GateError" {
+        return false;
+    }
+    let reason = error_text(e);
+    ["Mail workflow changed; re-review the current version",
+     "Mail review no longer binds the exact result; re-review",
+     "Mail requires exact independent review",
+     "Mail ownership or decision route changed",
+     "Owner-controlled line: register incoming facts only; preserve user work",
+     "Owner-controlled participant in thread: register incoming facts only; preserve user work"].contains(&reason.as_str())
+     || (reason.starts_with("Actual Sent to ") && reason.ends_with(" after the latest incoming message in another conversation; re-check whether this reply is still needed"))
+}
 fn due(r: &Replay<'_>, lane: &str, id: &Value, b: &Value) -> StageResult<bool> {
     let saved = r.state(&format!("recheck:{lane}:{}", s(id)));
     Ok(saved["binding"] != digest(b)? || r.now >= num(&saved["next_at"]))
@@ -250,6 +279,8 @@ fn failed(
         text
     };
     d["last_error"] = string(text.chars().take(300).collect::<String>());
+    remove(&mut d, "delivery_blocker");
+    r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
     if terminal {
         d["hold_reason"] = string(&text);
         d["hold_kind"] = string("delivery-terminal");
@@ -261,6 +292,26 @@ fn failed(
         && !truth(&row["data"]["sent_receipt"])
     {
         defer(r, "owner-draft", id, &binding(&row), 1800.)?;
+    }
+    if !terminal
+        && deterministic_blocker(e)
+        && ![
+            "draft_receipt",
+            "draft_intent",
+            "draft_revision_intent",
+            "stale_draft_conflict",
+        ]
+        .iter()
+        .any(|k| truth(&row["data"][k]))
+        && !r.rows("attempts").iter().any(|a| a["item"] == *id)
+    {
+        let hash = (r.environment.workflow)(s(&row["kind"]))?;
+        let mut b = blocker_binding(&row, &hash)?;
+        b["task_revision"] = (row["revision"].as_i64().unwrap_or(0) + 1).into();
+        let mut d = row["data"].clone();
+        d["delivery_blocker"] = object([("reason", string(&text)), ("binding", b.clone())]);
+        r.update(&row, s(&row["state"]), d)?;
+        defer(r, "delivery-blocker", id, &b, 21600.)?;
     }
     ports.save(&r.tables)
 }
@@ -536,6 +587,8 @@ pub fn advance(
         if row["state"] == "awaiting-mailbox" {
             1
         } else if truth(&row["data"]["draft_receipt"]) {
+            3
+        } else if truth(&row["data"]["delivery_blocker"]) {
             2
         } else {
             0
@@ -562,7 +615,17 @@ pub fn advance(
     });
     let mut admitted = vec![];
     for row in rows {
-        if group(&row) != 0
+        if truth(&row["data"]["delivery_blocker"]) {
+            let hash = (r.environment.workflow)(s(&row["kind"]))?;
+            if due(
+                r,
+                "delivery-blocker",
+                &row["id"],
+                &blocker_binding(&row, &hash)?,
+            )? {
+                admitted.push(row);
+            }
+        } else if group(&row) != 0
             || truth(&row["data"]["stale_draft_conflict"])
             || due(r, "owner-draft", &row["id"], &binding(&row))?
         {
@@ -706,6 +769,8 @@ pub fn advance(
                 }
                 if current["state"] == "verified" {
                     remove(&mut data, "last_error");
+                    remove(&mut data, "delivery_blocker");
+                    r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
                     data["sent_receipt"] = queue::attempt(r, id)["readback"].clone();
                     r.update(&row, "verified", data.clone())?;
                 }
@@ -879,6 +944,8 @@ pub fn advance(
                 )?;
             }
             remove(&mut data, "last_error");
+            remove(&mut data, "delivery_blocker");
+            r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
             if route == "owner-draft" {
                 let mut intent = data["draft_intent"].clone();
                 let recovery = !intent.is_null() && expired_intent.is_null();

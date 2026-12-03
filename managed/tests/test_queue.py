@@ -88,6 +88,34 @@ class QueueTests(unittest.TestCase):
         self.q.verdict(verdict)
         return verdict
 
+    def assert_fresh_at_send_boundary(self, checkpoint_expiry):
+        self.approve()
+        self.policy(revision=2, expires_at=self.now + 60)
+        authority = self.authority()
+        authority = Authority(authority.kind, authority.account, self.now + 60, authority.evidence_ref)
+        case = self
+        class SlowDraft(FakeTransport):
+            tracks_send_call = True
+            def submit_tracked(self, packet, key, before_send):
+                if not checkpoint_expiry:case.now += 60
+                before_send('synthetic-draft')
+                return self.submit(packet, key)
+        transport = SlowDraft()
+        def checkpoint():
+            if checkpoint_expiry and any(e['action'] == 'send-call' for e in self.q.events('a')):
+                self.now += 60
+        self.q.checkpoint = checkpoint
+        current = self.q.dispatch('a', transport, authority)
+        self.assertEqual(current['state'], 'send-unknown' if checkpoint_expiry else 'not-sent')
+        self.assertIn('expired', current['reason'])
+        self.assertFalse(transport.submissions)
+
+    def test_draft_creation_cannot_outlive_fresh_preflight(self):
+        self.assert_fresh_at_send_boundary(False)
+
+    def test_durable_send_checkpoint_cannot_outlive_fresh_preflight(self):
+        self.assert_fresh_at_send_boundary(True)
+
     def test_complete_lifecycle_and_verification_is_idempotent(self):
         self.approve()
         self.assertEqual(self.q.dispatch("a", self.transport, self.authority())["state"], "sent")

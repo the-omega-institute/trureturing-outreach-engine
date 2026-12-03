@@ -1,5 +1,17 @@
 # Offline stage scenarios
 
+Delivery throughput adds 48 Python-first invocations covering deterministic
+blockers in both delivery states, unchanged skipped revisions, six-hour retries,
+mailbox-binding changes, workflow changes and deferred owner-draft priority.
+The two-send case records separate preflights, policies and attempts while the
+real Python mailbox adapter shares complete folder fallback reads. The Rust
+core replays the same ordered port calls and complete ledger results; native
+mailbox tests also check scan expiry without extending preflight validity.
+Existing transient retry scenarios continue to run unchanged. Refresh this
+slice with `python3.12 scenarios/extract_pool_delivery.py --test
+deterministic_delivery_backoff --test backed_off_owner --test due_blocked_owner --test two_sends_share
+--test workflow_change_bypasses`.
+
 The committed cases contain synthetic data and language-independent observations.
 `schema.json` describes fixtures (version 1) and bounded recording frames (version
 2). `test-map.json` maps original test IDs to every extracted invocation; an empty

@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 
 from .draft_status import owner_edit, saved_at
 from .mail_domains import home_domains, home_recipient_override
-from .tick import allowed, units, unit
+from .tick import allowed, units, unit, stage_timing
 from .queue import Authority, GateError, Queue, digest, require
 from .registry import preflight, register_mail_thread_contacts, render
 from .tasks import matches_workflow, review_current
@@ -21,6 +21,7 @@ OWNER_SENT_RECHECK_SECONDS = 30 * 60
 # tick. Keep those failures out of the hot path until the reviewed binding or
 # failure reason changes.
 OWNER_DRAFT_RECHECK_SECONDS = recheck.RECHECK_SECONDS
+DELIVERY_BLOCKER_RECHECK_SECONDS = 6 * 60 * 60
 # Allow two hours for Graph search indexing lag before confirming that an
 # uncertain owner-draft create left neither a Drafts nor a Sent Items copy.
 DRAFT_INTENT_SETTLE_SECONDS = 2 * 60 * 60
@@ -369,6 +370,48 @@ def _defer_unsaved_owner_draft_failure(tasks, row):
             and not row['data'].get('sent_receipt')):
         recheck.defer(tasks, 'owner-draft', row['id'],
                       _owner_draft_recheck_binding(row), OWNER_DRAFT_RECHECK_SECONDS)
+
+
+def _delivery_recheck_binding(row, workflow_hash):
+    from .thread_staging import effective_inputs
+    data = row['data']
+    return {'task_revision': row['revision'],
+            'packet_hash': digest(data.get('packet_override') or (data.get('result') or {}).get('packet')),
+            'review_hash': digest(data.get('review')),
+            'workflow': workflow_hash,
+            'mailbox_observation': effective_inputs(row).get('mailbox_observation'),
+            'mailbox_history_hash': digest(data.get('mailbox_history'))}
+
+
+def _deterministic_blocker(exc):
+    if not isinstance(exc, GateError):return False
+    reason = str(exc)
+    return reason in {
+        'Mail workflow changed; re-review the current version',
+        'Mail review no longer binds the exact result; re-review',
+        'Mail requires exact independent review',
+        'Mail ownership or decision route changed',
+        'Owner-controlled line: register incoming facts only; preserve user work',
+        'Owner-controlled participant in thread: register incoming facts only; preserve user work',
+    } or (reason.startswith('Actual Sent to ') and reason.endswith(
+        ' after the latest incoming message in another conversation; re-check whether this reply is still needed'))
+
+
+def _defer_delivery_blocker(tasks, row, exc, workflow_hash):
+    # Never delay reconciliation of an original uncertain effect, saved draft,
+    # or stale-draft conflict. Those keep their own handles and recheck lanes.
+    data = row['data']
+    if (not _deterministic_blocker(exc) or data.get('draft_receipt') or data.get('draft_intent')
+            or data.get('draft_revision_intent') or data.get('stale_draft_conflict')
+            or tasks.db.execute('SELECT 1 FROM attempts WHERE item=?', (row['id'],)).fetchone()):
+        return
+    # Recording the error/blocker increments the revision. Bind the delay to
+    # that resulting revision, so our own bookkeeping does not expire it.
+    binding = _delivery_recheck_binding(row, workflow_hash)
+    binding['task_revision'] += 1
+    data = {**data, 'delivery_blocker': {'reason': str(exc), 'binding': binding}}
+    row = tasks.update(row['id'], row['revision'], row['state'], data)
+    recheck.defer(tasks, 'delivery-blocker', row['id'], binding, DELIVERY_BLOCKER_RECHECK_SECONDS)
 
 
 def _reconcile_owner_sent(ledger, config, mailbox, row):
@@ -915,17 +958,20 @@ def advance(ledger, config, root, mailbox=None):
         tick=getattr(ledger,'tick',None)
         previous={k:i for i,k in enumerate(tick.previous.get('delivery',[]))} if tick else {}
         def group(r):
-            # 0: owner drafts still to save (send-conflict checks need them),
-            # 1: reviewed mail to send, 2: slow owner-sent reconciliation.
+            # A bounded recheck of a previously blocked save follows sendable
+            # mail, even when its six-hour deadline has just become due.
             if r['state']=='awaiting-mailbox':return 1
-            return 2 if r['data'].get('draft_receipt') else 0
+            if r['data'].get('draft_receipt'):return 3
+            return 2 if r['data'].get('delivery_blocker') else 0
         rows.sort(key=lambda r:(group(r),previous.get(r['id'],len(previous))))
         # Recheck before admission to units(): a deferred row must not consume
         # a delivery budget unit merely to be skipped in the loop body.
         rows=[r for r in rows
-              if group(r) != 0 or r['data'].get('stale_draft_conflict')
-              or recheck.due(tasks, 'owner-draft', r['id'],
-                                              _owner_draft_recheck_binding(r))]
+              if ((r['data'].get('delivery_blocker') and recheck.due(
+                      tasks, 'delivery-blocker', r['id'], _delivery_recheck_binding(r, workflow(r['kind']))))
+                  or (not r['data'].get('delivery_blocker') and
+                      (group(r) != 0 or r['data'].get('stale_draft_conflict')
+                       or recheck.due(tasks, 'owner-draft', r['id'], _owner_draft_recheck_binding(r)))))]
         for original in units(ledger,'delivery',rows,timed=False,preserve_order=True):
             row=tasks.get(original['id']);data=dict(row['data'])
             if row['state']=='owner-draft' and data.get('stale_draft_conflict'):
@@ -1011,6 +1057,8 @@ def advance(ledger, config, root, mailbox=None):
                             import json
                             receipt=json.loads(queue.db.execute('SELECT readback FROM attempts WHERE item=?',(row['id'],)).fetchone()[0])
                             data.pop('last_error',None)
+                            data.pop('delivery_blocker',None)
+                            recheck.clear(tasks, 'delivery-blocker', row['id'])
                             tasks.update(row['id'],row['revision'],'verified',{**data,'sent_receipt':receipt})
                         if current['state']=='not-sent':
                             data['last_error']=current['reason'][:300]
@@ -1077,7 +1125,8 @@ def advance(ledger, config, root, mailbox=None):
                                 'Stale user draft remains unresolved; preserve the draft')
                         data=dict(row['data'])
                     checking_delivery=True
-                    policy=mailbox.preflight(packet,{**row['request'],'inputs':effective_inputs(row)})
+                    with stage_timing('delivery-preflight-mailbox'):
+                        policy=mailbox.preflight(packet,{**row['request'],'inputs':effective_inputs(row)})
                     checking_delivery=False
                     if not allowed(ledger,'delivery',row['id']):continue
                     _register_reply_evidence(policy, root)
@@ -1096,6 +1145,8 @@ def advance(ledger, config, root, mailbox=None):
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
                     _refusal_invitation_guard(packet,recipient_checks,row['kind'])
                     data.pop('last_error',None)
+                    data.pop('delivery_blocker',None)
+                    recheck.clear(tasks, 'delivery-blocker', row['id'])
                     if route=='owner-draft':
                         intent=data.get('draft_intent')
                         if intent is None or expired_intent is not None:
@@ -1140,7 +1191,8 @@ def advance(ledger, config, root, mailbox=None):
                         queue.verdict({'schema_version':1,**binding,'reviewer':queue.reviewer,'verdict':'PASS',
                                        'reason':data['review']['reason'],'evidence_ref':data['review']['evidence_ref']})
                     old=queue.db.execute('SELECT revision FROM policies WHERE kind=?',(row['kind'],)).fetchone()
-                    queue.set_policy(row['kind'],(old[0] if old else 0)+1,policy)
+                    with stage_timing('delivery-policy-snapshot'):
+                        queue.set_policy(row['kind'],(old[0] if old else 0)+1,policy)
                     if not existing:mailbox.attempt_started=tasks.clock()
                     authority=Authority(row['kind'],packet['sender'],policy['expires_at'],
                                         'managed/automation.json:user-authorized-routine-academic-mail')
@@ -1157,10 +1209,14 @@ def advance(ledger, config, root, mailbox=None):
                 except Exception as exc:
                     row=tasks.get(original['id'])
                     data={**row['data'],'last_error':(str(exc) or type(exc).__name__)[:300]}
+                    data.pop('delivery_blocker',None)
+                    recheck.clear(tasks, 'delivery-blocker', row['id'])
                     terminal=checking_delivery and _delivery_terminal(exc,row,mailbox,packet,queue)
                     if terminal:
                         data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
                     tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
                     _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))
+                    if not terminal:
+                        _defer_delivery_blocker(tasks, tasks.get(row['id']), exc, workflow(row['kind']))
                     ledger.save()
     finally:queue.close()

@@ -521,6 +521,17 @@ class TickBudgetTests(unittest.TestCase):
             self.assertEqual(control.stage_reserves(600)['mailbox-intake'],25)
             self.assertEqual(control.stage_reserves(100)['mailbox-intake'],10)
 
+    def test_delivery_backlog_reserve_only_expands_when_mail_is_waiting(self):
+        with patch.dict('os.environ', {'OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS': '240'}, clear=True):
+            self.assertEqual(control.stage_reserves(540)['delivery'], 81)
+            self.assertEqual(control.stage_reserves(540, awaiting_mailbox=True)['delivery'], 240)
+            self.assertEqual(control.stage_reserves(100, awaiting_mailbox=True)['delivery'], 100)
+        with patch.dict('os.environ', {}, clear=True):
+            self.assertEqual(control.stage_reserves(540, awaiting_mailbox=True)['delivery'], 81)
+        for invalid in ('nan', 'inf', '-1'):
+            with patch.dict('os.environ', {'OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS': invalid}):
+                with self.assertRaises(ValueError):control.stage_reserves(540, awaiting_mailbox=True)
+
     def test_pipeline_slice_runs_after_setup_is_exhausted_without_shortening_other_stages(self):
         clock=Clock();tick=Tick(100,clock);tick.reserve('advance',45)
         tick.current='setup';shared=tick.limit()

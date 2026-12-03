@@ -8,9 +8,14 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         } else {
             vec!["inbox", "sentitems", "drafts"]
         } {
+            let now = self.history_window();
             let rows = if let Some(saved) = self.history.get(folder) {
+                self.preflight_started = self
+                    .preflight_started
+                    .min(self.history_started.unwrap_or(now));
                 saved.clone().map_err(|summary| StageError { summary })?
             } else {
+                self.preflight_started = self.preflight_started.min(now);
                 let search = outreach_canon::dumps(
                     &Value::from(format!("participants:{recipient}")),
                     SerializeOptions::default(),
@@ -441,11 +446,13 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
         let id = &intent.intent().remote_id;
         check(!id.trim().is_empty(), "Missing draft remote ID")?;
         self.drafts = None;
-        self.graph.request(
+        let moved = self.graph.request(
             &format!("/me/messages/{}/move", quote(id)),
             "POST",
             Some(&object([("destinationId", "deleteditems".into())])),
-        )
+        )?;
+        self.remember_history_write("drafts", &object([("id", id.clone().into())]), true);
+        Ok(moved)
     }
 }
 pub(super) fn replies(m: &Value, p: &Value) -> bool {

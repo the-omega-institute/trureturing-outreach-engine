@@ -137,6 +137,29 @@ class GraphUploadTests(unittest.TestCase):
         self.opener.return_value.open.side_effect = self.graph.open
         self.enterContext(patch('managed.mailbox.time.sleep'))
 
+    def test_two_real_sends_share_complete_drafts_scan_and_keep_fresh_preflights(self):
+        from urllib.parse import parse_qs, urlsplit
+        from contextlib import redirect_stderr
+        timings = io.StringIO()
+        checked = []
+        boundaries = []
+        with redirect_stderr(timings):
+            for index, recipient in enumerate(('author@example.invalid', 'second@example.invalid')):
+                packet = {**self.packet, 'to': [recipient]}
+                checked.append(self.box.preflight(packet, {'inputs': {}}))
+                self.box.submit_tracked(packet, str(index), boundaries.append)
+        full = [path for method, path in self.graph.calls if method == 'LIST'
+                and '/drafts/' in path and '$search' not in parse_qs(urlsplit(path).query)]
+        self.assertEqual(len(full), 1)
+        self.assertEqual(len(boundaries), 2)
+        self.assertEqual(sum(method == 'POST' and path.endswith('/send') for method, path in self.graph.calls), 2)
+        self.assertEqual(len(checked), 2)
+        for policy in checked:
+            self.assertLessEqual(policy['expires_at'] - policy['checked_at'], 60)
+        self.assertEqual(timings.getvalue().count('delivery-draft-create'), 2)
+        self.assertEqual(timings.getvalue().count('delivery-send-call'), 2)
+        self.assertNotIn('@', timings.getvalue())
+
     def large(self, raw=None):
         self.packet['attachments'].append(attachment('verification.zip', raw if raw is not None else b'L' * (5 * MIB)))
 

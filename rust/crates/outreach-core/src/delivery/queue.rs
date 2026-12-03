@@ -353,6 +353,20 @@ struct Boundary<'a, 'b, P> {
     id: Value,
     key: String,
     now: f64,
+    expires_at: f64,
+}
+impl<P: DeliveryPorts> Boundary<'_, '_, P> {
+    fn fresh(&mut self) -> StageResult<()> {
+        let now = self
+            .replay
+            .queue_clock_values
+            .pop_front()
+            .unwrap_or(self.now);
+        check(
+            now < self.expires_at,
+            "Missing, expired or mis-scoped send authority",
+        )
+    }
 }
 impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
     fn before_send(&mut self, draft: &str) -> StageResult<()> {
@@ -360,6 +374,7 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             get(self.replay, &self.id)?["state"] == "sending",
             "Attempt changed before send",
         )?;
+        self.fresh()?;
         event(
             self.replay,
             self.now,
@@ -368,6 +383,7 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             object([("key", string(&self.key)), ("draft_id", string(draft))]),
         )?;
         self.ports.save_forced(&self.replay.tables)?;
+        self.fresh()?;
         Ok(())
     }
 }
@@ -540,6 +556,7 @@ pub(crate) fn dispatch(
         id: id.clone(),
         key,
         now,
+        expires_at: num(&policy["expires_at"]),
     };
     match box_.submit(permit, &mut boundary) {
         Ok(receipt) => {

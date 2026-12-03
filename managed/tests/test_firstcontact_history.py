@@ -291,6 +291,23 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.assertEqual(len(self.graph.paths), 6)
         self.assertFalse(self.folder_requests('inbox'))
 
+    def test_shared_folder_reads_expire_without_extending_preflight(self):
+        now = [1000.0]
+        self.box.clock = lambda: now[0]
+        unrelated = self.message(recipient='other@example.invalid')
+        for folder in self.graph.rows:self.graph.search_rows[folder] = [unrelated] * 1000
+        packet = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        first = self.box.preflight(packet, {'inputs': {}})
+        now[0] += 20
+        second = self.box.preflight({**packet, 'to': ['second@example.invalid']}, {'inputs': {}})
+        self.assertEqual((first['checked_at'], second['expires_at']), (1000, 1060))
+        self.assertEqual(len(self.graph.paths), 6)
+        now[0] = 1060
+        self.graph.rows['sentitems'] = [self.message('sentitems', packet['to'][0])]
+        with self.assertRaisesRegex(GateError, 'Actual Sent'):
+            self.box.preflight(packet, {'inputs': {}})
+        self.assertEqual(len(self.folder_requests('sentitems')), 2)
+
     def test_search_cap_counts_all_rows_before_local_matching(self):
         unrelated = self.message(recipient='unrelated@example.invalid')
         self.graph.rows['inbox'] = [unrelated, self.message()]

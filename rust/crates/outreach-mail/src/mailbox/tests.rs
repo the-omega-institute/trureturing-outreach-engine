@@ -84,13 +84,14 @@ impl Credentials for Credential {
 }
 #[derive(Default)]
 struct Time {
+    at: Option<f64>,
     sleeps: Vec<u64>,
     defer: bool,
     random_error: Option<Value>,
 }
 impl Runtime for Time {
     fn now(&mut self) -> f64 {
-        2_000_000_000.
+        self.at.unwrap_or(2_000_000_000.)
     }
     fn sleep(&mut self, s: u64) {
         self.sleeps.push(s);
@@ -551,6 +552,71 @@ fn refused_reviewed_version_never_reaches_send() {
     );
 }
 #[test]
+fn two_sends_share_complete_drafts_scan_with_separate_fresh_preflights() {
+    struct Allow;
+    impl delivery::SendBoundary for Allow {
+        fn before_send(&mut self, _: &str) -> StageResult<()> {
+            Ok(())
+        }
+    }
+    let first = packet();
+    let mut second = first.clone();
+    second["to"] = vec![Value::from("second@example.invalid")].into();
+    let mut responses = vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![]),
+        page(vec![]),
+        page(vec![]),
+    ];
+    for (index, p) in [&first, &second].iter().enumerate() {
+        if index == 0 {
+            responses.push(page(vec![]));
+        } else {
+            responses.extend([page(vec![]), page(vec![])]);
+        }
+        let mut m = message(p);
+        m["id"] = format!("draft-{index}").into();
+        responses.extend([
+            response(object([("id", m["id"].clone())])),
+            response(m),
+            page(vec![attachment(p)]),
+            response(object([])),
+        ]);
+    }
+    let mut b = box_with(responses);
+    for (index, p) in [&first, &second].iter().enumerate() {
+        let policy = b
+            .preflight(p, &object([("inputs", object([]))]), None)
+            .expect("own preflight");
+        assert_eq!(
+            policy["expires_at"].as_f64().unwrap() - policy["checked_at"].as_f64().unwrap(),
+            60.
+        );
+        b.submit_reviewed(p, &format!("attempt-{index}"), &mut Allow)
+            .expect("send");
+    }
+    assert_eq!(
+        b.graph
+            .transport
+            .calls
+            .iter()
+            .filter(|c| s(&c["url"]).ends_with("/send"))
+            .count(),
+        2
+    );
+    let full = b
+        .graph
+        .transport
+        .calls
+        .iter()
+        .filter(|c| {
+            s(&c["url"]).contains("/mailFolders/drafts/messages?")
+                && !s(&c["url"]).contains("%24search")
+        })
+        .count();
+    assert_eq!(full, 1);
+}
+#[test]
 fn successful_send_is_single_call_and_only_lookup_returns_verified_receipt() {
     struct Allow;
     impl delivery::SendBoundary for Allow {
@@ -1007,6 +1073,58 @@ fn draft_scan_failure_is_shared_only_until_next_tick_and_page_limit_is_bounded()
             .is_err()
     );
     assert_eq!(b.graph.transport.calls.len(), 200);
+}
+
+#[test]
+fn shared_history_keeps_each_preflight_inside_original_sixty_seconds() {
+    // Same Python-first case as test_shared_folder_reads_expire_without_extending_preflight.
+    let unrelated = object([
+        ("id", "unrelated".into()),
+        (
+            "from",
+            object([(
+                "emailAddress",
+                object([("address", "other@example.invalid".into())]),
+            )]),
+        ),
+    ]);
+    let mut responses = vec![response(object([(
+        "mail",
+        "sender@example.invalid".into(),
+    )]))];
+    for _ in 0..3 {
+        responses.push(page(vec![unrelated.clone(); 1000]));
+        responses.push(page(vec![]));
+    }
+    let mut b = box_with(responses);
+    b.graph.runtime.at = Some(1000.);
+    let mut p = packet();
+    let first = b
+        .preflight(&p, &object([("inputs", object([]))]), None)
+        .expect("first preflight");
+    b.graph.runtime.at = Some(1020.);
+    p["to"] = vec![Value::from("second@example.invalid")].into();
+    let second = b
+        .preflight(&p, &object([("inputs", object([]))]), None)
+        .expect("separate preflight");
+    assert_eq!(first["checked_at"], 1000.);
+    assert_eq!(second["expires_at"], 1060.);
+    assert_eq!(b.graph.transport.calls.len(), 7);
+    b.graph.runtime.at = Some(1060.);
+    for _ in 0..3 {
+        b.graph
+            .transport
+            .responses
+            .push_back(page(vec![unrelated.clone(); 1000]));
+        b.graph.transport.responses.push_back(page(vec![]));
+    }
+    let fresh = b
+        .preflight(&p, &object([("inputs", object([]))]), None)
+        .expect("expired scans read again");
+    assert_eq!(fresh["checked_at"], 1060.);
+    assert_eq!(b.graph.transport.calls.len(), 13);
+    b.begin_history_tick();
+    assert!(b.history.is_empty());
 }
 
 #[test]

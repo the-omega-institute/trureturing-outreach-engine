@@ -18,6 +18,9 @@ pub struct GraphMailbox<T, C, R> {
     attempt_started: f64,
     sent: Option<(Option<String>, Vec<Value>)>,
     history: BTreeMap<String, Result<Vec<Value>, Value>>,
+    history_started: Option<f64>,
+    preflight_started: f64,
+    preflight_expires: Option<f64>,
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
     quote_sources: BTreeMap<(String, String), (Value, String)>,
@@ -49,6 +52,9 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             attempt_started,
             sent: None,
             history: BTreeMap::new(),
+            history_started: None,
+            preflight_started: attempt_started,
+            preflight_expires: None,
             drafts: None,
             folders: BTreeMap::new(),
             quote_sources: BTreeMap::new(),
@@ -59,7 +65,38 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     }
     pub fn begin_history_tick(&mut self) {
         self.history.clear();
+        self.history_started = None;
         self.drafts = None;
+    }
+    fn remember_history_write(&mut self, folder: &str, message: &Value, remove: bool) {
+        if let Some(Ok(rows)) = self.history.get_mut(folder) {
+            rows.retain(|row| row["id"] != message["id"]);
+            if !remove {
+                rows.push(message.clone());
+            }
+        }
+    }
+    fn history_window(&mut self) -> f64 {
+        let now = self.graph.runtime.now();
+        if self
+            .history_started
+            .is_none_or(|started| now - started >= 60.)
+        {
+            self.history.clear();
+            self.history_started = Some(now);
+        }
+        now
+    }
+    fn complete_history_folder(&mut self, folder: &str) -> StageResult<Vec<Value>> {
+        self.history_window();
+        if !self.history.contains_key(folder) {
+            let rows = self.messages(folder, &[("$select", HISTORY.into())], false);
+            self.history
+                .insert(folder.into(), rows.map_err(|e| e.summary));
+        }
+        self.history[folder]
+            .clone()
+            .map_err(|summary| StageError { summary })
     }
     fn owner(&mut self) -> StageResult<String> {
         if self.identity.is_none() {

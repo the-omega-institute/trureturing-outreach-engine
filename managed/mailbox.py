@@ -447,7 +447,46 @@ class GraphMailbox:
     def begin_history_tick(self):
         """Discard recipient-history folder scans and failures from an earlier tick."""
         self._history_folders = {}
+        self._history_started = None
         self._reply_draft_rows = None
+
+    def _history_window(self):
+        now = self.clock()
+        if self._history_started is None or now - self._history_started >= 60:
+            self._history_folders = {}
+            self._history_started = now
+        return now
+
+    def _complete_history_folder(self, folder):
+        self._history_window()
+        if folder not in self._history_folders:
+            self._history_folders[folder] = self._read_history_folder(folder, self.HISTORY_FIELDS)
+        rows = self._history_folders[folder]
+        if isinstance(rows, Exception):raise rows
+        return rows
+
+    def _history_rows(self, folder, recipient):
+        # Only complete folder scans are shared across recipients. Every
+        # uncapped participant search stays fresh, as on the existing path.
+        now = self._history_window()
+        rows = self._history_folders.get(folder)
+        observed = self._history_started if rows is not None else now
+        if rows is None:
+            rows = self.messages(folder, {'$search': json.dumps('participants:' + recipient),
+                                         '$select': self.HISTORY_FIELDS})
+            if len(rows) >= 1000:
+                rows = self._read_history_folder(folder, self.HISTORY_FIELDS)
+                self._history_folders[folder] = rows
+        if isinstance(rows, Exception):raise rows
+        self._preflight_history_started = min(getattr(self, '_preflight_history_started', now), observed)
+        return rows
+
+    def _remember_history_write(self, folder, message, *, remove=False):
+        """Keep shared snapshots conservative after our own confirmed writes."""
+        rows = self._history_folders.get(folder)
+        if isinstance(rows, list):
+            rows[:] = [row for row in rows if row.get('id') != message['id']]
+            if not remove:rows.append(message)
 
     def verify_owner(self):
         if self.identity is None:
@@ -529,17 +568,7 @@ class GraphMailbox:
         recipient = recipient.strip().casefold()
         result = []
         for folder in ('inbox', 'sentitems', 'drafts'):
-            rows = self._history_folders.get(folder)
-            if folder == 'drafts' and draft_rows is not None:
-                rows = draft_rows
-            if rows is None:
-                rows = self.messages(folder, {'$search': json.dumps('participants:' + recipient),
-                                             '$select': self.HISTORY_FIELDS})
-                if len(rows) >= 1000:
-                    rows = self._read_history_folder(folder, self.HISTORY_FIELDS)
-                    self._history_folders[folder] = rows
-            if isinstance(rows, Exception):
-                raise rows
+            rows = draft_rows if folder == 'drafts' and draft_rows is not None else self._history_rows(folder, recipient)
             for row in rows:
                 participants = {address(v) for v in
                                 [row.get('from') or {}, *row.get('toRecipients', []),
@@ -550,7 +579,8 @@ class GraphMailbox:
 
     def _read_history_folder(self, folder, fields):
         try:
-            return self.messages(folder, {'$select': fields})
+            # The cache owns its list because confirmed local writes update it.
+            return list(self.messages(folder, {'$select': fields}))
         except Exception as exc:
             # Share failed full scans within the tick as well as successful ones.
             return exc
@@ -571,15 +601,7 @@ class GraphMailbox:
     def drafts_for(self, recipient):
         """Return unsent Drafts items whose participants include ``recipient``."""
         recipient = recipient.strip().casefold()
-        rows = self._history_folders.get('drafts')
-        if rows is None:
-            rows = self.messages('drafts', {'$search': json.dumps('participants:' + recipient),
-                                            '$select': self.HISTORY_FIELDS})
-            if len(rows) >= 1000:
-                rows = self._read_history_folder('drafts', self.HISTORY_FIELDS)
-                self._history_folders['drafts'] = rows
-        if isinstance(rows, Exception):
-            raise rows
+        rows = self._history_rows('drafts', recipient)
         result = []
         for message in rows:
             participants = {_address for _address in
@@ -854,6 +876,8 @@ class GraphMailbox:
         require(total <= limit, f'Total message attachment size {total} bytes exceeds the mailbox limit of {limit} bytes')
 
     def preflight(self, packet, request, allow_draft_id=None):
+        started = self.clock()
+        self._preflight_history_started = started
         account=self.verify_owner()
         require(account == packet['sender'], 'Approved sender differs from actual mailbox owner')
         require(self.settings.get('reconciled') is True, 'Complete Inbox/Sent reconciliation before any mailbox write')
@@ -893,7 +917,11 @@ class GraphMailbox:
             if MATHESIS_MARKER in own_text(packet['body']).casefold():
                 self._require_mathesis_not_introduced(packet, rows, account)
         now=self.clock()
-        return {'checked_at':now,'expires_at':now+60,'complete':True,'paused':False,
+        # Shared reads may precede this preflight. Expire at the oldest read,
+        # never extend a snapshot's authority by starting another send.
+        checked = self._preflight_history_started
+        require(now < checked + 60, 'Mailbox preflight expired; repeat fresh checks')
+        return {'checked_at':checked,'expires_at':checked+60,'complete':True,'paused':False,
                 'contacts':{a:'clear' for a in packet['to']+packet['cc']}, **evidence}
 
     def message(self, identity, *, html_body=False):
@@ -1062,7 +1090,7 @@ class GraphMailbox:
                 self._quote_sources[(packet['thread_id'], packet['latest_inbound_message_id'])] = source, source_text
             headers={h['name'].lower():h['value'] for h in source.get('internetMessageHeaders',[])}
         else:
-            for row in self.messages('drafts'):
+            for row in self._complete_history_folder('drafts'):
                 if row.get('id') == replacing:
                     continue
                 require(not set(packet['to']+packet['cc']) &
@@ -1132,21 +1160,28 @@ class GraphMailbox:
             except Exception:
                 raise GateError(f'{exc}; incomplete draft {draft_id} could not be removed') from None
             raise
+        self._remember_history_write('drafts', observed)
         return observed
 
     def submit(self, packet, key):
         return self.submit_tracked(packet,key,lambda draft:None)
 
     def submit_tracked(self, packet, key, before_send):
+        from .tick import stage_timing
         try:
-            draft=self.create_draft(packet,key,quote_source=True)
+            with stage_timing('delivery-draft-create'):
+                draft=self.create_draft(packet,key,quote_source=True)
         except Exception as exc:
             raise NotSent((str(exc) or type(exc).__name__)[:300]) from exc
         # The queue checkpoints this marker before /send. A crash after the
         # marker is always uncertain, even if the HTTP call never returned.
         before_send(draft['id'])
         self._reply_draft_rows = None
-        self.graph.request('/me/messages/'+quote(draft['id'],safe='')+'/send','POST',{})
+        with stage_timing('delivery-send-call'):
+            self.graph.request('/me/messages/'+quote(draft['id'],safe='')+'/send','POST',{})
+        self._remember_history_write('drafts', draft, remove=True)
+        self._remember_history_write('sentitems', {**draft, 'isDraft': False,
+            'sentDateTime': datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()})
         self.sent=None
         return Submission(draft['id'])
 
@@ -1181,19 +1216,24 @@ class GraphMailbox:
         require(isinstance(remote_id, str) and remote_id.strip(), 'Missing draft remote ID')
         self._reply_draft_rows = None
         self.graph.request('/me/messages/'+quote(remote_id, safe=''), 'DELETE')
+        self._remember_history_write('drafts', {'id': remote_id}, remove=True)
 
     def move_draft_to_deleted(self, remote_id):
         require(isinstance(remote_id, str) and remote_id.strip(), 'Missing draft remote ID')
         self._reply_draft_rows = None
-        return self.graph.request('/me/messages/'+quote(remote_id, safe='')+'/move',
-                                  'POST', {'destinationId':'deleteditems'})
+        moved = self.graph.request('/me/messages/'+quote(remote_id, safe='')+'/move',
+                                   'POST', {'destinationId':'deleteditems'})
+        self._remember_history_write('drafts', {'id': remote_id}, remove=True)
+        return moved
 
     def lookup(self, packet, key):
-        message=self.find('sentitems',key)
-        if message is None:return None
-        require(not message.get('isDraft') and self.matches(message,packet,exact_large=True),
-                'Actual Sent differs from the reviewed packet')
-        return Readback(key,digest(packet),message['id'],'graph:sent:'+message['internetMessageId'],message['sentDateTime'])
+        from .tick import stage_timing
+        with stage_timing('delivery-sent-readback'):
+            message=self.find('sentitems',key)
+            if message is None:return None
+            require(not message.get('isDraft') and self.matches(message,packet,exact_large=True),
+                    'Actual Sent differs from the reviewed packet')
+            return Readback(key,digest(packet),message['id'],'graph:sent:'+message['internetMessageId'],message['sentDateTime'])
 
     def save_draft(self, packet, key, recovery=False):
         draft=self.find('drafts',key)

@@ -138,11 +138,15 @@ def mail_policy(out, mapping):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--test', action='append', default=[], help='Extract only matching test identities')
+    selected = parser.parse_args().test
     out = Path(__file__).parent / 'cases'
     mapping_path = Path(__file__).parent / 'test-map.json'
     mapping = json.loads(mapping_path.read_text())
     for path in out.glob('*.json'):
-        if json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
+        if not selected and json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
     modules = ['test_sandbox_pool', 'test_sandbox_groups', 'test_pool_adopt', 'test_cleanup_recovery',
                'test_automation', 'test_owner_sent', 'test_draft_revision', 'test_stale_owner_draft',
                'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit']
@@ -158,6 +162,9 @@ def main():
         for test in flatten(suite):
             identity = test.id()
             if not identity.startswith(module_name + '.'): continue
+            if selected and not any(name in identity for name in selected):continue
+            for case_id in mapping.get(identity, []):
+                (out / (case_id + '.json')).unlink(missing_ok=True)
             mapping[identity] = []
             depth = 0
             def capture_operation(stage, operation, function, pool, ledger, cfg, root, args, kwargs):

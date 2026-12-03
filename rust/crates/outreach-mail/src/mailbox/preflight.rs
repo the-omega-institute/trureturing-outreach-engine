@@ -6,6 +6,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         request: &Value,
         allow: Option<&str>,
     ) -> StageResult<Value> {
+        self.preflight_started = self.graph.runtime.now();
         let account = self.owner()?;
         check(
             account == s(&p["sender"]),
@@ -84,8 +85,14 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             }
         }
         let now = self.graph.runtime.now();
-        evidence["checked_at"] = outreach_canon::float(now)?;
-        evidence["expires_at"] = outreach_canon::float(now + 60.)?;
+        let expires = self.preflight_started + 60.;
+        check(
+            now < expires,
+            "Mailbox preflight expired; repeat fresh checks",
+        )?;
+        self.preflight_expires = Some(expires);
+        evidence["checked_at"] = outreach_canon::float(self.preflight_started)?;
+        evidence["expires_at"] = outreach_canon::float(expires)?;
         evidence["complete"] = true.into();
         evidence["paused"] = false.into();
         evidence["contacts"] = object([]);

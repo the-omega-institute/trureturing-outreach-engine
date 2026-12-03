@@ -1121,6 +1121,20 @@ fn cleanup_only(row: &Value) -> bool {
         && d.get("result").is_none()
         && !exhausted)
 }
+fn advance_needed(r: &Replay<'_>, row: &Value) -> bool {
+    // Saved handles remain evidence after deletion. Only an unfinished owned
+    // Sandbox or an ordinary local hold/repin check needs another advance unit.
+    active(&row["state"])
+        || ["queued", "approved"].contains(&s(&row["state"]))
+        || (row["state"] == "held" && crate::ingest::unstarted(row))
+        || crate::task_writes::identity_hold(row)
+        || !truth(&row["data"]["cleanup"]["deleted"])
+        || (owned(r, &row["data"]).is_some() && !truth(&row["data"]["cleanup"]["sandbox_retired"]))
+}
+fn saved_collection(row: &Value) -> bool {
+    truth(&row["data"]["completed_response"])
+        && row["data"]["completed_response"]["response_id"] == row["data"]["response_id"]
+}
 fn admission_groups(
     r: &Replay<'_>,
     pool: Option<&crate::sandbox_pool::SandboxPool>,
@@ -1222,9 +1236,8 @@ fn row_tier(row: &Value) -> u8 {
         3
     }
 }
-/// Global Python advance tiers, with saved deferrals spanning all tiers and
-/// unhealthy Sandbox work following healthy work. Historical work is last unless
-/// it has a saved deferral of its own.
+/// Global Python advance tiers. Verified free groups put their admission pass
+/// ahead of saved bookkeeping, retaining saved observation/collection priority.
 fn advance_order(
     rows: &[Value],
     config: &Value,
@@ -1232,6 +1245,7 @@ fn advance_order(
     deferred: &BTreeMap<String, usize>,
     correspondence: &BTreeSet<String>,
     quota_lanes: &BTreeSet<String>,
+    admit_before_deferred: bool,
 ) -> Vec<Value> {
     let mut ordered =
         crate::admission::dispatch_order(rows, config, correspondence, deferred, quota_lanes);
@@ -1265,16 +1279,24 @@ fn advance_order(
             })
     };
     let live: Vec<_> = ordered.iter().filter(|row| !stalled(row)).collect();
-    let mut result: Vec<_> = work
+    let (saved, postponed): (Vec<_>, Vec<_>) = work
         .into_iter()
         .filter(|row| {
             deferred.contains_key(s(&row["id"])) && !(priority_queued && row["state"] == "queued")
         })
-        .collect();
+        .partition(|row| {
+            !admit_before_deferred
+                || (row.get("history_task").is_none()
+                    && (first(row)
+                        || saved_collection(row)
+                        || (holds_slot(row) && !cleanup_only(row))))
+        });
+    let mut result = saved;
     for tier in 0..=2 {
         if tier == 1 {
             // Recheck capacity after saved deferrals and running observations.
             result.push(object([("admission_barrier", true.into())]));
+            result.extend(postponed.iter().cloned());
         }
         result.extend(
             live.iter()
@@ -1407,12 +1429,14 @@ pub fn advance(
         .filter(|row| {
             (row["state"] != "superseded"
                 || row["data"]["reason"] == crate::task_writes::PIN_MISMATCH)
+                && advance_needed(r, row)
                 && (active(&row["state"])
                     || row["state"] == "queued"
                     || row["state"] == "approved"
                     || truth(&row["data"]["agent_id"])
                     || truth(&row["data"]["operation_id"])
-                    || (row["state"] == "held" && crate::ingest::unstarted(row)))
+                    || (row["state"] == "held" && crate::ingest::unstarted(row))
+                    || crate::task_writes::identity_hold(row))
                 || row.get("history_task").is_some()
         })
         .cloned()
@@ -1429,6 +1453,7 @@ pub fn advance(
         &deferred,
         &correspondence,
         &quota_lanes,
+        !admission_groups(r, pool.as_ref()).is_empty(),
     );
     let defer_collections = rows.iter().any(|row| row["state"] == "queued");
     // Python retries the original dispatch order, even when free groups had an
@@ -1456,17 +1481,23 @@ pub fn advance(
                     .expect("collection barrier");
                 let mut early = Vec::new();
                 let mut ready = Vec::new();
+                let mut saved = Vec::new();
                 let mut needed = Vec::new();
                 let mut queued = Vec::new();
                 let mut late = Vec::new();
                 for row in rows.drain(index..index + end) {
                     let free = free_groups.contains(s(&pool.group(&row)));
-                    if row["state"] == "queued" {
-                        if free {
-                            ready.push(row);
-                        } else {
-                            queued.push(row);
-                        }
+                    if row["state"] == "queued" && free {
+                        ready.push(row);
+                    } else if deferred.contains_key(s(&row["id"]))
+                        && (row["state"] != "queued"
+                            || !truth(
+                                &r.environment.config["sandbox_pool"]["prioritize_correspondence_notes"],
+                            ))
+                    {
+                        saved.push(row);
+                    } else if row["state"] == "queued" {
+                        queued.push(row);
                     } else if cleanup_only(&row) {
                         if free {
                             late.push(row);
@@ -1480,7 +1511,28 @@ pub fn advance(
                 // Admit free groups before cleanup in any group. Full groups
                 // still free slots before their own queued admission pass.
                 let retry = object([("admission_retry", Value::Array(ready.clone()))]);
+                let ready_retries = ready.clone();
                 early.extend(ready);
+                for row in saved {
+                    let group = pool.group(&row);
+                    let released = row.get("history_task").is_none()
+                        && holds_slot(&row)
+                        && cleanup_only(&row)
+                        && free_groups.contains(s(&group));
+                    early.push(row);
+                    if released {
+                        early.push(object([(
+                            "admission_retry",
+                            Value::Array(
+                                ready_retries
+                                    .iter()
+                                    .filter(|row| pool.group(row) == group)
+                                    .cloned()
+                                    .collect(),
+                            ),
+                        )]));
+                    }
+                }
                 early.extend(needed);
                 early.extend(queued);
                 // Running results keep their collection window before cleanup.

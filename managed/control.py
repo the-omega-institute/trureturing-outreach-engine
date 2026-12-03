@@ -2745,10 +2745,21 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
+    def advance_needed(row):
+        # Retained execution handles are evidence, not recurring CMA work. Keep
+        # local hold/repin checks and unfinished owned-Sandbox retirement.
+        if (row['state'] in ACTIVE|{'queued','approved'} or
+                (row['state']=='held' and unstarted(row)) or policy_mismatch_hold(row)):
+            return True
+        data=row['data'];cleanup=data.get('cleanup') or {}
+        owned=pool.owned_sandbox(data) if pool else data.get('owned_sandbox_id')
+        if data.get('pool_sandbox_id'):owned=None
+        return not cleanup.get('deleted') or bool(owned and not cleanup.get('sandbox_retired'))
     rows=[r for r in stage_rows if (r['state']!='superseded' or
           r['data'].get('reason')==WORKFLOW_PIN_MISMATCH) and
           (r['state'] in ACTIVE|{'queued','approved'} or r['data'].get('agent_id') or
-           r['data'].get('operation_id') or (r['state']=='held' and unstarted(r)) or policy_mismatch_hold(r))]
+           r['data'].get('operation_id') or (r['state']=='held' and unstarted(r)) or policy_mismatch_hold(r))
+          and advance_needed(r)]
     fetch_revision = getattr(ledger.releases, 'fetch_workflow_revision', None)
     fetched_revisions = set()
     pin_checks = {}
@@ -2794,7 +2805,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         priority={key:i for i,key in enumerate(tick.previous.get('advance',[]))} if tick else {}
         ordered=dispatch_order([tasks.get(r['id']) if r['state']=='approved' else r for r in rows],
                                config, correspondence, priority)
-        ordered=[r for r in ordered if r['state']!='approved']
+        ordered=[r for r in ordered if r['state']!='approved' and advance_needed(r)]
         deferred=set()
         work=ordered+history_rows
         prioritize_queued = correspondence_priority(config)
@@ -2832,15 +2843,30 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             d=r['data']
             return r['state']!='queued' and bool(unhealthy) and (
                 d.get('sandbox_id') in unhealthy or d.get('pool_sandbox_id') in unhealthy)
-        # Saved deferrals precede fresh work across all tiers. Sorting within
-        # tiers alone left cleanup/unhealthy rows behind live polling forever.
+        def cleanup_only(r):
+            d=r['data']
+            exhausted=malformed_result(r) and d.get('repair_attempts',0)>=RESULT_REPAIR_LIMIT
+            needs_agent=(r['state']!='failed' and d.get('agent_id') and d.get('response_id') and
+                         'result' not in d and not exhausted)
+            return not needs_agent
+        def saved_collection(r):
+            saved=r.get('data',{}).get('completed_response') or {}
+            return bool(saved and saved.get('response_id')==r['data'].get('response_id'))
+        # Free capacity must get a turn before saved bookkeeping/cleanup. Saved
+        # observations, collection and work needing its Agent retain first place.
+        # Without verified free groups the saved order is exactly the legacy one.
+        admit_before_deferred=bool(admission_groups())
+        postponed=[]
         for r in work:
             if r['id'] not in deferred:continue
             if prioritize_queued and r.get('state') == 'queued':continue
+            if (admit_before_deferred and ('history_task' in r or not
+                    (first(r) or saved_collection(r) or (holds_slot(r) and not cleanup_only(r))))):
+                postponed.append(r)
+                continue
             # A saved completion already had its admission pass on an earlier
             # tick; collect it now rather than putting it behind that pass again.
-            saved=r.get('data',{}).get('completed_response') or {}
-            if saved and saved.get('response_id')==r['data'].get('response_id'):
+            if saved_collection(r):
                 collecting.add(r['id'])
             yield r
         ordered_live=[r for r in ordered if not stalled(r)]
@@ -2848,25 +2874,32 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         ordered_live=[r for r in ordered_live if r['id'] not in deferred]
         yield from [r for r in ordered_live if first(r)]
         free_groups=admission_groups()
-        def cleanup_only(r):
-            d=r['data']
-            exhausted=malformed_result(r) and d.get('repair_attempts',0)>=RESULT_REPAIR_LIMIT
-            needs_agent=(r['state']!='failed' and d.get('agent_id') and d.get('response_id') and
-                         'result' not in d and not exhausted)
-            return not needs_agent
         def admission_first(r):
             return bool(pool and pool.group(r) in free_groups)
-        admissions=[r for r in queued if prioritize_queued or r['id'] not in deferred]
+        postponed_queued={r['id'] for r in postponed if r.get('state')=='queued'}
+        admissions=[r for r in queued if prioritize_queued or r['id'] not in deferred or
+                    (r['id'] in postponed_queued and admission_first(r))]
         if free_groups:
             # A full or unrelated group must not hide verified free capacity.
             # Work that still needs its Agent retains its earlier turn.
             yield from [r for r in ordered_live if holds_slot(r) and not cleanup_only(r)]
             free_retirements=[r for r in ordered_live if holds_slot(r) and cleanup_only(r) and admission_first(r)]
-            retirement_groups.update(pool.group(r) for r in free_retirements)
+            saved_retirements=[r for r in postponed if 'history_task' not in r and
+                               holds_slot(r) and cleanup_only(r) and admission_first(r)]
+            retirement_groups.update(pool.group(r) for r in free_retirements+saved_retirements)
             yield from [r for r in admissions if admission_first(r)]
+            for r in postponed:
+                if r['id'] in postponed_queued and admission_first(r):continue
+                yield r
+                if r in saved_retirements:
+                    # Fill a released slot before the next retirement decides
+                    # whether free queued work still needs its budget share.
+                    yield from [q for q in admissions if pool.group(q)==pool.group(r) and
+                                tasks.get(q['id'])['state']=='queued']
             yield from [r for r in ordered_live if holds_slot(r) and cleanup_only(r) and not admission_first(r)]
             yield from [r for r in admissions if not admission_first(r)]
         else:
+            yield from postponed
             yield from [r for r in ordered_live if holds_slot(r)]
             yield from admissions
         # Response handles/text are already durable. No second CMA response

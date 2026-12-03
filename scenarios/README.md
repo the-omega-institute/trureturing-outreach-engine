@@ -34,7 +34,7 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **2,782 scenarios**, including 245 pure mail presentation cases in
+There are **2,832 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
@@ -388,3 +388,13 @@ consumed history slots, alongside pending/resume/exhaustion state. The
 Health/idle and recovery use their independent scenario slices; collection
 fixtures retain the supplied pool entries so retirement's `observe_live` is
 checked at its own boundary.
+
+Twelve admission/deferral regressions retain 300 saved bookkeeping rows and
+queued work. Verified free capacity admits before pending cleanup; full groups
+and an absent `advance` section preserve the saved order, with and without
+correspondence priority. Confirmed deletion removes all 300 settled rows before
+unit accounting. Saved observations, collection and original-Agent repairs keep
+their earlier turn; owned-Sandbox and historical cleanup remain eligible. Slow
+synthetic retirements cross the tick deadline after two calls, keeping the
+large-queue cases bounded while checking the entire remaining deferral order.
+Native pool tests separately assert actual Agent admission in the same tick.

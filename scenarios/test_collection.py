@@ -53,7 +53,71 @@ def base(name, operation='collect', state='running', data=None):
 def row(case):return case['initial_rows']['tasks']['rows'][0]
 
 
+def deferral_cases():
+    for name in ('free','full','legacy','free-unprioritized','full-unprioritized','legacy-unprioritized',
+                 'settled','settled-full','settled-legacy','settled-history','urgent','owned-sandbox'):
+        c=base('deferrals-'+name,'advance','awaiting-review',dict(agent_id='agt_original',
+            pool_sandbox_id='sbx_notes',result=result(),cleanup={'stopped':True}))
+        c.update(tick_seconds=210,trace_order=True,pool_available=['sbx_notes'])
+        c['initial_files']['tables/contacts.json']=base64.b64encode(b'{"contacts":[]}').decode()
+        c['initial_files']['tables/refusals.json']=base64.b64encode(b'{"refusals":[]}').decode()
+        c['config'].update(max_active=24,sandbox_pool={'max_sandboxes':1,'agents_per_sandbox':10,
+            'prioritize_correspondence_notes':not name.endswith('unprioritized'),
+            'groups':[{'name':'notes','kinds':['reply','research','firstcontact','shortnote','mathesis'],'max_sandboxes':1}]})
+        if not name.startswith('legacy') and name!='settled-legacy':c['config']['advance']={}
+        original=row(c)
+        def add(task,state,data,kind='research'):
+            rr=copy.deepcopy(original);rr.update(id=task,owner=task,state=state,data=data,kind=kind)
+            rr['request'].update(id=task,owner=task,kind=kind);rr['request_hash']=digest(rr['request'])
+            c['initial_rows']['tasks']['rows'].append(rr)
+            return rr
+        # Deletion confirmations remain real work; settled rows retain handles
+        # solely as evidence. Exercise both with a backlog larger than a tick.
+        for i in range(300):
+            task='bookkeeping-'+str(i).zfill(3)
+            state,kind=(('revising','shortnote'),('round-complete','shortnote'),('verified','mathesis'),('held','research'))[i%4]
+            data=dict(agent_id='agt_'+task,pool_sandbox_id='sbx_notes',result=result(task),
+                      cleanup={'stopped':True,'deleted':name.startswith('settled')})
+            if state=='revising':data['continuation_id']='continuation-'+str(i)
+            if i==3 and name.startswith('settled'):
+                data.pop('result');data.update(response_id='resp_deleted',
+                    reason=control.RESULT_REPAIR_REASON+'synthetic')
+            if i==0 and name=='settled-history':
+                data['execution_history']=[{'agent_id':'agt_historical'}]
+            add(task,state,data,kind)
+        # The anchor is just a fixture handle, not another cleanup unit.
+        original['data']['cleanup']['deleted']=True
+        previous=['bookkeeping-'+str(i).zfill(3) for i in range(300)]
+        if name=='urgent':
+            add('observe','running',dict(agent_id='agt_observe',response_id='resp_observe'))
+            add('collect','running',dict(agent_id='agt_collect',response_id='resp_collect',
+                completed_response={'response_id':'resp_collect','text':json.dumps(result('collect'))}))
+            # A slot-holding row still needing its original Agent stays first.
+            add('needs-agent','held',dict(agent_id='agt_needed',response_id='resp_needed',
+                reason=control.RESULT_REPAIR_REASON+'synthetic',repair_error='synthetic'))
+            previous+=['observe','collect','needs-agent']
+            c['provider']['response_status']='in_progress'
+        if name=='owned-sandbox':
+            add('owned','verified',dict(agent_id='agt_owned',owned_sandbox_id='sbx_owned',result=result('owned'),
+                cleanup={'stopped':True,'deleted':True}))
+            previous.insert(0,'owned')
+        if name.startswith('full') or name=='settled-full':
+            for i in range(10):add('occupant-'+str(i),'held',dict(agent_id='agt_occupant_'+str(i),
+                response_id='resp_occupant_'+str(i),pool_sandbox_id='sbx_notes'))
+        add('queued','queued',{})
+        previous+=['queued'];c['previous_units']={'advance':previous}
+        # Keep all 300 saved rows while crossing the stage deadline in two
+        # retirements. Each retirement checkpoints the complete logical ledger.
+        c['provider']['retire_seconds']=105
+        for state in c['initial_rows']['pipeline_state']['rows']:
+            if state['key']=='sandbox_pool':state['payload']=[dict(sandbox_id='sbx_notes',workspace_id='ws_notes',
+                group='notes',state='active',agents_placed=1,idle_since=0)]
+        c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        yield c
+
+
 def candidates():
+    yield from deferral_cases()
     yield base('completed-empty')
     for refusals in (0,1,2):
         c=base('read-capacity-'+str(refusals),'read')
@@ -316,6 +380,8 @@ class Provider:
 def capture(case):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         root=Path(directory);folder=root/'ledger';folder.mkdir();tasks=Tasks(folder/'state.sqlite3',clock=lambda:case['now']);stack.callback(tasks.close);runner.load(tasks,case['initial_rows'])
+        for name,raw in case['initial_files'].items():
+            path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(base64.b64decode(raw))
         used=[];old=tasks.update
         def update(*a,**kw):used.append([case['now'],case['now']]);return old(*a,**kw)
         stack.enter_context(patch.object(tasks,'update',update))
@@ -350,6 +416,33 @@ def extract():
 
 
 class CollectionTests(unittest.TestCase):
+    def test_saved_bookkeeping_cannot_starve_free_group(self):
+        for case in deferral_cases():
+            with self.subTest(case=case['id']):
+                capture(case)
+                self.assertIsNone(case['error'])
+                visits=[r[1] for r in case['runtime'] if r[0]=='visit']
+                name=case['id'].removeprefix('collection-deferrals-')
+                if name in {'free','free-unprioritized','urgent','owned-sandbox'}:
+                    self.assertLess(visits.index('queued'),visits.index('bookkeeping-000'))
+                if name.startswith('full') or name.startswith('legacy'):
+                    self.assertNotIn('queued',visits)
+                    self.assertEqual(visits,['bookkeeping-000','bookkeeping-001'])
+                    self.assertEqual(case['tick_state']['pending']['advance'][:298],
+                        ['bookkeeping-'+str(i).zfill(3) for i in range(2,300)])
+                if name.startswith('settled'):
+                    bookkeeping={'bookkeeping-'+str(i).zfill(3) for i in range(300)}
+                    self.assertTrue(bookkeeping.isdisjoint(visits))
+                    self.assertIn('queued',visits)
+                    retired=[e['args'][0] for e in case['script'] if e['adapter']=='cma' and e['method']=='retire']
+                    self.assertEqual(retired,['agt_historical'] if name=='settled-history' else [])
+                    self.assertFalse(case['tick_state']['pending'])
+                if name=='urgent':
+                    for task in ('observe','collect','needs-agent'):self.assertLess(visits.index(task),visits.index('queued'))
+                if name=='owned-sandbox':
+                    self.assertLess(visits.index('queued'),visits.index('owned'))
+                    self.assertTrue(any(e['method']=='retire' and e['args'][0]=='agt_owned' for e in case['script']))
+
     def test_admissions_and_retirement_share(self):
         for case in candidates():
             if not case['id'].startswith('collection-admission-'):continue
@@ -364,7 +457,9 @@ class CollectionTests(unittest.TestCase):
                     self.assertLess(visits.index('running',1),visits.index('collection-task'))
                 if name in {'full-group','legacy','reserved','disabled','paused','max-active','unobserved','owner-busy','retry-wait'}:
                     self.assertLess(visits.index('collection-task'),visits.index('queued'))
-                if name=='saved':self.assertEqual(visits[:2],['collection-task','history-history-0'])
+                if name=='saved':
+                    self.assertLess(visits.index('queued'),visits.index('collection-task'))
+                    self.assertLess(visits.index('queued'),visits.index('history-history-0'))
                 if name=='saved-full-group':
                     self.assertEqual(visits[0],'collection-task')
                     self.assertLess(visits.index('queued'),visits.index('retire-0'))

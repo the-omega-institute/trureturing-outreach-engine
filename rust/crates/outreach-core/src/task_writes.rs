@@ -233,7 +233,7 @@ impl Replay<'_> {
         Ok((index + 1).into())
     }
 }
-fn identity_hold(row: &Value) -> bool {
+pub(crate) fn identity_hold(row: &Value) -> bool {
     if row["state"] != "held"
         || [
             "review",

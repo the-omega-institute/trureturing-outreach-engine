@@ -2,10 +2,10 @@ import unittest
 from managed.control import dispatch_order
 
 
-def row(i,parent=None,state='queued',owners=None):
+def row(i,parent=None,state='queued',owners=None,kind='shortnote'):
     inputs={'automation_parent':parent} if parent else {}
     if owners is not None:inputs['owner_ids']=owners
-    return {'id':i,'state':state,'request':{'inputs':inputs}}
+    return {'id':i,'kind':kind,'state':state,'request':{'inputs':inputs}}
 
 
 class DispatchOrderTests(unittest.TestCase):
@@ -27,6 +27,35 @@ class DispatchOrderTests(unittest.TestCase):
               {**row('continuation', 'parent'), 'queue_order': 3}]
         self.assertEqual([r['id'] for r in dispatch_order(rows)],
                          ['continuation', 'successor', 'later'])
+
+    def test_downstream_precedes_new_notes_and_revisions_without_pool(self):
+        rows=[row('note'),row('revision','parent'),row('contact',kind='firstcontact'),
+              row('mathesis',kind='mathesis'),row('finished',state='awaiting-review')]
+        self.assertEqual([r['id'] for r in dispatch_order(rows)],
+                         ['finished','contact','mathesis','revision','note'])
+
+    def test_priority_lanes_and_followup_positions_are_preserved(self):
+        rows=[row('revision','parent'),row('followup',owners=['scholar']),
+              row('contact',kind='firstcontact'),row('mathesis',kind='mathesis'),
+              row('correspondence'),row('reply',kind='reply')]
+        config={'followup_lane':True,'sandbox_pool':{'prioritize_correspondence_notes':True}}
+        # Saved priority applies inside each class, never across the chain.
+        deferred={'revision':0,'mathesis':1,'contact':2}
+        self.assertEqual([r['id'] for r in dispatch_order(rows,config,{'correspondence'},deferred)],
+                         ['reply','correspondence','mathesis','contact','revision','followup'])
+        # Interspersed followups retain exactly their pre-partition positions.
+        from managed.control import downstream_order
+        before=[rows[i] for i in (0,1,2,3)]
+        self.assertEqual([r['id'] for r in downstream_order(before,config)],
+                         ['contact','followup','mathesis','revision'])
+
+    def test_downstream_class_keeps_parent_owner_and_arrival_priorities(self):
+        rows=[{**row('late',kind='firstcontact'),'queue_order':9},
+              row('owned',owners=['scholar'],kind='firstcontact'),
+              row('mathesis','parent',kind='mathesis'),
+              {**row('early',kind='firstcontact'),'queue_order':1},row('revision','parent')]
+        self.assertEqual([r['id'] for r in dispatch_order(rows)],
+                         ['mathesis','owned','early','late','revision'])
 
 
 if __name__=='__main__':unittest.main()

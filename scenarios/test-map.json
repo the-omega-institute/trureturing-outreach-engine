@@ -3663,6 +3663,13 @@
     "publication-non_zip_shortnote_waits_then_mathesis_handoff_publishes-3"
   ],
   "test_admission.AdmissionTests.test_python_first_cases": [
+    "admission-chain-global",
+    "admission-chain-global-saved",
+    "admission-chain-free-group",
+    "admission-chain-free-group-saved",
+    "admission-chain-priority-lanes",
+    "admission-chain-followup",
+    "admission-chain-blocked-downstream",
     "admission-queue-300-workflow-change",
     "admission-queue-300-pin-mismatch",
     "admission-successor-keeps-position",
@@ -3680,6 +3687,13 @@
     "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-3"
   ],
   "test_collection.CollectionTests.test_python_first_cases": [
+    "collection-chain-global",
+    "collection-chain-global-saved",
+    "collection-chain-free-group",
+    "collection-chain-free-group-saved",
+    "collection-chain-priority-lanes",
+    "collection-chain-followup",
+    "collection-chain-blocked-downstream",
     "collection-deferrals-free",
     "collection-deferrals-full",
     "collection-deferrals-legacy",

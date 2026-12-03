@@ -13,7 +13,7 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-`test_admission.py` adds ten Python-first queued-admission cases. Refresh them
+`test_admission.py` adds seventeen Python-first queued-admission cases. Refresh them
 with `python3.12 scenarios/test_admission.py --extract`. The adapter runs the live
 Python `control.advance` and stops at its real `Tasks.claim` boundary, before
 creation intents or external effects. Rust runs its pure admission policy against
@@ -21,6 +21,15 @@ the same workflow and slot observations, comparing claimed requests and complete
 logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
+Seven synthetic chain cases include a PASSed note's firstcontact and Mathesis
+children competing with fresh short notes and registered revisions. They check
+global and free-group admission, saved deferrals, equal-quota interleaving,
+reply/correspondence priority, both followup kinds and refused downstream work.
+First contacts stop after the real queued/slot/credit gates and claim before
+mailbox hydration; mailbox behavior has separate parity cases. Seven matching
+collection cases check the dynamic advance and free-group retry order without
+starting execution. The shadow tick also checks queue order against these
+Python-first claims and preserves the source snapshot.
 
 `test_sandbox_memory.py` adds 36 Python-first pool scripts. Refresh them with
 `python3.12 scenarios/test_sandbox_memory.py --extract`. They run the production
@@ -34,7 +43,7 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **2,832 scenarios**, including 245 pure mail presentation cases in
+There are **2,846 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

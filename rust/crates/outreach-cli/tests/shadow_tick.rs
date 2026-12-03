@@ -51,6 +51,68 @@ reads=[{'provider':'github','method':'GET','endpoint':endpoint,'status':200,'jso
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn queued_chain_order_matches_python_claims_in_shadow_tick() {
+    for name in ["global", "priority-lanes", "followup"] {
+        let temp = Temp::new();
+        fixture(&temp.0);
+        let setup = Command::new("python3.12")
+            .args([
+                "-c",
+                r#"
+import sys,json,base64
+from pathlib import Path
+from managed.tasks import Tasks
+from scenarios.runner import load
+root=Path(sys.argv[1]); name=sys.argv[2]
+case=json.loads((Path.cwd()/'scenarios/cases'/('admission-chain-'+name+'.json')).read_text())
+config=json.loads((root/'config.json').read_text());config.pop('kind_quota',None);config.update(case['config'])
+config['pipeline']={'enabled':False};config['automation']={'enabled':False}
+(root/'config.json').write_text(json.dumps(config))
+for name,raw in case['initial_files'].items():(root/name).write_bytes(base64.b64decode(raw))
+p=Tasks(root/'snapshot.sqlite3',clock=lambda:case['now'])
+p.db.execute('DELETE FROM tasks');p.db.execute('DELETE FROM task_events')
+load(p,case['initial_rows']);p.close()
+base=config['cma']['token_base_url'].rstrip('/')
+reads=[dict(provider='cma',method='GET',endpoint=base+'/api/v1/sandboxes/'+sandbox,
+            status=200,json=dict(status='active')) for sandbox in case.get('pool_available',[])]
+(root/'reads.json').write_text(json.dumps(reads))
+(root/'expected.json').write_text(json.dumps([r['id'] for r in case['expected_result']]))
+"#,
+            ])
+            .arg(&temp.0)
+            .arg(name)
+            .current_dir(engine())
+            .output()
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let before = fs::read(temp.0.join("snapshot.sqlite3")).unwrap();
+        let output = tick(&temp.0, &[]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        let queued = report["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|gap| gap["stage"] == "execution-admission")
+            .unwrap_or_else(|| panic!("missing queued work for {name}: {report:?}"));
+        let expected = parse(&fs::read_to_string(temp.0.join("expected.json")).unwrap()).unwrap();
+        let ids = queued["task_ids"].as_array().unwrap();
+        let expected = expected.as_array().unwrap();
+        assert_eq!(&ids[..expected.len()], expected, "{name}");
+        assert_eq!(before, fs::read(temp.0.join("snapshot.sqlite3")).unwrap());
+    }
+}
+
 fn tick(root: &Path, extra: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_outreach"));
     cmd.args(["tick", "--shadow", "--snapshot"])

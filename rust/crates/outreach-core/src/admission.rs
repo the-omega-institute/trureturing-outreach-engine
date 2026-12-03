@@ -52,6 +52,36 @@ fn lane<'a>(row: &'a Value, config: &Value, correspondence: &BTreeSet<String>) -
     }
 }
 
+/// Finish reviewed-note chains without moving other lanes' queued positions.
+pub fn downstream_order(
+    rows: &[Value],
+    config: &Value,
+    correspondence: &BTreeSet<String>,
+) -> Vec<Value> {
+    let chain = |row: &Value| {
+        row["state"] == "queued"
+            && ["firstcontact", "mathesis", "shortnote"].contains(&lane(
+                row,
+                config,
+                correspondence,
+            ))
+    };
+    // Only chain positions change hands; followup and every other lane keep
+    // their existing positions. Stable partition preserves intra-class order.
+    let mut queued: Vec<_> = rows.iter().filter(|row| chain(row)).cloned().collect();
+    queued.sort_by_key(|row| row["kind"] == "shortnote");
+    let mut queued = queued.into_iter();
+    rows.iter()
+        .map(|row| {
+            if chain(row) {
+                queued.next().expect("queued chain task")
+            } else {
+                row.clone()
+            }
+        })
+        .collect()
+}
+
 /// Preserve Python's stable priorities, kind interleaving and deferred lanes.
 /// Rows carry their SQLite arrival key (or their inherited repin key).
 pub fn dispatch_order(
@@ -112,8 +142,22 @@ pub fn dispatch_order(
                 },
             )
         });
+    } else if !deferred.is_empty() {
+        ordered.sort_by_key(|row| {
+            (
+                row["state"] == "queued",
+                if row["state"] == "queued" {
+                    deferred
+                        .get(s(&row["id"]))
+                        .copied()
+                        .unwrap_or(deferred.len())
+                } else {
+                    0
+                },
+            )
+        });
     }
-    ordered
+    downstream_order(&ordered, config, correspondence)
 }
 
 /// Repair one admitted candidate in place. No per-pass repin allowance applies.

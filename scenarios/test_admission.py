@@ -21,6 +21,8 @@ def request(index, *, workflow='a'*64):
 
 
 def candidates():
+    from chain_order import candidates as chain_candidates
+    yield from chain_candidates()
     for name, count, limit, mismatch in [
             ('queue-300-workflow-change', 300, 12, False),
             ('queue-300-pin-mismatch', 300, 12, True),
@@ -91,7 +93,19 @@ class AdmissionTests(unittest.TestCase):
                 rows = case['expected_final_rows']['tasks']['rows']
                 requests = case['expected_result'] or []
                 name = path.stem.removeprefix('admission-')
-                if name.startswith('queue-300'):
+                if name.startswith('chain-'):
+                    ids=[r['id'] for r in requests]
+                    if name in {'chain-global','chain-global-saved','chain-free-group','chain-free-group-saved'}:
+                        self.assertEqual(set(ids),{'contact','mathesis'})
+                    elif name=='chain-blocked-downstream':
+                        self.assertEqual(ids,['revision','new-note'])
+                    else:
+                        self.assertEqual(ids[:3],['reply','triage','correspondence'])
+                        self.assertLess(ids.index('contact'),ids.index('revision'))
+                        self.assertLess(ids.index('mathesis'),ids.index('new-note'))
+                        if name=='chain-followup':
+                            self.assertEqual(ids[4:6],['followup-note','followup-mathesis'])
+                elif name.startswith('queue-300'):
                     self.assertEqual([r['owner'] for r in requests], [f'owner-{i:03d}' for i in range(12)])
                     self.assertEqual(len(rows), 312)
                     initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}

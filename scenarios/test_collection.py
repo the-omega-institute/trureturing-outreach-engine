@@ -117,6 +117,8 @@ def deferral_cases():
 
 
 def candidates():
+    from chain_order import collection_cases
+    yield from collection_cases()
     yield from deferral_cases()
     yield base('completed-empty')
     for refusals in (0,1,2):
@@ -416,6 +418,20 @@ def extract():
 
 
 class CollectionTests(unittest.TestCase):
+    def test_chain_order_survives_free_group_and_saved_passes(self):
+        from chain_order import collection_cases
+        for case in collection_cases():
+            with self.subTest(case=case['id']):
+                capture(case)
+                self.assertIsNone(case['error'])
+                visits=list(dict.fromkeys(r[1] for r in case['runtime'] if r[0]=='visit'))
+                self.assertLess(visits.index('contact'),visits.index('revision'))
+                self.assertLess(visits.index('mathesis'),visits.index('new-note'))
+                if case['id'].endswith(('priority-lanes','followup')):
+                    self.assertEqual(visits[:3],['reply','triage','correspondence'])
+                if case['id'].endswith('followup'):
+                    self.assertEqual(visits[4:6],['followup-note','followup-mathesis'])
+
     def test_saved_bookkeeping_cannot_starve_free_group(self):
         for case in deferral_cases():
             with self.subTest(case=case['id']):

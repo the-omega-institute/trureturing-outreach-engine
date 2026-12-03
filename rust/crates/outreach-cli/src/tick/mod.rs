@@ -851,6 +851,28 @@ pub fn run<T: ReadTransport + Send>(
                         .cloned()
                         .collect();
                     if !uncovered.is_empty() {
+                        let correspondence =
+                            outreach_core::linked_contacts(replay.rows("tasks"), env)?;
+                        let quota_lanes = outreach_core::lane_summary(replay.rows("tasks"), env)?
+                            .as_object()
+                            .map(|lanes| lanes.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let deferred = ports_previous(&budget, "advance")
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, id)| (id, index))
+                            .collect();
+                        let mut uncovered = uncovered;
+                        for row in &mut uncovered {
+                            row["queue_order"] = replay.queue_order(row)?;
+                        }
+                        let uncovered = outreach_core::admission::dispatch_order(
+                            &uncovered,
+                            &env.config,
+                            &correspondence,
+                            &deferred,
+                            &quota_lanes,
+                        );
                         gaps.push(gap("execution-admission", &uncovered, "Credit/execution recovery, admission gates, prompt preparation and creation remain uncovered"));
                     }
                     let rows = replay.rows("tasks").to_vec();

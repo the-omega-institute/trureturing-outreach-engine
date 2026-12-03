@@ -88,7 +88,11 @@ pub fn run(replay: &mut Replay<'_>, case: &Value) -> StageResult<Value> {
             &mut Pins(case),
             &mut Slots(case),
             &BTreeSet::new(),
-            &BTreeMap::new(),
+            &array(&case["previous_units"]["advance"])
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (s(id).to_owned(), index))
+                .collect::<BTreeMap<_, _>>(),
         )
         .map(Value::Array)
     };

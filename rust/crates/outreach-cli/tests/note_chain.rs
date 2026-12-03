@@ -47,7 +47,9 @@ fn python_first_note_chain_scenarios() {
             assert_eq!(&value["reason"], reason, "{}", case["id"]);
         }
         if let Some(envelope) = expected.get("envelope") {
-            let actual = if value["effect"].is_null() {
+            let actual = if value["shadow"]["outcome"] == "would-deliver" {
+                &value["shadow"]["envelope"]
+            } else if value["effect"].is_null() {
                 &value["edits"][0]["data"]["mathesis_delivery"]["envelope"]
             } else {
                 &value["effect"]["payload"]
@@ -58,6 +60,23 @@ fn python_first_note_chain_scenarios() {
                 "{}",
                 case["id"]
             );
+        }
+        if let Some(blocked) = expected.get("blocked") {
+            assert_eq!(
+                Value::Bool(!value["blocked"].is_null()),
+                *blocked,
+                "{}: {value}",
+                case["id"]
+            );
+        }
+        if let Some(outcome) = expected.get("shadow") {
+            assert_eq!(
+                value["shadow"]["outcome"], *outcome,
+                "{}: {value}",
+                case["id"]
+            );
+            assert!(value["reservation"].is_null());
+            assert!(value["edits"].as_array().expect("edits").is_empty());
         }
         if expected["rescope"] == true {
             let scoped = metadata_rescope(&case["input"]);
@@ -176,6 +195,15 @@ fn apply(input: &mut Value, response: &Value) {
     if let Some(key) = response["reservation"]["key"].as_str() {
         input["snapshot"]["reservations"][key] = response["reservation"]["value"].clone();
     }
+    if let Some(key) = response["blocked"]["key"].as_str() {
+        let id = key
+            .strip_prefix("note-chain-blocked:")
+            .expect("blocked key");
+        if input["snapshot"]["blocked"].is_null() {
+            input["snapshot"]["blocked"] = object([]);
+        }
+        input["snapshot"]["blocked"][id] = response["blocked"]["value"].clone();
+    }
     input["saved"] = Value::Null;
 }
 fn acknowledge(input: &mut Value) {
@@ -270,4 +298,78 @@ fn lost_post_receipt_readback_and_reading_link_sequence() {
     let done = invoke(&input);
     assert!(done["effect"].is_null());
     assert!(done["edits"].as_array().expect("edits").is_empty());
+}
+
+#[test]
+fn blocked_cache_skips_io_until_deciding_inputs_change() {
+    let cases = python_cases();
+    let mut input = cases
+        .iter()
+        .find(|c| c["id"] == "prior-evidence-required")
+        .expect("prior fixture")["input"]
+        .clone();
+    let rows = input["snapshot"]["rows"].clone();
+    let held = invoke(&input);
+    assert!(held["blocked"].is_object());
+    apply(&mut input, &held);
+    assert_eq!(input["snapshot"]["rows"], rows);
+    input["resources"] = object([]);
+    let cached = invoke(&input);
+    assert_eq!(cached["reason"], "blocked unchanged");
+    assert!(cached["effect"].is_null() && cached["blocked"].is_null());
+    input["snapshot"]["tables"]["decisions"]["short_note_publication"]["decision_ref"] =
+        string("synthetic:new-decision");
+    assert_eq!(invoke(&input)["effect"]["kind"], "download");
+    // Metadata-only family coverage survives the next process/tick.
+    let full = &cases
+        .iter()
+        .find(|c| c["id"] == "metadata-family-hold")
+        .expect("metadata fixture")["input"];
+    let mut scoped = metadata_rescope(full);
+    let held = invoke(&scoped);
+    apply(&mut scoped, &held);
+    scoped["resources"] = object([]);
+    assert_eq!(invoke(&scoped)["reason"], "blocked unchanged");
+    scoped["snapshot"]["rows"][1]["data"]["review"]["verdict"] = string("PASS");
+    assert_eq!(invoke(&scoped)["effect"]["kind"], "download");
+}
+
+#[test]
+fn shadow_observes_bytes_without_ownership_then_enabled_claims() {
+    let cases = python_cases();
+    let mut input = cases
+        .iter()
+        .find(|c| c["id"] == "legacy-unstarted")
+        .expect("legacy fixture")["input"]
+        .clone();
+    input["snapshot"]["config"]["note_chain"]["mathesis"] = string("shadow");
+    let resources = input["resources"].clone();
+    let before = input["snapshot"].clone();
+    input["resources"] = object([]);
+    input["observation"] = object([]);
+    let download = invoke(&input);
+    assert_eq!(download["effect"]["kind"], "download");
+    input["resources"] = resources;
+    let validation = invoke(&input);
+    assert_eq!(validation["effect"]["kind"], "validate-package");
+    input["observation"]["validated_package"] =
+        string(digest(&validation["effect"]["payload"]).expect("package"));
+    let shadow = invoke(&input);
+    assert_eq!(shadow["reason"], "would-deliver");
+    assert!(shadow["edits"].as_array().expect("edits").is_empty());
+    assert!(shadow["reservation"].is_null() && shadow["effect"].is_null());
+    assert_eq!(input["snapshot"], before);
+    let envelope = shadow["shadow"]["envelope"].clone();
+    input["snapshot"]["config"]["note_chain"]["mathesis"] = true.into();
+    let enabled = invoke(&input);
+    assert_eq!(enabled["reason"], "reserved");
+    assert_eq!(
+        enabled["edits"][0]["data"]["mathesis_delivery"]["envelope"],
+        envelope
+    );
+    assert_eq!(enabled["edits"][1]["state"], "superseded");
+    apply(&mut input, &enabled);
+    assert_eq!(invoke(&input)["effect"]["kind"], "save");
+    acknowledge(&mut input);
+    assert_eq!(invoke(&input)["effect"]["kind"], "post");
 }

@@ -8,6 +8,7 @@ use crate::{
 use outreach_canon::{Result, Value, digest, parse_unique, sha256};
 
 pub const SCHEMA: &str = "outreach.note-chain.v1";
+mod blocked;
 mod scope;
 pub use scope::{plan, rescope};
 
@@ -17,8 +18,11 @@ pub fn validate_config(config: &Value) -> Result<()> {
         for key in ["enabled", "mathesis", "firstcontact"] {
             if let Some(value) = section.get(key) {
                 require(
-                    value.is_boolean(),
-                    format!("note_chain.{key} must be a boolean"),
+                    value.is_boolean() || (key == "mathesis" && value == "shadow"),
+                    format!(
+                        "note_chain.{key} must be a boolean{}",
+                        if key == "mathesis" { " or shadow" } else { "" }
+                    ),
                 )?;
             }
         }
@@ -26,7 +30,11 @@ pub fn validate_config(config: &Value) -> Result<()> {
     Ok(())
 }
 pub fn enabled(config: &Value) -> bool {
-    config["note_chain"]["enabled"] == true && config["note_chain"]["mathesis"] == true
+    config["note_chain"]["enabled"] == true
+        && (config["note_chain"]["mathesis"] == true || shadow(config))
+}
+pub fn shadow(config: &Value) -> bool {
+    config["note_chain"]["mathesis"] == "shadow"
 }
 /// Ownership survives disabling: a frozen version must never spawn a second executor.
 pub fn owns(row: &Value) -> bool {
@@ -61,6 +69,8 @@ fn response(
         ("reservation", reservation),
         ("effect", effect),
         ("reason", string(reason)),
+        ("blocked", Value::Null),
+        ("shadow", Value::Null),
     ]))
 }
 fn effect(kind: &str, payload: Value) -> Value {
@@ -191,9 +201,30 @@ pub fn reduce(
         .iter()
         .find(|r| r["id"] == input["task_id"])
         .ok_or_else(|| outreach_canon::Error::new("Unknown note task"))?;
-    match advance(input, row, rows, resource, secret) {
+    let cached = &input["snapshot"]["blocked"][s(&row["id"])];
+    if blocked::unchanged(input, cached, secret)? {
+        let mut value = response(input, vec![], Value::Null, Value::Null, "blocked unchanged")?;
+        if shadow(config) {
+            value["shadow"] = cached["shadow"].clone();
+        }
+        return Ok(value);
+    }
+    if shadow(config) && input["observation"]["unavailable"] == true {
+        let mut value = response(
+            input,
+            vec![],
+            Value::Null,
+            Value::Null,
+            "Observation unavailable",
+        )?;
+        value["shadow"] =
+            blocked::summary(row, &Value::Null, "Observation unavailable", &Value::Null);
+        return Ok(value);
+    }
+    let mut context = blocked::Context::default();
+    match advance(input, row, rows, resource, secret, &mut context) {
         Ok(value) => Ok(value),
-        Err(error) => response(input, vec![], Value::Null, Value::Null, &error.to_string()),
+        Err(error) => blocked::refused(input, row, &context, &error.to_string(), secret),
     }
 }
 fn advance(
@@ -202,12 +233,15 @@ fn advance(
     rows: &[Value],
     resource: &dyn Fn(&Value) -> Result<Vec<u8>>,
     secret: &[u8],
+    context: &mut blocked::Context,
 ) -> Result<Value> {
     let snapshot = &input["snapshot"];
     let config = &snapshot["config"];
+    let is_shadow = shadow(config);
     let old = &row["data"]["note_chain"];
     if truth(old) && !owns(row) {
         let reason = "Claim hashes changed; current version belongs to the normal path; retain original intent";
+        require(!is_shadow, reason)?;
         let mut data = row["data"].clone();
         if old["hold_reason"] == reason {
             return response(input, vec![], Value::Null, Value::Null, reason);
@@ -236,7 +270,7 @@ fn advance(
     )?;
     // A late legacy derivation is retired before any further chain effect,
     // including after delivery. Never discard uncertain provider handles.
-    if owns(row) && !children.is_empty() {
+    if owns(row) && !children.is_empty() && !is_shadow {
         let edits = children
             .iter()
             .map(|child| {
@@ -288,7 +322,8 @@ fn advance(
         &Value::Null,
     ))?;
     require(excluded.is_none(), excluded.unwrap_or("Publication held"))?;
-    if owns(row) && old["phase"] == "delivered" {
+    if owns(row) && old["phase"] == "delivered" && !is_shadow {
+        context.cacheable = false;
         let delivery = &row["data"]["mathesis_delivery"];
         if delivery["public_link"]["phase"] == "queued" {
             return response(input, vec![], Value::Null, Value::Null, "delivered");
@@ -326,6 +361,7 @@ fn advance(
         );
     }
     if owns(row) && old["phase"] == "conflict" {
+        require(!is_shadow, "version conflict held")?;
         return response(
             input,
             vec![],
@@ -390,7 +426,9 @@ fn advance(
         if resource(a).is_err() {
             missing.push(a.clone());
         } else {
+            context.cacheable = false;
             bytes(row, a, resource)?;
+            context.cacheable = true;
         }
     }
     if !missing.is_empty() {
@@ -420,6 +458,7 @@ fn advance(
         &manifest_value["metadata"]
     };
     let (metadata, _) = shortnote_package::reviewed_metadata(raw_metadata)?;
+    context.metadata = metadata.clone();
     if let Some(requested) = scope::after_metadata(snapshot, row, &metadata) {
         return response(input, vec![], Value::Null, effect("rescope", requested), "");
     }
@@ -482,6 +521,10 @@ fn advance(
         ("source", source.clone()),
     ]);
     let package_hash = digest(&package)?;
+    require(
+        input["observation"]["rejected_package"] != package_hash,
+        "Reviewed package failed scientific-only/privacy validation",
+    )?;
     if input["observation"]["validated_package"] != package_hash {
         return response(
             input,
@@ -601,6 +644,12 @@ fn advance(
             || (reservation["request_hash"] == request_hash && reservation["task_id"] == row["id"]),
         "Collection version has a conflicting reservation",
     )?;
+    if is_shadow {
+        let mut value = response(input, vec![], Value::Null, Value::Null, "would-deliver")?;
+        value["shadow"] = blocked::summary(row, &metadata, "would-deliver", &envelope);
+        return Ok(value);
+    }
+    context.cacheable = false;
     if !owns(row) {
         claim["request_hash"] = string(&request_hash);
         let mut data = row["data"].clone();
@@ -721,6 +770,26 @@ fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shadow_is_the_only_non_boolean_mode() {
+        for mode in [true.into(), false.into(), string("shadow")] {
+            assert!(
+                validate_config(&object([("note_chain", object([("mathesis", mode)]))])).is_ok()
+            );
+        }
+        for mode in [1.into(), Value::Null, string("yes"), object([])] {
+            assert!(
+                validate_config(&object([("note_chain", object([("mathesis", mode)]))])).is_err()
+            );
+        }
+        assert!(
+            validate_config(&object([(
+                "note_chain",
+                object([("enabled", string("shadow"))])
+            )]))
+            .is_err()
+        );
+    }
     #[test]
     fn claim_hashes_control_legacy_execution_even_when_disabled() -> Result<()> {
         let mut row = object([

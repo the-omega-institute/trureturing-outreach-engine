@@ -741,10 +741,11 @@ invitation`, held for review). First contacts honour every active refusal.
 `registry::reply_refusal`.
 
 Direct short-note collection is opt-in. `note_chain` is an object whose
-`enabled`, `mathesis`, and `firstcontact` members must be JSON booleans; omitted
-members and an absent section mean false. The example sets all three to false.
-Only `enabled: true` together with `mathesis: true` invokes the native
-`outreach-note-chain` bridge. `firstcontact` is reserved for a subsequent PR and
+`enabled` and `firstcontact` members must be JSON booleans; `mathesis` accepts
+`true`, `false`, or `"shadow"`. Configuration loading rejects other values.
+Omitted members and an absent section mean false. The example keeps all three
+false. `enabled: true` with either `mathesis: true` or `mathesis: "shadow"`
+invokes the native `outreach-note-chain` bridge. `firstcontact` is reserved for a subsequent PR and
 has no effects here. The standing publication decision, Mathesis deliver mode,
 owner/authorship rules, exact signed final PASS, complete non-trivial closure,
 and explicit Oracle Pro first-known/prior-exists evidence still apply. A Lean
@@ -759,6 +760,33 @@ coordinate and immutable request hash precede any POST. Receipt readback verifie
 both public files. Unknown effects, invalid native output and failed saves stop
 execution without a Python policy fallback. Errors appear under `note-chain` in
 the existing private connector diagnostics.
+
+Gate refusals persist once under `note-chain-blocked:<task-id>` in private
+`pipeline_state`, separately from task claims. The digest binds the result,
+signed review/workflow, configuration, deciding policy tables, related rows,
+coverage and reservations. Reviewed metadata identities survive in the cache so
+an unchanged refusal needs neither artifact downloads nor metadata rescoping.
+Each continuation checks the current snapshot, including predecessor progress
+from earlier in the same tick. Any deciding-input change re-evaluates the gates.
+Transport failures and bad downloaded/public bytes remain retryable observations.
+
+With `mathesis: "shadow"`, Rust uses the same gates, immutable downloads, hash
+checks, PDF/ZIP validation and envelope construction as enabled delivery. It
+returns the intended envelope before any claim, reservation, child supersession,
+POST or reading-link write; no task row changes. The legacy path continues to
+own and process its versions. Each evaluated candidate emits one
+`note-chain-shadow` JSON line in the tick log with note ID, outcome, a fixed
+public-safe refusal category, work ID, version and predecessor. Unknown fields
+remain null when a gate refuses before metadata or predecessor selection.
+
+Full intended envelopes contain file descriptors, never file bytes. Each shadow
+pass uploads a JSON artifact with schema `outreach.note-chain-shadow.v1` through
+the existing private run-log channel. Download the `run-log-*.log` asset for the
+coordinator run from the private control Release; its `candidates` entries hold
+the envelopes. Existing per-workflow run retention also retains these artifacts.
+An upload failure appears as `note-chain-shadow-artifact` in private connector
+diagnostics. Switching shadow to `true` makes the next eligible pass claim and
+reserve normally; shadow creates no ownership to recover or undo.
 
 A claimed exact version owns its Mathesis delivery across ticks and toggle
 changes. It cannot create another legacy packaging child. Only provably unstarted

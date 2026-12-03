@@ -52,6 +52,25 @@ Each projection records the family identifiers it covers. After reading the revi
 
 Public paper metadata uses the same scientific projection as legacy packaging. The legacy collection contract also includes the complete signed PASS, including its reason; the direct path preserves that authenticated record identically. Scenario counts distinguish declared contract comparisons with independently rebuilt legacy-Python envelopes from complete stage parity and from stateful recovery sequences.
 
+**Part 2: refusal caching and shadow.** The Rust reducer persists a blocked-input
+digest outside tasks, under `note-chain-blocked:<task-id>`. Its dependency
+projection binds exact result/review/workflow inputs, current configuration,
+deciding tables, related rows, coverage and reservations. It retains metadata
+identities to reconstruct that scope without another download or rescope.
+Unchanged refusals return no edits, effects or fresh errors; changed inputs
+re-evaluate against the current snapshot, including earlier progress in the same
+tick. Transport and public-byte observations remain retryable.
+
+`note_chain.mathesis` accepts booleans and `"shadow"`, validated on load in both
+languages. Shadow evaluates the same candidate and builds the same envelope,
+then returns it before ownership, reservations or effects. It never changes task
+rows, supersedes legacy children, posts or queues a reading link. The legacy path
+continues. One public-safe structured line per evaluated candidate reports note
+ID, disposition, work ID, version and predecessor; full envelopes without file
+bytes use the existing private run-artifact upload and retention. Refusals may
+persist their digest and fixed reason without claiming tasks. Switching to true
+re-evaluates and acquires ownership normally.
+
 **Gates retained.** Rust enforces these at claim and again before effects:
 
 - Scientific-family review HOLD blocks both branches unless explicitly SUPERSEDED; joint-work/table holds remain (`managed/publication.py:285`). Mail-only eligibility holds stop mail only.

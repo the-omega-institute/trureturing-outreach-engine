@@ -251,7 +251,7 @@ class NoteChainTests(unittest.TestCase):
         self.resign(row, lambda data: data['result'].update(artifacts=artifacts))
         self.run_chain()
         self.assertFalse(self.claim()); self.assertEqual(self.client.posts, 0)
-        self.assertEqual(self.ledger.connector_errors[-1]['error'], 'ValueError')
+        self.assertIn('privacy validation', self.ledger.connector_errors[-1]['reason'])
 
     def test_chain_and_zenodo_progress_independently(self):
         self.setup_chain(); self.run_chain()
@@ -272,7 +272,7 @@ class NoteChainTests(unittest.TestCase):
         for bad in (None, [], False, {'enabled':1}, {'mathesis':'yes'}, {'firstcontact':None}):
             path.write_text(json.dumps({'note_chain':bad}))
             with self.subTest(bad=bad), self.assertRaises(ValueError): location.load_config(self.root)
-        for value in ({}, {'note_chain':{}}, {'note_chain':{'enabled':False,'mathesis':False,'firstcontact':False}}):
+        for value in ({}, {'note_chain':{}}, {'note_chain':{'enabled':True,'mathesis':'shadow'}}, {'note_chain':{'enabled':False,'mathesis':False,'firstcontact':False}}):
             path.write_text(json.dumps(value)); self.assertEqual(location.load_config(self.root),value)
 
     def reserve(self, row):
@@ -478,8 +478,122 @@ class NoteChainTests(unittest.TestCase):
         with self.assertRaises(ValueError): n.execute({'kind':'unknown','payload':{}}, self.ledger,{}, {},self.folder,self.client)
 
 
+    def test_blocked_cache_skips_download_rescope_and_duplicate_errors(self):
+        row = self.setup_chain(prior_text=None)
+        before = copy.deepcopy(row)
+        self.run_chain()
+        self.assertEqual(self.ledger.tasks.get(row['id']), before)
+        errors = copy.deepcopy(self.ledger.connector_errors)
+        cached = self.ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key=?",
+            ('note-chain-blocked:' + row['id'],)).fetchone()[0]
+        with patch.object(n, 'execute', side_effect=AssertionError('unchanged blocked candidate performed I/O')):
+            self.run_chain()
+        self.assertEqual(self.ledger.connector_errors, errors)
+        self.assertEqual(self.ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key=?",
+            ('note-chain-blocked:' + row['id'],)).fetchone()[0], cached)
+        self.assertFalse(self.claim())
+        # A corrected, newly reviewed evidence artifact releases the old refusal.
+        evidence = self.artifact(row, 'prior-fixed.md',
+            b'## Prior-work check\nVerdict: first-known\nOracle GPT Pro response reference: synthetic:fixed\n', 'evidence')
+        self.resign(row, lambda d: d['result']['artifacts'].append(evidence))
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+
+    def test_metadata_only_refusal_cache_retains_scope_until_hold_changes(self):
+        self.setup_chain(metadata={**self.metadata, 'problem_ids': ['metadata-only'],
+            'evidence_url': 'https://github.com/example/proof/blob/' + 'ab' * 20 + '/Note.lean'})
+        self.table['holds'].append({'problem_ids': ['metadata-only'], 'decision': 'HOLD'})
+        self.write_decisions()
+        self.run_chain()
+        self.assertFalse(self.claim())
+        errors = copy.deepcopy(self.ledger.connector_errors)
+        with patch.object(n, 'execute', side_effect=AssertionError('unchanged metadata refusal downloaded again')):
+            self.run_chain()
+        self.assertEqual(self.ledger.connector_errors, errors)
+        self.table['holds'].clear(); self.write_decisions()
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+
+    def test_privacy_refusal_is_cached_and_shadow_has_one_safe_line(self):
+        import io
+        from contextlib import redirect_stderr
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        records = []
+        with patch('scripts.short_notes.workflow.prepare', side_effect=ValueError('private phrase never public')), \
+             patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))):
+            for _ in range(2):
+                log = io.StringIO()
+                with redirect_stderr(log):
+                    self.run_chain()
+                lines = log.getvalue().splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn('"reason":"privacy"', lines[0])
+                self.assertNotIn('private phrase', lines[0])
+        self.assertFalse(self.claim())
+        self.assertEqual(len(records), 2)
+        self.assertEqual(self.client.posts, 0)
+
+    def test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally(self):
+        import io
+        from contextlib import redirect_stderr
+        row = self.setup_chain()
+        child_request = f.request('legacy-shadow-child', kind='mathesis')
+        child_request['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+        self.ledger.tasks.add(child_request)
+        self.config['note_chain']['mathesis'] = 'shadow'
+        before = self.ledger.tasks.all()
+        records, lines, effects = [], [], []
+        execute = n.execute
+        def observe(effect, *args, **kwargs):
+            effects.append(effect['kind'])
+            return execute(effect, *args, **kwargs)
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))), \
+             patch('managed.run_log.OUTPUT') as output, patch.object(n, 'execute', side_effect=observe), \
+             patch.object(self.client, 'verify_owner', side_effect=AssertionError('shadow owner I/O')):
+            output.get.return_value = lines.append
+            with redirect_stderr(io.StringIO()):
+                self.run_chain()
+        self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertEqual(self.client.posts, 0)
+        self.assertEqual(effects, ['download', 'validate-package'])
+        self.assertFalse(self.ledger.tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'mathesis-collection:%'").fetchone())
+        self.assertEqual(len(lines), 1)
+        self.assertIn('would-deliver', lines[0])
+        envelope = records[0]['candidates'][0]['envelope']
+        self.assertEqual(envelope['metadata']['work_id'], 'alpha')
+        self.assertEqual(envelope['metadata']['version'], 1)
+        self.assertNotIn('content_b64', json.dumps(records))
+        self.assertFalse(n.owns(self.ledger.tasks.get(row['id'])))
+        self.config['note_chain']['mathesis'] = True
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+        self.assertEqual(self.client.posts, 1)
+        self.assertEqual(self.ledger.tasks.get(child_request['id'])['state'], 'superseded')
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['envelope'], envelope)
+
+    def test_shadow_observation_failure_logs_once_and_retries(self):
+        import io
+        from contextlib import redirect_stderr
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        before = self.ledger.tasks.all()
+        records = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))), \
+             patch.object(n, 'execute', side_effect=TimeoutError('synthetic private transport detail')):
+            log = io.StringIO()
+            with redirect_stderr(log):
+                self.run_chain()
+        self.assertEqual(len(log.getvalue().splitlines()), 1)
+        self.assertIn('observation-unavailable', log.getvalue())
+        self.assertNotIn('transport detail', log.getvalue())
+        self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertFalse(self.ledger.tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'note-chain-blocked:%'").fetchone())
+        self.assertEqual(records[0]['candidates'][0]['outcome'], 'refused')
+        self.assertEqual(self.client.posts, 0)
+
+
 def setUpModule():
     from unittest import addModuleCleanup
     mocked = patch('managed.location.settings', side_effect=lambda key: location.example_config()[key])
     mocked.start(); addModuleCleanup(mocked.stop)
-

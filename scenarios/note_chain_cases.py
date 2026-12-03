@@ -14,6 +14,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def blocked_record(request, reason):
+    """Independent cache-format fixture; expectations never call the reducer."""
+    import hashlib
+    from managed.queue import digest
+    snapshot = request['snapshot']
+    row = next(r for r in snapshot['rows'] if r['id'] == request['task_id'])
+    deciding = {key: snapshot.get(key) for key in ('config', 'tables', 'reservations')}
+    deciding.update(rules='note-chain-blocked.v1',
+        rows=[{key: r.get(key) for key in ('id', 'kind', 'owner', 'state', 'request', 'data')} for r in snapshot['rows']],
+        states=snapshot['ledger_tables'], review_key_hash=hashlib.sha256(request['secret'].encode()).hexdigest())
+    return dict(inputs_hash=digest(deciding), result_hash=digest(row['data']['result']),
+        review_hash=digest(row['data']['review']), workflow_hash=row['request']['workflow_hash'],
+        identifiers=[], reason=reason, shadow=None)
+
+
 def cases():
     collection = json.loads((ROOT / 'scenarios/note-chain.json').read_text())
     assert collection['schema'] == 'outreach.note-chain-scenarios.v2'
@@ -99,8 +114,13 @@ def check(case, value):
     if 'reason' in expected:
         assert value['reason'] == expected['reason'], (case['id'], value)
     if 'envelope' in expected:
-        actual = effect['payload'] if effect else value['edits'][0]['data']['mathesis_delivery']['envelope']
+        actual = value['shadow']['envelope'] if value['shadow'] and value['shadow']['outcome'] == 'would-deliver' else (effect['payload'] if effect else value['edits'][0]['data']['mathesis_delivery']['envelope'])
         assert actual == expected['envelope'], (case['id'], actual, expected['envelope'])
+    if 'blocked' in expected:
+        assert (value['blocked'] is not None) == expected['blocked'], (case['id'], value)
+    if expected.get('shadow'):
+        assert value['shadow']['outcome'] == expected['shadow'], (case['id'], value)
+        assert value['reservation'] is None and not value['edits']
     if case['id'] == 'predecessor-collected':
         assert value['edits'][0]['data']['mathesis_delivery']['envelope']['metadata']['previous_version'] == 1
 

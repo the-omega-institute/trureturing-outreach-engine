@@ -47,7 +47,7 @@ def native(request):
             and (value.get('effect') is None or isinstance(value['effect'], dict))
             and (value.get('reservation') is None or isinstance(value['reservation'], dict)),
             'Invalid native note-chain response')
-    require(set(value) == {'schema', 'snapshot_hash', 'edits', 'reservation', 'effect', 'reason'}
+    require(set(value) == {'schema', 'snapshot_hash', 'edits', 'reservation', 'effect', 'reason', 'blocked', 'shadow'}
             and isinstance(value['reason'], str), 'Invalid native note-chain response fields')
     rows = {row['id']: row for row in request['snapshot']['rows']}
     changed = set()
@@ -63,6 +63,27 @@ def native(request):
         require(set(reservation) == {'key', 'value'} and isinstance(reservation['key'], str)
                 and reservation['key'].startswith('mathesis-collection:')
                 and isinstance(reservation['value'], dict), 'Invalid native reservation')
+    blocked = value['blocked']
+    if blocked is not None:
+        require(isinstance(blocked, dict) and set(blocked) == {'key', 'value'}
+                and blocked['key'] == 'note-chain-blocked:' + request['task_id']
+                and isinstance(blocked['value'], dict) and not value['edits']
+                and reservation is None and value['effect'] is None, 'Invalid native blocked record')
+    if request['snapshot']['config'].get('note_chain', {}).get('mathesis') == 'shadow':
+        require(not value['edits'] and reservation is None
+                and (value['effect'] is None or value['effect']['kind'] in {'download', 'rescope', 'validate-package'}),
+                'Shadow attempted a task edit or delivery effect')
+    shadow = value['shadow']
+    if shadow is not None:
+        require(isinstance(shadow, dict) and set(shadow) == {'note_id', 'outcome', 'reason', 'work_id', 'version', 'predecessor', 'envelope'}
+                and shadow['outcome'] in {'would-deliver', 'refused'}
+                and shadow['reason'] in {'', 'privacy', 'prior-work', 'joint-work', 'family-hold', 'publication-decision',
+                    'deliver-mode', 'owner-authorship', 'existing-executor', 'review-binding', 'validation', 'observation-unavailable'}
+                and all(shadow[k] is None or isinstance(shadow[k], str) and 0 < len(shadow[k]) <= 200
+                        and all(c.isascii() and (c.isalnum() or c in '._:-') for c in shadow[k])
+                        for k in ('note_id', 'work_id'))
+                and all(shadow[k] is None or type(shadow[k]) is int and shadow[k] > 0 for k in ('version', 'predecessor'))
+                and (shadow['envelope'] is None or isinstance(shadow['envelope'], dict)), 'Invalid native shadow summary')
     effect = value['effect']
     if effect is not None:
         require(not value['edits'] and reservation is None and set(effect) == {'kind', 'payload'}
@@ -117,7 +138,8 @@ def snapshot(ledger, config, root, scope=None):
         rows = sorted((ledger.tasks.get(task_id) for task_id in selected), key=lambda r: r['queue_order'])
     states = [{'key': key, 'payload': json.loads(payload)}
               for key, payload in ledger.tasks.db.execute("""SELECT key,payload FROM pipeline_state
-              WHERE key LIKE 'note-coverage:%' OR key LIKE 'mathesis-collection:%' ORDER BY key""")]
+              WHERE key LIKE 'note-coverage:%' OR key LIKE 'mathesis-collection:%'
+              OR key LIKE 'note-chain-blocked:%' ORDER BY key""")]
     reservations = {r['key']: r['payload'] for r in states if r['key'].startswith('mathesis-collection:')}
     if scope is not None:
         target = next(r for r in rows if r['id'] == scope['id'])
@@ -128,7 +150,9 @@ def snapshot(ledger, config, root, scope=None):
     value = {'config': config, 'rows': rows, 'tables': tables,
             'ledger_tables': {'pipeline_state': {'rows': [r for r in states if r['key'].startswith('note-coverage:')
                 and (scope is None or r['key'] in scope['state_keys'])]}},
-            'reservations': reservations}
+            'reservations': reservations,
+            'blocked': {r['key'].removeprefix('note-chain-blocked:'): r['payload'] for r in states
+                        if r['key'].startswith('note-chain-blocked:') and (scope is None or r['key'] == 'note-chain-blocked:' + scope['id'])}}
     if scope is not None:
         value['scope'] = {'identifiers': scope['identifiers']}
     return value
@@ -152,10 +176,10 @@ def apply(ledger, config, root, request, response, scope=None):
             current = ledger.tasks.get(change['id'])
             require(current['revision'] == change['revision'], 'Stale note-chain task revision')
             ledger.tasks._update(current['id'], change['revision'], change['state'], change['data'])
-        reservation = response['reservation']
-        if reservation is not None:
-            ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
-                                    (reservation['key'], canonical(reservation['value'])))
+        for record in (response['reservation'], response['blocked']):
+            if record is not None:
+                ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
+                                        (record['key'], canonical(record['value'])))
     # A no-op save may acknowledge an already closed identical generation.
     ledger.save(force=True)
     require(ledger.saved_version == ledger.version() and isinstance(ledger.snapshot, dict),
@@ -187,7 +211,11 @@ def execute(effect, ledger, resources, observation, folder, client, root=None, n
             (directory / 'metadata.json').write_text(canonical(payload['metadata']))
             for key, name in (('pdf', 'note.pdf'), ('source', 'source.zip')):
                 (directory / name).write_bytes(base64.b64decode(resources[digest(payload[key])], validate=True))
-            workflow.prepare(directory / 'metadata.json', directory / 'note.pdf', directory / 'source.zip', directory / 'prepared')
+            try:
+                workflow.prepare(directory / 'metadata.json', directory / 'note.pdf', directory / 'source.zip', directory / 'prepared')
+            except ValueError:
+                observation['rejected_package'] = digest(payload)
+                return
         observation['validated_package'] = digest(payload)
     elif kind == 'post':
         with tempfile.TemporaryDirectory(prefix='note-chain-post-', dir=folder) as temp:
@@ -209,8 +237,22 @@ def execute(effect, ledger, resources, observation, folder, client, root=None, n
 
 def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None):
     switches = config.get('note_chain', {})
-    if switches.get('enabled') is not True or switches.get('mathesis') is not True:
+    if switches.get('enabled') is not True or switches.get('mathesis') not in (True, 'shadow'):
         return
+    shadow = switches.get('mathesis') == 'shadow'
+    shadow_records = []
+    def record_shadow(value):
+        if value is None:
+            return False
+        from .run_log import OUTPUT
+        shadow_records.append(value)
+        public = {k: value[k] for k in ('note_id', 'outcome', 'reason', 'work_id', 'version', 'predecessor')}
+        line = 'note-chain-shadow ' + canonical(public)
+        print(line, file=sys.stderr, flush=True)
+        emit = OUTPUT.get()
+        if emit is not None:
+            emit(line)
+        return True
     secret = secret or os.environ.get('OUTREACH_REVIEW_KEY', '')
     # One native planning call per tick. Rust selects candidates and the gate
     # dependency closure; each continuation sends only its selected rows/tables.
@@ -226,6 +268,7 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
     for scope in units(ledger, 'note-chain', scopes, key=lambda r: r['id']):
         scope['table_hashes'] = hashes
         resources, observation, acknowledged = {}, {}, False
+        shadow_done = False
         try:
             # Each bounded continuation returns to Rust after every observation
             # or saved edit. A crash needs only the durable ledger to resume.
@@ -239,6 +282,13 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
                     request['saved'] = {'snapshot_hash': digest(state), 'generation': ledger.generation,
                                         'sha256': ledger.snapshot['sha256']}
                 result = native(request)
+                if result['blocked'] is not None:
+                    if shadow:
+                        shadow_done = record_shadow(result['shadow'])
+                    apply(ledger, config, root, request, result, scope)
+                    if not shadow:
+                        ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'], 'reason': result['reason']})
+                    break
                 if result['edits'] or result['reservation'] is not None:
                     require(result['effect'] is None, 'Native edits must precede effects')
                     apply(ledger, config, root, request, result, scope)
@@ -246,7 +296,9 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
                     continue
                 effect = result['effect']
                 if effect is None:
-                    if result.get('reason') not in {'disabled', 'delivered', ''}:
+                    if shadow:
+                        shadow_done = record_shadow(result['shadow'])
+                    if not shadow and result.get('reason') not in {'disabled', 'delivered', '', 'blocked unchanged'}:
                         ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'],
                                                         'reason': result['reason']})
                     break
@@ -271,6 +323,10 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
                     if effect['kind'] == 'save':
                         acknowledged = True
                 except Exception as error:
+                    if shadow:
+                        observation['unavailable'] = True
+                        ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'], 'error': type(error).__name__})
+                        continue
                     from urllib.error import HTTPError
                     # HTTP status is an observation; Rust decides its consequence.
                     if isinstance(error, HTTPError) and effect['kind'] == 'post' and error.code == 409:
@@ -281,10 +337,31 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
             # Existing intent and receipt survive all transport/save failures.
             ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'],
                                             'error': type(error).__name__})
+        if shadow and not shadow_done:
+            # Mechanical failure/deferral telemetry, never a policy fallback or
+            # an effect authorization. Every planned candidate gets one line.
+            note_id = scope['id']
+            if not (isinstance(note_id, str) and 0 < len(note_id) <= 200 and
+                    all(c.isascii() and (c.isalnum() or c in '._:-') for c in note_id)):
+                note_id = None
+            record_shadow({'note_id': note_id, 'outcome': 'refused', 'reason': 'observation-unavailable',
+                           'work_id': None, 'version': None, 'predecessor': None, 'envelope': None})
+
+    if shadow_records:
+        # Reuse the existing private run-artifact upload and bounded retention.
+        # Envelopes contain descriptors only; downloaded file bytes stay local.
+        from . import run_log
+        with tempfile.TemporaryDirectory(prefix='note-chain-shadow-', dir=folder) as temp:
+            path = Path(temp) / run_log.log_name()
+            path.write_text(canonical({'schema': 'outreach.note-chain-shadow.v1', 'candidates': shadow_records}))
+            try:
+                run_log._upload(path, False)
+            except Exception as error:
+                ledger.connector_errors.append({'connector': 'note-chain-shadow-artifact', 'error': type(error).__name__})
 
 
 def build_if_enabled(config):
-    if config.get('note_chain', {}).get('enabled') is True and config['note_chain'].get('mathesis') is True:
+    if config.get('note_chain', {}).get('enabled') is True and config['note_chain'].get('mathesis') in (True, 'shadow'):
         subprocess.run(['cargo', 'build', '--locked', '--release', '--bin', 'outreach-note-chain'],
                        cwd=ENGINE_ROOT / 'rust', check=True)
 

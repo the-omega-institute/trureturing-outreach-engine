@@ -17,7 +17,7 @@ fn links(row: &Value) -> BTreeSet<String> {
         .map(str::to_owned)
         .collect()
 }
-fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
+pub(super) fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
     let mut ids = gates::problem_ids(row);
     // Share publication's exact identities, including publication_loop.note_id.
     // Those identities also find related rows carrying joint-work decisions.
@@ -117,6 +117,13 @@ pub(super) fn after_metadata(snapshot: &Value, row: &Value, metadata: &Value) ->
 }
 
 fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<Value> {
+    validate_config(&snapshot["config"])?;
+    if !enabled(&snapshot["config"]) {
+        return Ok(object([
+            ("schema", string(SCHEMA)),
+            ("plans", Value::Array(vec![])),
+        ]));
+    }
     let rows = array(&snapshot["rows"]);
     let indexed: BTreeMap<_, _> = rows
         .iter()
@@ -195,6 +202,12 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         }
         let mut selected = BTreeSet::from([s(&row["id"]).to_owned()]);
         let mut ids = indexed[s(&row["id"])].clone();
+        let cached = &snapshot["blocked"][s(&row["id"])];
+        ids.extend(
+            array(&cached["identifiers"])
+                .iter()
+                .map(|id| s(id).to_owned()),
+        );
         if let Some(scope) = requested {
             ids.extend(
                 array(&scope["identifiers"])

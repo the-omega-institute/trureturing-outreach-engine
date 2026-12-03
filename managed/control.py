@@ -3579,6 +3579,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         updates.append(row['id'])
     if recording.enabled():recording.emit({'event': 'admission', 'gate': 'coordinator', 'decisions': dict(sorted(skips.items()))})
     if skips:print('admission-skips '+json.dumps(dict(sorted(skips.items()))),file=sys.stderr,flush=True)
+    if pool and pool.memory and not tick:pool.memory.report(current_rows())
     with phase(ledger,'pool-idle'):
         if pool:pool.idle(cma,rows=current_rows())
     return updates

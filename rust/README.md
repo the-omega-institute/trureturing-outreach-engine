@@ -727,11 +727,25 @@ receipts before retiring an execution path.
 this workspace are core and canon; core remains free of I/O. The pool port adds
 `resources(agent)` returning typed Sandbox-wide memory used/limit/peak, kills,
 allocation failures and CPU limit. Every numeric field is `Option<u64>` so null
-or absent measurements remain absent. HTTP 404/410/422 yields `Unavailable`;
+measurements remain absent. All six fields must be present; omitted fields are
+malformed evidence. The resource GET has a two-second I/O bound. HTTP 404/410/422 yields `Unavailable`;
 server/transport failures and malformed bodies yield `Unknown`. The port returns
 an observation directly: callers must never propagate telemetry with `?` or let
-it fail a tick. Neither variant proves Agent deletion. Admission does not read
-the metric.
+it fail a tick. Neither variant proves Agent deletion. The optional
+`sandbox_pool.memory_admission` policy in `outreach-core::sandbox_memory` now
+uses these observations through the existing pool admission gate. Its Rust
+protocol also serves the Python coordinator through `outreach-creation-recovery`;
+Python only adapts CMA/SQLite and shares reservations with independent review.
+Omitting the block preserves fixed-count admission. Healthy valid readings use
+`min(ceiling, max(fixed_limit, live_agents + allowed_new_agents))`: fixed capacity
+is the baseline, and growth above it is bounded by the memory projection and
+per-tick step toward the configured/Workspace ceiling (at most 16). Completions
+cannot refill growth above fixed capacity during a tick. Below the free-memory
+red line the limit is the live count; during persistent OOM cooldown it is
+`min(live_agents, fixed_limit)`. Failed live reads use fixed capacity even with a
+fresh cache; fresh cached readings can serve a Sandbox without a live Agent.
+Telemetry distinguishes the frozen `allowed_new_agents` growth allowance from
+the effective `admission_limit` and `remaining_admissions`, and records a reason.
 
 There was no Agent transport trait in the pure core: result validation consumes
 supplied bytes, while Python still owns creation/admission and execution recovery.
@@ -1496,6 +1510,12 @@ writes. The added native task-asset facades are restricted to attachment-input
 and short-note reading-link requests; they cannot edit the control pointer.
 Production convergence of the existing gh snapshot transport with native HTTP
 operations is still part of cutover acceptance.
+
+When memory admission is configured, pool health reads one live ledger Agent's
+resources through the same GET-only fence and projects `sandbox_pool_memory`.
+Missing resource evidence is reported with `optional: true`; it selects fixed
+admission without rolling back healthy pool or collection projections. It does
+not fill any of the admission/creation coverage gaps listed below.
 
 Coverage currently includes core input ingestion, mailbox intake, reviewed mail
 delivery, Sent Items reconciliation, pool health/idle, Mathesis delivery,

@@ -7,6 +7,8 @@ from managed.transports import Readback, Submission
 POOL_SETS = {'available', 'attempted'}
 
 def pool(case, ledger, script, *, capture=False):
+    if case['operation'] == 'memory-tick':
+        return memory_tick(case, ledger, script, capture=capture)
     instance = sandbox_pool.SandboxPool.__new__(sandbox_pool.SandboxPool)
     instance.ledger = ledger
     for key, value in case['runtime'].items():
@@ -54,3 +56,38 @@ def error_value(error):
         result.update(status=error.code, body=base64.b64encode(raw).decode())
     elif hasattr(error, 'code'): result.update(status=error.code, cma_body=getattr(error, 'body', None))
     return result
+
+
+def memory_tick(case, ledger, script, *, capture=False):
+    from contextlib import redirect_stderr
+    import io
+    from managed.scenario_contract import encode
+    pool = sandbox_pool.SandboxPool(ledger, case['config']['sandbox_pool'],
+                                   reserve_review_slots=case['options'].get('reserve_review_slots', 0))
+    cma = script.adapter('cma')
+    result = []
+    for action in case['actions']:
+        if action['op'] == 'health':pool.health(cma)
+        elif action['op'] == 'admit':
+            row = ledger.tasks.get(action['id'])
+            available, entry = pool.slot(row, cma=cma)
+            result.append([available, entry['sandbox_id'] if entry else None])
+            if available and entry:
+                ledger.tasks.update(row['id'], row['revision'], 'provisioning',
+                                    {'pool_sandbox_id': entry['sandbox_id'], 'create_key': row['id']})
+                pool.assigned(entry)
+        elif action['op'] == 'complete':
+            row = ledger.tasks.get(action['id'])
+            ledger.tasks.update(row['id'], row['revision'], 'failed',
+                                {**row['data'], 'cleanup': {'deleted': True}})
+        else:raise AssertionError('unknown memory action')
+    if pool.memory:
+        with redirect_stderr(io.StringIO()):pool.memory.report(ledger.tasks.all())
+    runtime = {k: sorted(v) if isinstance(v, set) else v for k, v in vars(pool).items()
+               if k not in {'ledger', 'memory'}}
+    if pool.memory:
+        runtime.update(memory_config=pool.memory.config, memory_states=pool.memory.states,
+                       memory_placed=pool.memory.placed)
+    if capture:return encode(runtime), encode(result)
+    assert encode(runtime) == case['expected_runtime'], case['id'] + ': memory runtime differs'
+    assert encode(result) == case['expected_result'], case['id'] + ': memory result differs'

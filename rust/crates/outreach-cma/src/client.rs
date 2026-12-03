@@ -9,7 +9,7 @@ use outreach_core::{
     object,
     persistence::Persisted,
     s,
-    sandbox_pool::{AgentResources, CmaPool, LifecycleIntent, RetirementIntent, SandboxResources},
+    sandbox_pool::{AgentResources, CmaPool, LifecycleIntent, RetirementIntent},
 };
 
 pub struct Config {
@@ -153,7 +153,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 stream,
                 timeout: timeout(
                     &self.time,
-                    if stream {
+                    if method == "GET" && path.ends_with("/resources") {
+                        2
+                    } else if stream {
                         25
                     } else if direct {
                         30
@@ -265,29 +267,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             }
             Err(e) => return AgentResources::Unknown { status: e.status },
         };
-        if !v.is_object() {
-            return AgentResources::Unknown { status: None };
-        }
-        let n = |key| {
-            if v[key].is_null() {
-                Some(None)
-            } else {
-                v[key].as_u64().map(Some)
-            }
-        };
-        let measurements = || {
-            Some(SandboxResources {
-                memory_bytes_used: n("memory_bytes_used")?,
-                memory_bytes_limit: n("memory_bytes_limit")?,
-                memory_bytes_peak: n("memory_bytes_peak")?,
-                kills: n("kills")?,
-                allocation_failures: n("allocation_failures")?,
-                cpu_millis_limit: n("cpu_millis_limit")?,
-            })
-        };
-        measurements()
-            .map(AgentResources::Available)
-            .unwrap_or(AgentResources::Unknown { status: None })
+        outreach_core::sandbox_memory::resource_observation(&v)
     }
 }
 impl<T: Transport, C: Credentials, P: TimePort> CmaPool for Cma<T, C, P> {

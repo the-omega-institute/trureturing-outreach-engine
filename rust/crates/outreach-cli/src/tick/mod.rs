@@ -710,7 +710,7 @@ pub fn run<T: ReadTransport + Send>(
         recorder.begin_stage(&name, &replay.tables);
         let before = replay.tables.clone();
         let start = recorder.actions().len();
-        let missing_start = recorder.failures().len();
+        let missing_start = recorder.required_failure_count();
         let gap_start = gaps.len();
         let result: StageResult<()> = (|| {
             match name.as_str() {
@@ -821,7 +821,7 @@ pub fn run<T: ReadTransport + Send>(
                     if recorder.first_effect().is_some() {
                         return Ok(());
                     }
-                    if recorder.failures().len() > missing_start {
+                    if recorder.required_failure_count() > missing_start {
                         replay.tables = before.clone();
                         gaps.push(gap("pool-health-reads", replay.rows("tasks"), "Pool health evidence is unavailable; dependent advance work is deferred"));
                         return Ok(());
@@ -859,15 +859,16 @@ pub fn run<T: ReadTransport + Send>(
                     // pass so it cannot overwrite the refreshed idle clock.
                     p.runtime["entries"] = state(&replay.tables, "sandbox_pool");
                     let before_idle = replay.tables.clone();
-                    let idle_failures = recorder.failures().len();
+                    let idle_failures = recorder.required_failure_count();
                     let idle = p.idle(&mut replay, &mut cma, &mut ports, &rows);
-                    if recorder.failures().len() > idle_failures {
+                    if recorder.required_failure_count() > idle_failures {
                         replay.tables = before_idle;
                         gaps.push(gap("pool-idle-reads", replay.rows("tasks"), "Pool idle evidence is unavailable; prior task projections are retained"));
                         recorder.begin_stage("advance", &replay.tables);
                     } else {
                         idle?;
                     }
+                    p.report_memory(&mut replay, &rows)?;
                 }
                 "delivery" => outreach_core::delivery::advance(
                     &mut replay,
@@ -958,13 +959,13 @@ pub fn run<T: ReadTransport + Send>(
             tables.restore(&mut replay.tables);
             gaps.push(gap(&name,replay.rows("tasks"),"Dependent path truncated at suppressed write; post-write receipts and transitions were not simulated"));
         }
-        if recorder.failures().len() > missing_start && name != "advance" {
+        if recorder.required_failure_count() > missing_start && name != "advance" {
             replay.tables = before.clone();
             gaps.push(gap(&name,replay.rows("tasks"),"Missing/failed GET observation; no provider failure or downstream transition is inferred from unavailable shadow evidence"));
         }
         let delta = changes(&before, &replay.tables, &name)?;
         transitions.extend(delta);
-        let status = if recorder.failures().len() > missing_start {
+        let status = if recorder.required_failure_count() > missing_start {
             "unavailable-read"
         } else if recorder.actions().len() > start {
             "truncated-at-effect"

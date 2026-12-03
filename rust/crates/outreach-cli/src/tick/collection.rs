@@ -165,7 +165,7 @@ impl Runtime for Time {
                 .filter(|r| r["id"] == *task_id)
                 .cloned()
                 .collect(),
-            failures: self.recorder.failures().len(),
+            failures: self.recorder.required_failure_count(),
             budget: self.budget.lock().expect("budget").begin_advance(),
             history_remaining: self.history_remaining,
             last_save: self.last_save,
@@ -176,7 +176,7 @@ impl Runtime for Time {
         let Some(before) = self.boundary.take() else {
             return false;
         };
-        let failed_read = self.recorder.failures().len() > before.failures;
+        let failed_read = self.recorder.required_failure_count() > before.failures;
         let effect = self.recorder.first_effect();
         let rolled_back = failed_read || effect.is_some();
         if rolled_back {

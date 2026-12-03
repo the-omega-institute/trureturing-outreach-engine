@@ -97,10 +97,13 @@ def references(data, entry):
 
 
 def live_reference(row, entry):
-    data=row['data']
     from .independent_review import runs, live
-    if any(live(run) and references(run, entry) for run in runs(row)):
-        return True
+    return (any(live(run) and references(run, entry) for run in runs(row)) or
+            execution_live_reference(row, entry))
+
+
+def execution_live_reference(row, entry):
+    data=row['data']
     # Reserve slots while lifecycle creation is still asynchronous. Held results
     # and failed tasks also occupy a slot until their Agent's stop is accepted
     # (stopping or later); it runs nothing more, and cleanup confirms deletion.
@@ -190,12 +193,16 @@ def summary(tasks, rows=None):
 
 
 class SandboxPool:
+    memory = None  # Restored legacy/offline runtime snapshots have no adapter.
+
     @recording.pool_operation
     def __init__(self, ledger, config, kinds=None, *, correspondence=(), rows=None, reserve_review_slots=0):
         self.ledger=ledger
         self.correspondence = correspondence
         self.max_sandboxes=config['max_sandboxes']
         self.agents_per_sandbox=config['agents_per_sandbox']
+        from .sandbox_memory import for_tick
+        if 'memory_admission' in config:self.memory = for_tick(ledger, config)
         self.reserve_review_slots=min(reserve_review_slots, max(0, self.agents_per_sandbox-1))
         require(type(self.max_sandboxes) is int and self.max_sandboxes>0,
                 'sandbox_pool.max_sandboxes must be positive')
@@ -233,6 +240,16 @@ class SandboxPool:
 
     def write(self, key, value):
         self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',(key,canonical(value)))
+        if key in {'sandbox_pool', 'sandbox_pool_cleanup'}:
+            from .sandbox_memory import prune
+            saved = prune(self.ledger)
+            if self.memory is not None:
+                self.memory.saved = {sid: state for sid, state in self.memory.saved.items() if sid in saved}
+                # Forget only Sandboxes with a real state that left the saved set;
+                # a None state marks a failed observation this tick and must stay
+                # so the Sandbox is not observed again on every placement.
+                self.memory.forget({sid for sid, state in self.memory.states.items()
+                                    if state is not None and sid not in saved})
 
     def group(self, row):
         if not self.group_limits or row is None:
@@ -318,9 +335,9 @@ class SandboxPool:
         if rotated:entry['rotated']=rotated
         if corrupt:entry['corrupt']=corrupt
         if stalled:entry['stalled']=stalled
-        self.drop(sandbox_id)
         if entry not in self.failed:self.failed.append(entry)
         self.write('sandbox_pool_cleanup',self.failed)
+        self.drop(sandbox_id)
         self.ledger.save()
         return entry
 
@@ -335,6 +352,7 @@ class SandboxPool:
     def assigned(self, entry):
         # Called with the task's provisioning reservation in the same ledger
         # checkpoint, before CMA creation. Replaying that creation adds nothing.
+        if self.memory:self.memory.assigned(entry)
         entry['agents_placed']+=1
         self.write('sandbox_pool',self.entries)
 
@@ -537,6 +555,7 @@ class SandboxPool:
         self.write('sandbox_pool',self.entries)
         self.write('sandbox_pool_cleanup',self.failed)
         self.write('sandbox_pool_errors',self.errors)
+        if self.memory:self.memory.observe(self.entries,cma,rows,self.observed)
         self.ledger.save()
 
     @recording.pool_operation
@@ -598,22 +617,29 @@ class SandboxPool:
         self.write('sandbox_pool_cleanup',self.failed)
         self.ledger.save()
 
+    def load(self, entry, rows):
+        if self.memory:
+            from .sandbox_memory import live_agents
+            return live_agents(rows, entry)
+        return sum(live_reference(row, entry) for row in rows)
+
     def admission_limit(self, entry, rows):
         from .independent_review import runs, live
         occupied=sum(any(live(run) and references(run,entry) for run in runs(row)) for row in rows)
-        return min(self.agents_per_sandbox,
-                   self.agents_per_sandbox-self.reserve_review_slots+occupied)
+        limit = self.memory.admission_limit(entry, rows) if self.memory else self.agents_per_sandbox
+        return min(limit, limit-self.reserve_review_slots+occupied)
 
     @recording.pool_operation
     def slot(self, row=None, *, cma=None, rows=None):
         rows=self.ledger.tasks.all() if rows is None else rows
+        if self.memory:self.memory.observe(self.entries,cma,rows,self.observed)
         group = self.group(row)
         if self.group_limits and group not in self.group_limits:
             return False, None
         entries = [e for e in self.entries if e.get('group') == group] if self.group_limits else self.entries
         # Every healthy Sandbox admits up to its limit, however many Agents it
         # has already hosted.
-        candidates=[(sum(live_reference(r,entry) for r in rows),index,entry)
+        candidates=[(self.load(entry,rows),index,entry)
                     for index,entry in enumerate(entries)
                     if entry['sandbox_id'] in self.available]
         candidates=[candidate for candidate in candidates if candidate[0]<self.admission_limit(candidate[2],rows)]
@@ -626,7 +652,7 @@ class SandboxPool:
                       and self.can_create_within_pool(entries, rows, pending))
         for entry in entries:
             if (entry['sandbox_id'] in self.observed and
-                    sum(live_reference(r,entry) for r in rows)<self.admission_limit(entry,rows) and
+                    self.load(entry,rows)<self.admission_limit(entry,rows) and
                     entry.get('state') in {'paused','pausing','reviving'}):
                 if cma is not None and self.observed[entry['sandbox_id']].get('status')=='paused':
                     self.transition(cma,entry,'revive')
@@ -660,6 +686,7 @@ class SandboxPool:
         if self.group_limits:
             entry['group'] = self.group(row) or next(iter(self.group_limits))
         if not any(e['sandbox_id']==sandbox_id for e in self.entries):
+            if self.memory:self.memory.assigned(entry)
             self.entries.append(entry)
             self.write('sandbox_pool',self.entries)
             self.ledger.save(force=True)  # Persist shared ownership before any reuse/admission.

@@ -1,6 +1,16 @@
 use super::*;
 use outreach_core::sandbox_pool::{self as pool, CmaPool, SandboxPool};
 impl CmaPool for Fake {
+    fn resources(&mut self, agent: &str) -> pool::AgentResources {
+        match self.call(
+            "request",
+            vec![string(format!("/api/v1/agents/{agent}/resources"))],
+            object([]),
+        ) {
+            Ok(value) => outreach_core::sandbox_memory::resource_observation(&value),
+            Err(_) => pool::AgentResources::Unknown { status: None },
+        }
+    }
     fn sandbox(&mut self, id: &str) -> StageResult<Value> {
         self.call(
             "request",
@@ -56,6 +66,9 @@ pub fn execute(
     ports: &mut impl DeliveryPorts,
     fake: &mut Fake,
 ) -> StageResult<()> {
+    if case["operation"] == "memory-tick" {
+        return memory_tick(case, replay, ports, fake);
+    }
     let args = array(&case["arguments"]);
     let kw = &case["keywords"];
     let operation = s(&case["operation"]);
@@ -151,6 +164,89 @@ pub fn execute(
             );
         }
         return Err(outreach_canon::Error::new("Pool runtime/result differs").into());
+    }
+    Ok(())
+}
+
+fn memory_tick(
+    case: &Value,
+    replay: &mut Replay<'_>,
+    ports: &mut impl DeliveryPorts,
+    fake: &mut Fake,
+) -> StageResult<()> {
+    let mut pool = SandboxPool::new(
+        replay,
+        &case["config"]["sandbox_pool"],
+        &object([]),
+        Value::Array(vec![]),
+        case["options"]["reserve_review_slots"]
+            .as_i64()
+            .unwrap_or(0),
+        600.,
+    )?;
+    let mut result = vec![];
+    for action in array(&case["actions"]) {
+        let rows = replay.rows("tasks").to_vec();
+        match s(&action["op"]) {
+            "health" => pool.health(replay, fake, ports, &rows)?,
+            "admit" => {
+                let row = replay
+                    .rows("tasks")
+                    .iter()
+                    .find(|row| row["id"] == action["id"])
+                    .expect("task")
+                    .clone();
+                let slot = pool.slot(replay, Some(fake), ports, &row, &rows)?;
+                let entry = &slot[1];
+                result.push(Value::Array(vec![
+                    slot[0].clone(),
+                    entry["sandbox_id"].clone(),
+                ]));
+                if slot[0] == true && entry.is_object() {
+                    replay.write_task(outreach_core::task_writes::Edit::Update {
+                        id: s(&row["id"]),
+                        expected: row["revision"].as_i64().unwrap_or(0),
+                        state: "provisioning",
+                        data: object([
+                            ("pool_sandbox_id", entry["sandbox_id"].clone()),
+                            ("create_key", row["id"].clone()),
+                        ]),
+                    })?;
+                    pool.assigned(replay, entry)?;
+                }
+            }
+            "complete" => {
+                let row = replay
+                    .rows("tasks")
+                    .iter()
+                    .find(|row| row["id"] == action["id"])
+                    .expect("task")
+                    .clone();
+                let mut data = row["data"].clone();
+                data["cleanup"] = object([("deleted", true.into())]);
+                replay.write_task(outreach_core::task_writes::Edit::Update {
+                    id: s(&row["id"]),
+                    expected: row["revision"].as_i64().unwrap_or(0),
+                    state: "failed",
+                    data,
+                })?;
+            }
+            _ => return Err(outreach_canon::Error::new("unknown memory action").into()),
+        }
+    }
+    let rows = replay.rows("tasks").to_vec();
+    pool.report_memory(replay, &rows)?;
+    if canonical(&pool.runtime)? != canonical(&case["expected_runtime"])?
+        || Value::Array(result) != case["expected_result"]
+    {
+        if std::env::var_os("OUTREACH_SCENARIO_DEBUG").is_some() {
+            eprintln!(
+                "memory actual={} expected={}",
+                canonical(&pool.runtime)?,
+                canonical(&case["expected_runtime"])?
+            );
+        }
+        return Err(outreach_canon::Error::new("Memory runtime/result differs").into());
     }
     Ok(())
 }

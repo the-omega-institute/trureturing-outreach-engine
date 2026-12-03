@@ -22,7 +22,19 @@ logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 
-There are **2,746 scenarios**, including 245 pure mail presentation cases in
+`test_sandbox_memory.py` adds 36 Python-first pool scripts. Refresh them with
+`python3.12 scenarios/test_sandbox_memory.py --extract`. They run the production
+Python pool through health, slot checks and provisioning reservations, then
+compare the same Rust pool's complete runtime and ledger. The only child process
+allowed in these scripts is the existing native memory policy binary. Cases
+assert the healthy fixed-count floor (three live Agents, fixed ten, limit ten),
+growth above fixed capacity by two, projection reaching the red line, no admission
+below it, cooldown above/below fixed and no-reading fallback. They also check
+per-Agent estimates, both ceilings including 16 Agents, review reservations,
+same-tick completion, cache freshness, nullable and missing fields,
+404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
+
+There are **2,782 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

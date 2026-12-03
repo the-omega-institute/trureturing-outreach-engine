@@ -68,6 +68,15 @@ impl Recorder {
     pub(super) fn first_effect(&self) -> Option<Checkpoint> {
         self.0.lock().expect("recorder").first_effect.clone()
     }
+    pub fn required_failure_count(&self) -> usize {
+        self.0
+            .lock()
+            .expect("recorder")
+            .failures
+            .iter()
+            .filter(|v| v["optional"] != true)
+            .count()
+    }
     pub fn failures(&self) -> Vec<Value> {
         self.0.lock().expect("recorder").failures.clone()
     }
@@ -141,12 +150,19 @@ impl Recorder {
         }
     }
     pub fn failed(&self, kind: &str) {
+        self.read_failed(kind, false);
+    }
+    fn read_failed(&self, kind: &str, optional: bool) {
         let mut r = self.0.lock().expect("recorder");
         let v = object([
             ("stage", string(&r.stage)),
             ("task_id", string(&r.task)),
             ("reason", string(kind)),
         ]);
+        let mut v = v;
+        if optional {
+            v["optional"] = true.into();
+        }
         r.failures.push(v);
     }
     pub fn actions(&self) -> Vec<Value> {
@@ -281,13 +297,20 @@ impl<T: ReadTransport> Guard<T> {
         if r.method != "GET" {
             return Err(error("ShadowWriteSuppressed"));
         }
+        // Resource telemetry is optional evidence; keep the failure visible
+        // without invalidating healthy pool/collection projections.
+        let optional = r.provider == "cma"
+            && r.endpoint
+                .rsplit_once("/api/v1/agents/")
+                .and_then(|(_, tail)| tail.strip_suffix("/resources"))
+                .is_some_and(|agent| !agent.is_empty() && !agent.contains('/'));
         let result = self
             .reader
             .lock()
             .map_err(|_| error("ShadowReadFailed"))?
             .get(r);
         if let Err(e) = &result {
-            self.recorder.failed(s(&e.summary["type"]));
+            self.recorder.read_failed(s(&e.summary["type"]), optional);
         }
         result
     }

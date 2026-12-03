@@ -64,6 +64,93 @@ fn tick(root: &Path, extra: &[&str]) -> std::process::Output {
         .args(extra);
     cmd.output().unwrap()
 }
+
+#[test]
+fn memory_resources_are_optional_fenced_gets_and_preserve_pool_projection() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let setup = Command::new("python3.12").args(["-c", r#"
+import sys,json
+from pathlib import Path
+from managed.tasks import Tasks
+root=Path(sys.argv[1]); config=json.loads((root/'config.json').read_text())
+config['sandbox_pool']=dict(max_sandboxes=1,agents_per_sandbox=6,memory_admission={})
+(root/'config.json').write_text(json.dumps(config))
+p=Tasks(root/'snapshot.sqlite3',clock=lambda:1999999900.0)
+p.db.execute('DELETE FROM tasks');p.db.execute('DELETE FROM task_events')
+row=p.add(dict(schema_version=1,id='memory-live',kind='research',owner='synthetic-owner',inputs={},source_revision='a'*40,workflow_hash='e'*64))
+p.update(row['id'],row['revision'],'running',dict(agent_id='agt_memory',sandbox_id='sbx_memory'))
+p.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('sandbox_pool',json.dumps([dict(sandbox_id='sbx_memory',workspace_id='wks_memory',state='active',agents_placed=1)])))
+p.close()
+base=config['cma']['token_base_url'].rstrip('/')
+(root/'reads.json').write_text(json.dumps([dict(provider='cma',method='GET',endpoint=base+'/api/v1/sandboxes/sbx_memory',status=200,json=dict(status='active',limits={'max_agents_per_workspace':16}))]))
+"#]).arg(&temp.0).current_dir(engine()).output().unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let before = fs::read(temp.0.join("snapshot.sqlite3")).unwrap();
+    for available in [false, true] {
+        if available {
+            let setup = Command::new("python3.12").args(["-c", r#"
+import sys,json
+from pathlib import Path
+root=Path(sys.argv[1]); config=json.loads((root/'config.json').read_text())
+reads=json.loads((root/'reads.json').read_text())
+reads.append(dict(provider='cma',method='GET',endpoint=config['cma']['token_base_url'].rstrip('/')+'/api/v1/agents/agt_memory/resources',status=200,json=dict(sandbox_id='sbx_memory',memory_bytes_used=1073741824,memory_bytes_limit=8589934592,memory_bytes_peak=None,cpu_millis_limit=None,kills=0,allocation_failures=0)))
+(root/'reads.json').write_text(json.dumps(reads))
+"#]).arg(&temp.0).current_dir(engine()).output().unwrap();
+            assert!(setup.status.success());
+        }
+        let result = tick(&temp.0, &[]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        let reads: Vec<_> = report["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| {
+                v["endpoint"]
+                    .as_str()
+                    .is_some_and(|v| v.ends_with("/resources"))
+            })
+            .collect();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["method"], "GET");
+        assert_eq!(reads[0]["sent"], false);
+        assert_eq!(
+            report["read_failures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["optional"] == true)
+                .count(),
+            usize::from(!available)
+        );
+        let memory =
+            report["transitions"].as_array().unwrap().iter().find(|v| {
+                v["table"] == "pipeline_state" && v["key"] == "[\"sandbox_pool_memory\"]"
+            });
+        assert!(
+            memory.is_some(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(
+            !report["coverage_gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["stage"] == "pool-health-reads")
+        );
+        assert_eq!(before, fs::read(temp.0.join("snapshot.sqlite3")).unwrap());
+    }
+}
 #[test]
 fn shadow_e2e_preserves_snapshot_private_files_and_original_handles() {
     let temp = Temp::new();

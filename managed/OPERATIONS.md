@@ -453,6 +453,71 @@ through the scheduled queue independently.
 
 A healthy pool Sandbox admits its group's work up to `agents_per_sandbox`,
 less the reserved review slot, however many Agents it has hosted.
+The optional `sandbox_pool.memory_admission` block extends that count using
+measured memory admission; omitting the block preserves fixed-count behavior.
+Add this optional block inside the private configuration's `sandbox_pool`:
+
+```json
+"memory_admission": {
+  "red_line_free_fraction": 0.2,
+  "max_agents_per_sandbox": 16,
+  "step_per_tick": 2,
+  "reading_max_age_seconds": 900,
+  "min_agent_bytes": 536870912,
+  "oom_cooldown_seconds": 1800
+}
+```
+
+Its defaults are a 0.20 free-memory red line, a 16-Agent ceiling (also bounded by
+CMA's Workspace limit), a growth step of two Agents per tick, a 900-second
+reading age, 536870912 bytes minimum per Agent and a 1800-second OOM cooldown.
+`max_agents_per_sandbox` must be at least `agents_per_sandbox`.
+For a fresh valid reading with free memory at or above the red line and no
+cooldown, the limit is `min(ceiling, max(agents_per_sandbox, live_agents +
+allowed_new_agents))`. The growth allowance is bounded by the step and estimates
+each Agent at `estimate = max(min_agent_bytes, used / live_agents)` (the minimum
+when no Agents are live). Growth above the fixed count must satisfy
+`max(used, peak) + n * estimate <= (1 - red_line_free_fraction) * memory_bytes_limit`;
+a null peak uses current usage. The fixed count
+remains the healthy baseline even when the memory estimate permits fewer slots.
+Thus three live Agents with a fixed count of ten and a growth allowance of two
+get a limit of ten; ten live Agents can grow to twelve, then fourteen and sixteen
+on subsequent ticks if memory permits. Same-tick reservations consume the frozen
+growth allowance; completions cannot refill growth above the fixed count.
+Review reservations and all other admission gates still apply; group counts
+are unchanged.
+
+Below the free-memory red line, the limit is the current live count, so no new
+Agents are admitted even below the fixed count. When all live Agents leave,
+discard that red-line admission restriction and use the fixed count because
+their memory has been released. During OOM cooldown the limit
+is `min(live_agents, agents_per_sandbox)`, also admitting none. These limits
+control admission and do not terminate existing Agents.
+
+One live ledger Agent supplies `GET /api/v1/agents/{id}/resources` per pooled
+Sandbox per tick, with a two-second I/O budget and no inventory request. Rust
+validates the reading, computes the budget and detects increases in kills or
+allocation failures. Those increases block new Agents for the cooldown, even
+if later reads fail. A reading must include `sandbox_id` matching the pool entry.
+On failed or invalid reads, a fresh saved reading retains
+`min(agents_per_sandbox, saved_decision.admission_limit)`; without a fresh saved
+reading use `agents_per_sandbox`. Active OOM cooldown still admits none, including
+in an empty Sandbox. A missing, slow or malformed native policy response also
+uses the fixed count; configuration validation runs in the existing config check.
+The existing `outreach-creation-recovery` binary also hosts this policy: rebuild
+it with the command above when installing this engine revision. The latest
+reading, timestamp, cooldown and decision live in `pipeline_state` under
+`sandbox_pool_memory`, pruned to current pool entries and the failed/cleanup list.
+Compact `sandbox-memory` tick log lines show source,
+reading age, bytes used/limit/peak, free fraction, CPU limit, live Agents,
+decision reason, fixed count, ceiling, effective `admission_limit`, the frozen
+`allowed_new_agents` growth allowance, `remaining_admissions`, placements and
+cooldown beside `admission-skips` / `tick-budget`,
+once per Sandbox at the end of the tick.
+
+For rollout, enable with `step_per_tick: 1` first. Watch `kills` and
+`allocation_failures` per Sandbox, then raise `step_per_tick` to `2`.
+
 `agents_placed` is usage telemetry only. The pipeline is continuous: each
 configured group keeps its last healthy Sandbox whatever the queue holds,
 including an empty queue, a paused coordinator or only disabled kinds. A

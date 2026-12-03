@@ -244,6 +244,8 @@ def advance(ledger, cma, config, folder, secret=None):
     active = sum(live(r) for row in rows for r in runs(row))
     pool = ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='sandbox_pool'").fetchone()
     entries = json.loads(pool[0]) if pool else []
+    from .sandbox_memory import for_tick
+    memory = for_tick(ledger, config.get('sandbox_pool', {}))
     group_by_sandbox = {entry['sandbox_id']:entry.get('group') for entry in entries}
     active_groups = Counter(run.get('group') or group_by_sandbox.get(run.get('sandbox_id'))
                             for row in rows for run in runs(row) if live(run))
@@ -302,10 +304,16 @@ def advance(ledger, cma, config, folder, secret=None):
                         sid = candidate['sandbox_id']
                         if (candidate.get('state') != 'active' or not candidate.get('workspace_id')
                                 or candidate.get('group') != group or candidate.get('intent')
-                                or occupied[sid] >= limit):
+                                or (memory is None and occupied[sid] >= limit)):
                             continue
                         if sid not in observed:
                             observed[sid] = cma.request('/api/v1/sandboxes/' + sid)
+                        if memory:
+                            current_rows = ledger.tasks.all()
+                            memory.observe([candidate], cma, current_rows, observed)
+                            from .sandbox_memory import live_agents
+                            if live_agents(current_rows, candidate) >= memory.admission_limit(candidate, current_rows):
+                                continue
                         if observed[sid].get('status') == 'active':
                             entry = candidate
                             break
@@ -314,6 +322,7 @@ def advance(ledger, cma, config, folder, secret=None):
                     run = prepare(ledger, row, config, folder, entry)
                     run['group'] = group
                     write(ledger, row['id'], run)
+                    if memory:memory.assigned(entry)
                     active += 1
                     started += 1
                     active_groups[group] += 1
@@ -357,6 +366,7 @@ def advance(ledger, cma, config, folder, secret=None):
                     active_groups[run.get('group') or group_by_sandbox.get(run.get('sandbox_id'))] -= 1
                     if run.get('sandbox_id') in occupied:
                         occupied[run['sandbox_id']] -= 1
+    if memory and not getattr(ledger, 'tick', None):memory.report(ledger.tasks.all())
     if admission:
         require(bool(secret), 'Hosted independent review requires the coordinator signing key')
 

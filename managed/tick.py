@@ -141,6 +141,8 @@ class Tick:
                 print(f'tick-slow {key} {step} {elapsed:.3f}s',file=sys.stderr,flush=True)
 
     def finish(self):
+        memory=getattr(self,'sandbox_memory',None)
+        if memory:memory.report(self.ledger.tasks.all())
         if self.clock()>=self.deadline:self.exhausted=True
         pending={k:v for k,v in self.pending.items() if v}
         db=self.ledger.tasks.db

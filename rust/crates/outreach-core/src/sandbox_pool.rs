@@ -1290,6 +1290,17 @@ impl SandboxPool {
         };
         agents.min(agents - count(&self.runtime["reserve_review_slots"]) + occupied)
     }
+    /// Capacity already verified by health, without creation/revival effects or
+    /// reserving a slot. Ordinary admission still applies all of its own gates.
+    pub fn has_free_slot(&self, row: &Value, rows: &[Value]) -> bool {
+        let group = self.group(row);
+        self.entries().iter().any(|entry| {
+            (!self.grouped() || entry["group"] == group)
+                && array(&self.runtime["available"]).contains(&entry["sandbox_id"])
+                && (rows.iter().filter(|r| live_reference(r, entry)).count() as i64)
+                    < self.admission_limit(entry, rows)
+        })
+    }
     pub fn slot(
         &mut self,
         r: &mut Replay<'_>,

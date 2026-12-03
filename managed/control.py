@@ -2666,6 +2666,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     advance_clock=tick.clock if tick else ledger.clock
     advance_started=advance_clock()
     last_artifact_save=advance_started
+    # An absent section preserves the legacy queue and unlimited cleanup share.
+    from .location import validate_advance
+    retire_fraction=validate_advance(config)
+    retire_limit=max(0,tick.limit()-advance_started)*retire_fraction if tick and retire_fraction is not None else None
+    retire_elapsed=0.0
     unit_seconds=None
     if tick:
         unit_seconds=float(os.environ.get('OUTREACH_RESULT_UNIT_BUDGET_SECONDS','240'))
@@ -2693,6 +2698,45 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     grouped=bool(pool and config['sandbox_pool'].get('groups'))
     failure_pool=pool or SandboxPool(ledger,{'max_sandboxes':1,'agents_per_sandbox':1},rows=initial_rows)
     credit=CreditGate(ledger,config)
+    def admission_groups():
+        # Reuse health's verified availability and the ordinary live-reference
+        # and review-reservation counts. This performs no provider I/O and does
+        # not claim a slot or bypass any later admission gate.
+        if retire_fraction is None or not pool or config['paused']:return set()
+        from .sandbox_pool import live_reference
+        current=current_rows()
+        active=[r for r in current if r['state'] in ACTIVE]
+        if len(active)>=config['max_active']:return set()
+        busy=set().union(*(owners(r,mailbox_self) for r in active))
+        groups=set();checked=set()
+        for row in current:
+            if row['state']!='queued' or not config['kinds'].get(row['kind'],False):continue
+            if busy&owners(row,mailbox_self) or mailbox_retry_waiting(row,tasks.clock()):continue
+            recovery=row['data'].get('recovery',{})
+            if (recovery.get('status')=='lookup-pending' or
+                    (recovery.get('scope')=='observation' and recovery.get('status')=='needs-operator') or
+                    (recovery.get('status')=='retry-scheduled' and tasks.clock()<recovery['next_at'])):continue
+            if not credit.allow(row,reserve=False):continue
+            group=pool.group(row)
+            if group in checked:continue
+            checked.add(group)
+            if any((not grouped or entry.get('group')==group) and
+                   entry['sandbox_id'] in pool.available and
+                   sum(live_reference(r,entry) for r in current)<pool.admission_limit(entry,current)
+                   for entry in pool.entries):groups.add(group)
+        return groups
+    def retirement_ready():
+        # Share-only skips keep their ordinary tier next tick. The row still
+        # owns its cleanup handles; tick exhaustion records its own deferrals.
+        return retire_limit is None or retire_elapsed<retire_limit or not admission_groups()
+    @contextmanager
+    def retirement_time():
+        nonlocal retire_elapsed
+        if retire_limit is None:
+            yield;return
+        started=advance_clock()
+        try:yield
+        finally:retire_elapsed+=max(0,advance_clock()-started)
     with phase(ledger,'credit-recovery'):recover_credit_failures(ledger,cma,credit,rows=current_rows())
     with phase(ledger,'execution-recovery'):recover_execution_failures(ledger,cma,config,rows=current_rows())
     with phase(ledger,'pool-health'):
@@ -2737,7 +2781,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     pass
         return pin_checks[key]
 
-    collections=[];collecting=set()
+    collections=[];collecting=set();retirement_groups=set()
     defer_collections=any(r['state']=='queued' for r in rows)
     def advance_order():
         # Observe live work and capacity/credit failures first. Completed
@@ -2762,7 +2806,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # 1) observe live CMA work/recover failures, 2) admit queued work,
         # 3) collect completed results and retry newly available capacity,
         # 4) cleanup-only rows. Slot-releasing stops still precede admissions;
-        # deletion confirmations stay at the end.
+        # deletion confirmations stay at the end. With the retirement share
+        # enabled, spare group capacity lets admissions precede cleanup.
         def first(r):
             # Live work plus failed provisioning rechecks (no Agent yet), which
             # decide capacity for this tick's admissions.
@@ -2802,8 +2847,28 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         queued=[r for r in ordered_live if r['state']=='queued']
         ordered_live=[r for r in ordered_live if r['id'] not in deferred]
         yield from [r for r in ordered_live if first(r)]
-        yield from [r for r in ordered_live if holds_slot(r)]
-        yield from [r for r in queued if prioritize_queued or r['id'] not in deferred]
+        free_groups=admission_groups()
+        def cleanup_only(r):
+            d=r['data']
+            exhausted=malformed_result(r) and d.get('repair_attempts',0)>=RESULT_REPAIR_LIMIT
+            needs_agent=(r['state']!='failed' and d.get('agent_id') and d.get('response_id') and
+                         'result' not in d and not exhausted)
+            return not needs_agent
+        def admission_first(r):
+            return bool(pool and pool.group(r) in free_groups)
+        admissions=[r for r in queued if prioritize_queued or r['id'] not in deferred]
+        if free_groups:
+            # A full or unrelated group must not hide verified free capacity.
+            # Work that still needs its Agent retains its earlier turn.
+            yield from [r for r in ordered_live if holds_slot(r) and not cleanup_only(r)]
+            free_retirements=[r for r in ordered_live if holds_slot(r) and cleanup_only(r) and admission_first(r)]
+            retirement_groups.update(pool.group(r) for r in free_retirements)
+            yield from [r for r in admissions if admission_first(r)]
+            yield from [r for r in ordered_live if holds_slot(r) and cleanup_only(r) and not admission_first(r)]
+            yield from [r for r in admissions if not admission_first(r)]
+        else:
+            yield from [r for r in ordered_live if holds_slot(r)]
+            yield from admissions
         # Response handles/text are already durable. No second CMA response
         # read is needed, and a free/new Sandbox has had an admission chance.
         # The collection window starts here: with ~190 queued rows the admission
@@ -2818,6 +2883,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # Retry only still-queued rows, never an admitted task's command.
         if collections:
             yield from [r for r in queued if tasks.get(r['id'])['state']=='queued']
+        if free_groups:
+            yield from free_retirements
+            retirement_groups.clear()
+            # Reuse capacity released in these groups before considering a new
+            # Sandbox. Recheck state so an admitted command is never replayed.
+            yield from [r for r in admissions if admission_first(r) and tasks.get(r['id'])['state']=='queued']
         yield from [r for r in ordered_live if r['state']!='queued' and not first(r) and not holds_slot(r)]
         yield from [r for r in ordered if stalled(r) and r['id'] not in deferred]
         yield from [r for r in history_rows if r['id'] not in deferred]
@@ -2895,16 +2966,18 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 continue
             row=tasks.get(original['history_task']);data=dict(row['data'])
             if row['state'] in ACTIVE:continue
+            if not retirement_ready():continue
             history=list(data.get('execution_history',[]));index=original['history_index'];entry=dict(history[index])
             history_retired+=1
-            try:
-                entry['cleanup']=cma.retire(entry['agent_id'],
-                    'outreach-retire-history-'+row['request_hash']+'-'+str(index),None,
-                    previous=entry.get('cleanup'),now=tasks.clock())
-                entry.pop('cleanup_error',None)
-            except Exception as exc:
-                entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
-                entry['cleanup_errors']=entry.get('cleanup_errors',0)+1
+            with retirement_time():
+                try:
+                    entry['cleanup']=cma.retire(entry['agent_id'],
+                        'outreach-retire-history-'+row['request_hash']+'-'+str(index),None,
+                        previous=entry.get('cleanup'),now=tasks.clock())
+                    entry.pop('cleanup_error',None)
+                except Exception as exc:
+                    entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
+                    entry['cleanup_errors']=entry.get('cleanup_errors',0)+1
             history[index]=entry;data['execution_history']=history
             tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
             continue
@@ -3011,6 +3084,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             pool_entry=None
             if pool:
                 available,pool_entry=pool.slot(row,cma=cma,rows=current_rows())
+                # Cleanup in this group still has its turn. Its admission retry
+                # can create a Sandbox after trying the released slots.
+                if pool_entry is None and group in retirement_groups:available=False
                 if not available:skips['pool-slot']+=1;recording.admission(row['id'],'pool-slot',False);continue
                 if group in capacity_limited and pool_entry is None:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
             # Only work with an admission slot pays for pin validation/repair.
@@ -3441,10 +3517,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     tasks.clock()>=cleanup.get('next_at',0) and \
                     (not cleanup.get('deleted') or (owned_sandbox and not cleanup.get('sandbox_retired'))) and \
                     recheck.due(tasks,'retire',row['id'],data['agent_id']):
+                if not retirement_ready():continue
                 # Deleting an Agent can destroy the only remaining artifact copy.
                 # Preserve verified result/readback (or exhausted repair evidence) first.
                 with unit(ledger,'advance',row['id'],'retire') as ready, \
-                        recheck.attempt(ledger,'retire',row['id'],data['agent_id']):
+                        recheck.attempt(ledger,'retire',row['id'],data['agent_id']), retirement_time():
                     if not ready:continue
                     if pool:pool.observe_live(current_rows())
                     ledger.save(force=True)

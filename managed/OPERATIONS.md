@@ -41,6 +41,32 @@ without changing the persisted ledger format. Empty Mathesis passes inspect
 delivery fields before loading the full ledger; unfinished legacy migration and uncertain delivery handles
 still follow their original recovery paths.
 
+To keep slow finished-Agent cleanup from consuming admission capacity, configure
+`"advance": {"retire_budget_fraction": 0.5}` in the private data config. An empty
+`advance` object uses the same 0.5 default; omitting the section retains the legacy
+advance order and cleanup budget. The fraction must be a finite number greater
+than zero and at most one. No private configuration is changed by the engine.
+
+With this option, saved deferrals and running observations keep their existing
+priority. After those units, enabled queued tasks in groups with verified free pool
+slots get an admission pass before cleanup in any group. Their own cleanup-only
+rows follow the existing result collection/retry pass. Live slot references and
+the reserved review slot count toward capacity. A full group keeps its
+slot-releasing retirements before its own admission pass;
+unobserved capacity does not establish a free slot. All ordinary admission gates
+still apply, including the global active limit, owner exclusions and saved retry
+delays. Historical executions remain last unless they have a saved deferral.
+
+The retirement allowance is the configured fraction of the advance window
+remaining at stage entry, after other phases' reserves. Current-task and historical
+retirements share accumulated elapsed time, including unsuccessful calls. While
+enabled queued work has free admission capacity, reaching that allowance defers
+further retirements through the existing advance pending list. A budget deferral
+does not consume cleanup attempts, history slots or transport retries, and does
+not set recheck backoff or tick exhaustion. The check is cooperative: an admitted
+CMA request completes even if it crosses the allowance. When no queued work can
+use a verified free slot, cleanup may use the remaining tick budget.
+
 Build the current native recovery policy first with
 `cargo build --locked --release --manifest-path rust/Cargo.toml --bin outreach-creation-recovery`.
 The note-queue adapter requires this binary and has no Python policy fallback.

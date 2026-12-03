@@ -145,6 +145,7 @@ pub fn validate(config: &Value) -> Result<()> {
     if !config.is_object() {
         return Err(Error::new("Config must be an object"));
     }
+    validate_advance(config)?;
     if let Some(v) = config.get("followup_lane")
         && !v.is_boolean()
     {
@@ -172,6 +173,20 @@ pub fn validate(config: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+pub fn validate_advance(config: &Value) -> Result<Option<f64>> {
+    let Some(section) = config.get("advance") else {
+        return Ok(None);
+    };
+    if !section.is_object() {
+        return Err(Error::new("advance must be an object"));
+    }
+    let fraction = section
+        .get("retire_budget_fraction")
+        .map_or(Some(0.5), Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0. && *f <= 1.)
+        .ok_or_else(|| Error::new("Invalid advance.retire_budget_fraction"))?;
+    Ok(Some(fraction))
 }
 fn validate_groups(config: &Value) -> Result<()> {
     let pool = &config["sandbox_pool"];
@@ -392,4 +407,43 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod advance_config_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_advance_sections_before_a_tick() {
+        for raw in ["true", "false", "null", "[]", "\"enabled\""] {
+            let config = outreach_canon::parse_unique(&format!("{{\"advance\":{raw}}}")).unwrap();
+            assert_eq!(
+                validate(&config).unwrap_err().to_string(),
+                "advance must be an object"
+            );
+        }
+        for raw in ["true", "false", "null", "\"0.5\"", "0", "-0.1", "1.01"] {
+            let config = outreach_canon::parse_unique(&format!(
+                "{{\"advance\":{{\"retire_budget_fraction\":{raw}}}}}"
+            ))
+            .unwrap();
+            assert_eq!(
+                validate(&config).unwrap_err().to_string(),
+                "Invalid advance.retire_budget_fraction"
+            );
+        }
+        for (raw, expected) in [
+            ("{}", None),
+            ("{\"advance\":{}}", Some(0.5)),
+            ("{\"advance\":{\"retire_budget_fraction\":1}}", Some(1.)),
+            (
+                "{\"advance\":{\"retire_budget_fraction\":0.01}}",
+                Some(0.01),
+            ),
+        ] {
+            let config = outreach_canon::parse_unique(raw).unwrap();
+            validate(&config).unwrap();
+            assert_eq!(validate_advance(&config).unwrap(), expected);
+        }
+    }
 }

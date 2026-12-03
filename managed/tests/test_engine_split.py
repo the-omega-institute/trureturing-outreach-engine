@@ -16,6 +16,24 @@ from test_tasks import CMA, Releases, request
 
 
 class LocationTests(unittest.TestCase):
+    def test_advance_section_is_validated_at_config_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for section in (True, False, None, [], 'enabled'):
+                with self.subTest(section=section):
+                    (root/'config.json').write_text(json.dumps({'advance':section}))
+                    with self.assertRaisesRegex(ValueError,'advance must be an object'):
+                        location.load_config(root,production=True)
+            for fraction in (True, False, None, '0.5', 0, -0.1, 1.01, 10**400, float('inf'), float('nan')):
+                with self.subTest(fraction=fraction):
+                    (root/'config.json').write_text(json.dumps({'advance':{'retire_budget_fraction':fraction}}))
+                    with self.assertRaisesRegex(ValueError,'Invalid advance.retire_budget_fraction'):
+                        location.load_config(root,production=True)
+            for section in ({}, {'retire_budget_fraction':0.01}, {'retire_budget_fraction':1}):
+                config={'advance':section}
+                (root/'config.json').write_text(json.dumps(config))
+                self.assertEqual(location.load_config(root,production=True),config)
+
     def test_defaults_and_explicit_split(self):
         root, data, branch, engine = location.resolve({})
         self.assertEqual((root, branch, engine), (location.ENGINE_ROOT, 'main', data))

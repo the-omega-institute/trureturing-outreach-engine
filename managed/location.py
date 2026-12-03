@@ -2,6 +2,7 @@
 from . import recording
 
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -44,7 +45,19 @@ def load_config(root=DATA_ROOT, *, production=None):
     if not path.is_file():
         raise FileNotFoundError('Missing private data config: place config.json at OUTREACH_DATA_ROOT')
     with path.open(encoding='utf-8') as stream:
-        return json.load(stream)
+        config = json.load(stream)
+    validate_advance(config)
+    return config
+
+
+def validate_advance(config):
+    if 'advance' not in config:return None
+    section = config['advance']
+    if not isinstance(section, dict):raise ValueError('advance must be an object')
+    fraction = section.get('retire_budget_fraction', 0.5)
+    if type(fraction) not in {int, float} or not 0 < fraction <= 1 or not math.isfinite(fraction):
+        raise ValueError('Invalid advance.retire_budget_fraction')
+    return fraction
 
 
 def source_head(root=None):

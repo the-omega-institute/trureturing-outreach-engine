@@ -8,6 +8,8 @@ use crate::{
 use outreach_canon::{Result, Value, digest, parse_unique, sha256};
 
 pub const SCHEMA: &str = "outreach.note-chain.v1";
+mod scope;
+pub use scope::plan;
 
 pub fn validate_config(config: &Value) -> Result<()> {
     if let Some(section) = config.get("note_chain") {
@@ -101,7 +103,7 @@ fn json(raw: &[u8]) -> Result<Value> {
             .map_err(|_| outreach_canon::Error::new("Invalid reviewed UTF-8"))?,
     )
 }
-fn exact(row: &Value, secret: &[u8]) -> Result<()> {
+pub(super) fn exact(row: &Value, secret: &[u8]) -> Result<()> {
     let r = &row["data"]["result"];
     let review = &row["data"]["review"];
     require(
@@ -145,12 +147,10 @@ fn gate(
     gates::parent(&row["request"], rows, env)?;
     gates::owner(&row["request"], env)?;
     // Existing revision policy needs the table-shaped snapshot, including sent evidence.
-    if !owns(row) {
-        gates::note_revisions(row, rows, states, &Value::Null)?;
-    }
+    gates::note_revisions(row, rows, states, &Value::Null)?;
     Ok(())
 }
-fn legacy_source(child: &Value, row: &Value) -> bool {
+pub fn legacy_source(child: &Value, row: &Value) -> bool {
     let inputs = &child["request"]["inputs"];
     child["kind"] == "mathesis"
         && (inputs["pipeline"]["note_task_id"] == row["id"]
@@ -159,7 +159,7 @@ fn legacy_source(child: &Value, row: &Value) -> bool {
                 .any(|link| link["task_id"] == row["id"])
             || inputs["automation_parent"]["task_id"] == row["id"])
 }
-fn legacy_exact(child: &Value, row: &Value) -> bool {
+pub fn legacy_exact(child: &Value, row: &Value) -> bool {
     let inputs = &child["request"]["inputs"];
     let hash = &row["data"]["review"]["binding"]["result_hash"];
     (inputs["pipeline"]["note_task_id"] == row["id"]
@@ -205,6 +205,54 @@ fn advance(
 ) -> Result<Value> {
     let snapshot = &input["snapshot"];
     let config = &snapshot["config"];
+    let old = &row["data"]["note_chain"];
+    if truth(old) && !owns(row) {
+        let reason = "Claim hashes changed; current version belongs to the normal path; retain original intent";
+        let mut data = row["data"].clone();
+        if old["hold_reason"] == reason {
+            return response(input, vec![], Value::Null, Value::Null, reason);
+        }
+        data["note_chain"]["hold_reason"] = string(reason);
+        return response(
+            input,
+            vec![edit(row, data, s(&row["state"]))],
+            Value::Null,
+            Value::Null,
+            reason,
+        );
+    }
+    let children: Vec<_> = rows
+        .iter()
+        .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
+        .collect();
+    require(
+        children.iter().all(|r| {
+            legacy_exact(r, row)
+                && r["state"] == "queued"
+                && ingest::unstarted(r)
+                && !truth(&r["data"]["mathesis_delivery"])
+        }),
+        "Legacy executor retains its original handles",
+    )?;
+    // A late legacy derivation is retired before any further chain effect,
+    // including after delivery. Never discard uncertain provider handles.
+    if owns(row) && !children.is_empty() {
+        let edits = children
+            .iter()
+            .map(|child| {
+                let mut data = child["data"].clone();
+                data["note_chain_successor"] = row["id"].clone();
+                edit(child, data, "superseded")
+            })
+            .collect();
+        return response(
+            input,
+            edits,
+            Value::Null,
+            Value::Null,
+            "late legacy child superseded",
+        );
+    }
     let workflow = |_: &str| Ok(row["request"]["workflow_hash"].clone());
     let env = Environment {
         config: config.clone(),
@@ -240,13 +288,42 @@ fn advance(
         &Value::Null,
     ))?;
     require(excluded.is_none(), excluded.unwrap_or("Publication held"))?;
-    let old = &row["data"]["note_chain"];
-    require(
-        !truth(old) || owns(row),
-        "Claimed note version changed; retain original intent",
-    )?;
     if owns(row) && old["phase"] == "delivered" {
-        return response(input, vec![], Value::Null, Value::Null, "delivered");
+        let delivery = &row["data"]["mathesis_delivery"];
+        if delivery["public_link"]["phase"] == "queued" {
+            return response(input, vec![], Value::Null, Value::Null, "delivered");
+        }
+        if input["observation"]["public_link"]["phase"] == "queued" {
+            let mut data = row["data"].clone();
+            data["mathesis_delivery"]["public_link"] = input["observation"]["public_link"].clone();
+            return response(
+                input,
+                vec![edit(row, data, s(&row["state"]))],
+                Value::Null,
+                Value::Null,
+                "delivered",
+            );
+        }
+        let envelope = &delivery["envelope"];
+        stage(delivery::collection_receipt(
+            &delivery["receipt"],
+            &envelope["metadata"],
+        ))?;
+        gates::note_revisions(row, rows, &snapshot["ledger_tables"], &envelope["metadata"])?;
+        return response(
+            input,
+            vec![],
+            Value::Null,
+            crate::note_chain_persistence::authorize(
+                input,
+                "queue-public-link",
+                object([
+                    ("envelope", envelope.clone()),
+                    ("receipt", delivery["receipt"].clone()),
+                ]),
+            )?,
+            "",
+        );
     }
     if owns(row) && old["phase"] == "conflict" {
         return response(
@@ -257,19 +334,6 @@ fn advance(
             "version conflict held",
         );
     }
-    let children: Vec<_> = rows
-        .iter()
-        .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
-        .collect();
-    require(
-        children.iter().all(|r| {
-            legacy_exact(r, row)
-                && r["state"] == "queued"
-                && ingest::unstarted(r)
-                && !truth(&r["data"]["mathesis_delivery"])
-        }),
-        "Legacy executor retains its original handles",
-    )?;
     require(
         owns(row) || !truth(&row["data"]["mathesis_delivery"]),
         "Existing selection takes precedence",
@@ -356,9 +420,12 @@ fn advance(
         &manifest_value["metadata"]
     };
     let (metadata, _) = shortnote_package::reviewed_metadata(raw_metadata)?;
-    if !owns(row) {
-        gates::note_revisions(row, rows, &snapshot["ledger_tables"], &metadata)?;
-    }
+    // Include metadata-only problem IDs on every attempt, including replay.
+    let revision_metadata = object([(
+        "origin",
+        object([("problem_ids", metadata["problem_ids"].clone())]),
+    )]);
+    gates::note_revisions(row, rows, &snapshot["ledger_tables"], &revision_metadata)?;
 
     let pdf = &needed[1];
     let source = &needed[2];
@@ -427,10 +494,39 @@ fn advance(
             let d = &other["data"]["mathesis_delivery"];
             let envelope = d.get("collection_envelope").unwrap_or(&d["envelope"]);
             let m = &envelope["metadata"];
+            // Packaging may still be running before it has any envelope. A
+            // known earlier source for this stable note is a pending predecessor.
+            if other["kind"] == "mathesis"
+                && other["state"] != "superseded"
+                && d["phase"] != "delivered"
+                && !truth(m)
+            {
+                let prior_source = rows.iter().any(|parent| {
+                    parent["id"] != row["id"]
+                        && legacy_source(other, parent)
+                        && (parent["data"]["publication_loop"]["note_id"] == metadata["id"]
+                            || array(&snapshot["ledger_tables"]["pipeline_state"]["rows"])
+                                .iter()
+                                .any(|state| {
+                                    state["key"] == format!("note-coverage:{}", s(&parent["id"]))
+                                        && digest(&parent["data"]["result"])
+                                            .is_ok_and(|h| state["payload"]["result_hash"] == h)
+                                        && state["payload"]["note_id"] == metadata["id"]
+                                }))
+                });
+                require(
+                    !prior_source,
+                    "Pending legacy predecessor must finish first",
+                )?;
+            }
             if m["work_id"] != metadata["id"] {
                 continue;
             }
             if m["schema"] == "mathesis.manuscript-delivery.v1" {
+                require(
+                    d["phase"] == "delivered",
+                    "Pending legacy version must finish first",
+                )?;
                 require(
                     m["version"] != crate::py_str(&metadata["revision"]),
                     "Historical manuscript version already selected",
@@ -617,4 +713,47 @@ fn advance(
         Value::Null,
         "delivered",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn claim_hashes_control_legacy_execution_even_when_disabled() -> Result<()> {
+        let mut row = object([
+            ("id", string("synthetic-note")),
+            ("kind", string("shortnote")),
+            ("request", object([("workflow_hash", string("workflow"))])),
+            ("data", object([("result", object([]))])),
+        ]);
+        row["data"]["note_chain"] = object([
+            ("schema", string(SCHEMA)),
+            ("result_hash", string(digest(&row["data"]["result"])?)),
+            ("workflow_hash", string("workflow")),
+            ("phase", string("reserved")),
+        ]);
+        assert!(owns(&row));
+        let child = object([
+            ("kind", string("mathesis")),
+            (
+                "inputs",
+                object([(
+                    "note_sources",
+                    Value::Array(vec![object([
+                        ("task_id", row["id"].clone()),
+                        ("result_hash", string(digest(&row["data"]["result"])?)),
+                    ])]),
+                )]),
+            ),
+        ]);
+        let error =
+            crate::transitions::source_gate(&child, &Value::Null, &[row.clone()]).unwrap_err();
+        assert!(error.to_string().contains("Direct note chain owns"));
+        let mut changed = row.clone();
+        changed["data"]["result"]["report"] = string("new result");
+        assert!(!owns(&changed));
+        row["request"]["workflow_hash"] = string("new workflow");
+        assert!(!owns(&row));
+        Ok(())
+    }
 }

@@ -4,7 +4,7 @@ Design, 2026-12-03. One exact final-note PASS starts Mathesis delivery and condi
 
 **Current flow and latency.** The note uses the pinned template (`managed/research/workflow.json:26`). Draft→uplift, bounded value uplift, review-bounce and guard continuations currently create further tasks (`managed/automation.py:468`, `managed/automation.py:509`, `managed/automation.py:541`). Only a completed, eligible final PASS reaches downstream derivation (`managed/pipeline.py:357`).
 
-The Mathesis figures below are the supplied seven-day baseline, approximately 10 hours total (`.chain-goal-reference.md:22`), not measurements after #75. Other figures are planning estimates. One scheduled tick is 15 minutes; budget exhaustion, unavailable capacity and external holds can extend waits indefinitely (`managed/OPERATIONS.md:35`).
+The owner-supplied requirement gives a seven-day Mathesis baseline of approximately 10 hours total; these are not measurements after #75. Other figures are planning estimates. One scheduled tick is 15 minutes; budget exhaustion, unavailable capacity and external holds can extend waits indefinitely (`managed/OPERATIONS.md:35`).
 
 | Hop after final note PASS | Task, Agent, review or queue | Latency |
 |---|---|---|
@@ -45,6 +45,10 @@ Download reviewed artifacts by immutable descriptor; verify size and lowercase S
 Retain operator/producer/work identity and POST multipart PDF/ZIP to `/api/v1/pre-reviewed-deliveries` (`rust/crates/outreach-live/src/mathesis.rs:171`). Reserve producer/work/version plus immutable request digest before POST; replay identical requests, reject conflicts, persist receipts and verify downloaded public bytes (`rust/crates/outreach-core/src/mathesis_delivery.rs:711`). Revisions use the actual collected predecessor; pending versions finish first (`managed/pre_reviewed.py:380`). Zenodo proceeds independently; later DOI enrichment uses the existing interface.
 
 At cutover, atomically assign one executor per version: supersede only provably unstarted legacy packaging rows; active or uncertain rows retain their original handles and finish. Existing selections/receipts take precedence over direct claims. Never redeliver historical works.
+
+The direct-collection bridge plans once per tick in Rust and sends each continuation only its dependency rows, coverage records, reservation and policy projection. Before metadata is known, it retains possible predecessor handles and sent revisions conservatively. A restored process obtains its own forced-save acknowledgement before replaying the frozen POST, and every attempt rechecks sent-revision gates. Receipt and public-byte readback precede the existing immutable Mathesis reading-link queue operation. Completed rows and versions owned by a legacy executor do not produce repeated connector errors. Changed claim hashes release the current version to normal derivation while retaining the original intent and one durable explanation.
+
+Public paper metadata uses the same scientific projection as legacy packaging. The legacy collection contract also includes the complete signed PASS, including its reason; the direct path preserves that authenticated record identically. Scenario counts distinguish declared contract comparisons with independently rebuilt legacy-Python envelopes from complete stage parity and from stateful recovery sequences.
 
 **Gates retained.** Rust enforces these at claim and again before effects:
 

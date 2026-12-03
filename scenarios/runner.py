@@ -364,8 +364,9 @@ def main():
     assert sum(counts.values()) >= 40
     from mail_html import check as check_mail_html
     counts['mail-html'] = check_mail_html()
-    from note_chain_cases import run as run_note_chain
-    counts['note-chain'] = run_note_chain()
+    from note_chain_cases import run as run_note_chain, run_sequences
+    counts['note-chain-native-contracts'] = run_note_chain()
+    counts['note-chain-bridge-sequences'] = run_sequences()
     print(canonical({'passed': sum(counts.values()), 'stages': counts}))
 
 

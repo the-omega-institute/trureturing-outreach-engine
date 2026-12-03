@@ -240,6 +240,9 @@ def parent_gate(request, tasks):
         require(isinstance(link, dict) and set(link) == {'task_id', 'result_hash', 'purpose'},
                 'Invalid continuation parent')
         parent = tasks.get(link['task_id'])
+        from .note_chain import owns
+        require(request['kind'] != 'mathesis' or not owns(parent),
+                'Direct note chain owns this version; legacy packaging cannot execute')
         require(digest(parent['data'].get('result')) == link['result_hash'], 'Continuation source version changed')
         if link['purpose'] == note_revisions.PURPOSE:
             note_revisions.parent_gate(request, tasks, parent)

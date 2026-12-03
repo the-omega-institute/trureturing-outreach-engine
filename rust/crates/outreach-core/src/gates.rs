@@ -87,6 +87,10 @@ pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Resul
     )?;
     let p = get(rows, &link["note_task_id"])?;
     require(
+        request["kind"] != "mathesis" || !crate::note_chain::owns(p),
+        "Direct note chain owns this version; legacy packaging cannot execute",
+    )?;
+    require(
         p["kind"] == "shortnote"
             && ["approved", "handoff-ready", "verified"].contains(&s(&p["state"])),
         "The source note is not approved",
@@ -125,6 +129,10 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
             "Invalid continuation parent",
         )?;
         let p = get(rows, &link["task_id"])?;
+        require(
+            request["kind"] != "mathesis" || !crate::note_chain::owns(p),
+            "Direct note chain owns this version; legacy packaging cannot execute",
+        )?;
         require(
             link["result_hash"] == digest(&p["data"]["result"])?,
             "Continuation source version changed",
@@ -466,7 +474,7 @@ fn field_ids(values: &[&Value]) -> BTreeSet<String> {
     }
     out
 }
-fn problem_ids(row: &Value) -> BTreeSet<String> {
+pub(crate) fn problem_ids(row: &Value) -> BTreeSet<String> {
     let i = &row["request"]["inputs"];
     let d = &row["data"];
     let delivery = &d["mathesis_delivery"];
@@ -535,7 +543,7 @@ fn attachment_role(name: &str) -> Option<&'static str> {
         None
     }
 }
-fn base64(raw: &str) -> Vec<u8> {
+pub(crate) fn base64(raw: &str) -> Vec<u8> {
     let mut bits = 0u32;
     let mut count = 0;
     let mut out = Vec::new();

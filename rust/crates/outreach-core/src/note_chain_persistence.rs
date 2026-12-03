@@ -1,7 +1,7 @@
 //! Restore the existing sealed permit from the coordinator's forced-save
 //! acknowledgement. This port can acknowledge only the supplied closed snapshot;
 //! it cannot perform a save or any provider operation.
-use crate::{mathesis_delivery::*, object, s, string, validation::require};
+use crate::{mathesis_delivery::*, object, s, string};
 use outreach_canon::{Result, Value, digest};
 
 struct Acknowledgement {
@@ -38,12 +38,12 @@ impl DeliveryServices for Acknowledgement {
 /// No changes to the core's persistence seals or delivery ports are needed.
 pub(super) fn authorize(input: &Value, kind: &str, intent: Value) -> Result<Value> {
     let ack = &input["saved"];
-    require(
-        ack["snapshot_hash"] == digest(&input["snapshot"])?
-            && ack["generation"].as_u64().is_some()
-            && crate::validation::hex(&ack["sha256"], 64),
-        "Await forced saved-snapshot acknowledgement",
-    )?;
+    if !(ack["snapshot_hash"] == digest(&input["snapshot"])?
+        && ack["generation"].as_u64().is_some()
+        && crate::validation::hex(&ack["sha256"], 64))
+    {
+        return Ok(object([("kind", string("save")), ("payload", object([]))]));
+    }
     let services = Acknowledgement {
         receipt: SavedSnapshot {
             generation: ack["generation"].as_u64().unwrap_or(0),

@@ -21,13 +21,25 @@ SCHEMA = 'outreach.note-chain.v1'
 MAX_JSON = 224 * 1024 * 1024
 
 
-def native(request):
+def owns(row):
+    """Match Rust's exact result/workflow claim, including during disablement."""
+    claim = row['data'].get('note_chain', {})
+    return (row['kind'] == 'shortnote' and isinstance(claim, dict) and claim.get('schema') == SCHEMA
+            and claim.get('workflow_hash') == row['request'].get('workflow_hash')
+            and claim.get('result_hash') == digest(row['data'].get('result')))
+
+
+def call_native(request, *args):
     raw = canonical(request)
     require(len(raw.encode()) <= MAX_JSON, 'Note-chain input exceeds bound')
-    result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release/outreach-note-chain')],
+    result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release/outreach-note-chain'), *args],
                             input=raw, text=True, capture_output=True, timeout=30, check=True)
     require(len(result.stdout.encode()) <= 32 * 1024 * 1024, 'Note-chain response exceeds bound')
-    value = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def native(request):
+    value = call_native(request)
     require(isinstance(value, dict) and value.get('schema') == SCHEMA
             and value.get('snapshot_hash') == digest(request['snapshot'])
             and isinstance(value.get('edits'), list)
@@ -53,7 +65,7 @@ def native(request):
     effect = value['effect']
     if effect is not None:
         require(not value['edits'] and reservation is None and set(effect) == {'kind', 'payload'}
-                and effect['kind'] in {'download', 'validate-package', 'post', 'readback'},
+                and effect['kind'] in {'download', 'validate-package', 'post', 'readback', 'save', 'queue-public-link'},
                 'Invalid native effect')
         payload = effect['payload']
         row = rows[request['task_id']]
@@ -66,30 +78,68 @@ def native(request):
             frozen = row['data'].get('mathesis_delivery', {}).get('envelope')
             require(isinstance(frozen, dict) and payload == (frozen if effect['kind'] == 'post' else frozen['metadata']),
                     'Native effect differs from frozen intent')
-        if effect['kind'] == 'post':
+        if effect['kind'] == 'save':
+            require(payload == {}, 'Invalid native save')
+        if effect['kind'] == 'queue-public-link':
+            delivery = row['data']['mathesis_delivery']
+            require(payload == {'envelope': delivery['envelope'], 'receipt': delivery['receipt']},
+                    'Native link differs from frozen intent')
+        if effect['kind'] in {'post', 'queue-public-link'}:
             require(request.get('saved', {}).get('snapshot_hash') == value['snapshot_hash'],
                     'Native POST lacks saved snapshot acknowledgement')
     return value
 
 
-def snapshot(ledger, config, root):
+def snapshot(ledger, config, root, scope=None):
     from .policy import policy_text
     root = Path(root)
-    tables = {name: json.loads((root / 'tables' / (name + '.json')).read_bytes())
-              for name in ('decisions', 'results', 'contacts', 'threads', 'refusals')}
-    tables['author_policy'] = json.loads(policy_text('managed/submission/author-policy.json', data_root=root))
+    if scope is None:
+        tables = {name: json.loads((root / 'tables' / (name + '.json')).read_bytes())
+                  for name in ('decisions', 'results', 'contacts', 'refusals')}
+        tables['author_policy'] = json.loads(policy_text('managed/submission/author-policy.json', data_root=root))
+        rows = ledger.tasks.of_kinds('shortnote', 'mathesis', 'reply')
+    else:
+        require(table_hashes(root) == scope['table_hashes'], 'Note-chain policy tables changed; rescope next tick')
+        tables = scope['tables']
+        # Earlier notes in this same tick may just have selected a predecessor.
+        # Load those handles as well, retaining physical ledger creation order.
+        selected = set(scope['rows'])
+        selected.update(row['id'] for row in ledger.tasks.db.execute("""SELECT id FROM tasks
+            WHERE json_type(data, '$.mathesis_delivery')='object' AND
+            (? IS NULL OR json_extract(data, '$.mathesis_delivery.envelope.metadata.work_id')=?
+             OR json_extract(data, '$.mathesis_delivery.collection_envelope.metadata.work_id')=?)""",
+            (scope.get('work_id'), scope.get('work_id'), scope.get('work_id'))))
+        rows = sorted((ledger.tasks.get(task_id) for task_id in selected), key=lambda r: r['queue_order'])
     states = [{'key': key, 'payload': json.loads(payload)}
-              for key, payload in ledger.tasks.db.execute('SELECT key,payload FROM pipeline_state ORDER BY key')]
-    return {'config': config, 'rows': ledger.tasks.all(), 'tables': tables,
-            'ledger_tables': {'pipeline_state': {'rows': states}},
-            'reservations': {r['key']: r['payload'] for r in states if r['key'].startswith('mathesis-collection:')}}
+              for key, payload in ledger.tasks.db.execute("""SELECT key,payload FROM pipeline_state
+              WHERE key LIKE 'note-coverage:%' OR key LIKE 'mathesis-collection:%' ORDER BY key""")]
+    reservations = {r['key']: r['payload'] for r in states if r['key'].startswith('mathesis-collection:')}
+    if scope is not None:
+        target = next(r for r in rows if r['id'] == scope['id'])
+        metadata = target['data'].get('mathesis_delivery', {}).get('envelope', {}).get('metadata', {})
+        if metadata:
+            key = 'mathesis-collection:' + digest([metadata[k] for k in ('producer', 'work_id', 'version')])
+            reservations = {key: reservations[key]} if key in reservations else {}
+    return {'config': config, 'rows': rows, 'tables': tables,
+            'ledger_tables': {'pipeline_state': {'rows': [r for r in states if r['key'].startswith('note-coverage:')
+                and (scope is None or r['key'] in scope['state_keys'])]}},
+            'reservations': reservations}
 
 
-def apply(ledger, config, root, request, response):
+def table_hashes(root):
+    """Guard the projection's input files without retransmitting private tables."""
+    import hashlib
+    from .policy import policy_text
+    paths = [Path(root) / 'tables' / (name + '.json') for name in ('decisions', 'results', 'contacts', 'refusals')]
+    return [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths] + [
+        digest(policy_text('managed/submission/author-policy.json', data_root=root))]
+
+
+def apply(ledger, config, root, request, response, scope=None):
     """All returned edits share one snapshot/revision compare-and-swap."""
     require(response['snapshot_hash'] == digest(request['snapshot']), 'Mismatched native snapshot')
     with ledger.tasks.tx():
-        require(digest(snapshot(ledger, config, root)) == response['snapshot_hash'], 'Stale note-chain snapshot')
+        require(digest(snapshot(ledger, config, root, scope)) == response['snapshot_hash'], 'Stale note-chain snapshot')
         for change in response['edits']:
             current = ledger.tasks.get(change['id'])
             require(current['revision'] == change['revision'], 'Stale note-chain task revision')
@@ -104,10 +154,17 @@ def apply(ledger, config, root, request, response):
             'Missing forced snapshot acknowledgement')
 
 
-def execute(effect, ledger, resources, observation, folder, client):
+def execute(effect, ledger, resources, observation, folder, client, root=None, note_gh=None):
     """Execute precisely the requested I/O and return observations, never policy."""
     kind, payload = effect['kind'], effect['payload']
-    if kind == 'download':
+    if kind == 'save':
+        ledger.save(force=True)
+        require(ledger.saved_version == ledger.version() and isinstance(ledger.snapshot, dict),
+                'Missing forced snapshot acknowledgement')
+    elif kind == 'queue-public-link':
+        from .pre_reviewed import queue_public_link
+        observation['public_link'] = queue_public_link(payload['envelope'], payload['receipt'], root, note_gh)
+    elif kind == 'download':
         with tempfile.TemporaryDirectory(prefix='note-chain-download-', dir=folder) as temp:
             for descriptor in payload:
                 ledger.releases.run('release', 'download', descriptor['release_tag'], '--repo',
@@ -142,46 +199,59 @@ def execute(effect, ledger, resources, observation, folder, client):
         raise ValueError('Unknown native note-chain effect')
 
 
-def advance(ledger, config, root, folder, client=None, secret=None):
+def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None):
     switches = config.get('note_chain', {})
     if switches.get('enabled') is not True or switches.get('mathesis') is not True:
         return
     secret = secret or os.environ.get('OUTREACH_REVIEW_KEY', '')
-    rows = [r for r in ledger.tasks.all() if r['kind'] == 'shortnote']
-    for row in units(ledger, 'note-chain', rows, key=lambda r: r['id']):
-        resources, observation = {}, {}
+    # One native planning call per tick. Rust selects candidates and the gate
+    # dependency closure; each continuation sends only its selected rows/tables.
+    try:
+        hashes = table_hashes(root)
+        value = call_native({'snapshot': snapshot(ledger, config, root), 'secret': secret}, '--plan')
+        require(value.get('schema') == SCHEMA and isinstance(value.get('plans'), list), 'Invalid native note-chain plan')
+        scopes = value['plans']
+    except Exception as error:
+        ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
+        return
+    for scope in units(ledger, 'note-chain', scopes, key=lambda r: r['id']):
+        scope['table_hashes'] = hashes
+        resources, observation, acknowledged = {}, {}, False
         try:
             # Each bounded continuation returns to Rust after every observation
             # or saved edit. A crash needs only the durable ledger to resume.
-            for _ in range(12):
-                if not allowed(ledger, 'note-chain', row['id']):
+            for _ in range(16):
+                if not allowed(ledger, 'note-chain', scope['id']):
                     break
-                state = snapshot(ledger, config, root)
-                request = {'schema': SCHEMA, 'task_id': row['id'], 'snapshot': state,
+                state = snapshot(ledger, config, root, scope)
+                request = {'schema': SCHEMA, 'task_id': scope['id'], 'snapshot': state,
                            'resources': resources, 'observation': observation, 'secret': secret}
-                if ledger.saved_version == ledger.version() and isinstance(ledger.snapshot, dict):
+                if acknowledged and ledger.saved_version == ledger.version() and isinstance(ledger.snapshot, dict):
                     request['saved'] = {'snapshot_hash': digest(state), 'generation': ledger.generation,
                                         'sha256': ledger.snapshot['sha256']}
                 result = native(request)
                 if result['edits'] or result['reservation'] is not None:
                     require(result['effect'] is None, 'Native edits must precede effects')
-                    apply(ledger, config, root, request, result)
+                    apply(ledger, config, root, request, result, scope)
+                    acknowledged = True
                     continue
                 effect = result['effect']
                 if effect is None:
                     if result.get('reason') not in {'disabled', 'delivered', ''}:
-                        ledger.connector_errors.append({'connector': 'note-chain', 'task_id': row['id'],
+                        ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'],
                                                         'reason': result['reason']})
                     break
                 # Revalidate the snapshot immediately before executing the effect.
-                require(digest(snapshot(ledger, config, root)) == result['snapshot_hash'], 'Stale note-chain effect')
+                require(digest(snapshot(ledger, config, root, scope)) == result['snapshot_hash'], 'Stale note-chain effect')
                 if effect['kind'] in {'post', 'readback'} and client is None:
                     from .mathesis import Mathesis
                     client = recording.adapter('mathesis', Mathesis(os.environ.get('MATHESIS_ACCESS_TOKEN') or os.environ.get('CMA_ACCESS_TOKEN')))
                 if effect['kind'] in {'post', 'readback'}:
                     client.verify_owner()
                 try:
-                    execute(effect, ledger, resources, observation, folder, client)
+                    execute(effect, ledger, resources, observation, folder, client, root, note_gh)
+                    if effect['kind'] == 'save':
+                        acknowledged = True
                 except Exception as error:
                     from urllib.error import HTTPError
                     # HTTP status is an observation; Rust decides its consequence.
@@ -191,5 +261,18 @@ def advance(ledger, config, root, folder, client=None, secret=None):
                     raise
         except Exception as error:
             # Existing intent and receipt survive all transport/save failures.
-            ledger.connector_errors.append({'connector': 'note-chain', 'task_id': row['id'],
+            ledger.connector_errors.append({'connector': 'note-chain', 'task_id': scope['id'],
                                             'error': type(error).__name__})
+
+
+def build_if_enabled(config):
+    if config.get('note_chain', {}).get('enabled') is True and config['note_chain'].get('mathesis') is True:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--bin', 'outreach-note-chain'],
+                       cwd=ENGINE_ROOT / 'rust', check=True)
+
+
+if __name__ == '__main__':
+    import sys
+    from .location import DATA_ROOT, load_config
+    require(sys.argv[1:] == ['build-if-enabled'], 'Unknown note-chain command')
+    build_if_enabled(load_config(DATA_ROOT))

@@ -3913,8 +3913,6 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                 # deferred for hours. The second pass runs where delivery ran
                 # before: it sends what publication selected this tick and
                 # owns the legacy migration. Both share deliveries_per_tick.
-                from .note_chain import advance as advance_note_chain
-                advance_note_chain(ledger,config,ROOT,folder)
                 delivered=set()
                 with phase(ledger,'mathesis-delivery'):
                     deliver_mathesis(ledger,config,ROOT,folder,attempted=delivered)

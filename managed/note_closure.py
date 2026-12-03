@@ -122,6 +122,9 @@ def source_gate(request, tasks, result=None):
         sources.setdefault((pipeline['note_task_id'], pipeline.get('note_result_hash')), False)
     for (task_id, result_hash), explicit in sources.items():
         parent = tasks.get(task_id)
+        from .note_chain import owns
+        require(request['kind'] != 'mathesis' or not owns(parent),
+                'Direct note chain owns this version; legacy packaging cannot execute')
         published = parent['data'].get('result', {})
         require(eligible(parent) and parent['state'] in {'approved', 'handoff-ready', 'verified'}
                 and parent['data'].get('review', {}).get('verdict') == 'PASS'

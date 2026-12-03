@@ -1,5 +1,7 @@
-//! The same Python-first expectations run through the real bounded native CLI.
-use outreach_canon::{Value, canonical, parse};
+//! Independently declared contracts and live legacy-Python envelope expectations
+//! run through the real bounded native CLI. This is not full reducer parity.
+use outreach_canon::{Value, canonical, digest, parse};
+use outreach_core::{object, string};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -7,34 +9,21 @@ use std::{
 
 #[test]
 fn python_first_note_chain_scenarios() {
-    let cases =
-        parse(include_str!("../../../../scenarios/note-chain.json")).expect("synthetic cases");
-    for case in cases.as_array().expect("cases") {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-note-chain"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("native CLI");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(
-                canonical(&case["input"])
-                    .expect("canonical input")
-                    .as_bytes(),
-            )
-            .expect("write");
-        let output = child.wait_with_output().expect("output");
-        assert!(
-            output.status.success(),
-            "{}: {}",
-            case["id"],
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value = parse(std::str::from_utf8(&output.stdout).expect("UTF-8")).expect("response");
+    for case in python_cases() {
+        let value = invoke(&case["input"]);
         let expected = &case["expected"];
+        let row = case["input"]["snapshot"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["id"] == case["input"]["task_id"])
+            .expect("note");
+        assert_eq!(
+            Value::Bool(outreach_core::note_chain::owns(row)),
+            expected["owns"],
+            "{}",
+            case["id"]
+        );
         assert_eq!(value["schema"], "outreach.note-chain.v1");
         assert_eq!(
             value["effect"].get("kind").unwrap_or(&Value::Null),
@@ -70,11 +59,158 @@ fn python_first_note_chain_scenarios() {
                 case["id"]
             );
         }
-        if case["id"] == "predecessor-collected" {
-            assert_eq!(
-                value["edits"][0]["data"]["mathesis_delivery"]["envelope"]["metadata"]["previous_version"],
-                1
-            );
-        }
     }
+}
+
+fn python_cases() -> Vec<Value> {
+    let output = Command::new("python3.12")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../scenarios/note_chain_cases.py"
+        ))
+        .arg("--jsonl")
+        .output()
+        .expect("independent Python expectations");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::str::from_utf8(&output.stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|line| parse(line).expect("Python contract"))
+        .collect()
+}
+fn invoke(input: &Value) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-note-chain"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("native CLI");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(canonical(input).expect("canonical input").as_bytes())
+        .expect("write");
+    let output = child.wait_with_output().expect("output");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse(std::str::from_utf8(&output.stdout).expect("UTF-8")).expect("response")
+}
+fn apply(input: &mut Value, response: &Value) {
+    for edit in response["edits"].as_array().expect("edits") {
+        let row = input["snapshot"]["rows"]
+            .as_array_mut()
+            .expect("rows")
+            .iter_mut()
+            .find(|r| r["id"] == edit["id"])
+            .expect("existing row");
+        assert_eq!(row["revision"], edit["revision"]);
+        row["revision"] = (row["revision"].as_u64().expect("revision") + 1).into();
+        row["state"] = edit["state"].clone();
+        row["data"] = edit["data"].clone();
+    }
+    if let Some(key) = response["reservation"]["key"].as_str() {
+        input["snapshot"]["reservations"][key] = response["reservation"]["value"].clone();
+    }
+    input["saved"] = Value::Null;
+}
+fn acknowledge(input: &mut Value) {
+    input["saved"] = object([
+        (
+            "snapshot_hash",
+            string(digest(&input["snapshot"]).expect("snapshot hash")),
+        ),
+        ("generation", 3.into()),
+        ("sha256", string("1".repeat(64))),
+    ]);
+}
+#[test]
+fn lost_post_receipt_readback_and_reading_link_sequence() {
+    let cases = python_cases();
+    let base = cases
+        .iter()
+        .find(|c| c["id"] == "reserve-exact-passed-files")
+        .expect("base");
+    let mut input = base["input"].clone();
+    let envelope = &base["expected"]["envelope"];
+    let response = invoke(&input);
+    assert_eq!(response["reason"], "reserved");
+    apply(&mut input, &response);
+    assert_eq!(invoke(&input)["effect"]["kind"], "save");
+    acknowledge(&mut input);
+    assert_eq!(invoke(&input)["effect"]["payload"], *envelope);
+    // Accepted POST, lost response, fresh process with unsaved ledger edits.
+    input["saved"] = Value::Null;
+    input["resources"] = object([]);
+    input["observation"] = object([]);
+    input["snapshot"]["rows"]
+        .as_array_mut()
+        .expect("rows")
+        .push(object([
+            ("id", string("unrelated-unsaved")),
+            ("kind", string("daily")),
+            ("state", string("queued")),
+            ("data", object([])),
+            ("request", object([])),
+        ]));
+    assert_eq!(invoke(&input)["effect"]["kind"], "download");
+    input["resources"] = base["input"]["resources"].clone();
+    let validation = invoke(&input);
+    assert_eq!(validation["effect"]["kind"], "validate-package");
+    input["observation"]["validated_package"] =
+        string(digest(&validation["effect"]["payload"]).expect("package"));
+    assert_eq!(invoke(&input)["effect"]["kind"], "save");
+    acknowledge(&mut input);
+    let replay = invoke(&input);
+    assert_eq!(replay["effect"]["kind"], "post");
+    assert_eq!(replay["effect"]["payload"], *envelope);
+    let receipt_case = cases
+        .iter()
+        .find(|c| c["id"] == "record-original-receipt")
+        .expect("receipt");
+    input["observation"]["receipt"] = receipt_case["input"]["observation"]["receipt"].clone();
+    let receipt = invoke(&input);
+    assert_eq!(receipt["reason"], "receipt recorded");
+    apply(&mut input, &receipt);
+    assert_eq!(invoke(&input)["effect"]["kind"], "readback");
+    // Failed readback repeats that exact handle without another POST.
+    assert_eq!(invoke(&input)["effect"]["kind"], "readback");
+    let public = cases
+        .iter()
+        .find(|c| c["id"] == "public-byte-readback-completes")
+        .expect("public bytes");
+    input["observation"]["paper"] = public["input"]["observation"]["paper"].clone();
+    for kind in ["pdf", "source"] {
+        input["resources"][format!("public:{kind}")] =
+            public["input"]["resources"][format!("public:{kind}")].clone();
+    }
+    let delivered = invoke(&input);
+    assert_eq!(delivered["reason"], "delivered");
+    apply(&mut input, &delivered);
+    assert_eq!(invoke(&input)["effect"]["kind"], "save");
+    acknowledge(&mut input);
+    let link = invoke(&input);
+    assert_eq!(link["effect"]["kind"], "queue-public-link");
+    assert_eq!(link["effect"]["payload"]["envelope"], *envelope);
+    input["observation"]["public_link"] = object([
+        ("phase", string("queued")),
+        ("request", string("request-synthetic-link.json")),
+        ("revision", 1.into()),
+    ]);
+    let linked = invoke(&input);
+    apply(&mut input, &linked);
+    assert_eq!(
+        input["snapshot"]["rows"][0]["data"]["mathesis_delivery"]["public_link"]["phase"],
+        "queued"
+    );
+    let done = invoke(&input);
+    assert!(done["effect"].is_null());
+    assert!(done["edits"].as_array().expect("edits").is_empty());
 }

@@ -1,0 +1,266 @@
+//! Select once per coordinator tick, before per-note byte observations. Retain
+//! the dependency closure for gates, sent revisions, cutover and predecessors.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn links(row: &Value) -> BTreeSet<String> {
+    let i = &row["request"]["inputs"];
+    array(&i["note_sources"])
+        .iter()
+        .chain(array(&row["data"]["result"]["note_sources"]))
+        .map(|l| s(&l["task_id"]))
+        .chain([
+            s(&i["pipeline"]["note_task_id"]),
+            s(&i["automation_parent"]["task_id"]),
+        ])
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
+    let mut ids = gates::problem_ids(row);
+    ids.insert(s(&row["id"]).to_owned());
+    for state in array(&snapshot["ledger_tables"]["pipeline_state"]["rows"]) {
+        if state["key"] == format!("note-coverage:{}", s(&row["id"]))
+            && digest(&row["data"]["result"]).is_ok_and(|h| state["payload"]["result_hash"] == h)
+        {
+            ids.extend(
+                array(&state["payload"]["problem_ids"])
+                    .iter()
+                    .map(|v| s(v).to_owned()),
+            );
+            ids.insert(s(&state["payload"]["note_id"]).to_owned());
+        }
+    }
+    ids.extend(
+        array(&row["data"]["result"]["packet"]["problem_ids"])
+            .iter()
+            .map(|v| s(v).to_owned()),
+    );
+    ids.extend(
+        array(&row["data"]["packet_override"]["problem_ids"])
+            .iter()
+            .map(|v| s(v).to_owned()),
+    );
+    ids.remove("");
+    ids
+}
+fn fields(value: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter_map(|key| value.get(*key).map(|v| ((*key).to_owned(), v.clone())))
+            .collect(),
+    )
+}
+fn owner_contact(record: &Value) -> Value {
+    let mut value = fields(record, &["id", "name", "email", "owner_controlled"]);
+    for (key, keys) in [
+        (
+            "relationship",
+            &["aliases", "alias_of", "canonical_email"][..],
+        ),
+        ("salutation", &["verified", "emails"][..]),
+        ("hub", &["owner_controlled"][..]),
+    ] {
+        if record[key].is_object() {
+            value[key] = fields(&record[key], keys);
+        }
+    }
+    value
+}
+
+pub fn plan(snapshot: &Value, secret: &[u8]) -> Result<Value> {
+    let rows = array(&snapshot["rows"]);
+    let indexed: BTreeMap<_, _> = rows
+        .iter()
+        .map(|r| (s(&r["id"]), identities(r, snapshot)))
+        .collect();
+    let mut parents: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), links(r))).collect();
+    let mut files = BTreeMap::<&str, BTreeSet<String>>::new();
+    for note in rows.iter().filter(|r| r["kind"] == "shortnote") {
+        for artifact in array(&note["data"]["result"]["artifacts"]) {
+            files
+                .entry(s(&artifact["sha256"]))
+                .or_default()
+                .insert(s(&note["id"]).to_owned());
+        }
+    }
+    for reply in rows
+        .iter()
+        .filter(|r| r["kind"] == "reply" && r["state"] == "verified")
+    {
+        let refs = parents.get_mut(s(&reply["id"])).expect("indexed reply");
+        for artifact in array(&reply["request"]["inputs"]["selected_inputs"])
+            .iter()
+            .chain(array(&reply["data"]["thread_inputs"]["selected_inputs"]))
+        {
+            if let Some(id) = s(&artifact["release_tag"]).strip_prefix("outreach-task-") {
+                refs.insert(id.to_owned());
+            }
+            refs.extend(
+                files
+                    .get(s(&artifact["sha256"]))
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        let packet = if truth(&reply["data"]["packet_override"]) {
+            &reply["data"]["packet_override"]
+        } else {
+            &reply["data"]["result"]["packet"]
+        };
+        for artifact in array(&packet["attachments"]) {
+            let hash = sha256(&gates::base64(s(&artifact["content_b64"])));
+            refs.extend(files.get(hash.as_str()).into_iter().flatten().cloned());
+        }
+    }
+    let people = crate::registry::people(&snapshot["tables"])?;
+    let mut plans = vec![];
+    for row in rows.iter().filter(|r| r["kind"] == "shortnote") {
+        let old = &row["data"]["note_chain"];
+        let children: Vec<_> = rows
+            .iter()
+            .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
+            .collect();
+        let changed = truth(old) && !owns(row);
+        if changed {
+            if truth(&old["hold_reason"]) {
+                continue;
+            }
+        } else if (owns(row)
+            && old["phase"] == "delivered"
+            && row["data"]["mathesis_delivery"]["public_link"]["phase"] == "queued"
+            && children.is_empty())
+            || old["phase"] == "conflict"
+            || exact(row, secret).is_err()
+            || (!owns(row) && truth(&row["data"]["mathesis_delivery"]))
+            || children.iter().any(|r| {
+                !legacy_exact(r, row)
+                    || r["state"] != "queued"
+                    || !ingest::unstarted(r)
+                    || truth(&r["data"]["mathesis_delivery"])
+            })
+        {
+            continue;
+        }
+        let mut selected = BTreeSet::from([s(&row["id"]).to_owned()]);
+        let mut ids = indexed[s(&row["id"])].clone();
+        // Before downloading metadata, any saved delivery may be a predecessor.
+        // After selection, only this work's original handles are required.
+        let work = &row["data"]["mathesis_delivery"]["envelope"]["metadata"]["work_id"];
+        for other in rows {
+            let d = &other["data"]["mathesis_delivery"];
+            let m = &d.get("collection_envelope").unwrap_or(&d["envelope"])["metadata"];
+            if (truth(d) && (!truth(work) || m["work_id"] == *work))
+                || (!truth(work) && other["kind"] == "mathesis")
+            {
+                selected.insert(s(&other["id"]).to_owned());
+            }
+            // Metadata-only problem IDs are unknown until the first download.
+            // A claimed note already carries those IDs in its frozen envelope.
+            if other["kind"] == "reply"
+                && other["state"] == "verified"
+                && truth(&other["data"]["sent_receipt"])
+                && !truth(work)
+            {
+                selected.insert(s(&other["id"]).to_owned());
+            }
+        }
+        loop {
+            let before = (selected.len(), ids.len());
+            for other in rows {
+                let other_ids = &indexed[s(&other["id"])];
+                let parents = &parents[s(&other["id"])];
+                if selected.contains(s(&other["id"]))
+                    || !ids.is_disjoint(other_ids)
+                    || !selected.is_disjoint(parents)
+                {
+                    selected.insert(s(&other["id"]).to_owned());
+                    selected.extend(parents.iter().cloned());
+                    ids.extend(other_ids.iter().cloned());
+                }
+            }
+            if (selected.len(), ids.len()) == before {
+                break;
+            }
+        }
+        let mut tables = object([
+            (
+                "decisions",
+                fields(
+                    &snapshot["tables"]["decisions"],
+                    &[
+                        "short_note_publication",
+                        "holds",
+                        "owner_controlled_threads",
+                    ],
+                ),
+            ),
+            ("author_policy", snapshot["tables"]["author_policy"].clone()),
+        ]);
+        let owners: Vec<_> = array(&row["request"]["inputs"]["owner_ids"])
+            .iter()
+            .chain(std::iter::once(&row["request"]["owner"]))
+            .cloned()
+            .collect();
+        let people: Vec<_> = people
+            .iter()
+            .filter(|p| {
+                owners.contains(&p["id"])
+                    || array(&p["records"])
+                        .iter()
+                        .any(|r| owners.contains(&r["id"]))
+            })
+            .collect();
+        let contacts = people
+            .iter()
+            .flat_map(|p| array(&p["records"]).iter().map(owner_contact))
+            .collect();
+        let emails: BTreeSet<_> = people
+            .iter()
+            .flat_map(|p| array(&p["emails"]).iter().map(s))
+            .collect();
+        let refusals = array(&snapshot["tables"]["refusals"]["refusals"])
+            .iter()
+            .filter(|r| array(&r["emails"]).iter().any(|e| emails.contains(s(e))))
+            .map(|r| fields(r, &["emails"]))
+            .collect();
+        tables["contacts"] = object([("contacts", Value::Array(contacts))]);
+        tables["refusals"] = object([("refusals", Value::Array(refusals))]);
+        let results = array(&snapshot["tables"]["results"]["results"])
+            .iter()
+            .filter(|r| ids.contains(s(&r["id"])))
+            .cloned()
+            .collect();
+        tables["results"] = object([("results", Value::Array(results))]);
+        let state_keys = array(&snapshot["ledger_tables"]["pipeline_state"]["rows"])
+            .iter()
+            .filter(|r| {
+                s(&r["key"])
+                    .strip_prefix("note-coverage:")
+                    .is_some_and(|id| selected.contains(id))
+            })
+            .map(|r| r["key"].clone())
+            .collect();
+        plans.push(object([
+            ("id", row["id"].clone()),
+            ("work_id", work.clone()),
+            (
+                "rows",
+                Value::Array(
+                    rows.iter()
+                        .filter(|r| selected.contains(s(&r["id"])))
+                        .map(|r| r["id"].clone())
+                        .collect(),
+                ),
+            ),
+            ("state_keys", Value::Array(state_keys)),
+            ("tables", tables),
+        ]));
+    }
+    Ok(object([
+        ("schema", string(SCHEMA)),
+        ("plans", Value::Array(plans)),
+    ]))
+}

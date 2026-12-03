@@ -37,7 +37,11 @@ def main():
     counts['equal'] += observed['equal']
     subprocess.run(['cargo', 'test', '--locked', '--offline', '-p', 'outreach-cli', '--test', 'note_chain'],
                    cwd=ROOT / 'rust', check=True)
-    counts['equal'] += len(json.loads((ROOT / 'scenarios/note-chain.json').read_text()))
+    # The CLI test obtains declared dispositions and fresh legacy-Python
+    # envelope expectations without calling Rust for its oracle. It compares
+    # contract fields, so keep its count distinct from complete stage parity.
+    counts['note_chain_python_contracts_equal'] = len(json.loads((ROOT / 'scenarios/note-chain.json').read_text())['cases'])
+    counts['note_chain_reducer_sequences_passed'] = 1
     print(json.dumps(counts, sort_keys=True))
 
 

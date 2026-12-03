@@ -28,10 +28,15 @@ class NoteChainTests(unittest.TestCase):
                              ('threads', {'lines': []}), ('refusals', {'refusals': []})]:
             (self.root / 'tables' / (name_ + '.json')).write_text(json.dumps(value))
         self.ledger.connector_errors = []
-        return self.prepared(name, kind='shortnote', handoff=False, metadata=metadata, **kwargs)
+        self.gh.register_note(metadata or self.metadata)
+        (self.root / 'tables/publications.json').write_text(json.dumps(self.gh.catalog))
+        row = self.prepared(name, kind='shortnote', handoff=False, metadata=metadata, **kwargs)
+        from managed.publication import notes
+        notes.w.stage(self.root / name / 'prepared', self.gh)
+        return row
 
     def run_chain(self):
-        n.advance(self.ledger, self.config, self.root, self.folder, self.client, 'secret')
+        n.advance(self.ledger, self.config, self.root, self.folder, self.client, 'secret', self.gh)
 
     def claim(self, task='note-1'):
         return self.ledger.tasks.get(task)['data'].get('note_chain', {})
@@ -75,6 +80,7 @@ class NoteChainTests(unittest.TestCase):
         self.assertEqual(metadata['review']['record']['signed_pass'], row['data']['review'])
         self.assertEqual(metadata['review']['record']['prior_work_check']['verdict'], 'first-known')
         self.assertEqual(len(self.ledger.tasks.all()), 1)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['public_link']['phase'], 'queued')
         self.run_chain()
         self.assertEqual(self.client.posts, 1)
 
@@ -85,6 +91,14 @@ class NoteChainTests(unittest.TestCase):
         self.assertEqual(self.claim()['phase'], 'reserved', self.ledger.connector_errors)
         original = copy.deepcopy(self.ledger.tasks.get('note-1')['data']['mathesis_delivery']['envelope'])
         self.client.lose_response = False
+        # Restore a new process, then mutate the ledger before retrying. Neither
+        # the previous process's acknowledgement nor a final-save is available.
+        self.ledger.tasks.close()
+        self.folder = self.root / 'restored'; self.folder.mkdir()
+        self.ledger = control.Ledger(self.remote, self.folder)
+        self.ledger.connector_errors = []
+        self.ledger.tasks.add(f.request('unrelated-unsaved', kind='daily'))
+        self.assertIsNone(self.ledger.saved_version)
         self.client.fail_status = True
         self.run_chain()
         self.assertEqual(self.claim()['phase'], 'readback', self.ledger.connector_errors)
@@ -95,6 +109,11 @@ class NoteChainTests(unittest.TestCase):
         self.assertEqual(self.client.posts, 2)
         self.assertEqual(self.ledger.tasks.get('note-1')['data']['mathesis_delivery']['envelope'], original)
         self.assertEqual(len(self.client.versions), 1)
+        delivery = self.ledger.tasks.get('note-1')['data']['mathesis_delivery']
+        self.assertEqual(delivery['public_link']['phase'], 'queued')
+        link = json.loads(self.gh.releases['short-note-alpha'][delivery['public_link']['request']])
+        self.assertEqual(link['action'], 'link-mathesis')
+        self.assertEqual(link['receipt'], delivery['receipt'])
 
     def test_bad_public_bytes_retain_receipt_without_another_post(self):
         self.setup_chain(); self.client.corrupt = 'source'; self.run_chain()
@@ -118,10 +137,6 @@ class NoteChainTests(unittest.TestCase):
             self.run_chain()
         self.assertEqual(self.client.posts, 0)
         self.run_chain()
-        # The next invocation cannot acknowledge the unsaved reservation. It
-        # remains safe until the coordinator completes its normal final-save.
-        self.assertEqual(self.client.posts, 0)
-        self.ledger.save(force=True); self.run_chain()
         self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
 
     def test_switches_off_do_not_call_native_or_touch_ledger(self):
@@ -198,6 +213,7 @@ class NoteChainTests(unittest.TestCase):
         child = self.ledger.tasks.add(request)
         uncertain = self.ledger.tasks.update(child['id'], child['revision'], 'queued', {'create_key':'original-key'})
         self.run_chain(); self.assertFalse(self.claim()); self.assertEqual(self.client.posts,0)
+        self.assertEqual(self.ledger.connector_errors, [])
         child = self.ledger.tasks.update(uncertain['id'],uncertain['revision'],'queued',{})
         self.run_chain()
         self.assertEqual(self.claim()['phase'],'delivered', self.ledger.connector_errors)
@@ -258,6 +274,148 @@ class NoteChainTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError): location.load_config(self.root)
         for value in ({}, {'note_chain':{}}, {'note_chain':{'enabled':False,'mathesis':False,'firstcontact':False}}):
             path.write_text(json.dumps(value)); self.assertEqual(location.load_config(self.root),value)
+
+    def reserve(self, row):
+        request = self.request(row, validated=True)
+        response = n.native(request)
+        self.assertEqual(response['reason'], 'reserved', response)
+        n.apply(self.ledger, self.config, self.root, request, response)
+        return self.ledger.tasks.get(row['id'])
+
+    def test_late_legacy_child_is_superseded_before_replay_and_after_delivery(self):
+        row = self.reserve(self.setup_chain())
+        for name in ('after-claim', 'after-delivery'):
+            value = f.request(name, kind='mathesis')
+            value['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+            child = self.ledger.tasks.add(value)
+            from managed import note_closure
+            with self.assertRaisesRegex(GateError, 'Direct note chain owns'):
+                note_closure.source_gate(value, self.ledger.tasks)
+            self.run_chain()
+            self.assertEqual(self.ledger.tasks.get(child['id'])['state'], 'superseded')
+            self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+        self.assertEqual(self.client.posts, 1)
+
+    def test_sent_revision_after_claim_blocks_every_post_attempt(self):
+        row = self.reserve(self.setup_chain())
+        reply = self.ledger.tasks.add(f.request('sent-revision', kind='reply'))
+        packet = {'problem_ids': ['problem-alpha'], 'attachments': [
+            {'name': 'note.pdf', 'content_b64': base64.b64encode(b'%PDF-sent-new-result').decode()}]}
+        self.ledger.tasks.update(reply['id'], reply['revision'], 'verified', {
+            'packet_override': packet, 'sent_receipt': {'remote_id': 'synthetic-sent',
+            'evidence_ref': 'test:sent', 'content_hash': digest(packet), 'at': '2026-12-03T00:00:00Z'}})
+        self.run_chain(); self.run_chain()
+        self.assertEqual(self.client.posts, 0)
+        self.assertEqual(self.claim()['phase'], 'reserved')
+        self.assertTrue(any('sent revision' in e.get('reason', '').lower() or 'sent note revision' in e.get('reason', '').lower()
+                            for e in self.ledger.connector_errors),
+                        self.ledger.connector_errors)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['phase'], 'pending')
+
+    def test_changed_claim_has_one_durable_reason_and_releases_current_version(self):
+        row = self.reserve(self.setup_chain())
+        row = self.resign(row, lambda d: d['result'].update(report='Changed scientific result'))
+        self.assertFalse(n.owns(row))
+        self.run_chain()
+        held = self.ledger.tasks.get(row['id'])
+        self.assertIn('normal path', held['data']['note_chain']['hold_reason'])
+        self.ledger.connector_errors.clear()
+        self.run_chain()
+        self.assertEqual(self.ledger.tasks.get(row['id']), held)
+        self.assertEqual(self.ledger.connector_errors, [])
+        self.assertEqual(self.client.posts, 0)
+        child = f.request('current-normal-path', kind='mathesis')
+        child['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+        from managed import note_closure
+        note_closure.source_gate(child, self.ledger.tasks)
+
+    def test_multiple_rows_use_scoped_snapshots_and_skip_inert_rows_without_noise(self):
+        first = self.setup_chain()
+        second = self.setup_chain('note-beta', metadata={**self.metadata, 'id': 'beta', 'problem_ids': ['problem-beta']})
+        for index in range(30):
+            self.ledger.tasks.add(f.request('queued-' + str(index), kind='shortnote'))
+            self.ledger.tasks.add(f.request('mail-' + str(index), kind='reply'))
+        seen = []
+        native = n.native
+        def inspect(request):
+            seen.append([r['id'] for r in request['snapshot']['rows']])
+            self.assertNotIn('threads', request['snapshot']['tables'])
+            return native(request)
+        with patch.object(n, 'native', side_effect=inspect), patch.object(n, 'call_native', wraps=n.call_native) as calls:
+            self.run_chain()
+            self.assertEqual(sum(len(c.args) > 1 and c.args[1] == '--plan' for c in calls.call_args_list), 1)
+        self.assertTrue(all(len(ids) <= 2 for ids in seen), seen)
+        self.assertEqual(self.client.posts, 2)
+        self.assertEqual(self.claim(first['id'])['phase'], 'delivered')
+        self.assertEqual(self.claim(second['id'])['phase'], 'delivered')
+        self.assertEqual(self.ledger.connector_errors, [])
+        with patch.object(n, 'native', side_effect=AssertionError('inert row')):
+            self.run_chain()
+        self.assertEqual(self.ledger.connector_errors, [])
+
+    def test_same_tick_versions_wait_for_the_actual_predecessor(self):
+        self.setup_chain()
+        self.setup_chain('note-3', metadata={**self.metadata, 'revision': 3})
+        self.run_chain()
+        self.assertEqual(self.client.posts, 2, self.ledger.connector_errors)
+        self.assertEqual(self.client.versions['alpha', 3][0]['previous_version'], 1)
+
+    def test_cutover_waits_for_legacy_packaging_before_it_has_a_selection(self):
+        old = self.setup_chain()
+        self.ledger.tasks.update(old['id'], old['revision'], old['state'], {
+            **old['data'], 'publication_loop': {'note_id': 'alpha', 'problem_ids': ['problem-alpha']}})
+        value = f.request('legacy-previous-version', kind='mathesis')
+        value['inputs']['note_sources'] = [{'task_id': old['id'], 'result_hash': digest(old['data']['result'])}]
+        child = self.ledger.tasks.add(value)
+        self.ledger.tasks.update(child['id'], child['revision'], 'queued', {'create_key': 'original-uncertain-handle'})
+        self.setup_chain('note-3', metadata={**self.metadata, 'revision': 3})
+        self.run_chain()
+        self.assertFalse(self.claim('note-3'))
+        self.assertEqual(self.client.posts, 0)
+        self.assertIn('Pending legacy predecessor', self.ledger.connector_errors[-1]['reason'])
+
+    def test_link_queue_lost_response_retries_without_post_or_readback(self):
+        self.setup_chain()
+        upload = self.gh.upload
+        def lost(*args, **kwargs):
+            upload(*args, **kwargs)
+            raise TimeoutError('Synthetic lost queue response')
+        with patch.object(self.gh, 'upload', side_effect=lost):
+            self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered')
+        self.assertNotIn('public_link', self.ledger.tasks.get('note-1')['data']['mathesis_delivery'])
+        with patch.object(self.client, 'collected', side_effect=AssertionError('already read back')):
+            self.run_chain()
+        self.assertEqual(self.ledger.tasks.get('note-1')['data']['mathesis_delivery']['public_link']['phase'], 'queued')
+        self.assertEqual(self.client.posts, 1)
+
+    def test_disabled_build_does_not_invoke_cargo_enabled_failure_is_closed(self):
+        with patch.object(n.subprocess, 'run', side_effect=AssertionError('disabled build')):
+            n.build_if_enabled({})
+            n.build_if_enabled({'note_chain': {'enabled': False, 'mathesis': True}})
+            n.build_if_enabled({'note_chain': {'enabled': True, 'mathesis': False}})
+        self.setup_chain()
+        with patch.object(n, 'call_native', side_effect=FileNotFoundError('missing helper')):
+            self.run_chain()
+        self.assertFalse(self.claim())
+        self.assertEqual(self.client.posts, 0)
+        self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', 'error': 'FileNotFoundError'}])
+
+    def test_envelope_matches_legacy_scientific_projection_and_signed_record(self):
+        # Legacy sends the complete signed review, including its reason. Keep
+        # that authenticated record identical; arbitrary result/manifest fields
+        # must never become public paper metadata through this new path.
+        row = self.setup_chain()
+        row = self.resign(row, lambda d: d['result'].update(report='synthetic internal narrative'))
+        self.run_chain()
+        from managed import pre_reviewed
+        current = self.ledger.tasks.get(row['id'])
+        expected = pre_reviewed.select({**row, 'kind': 'mathesis'}, self.folder,
+            {**self.table['short_note_publication'], 'source_file': 'source-v1.zip', 'collection_previous_version': None},
+            'secret', metadata=self.metadata,
+            prior_work=current['data']['mathesis_delivery']['envelope']['metadata']['review']['record']['prior_work_check'])
+        self.assertEqual(current['data']['mathesis_delivery']['envelope'], expected)
+        self.assertNotIn('synthetic internal narrative', json.dumps(self.client.versions['alpha', 1][0]))
 
     def test_invalid_native_output_and_unknown_effect_fail_closed(self):
         self.setup_chain()

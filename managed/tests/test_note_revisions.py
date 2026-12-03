@@ -84,6 +84,21 @@ class NoteRevisionTests(unittest.TestCase):
     def merges(self):
         return [r for r in self.tasks.all() if r['request']['inputs'].get('sent_revision_result_id')]
 
+    def test_consolidated_revision_claim_excludes_legacy_derivation(self):
+        self.derive()
+        row = self.head(sent_revision_result_id=self.rid)
+        claim = {'schema': 'outreach.note-chain.v1', 'result_hash': digest(row['data']['result']),
+                 'workflow_hash': row['request']['workflow_hash'], 'phase': 'reserved'}
+        self.tasks.update(row['id'], row['revision'], row['state'], {**row['data'], 'note_chain': claim})
+        self.derive(); self.derive()
+        self.assertFalse(any(r['kind'] == 'mathesis' for r in self.tasks.all()))
+        row = self.tasks.get(row['id'])
+        changed = {**row['data'], 'note_chain': {**claim, 'workflow_hash': '0' * 64}}
+        self.tasks.update(row['id'], row['revision'], row['state'], changed)
+        self.derive()
+        child, = [r for r in self.tasks.all() if r['kind'] == 'mathesis']
+        self.assertEqual(child['request']['inputs']['note_sources'], [note_revisions.binding(row)])
+
     def test_holds_stale_mathesis_and_stages_reviewed_successor_on_reply_lane(self):
         self.derive()
         old = self.head(result=self.science, pipeline={

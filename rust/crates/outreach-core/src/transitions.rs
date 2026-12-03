@@ -194,6 +194,10 @@ pub fn source_gate(request: &Value, result: &Value, rows: &[Value]) -> Result<()
             .ok_or_else(|| Error::new("Unknown task"))?;
         let r = &parent["data"]["result"];
         require(
+            request["kind"] != "mathesis" || !crate::note_chain::owns(parent),
+            "Direct note chain owns this version; legacy packaging cannot execute",
+        )?;
+        require(
             eligible(parent)
                 && ["approved", "handoff-ready", "verified"].contains(&s(&parent["state"]))
                 && parent["data"]["review"]["verdict"] == "PASS"

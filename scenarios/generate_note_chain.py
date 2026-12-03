@@ -38,12 +38,17 @@ try:
  add('download-immutable-files',missing,expect('download'))
  validate=copy.deepcopy(baseline);validate['observation']={}
  add('validate-exact-package',validate,expect('validate-package'))
- add('no-save-no-post',reserved,expect(reason='Await forced saved-snapshot acknowledgement'))
+ add('no-save-no-post',reserved,expect('save'))
  saved=copy.deepcopy(reserved);saved['saved']=dict(snapshot_hash=digest(saved['snapshot']),generation=2,sha256='1'*64)
  stale=copy.deepcopy(saved);stale['saved']['snapshot_hash']='0'*64
- add('stale-save-acknowledgement',stale,expect(reason='Await forced saved-snapshot acknowledgement'))
+ add('stale-save-acknowledgement',stale,expect('save'))
  add('saved-original-post',saved,expect('post'))
- add('lost-post-replay-identical',saved,expect('post'))
+ replay=copy.deepcopy(saved)
+ unrelated=copy.deepcopy(row);unrelated.update(id='unrelated-unsaved',kind='daily',state='queued',data={});unrelated['request']['inputs']={}
+ replay['snapshot']['rows'].append(unrelated)
+ add('lost-post-unsaved-ledger-needs-own-save',replay,expect('save'))
+ replay['saved']['snapshot_hash']=digest(replay['snapshot']);replay['saved']['generation']=3
+ add('lost-post-replay-identical',replay,expect('post'))
  observed=copy.deepcopy(reserved);observed['observation']['receipt']=receipt
  add('record-original-receipt',observed,expect(edits=[row['state']],reason='receipt recorded'))
  readback=copy.deepcopy(reserved);data=readback['snapshot']['rows'][0]['data'];data['mathesis_delivery']['receipt']=receipt;data['note_chain']['phase']='readback'
@@ -52,6 +57,11 @@ try:
  observed=copy.deepcopy(readback);observed['observation']['paper']=paper
  for kind in ('pdf','source'):observed['resources']['public:'+kind]=baseline['resources'][digest(envelope[kind])]
  add('public-byte-readback-completes',observed,expect(edits=[row['state']],reason='delivered'))
+ delivered=copy.deepcopy(readback);delivered['snapshot']['rows'][0]['data']['note_chain']['phase']='delivered';delivered['snapshot']['rows'][0]['data']['mathesis_delivery']['phase']='delivered'
+ delivered['saved']=dict(snapshot_hash=digest(delivered['snapshot']),generation=4,sha256='1'*64)
+ add('delivered-queues-public-reading-link',delivered,expect('queue-public-link'))
+ linked=copy.deepcopy(delivered);linked['observation']['public_link']={'phase':'queued','request':'request-synthetic-link.json','revision':1}
+ add('reading-link-receipt-recorded',linked,expect(edits=[row['state']],reason='delivered'))
  bad=copy.deepcopy(observed);bad['resources']['public:source']=base64.b64encode(b'changed').decode()
  add('public-byte-conflict-held',bad,expect(reason='Public bytes differ from exact PASS'))
  conflict=copy.deepcopy(reserved);conflict['observation']['post_http_status']=409
@@ -122,6 +132,20 @@ try:
   child['request'].update(id=child['id'],kind='mathesis',inputs={'note_sources':[{'task_id':'note-1','result_hash':digest(row['data']['result'])}]})
   req['snapshot']['rows'].append(child)
   add('legacy-'+('uncertain' if started else 'unstarted'),req,expect(reason='Legacy executor retains its original handles') if started else expect(edits=[row['state'],'superseded'],reason='reserved'))
+ late=copy.deepcopy(saved);late['snapshot']['rows'].append(copy.deepcopy(cases[-1]['input']['snapshot']['rows'][-1]))
+ late['snapshot']['rows'][-1]['data']={}
+ add('late-child-after-claim',late,expect(edits=['superseded'],reason='late legacy child superseded'))
+ merged=copy.deepcopy(saved);merged['snapshot']['rows'][0]['request']['inputs']['sent_revision_result_id']='problem-alpha'
+ merged['saved']['snapshot_hash']=digest(merged['snapshot'])
+ add('claimed-consolidated-revision-replays-directly',merged,expect('post'))
+ stale_version=copy.deepcopy(saved)
+ reply=copy.deepcopy(row);reply.update(id='sent-after-claim',kind='reply',state='verified')
+ packet={'problem_ids':['problem-alpha'],'attachments':[{'name':'note.pdf','content_b64':base64.b64encode(b'%PDF-new-sent-revision').decode()}]}
+ reply['request']['inputs']={};reply['data']={'packet_override':packet,'sent_receipt':{'remote_id':'synthetic-sent','evidence_ref':'test:sent','content_hash':digest(packet),'at':'2026-12-03T00:00:00Z'}}
+ stale_version['snapshot']['rows'].append(reply)
+ add('revision-sent-after-claim',stale_version,expect(reason='Sent note revision for problem-alpha requires a handoff-ready merged short note'))
+ changed_claim=copy.deepcopy(saved);changed_claim['snapshot']['rows'][0]['request']['workflow_hash']='0'*64
+ add('changed-claim-releases-current-workflow',changed_claim,expect(edits=[row['state']],reason='Claim hashes changed; current version belongs to the normal path; retain original intent'))
  # Conflicting reservation cannot acquire a second executor.
  req=copy.deepcopy(baseline);req['snapshot']['reservations'][key]={'request_hash':'0'*64,'task_id':'other'}
  add('version-reservation-conflict',req,expect(reason='Collection version has a conflicting reservation'))
@@ -133,17 +157,53 @@ try:
  newpdf=next(a for a in newrow['data']['result']['artifacts'] if a['role']=='note-pdf')
  newsource=next(a for a in newrow['data']['result']['artifacts'] if a['role']=='source-archive')
  newreq['observation']['validated_package']=digest(dict(metadata=newmeta,pdf=newpdf,source=newsource))
- for delivered in (False,True):
+ for is_delivered in (False,True):
   req=copy.deepcopy(newreq)
-  old=copy.deepcopy(row);old.update(id='old-collection',kind='mathesis',state='verified',data={'mathesis_delivery':dict(phase='delivered' if delivered else 'pending',envelope=envelope,receipt=receipt)})
+  old=copy.deepcopy(row);old.update(id='old-collection',kind='mathesis',state='verified',data={'mathesis_delivery':dict(phase='delivered' if is_delivered else 'pending',envelope=envelope,receipt=receipt)})
   old['request']['inputs']={};req['snapshot']['rows'].append(old)
-  add('predecessor-'+('collected' if delivered else 'pending'),req,expect(edits=[newrow['state']],reason='reserved') if delivered else expect(reason='Pending collected version must finish first'))
+  add('predecessor-'+('collected' if is_delivered else 'pending'),req,expect(edits=[newrow['state']],reason='reserved') if is_delivered else expect(reason='Pending collected version must finish first'))
  req=copy.deepcopy(baseline);old=copy.deepcopy(row);old.update(id='historical',kind='mathesis',data={'mathesis_delivery':dict(phase='delivered',envelope=envelope,receipt=receipt)});old['request']['inputs']={};req['snapshot']['rows'].append(old)
  add('historical-no-redelivery',req,expect(reason='Collection version already selected; never redeliver'))
+ req=copy.deepcopy(newreq);old=copy.deepcopy(row);old.update(id='pending-legacy-manuscript',kind='mathesis',data={'mathesis_delivery':{'phase':'pending','envelope':{'metadata':{'schema':'mathesis.manuscript-delivery.v1','work_id':'alpha','version':'1'}}}});old['request']['inputs']={};req['snapshot']['rows'].append(old)
+ add('cutover-pending-legacy-predecessor',req,expect(reason='Pending legacy version must finish first'))
+ req=copy.deepcopy(newreq);parent=copy.deepcopy(row);parent['data']['publication_loop']={'note_id':'alpha'}
+ child=copy.deepcopy(row);child.update(id='previous-packaging',kind='mathesis',state='queued',data={'create_key':'original-uncertain'})
+ child['request']['inputs']={'note_sources':[{'task_id':row['id'],'result_hash':digest(row['data']['result'])}]}
+ req['snapshot']['rows'].extend([parent,child])
+ add('cutover-pending-packaging-before-selection',req,expect(reason='Pending legacy predecessor must finish first'))
  # Full exact envelope assertions come from the existing Python collection builder.
  for case in cases:
-  if case['expected'].get('effect')=='post':case['expected']['envelope']=envelope
-  if case['id']=='reserve-exact-passed-files':case['expected']['envelope']=envelope
- (ROOT / 'scenarios/note-chain.json').write_text(json.dumps(cases,ensure_ascii=True,indent=2)+'\n')
+  if case['expected'].get('effect')=='post':case['expected']['envelope']='python-selection'
+  if case['id']=='reserve-exact-passed-files':case['expected']['envelope']='python-selection'
+ # Sparse paths preserve explicit deletion and list append semantics. The
+ # common exact-PASS snapshot and bytes are committed once, not in every case.
+ def delta(before,after,path=()):
+  if type(before) is type(after) and isinstance(before,dict):
+   return ([{'path':[*path,k],'remove':True} for k in sorted(before.keys()-after.keys())]
+           + [op for k in after for op in (delta(before[k],after[k],(*path,k)) if k in before else [{'path':[*path,k],'value':after[k]}])])
+  if isinstance(before,list) and isinstance(after,list):
+   return ([op for i in range(min(len(before),len(after))) for op in delta(before[i],after[i],(*path,i))]
+           + [{'path':[*path,i],'remove':True} for i in range(len(before)-1,len(after)-1,-1)]
+           + [{'path':[*path,i],'value':after[i]} for i in range(len(before),len(after))])
+  return [] if before==after else [{'path':list(path),'value':after}]
+ variants={'reserved':reserved,'saved':saved,'readback':readback,'delivered':delivered}
+ compact={'schema':'outreach.note-chain-scenarios.v2','base':baseline,'variants':{},'cases':[],
+          'bridge_sequences':['test_lost_post_and_readback_replay_original_selection',
+              'test_sent_revision_after_claim_blocks_every_post_attempt',
+              'test_multiple_rows_use_scoped_snapshots_and_skip_inert_rows_without_noise',
+              'test_same_tick_versions_wait_for_the_actual_predecessor',
+              'test_late_legacy_child_is_superseded_before_replay_and_after_delivery',
+              'test_link_queue_lost_response_retries_without_post_or_readback'],
+          'reducer_sequences':['lost-post-receipt-readback-reading-link']}
+ available={'base':baseline}
+ def smallest(value):
+  choices=[(key,delta(base,value)) for key,base in available.items()]
+  return min(choices,key=lambda item:len(json.dumps(item[1])))
+ for name,value in variants.items():
+  base,changes=smallest(value);compact['variants'][name]=dict(base=base,patch=changes);available[name]=value
+ for case in cases:
+  base,changes=smallest(case['input'])
+  compact['cases'].append(dict(id=case['id'],base=base,patch=changes,expected=case['expected']))
+ (ROOT / 'scenarios/note-chain.json').write_text(json.dumps(compact,ensure_ascii=True,indent=2)+'\n')
  print(len(cases))
 finally:x.doCleanups()

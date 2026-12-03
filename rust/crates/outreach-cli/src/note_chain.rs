@@ -10,6 +10,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("note-chain input exceeds bound".into());
     }
     let mut input = CanonValue::parse(&raw)?.into_value();
+    if std::env::args().nth(1).as_deref() == Some("--plan") {
+        let response = outreach_core::note_chain::plan(
+            &input["snapshot"],
+            input["secret"].as_str().ok_or("Missing key")?.as_bytes(),
+        )?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     let mut resources = BTreeMap::new();
     if let Some(values) = input["resources"].as_object() {
         for (key, value) in values {

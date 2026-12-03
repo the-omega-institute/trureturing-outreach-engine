@@ -77,6 +77,9 @@ jobs:
       - name: Build native creation-recovery admission
         working-directory: rust
         run: cargo build --locked --release --bin outreach-creation-recovery
+      - name: Build direct-note helper when enabled
+        continue-on-error: true
+        run: python3 -m managed.note_chain build-if-enabled
       - name: ${{ (inputs.action || 'tick') == 'tick' && 'Run coordinator tick' || 'Run coordinator diagnostic' }}
         env:
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}

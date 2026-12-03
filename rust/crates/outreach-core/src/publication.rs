@@ -116,7 +116,7 @@ fn lineage(row: &Value, rows: &[Value]) -> StageResult<Vec<Value>> {
             .ok_or_else(|| value_error("Unknown task"))?;
     }
 }
-fn identities(row: &Value, note: &Value) -> BTreeSet<String> {
+pub(crate) fn identities(row: &Value, note: &Value) -> BTreeSet<String> {
     let i = &row["request"]["inputs"];
     let d = &row["data"]["publication_loop"];
     [
@@ -724,7 +724,11 @@ pub fn advance(
             && !["failed", "superseded"].contains(&s(&r["state"]))
             && let Ok(parents) = lineage(r, &all)
         {
-            for p in parents.iter().skip(1).filter(|p| p["kind"] == "shortnote") {
+            for p in parents
+                .iter()
+                .skip(1)
+                .filter(|p| p["kind"] == "shortnote" && !crate::note_chain::owns(p))
+            {
                 sources.insert(s(&p["id"]).to_owned());
             }
         }

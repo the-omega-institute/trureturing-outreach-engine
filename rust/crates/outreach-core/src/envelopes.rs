@@ -332,7 +332,7 @@ pub fn mathesis_reviewed(row: &Value) -> Result<()> {
     let result = &row["data"]["result"];
     let review = &row["data"]["review"];
     require(
-        row["kind"] == "mathesis"
+        (row["kind"] == "mathesis" || crate::note_chain::owns(row))
             && result["outcome"] == "completed"
             && review["verdict"] == "PASS"
             && review["binding"]["result_hash"] == digest(result)?

@@ -51,6 +51,24 @@ class PipelineTests(unittest.TestCase):
     def tick(self):
         reconcile(self.ledger,self.config,self.root,now=self.time,revision='b'*40)
 
+    def test_claimed_note_never_derives_a_legacy_mathesis_child_after_disabling(self):
+        row = self.review_note(self.new_note())
+        claim = {'schema': 'outreach.note-chain.v1', 'result_hash': digest(row['data']['result']),
+                 'workflow_hash': row['request']['workflow_hash'], 'phase': 'reserved'}
+        self.ledger.tasks.update(row['id'], row['revision'], row['state'], {**row['data'], 'note_chain': claim})
+        self.config['note_chain'] = {'enabled': False, 'mathesis': False, 'firstcontact': False}
+        self.tick(); self.tick()
+        self.assertFalse(any(r['kind'] == 'mathesis' for r in self.ledger.tasks.all()))
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['note_chain'], claim)
+
+    def test_changed_result_or_workflow_does_not_block_normal_derivation(self):
+        row = self.review_note(self.new_note())
+        claim = {'schema': 'outreach.note-chain.v1', 'result_hash': '0' * 64,
+                 'workflow_hash': row['request']['workflow_hash'], 'phase': 'reserved'}
+        self.ledger.tasks.update(row['id'], row['revision'], row['state'], {**row['data'], 'note_chain': claim})
+        self.tick()
+        self.assertEqual(sum(r['kind'] == 'mathesis' for r in self.ledger.tasks.all()), 1)
+
     def test_automatic_history_is_bounded_and_new_sources_go_first(self):
         self.catalog['results'].append(self.result('historical-two'))
         self.write_tables(); self.tick()

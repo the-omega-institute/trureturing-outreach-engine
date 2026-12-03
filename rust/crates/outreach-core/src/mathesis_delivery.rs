@@ -716,28 +716,7 @@ fn collection(
             metadata["version"].clone()
         ]))?
     );
-    let binding = digest(&object([
-        ("metadata", metadata.clone()),
-        (
-            "files",
-            object([
-                (
-                    "pdf",
-                    object([
-                        ("name", envelope["pdf"]["name"].clone()),
-                        ("sha256", envelope["pdf"]["sha256"].clone()),
-                    ]),
-                ),
-                (
-                    "source",
-                    object([
-                        ("name", envelope["source"]["name"].clone()),
-                        ("sha256", envelope["source"]["sha256"].clone()),
-                    ]),
-                ),
-            ]),
-        ),
-    ]))?;
+    let binding = collection_request_hash(envelope)?;
     let reserved = replay.state(&coordinate);
     check(
         !truth(&reserved) || reserved["request_hash"] == binding,
@@ -824,6 +803,33 @@ fn collection(
     port.save(&replay.tables)
 }
 
+/// Stable identity shared by legacy and direct collection reservations.
+pub fn collection_request_hash(envelope: &Value) -> Result<String> {
+    let metadata = &envelope["metadata"];
+    digest(&object([
+        ("metadata", metadata.clone()),
+        (
+            "files",
+            object([
+                (
+                    "pdf",
+                    object([
+                        ("name", envelope["pdf"]["name"].clone()),
+                        ("sha256", envelope["pdf"]["sha256"].clone()),
+                    ]),
+                ),
+                (
+                    "source",
+                    object([
+                        ("name", envelope["source"]["name"].clone()),
+                        ("sha256", envelope["source"]["sha256"].clone()),
+                    ]),
+                ),
+            ]),
+        ),
+    ]))
+}
+
 pub fn collection_receipt(receipt: &Value, metadata: &Value) -> StageResult<Value> {
     check(
         receipt["schema"] == "mathesis.pre-reviewed-receipt.v1"
@@ -847,6 +853,19 @@ fn person_name(name: &str) -> String {
 }
 pub fn readback(client: &mut impl MathesisClient, metadata: &Value) -> StageResult<Value> {
     let paper = client.collected(s(&metadata["work_id"]), &metadata["version"])?;
+    validate_collected_metadata(&paper, metadata)?;
+    for kind in ["pdf", "source"] {
+        validate_collected_url(&paper, metadata, kind)?;
+        check(
+            sha256(&client.collected_file(s(&metadata["work_id"]), &metadata["version"], kind)?)
+                == metadata["review"][format!("{kind}_sha256")],
+            "Collected file hash differs from the exact PASS",
+        )?;
+    }
+    Ok(paper)
+}
+/// Validate the public bibliographic observation before accepting file readbacks.
+fn validate_collected_metadata(paper: &Value, metadata: &Value) -> StageResult<()> {
     check(
         paper["id"] == metadata["work_id"]
             && paper["revision"] == string(crate::py_str(&metadata["version"]))
@@ -882,24 +901,28 @@ pub fn readback(client: &mut impl MathesisClient, metadata: &Value) -> StageResu
                 .all(|(k, v)| python_eq(&paper[k], v)),
         "Collected bibliographic metadata differs from the selected version",
     )?;
-    for kind in ["pdf", "source"] {
-        let url = format!(
-            "/api/v1/collected-papers/{}/files/{kind}?version={}",
-            s(&metadata["work_id"]),
-            crate::py_str(&metadata["version"])
-        );
-        check(
-            paper[kind]["url"] == url,
-            "Collected file must pin the exact version",
-        )?;
-        check(
-            sha256(&client.collected_file(s(&metadata["work_id"]), &metadata["version"], kind)?)
-                == metadata["review"][format!("{kind}_sha256")],
-            "Collected file hash differs from the exact PASS",
-        )?;
-    }
-    Ok(paper)
+    Ok(())
 }
+fn validate_collected_url(paper: &Value, metadata: &Value, kind: &str) -> StageResult<()> {
+    let url = format!(
+        "/api/v1/collected-papers/{}/files/{kind}?version={}",
+        s(&metadata["work_id"]),
+        crate::py_str(&metadata["version"])
+    );
+    check(
+        paper[kind]["url"] == url,
+        "Collected file must pin the exact version",
+    )
+}
+/// Validate a supplied public observation using the same checks as the live port.
+pub fn validate_collected_paper(paper: &Value, metadata: &Value) -> StageResult<()> {
+    validate_collected_metadata(paper, metadata)?;
+    for kind in ["pdf", "source"] {
+        validate_collected_url(paper, metadata, kind)?;
+    }
+    Ok(())
+}
+
 fn publication_gate(replay: &Replay<'_>, row: &Value, metadata: &Value) -> StageResult<()> {
     use std::collections::BTreeSet;
     let table = &replay.environment.tables["decisions"];

@@ -177,6 +177,12 @@ class TickBudgetTests(unittest.TestCase):
                     self.assertEqual(row['state'],'held')
                     self.assertEqual(row['data']['reason'],'Policy changed')
 
+    def test_note_chain_runs_once_before_pipeline_derivation(self):
+        self.seed([])
+        with patch('managed.note_chain.advance') as chain:
+            self.run_tick(600)
+        self.assertEqual(chain.call_count, 1)
+
     def test_sent_events_keeps_one_page_when_advance_and_delivery_use_their_slices(self):
         self.seed([])
         box=Mock(settings={'reconciled':True,'live_since':'2026-11-01T00:00:00Z'})

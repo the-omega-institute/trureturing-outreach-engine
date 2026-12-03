@@ -47,7 +47,19 @@ def load_config(root=DATA_ROOT, *, production=None):
     with path.open(encoding='utf-8') as stream:
         config = json.load(stream)
     validate_advance(config)
+    validate_note_chain(config)
     return config
+
+
+def validate_note_chain(config):
+    if 'note_chain' not in config:
+        return
+    section = config['note_chain']
+    if not isinstance(section, dict):
+        raise ValueError('note_chain must be an object')
+    for key in ('enabled', 'mathesis', 'firstcontact'):
+        if key in section and type(section[key]) is not bool:
+            raise ValueError(f'note_chain.{key} must be a boolean')
 
 
 def validate_advance(config):

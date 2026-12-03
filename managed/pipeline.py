@@ -17,7 +17,7 @@ from .queue import canonical, digest, require
 from .registry import activity, email, people, preflight
 from .author_contacts import INSTRUCTIONS as AUTHOR_CONTACT_INSTRUCTIONS
 from .tasks import unstarted
-from . import note_closure, note_revisions
+from . import note_chain, note_closure, note_revisions
 
 ZONE = ZoneInfo('Asia/Singapore')
 
@@ -210,6 +210,8 @@ def source_gate(task, tasks, root):
     require(all(isinstance(link.get(k),str) and link[k] for k in ['note_task_id','note_result_hash']), 'Missing reviewed note parent')
     require(task['kind']=={2:'firstcontact',4:'mathesis'}[link['scenario']], 'Wrong downstream task kind')
     parent = tasks.get(link['note_task_id'])
+    require(task['kind'] != 'mathesis' or not note_chain.owns(parent),
+            'Direct note chain owns this version; legacy packaging cannot execute')
     require(parent['kind']=='shortnote' and parent['state'] in {'approved','handoff-ready','verified'},
             'The source note is not approved')
     require(note_closure.eligible(parent), 'The source note needs a non-trivial final round')
@@ -309,6 +311,8 @@ def reconcile(ledger, config, root, now=None, revision=None):
                   if revisions.is_merge(r) and r['state'] in note_revisions.READY_STATES
                   and reviewed(r) and not revisions.reason(r)}
         for note in units(ledger, 'pipeline-merged-notes', merged.values()):
+            if note_chain.owns(note):
+                continue
             inputs = note['request']['inputs']
             rid = inputs['sent_revision_result_id']
             if rid not in resolved:
@@ -374,7 +378,8 @@ def reconcile(ledger, config, root, now=None, revision=None):
             continue
         science = {'result':note['request']['inputs']['result'], 'note':note['data']['result']}
         downstream = {**link,'scenario':4}
-        if config['kinds'].get('mathesis') and not revisions.reason(note):
+        if (config['kinds'].get('mathesis') and not note_chain.owns(note)
+                and not revisions.reason(note)):
             enqueue(request('mathesis',downstream,note['owner'],{
                 **science, 'pipeline':downstream,
                 'owner_ids':note['request']['inputs'].get('owner_ids',[]),

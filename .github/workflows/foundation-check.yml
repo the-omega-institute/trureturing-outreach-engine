@@ -25,7 +25,7 @@ jobs:
           components: rustfmt, clippy
       - name: Build native creation-recovery admission
         working-directory: rust
-        run: cargo build --locked --release --bin outreach-creation-recovery
+        run: cargo build --locked --release --bin outreach-creation-recovery --bin outreach-note-chain
       - name: Run tests
         run: python3 -m managed.hosted foundation
       - name: Validate platform queues and the registered writer graph in Rust

@@ -536,7 +536,8 @@ def advance(ledger, config, root, folder, gh=None, secret=None):
                 parents = lineage(child, ledger.tasks)[1:]
             except ValueError:
                 continue  # A malformed lineage stays subject to its own source gate below.
-            mathesis_sources.update(parent['id'] for parent in parents if parent['kind'] == 'shortnote')
+            from .note_chain import owns
+            mathesis_sources.update(parent['id'] for parent in parents if parent['kind'] == 'shortnote' and not owns(parent))
     queued = {(loop.get('note_id'), loop.get('revision')) for r in all_rows
               if (loop := r['data'].get('publication_loop', {})).get('phase') == 'queued'}
     # Revisions whose Mathesis selection a Mathesis row has already taken.

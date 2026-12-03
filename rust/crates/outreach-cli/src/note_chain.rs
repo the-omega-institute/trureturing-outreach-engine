@@ -10,11 +10,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("note-chain input exceeds bound".into());
     }
     let mut input = CanonValue::parse(&raw)?.into_value();
-    if std::env::args().nth(1).as_deref() == Some("--plan") {
-        let response = outreach_core::note_chain::plan(
-            &input["snapshot"],
-            input["secret"].as_str().ok_or("Missing key")?.as_bytes(),
-        )?;
+    let option = std::env::args().nth(1);
+    if matches!(option.as_deref(), Some("--plan" | "--rescope")) {
+        let secret = input["secret"].as_str().ok_or("Missing key")?.as_bytes();
+        let response = if option.as_deref() == Some("--rescope") {
+            outreach_core::note_chain::rescope(&input["snapshot"], secret, &input["scope"])?
+        } else {
+            outreach_core::note_chain::plan(&input["snapshot"], secret)?
+        };
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

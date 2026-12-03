@@ -116,7 +116,7 @@ fn lineage(row: &Value, rows: &[Value]) -> StageResult<Vec<Value>> {
             .ok_or_else(|| value_error("Unknown task"))?;
     }
 }
-fn identities(row: &Value, note: &Value) -> BTreeSet<String> {
+pub(crate) fn identities(row: &Value, note: &Value) -> BTreeSet<String> {
     let i = &row["request"]["inputs"];
     let d = &row["data"]["publication_loop"];
     [

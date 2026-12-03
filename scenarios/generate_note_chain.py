@@ -126,6 +126,17 @@ try:
   req['snapshot']['rows'][0]['request']['inputs']['result_id']='problem-alpha'
   if superseded:req['snapshot']['tables']['decisions']['holds'].append(dict(task_id='held-family',decision='SUPERSEDED',successor='note-1'))
   add('family-'+('superseded' if superseded else 'hold'),req,expect(edits=[row['state']],reason='reserved') if superseded else expect(reason='task or source note is held'))
+ # No coverage or input link exists yet: only downloaded metadata can find
+ # this family. Both the Python bridge and Rust CLI must re-scope before claim.
+ for name,joint,note_id in [('metadata-family-hold',False,False),('metadata-family-joint',True,False),('metadata-note-id-joint',True,True)]:
+  req=copy.deepcopy(baseline);family=copy.deepcopy(row);family.update(id='metadata-family',state='held')
+  family['request']['id']=family['id']
+  if note_id:family['data']['publication_loop']={'note_id':'alpha'}
+  else:family['request']['inputs']['result_id']='problem-alpha'
+  if joint:family['data']['joint_work']=True
+  else:family['data']['review']['verdict']='HOLD'
+  req['snapshot']['rows'].append(family)
+  add(name,req,{**expect(reason='joint work needs its own publication decision' if joint else 'task or source note is held'),'rescope':True})
  # Legacy ownership is decided from original handles, even uncertain creation.
  for started in (False,True):
   req=copy.deepcopy(baseline);child=copy.deepcopy(row);child.update(id='legacy-child',kind='mathesis',state='queued',data={'create_key':'original'} if started else {})
@@ -191,6 +202,9 @@ try:
           'bridge_sequences':['test_lost_post_and_readback_replay_original_selection',
               'test_sent_revision_after_claim_blocks_every_post_attempt',
               'test_multiple_rows_use_scoped_snapshots_and_skip_inert_rows_without_noise',
+              'test_metadata_only_held_family_is_rescoped_before_claim',
+              'test_metadata_only_joint_family_is_rescoped_before_claim',
+              'test_failed_metadata_rescope_never_claims_or_posts',
               'test_same_tick_versions_wait_for_the_actual_predecessor',
               'test_late_legacy_child_is_superseded_before_replay_and_after_delivery',
               'test_link_queue_lost_response_retries_without_post_or_readback'],

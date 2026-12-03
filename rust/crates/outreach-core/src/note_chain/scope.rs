@@ -19,7 +19,9 @@ fn links(row: &Value) -> BTreeSet<String> {
 }
 fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
     let mut ids = gates::problem_ids(row);
-    ids.insert(s(&row["id"]).to_owned());
+    // Share publication's exact identities, including publication_loop.note_id.
+    // Those identities also find related rows carrying joint-work decisions.
+    ids.extend(publication::identities(row, &Value::Null));
     for state in array(&snapshot["ledger_tables"]["pipeline_state"]["rows"]) {
         if state["key"] == format!("note-coverage:{}", s(&row["id"]))
             && digest(&row["data"]["result"]).is_ok_and(|h| state["payload"]["result_hash"] == h)
@@ -70,6 +72,51 @@ fn owner_contact(record: &Value) -> Value {
 }
 
 pub fn plan(snapshot: &Value, secret: &[u8]) -> Result<Value> {
+    select(snapshot, secret, None)
+}
+
+pub fn rescope(snapshot: &Value, secret: &[u8], requested: &Value) -> Result<Value> {
+    require(
+        requested["id"].as_str().is_some_and(|id| !id.is_empty())
+            && requested["identifiers"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .all(|id| id.as_str().is_some_and(|s| !s.is_empty()))
+            }),
+        "Invalid note-chain rescope request",
+    )?;
+    let value = select(snapshot, secret, Some(requested))?;
+    require(
+        array(&value["plans"]).len() == 1,
+        "Note-chain rescope unavailable",
+    )?;
+    Ok(value)
+}
+
+/// A projection certifies only the identity closure used to select its rows.
+/// Metadata is observed later, so request another full-ledger projection before
+/// any reservation or POST when it introduces an uncovered family identity.
+pub(super) fn after_metadata(snapshot: &Value, row: &Value, metadata: &Value) -> Option<Value> {
+    let scope = snapshot.get("scope")?;
+    let mut covered: BTreeSet<_> = array(&scope["identifiers"])
+        .iter()
+        .map(|id| s(id).to_owned())
+        .collect();
+    let mut required = identities(row, snapshot);
+    required.extend(publication::identities(row, metadata));
+    if required.is_subset(&covered) {
+        return None;
+    }
+    covered.extend(required);
+    Some(object([
+        ("id", row["id"].clone()),
+        (
+            "identifiers",
+            Value::Array(covered.into_iter().map(string).collect()),
+        ),
+    ]))
+}
+
+fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<Value> {
     let rows = array(&snapshot["rows"]);
     let indexed: BTreeMap<_, _> = rows
         .iter()
@@ -117,7 +164,9 @@ pub fn plan(snapshot: &Value, secret: &[u8]) -> Result<Value> {
     }
     let people = crate::registry::people(&snapshot["tables"])?;
     let mut plans = vec![];
-    for row in rows.iter().filter(|r| r["kind"] == "shortnote") {
+    for row in rows.iter().filter(|r| {
+        r["kind"] == "shortnote" && requested.is_none_or(|scope| scope["id"] == r["id"])
+    }) {
         let old = &row["data"]["note_chain"];
         let children: Vec<_> = rows
             .iter()
@@ -146,6 +195,13 @@ pub fn plan(snapshot: &Value, secret: &[u8]) -> Result<Value> {
         }
         let mut selected = BTreeSet::from([s(&row["id"]).to_owned()]);
         let mut ids = indexed[s(&row["id"])].clone();
+        if let Some(scope) = requested {
+            ids.extend(
+                array(&scope["identifiers"])
+                    .iter()
+                    .map(|id| s(id).to_owned()),
+            );
+        }
         // Before downloading metadata, any saved delivery may be a predecessor.
         // After selection, only this work's original handles are required.
         let work = &row["data"]["mathesis_delivery"]["envelope"]["metadata"]["work_id"];
@@ -245,6 +301,10 @@ pub fn plan(snapshot: &Value, secret: &[u8]) -> Result<Value> {
             .collect();
         plans.push(object([
             ("id", row["id"].clone()),
+            (
+                "identifiers",
+                Value::Array(ids.into_iter().map(string).collect()),
+            ),
             ("work_id", work.clone()),
             (
                 "rows",

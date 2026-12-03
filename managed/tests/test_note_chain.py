@@ -353,6 +353,53 @@ class NoteChainTests(unittest.TestCase):
             self.run_chain()
         self.assertEqual(self.ledger.connector_errors, [])
 
+    def metadata_family_gate(self, joint=False):
+        row = self.setup_chain()
+        request = copy.deepcopy(row['request'])
+        request['id'] = 'metadata-family'
+        request['inputs']['result_id'] = 'problem-alpha'
+        family = self.ledger.tasks.add(request)
+        data = copy.deepcopy(row['data'])
+        if joint:
+            data['joint_work'] = True
+        else:
+            data['review']['verdict'] = 'HOLD'
+        self.ledger.tasks.update(family['id'], family['revision'], 'held', data)
+        self.assertEqual(row['request']['inputs'], {})
+        self.assertIsNone(self.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key=?", ('note-coverage:' + row['id'],)).fetchone())
+        return row
+
+    def assert_metadata_family_held(self, joint=False):
+        row = self.metadata_family_gate(joint)
+        reason = 'joint work needs its own publication decision' if joint else 'task or source note is held'
+        self.assertEqual(n.native(self.request(row))['reason'], reason)
+        self.run_chain()
+        self.assertFalse(self.claim())
+        self.assertEqual(self.client.posts, 0)
+        self.assertFalse(self.ledger.tasks.db.execute(
+            "SELECT 1 FROM pipeline_state WHERE key LIKE 'mathesis-collection:%'").fetchone())
+        self.assertEqual(self.ledger.connector_errors[-1]['reason'], reason)
+
+    def test_metadata_only_held_family_is_rescoped_before_claim(self):
+        self.assert_metadata_family_held()
+
+    def test_metadata_only_joint_family_is_rescoped_before_claim(self):
+        self.assert_metadata_family_held(joint=True)
+
+    def test_failed_metadata_rescope_never_claims_or_posts(self):
+        self.metadata_family_gate()
+        native = n.call_native
+        def fail(request, *args):
+            if args == ('--rescope',):
+                raise TimeoutError('Synthetic unavailable scope')
+            return native(request, *args)
+        with patch.object(n, 'call_native', side_effect=fail):
+            self.run_chain()
+        self.assertFalse(self.claim())
+        self.assertEqual(self.client.posts, 0)
+        self.assertEqual(self.ledger.connector_errors[-1]['error'], 'TimeoutError')
+
     def test_same_tick_versions_wait_for_the_actual_predecessor(self):
         self.setup_chain()
         self.setup_chain('note-3', metadata={**self.metadata, 'revision': 3})
@@ -395,11 +442,17 @@ class NoteChainTests(unittest.TestCase):
             n.build_if_enabled({'note_chain': {'enabled': False, 'mathesis': True}})
             n.build_if_enabled({'note_chain': {'enabled': True, 'mathesis': False}})
         self.setup_chain()
-        with patch.object(n, 'call_native', side_effect=FileNotFoundError('missing helper')):
-            self.run_chain()
+        import io
+        from contextlib import redirect_stderr
+        for error in (FileNotFoundError('missing helper'), subprocess.CalledProcessError(1, ['helper'])):
+            self.ledger.connector_errors = []
+            log = io.StringIO()
+            with patch.object(n, 'call_native', side_effect=error), redirect_stderr(log):
+                self.run_chain()
+            self.assertEqual(log.getvalue().splitlines(), ['note-chain-unavailable ' + type(error).__name__])
+            self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', 'error': type(error).__name__}])
         self.assertFalse(self.claim())
         self.assertEqual(self.client.posts, 0)
-        self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', 'error': 'FileNotFoundError'}])
 
     def test_envelope_matches_legacy_scientific_projection_and_signed_record(self):
         # Legacy sends the complete signed review, including its reason. Keep

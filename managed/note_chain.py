@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 from .location import ENGINE_ROOT
@@ -65,7 +66,7 @@ def native(request):
     effect = value['effect']
     if effect is not None:
         require(not value['edits'] and reservation is None and set(effect) == {'kind', 'payload'}
-                and effect['kind'] in {'download', 'validate-package', 'post', 'readback', 'save', 'queue-public-link'},
+                and effect['kind'] in {'download', 'rescope', 'validate-package', 'post', 'readback', 'save', 'queue-public-link'},
                 'Invalid native effect')
         payload = effect['payload']
         row = rows[request['task_id']]
@@ -80,6 +81,10 @@ def native(request):
                     'Native effect differs from frozen intent')
         if effect['kind'] == 'save':
             require(payload == {}, 'Invalid native save')
+        if effect['kind'] == 'rescope':
+            require(set(payload) == {'id', 'identifiers'} and payload['id'] == row['id']
+                    and isinstance(payload['identifiers'], list)
+                    and all(isinstance(i, str) and i for i in payload['identifiers']), 'Invalid native rescope')
         if effect['kind'] == 'queue-public-link':
             delivery = row['data']['mathesis_delivery']
             require(payload == {'envelope': delivery['envelope'], 'receipt': delivery['receipt']},
@@ -120,10 +125,13 @@ def snapshot(ledger, config, root, scope=None):
         if metadata:
             key = 'mathesis-collection:' + digest([metadata[k] for k in ('producer', 'work_id', 'version')])
             reservations = {key: reservations[key]} if key in reservations else {}
-    return {'config': config, 'rows': rows, 'tables': tables,
+    value = {'config': config, 'rows': rows, 'tables': tables,
             'ledger_tables': {'pipeline_state': {'rows': [r for r in states if r['key'].startswith('note-coverage:')
                 and (scope is None or r['key'] in scope['state_keys'])]}},
             'reservations': reservations}
+    if scope is not None:
+        value['scope'] = {'identifiers': scope['identifiers']}
+    return value
 
 
 def table_hashes(root):
@@ -213,6 +221,7 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
         scopes = value['plans']
     except Exception as error:
         ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
+        print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
         return
     for scope in units(ledger, 'note-chain', scopes, key=lambda r: r['id']):
         scope['table_hashes'] = hashes
@@ -243,6 +252,15 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
                     break
                 # Revalidate the snapshot immediately before executing the effect.
                 require(digest(snapshot(ledger, config, root, scope)) == result['snapshot_hash'], 'Stale note-chain effect')
+                if effect['kind'] == 'rescope':
+                    value = call_native({'snapshot': snapshot(ledger, config, root), 'secret': secret,
+                                         'scope': effect['payload']}, '--rescope')
+                    require(value.get('schema') == SCHEMA and isinstance(value.get('plans'), list)
+                            and len(value['plans']) == 1 and value['plans'][0]['id'] == scope['id'],
+                            'Invalid native note-chain rescope')
+                    scope = {**value['plans'][0], 'table_hashes': hashes}
+                    acknowledged = False
+                    continue
                 if effect['kind'] in {'post', 'readback'} and client is None:
                     from .mathesis import Mathesis
                     client = recording.adapter('mathesis', Mathesis(os.environ.get('MATHESIS_ACCESS_TOKEN') or os.environ.get('CMA_ACCESS_TOKEN')))

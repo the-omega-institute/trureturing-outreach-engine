@@ -2077,6 +2077,300 @@
       }
     },
     {
+      "id": "metadata-family-hold",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            1
+          ],
+          "value": {
+            "queue_order": 1,
+            "id": "metadata-family",
+            "request": {
+              "id": "metadata-family",
+              "inputs": {
+                "result_id": "problem-alpha"
+              },
+              "kind": "shortnote",
+              "owner": "scholar-a",
+              "schema_version": 1,
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+            },
+            "request_hash": "2ca094512d8c173a05ab7ff3c59dbd2f895de155ead7deecf38affb9b9762689",
+            "owner": "scholar-a",
+            "kind": "shortnote",
+            "state": "held",
+            "revision": 4,
+            "data": {
+              "result": {
+                "artifacts": [
+                  {
+                    "bytes": 31,
+                    "name": "note-v1.pdf",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "note-pdf",
+                    "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                  },
+                  {
+                    "bytes": 173,
+                    "name": "source-v1.zip",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "source-archive",
+                    "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                  },
+                  {
+                    "bytes": 768,
+                    "name": "note-v1.json",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "465d979e9a6750a86d209bee1bedea25bec7a83afff20292d06ee95b23153e10"
+                  },
+                  {
+                    "bytes": 88,
+                    "name": "evidence.md",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                  }
+                ],
+                "formalization_gaps": [],
+                "outcome": "completed",
+                "packet": null,
+                "report": "Checked result",
+                "schema_version": 1,
+                "task_id": "note-1",
+                "value_assessment": {
+                  "reasons": "Includes the missing boundary case.",
+                  "verdict": "incremental"
+                }
+              },
+              "review": {
+                "binding": {
+                  "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+                  "task_id": "note-1",
+                  "task_revision": 2,
+                  "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+                },
+                "evidence_ref": "test:review",
+                "reason": "Independent exact review",
+                "reviewer": "local-claude-loop",
+                "signature": "e8736f602663dcb5e631ebdd13e47f7cb43c6415ed5bb7cad92573612e3df545",
+                "verdict": "HOLD"
+              }
+            },
+            "updated": 2000000000.0
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "task or source note is held",
+        "rescope": true
+      }
+    },
+    {
+      "id": "metadata-family-joint",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            1
+          ],
+          "value": {
+            "queue_order": 1,
+            "id": "metadata-family",
+            "request": {
+              "id": "metadata-family",
+              "inputs": {
+                "result_id": "problem-alpha"
+              },
+              "kind": "shortnote",
+              "owner": "scholar-a",
+              "schema_version": 1,
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+            },
+            "request_hash": "2ca094512d8c173a05ab7ff3c59dbd2f895de155ead7deecf38affb9b9762689",
+            "owner": "scholar-a",
+            "kind": "shortnote",
+            "state": "held",
+            "revision": 4,
+            "data": {
+              "result": {
+                "artifacts": [
+                  {
+                    "bytes": 31,
+                    "name": "note-v1.pdf",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "note-pdf",
+                    "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                  },
+                  {
+                    "bytes": 173,
+                    "name": "source-v1.zip",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "source-archive",
+                    "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                  },
+                  {
+                    "bytes": 768,
+                    "name": "note-v1.json",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "465d979e9a6750a86d209bee1bedea25bec7a83afff20292d06ee95b23153e10"
+                  },
+                  {
+                    "bytes": 88,
+                    "name": "evidence.md",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                  }
+                ],
+                "formalization_gaps": [],
+                "outcome": "completed",
+                "packet": null,
+                "report": "Checked result",
+                "schema_version": 1,
+                "task_id": "note-1",
+                "value_assessment": {
+                  "reasons": "Includes the missing boundary case.",
+                  "verdict": "incremental"
+                }
+              },
+              "review": {
+                "binding": {
+                  "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+                  "task_id": "note-1",
+                  "task_revision": 2,
+                  "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+                },
+                "evidence_ref": "test:review",
+                "reason": "Independent exact review",
+                "reviewer": "local-claude-loop",
+                "signature": "e8736f602663dcb5e631ebdd13e47f7cb43c6415ed5bb7cad92573612e3df545",
+                "verdict": "PASS"
+              },
+              "joint_work": true
+            },
+            "updated": 2000000000.0
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "joint work needs its own publication decision",
+        "rescope": true
+      }
+    },
+    {
+      "id": "metadata-note-id-joint",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            1
+          ],
+          "value": {
+            "queue_order": 1,
+            "id": "metadata-family",
+            "request": {
+              "id": "metadata-family",
+              "inputs": {},
+              "kind": "shortnote",
+              "owner": "scholar-a",
+              "schema_version": 1,
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+            },
+            "request_hash": "2ca094512d8c173a05ab7ff3c59dbd2f895de155ead7deecf38affb9b9762689",
+            "owner": "scholar-a",
+            "kind": "shortnote",
+            "state": "held",
+            "revision": 4,
+            "data": {
+              "result": {
+                "artifacts": [
+                  {
+                    "bytes": 31,
+                    "name": "note-v1.pdf",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "note-pdf",
+                    "sha256": "baeb93e2524b33b4b673574442684d1116379d0f525c21f276665f0b6bea805e"
+                  },
+                  {
+                    "bytes": 173,
+                    "name": "source-v1.zip",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "source-archive",
+                    "sha256": "0fcd691aaa95ccc1a049162368311d98f3c66e5df7962a9e70e32683134ed58e"
+                  },
+                  {
+                    "bytes": 768,
+                    "name": "note-v1.json",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "465d979e9a6750a86d209bee1bedea25bec7a83afff20292d06ee95b23153e10"
+                  },
+                  {
+                    "bytes": 88,
+                    "name": "evidence.md",
+                    "release_tag": "outreach-task-note-1",
+                    "role": "evidence",
+                    "sha256": "c3cabfef9edfef1bb719cdf6d265313f2939917a310426fcacc842e90d740aa1"
+                  }
+                ],
+                "formalization_gaps": [],
+                "outcome": "completed",
+                "packet": null,
+                "report": "Checked result",
+                "schema_version": 1,
+                "task_id": "note-1",
+                "value_assessment": {
+                  "reasons": "Includes the missing boundary case.",
+                  "verdict": "incremental"
+                }
+              },
+              "review": {
+                "binding": {
+                  "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+                  "task_id": "note-1",
+                  "task_revision": 2,
+                  "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+                },
+                "evidence_ref": "test:review",
+                "reason": "Independent exact review",
+                "reviewer": "local-claude-loop",
+                "signature": "e8736f602663dcb5e631ebdd13e47f7cb43c6415ed5bb7cad92573612e3df545",
+                "verdict": "PASS"
+              },
+              "publication_loop": {
+                "note_id": "alpha"
+              },
+              "joint_work": true
+            },
+            "updated": 2000000000.0
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "joint work needs its own publication decision",
+        "rescope": true
+      }
+    },
+    {
       "id": "legacy-unstarted",
       "base": "base",
       "patch": [
@@ -3987,6 +4281,9 @@
     "test_lost_post_and_readback_replay_original_selection",
     "test_sent_revision_after_claim_blocks_every_post_attempt",
     "test_multiple_rows_use_scoped_snapshots_and_skip_inert_rows_without_noise",
+    "test_metadata_only_held_family_is_rescoped_before_claim",
+    "test_metadata_only_joint_family_is_rescoped_before_claim",
+    "test_failed_metadata_rescope_never_claims_or_posts",
     "test_same_tick_versions_wait_for_the_actual_predecessor",
     "test_late_legacy_child_is_superseded_before_replay_and_after_delivery",
     "test_link_queue_lost_response_retries_without_post_or_readback"

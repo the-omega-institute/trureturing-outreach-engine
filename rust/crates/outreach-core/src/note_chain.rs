@@ -9,7 +9,7 @@ use outreach_canon::{Result, Value, digest, parse_unique, sha256};
 
 pub const SCHEMA: &str = "outreach.note-chain.v1";
 mod scope;
-pub use scope::plan;
+pub use scope::{plan, rescope};
 
 pub fn validate_config(config: &Value) -> Result<()> {
     if let Some(section) = config.get("note_chain") {
@@ -420,6 +420,9 @@ fn advance(
         &manifest_value["metadata"]
     };
     let (metadata, _) = shortnote_package::reviewed_metadata(raw_metadata)?;
+    if let Some(requested) = scope::after_metadata(snapshot, row, &metadata) {
+        return response(input, vec![], Value::Null, effect("rescope", requested), "");
+    }
     // Include metadata-only problem IDs on every attempt, including replay.
     let revision_metadata = object([(
         "origin",

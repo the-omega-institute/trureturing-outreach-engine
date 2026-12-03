@@ -42,6 +42,20 @@ def cases():
             expected['envelope'] = python_selection(request)
         from managed.note_chain import owns
         expected['owns'] = owns(next(r for r in request['snapshot']['rows'] if r['id'] == request['task_id']))
+        if expected.get('rescope'):
+            # Existing Python exclusion is the independent oracle for these
+            # metadata-only families; it never calls the native reducer.
+            from managed.publication import exclusion
+            from managed.queue import digest
+            from types import SimpleNamespace
+            rows = request['snapshot']['rows']
+            row = next(r for r in rows if r['id'] == request['task_id'])
+            manifest = next(a for a in row['data']['result']['artifacts'] if a['name'].endswith('.json'))
+            metadata = json.loads(base64.b64decode(request['resources'][digest(manifest)]))['metadata']
+            table = request['snapshot']['tables']['decisions']
+            tasks = SimpleNamespace(all=lambda: rows, get=lambda task_id: next(r for r in rows if r['id'] == task_id))
+            assert row['request']['inputs'] == {} and not request['snapshot']['ledger_tables']['pipeline_state']['rows']
+            assert exclusion(row, tasks, table, table['short_note_publication'], metadata) == expected['reason']
         values.append(dict(id=case['id'], input=request, expected=expected))
     assert len({c['id'] for c in values}) == len(values)
     return values
@@ -92,10 +106,30 @@ def check(case, value):
 
 
 def run():
-    from managed.note_chain import native
+    from managed.note_chain import native, call_native
     values = cases()
     for case in values:
         check(case, native(case['input']))
+        if case['expected'].get('rescope'):
+            full = case['input']
+            def project(plan):
+                request = copy.deepcopy(full)
+                snapshot = request['snapshot']
+                snapshot['rows'] = [r for r in snapshot['rows'] if r['id'] in plan['rows']]
+                snapshot['tables'] = plan['tables']
+                snapshot['ledger_tables']['pipeline_state']['rows'] = [
+                    s for s in snapshot['ledger_tables']['pipeline_state']['rows'] if s['key'] in plan['state_keys']]
+                snapshot['scope'] = {'identifiers': plan['identifiers']}
+                return request
+            plan = call_native(full, '--plan')['plans'][0]
+            assert plan['rows'] == [full['task_id']]
+            value = native(project(plan))
+            assert not value['edits'] and value['reservation'] is None and value['effect']['kind'] == 'rescope', value
+            expanded = call_native({**full, 'scope': value['effect']['payload']}, '--rescope')['plans'][0]
+            assert 'metadata-family' in expanded['rows']
+            value = native(project(expanded))
+            assert value['reservation'] is None
+            check(case, value)
     return len(values)
 
 

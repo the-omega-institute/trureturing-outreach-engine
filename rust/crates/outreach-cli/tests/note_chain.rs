@@ -59,6 +59,14 @@ fn python_first_note_chain_scenarios() {
                 case["id"]
             );
         }
+        if expected["rescope"] == true {
+            let scoped = metadata_rescope(&case["input"]);
+            let held = invoke(&scoped);
+            assert_eq!(held["reason"], expected["reason"], "{}", case["id"]);
+            assert!(held["edits"].as_array().expect("edits").is_empty());
+            assert!(held["reservation"].is_null());
+            assert!(held["effect"].is_null(), "no POST: {held}");
+        }
     }
 }
 
@@ -83,7 +91,11 @@ fn python_cases() -> Vec<Value> {
         .collect()
 }
 fn invoke(input: &Value) -> Value {
+    invoke_args(input, &[])
+}
+fn invoke_args(input: &Value, args: &[&str]) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-note-chain"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -102,6 +114,51 @@ fn invoke(input: &Value) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     parse(std::str::from_utf8(&output.stdout).expect("UTF-8")).expect("response")
+}
+fn project(input: &Value, plan: &Value) -> Value {
+    let mut request = input.clone();
+    request["snapshot"]["rows"]
+        .as_array_mut()
+        .expect("rows")
+        .retain(|r| {
+            plan["rows"]
+                .as_array()
+                .expect("selected rows")
+                .contains(&r["id"])
+        });
+    request["snapshot"]["tables"] = plan["tables"].clone();
+    request["snapshot"]["ledger_tables"]["pipeline_state"]["rows"]
+        .as_array_mut()
+        .expect("states")
+        .retain(|r| {
+            plan["state_keys"]
+                .as_array()
+                .expect("state keys")
+                .contains(&r["key"])
+        });
+    request["snapshot"]["scope"] = object([("identifiers", plan["identifiers"].clone())]);
+    request
+}
+fn metadata_rescope(input: &Value) -> Value {
+    let plan = invoke_args(input, &["--plan"]);
+    assert_eq!(
+        plan["plans"][0]["rows"],
+        Value::Array(vec![input["task_id"].clone()])
+    );
+    let pending = invoke(&project(input, &plan["plans"][0]));
+    assert!(pending["edits"].as_array().expect("edits").is_empty());
+    assert!(pending["reservation"].is_null());
+    assert_eq!(pending["effect"]["kind"], "rescope");
+    let mut request = input.clone();
+    request["scope"] = pending["effect"]["payload"].clone();
+    let expanded = invoke_args(&request, &["--rescope"]);
+    assert!(
+        expanded["plans"][0]["rows"]
+            .as_array()
+            .expect("rows")
+            .contains(&string("metadata-family"))
+    );
+    project(input, &expanded["plans"][0])
 }
 fn apply(input: &mut Value, response: &Value) {
     for edit in response["edits"].as_array().expect("edits") {

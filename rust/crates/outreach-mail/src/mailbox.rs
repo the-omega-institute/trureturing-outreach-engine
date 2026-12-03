@@ -19,6 +19,7 @@ pub struct GraphMailbox<T, C, R> {
     sent: Option<(Option<String>, Vec<Value>)>,
     history: BTreeMap<String, Result<Vec<Value>, Value>>,
     history_started: Option<f64>,
+    history_observed: BTreeMap<String, f64>,
     preflight_started: f64,
     preflight_expires: Option<f64>,
     drafts: Option<Result<Vec<Value>, Value>>,
@@ -53,6 +54,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             sent: None,
             history: BTreeMap::new(),
             history_started: None,
+            history_observed: BTreeMap::new(),
             preflight_started: attempt_started,
             preflight_expires: None,
             drafts: None,
@@ -65,6 +67,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     }
     pub fn begin_history_tick(&mut self) {
         self.history.clear();
+        self.history_observed.clear();
         self.history_started = None;
         self.drafts = None;
     }
@@ -83,13 +86,16 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .is_none_or(|started| now - started >= 60.)
         {
             self.history.clear();
+            self.history_observed.clear();
             self.history_started = Some(now);
         }
         now
     }
+    #[cfg(test)]
     fn complete_history_folder(&mut self, folder: &str) -> StageResult<Vec<Value>> {
-        self.history_window();
+        let now = self.history_window();
         if !self.history.contains_key(folder) {
+            self.history_observed.insert(folder.into(), now);
             let rows = self.messages(folder, &[("$select", HISTORY.into())], false);
             self.history
                 .insert(folder.into(), rows.map_err(|e| e.summary));

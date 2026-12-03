@@ -137,7 +137,7 @@ class GraphUploadTests(unittest.TestCase):
         self.opener.return_value.open.side_effect = self.graph.open
         self.enterContext(patch('managed.mailbox.time.sleep'))
 
-    def test_two_real_sends_share_complete_drafts_scan_and_keep_fresh_preflights(self):
+    def test_two_real_sends_each_read_complete_drafts_and_keep_fresh_preflights(self):
         from urllib.parse import parse_qs, urlsplit
         from contextlib import redirect_stderr
         timings = io.StringIO()
@@ -150,7 +150,7 @@ class GraphUploadTests(unittest.TestCase):
                 self.box.submit_tracked(packet, str(index), boundaries.append)
         full = [path for method, path in self.graph.calls if method == 'LIST'
                 and '/drafts/' in path and '$search' not in parse_qs(urlsplit(path).query)]
-        self.assertEqual(len(full), 1)
+        self.assertEqual(len(full), 2)
         self.assertEqual(len(boundaries), 2)
         self.assertEqual(sum(method == 'POST' and path.endswith('/send') for method, path in self.graph.calls), 2)
         self.assertEqual(len(checked), 2)

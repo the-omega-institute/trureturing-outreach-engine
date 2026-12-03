@@ -128,6 +128,50 @@ fn tick(root: &Path, extra: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn backlog_budget_matches_python_for_due_and_stuck_rows() {
+    use outreach_cli::tick::budget::Budget;
+    use outreach_core::object;
+    use std::collections::BTreeMap;
+    let output = Command::new("python3.12")
+        .args([
+            "-c",
+            r#"
+import json, os
+from managed.control import stage_reserves
+result=[]
+for budget in (100,540):
+ for requested in (0,240,600):
+  os.environ['OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS']=str(requested)
+  for due in (False,True):
+   result.append([budget, requested, due, stage_reserves(budget, awaiting_mailbox=due)['delivery']])
+print(json.dumps(result))
+"#,
+        ])
+        .current_dir(engine())
+        .env("OUTREACH_DELIVERY_RESERVE_SECONDS", "90")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    for case in expected.as_array().unwrap() {
+        let seconds = case[0].as_f64().unwrap();
+        let mut b = Budget::new(0., seconds, 30., &outreach_canon::Value::Null).unwrap();
+        b.configure(
+            &object([]),
+            &[],
+            &BTreeMap::from([("delivery-backlog".into(), case[1].as_f64().unwrap())]),
+            case[2].as_bool().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b.reserves["delivery"].seconds, case[3].as_f64().unwrap());
+    }
+}
+
+#[test]
 fn memory_resources_are_optional_fenced_gets_and_preserve_pool_projection() {
     let temp = Temp::new();
     fixture(&temp.0);
@@ -373,7 +417,8 @@ print(json.dumps(traces))
     for seconds in [0., 30., 540.] {
         let mut b =
             Budget::new(0., seconds, 30., &object([("resume", string("delivery"))])).unwrap();
-        b.configure(&object([]), &[], &BTreeMap::new()).unwrap();
+        b.configure(&object([]), &[], &BTreeMap::new(), false)
+            .unwrap();
         let mut trace = vec![];
         for (stage, at) in [
             ("mailbox-intake", 0.),

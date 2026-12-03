@@ -260,7 +260,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 .chain(array(&p["cc"]))
                 .map(s)
                 .collect();
-            for row in self.complete_history_folder("drafts")? {
+            for row in self.messages("drafts", &[], false)? {
                 if replacing == Some(s(&row["id"])) {
                     continue;
                 }
@@ -534,11 +534,6 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             "Missing, expired or mis-scoped send authority",
         )?;
         boundary.before_send(id)?;
-        check(
-            self.preflight_expires
-                .is_none_or(|expires| self.graph.runtime.now() < expires),
-            "Missing, expired or mis-scoped send authority",
-        )?;
         self.drafts = None;
         self.graph.request(
             &format!("/me/messages/{}/send", quote(id)),

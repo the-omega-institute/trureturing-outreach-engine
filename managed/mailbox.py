@@ -447,6 +447,7 @@ class GraphMailbox:
     def begin_history_tick(self):
         """Discard recipient-history folder scans and failures from an earlier tick."""
         self._history_folders = {}
+        self._history_observed = {}
         self._history_started = None
         self._reply_draft_rows = None
 
@@ -454,12 +455,14 @@ class GraphMailbox:
         now = self.clock()
         if self._history_started is None or now - self._history_started >= 60:
             self._history_folders = {}
+            self._history_observed = {}
             self._history_started = now
         return now
 
     def _complete_history_folder(self, folder):
-        self._history_window()
+        now = self._history_window()
         if folder not in self._history_folders:
+            self._history_observed[folder] = now
             self._history_folders[folder] = self._read_history_folder(folder, self.HISTORY_FIELDS)
         rows = self._history_folders[folder]
         if isinstance(rows, Exception):raise rows
@@ -470,15 +473,17 @@ class GraphMailbox:
         # uncapped participant search stays fresh, as on the existing path.
         now = self._history_window()
         rows = self._history_folders.get(folder)
-        observed = self._history_started if rows is not None else now
+        observed = self._history_observed[folder] if rows is not None else now
         if rows is None:
             rows = self.messages(folder, {'$search': json.dumps('participants:' + recipient),
                                          '$select': self.HISTORY_FIELDS})
             if len(rows) >= 1000:
                 rows = self._read_history_folder(folder, self.HISTORY_FIELDS)
                 self._history_folders[folder] = rows
+                self._history_observed[folder] = now
         if isinstance(rows, Exception):raise rows
-        self._preflight_history_started = min(getattr(self, '_preflight_history_started', now), observed)
+        if folder != 'drafts':
+            self._preflight_history_started = min(getattr(self, '_preflight_history_started', now), observed)
         return rows
 
     def _remember_history_write(self, folder, message, *, remove=False):
@@ -601,7 +606,7 @@ class GraphMailbox:
     def drafts_for(self, recipient):
         """Return unsent Drafts items whose participants include ``recipient``."""
         recipient = recipient.strip().casefold()
-        rows = self._history_rows('drafts', recipient)
+        rows = self.messages('drafts')
         result = []
         for message in rows:
             participants = {_address for _address in
@@ -1090,7 +1095,7 @@ class GraphMailbox:
                 self._quote_sources[(packet['thread_id'], packet['latest_inbound_message_id'])] = source, source_text
             headers={h['name'].lower():h['value'] for h in source.get('internetMessageHeaders',[])}
         else:
-            for row in self._complete_history_folder('drafts'):
+            for row in self.messages('drafts'):
                 if row.get('id') == replacing:
                     continue
                 require(not set(packet['to']+packet['cc']) &

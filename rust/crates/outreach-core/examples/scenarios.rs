@@ -753,7 +753,15 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             fake: Fake(script.clone(), "mailbox".into()),
             features: case["adapter_attributes"]["mailbox"].clone(),
         };
-        let result = if case["operation"] == "mathesis-once" {
+        let result = if case["operation"] == "backlog" {
+            outreach_core::delivery::sendable_backlog(&replay).and_then(|actual| {
+                if case["expected_result"] == actual {
+                    Ok(())
+                } else {
+                    Err(outreach_canon::Error::new("Delivery backlog eligibility differs").into())
+                }
+            })
+        } else if case["operation"] == "mathesis-once" {
             outreach_core::delivery::mathesis::require_once(
                 &mut mailbox,
                 &case["arguments"][0],

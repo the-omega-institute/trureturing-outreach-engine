@@ -219,12 +219,29 @@ fn binding(row: &Value) -> Value {
         ),
     ])
 }
-fn blocker_binding(row: &Value, workflow: &Value) -> StageResult<Value> {
+fn blocker_binding(row: &Value, workflow: &Value, tables: &Value) -> StageResult<Value> {
+    let ownership = Value::Array(
+        array(&tables["contacts"]["contacts"])
+            .iter()
+            .map(|r| {
+                object([
+                    ("id", r["id"].clone()),
+                    ("name", r["name"].clone()),
+                    ("email", r["email"].clone()),
+                    ("relationship", r["relationship"].clone()),
+                    ("owner_controlled", r["owner_controlled"].clone()),
+                    ("hub_owner_controlled", r["hub"]["owner_controlled"].clone()),
+                ])
+            })
+            .collect(),
+    );
     Ok(object([
         ("task_revision", row["revision"].clone()),
         ("packet_hash", string(digest(&packet(row))?)),
         ("review_hash", string(digest(&row["data"]["review"])?)),
         ("workflow", workflow.clone()),
+        ("decisions_hash", string(digest(&tables["decisions"])?)),
+        ("contacts_hash", string(digest(&ownership)?)),
         (
             "mailbox_observation",
             results::effective_inputs(row)["mailbox_observation"].clone(),
@@ -306,7 +323,7 @@ fn failed(
         && !r.rows("attempts").iter().any(|a| a["item"] == *id)
     {
         let hash = (r.environment.workflow)(s(&row["kind"]))?;
-        let mut b = blocker_binding(&row, &hash)?;
+        let mut b = blocker_binding(&row, &hash, &r.environment.tables)?;
         b["task_revision"] = (row["revision"].as_i64().unwrap_or(0) + 1).into();
         let mut d = row["data"].clone();
         d["delivery_blocker"] = object([("reason", string(&text)), ("binding", b.clone())]);
@@ -570,6 +587,51 @@ fn route(row: &Value) -> &str {
     }
 }
 
+/// Only rows eligible for a new automatic submission keep the backlog slice.
+pub fn sendable_backlog(r: &Replay<'_>) -> StageResult<bool> {
+    let config = &r.environment.config;
+    if truth(&config["paused"]) || config["automation"]["automatic_mail"] != true {
+        return Ok(false);
+    }
+    for row in r.rows("tasks") {
+        if row["state"] != "awaiting-mailbox"
+            || !["reply", "firstcontact"].contains(&s(&row["kind"]))
+            || !truth(&config["kinds"][s(&row["kind"])])
+            || r.rows("attempts").iter().any(|a| {
+                a["item"] == row["id"]
+                    && (!["not-sent", "rejected"].contains(&s(&a["status"]))
+                        || a["calls"].as_i64().unwrap_or(0) >= 3)
+            })
+        {
+            continue;
+        }
+        if r.rows("attempts").iter().any(|a| {
+            a["item"] == row["id"]
+                && a["status"] == "not-sent"
+                && !r.rows("events").iter().any(|e| {
+                    e["item"] == row["id"]
+                        && e["action"] == "draft-cleaned"
+                        && e["data"]["calls"] == a["calls"]
+                })
+        }) {
+            continue;
+        }
+        if truth(&row["data"]["delivery_blocker"]) {
+            let hash = (r.environment.workflow)(s(&row["kind"]))?;
+            if !due(
+                r,
+                "delivery-blocker",
+                &row["id"],
+                &blocker_binding(row, &hash, &r.environment.tables)?,
+            )? {
+                continue;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub fn advance(
     r: &mut Replay<'_>,
     box_: &mut impl Mailbox,
@@ -621,7 +683,7 @@ pub fn advance(
                 r,
                 "delivery-blocker",
                 &row["id"],
-                &blocker_binding(&row, &hash)?,
+                &blocker_binding(&row, &hash, &r.environment.tables)?,
             )? {
                 admitted.push(row);
             }
@@ -1061,4 +1123,70 @@ fn terminal_error(e: &StageError) -> bool {
 
 fn list(v: &Value) -> Vec<Value> {
     array(v).to_vec()
+}
+
+#[cfg(test)]
+mod throughput_tests {
+    use super::*;
+
+    #[test]
+    fn backlog_excludes_uncertain_disabled_and_deferred_rows_and_releases_owner_hold() {
+        let workflow = |_: &str| Ok(string("current"));
+        let resource = |_: &Value| Ok(vec![]);
+        let mut env = Environment {
+            config: object([
+                ("paused", false.into()),
+                ("automation", object([("automatic_mail", true.into())])),
+                ("kinds", object([("reply", true.into())])),
+            ]),
+            tables: object([(
+                "decisions",
+                object([("owner_controlled_threads", vec![string("Example")].into())]),
+            )]),
+            workflow: &workflow,
+        };
+        let row = object([
+            ("id", string("waiting")),
+            ("kind", string("reply")),
+            ("state", string("awaiting-mailbox")),
+            ("revision", 3.into()),
+            (
+                "data",
+                object([(
+                    "delivery_blocker",
+                    object([("reason", string("owner hold"))]),
+                )]),
+            ),
+        ]);
+        let tables = object([
+            ("tasks", object([("rows", vec![row.clone()].into())])),
+            ("pipeline_state", object([("rows", Value::Array(vec![]))])),
+        ]);
+        let mut r = Replay::new(tables.clone(), 1, 1000., &env, &resource);
+        let binding = blocker_binding(&row, &string("current"), &env.tables).unwrap();
+        defer(&mut r, "delivery-blocker", &row["id"], &binding, 21600.).unwrap();
+        assert!(!sendable_backlog(&r).unwrap());
+        let tables = r.tables.clone();
+        env.tables["decisions"]["owner_controlled_threads"] = Value::Array(vec![]);
+        let mut r = Replay::new(tables, 1, 1001., &env, &resource);
+        assert!(sendable_backlog(&r).unwrap());
+        r.tables["attempts"] = object([(
+            "rows",
+            vec![object([
+                ("item", row["id"].clone()),
+                ("status", string("unknown")),
+            ])]
+            .into(),
+        )]);
+        assert!(!sendable_backlog(&r).unwrap());
+        r.tables["attempts"]["rows"] = Value::Array(vec![]);
+        let tables = r.tables.clone();
+        env.config["automation"]["automatic_mail"] = false.into();
+        assert!(
+            !sendable_backlog(&Replay::new(tables.clone(), 1, 1001., &env, &resource)).unwrap()
+        );
+        env.config["automation"]["automatic_mail"] = true.into();
+        env.config["kinds"]["reply"] = false.into();
+        assert!(!sendable_backlog(&Replay::new(tables, 1, 1001., &env, &resource)).unwrap());
+    }
 }

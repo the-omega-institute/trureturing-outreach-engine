@@ -160,6 +160,7 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     for (stage, name) in [
         ("advance", "ADVANCE"),
         ("delivery", "DELIVERY"),
+        ("delivery-backlog", "DELIVERY_BACKLOG"),
         ("mathesis", "MATHESIS"),
         ("sent-events", "SENT_EVENTS"),
         ("mailbox-intake", "INTAKE"),

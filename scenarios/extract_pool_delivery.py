@@ -211,6 +211,7 @@ def main():
                     hooks.enter_context(patch.object(ledger, 'save', save))
                     # Capture task clocks exactly, including tests that mutate time mid-stage.
                     update_times = []
+                    queue_clock_values = []
                     original_update = ledger.tasks.update
                     def update(*a, **kw):
                         result = original_update(*a, **kw)
@@ -221,6 +222,16 @@ def main():
                     # Each typed CMA operation is an adapter boundary. Retirement
                     # remains the CMA adapter's bounded stop/delete protocol.
                     if stage == 'delivery':
+                        original_queue_init = Queue.__init__
+                        def queue_with_clock(q, *args, **kwargs):
+                            original_queue_init(q, *args, **kwargs)
+                            clock = q.clock
+                            def observe():
+                                at = clock()
+                                queue_clock_values.append(at)
+                                return at
+                            q.clock = observe
+                        hooks.enter_context(patch.object(Queue, '__init__', queue_with_clock))
                         original_register = delivery._register_reply_evidence
                         def register(policy, directory):
                             def perform(evidence):
@@ -257,6 +268,7 @@ def main():
                 if stage == 'pool': case['expected_runtime'] = runtime(pool)
                 case['expected_result'] = encode(result)
                 case['update_times'] = update_times
+                if queue_clock_values: case['queue_clock_values'] = queue_clock_values
                 case.update(script=capture.entries, admissions=frame['admissions'],
                             expected_final_rows=logical(dump(ledger.tasks)), expected_final_files=files(root),
                             expected_writes=writes(capture.entries))

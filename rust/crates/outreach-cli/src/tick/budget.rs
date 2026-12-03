@@ -101,6 +101,7 @@ impl Budget {
         config: &Value,
         rows: &[Value],
         caps: &BTreeMap<String, f64>,
+        awaiting_mailbox: bool,
     ) -> Result<()> {
         if caps.values().any(|n| !n.is_finite() || *n < 0.) {
             return Err(outreach_canon::Error::new("Invalid stage reserve seconds"));
@@ -142,6 +143,10 @@ impl Budget {
                 ["mailbox-intake", "pipeline"].contains(&stage),
                 stage != "pipeline",
             )?;
+        }
+        if awaiting_mailbox && let Some(requested) = caps.get("delivery-backlog") {
+            let seconds = self.reserves["delivery"].seconds.max(requested.min(budget));
+            self.reserve("delivery", seconds, false, false, true)?;
         }
         self.reserve("reply-holding", 10., false, true, false)?;
         if review {
@@ -306,7 +311,8 @@ mod tests {
             ),
         ]);
         let mut b = Budget::new(0., 540., 30., &deferred).unwrap();
-        b.configure(&object([]), &[], &BTreeMap::new()).unwrap();
+        b.configure(&object([]), &[], &BTreeMap::new(), false)
+            .unwrap();
         assert_eq!(
             b.stages,
             [
@@ -341,7 +347,8 @@ mod tests {
     #[test]
     fn dedicated_slice_and_last_phase_resume_match_python() {
         let mut b = Budget::new(0., 10., 30., &Value::Null).unwrap();
-        b.configure(&object([]), &[], &BTreeMap::new()).unwrap();
+        b.configure(&object([]), &[], &BTreeMap::new(), false)
+            .unwrap();
         b.enter("mailbox-intake");
         assert!(b.allow("intake", "a", 100.));
         assert!(!b.allow("intake", "b", 101.));
@@ -355,8 +362,33 @@ mod tests {
         assert!(Budget::new(0., f64::NAN, 30., &Value::Null).is_err());
         let mut b = Budget::new(0., 540., 30., &Value::Null).unwrap();
         assert!(
-            b.configure(&object([]), &[], &BTreeMap::from([("advance".into(), -1.)]))
-                .is_err()
+            b.configure(
+                &object([]),
+                &[],
+                &BTreeMap::from([("advance".into(), -1.)]),
+                false
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn backlog_slice_is_opt_in_bounded_and_never_reduces_normal_delivery() {
+        for (seconds, requested, due, expected) in [
+            (540., 240., true, 240.),
+            (100., 240., true, 100.),
+            (540., 0., true, 81.),
+            (540., 240., false, 81.),
+        ] {
+            let mut b = Budget::new(0., seconds, 30., &Value::Null).unwrap();
+            b.configure(
+                &object([]),
+                &[],
+                &BTreeMap::from([("delivery-backlog".into(), requested)]),
+                due,
+            )
+            .unwrap();
+            assert_eq!(b.reserves["delivery"].seconds, expected);
+        }
     }
 }

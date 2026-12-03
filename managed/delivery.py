@@ -372,13 +372,23 @@ def _defer_unsaved_owner_draft_failure(tasks, row):
                       _owner_draft_recheck_binding(row), OWNER_DRAFT_RECHECK_SECONDS)
 
 
-def _delivery_recheck_binding(row, workflow_hash):
+def _delivery_recheck_binding(row, workflow_hash, root):
     from .thread_staging import effective_inputs
+    from .registry import read
+    from pathlib import Path
     data = row['data']
+    def table(name):
+        return read(root, name) if (Path(root)/'tables'/(name+'.json')).exists() else None
+    contacts = table('contacts') or {}
+    ownership = [{**{k: r.get(k) for k in ('id', 'name', 'email', 'relationship', 'owner_controlled')},
+                  'hub_owner_controlled': r.get('hub', {}).get('owner_controlled')}
+                 for r in contacts.get('contacts', [])]
     return {'task_revision': row['revision'],
             'packet_hash': digest(data.get('packet_override') or (data.get('result') or {}).get('packet')),
             'review_hash': digest(data.get('review')),
             'workflow': workflow_hash,
+            'decisions_hash': digest(table('decisions')),
+            'contacts_hash': digest(ownership),
             'mailbox_observation': effective_inputs(row).get('mailbox_observation'),
             'mailbox_history_hash': digest(data.get('mailbox_history'))}
 
@@ -397,7 +407,7 @@ def _deterministic_blocker(exc):
         ' after the latest incoming message in another conversation; re-check whether this reply is still needed'))
 
 
-def _defer_delivery_blocker(tasks, row, exc, workflow_hash):
+def _defer_delivery_blocker(tasks, row, exc, workflow_hash, root):
     # Never delay reconciliation of an original uncertain effect, saved draft,
     # or stale-draft conflict. Those keep their own handles and recheck lanes.
     data = row['data']
@@ -407,11 +417,34 @@ def _defer_delivery_blocker(tasks, row, exc, workflow_hash):
         return
     # Recording the error/blocker increments the revision. Bind the delay to
     # that resulting revision, so our own bookkeeping does not expire it.
-    binding = _delivery_recheck_binding(row, workflow_hash)
+    binding = _delivery_recheck_binding(row, workflow_hash, root)
     binding['task_revision'] += 1
     data = {**data, 'delivery_blocker': {'reason': str(exc), 'binding': binding}}
     row = tasks.update(row['id'], row['revision'], row['state'], data)
     recheck.defer(tasks, 'delivery-blocker', row['id'], binding, DELIVERY_BLOCKER_RECHECK_SECONDS)
+
+
+def sendable_backlog(tasks, config, root):
+    from .control import workflow
+    if config['paused'] or config.get('automation', {}).get('automatic_mail') is not True:
+        return False
+    for row in tasks.all():
+        if (row['state'] != 'awaiting-mailbox' or row['kind'] not in {'reply', 'firstcontact'}
+                or not config['kinds'].get(row['kind'])):
+            continue
+        attempt = tasks.db.execute('SELECT status,calls FROM attempts WHERE item=?', (row['id'],)).fetchone() \
+            if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone() else None
+        if attempt and (attempt[0] not in {'not-sent', 'rejected'} or attempt[1] >= Queue.MAX_SUBMISSIONS):
+            continue
+        if attempt and attempt[0] == 'not-sent' and not tasks.db.execute(
+                "SELECT 1 FROM events WHERE item=? AND action='draft-cleaned' "
+                "AND json_extract(data, '$.calls')=?", (row['id'], attempt[1])).fetchone():
+            continue
+        if row['data'].get('delivery_blocker') and not recheck.due(tasks, 'delivery-blocker', row['id'],
+                _delivery_recheck_binding(row, workflow(row['kind']), root)):
+            continue
+        return True
+    return False
 
 
 def _reconcile_owner_sent(ledger, config, mailbox, row):
@@ -968,7 +1001,7 @@ def advance(ledger, config, root, mailbox=None):
         # a delivery budget unit merely to be skipped in the loop body.
         rows=[r for r in rows
               if ((r['data'].get('delivery_blocker') and recheck.due(
-                      tasks, 'delivery-blocker', r['id'], _delivery_recheck_binding(r, workflow(r['kind']))))
+                      tasks, 'delivery-blocker', r['id'], _delivery_recheck_binding(r, workflow(r['kind']), root)))
                   or (not r['data'].get('delivery_blocker') and
                       (group(r) != 0 or r['data'].get('stale_draft_conflict')
                        or recheck.due(tasks, 'owner-draft', r['id'], _owner_draft_recheck_binding(r)))))]
@@ -1217,6 +1250,6 @@ def advance(ledger, config, root, mailbox=None):
                     tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
                     _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))
                     if not terminal:
-                        _defer_delivery_blocker(tasks, tasks.get(row['id']), exc, workflow(row['kind']))
+                        _defer_delivery_blocker(tasks, tasks.get(row['id']), exc, workflow(row['kind']), root)
                     ledger.save()
     finally:queue.close()

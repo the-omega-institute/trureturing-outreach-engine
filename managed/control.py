@@ -3826,8 +3826,8 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # never reached repairs or queued work, so its slice is reserved on every
     # tick, whatever the rotation. Deferred intake units resume next tick.
     budget=tick.deadline-tick.started
-    awaiting_mailbox=not config['paused'] and any(config['kinds'].get(row[0]) for row in
-        ledger.tasks.db.execute("SELECT DISTINCT kind FROM tasks WHERE state='awaiting-mailbox'"))
+    from .delivery import sendable_backlog
+    awaiting_mailbox=sendable_backlog(ledger.tasks, config, ROOT)
     for stage,seconds in stage_reserves(budget,awaiting_mailbox=awaiting_mailbox).items():
         # Sent Items recording is cheap but ran 0 pages per tick once setup and
         # the other reserves exceeded the budget; give it a floor (2026-11-15).

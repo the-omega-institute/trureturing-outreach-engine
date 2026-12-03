@@ -75,6 +75,16 @@ class ExceptionsTests(unittest.TestCase):
         self.assertEqual(len(self.items('send-registry', [row])), 1)
         self.assertNotIn('PRIVATE MAIL', json.dumps(self.inventory([row])))
 
+    def test_backed_off_automatic_mail_remains_in_exceptions(self):
+        row = task('blocked-mail', state='awaiting-mailbox',
+                   delivery_blocker={'reason': 'Mail ownership or decision route changed'},
+                   result={'packet': {'body': 'PRIVATE MAIL'}})
+        found = self.items('delivery', [row])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]['task_id'], row['id'])
+        self.assertIn('decision route changed', found[0]['reason'])
+        self.assertNotIn('PRIVATE MAIL', json.dumps(self.inventory([row])))
+
     def test_sent_events_evidence_matches_by_task_id(self):
         packet = {'to': ['alias@example.invalid'], 'cc': []}
         row = task('sent-events-task', state='verified', result={'packet': packet},

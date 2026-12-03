@@ -308,6 +308,26 @@ class FirstcontactHistoryTests(unittest.TestCase):
             self.box.preflight(packet, {'inputs': {}})
         self.assertEqual(len(self.folder_requests('sentitems')), 2)
 
+    def test_drafts_snapshot_does_not_age_an_unrelated_preflight(self):
+        now = [1000.0]
+        self.box.clock = lambda: now[0]
+        self.box._complete_history_folder('drafts')
+        now[0] = 1050
+        packet = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        policy = self.box.preflight(packet, {'inputs': {}})
+        self.assertEqual((policy['checked_at'], policy['expires_at']), (1050, 1110))
+
+    def test_new_owner_draft_after_shared_snapshot_blocks_conflicts_and_creation(self):
+        packet = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        self.box._complete_history_folder('drafts')
+        draft = self.message('drafts', packet['to'][0])
+        self.graph.rows['drafts'] = [draft]
+        self.assertEqual([m['id'] for m in self.box.drafts_for(packet['to'][0])], [draft['id']])
+        with self.assertRaisesRegex(GateError, 'server draft for this recipient'):
+            self.box.create_draft(packet, 'synthetic-attempt', quote_source=True)
+        self.assertEqual(self.graph.rows['drafts'], [draft])
+        self.assertEqual(len(self.folder_requests('drafts')), 3)
+
     def test_search_cap_counts_all_rows_before_local_matching(self):
         unrelated = self.message(recipient='unrelated@example.invalid')
         self.graph.rows['inbox'] = [unrelated, self.message()]

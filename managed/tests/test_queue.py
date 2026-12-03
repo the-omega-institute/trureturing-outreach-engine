@@ -102,19 +102,57 @@ class QueueTests(unittest.TestCase):
                 return self.submit(packet, key)
         transport = SlowDraft()
         def checkpoint():
-            if checkpoint_expiry and any(e['action'] == 'send-call' for e in self.q.events('a')):
+            if checkpoint_expiry and not any(e['action'] == 'send-call' for e in self.q.events('a')):
                 self.now += 60
         self.q.checkpoint = checkpoint
         current = self.q.dispatch('a', transport, authority)
-        self.assertEqual(current['state'], 'send-unknown' if checkpoint_expiry else 'not-sent')
+        self.assertEqual(current['state'], 'not-sent')
         self.assertIn('expired', current['reason'])
         self.assertFalse(transport.submissions)
+        self.assertFalse(any(e['action'] == 'send-call' for e in self.q.events('a')))
+        self.assertTrue(any(e['action'] == 'send-aborted' for e in self.q.events('a')))
 
     def test_draft_creation_cannot_outlive_fresh_preflight(self):
         self.assert_fresh_at_send_boundary(False)
 
-    def test_durable_send_checkpoint_cannot_outlive_fresh_preflight(self):
+    def test_intent_checkpoint_expiry_aborts_before_draft_creation(self):
         self.assert_fresh_at_send_boundary(True)
+
+    def test_short_validity_window_refuses_dispatch_without_an_attempt(self):
+        self.approve()
+        self.policy(revision=2, expires_at=self.now + 10)
+        with self.assertRaisesRegex(GateError, 'validity margin'):
+            self.q.dispatch('a', self.transport, self.authority())
+        self.assertEqual(self.q.get('a')['state'], 'approved')
+        self.assertIsNone(self.q.db.execute('SELECT * FROM attempts').fetchone())
+        self.assertFalse(self.transport.submissions)
+
+    def test_draft_creation_leaves_too_little_time_for_send_checkpoint(self):
+        self.approve()
+        self.policy(revision=2, expires_at=self.now + 60)
+        case = self
+        class SlowDraft(FakeTransport):
+            tracks_send_call = True
+            def submit_tracked(self, packet, key, before_send):
+                case.now += 51
+                before_send('synthetic-draft')
+                return self.submit(packet, key)
+        current = self.q.dispatch('a', SlowDraft(), self.authority())
+        self.assertEqual(current['state'], 'not-sent')
+        self.assertIn('validity margin', current['reason'])
+        abort = next(e for e in self.q.events('a') if e['action'] == 'send-aborted')
+        self.assertEqual(json.loads(abort['data'])['draft_id'], 'synthetic-draft')
+        self.assertFalse(any(e['action'] == 'send-call' for e in self.q.events('a')))
+
+    def test_untracked_transport_is_not_unknown_when_submit_was_never_called(self):
+        self.approve()
+        def checkpoint():
+            self.now += 400
+        self.q.checkpoint = checkpoint
+        current = self.q.dispatch('a', self.transport, self.authority())
+        self.assertEqual(current['state'], 'not-sent')
+        self.assertFalse(self.transport.submissions)
+        self.assertTrue(any(e['action'] == 'send-aborted' for e in self.q.events('a')))
 
     def test_complete_lifecycle_and_verification_is_idempotent(self):
         self.approve()

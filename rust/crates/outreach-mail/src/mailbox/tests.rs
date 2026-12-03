@@ -552,7 +552,7 @@ fn refused_reviewed_version_never_reaches_send() {
     );
 }
 #[test]
-fn two_sends_share_complete_drafts_scan_with_separate_fresh_preflights() {
+fn two_sends_each_read_drafts_immediately_with_separate_fresh_preflights() {
     struct Allow;
     impl delivery::SendBoundary for Allow {
         fn before_send(&mut self, _: &str) -> StageResult<()> {
@@ -562,18 +562,13 @@ fn two_sends_share_complete_drafts_scan_with_separate_fresh_preflights() {
     let first = packet();
     let mut second = first.clone();
     second["to"] = vec![Value::from("second@example.invalid")].into();
-    let mut responses = vec![
-        response(object([("mail", "sender@example.invalid".into())])),
-        page(vec![]),
-        page(vec![]),
-        page(vec![]),
-    ];
+    let mut responses = vec![response(object([(
+        "mail",
+        "sender@example.invalid".into(),
+    )]))];
     for (index, p) in [&first, &second].iter().enumerate() {
-        if index == 0 {
-            responses.push(page(vec![]));
-        } else {
-            responses.extend([page(vec![]), page(vec![])]);
-        }
+        // Three history searches and one immediate full Drafts read per send.
+        responses.extend([page(vec![]), page(vec![]), page(vec![]), page(vec![])]);
         let mut m = message(p);
         m["id"] = format!("draft-{index}").into();
         responses.extend([
@@ -614,7 +609,7 @@ fn two_sends_share_complete_drafts_scan_with_separate_fresh_preflights() {
                 && !s(&c["url"]).contains("%24search")
         })
         .count();
-    assert_eq!(full, 1);
+    assert_eq!(full, 2);
 }
 #[test]
 fn successful_send_is_single_call_and_only_lookup_returns_verified_receipt() {
@@ -1125,6 +1120,41 @@ fn shared_history_keeps_each_preflight_inside_original_sixty_seconds() {
     assert_eq!(b.graph.transport.calls.len(), 13);
     b.begin_history_tick();
     assert!(b.history.is_empty());
+}
+
+#[test]
+fn drafts_cache_does_not_age_preflight_and_new_owner_draft_blocks_creation() {
+    let p = packet();
+    let mut owner = message(&p);
+    owner["id"] = "owner-draft".into();
+    let mut b = box_with(vec![
+        page(vec![]),
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![]),
+        page(vec![]),
+        page(vec![owner.clone()]),
+        page(vec![owner]),
+    ]);
+    b.graph.runtime.at = Some(1000.);
+    b.complete_history_folder("drafts")
+        .expect("shared snapshot");
+    b.graph.runtime.at = Some(1050.);
+    let policy = b
+        .preflight(&p, &object([("inputs", object([]))]), None)
+        .unwrap();
+    assert_eq!(policy["checked_at"], 1050.);
+    assert_eq!(policy["expires_at"], 1110.);
+    let conflicts = b.history(s(&p["to"][0]), true).unwrap();
+    assert_eq!(conflicts[0]["id"], "owner-draft");
+    let e = b
+        .create(&p, "automatic-attempt", None, false)
+        .expect_err("owner draft veto");
+    assert_eq!(
+        e.summary["message"],
+        "A server draft for this recipient already exists; preserve it"
+    );
+    assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    assert!(b.graph.transport.responses.is_empty());
 }
 
 #[test]

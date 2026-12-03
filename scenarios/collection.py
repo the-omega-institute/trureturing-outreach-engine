@@ -76,12 +76,18 @@ def execute(case, ledger, root, cma):
                 # are admitted by these collection entry-point scenarios.
                 if lane!='advance':return
                 for row in original_units(ledger,lane,rows,**kwargs):
+                    if case.get('trace_order'):observations.append(['visit',row['id']])
                     if row['id']=='queued' and case.get('queued_elapsed'):ledger._collection_clock[0]=max(ledger._collection_clock[0],case['queued_elapsed'])
                     yield row
             stack.enter_context(patch.object(control,'units',units))
             # Health/idle have independent pool scenarios. Keep the initial
             # runtime unchanged here so retirement's observe_live is measured.
-            stack.enter_context(patch.object(sandbox_pool.SandboxPool,'health',lambda self,*a,**kw:self.ledger.save()))
+            def health(self,*a,**kw):
+                self.available.update(case.get('pool_available',[]));self.ledger.save()
+            stack.enter_context(patch.object(sandbox_pool.SandboxPool,'health',health))
+            if 'reserve_review_slots' in case:
+                stack.enter_context(patch.object(sandbox_pool.SandboxPool,'admission_limit',
+                    lambda self,entry,rows:self.agents_per_sandbox-case['reserve_review_slots']))
             stack.enter_context(patch.object(sandbox_pool.SandboxPool,'idle',lambda *a,**kw:None))
             stack.enter_context(patch.object(control, 'unit', unit))
             stack.enter_context(patch.object(control, 'current_policy_revision', return_value=None))

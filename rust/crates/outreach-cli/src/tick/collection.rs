@@ -99,6 +99,7 @@ pub(super) struct Time {
     pub last_save: Option<f64>,
     pub result_seconds: f64,
     pub unit_seconds: f64,
+    pub admission_pool: Option<Value>,
     pub recorder: Recorder,
     pub gaps: Vec<Value>,
     pub boundary: Option<Boundary>,
@@ -238,6 +239,7 @@ pub(super) fn run<T: ReadTransport + Send>(
         stage_started: Some(runtime.started),
         result_seconds: runtime.result_seconds,
         unit_seconds: runtime.unit_seconds,
+        admission_pool: runtime.admission_pool.clone(),
         ..Default::default()
     };
     let outcome = outreach_core::collection::advance(replay, cma, files, ports, runtime, &options);
@@ -262,6 +264,7 @@ mod tests {
             last_save: Some(0.),
             result_seconds: 120.,
             unit_seconds: 240.,
+            admission_pool: None,
             recorder: Recorder::default(),
             gaps: vec![],
             boundary: None,

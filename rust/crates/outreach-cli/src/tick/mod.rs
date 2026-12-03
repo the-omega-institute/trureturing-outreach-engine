@@ -668,6 +668,7 @@ pub fn run<T: ReadTransport + Send>(
         last_save: None,
         result_seconds: options.result_seconds,
         unit_seconds: options.result_unit_seconds,
+        admission_pool: None,
         recorder: recorder.clone(),
         gaps: vec![],
         boundary: None,
@@ -826,6 +827,8 @@ pub fn run<T: ReadTransport + Send>(
                         return Ok(());
                     }
                     health?;
+                    collection_time.admission_pool =
+                        truth(&env.config["sandbox_pool"]).then(|| p.runtime.clone());
                     collection::run(
                         &mut replay,
                         &mut cma,

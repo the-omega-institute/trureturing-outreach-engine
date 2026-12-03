@@ -146,6 +146,7 @@ struct Time {
     history: usize,
     queued_elapsed: Option<f64>,
     last_save: f64,
+    trace_order: bool,
 }
 impl Runtime for Time {
     fn now(&self) -> f64 {
@@ -182,6 +183,10 @@ impl Runtime for Time {
         ]));
     }
     fn begin_task(&mut self, row: &Value, _: &Value) {
+        if self.trace_order && (!self.tick || self.now() < self.limit) {
+            self.observations
+                .push(Value::Array(vec![string("visit"), row["id"].clone()]));
+        }
         if self.tick && self.now() < self.limit {
             self.pending.retain(|v| v != s(&row["id"]));
         }
@@ -250,11 +255,41 @@ pub(crate) fn run(
         history: 6,
         queued_elapsed: case["queued_elapsed"].as_f64(),
         last_save: case["clock_start"].as_f64().unwrap_or(0.),
+        trace_order: case["trace_order"] == true,
     };
     if ["collect", "retire", "advance"].contains(&s(&case["operation"])) {
         p.save(&r.tables)?;
     }
+    let admission_pool = if case.get("pool_available").is_some() {
+        let config = &r.environment.config["sandbox_pool"];
+        let (limits, kinds) =
+            outreach_core::sandbox_pool::group_config(config, &r.environment.config["kinds"])?;
+        Some(object([
+            (
+                "entries",
+                r.rows("pipeline_state")
+                    .iter()
+                    .find(|row| row["key"] == "sandbox_pool")
+                    .map(|row| row["payload"].clone())
+                    .unwrap_or(Value::Null),
+            ),
+            ("available", case["pool_available"].clone()),
+            ("agents_per_sandbox", config["agents_per_sandbox"].clone()),
+            (
+                "reserve_review_slots",
+                case.get("reserve_review_slots")
+                    .cloned()
+                    .unwrap_or(0.into()),
+            ),
+            ("group_limits", limits),
+            ("kind_groups", kinds),
+            ("correspondence", Value::Array(vec![])),
+        ]))
+    } else {
+        None
+    };
     let options = collection::Options {
+        admission_pool,
         artifact_workers: case["constants"]["managed.control.ARTIFACT_WORKERS"]
             .as_u64()
             .unwrap_or(4) as usize,

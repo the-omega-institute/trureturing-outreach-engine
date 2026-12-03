@@ -724,7 +724,11 @@ pub fn advance(
             && !["failed", "superseded"].contains(&s(&r["state"]))
             && let Ok(parents) = lineage(r, &all)
         {
-            for p in parents.iter().skip(1).filter(|p| p["kind"] == "shortnote") {
+            for p in parents
+                .iter()
+                .skip(1)
+                .filter(|p| p["kind"] == "shortnote" && !crate::note_chain::owns(p))
+            {
                 sources.insert(s(&p["id"]).to_owned());
             }
         }

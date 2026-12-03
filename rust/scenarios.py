@@ -35,6 +35,9 @@ def main():
     observed = json.loads(presentation.stdout)
     assert observed == {'equal': len(json.loads((ROOT / 'scenarios/mail-html.json').read_text())), 'different': 0, 'skipped': 0}
     counts['equal'] += observed['equal']
+    subprocess.run(['cargo', 'test', '--locked', '--offline', '-p', 'outreach-cli', '--test', 'note_chain'],
+                   cwd=ROOT / 'rust', check=True)
+    counts['equal'] += len(json.loads((ROOT / 'scenarios/note-chain.json').read_text()))
     print(json.dumps(counts, sort_keys=True))
 
 

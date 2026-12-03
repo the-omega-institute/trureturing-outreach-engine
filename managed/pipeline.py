@@ -374,7 +374,8 @@ def reconcile(ledger, config, root, now=None, revision=None):
             continue
         science = {'result':note['request']['inputs']['result'], 'note':note['data']['result']}
         downstream = {**link,'scenario':4}
-        if config['kinds'].get('mathesis') and not revisions.reason(note):
+        if (config['kinds'].get('mathesis') and not note['data'].get('note_chain')
+                and not revisions.reason(note)):
             enqueue(request('mathesis',downstream,note['owner'],{
                 **science, 'pipeline':downstream,
                 'owner_ids':note['request']['inputs'].get('owner_ids',[]),

@@ -76,7 +76,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
       - name: Build native creation-recovery admission
         working-directory: rust
-        run: cargo build --locked --release --bin outreach-creation-recovery
+        run: cargo build --locked --release --bin outreach-creation-recovery --bin outreach-note-chain
       - name: ${{ (inputs.action || 'tick') == 'tick' && 'Run coordinator tick' || 'Run coordinator diagnostic' }}
         env:
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}

@@ -739,3 +739,33 @@ invitation`, held for review). First contacts honour every active refusal.
 `registry.preflight` reports `refusal_ids` (all active matches) and
 `reply_refusal_ids` (matches that block replies); the Rust mirror uses
 `registry::reply_refusal`.
+
+Direct short-note collection is opt-in. `note_chain` is an object whose
+`enabled`, `mathesis`, and `firstcontact` members must be JSON booleans; omitted
+members and an absent section mean false. The example sets all three to false.
+Only `enabled: true` together with `mathesis: true` invokes the native
+`outreach-note-chain` bridge. `firstcontact` is reserved for a subsequent PR and
+has no effects here. The standing publication decision, Mathesis deliver mode,
+owner/authorship rules, exact signed final PASS, complete non-trivial closure,
+and explicit Oracle Pro first-known/prior-exists evidence still apply. A Lean
+source URL must pin a public GitHub commit; an unpinned `.lean` reference holds
+the new chain.
+
+The coordinator builds the native helper with creation recovery. It downloads
+immutable reviewed Release artifacts, runs the existing PDF/ZIP validator,
+applies Rust edits atomically against the task revisions and complete input
+snapshot, and force-saves before acknowledging a POST. The claim, collection
+coordinate and immutable request hash precede any POST. Receipt readback verifies
+both public files. Unknown effects, invalid native output and failed saves stop
+execution without a Python policy fallback. Errors appear under `note-chain` in
+the existing private connector diagnostics.
+
+A claimed exact version owns its Mathesis delivery across ticks and toggle
+changes. It cannot create another legacy packaging child. Only provably unstarted
+queued children are superseded; selections and started/uncertain children retain
+their original handles. Earlier pending collections finish first; revisions use
+the greatest verified collected predecessor. Historical selections are never
+redelivered. Disabling either switch stops native progress; frozen claims and
+receipts remain for resumption when both switches are restored. Zenodo continues
+through the existing publication service independently, including later DOI
+updates. This PR does not add first-contact assessment, drafting or mail sending.

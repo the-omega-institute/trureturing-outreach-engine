@@ -30,3 +30,7 @@ path = "src/delivery_outcome.rs"
 [[bin]]
 name = "outreach-creation-recovery"
 path = "src/creation_recovery.rs"
+
+[[bin]]
+name = "outreach-note-chain"
+path = "src/note_chain.rs"

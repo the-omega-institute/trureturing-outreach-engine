@@ -47,6 +47,11 @@
       }
     ]
   },
+  "note_chain": {
+    "enabled": false,
+    "mathesis": false,
+    "firstcontact": false
+  },
   "pipeline": {
     "enabled": false,
     "max_new_tasks_per_tick": 4,

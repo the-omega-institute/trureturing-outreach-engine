@@ -43,8 +43,12 @@ def base(name, operation='collect', state='running', data=None):
         tasks.update(row['id'], row['revision'], state, data if data is not None else dict(agent_id='agt_original', response_id='resp_original'))
         for key in ('sandbox_pool','sandbox_pool_cleanup','sandbox_pool_errors'):tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(key,'[]'))
         initial=runner.dump(tasks);tasks.close()
+    # These committed migration cases use the historical absent-switch config.
+    # Explicit note_chain toggles are covered by the shared note-chain cases.
+    installation = location.example_config()
+    installation.pop('note_chain', None)
     return dict(schema_version=1, id='collection-'+name, stage='collection', operation=operation, source_test=SOURCE,
-                task_id='collection-task', now=runner.NOW, workflow='e'*64, installation=location.example_config(),
+                task_id='collection-task', now=runner.NOW, workflow='e'*64, installation=installation,
                 config=dict(paused=False,kinds={'research':True},max_active=2,agent_template={}),
                 initial_rows=initial,initial_files={},adapter_attributes={'releases':{'repo':'fixture/repo'}},
                 constants={'managed.control.ARTIFACT_WORKERS':1},provider=dict(result=result(),retire={'agent_id':'agt_original','deleted':True,'stopped':True,'errors':[]}),script=[])

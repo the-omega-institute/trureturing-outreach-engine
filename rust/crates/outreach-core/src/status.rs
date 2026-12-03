@@ -1,4 +1,8 @@
 use crate::*;
+pub struct StatusDetails {
+    pub tasks: Vec<Value>,
+    pub pipeline_state: Vec<outreach_model::PipelineEntry>,
+}
 pub struct StatusInput {
     pub rows: Vec<Value>,
     pub counts: Value,
@@ -13,12 +17,15 @@ pub struct StatusInput {
     pub task_cleanup_checks: Vec<Value>,
     pub old_questions: i64,
     pub reply_holding: Value,
+    pub note_chain_refusals: Vec<Value>,
+    pub details: Option<StatusDetails>,
 }
 pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     if env.config.get("paused").is_none() {
         return Err(Error::new("Missing paused"));
     }
     let mut waits = Value::Object(Default::default());
+    let mut detailed_waits = Vec::new();
     let mut waiting = 0;
     if !env.tables["contacts"]["contacts"].is_array() {
         return Err(Error::new("Missing contacts list"));
@@ -41,6 +48,13 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             .filter(|p| array(&p["problem_ids"]).contains(&source["result_id"]))
             .collect();
         let reasons = if contacts.is_empty() {
+            detailed_waits.push(object([
+                ("result_id", source["result_id"].clone()),
+                (
+                    "reason",
+                    string("No verified author contact registered for this result"),
+                ),
+            ]));
             vec!["No verified author contact registered for this result".to_owned()]
         } else {
             let mut reasons = Vec::new();
@@ -49,6 +63,20 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
                 let found =
                     registry::preflight(s(&p["email"]), s(&p["name"]), &env.tables, &persons)?;
                 if !found.is_empty() {
+                    let address = registry::email(&p["email"])?;
+                    let person = persons.iter().find(|person| {
+                        array(&person["emails"])
+                            .iter()
+                            .any(|email| s(email) == address)
+                    });
+                    detailed_waits.push(object([
+                        ("result_id", source["result_id"].clone()),
+                        (
+                            "contact_id",
+                            person.map(|p| p["id"].clone()).unwrap_or(Value::Null),
+                        ),
+                        ("reason", string(found.join(", "))),
+                    ]));
                     reasons.push(found.join(", "));
                 }
             }
@@ -77,6 +105,85 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     } else {
         "unconfigured; requires actual sent/thread receipts".into()
     };
+    // Python preserves the native validator's reason order. An absent cache
+    // bypasses the validator and remains {}, rather than eleven zero counts.
+    let refusals = if input.note_chain_refusals.is_empty() {
+        object([])
+    } else {
+        crate::note_chain::refusal_counts(&object([(
+            "cached",
+            Value::Array(input.note_chain_refusals),
+        )]))?
+    };
+    let mut pipeline = object([
+        ("baseline", input.baseline),
+        ("observed_results", input.sources.len().into()),
+        ("new_results_waiting", waiting.into()),
+        ("source_notes", input.source_notes.into()),
+        ("derived_tasks", input.derived_tasks.into()),
+    ]);
+    if let Some(details) = input.details {
+        use outreach_model::PipelineKey;
+        let mut issues = Vec::new();
+        let mut checks = object([]);
+        let mut backfill = object([]);
+        let mut migration = object([
+            ("pending", 0.into()),
+            ("withdrawn", 0.into()),
+            ("redelivered", 0.into()),
+            ("skipped", 0.into()),
+            ("skipped_reasons", object([])),
+        ]);
+        for entry in details.pipeline_state {
+            let value = entry.payload.into_value();
+            match entry.key {
+                PipelineKey::PriorWorkIssue(_) => issues.push(value),
+                PipelineKey::PriorWorkCheck(key) => checks[key] = value,
+                PipelineKey::PriorWorkBackfill(key) => backfill[key] = value,
+                PipelineKey::MathesisLegacyMigration => migration = value,
+                _ => {}
+            }
+        }
+        pipeline["outreach_waits"] = Value::Array(detailed_waits);
+        pipeline["mailbox_feedback"] = string(feedback);
+        let evidence_failures = checks
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|check| check.get("last_error").is_some())
+            .count();
+        return Ok(object([
+            ("schema_version", 1.into()),
+            ("paused", env.config["paused"].clone()),
+            ("tasks", Value::Array(details.tasks)),
+            ("note_chain_refusals", refusals),
+            ("admission_errors", Value::Array(vec![])),
+            ("connector_errors", Value::Array(vec![])),
+            ("prior_work_issues", Value::Array(issues)),
+            ("prior_work_checks", checks),
+            (
+                "prior_work_evidence_failure_count",
+                evidence_failures.into(),
+            ),
+            ("prior_work_backfill", backfill),
+            (
+                "open_owner_questions_over_2_days",
+                input.old_questions.into(),
+            ),
+            ("counts", input.counts),
+            ("pipeline", pipeline),
+            ("mathesis_legacy_migration", migration),
+            ("lanes", lanes::summary(&input.rows, env)?),
+            ("sandbox_pool_operator_checks", input.pool_operator_checks),
+            (
+                "task_cleanup_operator_checks",
+                Value::Array(input.task_cleanup_checks),
+            ),
+        ]));
+    }
+    pipeline["outreach_wait_count"] = wait_count.into();
+    pipeline["outreach_waits_by_reason"] = waits;
+    pipeline["mailbox_feedback"] = string(feedback);
     let mut admission = Vec::new();
     let mut rejected_count = 0;
     if let Some(entries) = input.rejected.as_object() {
@@ -136,22 +243,11 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
                 }),
             ),
         ),
+        ("note_chain_refusals", refusals),
         ("counts", input.counts.clone()),
         ("counts_by_kind", input.counts_by_kind),
         ("lanes", lanes::summary(&input.rows, env)?),
-        (
-            "pipeline",
-            object([
-                ("baseline", input.baseline),
-                ("observed_results", input.sources.len().into()),
-                ("new_results_waiting", waiting.into()),
-                ("source_notes", input.source_notes.into()),
-                ("derived_tasks", input.derived_tasks.into()),
-                ("outreach_wait_count", wait_count.into()),
-                ("outreach_waits_by_reason", waits),
-                ("mailbox_feedback", string(feedback)),
-            ]),
-        ),
+        ("pipeline", pipeline),
         (
             "open_owner_questions_over_2_days",
             input.old_questions.into(),

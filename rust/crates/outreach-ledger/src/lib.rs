@@ -362,6 +362,61 @@ impl Ledger {
             None => None,
         })
     }
+    /// Only refused short-note caches participate in the public status counts.
+    /// Keep the task and cache paired just as in Python's read-only join.
+    pub fn note_chain_refusals(&self) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare(
+            "SELECT tasks.request,tasks.data,pipeline_state.payload FROM pipeline_state
+             JOIN tasks ON pipeline_state.key='note-chain-blocked:' || tasks.id
+             WHERE tasks.kind='shortnote' AND json_extract(pipeline_state.payload,'$.shadow.outcome')='refused'",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let parse = |index| -> Result<Value> {
+                Ok(CanonValue::parse(&row.get::<_, String>(index)?)?.into_value())
+            };
+            result.push(Value::Object(
+                [
+                    (
+                        "row".into(),
+                        Value::Object(
+                            [("request".into(), parse(0)?), ("data".into(), parse(1)?)]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    ),
+                    ("cache".into(), parse(2)?),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+        }
+        Ok(result)
+    }
+    /// Full status preserves Python's physical arrival order and row key order.
+    pub fn status_tasks(&self) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare("SELECT rowid FROM tasks ORDER BY rowid")?;
+        let arrival = stmt
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.tasks()?
+            .into_iter()
+            .zip(arrival)
+            .map(|(task, arrival)| {
+                let task = task.into_value()?;
+                let order = task["data"]
+                    .get("queue_order")
+                    .cloned()
+                    .unwrap_or(arrival.into());
+                let mut row = Value::Object([("queue_order".into(), order)].into_iter().collect());
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(task.as_object().unwrap().clone());
+                Ok(row)
+            })
+            .collect()
+    }
     pub fn counts(&self, by_kind: bool) -> Result<Value> {
         let mut stmt = self.db.prepare(if by_kind {
             include_str!("counts_kind.sql")

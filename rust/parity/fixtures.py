@@ -75,6 +75,51 @@ def generate(folder):
     fixtures = []
     root = folder / 'empty'; base(root)
     fixtures.append(('empty', root, *build(root, [])))
+    # Status reuses native refusal validation even when the chain is disabled.
+    # Exercise canonical reason order, every binding, ignored records, and the
+    # distinction between no selected caches ({}) and stale caches (all zeros).
+    reasons = ['privacy', 'prior-work', 'joint-work', 'family-hold', 'publication-decision',
+               'deliver-mode', 'owner-authorship', 'existing-executor', 'review-binding',
+               'validation', 'observation-unavailable']
+    for variant in ('current', 'stale', 'unrelated'):
+        root = folder / ('note-chain-' + variant); base(root)
+        path, work = build(root, [])
+        tasks = Tasks(path, clock=lambda: NOW)
+        try:
+            for n, reason in enumerate([*reasons, 'prior-work']):
+                req = request(f'note-{n}', kind='mathesis' if variant == 'unrelated' else 'shortnote')
+                req['inputs'] = {}
+                row = tasks.add(req)
+                data = {'result': {'report': 'Synthetic π result', 'integer': 10**100},
+                        'review': {'verdict': 'HOLD'}, 'note_chain': {'state': 'idle'},
+                        'queue_order': 100 - n}
+                row = tasks.update(row['id'], row['revision'], 'held', data)
+                cache = {'result_hash': digest(data['result']), 'review_hash': digest(data['review']),
+                         'workflow_hash': req['workflow_hash'], 'claim_hash': digest(data['note_chain']),
+                         'shadow': {'outcome': 'refused', 'reason': reason}}
+                if variant == 'stale':
+                    cache[['result_hash', 'review_hash', 'workflow_hash', 'claim_hash'][n % 4]] = '0' * 64
+                tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                 ('note-chain-blocked:' + row['id'], canonical(cache)))
+            # Orphans and nonrefused short notes never reach the validator.
+            tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                             ('note-chain-blocked:orphan', canonical(cache)))
+            req = request('not-refused', kind='shortnote'); tasks.add(req)
+            tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                             ('note-chain-blocked:not-refused', canonical({
+                                 **cache, 'shadow': {'outcome': 'would-deliver', 'reason': 'privacy'}})))
+            for key, value in [
+                ('prior-work-issue:z', {'result_id': 'synthetic-z'}),
+                ('prior-work-issue:a', {'result_id': 'synthetic-a'}),
+                ('prior-work-check:z', {'last_error': 'Synthetic error'}),
+                ('prior-work-check:a', {'last_error': None}),
+                ('prior-work-backfill:z', 'c' * 64),
+                ('mathesis-legacy-migration', {'pending': 3, 'synthetic': 'π'}),
+            ]:
+                tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (key, canonical(value)))
+        finally:
+            tasks.close()
+        fixtures.append((root.name, root, path, work))
     # CMA lifecycle evidence is durable task data; compact status still exposes
     # the existing operator-check projection, with byte-identical Python/Rust output.
     root = folder / 'cma-cleanup'; base(root)

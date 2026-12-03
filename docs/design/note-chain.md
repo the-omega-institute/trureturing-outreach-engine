@@ -64,18 +64,25 @@ end-of-tick save; forced saves remain delivery gates. Stable per-reason counts
 remain visible in status after transient connector diagnostics clear. Transport
 and public-byte observations remain retryable. The chain has a separate 10-second
 cooperative allowance; reconciliation starts its own dedicated slice afterwards.
+The adapter and Rust helper share the allowance in the core policy resource;
+the policy call consumes that slice too. Exhausting this optional slice preserves
+the shared tick's exhaustion and resume flags, so later stages retain starvation
+rotation.
 
 `note_chain.mathesis` accepts booleans and `"shadow"`, validated on load in both
 languages. Shadow evaluates the same candidate and builds the same envelope,
 then returns it before ownership, reservations or effects. It never changes task
 rows, supersedes legacy children, posts or queues a reading link. The legacy path
 continues. Public output contains aggregate counts only: would-deliver, claimed,
-deferred and refusals by reason class. Candidate IDs, work IDs, versions,
+deferred, completed and refusals by reason class. Candidate IDs, work IDs, versions,
 predecessors and full envelopes without file bytes use the private run artifact,
 capped at 2 MiB of valid JSON with an omitted-candidate count and retained for the
-last three workflow runs. Claimed/in-flight rows remain `claimed` after true to
-shadow, with no observation or delivery effects. Refusals may
-persist their digest and fixed reason without claiming tasks. Switching to true
+last three workflow runs. IDs outside the summary's ASCII rule use stable SHA-256
+tokens, including failure summaries and deferred candidates. Claimed/in-flight
+rows remain `claimed` after true to shadow, with no observation or delivery
+effects. Delivered rows whose reading link is queued contribute only to the
+aggregate `completed` count; they produce no candidate or envelope per tick.
+Refusals may persist their digest and fixed reason without claiming tasks. Switching to true
 re-evaluates and acquires ownership normally.
 
 **Gates retained.** Rust enforces these at claim and again before effects:

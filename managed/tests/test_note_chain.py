@@ -668,7 +668,7 @@ class NoteChainTests(unittest.TestCase):
             self.assertEqual(artifact['counts']['would-deliver'], 1)
             self.assertEqual(artifact['counts']['refused']['prior-work'], 1)
 
-    def test_true_to_shadow_reports_claimed_in_flight_and_delivered_handles(self):
+    def test_true_to_shadow_reports_in_flight_handles_and_only_counts_completed_rows(self):
         row = self.reserve(self.setup_chain())
         self.config['note_chain']['mathesis'] = 'shadow'
         artifacts = []
@@ -684,11 +684,17 @@ class NoteChainTests(unittest.TestCase):
         self.run_chain()
         self.config['note_chain']['mathesis'] = 'shadow'
         with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))), \
-             patch.object(n, 'execute', side_effect=AssertionError('delivered shadow performed I/O')):
+             patch.object(n, 'execute', side_effect=AssertionError('delivered shadow performed I/O')), \
+             patch.object(n, 'snapshot', wraps=n.snapshot) as snapshots:
             before = self.ledger.tasks.all()
-            self.run_chain()
+            for _ in range(3):
+                self.run_chain()
             self.assertEqual(self.ledger.tasks.all(), before)
-        self.assertEqual(artifacts[-1]['candidates'][0]['outcome'], 'claimed')
+        self.assertEqual(snapshots.call_count, 3)
+        for artifact in artifacts[-3:]:
+            self.assertEqual(artifact['candidates'], [])
+            self.assertEqual(artifact['counts']['completed'], 1)
+            self.assertEqual(artifact['counts']['claimed'], 0)
         self.assertEqual(self.client.posts, 1)
         self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['phase'], 'delivered')
 
@@ -699,6 +705,9 @@ class NoteChainTests(unittest.TestCase):
         self.config['note_chain']['mathesis'] = 'shadow'
         now = [100.0]
         tick = Tick(seconds=5, clock=lambda: now[0])
+        tick.resume = 'advance'
+        tick.order(['advance', 'delivery', 'maintenance'])
+        tick.current = 'reply-holding'
         self.ledger.tick = tick
         tick.reserve('pipeline', 5, dedicated=True, hold=False)
         artifacts, public = [], []
@@ -719,6 +728,9 @@ class NoteChainTests(unittest.TestCase):
              patch('managed.run_log._upload', side_effect=upload):
             self.run_chain()
         self.assertEqual(effects.call_count, 1)
+        self.assertEqual(tick.current, 'reply-holding')
+        self.assertFalse(tick.exhausted)
+        self.assertEqual(tick.resume, 'advance')
         self.assertEqual(tick.pending['note-chain'], ['note-1', 'note-beta'])
         self.assertEqual(artifacts[0]['counts']['deferred'], 2)
         self.assertEqual([c['outcome'] for c in artifacts[0]['candidates']], ['deferred', 'deferred'])
@@ -729,6 +741,12 @@ class NoteChainTests(unittest.TestCase):
         with control.finished(tick, 'pipeline'), unit(self.ledger, 'pipeline', 'reconcile') as ready:
             self.assertTrue(ready)
             self.assertEqual(tick.limit() - now[0], 5)
+        # A listed legacy stage now exhausts the shared tick and must still
+        # advance rotation. Note-chain's own exhaustion cannot consume it.
+        with control.finished(tick, 'delivery'), unit(self.ledger, 'delivery', 'legacy') as ready:
+            self.assertFalse(ready)
+        self.assertTrue(tick.exhausted)
+        self.assertEqual(tick.resume, 'maintenance')
         self.assertFalse(self.claim())
         self.assertEqual(self.client.posts, 0)
 
@@ -755,9 +773,77 @@ class NoteChainTests(unittest.TestCase):
         native_calls = [call for call in calls.call_args_list if str(call.args[0][0]).endswith('outreach-note-chain')]
         self.assertTrue(any(call.args[0][-1] == '--policy' for call in native_calls))
         for call in native_calls:
-            if call.args[0][-1] != '--policy':
-                self.assertGreater(call.kwargs['timeout'], 0)
-                self.assertLessEqual(call.kwargs['timeout'], 10)
+            self.assertGreater(call.kwargs['timeout'], 0)
+            self.assertLessEqual(call.kwargs['timeout'], 10)
+
+    def test_policy_latency_consumes_allowance_and_timeout_restores_tick(self):
+        from managed.tick import Tick, artifact_io_timeout
+        self.setup_chain()
+        now = [100.0]
+        self.ledger.tick = tick = Tick(seconds=100, clock=lambda: now[0])
+        tick.current = 'reply-holding'
+        tick.resume = 'delivery'
+        native = n.call_native
+        remaining = []
+        def slow(request, *args):
+            remaining.append((args, artifact_io_timeout()))
+            if args == ('--policy',):
+                now[0] += 3
+            return native(request, *args)
+        with patch.object(n, 'call_native', side_effect=slow):
+            self.run_chain()
+        self.assertEqual(remaining[0], (('--policy',), 10))
+        self.assertEqual(remaining[1], (('--plan',), 7))
+        self.assertEqual(self.claim()['phase'], 'delivered')
+        for exhausted in (False, True):
+            with self.subTest(exhausted=exhausted):
+                tick.exhausted = exhausted
+                with patch.object(n.subprocess, 'run', side_effect=subprocess.TimeoutExpired('helper', 10)) as calls:
+                    self.run_chain()
+                self.assertEqual(calls.call_args.kwargs['timeout'], 10)
+                self.assertEqual(tick.current, 'reply-holding')
+                self.assertEqual(tick.exhausted, exhausted)
+                self.assertEqual(tick.resume, 'delivery')
+                self.assertEqual(self.ledger.connector_errors[-1]['error'], 'TimeoutExpired')
+                self.assertIsNone(artifact_io_timeout())
+
+    def test_shadow_mixed_task_ids_remain_distinct_on_refusal_failure_and_deferral(self):
+        import hashlib
+        from managed.tick import Tick
+        ids = ['note-ascii', '笔记甲', '笔记乙', '-note-leading', '_note-leading', '.note-leading']
+        expected = [ids[0]] + ['sha256:' + hashlib.sha256(task_id.encode()).hexdigest() for task_id in ids[1:]]
+        for index, task_id in enumerate(ids):
+            self.setup_chain(task_id, metadata={**self.metadata, 'id': 'work-' + str(index),
+                                                'problem_ids': ['problem-' + str(index)]}, prior_text=None)
+        self.config['note_chain']['mathesis'] = 'shadow'
+        artifacts = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))):
+            self.run_chain()
+            self.run_chain()
+            # Exercise the adapter's raw-ID observation-failure summaries too.
+            with patch.object(n, 'native', side_effect=RuntimeError('synthetic failure')):
+                self.run_chain()
+            now = [100.0]
+            self.ledger.tick = Tick(seconds=100, clock=lambda: now[0])
+            native = n.call_native
+            def expire_after_plan(request, *args):
+                value = native(request, *args)
+                if args == ('--plan',):
+                    now[0] += 11
+                return value
+            with patch.object(n, 'call_native', side_effect=expire_after_plan):
+                self.run_chain()
+        self.assertEqual(len(artifacts), 4)
+        for artifact in artifacts:
+            self.assertEqual([candidate['note_id'] for candidate in artifact['candidates']], expected)
+            self.assertEqual(len(artifact['candidates']), len(ids))
+        for artifact in artifacts[:2]:
+            self.assertEqual(artifact['counts']['refused']['prior-work'], len(ids))
+            self.assertEqual(artifact['counts']['deferred'], 0)
+        self.assertEqual(artifacts[2]['counts']['refused']['observation-unavailable'], len(ids))
+        self.assertEqual(artifacts[3]['counts']['deferred'], len(ids))
+        self.assertEqual(self.client.posts, 0)
+        self.assertFalse(any(error.get('error') == 'CalledProcessError' for error in self.ledger.connector_errors))
 
     def test_private_artifact_is_capped_valid_json_and_counts_omissions(self):
         record = {'note_id': 'synthetic-large', 'outcome': 'would-deliver', 'reason': '',

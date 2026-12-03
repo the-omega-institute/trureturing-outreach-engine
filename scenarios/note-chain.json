@@ -6237,9 +6237,11 @@
     "test_cache_records_wait_for_end_of_tick_save_and_status_retains_refusals",
     "test_shadow_cache_skips_downloads_and_unrelated_rows_and_config",
     "test_code_revision_invalidates_refusal_and_shadow_success_caches",
-    "test_true_to_shadow_reports_claimed_in_flight_and_delivered_handles",
+    "test_true_to_shadow_reports_in_flight_handles_and_only_counts_completed_rows",
     "test_shadow_budget_defers_every_unfinished_candidate_and_reconcile_gets_its_slice",
     "test_native_and_artifact_timeouts_use_remaining_allowance",
+    "test_policy_latency_consumes_allowance_and_timeout_restores_tick",
+    "test_shadow_mixed_task_ids_remain_distinct_on_refusal_failure_and_deferral",
     "test_private_artifact_is_capped_valid_json_and_counts_omissions"
   ],
   "tick_sequences": [

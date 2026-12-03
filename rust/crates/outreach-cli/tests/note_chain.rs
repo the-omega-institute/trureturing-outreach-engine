@@ -301,6 +301,21 @@ fn lost_post_receipt_readback_and_reading_link_sequence() {
     let done = invoke(&input);
     assert!(done["effect"].is_null());
     assert!(done["edits"].as_array().expect("edits").is_empty());
+    input["snapshot"]["config"]["note_chain"]["mathesis"] = string("shadow");
+    for _ in 0..3 {
+        let plan = invoke_args(&input, &["--plan"]);
+        assert!(plan["plans"].as_array().unwrap().is_empty());
+        assert_eq!(plan["completed"], 1);
+    }
+    // A delivered legacy handle has the same bounded telemetry treatment.
+    input["snapshot"]["rows"][0]["data"]["note_chain"] = Value::Null;
+    let plan = invoke_args(&input, &["--plan"]);
+    assert!(plan["plans"].as_array().unwrap().is_empty());
+    assert_eq!(plan["completed"], 1);
+    input["snapshot"]["rows"][0]["data"]["mathesis_delivery"]["public_link"] = Value::Null;
+    let plan = invoke_args(&input, &["--plan"]);
+    assert_eq!(plan["plans"][0]["id"], input["task_id"]);
+    assert_eq!(plan["completed"], 0);
 }
 
 #[test]

@@ -99,16 +99,22 @@ fn public_reason(reason: &str) -> &'static str {
     }
     "validation"
 }
-fn safe_id(value: &Value) -> Value {
+pub(super) fn summary_id(value: &Value) -> Value {
+    let Some(id) = value.as_str() else {
+        return Value::Null;
+    };
     if crate::regex(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$").is_ok_and(|r| r.is_match(s(value))) {
         value.clone()
     } else {
-        Value::Null
+        // Task IDs accepted by the legacy ledger include Unicode and leading
+        // punctuation. Keep them distinct without exposing arbitrary text in
+        // summaries. The prefix is itself safe, so normalization is idempotent.
+        string(format!("sha256:{}", sha256(id.as_bytes())))
     }
 }
 pub(super) fn summary(row: &Value, metadata: &Value, reason: &str, envelope: &Value) -> Value {
     object([
-        ("note_id", safe_id(&row["id"])),
+        ("note_id", summary_id(&row["id"])),
         (
             "outcome",
             string(
@@ -129,7 +135,7 @@ pub(super) fn summary(row: &Value, metadata: &Value, reason: &str, envelope: &Va
                 },
             ),
         ),
-        ("work_id", safe_id(&metadata["id"])),
+        ("work_id", summary_id(&metadata["id"])),
         (
             "version",
             metadata["revision"]

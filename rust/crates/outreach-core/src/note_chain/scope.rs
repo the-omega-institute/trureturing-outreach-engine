@@ -123,6 +123,7 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         return Ok(object([
             ("schema", string(SCHEMA)),
             ("plans", Value::Array(vec![])),
+            ("completed", 0.into()),
         ]));
     }
     let rows = array(&snapshot["rows"]);
@@ -172,10 +173,21 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
     }
     let people = crate::registry::people(&snapshot["tables"])?;
     let mut plans = vec![];
+    let mut completed = 0_u64;
     for row in rows.iter().filter(|r| {
         r["kind"] == "shortnote" && requested.is_none_or(|scope| scope["id"] == r["id"])
     }) {
         let old = &row["data"]["note_chain"];
+        let delivery = &row["data"]["mathesis_delivery"];
+        if shadow(&snapshot["config"])
+            && delivery["phase"] == "delivered"
+            && delivery["public_link"]["phase"] == "queued"
+        {
+            // Completed handles contribute one aggregate count, never a
+            // repeated candidate/envelope or a dependency projection.
+            completed += 1;
+            continue;
+        }
         let claimed_shadow =
             shadow(&snapshot["config"]) && (owns(row) || truth(&row["data"]["mathesis_delivery"]));
         let children: Vec<_> = rows
@@ -184,7 +196,7 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
             .collect();
         let changed = truth(old) && !owns(row);
         if claimed_shadow {
-            // Retain in-flight and completed handles in shadow telemetry.
+            // Retain handles that still have delivery or reading-link work.
         } else if changed {
             if truth(&old["hold_reason"]) {
                 continue;
@@ -337,5 +349,6 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
     Ok(object([
         ("schema", string(SCHEMA)),
         ("plans", Value::Array(plans)),
+        ("completed", completed.into()),
     ]))
 }

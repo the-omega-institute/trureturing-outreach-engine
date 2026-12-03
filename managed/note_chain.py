@@ -20,6 +20,7 @@ SCHEMA = 'outreach.note-chain.v1'
 # Two reviewed files plus their public readbacks, each at the existing 30 MiB
 # limit, require 160 MiB of base64 before snapshot and evidence overhead.
 MAX_JSON = 224 * 1024 * 1024
+POLICY = ENGINE_ROOT / 'rust/crates/outreach-core/src/note_chain/policy.json'
 
 
 def owns(row):
@@ -244,8 +245,9 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
     if switches.get('enabled') is not True or switches.get('mathesis') not in (True, 'shadow'):
         return
     try:
-        policy = call_native({}, '--policy')
-        seconds = policy['budget_seconds']
+        # Read the Rust policy before launching its helper so even --policy is
+        # bounded by the allowance. A stale binary must not extend this slice.
+        seconds = json.loads(POLICY.read_text())['budget_seconds']
     except Exception as error:
         ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
         print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
@@ -253,17 +255,29 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
     outer = getattr(ledger, 'tick', None)
     tick = outer or Tick(seconds=seconds)
     previous = tick.current
+    rotation = tick.exhausted, tick.resume
     tick.reserve('note-chain', seconds, dedicated=True, hold=False)
     tick.current = 'note-chain'
     tick.stage_started['note-chain'] = tick.clock()
     ledger.tick = tick
     try:
+        try:
+            with artifact_io_budget(tick.clock, tick.limit()):
+                policy = call_native({}, '--policy')
+            require(policy['budget_seconds'] == seconds, 'Note-chain policy differs from native helper')
+        except Exception as error:
+            ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
+            print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
+            return
         with phase(ledger, 'note-chain'):
             _advance(ledger, config, root, folder, client, secret, note_gh)
     except Exception as error:
         ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
     finally:
         tick.current = previous
+        # This optional allowance owns its pending work, not starvation
+        # rotation. A later legacy stage must still record its own exhaustion.
+        tick.exhausted, tick.resume = rotation
         tick.finished.add('note-chain')
         if outer is None:
             del ledger.tick
@@ -288,6 +302,8 @@ def _advance(ledger, config, root, folder, client=None, secret=None, note_gh=Non
             value = call_native({'snapshot': snapshot(ledger, config, root), 'secret': secret}, '--plan')
         require(value.get('schema') == SCHEMA and isinstance(value.get('plans'), list), 'Invalid native note-chain plan')
         scopes = value['plans']
+        completed = value['completed']
+        require(type(completed) is int and completed >= 0, 'Invalid native completed count')
     except Exception as error:
         ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
         print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
@@ -377,21 +393,19 @@ def _advance(ledger, config, root, folder, client=None, secret=None, note_gh=Non
         if shadow and not shadow_done and not deferred:
             # Mechanical failure/deferral telemetry, never a policy fallback or
             # an effect authorization. Every planned candidate gets one line.
-            note_id = scope['id']
-            if not (isinstance(note_id, str) and 0 < len(note_id) <= 200 and
-                    all(c.isascii() and (c.isalnum() or c in '._:-') for c in note_id)):
-                note_id = None
-            record_shadow({'note_id': note_id, 'outcome': 'refused', 'reason': 'observation-unavailable',
+            # The Rust report normalizes this raw ID with the reducer's rule.
+            record_shadow({'note_id': scope['id'], 'outcome': 'refused', 'reason': 'observation-unavailable',
                            'work_id': None, 'version': None, 'predecessor': None, 'envelope': None})
 
-    if shadow and scopes:
+    if shadow and (scopes or completed):
         # Reuse the existing private run-artifact upload and bounded retention.
         # Envelopes contain descriptors only; downloaded file bytes stay local.
         from . import run_log
         # Reporting must still account for expired candidates. Give its local
         # reduction and private upload a fresh, equally bounded I/O window.
         with artifact_io_budget(tick.clock, tick.clock() + tick.reserves['note-chain']):
-            report = call_native({'planned': [scope['id'] for scope in scopes], 'candidates': shadow_records}, '--report')
+            report = call_native({'planned': [scope['id'] for scope in scopes], 'candidates': shadow_records,
+                                  'completed': completed}, '--report')
             line = 'note-chain-shadow ' + canonical(report['counts'])
             print(line, file=sys.stderr, flush=True)
             emit = run_log.OUTPUT.get()

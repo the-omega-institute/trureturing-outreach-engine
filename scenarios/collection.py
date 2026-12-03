@@ -70,6 +70,7 @@ def execute(case, ledger, root, cma):
                 observations.append(['history_slot',True])
             return original_retire(*args,**kwargs)
         with schedule, ExitStack() as stack:
+            stack.enter_context(patch.object(control, 'ROOT', root))
             original_units=control.units
             def units(ledger,lane,rows,**kwargs):
                 # Recovery/health are separate stage ports; only advance units
@@ -77,6 +78,9 @@ def execute(case, ledger, root, cma):
                 if lane!='advance':return
                 for row in original_units(ledger,lane,rows,**kwargs):
                     if case.get('trace_order'):observations.append(['visit',row['id']])
+                    # Claim-boundary cases cover admission separately. These
+                    # cases isolate the coordinator's dynamic scheduling passes.
+                    if case.get('queue_order_only') and row['state']=='queued':continue
                     if row['id']=='queued' and case.get('queued_elapsed'):ledger._collection_clock[0]=max(ledger._collection_clock[0],case['queued_elapsed'])
                     yield row
             stack.enter_context(patch.object(control,'units',units))

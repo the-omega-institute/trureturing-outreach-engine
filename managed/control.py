@@ -2516,6 +2516,20 @@ def stage_reserves(budget):
             'pipeline':min(float(env('OUTREACH_PIPELINE_RESERVE_SECONDS','30')),0.05*budget)}
 
 
+def downstream_order(rows, config, correspondence=()):
+    """Finish reviewed-note chains in their existing queued positions.
+
+    Only the chain's positions change hands. In particular, followup is a
+    separate line and keeps its place, as do reply and correspondence lanes.
+    The stable partition retains each class's existing admission priorities.
+    """
+    def chain(r):
+        return r.get('state') == 'queued' and lane_of(r, config, correspondence) in {
+            'firstcontact', 'mathesis', 'shortnote'}
+    queued=iter(sorted((r for r in rows if chain(r)),key=lambda r:r['kind']=='shortnote'))
+    return [next(queued) if chain(r) else r for r in rows]
+
+
 def dispatch_order(rows, config=None, correspondence=(), deferred=None):
     """Order CMA work, giving the reply lane the first queued admission pass."""
     # Advance running/finished work first: collecting results and retiring their
@@ -2526,14 +2540,17 @@ def dispatch_order(rows, config=None, correspondence=(), deferred=None):
                                      r.get('queue_order',0)))
     config = config or {}
     ordered = interleave(ordered, config, correspondence)
+    deferred = deferred or {}
     if correspondence_priority(config):
-        deferred = deferred or {}
         ordered.sort(key=lambda r: (
             r['state'] == 'queued',
             r['state'] == 'queued' and lane_of(r, config, correspondence) != 'reply',
             r['state'] == 'queued' and lane_of(r, config, correspondence) != 'correspondence',
             deferred.get(r['id'], len(deferred)) if r['state'] == 'queued' else 0))
-    return ordered
+    elif deferred:
+        ordered.sort(key=lambda r:(r['state']=='queued',
+                     deferred.get(r['id'],len(deferred)) if r['state']=='queued' else 0))
+    return downstream_order(ordered, config, correspondence)
 
 
 def queued_gates(row,tasks,revisions=None):
@@ -2811,9 +2828,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         prioritize_queued = correspondence_priority(config)
         if tick:
             work=sorted(work,key=lambda r:priority.get(r['id'],len(priority)))
-            if not prioritize_queued:
-                ordered=[r for r in work if 'history_task' not in r]
             deferred=set(priority)
+        if not prioritize_queued:
+            # Saved queue positions still get their earlier turn, but the chain
+            # fills them downstream-first. Keep this local scheduling membership
+            # separate from the tick's original durable deferral handles.
+            reordered=downstream_order(work, config, correspondence)
+            deferred={new['id'] for old,new in zip(work,reordered) if old['id'] in deferred}
+            work=reordered
+            ordered=[r for r in work if 'history_task' not in r]
         # 1) observe live CMA work/recover failures, 2) admit queued work,
         # 3) collect completed results and retry newly available capacity,
         # 4) cleanup-only rows. Slot-releasing stops still precede admissions;

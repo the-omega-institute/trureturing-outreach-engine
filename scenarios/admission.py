@@ -3,7 +3,7 @@
 No Agent transport is emulated: each claim uses Tasks.claim, then the host's
 claim unit declines further work before any creation intent or external write.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,7 +36,9 @@ def execute(case, ledger, root):
 
     @contextmanager
     def unit(ledger, lane, key, step=None):
-        if step == 'claim':
+        # First contacts have passed queued/slot/credit gates at this point;
+        # stop before mailbox hydration, which has independent parity coverage.
+        if step == 'claim' or (step == 'firstcontact-history' and case.get('claim_firstcontact')):
             row = tasks.claim(key, case['config']['max_active'])
             requests.append(row['request'])
             yield False
@@ -47,12 +49,22 @@ def execute(case, ledger, root):
     def credit(self, row, **kwargs):
         return row['id'] not in case.get('slot_blocked', []) and allow(self, row, **kwargs)
 
-    with patch.object(control, 'unit', unit), \
+    with ExitStack() as stack, patch.object(control, 'unit', unit), \
+            patch.object(control, 'ROOT', root), \
             patch.object(control, 'current_policy_revision', return_value=None), \
             patch.object(control, 'request_binding', binding), \
             patch.object(control, 'legacy_workflow', return_value=case.get('legacy_workflow')), \
             patch.object(control.CreditGate, 'allow', credit), \
             patch.object(ledger, 'save', lambda *a, **kw: None):
+        if 'pool_available' in case:
+            from managed.sandbox_pool import SandboxPool
+            def health(pool, *args, **kwargs):pool.available.update(case['pool_available'])
+            stack.enter_context(patch.object(SandboxPool, 'health', health))
+            stack.enter_context(patch.object(SandboxPool, 'idle', lambda *a, **kw: None))
+        if 'previous_units' in case:
+            from managed.tick import Tick
+            tick=Tick(540,clock=lambda:0.0);tick.bind(ledger);tick.current='advance'
+            tick.previous=case['previous_units']
         control.advance(ledger, SimpleNamespace(), case['config'], root,
                         revision=case['revision'])
     return requests

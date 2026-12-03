@@ -1242,7 +1242,7 @@ fn advance_order(
     rows: &[Value],
     config: &Value,
     entries: &Value,
-    deferred: &BTreeMap<String, usize>,
+    deferred: &mut BTreeMap<String, usize>,
     correspondence: &BTreeSet<String>,
     quota_lanes: &BTreeSet<String>,
     admit_before_deferred: bool,
@@ -1264,6 +1264,19 @@ fn advance_order(
     });
     let priority_queued = truth(&config["sandbox_pool"]["prioritize_correspondence_notes"]);
     if !priority_queued {
+        // Fill saved chain positions downstream-first without changing the
+        // durable deferral handles or the positions of other lanes/work tiers.
+        let reordered = crate::admission::downstream_order(&work, config, correspondence);
+        *deferred = work
+            .iter()
+            .zip(&reordered)
+            .filter_map(|(old, new)| {
+                deferred
+                    .get(s(&old["id"]))
+                    .map(|index| (s(&new["id"]).to_owned(), *index))
+            })
+            .collect();
+        work = reordered;
         ordered = work
             .iter()
             .filter(|row| row.get("history_task").is_none())
@@ -1356,7 +1369,7 @@ pub fn advance(
             .map(|f| (runtime.limit() - started).max(0.) * f),
         elapsed: 0.,
     };
-    let deferred: BTreeMap<_, _> = p
+    let mut deferred: BTreeMap<_, _> = p
         .previous("advance")
         .into_iter()
         .enumerate()
@@ -1450,7 +1463,7 @@ pub fn advance(
         &ordered_rows,
         &r.environment.config,
         &r.state("sandbox_pool"),
-        &deferred,
+        &mut deferred,
         &correspondence,
         &quota_lanes,
         !admission_groups(r, pool.as_ref()).is_empty(),

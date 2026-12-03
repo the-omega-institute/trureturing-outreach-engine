@@ -910,7 +910,7 @@ fn retire(
     {
         return Ok(());
     }
-    if !budget.allow(r, pool, runtime, s(&row["id"])) || !p.allow("advance", s(&row["id"])) {
+    if !budget.allow(r, pool) || !p.allow("advance", s(&row["id"])) {
         return Ok(());
     }
     let started = runtime.now();
@@ -1150,6 +1150,7 @@ fn admission_groups(
             let mailbox = &row["data"]["mailbox_retry"];
             row["state"] == "queued"
                 && truth(&config["kinds"][s(&row["kind"])])
+                && credit_allows(r, row)
                 && busy.is_disjoint(&owners(row, &ignore))
                 && !(recovery["status"] == "lookup-pending"
                     || (recovery["scope"] == "observation"
@@ -1168,26 +1169,44 @@ fn admission_groups(
         .map(|(group, _)| group)
         .collect()
 }
+// CreditGate.allow(reserve=False): inspect the durable probe without claiming it.
+fn credit_allows(r: &Replay<'_>, row: &Value) -> bool {
+    let block = r.state("credit_block");
+    if !truth(&block) {
+        return true;
+    }
+    if truth(&block["probe_task"]) {
+        return block["probe_task"] == row["id"];
+    }
+    let oldest = r
+        .rows("tasks")
+        .iter()
+        .filter(|row| {
+            row["state"] == "credit-wait"
+                && !truth(&row["data"]["credit_retry_exhausted"])
+                && truth(&r.environment.config["kinds"][s(&row["kind"])])
+        })
+        .min_by(|a, b| {
+            let since = |row: &Value| {
+                row["data"]
+                    .get("credit_wait_since")
+                    .unwrap_or(&row["updated"])
+                    .as_f64()
+                    .unwrap_or(0.)
+            };
+            since(a).total_cmp(&since(b))
+        });
+    oldest.map_or(row["state"] == "queued", |oldest| oldest["id"] == row["id"])
+}
 struct RetirementBudget {
     limit: Option<f64>,
     elapsed: f64,
 }
 impl RetirementBudget {
-    fn allow(
-        &self,
-        r: &Replay<'_>,
-        pool: Option<&crate::sandbox_pool::SandboxPool>,
-        runtime: &mut impl Runtime,
-        key: &str,
-    ) -> bool {
-        if self.limit.is_some_and(|limit| self.elapsed >= limit)
-            && !admission_groups(r, pool).is_empty()
-        {
-            runtime.defer(key);
-            false
-        } else {
-            true
-        }
+    fn allow(&self, r: &Replay<'_>, pool: Option<&crate::sandbox_pool::SandboxPool>) -> bool {
+        // Share-only skips retain their normal tier; total exhaustion has its
+        // own deferral path before this check.
+        self.limit.is_none_or(|limit| self.elapsed < limit) || admission_groups(r, pool).is_empty()
     }
 }
 fn row_tier(row: &Value) -> u8 {
@@ -1305,21 +1324,12 @@ pub fn advance(
         "Invalid result unit budget seconds",
     )?;
     let started = options.stage_started.unwrap_or(runtime.now());
-    let advance_config = r.environment.config.get("advance").filter(|v| !v.is_null());
-    let retire_fraction = advance_config.map(|v| {
-        v.get("retire_budget_fraction")
-            .map_or(Some(0.5), Value::as_f64)
-    });
-    require(
-        retire_fraction.is_none_or(|v| v.is_some_and(|f| f.is_finite() && f > 0. && f <= 1.)),
-        "Invalid advance.retire_budget_fraction",
-    )?;
-    let pool = advance_config
+    let retire_fraction = crate::lanes::validate_advance(&r.environment.config)?;
+    let pool = retire_fraction
         .and(options.admission_pool.as_ref())
         .map(|v| crate::sandbox_pool::SandboxPool::restored(v.clone()));
     let mut retirement_budget = RetirementBudget {
         limit: retire_fraction
-            .flatten()
             .filter(|_| runtime.tick())
             .map(|f| (runtime.limit() - started).max(0.) * f),
         elapsed: 0.,
@@ -1469,14 +1479,25 @@ pub fn advance(
                 }
                 // Admit free groups before cleanup in any group. Full groups
                 // still free slots before their own queued admission pass.
+                let retry = object([("admission_retry", Value::Array(ready.clone()))]);
                 early.extend(ready);
                 early.extend(needed);
                 early.extend(queued);
-                // Collection and its queued retry retain their original turn.
+                // Running results keep their collection window before cleanup.
                 early.push(rows.remove(index));
                 early.extend(late);
+                early.push(retry);
                 rows.splice(index..index, early);
             }
+            continue;
+        }
+        if let Some(retries) = original.get("admission_retry") {
+            let retries: Vec<_> = array(retries)
+                .iter()
+                .filter(|row| r.task(&row["id"]).is_ok_and(|r| r["state"] == "queued"))
+                .cloned()
+                .collect();
+            rows.splice(index..index, retries);
             continue;
         }
         if truth(&original["collection_barrier"]) {
@@ -1516,7 +1537,7 @@ pub fn advance(
                 if active(&r.task(&original["history_task"])?["state"]) {
                     return Ok(());
                 }
-                if !retirement_budget.allow(r, pool.as_ref(), runtime, key) {
+                if !retirement_budget.allow(r, pool.as_ref()) {
                     return Ok(());
                 }
                 if !runtime.history_slot() {

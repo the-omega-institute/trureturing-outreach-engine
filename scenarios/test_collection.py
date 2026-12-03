@@ -196,7 +196,7 @@ def candidates():
             c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
         c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
         yield c
-    for name in ('free-slot','full-group','budget','quarter','legacy','default','saved','saved-full-group','reserved','disabled','paused','max-active','unobserved','other-group','mixed-groups','no-queue','slow-error','held','failed','owner-busy','retry-wait'):
+    for name in ('free-slot','full-group','budget','two-ticks','credit-block','credit-probe','quarter','legacy','default','saved','saved-full-group','reserved','disabled','paused','max-active','unobserved','other-group','mixed-groups','no-queue','slow-error','held','failed','owner-busy','retry-wait'):
         c=base('admission-'+name,'advance','awaiting-review',dict(agent_id='agt_original',sandbox_id='sbx_notes',pool_sandbox_id='sbx_notes',result=result()))
         c['tick_seconds']=100;c['trace_order']=True;c['config']['max_active']=10
         c['config']['sandbox_pool']={'max_sandboxes':2,'agents_per_sandbox':2 if name in {'full-group','saved-full-group','mixed-groups'} else 3 if name=='reserved' else 10,
@@ -209,7 +209,7 @@ def candidates():
             rr=copy.deepcopy(original);rr.update(id=task,owner=task,state=state,data=data,kind=kind)
             rr['request'].update(id=task,owner=task,kind=kind);rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
         if name!='no-queue':add('queued','queued',{})
-        for i in range(3 if name in {'budget','slow-error'} else 1):
+        for i in range(3 if name in {'budget','slow-error','two-ticks','credit-block','credit-probe'} else 1):
             add('retire-'+str(i),'awaiting-review',dict(agent_id='agt_retire_'+str(i),pool_sandbox_id='sbx_notes',result=result('retire-'+str(i))))
         add('running','running',dict(agent_id='agt_running',response_id='resp_running'))
         if name=='owner-busy':c['initial_rows']['tasks']['rows'][-1]['owner']='queued'
@@ -225,13 +225,27 @@ def candidates():
         if name=='disabled':c['config']['kinds']['research']=False
         if name=='paused':c['config']['paused']=True
         if name=='max-active':c['config']['max_active']=1
+        if name in {'credit-block','credit-probe'}:
+            c['initial_rows']['pipeline_state']['rows'].append({'key':'credit_block','payload':{
+                'since':runner.NOW-60,'last_probe_at':runner.NOW,'probe_task':'blocked-probe' if name=='credit-block' else None}})
+            c['tick_seconds']=300
+            c['config']['advance']['retire_budget_fraction']=0.1
         c['pool_available']=['sbx_notes','sbx_mail']
         if name=='unobserved':c['pool_available']=[]
         for state in c['initial_rows']['pipeline_state']['rows']:
             if state['key']=='sandbox_pool':state['payload']=[{'sandbox_id':'sbx_'+group,'workspace_id':'ws_'+group,'group':group,'state':'active','agents_placed':1,'idle_since':0} for group in ('notes','mail')]
-        c['provider']['retire_seconds']=25 if name in {'budget','quarter','slow-error','legacy','no-queue'} else 0
+        c['provider']['retire_seconds']=25 if name in {'budget','quarter','slow-error','legacy','no-queue','two-ticks','credit-block','credit-probe'} else 0
+        if name=='two-ticks':c['provider']['response_status']='in_progress'
         if name=='slow-error':c['provider']['retire_error']={'type':'TimeoutError','message':'Synthetic slow retirement'}
         c['saved_input']={'generation':7,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
+        if name=='two-ticks':
+            c['id']='collection-admission-two-ticks-1'
+            first=capture(copy.deepcopy(c))
+            yield c
+            c=copy.deepcopy(c);c['id']='collection-admission-two-ticks-2'
+            c['initial_rows']=first['expected_final_rows'];c['previous_units']=first['tick_state']['pending']
+            c['now']+=1800;c['provider']['response_status']='completed'
+            c['saved_input']={'generation':8,'digest':digest(c['initial_rows']),'logical_digest':digest(c['initial_rows'])}
         yield c
     c=base('history-reactivated','advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',execution_history=[{'agent_id':'agt_history_old'}]))
     rr=copy.deepcopy(row(c));rr.update(id='other-history',state='superseded',owner='other',data={'execution_history':[{'agent_id':'agt_other_'+str(i)} for i in range(6)]});rr['request'].update(id='other-history',owner='other');rr['request_hash']=digest(rr['request']);c['initial_rows']['tasks']['rows'].append(rr)
@@ -362,7 +376,7 @@ class CollectionTests(unittest.TestCase):
                 retired=[e for e in case['script'] if e['adapter']=='cma' and e['method']=='retire']
                 if name in {'budget','slow-error'}:
                     self.assertEqual(len(retired),2)
-                    self.assertEqual(case['tick_state'],{'pending':{'advance':['retire-0','retire-1','retire-2','history-history-0']},'exhausted':False,'resume':None})
+                    self.assertEqual(case['tick_state'],{'pending':{},'exhausted':False,'resume':None})
                     rows=case['expected_final_rows']['tasks']['rows']
                     for rr in rows:
                         if rr['id'].startswith('retire-'):self.assertNotIn('cleanup',rr['data'])
@@ -373,7 +387,23 @@ class CollectionTests(unittest.TestCase):
                     self.assertFalse(case['tick_state']['pending'])
                 if name=='quarter':
                     self.assertEqual(len(retired),1)
-                    self.assertEqual(case['tick_state']['pending']['advance'],['collection-task','retire-0','history-history-0'])
+                    self.assertFalse(case['tick_state']['pending'])
+                if name=='credit-block':
+                    self.assertEqual(len(retired),6)
+                    self.assertFalse(case['tick_state']['pending'])
+                if name=='credit-probe':
+                    self.assertEqual(len(retired),2)
+                    self.assertFalse(case['tick_state']['pending'])
+                if name=='two-ticks-1':
+                    self.assertFalse(case['tick_state']['pending'])
+                    for rr in case['expected_final_rows']['tasks']['rows']:
+                        if rr['id'] in {'retire-1','retire-2'}:self.assertNotIn('cleanup',rr['data'])
+                if name=='two-ticks-2':
+                    self.assertEqual(visits[0],'running')
+                    self.assertLess(visits.index('queued'),visits.index('retire-1'))
+                    self.assertLess(visits.index('running',1),visits.index('retire-1'))
+                    calls=[(e['method'],e['args'][0] if e['args'] else None) for e in case['script'] if e['adapter']=='cma']
+                    self.assertLess(calls.index(('response','resp_running')),calls.index(('retire','agt_retire_1')))
 
     def test_uncertain_stop_uses_python_transport_recovery_record(self):
         case=next(c for c in candidates() if c['id']=='collection-slot-uncertain-stop')

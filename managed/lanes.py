@@ -21,6 +21,8 @@ def lane(row, config, correspondence=()):
 
 
 def validate(config):
+    from .location import validate_advance
+    validate_advance(config)
     # Older/offline callers can omit the quota policy.
     if type(config.get('followup_lane',False)) is not bool:
         raise ValueError('followup_lane must be a boolean')

@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from managed.cma import CMA as RESTCMA, CMARequestError
 from managed.control import Ledger, advance
 from managed.queue import canonical
-from managed.sandbox_pool import CAPACITY_BLOCK_SECONDS, POOL_WAIT_SECONDS, SandboxPool, summary
+from managed.sandbox_pool import CAPACITY_BLOCK_SECONDS, POOL_WAIT_SECONDS, SandboxPool, live_reference, summary
 from managed.tick import Tick
 from test_tasks import CMA, Releases, request
 from test_tasks import use_fixture_workflow_revisions
@@ -129,6 +129,61 @@ class PoolFixture:
         self.ledger.tasks.close();self.folder=self.folder/'restore';self.folder.mkdir()
         self.ledger=Ledger(self.remote,self.folder)
         self.ledger.tasks.clock=lambda:self.now
+
+
+class AdmissionRetirementTests(PoolFixture,unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg['advance']={'retire_budget_fraction':0.5}
+        self.cfg['sandbox_pool']={'max_sandboxes':2,'agents_per_sandbox':3,
+            'groups':[{'name':'notes','kinds':['research'],'max_sandboxes':2}]}
+        self.clock=[0.0];self.events=[];self.retirement_loads=[]
+        self.entry=self.seed_pool()[0];self.entry['group']='notes'
+        self.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',
+                                     (canonical([self.entry]),'sandbox_pool'))
+        self.cma.before_admit=lambda agent,prompt,key:self.events.append(('admit',agent))
+        retire=self.cma.retire
+        def timed_retire(agent,*args,**kwargs):
+            self.retirement_loads.append(sum(live_reference(r,self.entry) for r in self.ledger.tasks.all()))
+            self.events.append(('retire',agent));self.clock[0]+=25
+            return retire(agent,*args,**kwargs)
+        self.cma.retire=timed_retire
+
+    def finished(self,number):
+        row=self.occupy(self.entry,number,state='awaiting-review')
+        data={**row['data'],'result':{'schema_version':1,'task_id':row['id'],
+            'outcome':'completed','report':'Checked synthetic result.','artifacts':[],'packet':None}}
+        return self.ledger.tasks.update(row['id'],row['revision'],row['state'],data)
+
+    def timed_tick(self,previous=()):
+        tick=Tick(400,clock=lambda:self.clock[0]);tick.bind(self.ledger)
+        tick.current='advance';tick.stages=['advance','delivery']
+        tick.previous={'advance':list(previous)};tick.pending={'advance':list(previous)}
+        self.tick()
+        return tick
+
+    def test_free_group_reuses_retired_slots_before_creating_sandbox(self):
+        finished=[self.finished(i) for i in range(2)]
+        queued=[self.queue('queued-'+str(i)) for i in range(3)]
+        tick=self.timed_tick()
+        self.assertEqual([event[0] for event in self.events],['admit','retire','retire','admit','admit'])
+        self.assertEqual(len(self.cma.creates),3)
+        self.assertTrue(all(body.get('workspace_id')==self.entry['workspace_id'] for body in self.cma.creates.values()))
+        self.assertTrue(all(self.ledger.tasks.get(r['id'])['state']=='running' for r in queued))
+        self.assertTrue(all(self.ledger.tasks.get(r['id'])['data']['cleanup']['deleted'] for r in finished))
+        self.assertFalse(any(tick.pending.values()))
+
+    def test_admission_fills_group_and_lifts_retirement_cap_in_same_tick(self):
+        first,second=[self.finished(i) for i in range(2)]
+        queued=[self.queue('queued-'+str(i)) for i in range(3)]
+        self.cfg['advance']['retire_budget_fraction']=0.025  # 10 s; one retirement spends 25 s.
+        tick=self.timed_tick([first['id']])
+        self.assertEqual([event[0] for event in self.events],['retire','admit','admit','retire','admit'])
+        self.assertEqual(self.retirement_loads,[2,3])
+        self.assertTrue(self.ledger.tasks.get(second['id'])['data']['cleanup']['deleted'])
+        self.assertTrue(all(self.ledger.tasks.get(r['id'])['state']=='running' for r in queued))
+        self.assertTrue(all(body.get('workspace_id')==self.entry['workspace_id'] for body in self.cma.creates.values()))
+        self.assertFalse(any(tick.pending.values()))
 
 
 class PoolTests(PoolFixture,unittest.TestCase):

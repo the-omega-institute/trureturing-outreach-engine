@@ -5,8 +5,9 @@ use affairs::affairs;
 use board::submissions;
 use outreach_canon::{SerializeOptions, canonical, digest, dumps};
 use std::collections::{BTreeMap, BTreeSet};
-const CHECKS: [&str; 6] = [
+const CHECKS: [&str; 7] = [
     "send-registry",
+    "delivery",
     "owner-draft",
     "publication",
     "submissions",
@@ -157,6 +158,7 @@ fn snapshot(mut work: Value) -> Result<Vec<Value>> {
                 "reason",
                 "packet",
                 "packet_override",
+                "delivery_blocker",
             ]
             .into_iter()
             .chain(RECOVERY)
@@ -456,6 +458,16 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
                     ),
                 );
             }
+        }
+        if row["state"] == "awaiting-mailbox" && truth(&data["delivery_blocker"]) {
+            add(
+                &mut items,
+                "delivery",
+                "task_id",
+                id,
+                s(&data["delivery_blocker"]["reason"]),
+                "data.delivery_blocker; recheck:delivery-blocker",
+            );
         }
         if row["state"] == "owner-draft" && ["reply", "firstcontact"].contains(&s(&row["kind"])) {
             let mut reasons = Vec::new();

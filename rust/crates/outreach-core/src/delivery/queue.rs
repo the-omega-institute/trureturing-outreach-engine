@@ -353,13 +353,58 @@ struct Boundary<'a, 'b, P> {
     id: Value,
     key: String,
     now: f64,
+    expires_at: f64,
+    aborted: bool,
+    draft: Value,
+}
+impl<P: DeliveryPorts> Boundary<'_, '_, P> {
+    fn abort(&mut self, evidence: &str) -> StageResult<()> {
+        if !self.aborted {
+            event(
+                self.replay,
+                self.now,
+                &self.id,
+                "send-aborted",
+                object([
+                    ("key", string(&self.key)),
+                    ("draft_id", self.draft.clone()),
+                    (
+                        "evidence",
+                        string(evidence.chars().take(300).collect::<String>()),
+                    ),
+                ]),
+            )?;
+            self.aborted = true;
+        }
+        Ok(())
+    }
+    fn fresh(&mut self, margin: f64) -> StageResult<()> {
+        let now = self
+            .replay
+            .queue_clock_values
+            .pop_front()
+            .unwrap_or(self.now);
+        check(
+            now < self.expires_at,
+            "Missing, expired or mis-scoped send authority",
+        )?;
+        check(
+            self.expires_at - now >= margin,
+            "Insufficient send validity margin; repeat fresh checks",
+        )
+    }
 }
 impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
     fn before_send(&mut self, draft: &str) -> StageResult<()> {
+        self.draft = string(draft);
         check(
             get(self.replay, &self.id)?["state"] == "sending",
             "Attempt changed before send",
         )?;
+        if let Err(e) = self.fresh(10.) {
+            self.abort(&error_text(&e))?;
+            return Err(e);
+        }
         event(
             self.replay,
             self.now,
@@ -416,6 +461,23 @@ pub(crate) fn dispatch(
             && checked_now < num(&policy["expires_at"]),
         "Policy incomplete, stale or paused",
     )?;
+    if num(&policy["expires_at"]) - checked_now < 30. {
+        let reason = "Insufficient send validity margin; repeat fresh checks";
+        event(
+            r,
+            now,
+            id,
+            "send-aborted",
+            object([
+                ("key", Value::Null),
+                ("draft_id", Value::Null),
+                ("evidence", string(reason)),
+            ]),
+        )?;
+        return Err(StageError {
+            summary: object([("type", string("GateError")), ("message", string(reason))]),
+        });
+    }
     check(
         array(&packet["to"])
             .iter()
@@ -540,11 +602,22 @@ pub(crate) fn dispatch(
         id: id.clone(),
         key,
         now,
+        expires_at: num(&policy["expires_at"]),
+        aborted: false,
+        draft: Value::Null,
     };
-    match box_.submit(permit, &mut boundary) {
+    let preparation = boundary.fresh(30.);
+    if let Err(ref e) = preparation {
+        boundary.abort(&error_text(e))?;
+    }
+    let submit_started = preparation.is_ok();
+    match preparation.and_then(|()| box_.submit(permit, &mut boundary)) {
         Ok(receipt) => {
             if s(&receipt["locator"]).trim().is_empty() {
                 let pre_send = tracked && !crossed(boundary.replay, id);
+                if pre_send {
+                    boundary.abort("Invalid acceptance; outcome unknown")?;
+                }
                 outcome(
                     boundary.replay,
                     now,
@@ -582,11 +655,14 @@ pub(crate) fn dispatch(
                 } else {
                     ("approved", "rejected")
                 }
-            } else if tracked && !crossed {
+            } else if !submit_started || tracked && !crossed {
                 ("not-sent", "not-sent")
             } else {
                 ("send-unknown", "unknown")
             };
+            if state == "not-sent" && typ != "NotSent" {
+                boundary.abort(&error_text(&e))?;
+            }
             outcome(
                 boundary.replay,
                 now,

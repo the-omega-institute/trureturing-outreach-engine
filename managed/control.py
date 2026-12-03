@@ -2492,7 +2492,7 @@ def self_contact_ids(config,root):
         return frozenset()
 
 
-def stage_reserves(budget):
+def stage_reserves(budget, *, awaiting_mailbox=False):
     """Per-tick slices kept for stages that otherwise starve.
 
     Advance: mailbox intake alone took ~300 s on 2026-11-08 and advance never
@@ -2508,8 +2508,13 @@ def stage_reserves(budget):
     seven of eight sampled ticks on 2026-11-20; it needs about 20 s.
     """
     env=os.environ.get
+    delivery=min(float(env('OUTREACH_DELIVERY_RESERVE_SECONDS','90')),0.15*budget)
+    if awaiting_mailbox and 'OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS' in os.environ:
+        requested=float(env('OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS'))
+        require(math.isfinite(requested) and requested>=0, 'Invalid delivery backlog reserve seconds')
+        delivery=max(delivery,min(requested,budget))
     return {'advance':min(float(env('OUTREACH_ADVANCE_RESERVE_SECONDS','270')),0.45*budget),
-            'delivery':min(float(env('OUTREACH_DELIVERY_RESERVE_SECONDS','90')),0.15*budget),
+            'delivery':delivery,
             'mathesis':min(float(env('OUTREACH_MATHESIS_RESERVE_SECONDS','90')),0.15*budget),
             'sent-events':min(float(env('OUTREACH_SENT_EVENTS_RESERVE_SECONDS','30')),0.05*budget),
             'mailbox-intake':min(float(env('OUTREACH_INTAKE_RESERVE_SECONDS','60')),0.10*budget),
@@ -3821,7 +3826,9 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # never reached repairs or queued work, so its slice is reserved on every
     # tick, whatever the rotation. Deferred intake units resume next tick.
     budget=tick.deadline-tick.started
-    for stage,seconds in stage_reserves(budget).items():
+    from .delivery import sendable_backlog
+    awaiting_mailbox=sendable_backlog(ledger.tasks, config, ROOT)
+    for stage,seconds in stage_reserves(budget,awaiting_mailbox=awaiting_mailbox).items():
         # Sent Items recording is cheap but ran 0 pages per tick once setup and
         # the other reserves exceeded the budget; give it a floor (2026-11-15).
         tick.reserve(stage,seconds,floor=stage=='sent-events',dedicated=stage in {'mailbox-intake','pipeline'},

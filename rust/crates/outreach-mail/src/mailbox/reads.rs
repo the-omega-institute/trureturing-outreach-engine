@@ -1,16 +1,40 @@
 use super::*;
 impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     pub(super) fn history(&mut self, recipient: &str, drafts_only: bool) -> StageResult<Value> {
+        if drafts_only {
+            let recipient = folded(recipient);
+            return Ok(self
+                .messages("drafts", &[], false)?
+                .into_iter()
+                .filter_map(|mut row| {
+                    if recipients(&row).contains(&recipient) || address(&row["from"]) == recipient {
+                        row["folder"] = "drafts".into();
+                        Some(row)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into());
+        }
+        self.history_folders(recipient, &["inbox", "sentitems", "drafts"])
+    }
+    fn history_folders(&mut self, recipient: &str, folders: &[&str]) -> StageResult<Value> {
         let recipient = folded(recipient);
         let mut out = vec![];
-        for folder in if drafts_only {
-            vec!["drafts"]
-        } else {
-            vec!["inbox", "sentitems", "drafts"]
-        } {
+        for &folder in folders {
+            let now = self.history_window();
             let rows = if let Some(saved) = self.history.get(folder) {
+                if folder != "drafts" {
+                    self.preflight_started = self
+                        .preflight_started
+                        .min(self.history_observed.get(folder).copied().unwrap_or(now));
+                }
                 saved.clone().map_err(|summary| StageError { summary })?
             } else {
+                if folder != "drafts" {
+                    self.preflight_started = self.preflight_started.min(now);
+                }
                 let search = outreach_canon::dumps(
                     &Value::from(format!("participants:{recipient}")),
                     SerializeOptions::default(),
@@ -22,6 +46,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 )?;
                 if rows.len() >= 1000 {
                     let rows = self.messages(folder, &[("$select", HISTORY.into())], false);
+                    self.history_observed.insert(folder.into(), now);
                     self.history.insert(
                         folder.into(),
                         rows.as_ref()
@@ -441,11 +466,13 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
         let id = &intent.intent().remote_id;
         check(!id.trim().is_empty(), "Missing draft remote ID")?;
         self.drafts = None;
-        self.graph.request(
+        let moved = self.graph.request(
             &format!("/me/messages/{}/move", quote(id)),
             "POST",
             Some(&object([("destinationId", "deleteditems".into())])),
-        )
+        )?;
+        self.remember_history_write("drafts", &object([("id", id.clone().into())]), true);
+        Ok(moved)
     }
 }
 pub(super) fn replies(m: &Value, p: &Value) -> bool {

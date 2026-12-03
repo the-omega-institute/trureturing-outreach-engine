@@ -33,6 +33,45 @@ downloads take the cold path; failed cache uploads leave delivery results
 intact. Cache files are never written or committed to the private data branch.
 
 The coordinator keeps its 540-second tick budget and 15-minute schedule.
+Delivery keeps its existing reserve (90 seconds, capped at 15% of the tick) by
+default. Set `OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS`, for example `240`, to
+reserve a larger slice while automatic mail and the kind are enabled and retryable
+`awaiting-mailbox` rows are due (excluding uncertain sends and backed-off rows). It is
+a finite nonnegative number of seconds, capped at the tick budget, and never
+reduces the ordinary delivery reserve. Other phases retain their own reserves;
+the cooperative deadline admits complete operations and never cancels a send.
+This setting changes scheduling only: every letter still runs fresh preflight,
+and policy authority expires within 60 seconds of its oldest mailbox read.
+Dispatch requires at least 30 seconds remaining for the intent checkpoint and
+draft creation; the final freshness gate requires 10 seconds before recording
+the durable send-call checkpoint. An expired or short window aborts before that
+boundary, records `send-aborted`, and cleans up only the unchanged coordinator
+draft using durable not-sent evidence. The row remains retryable.
+
+Recognized deterministic delivery refusals (changed workflow or exact review,
+owner gates, and an already answered cross-conversation reply) keep their state
+and record `delivery_blocker` with the task revision, packet hash, workflow,
+review, latest saved mailbox observation, the decisions table, and contact
+identity and owner-controlled state. Lifting an owner hold rechecks immediately.
+The existing recheck ledger delays them for six hours, or until the binding changes. They consume no delivery units
+while deferred. Existing terminal holds, transient retries, original uncertain
+attempt reconciliation and stale-draft recovery keep their existing behavior.
+Eligible owner drafts still save before automatic mail and saved-draft
+reconciliation. Backed-off drafts yield to sendable mail.
+
+Private log timing lines `delivery-policy-snapshot`, `delivery-preflight-mailbox`,
+`delivery-draft-create`, `delivery-send-call` and `delivery-sent-readback` contain
+only elapsed seconds and unit counts, including failed stages. Complete
+Inbox/Sent history folder fallback scans are shared across recipients within
+the tick. Drafts conflict checks and each first-contact creation read the complete
+Drafts folder immediately without using the shared history cache. Drafts history
+does not set the validity window of a preflight that uses Inbox/Sent evidence.
+Uncapped searches remain fresh on every call. Shared observations expire after
+60 seconds; a second preflight cannot extend their validity. Confirmed local
+draft/send writes update these snapshots, and each send retains its own
+preflight, policy and original attempt. Sent readback always uses its original
+handle and reads Graph again.
+
 Advance-stage readers reuse a snapshot until a task-table write or a write
 through another SQLite connection invalidates it. Process-local SQLite TEMP
 triggers track direct task writes; a Python connection epoch invalidates

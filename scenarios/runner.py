@@ -111,8 +111,15 @@ class Script:
         if method == 'submit_tracked':
             while self.index < len(self.entries) and self.entries[self.index]['adapter'] == 'boundary' and self.entries[self.index]['method'] == 'send_call':
                 entry = self.entries[self.index]
-                self.call('boundary', 'send_call', tuple(entry['args']), {})
-                args[2](entry['args'][0])
+                try:
+                    self.call('boundary', 'send_call', tuple(entry['args']), {})
+                except Exception:
+                    # The recorded refusal is the callback's observation. Run
+                    # the real queue gate so abort evidence retains its draft ID.
+                    args[2](entry['args'][0])
+                    raise
+                else:
+                    args[2](entry['args'][0])
         if 'clock_after' in expected:self.clock[0]=expected['clock_after']
         if 'error' in expected: raise_error(expected['error'])
         value = decode(expected.get('result'), self.directory)
@@ -302,11 +309,16 @@ def execute(case, *, capture=False):
                     if case['operation'] == 'mathesis-once': result = mailbox.GraphMailbox._require_mathesis_not_introduced(box, *case['arguments'])
                     else: result = mailbox.mathesis_introduced(*case['arguments'])
                     if not capture: assert encode(result) == case.get('expected_result')
+                elif case['stage'] == 'delivery' and case.get('operation') == 'backlog':
+                    from managed import delivery
+                    result = delivery.sendable_backlog(tasks, case['config'], root)
+                    if not capture: assert result == case['expected_result']
                 elif case['stage'] == 'delivery':
                     from managed import delivery
                     from managed.queue import Queue
                     queue_init = Queue.__init__
-                    with patch.object(Queue, '__init__', lambda self, path, workflows, reviewer='claude-loop', clock=None, checkpoint=lambda: None: queue_init(self, path, workflows, reviewer, clock or (lambda: 2_000_000_000.0), checkpoint)):
+                    queue_times = iter(case.get('queue_clock_values', []))
+                    with patch.object(Queue, '__init__', lambda self, path, workflows, reviewer='claude-loop', clock=None, checkpoint=lambda: None: queue_init(self, path, workflows, reviewer, lambda: next(queue_times, 2_000_000_000.0), checkpoint)):
                         delivery.advance(ledger, case['config'], root, box)
                 elif case['stage'] == 'mathesis': mathesis_delivery.advance(ledger, case['config'], root, folder, script.adapter('mathesis'), KEY, script.adapter('publication'), **{k: v for k,v in case.get('options', {}).items() if k in {'again', 'attempted'}})
                 elif case['stage'] == 'intake': mailbox.intake(ledger, case['config'], root, box, revision=case['revision'], now=datetime.fromisoformat(case['datetime']))

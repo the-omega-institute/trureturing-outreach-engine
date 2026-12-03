@@ -163,6 +163,17 @@ def phase(ledger,name):
     return tick.phase(name) if tick else nullcontext()
 
 
+@contextmanager
+def stage_timing(name):
+    """One content-free delivery operation, including failed calls."""
+    start = time.monotonic()
+    try:yield
+    finally:
+        seconds = time.monotonic() - start
+        print(f'tick-phase {name} {seconds:.3f}s units=1', file=sys.stderr, flush=True)
+        phase_timing(name, seconds, 1)
+
+
 def measure(ledger,name):
     tick=getattr(ledger,'tick',None)
     return tick.measure(name) if tick else nullcontext()

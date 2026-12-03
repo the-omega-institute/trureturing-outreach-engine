@@ -3901,5 +3901,129 @@
     "memory-missing-cpu_millis_limit",
     "memory-missing-kills",
     "memory-missing-allocation_failures"
+  ],
+  "test_automation.AutomationTests.test_backed_off_owner_draft_yields_to_sendable_mail": [
+    "delivery-test_automation-AutomationTests-test_backed_off_owner_draft_yields_to_sendable_mail-1",
+    "delivery-test_automation-AutomationTests-test_backed_off_owner_draft_yields_to_sendable_mail-2"
+  ],
+  "test_automation.AutomationTests.test_deterministic_delivery_backoff_tracks_binding_and_interval": [
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-1",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-2",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-3",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-4",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-5",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-6",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-7",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-8",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-9",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-10",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-11",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-12",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-13",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-14",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-15",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-16",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-17",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-18",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-19",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-20",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-21",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-22",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-23",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-24",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-25",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-26",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-27",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-28",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-29",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-30",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-31",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-32",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-33",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-34",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-35",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-36",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-37",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-38",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-39",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-40",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-41",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-42",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-43",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-44",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-45",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-46",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-47",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-48",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-49",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-50",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-51",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-52",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-53",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-54",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-55",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-56",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-57",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-58",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-59",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-60",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-61",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-62",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-63",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-64",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-65",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-66",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-67",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-68",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-69",
+    "delivery-test_automation-AutomationTests-test_deterministic_delivery_backoff_tracks_binding_and_interval-70"
+  ],
+  "test_automation.AutomationTests.test_two_sends_share_complete_history_but_have_separate_preflights": [
+    "delivery-test_automation-AutomationTests-test_two_sends_share_complete_history_but_have_separate_preflights-1"
+  ],
+  "test_automation.AutomationTests.test_workflow_change_bypasses_existing_delivery_delay": [
+    "delivery-test_automation-AutomationTests-test_workflow_change_bypasses_existing_delivery_delay-1",
+    "delivery-test_automation-AutomationTests-test_workflow_change_bypasses_existing_delivery_delay-2",
+    "delivery-test_automation-AutomationTests-test_workflow_change_bypasses_existing_delivery_delay-3"
+  ],
+  "test_automation.AutomationTests.test_due_blocked_owner_save_follows_sendable_mail": [
+    "delivery-test_automation-AutomationTests-test_due_blocked_owner_save_follows_sendable_mail-1",
+    "delivery-test_automation-AutomationTests-test_due_blocked_owner_save_follows_sendable_mail-2"
+  ],
+  "test_automation.AutomationTests.test_expiry_after_draft_creation_aborts_cleans_and_retries": [
+    "delivery-test_automation-AutomationTests-test_expiry_after_draft_creation_aborts_cleans_and_retries-1",
+    "delivery-test_automation-AutomationTests-test_expiry_after_draft_creation_aborts_cleans_and_retries-2"
+  ],
+  "test_automation.AutomationTests.test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff": [
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-1",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-2",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-3",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-4",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-5",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-6",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-7",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-8",
+    "delivery-test_automation-AutomationTests-test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff-9"
+  ],
+  "test_automation.AutomationTests.test_new_owner_draft_after_snapshot_blocks_automatic_firstcontact": [
+    "delivery-test_automation-AutomationTests-test_new_owner_draft_after_snapshot_blocks_automatic_firstcontact-1"
+  ],
+  "test_automation.AutomationTests.test_second_send_near_end_of_shared_window_aborts_then_retries": [
+    "delivery-test_automation-AutomationTests-test_second_send_near_end_of_shared_window_aborts_then_retries-1",
+    "delivery-test_automation-AutomationTests-test_second_send_near_end_of_shared_window_aborts_then_retries-2"
+  ],
+  "test_automation.AutomationTests.test_stuck_rows_do_not_keep_backlog_reserve_open": [
+    "delivery-test_automation-AutomationTests-test_stuck_rows_do_not_keep_backlog_reserve_open-1"
+  ],
+  "test_delivery_throughput.BacklogScenarios.test_python_first_eligibility": [
+    "delivery-backlog-backed-off",
+    "delivery-backlog-due",
+    "delivery-backlog-hold-lifted",
+    "delivery-backlog-automatic-disabled",
+    "delivery-backlog-kind-disabled",
+    "delivery-backlog-send-unknown",
+    "delivery-backlog-attempt-budget-exhausted",
+    "delivery-backlog-cleanup-pending",
+    "delivery-backlog-cleaned-retry"
   ]
 }

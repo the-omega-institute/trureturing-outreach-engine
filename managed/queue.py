@@ -21,6 +21,10 @@ from .policy import policy_text
 from .transports import DefiniteRejection, NotSent, Readback, Submission, Transport
 
 
+DISPATCH_VALIDITY_MARGIN_SECONDS = 30
+SEND_VALIDITY_MARGIN_SECONDS = 10
+
+
 class GateError(ValueError):
     """An invalid transition, stale approval or policy refusal."""
 
@@ -345,7 +349,7 @@ class Queue:
             self.db.execute("INSERT OR REPLACE INTO policies VALUES(?,?,?)", (kind, revision, canonical(snapshot)))
             self._event("policy:" + kind, "policy-updated", {"revision": revision, "snapshot": snapshot})
 
-    def _policy(self, packet, authority):
+    def _policy(self, packet, authority, minimum_remaining=0):
         now = self.clock()
         account = packet["sender"] if packet["kind"] in {"firstcontact", "reply"} else packet["account"]
         require(isinstance(authority, Authority) and authority.kind == packet["kind"]
@@ -358,9 +362,20 @@ class Queue:
                 and snapshot["checked_at"] <= now < snapshot["expires_at"], "Policy incomplete, stale or paused")
         recipients = packet["to"] + packet["cc"] if packet["kind"] in {"firstcontact", "reply"} else [account]
         require(all(snapshot["contacts"].get(r) == "clear" for r in recipients), "Recipient/account blocked or unknown")
+        require(min(authority.expires_at, snapshot["expires_at"]) - now >= minimum_remaining,
+                "Insufficient send validity margin; repeat fresh checks")
         return policy["revision"]
 
     def dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
+        try:
+            return self._dispatch(item, transport, authority, recipient_keys)
+        except GateError as exc:
+            if str(exc) == 'Insufficient send validity margin; repeat fresh checks':
+                with self._tx():
+                    self._event(item, 'send-aborted', {'key': None, 'draft_id': None, 'evidence': str(exc)})
+            raise
+
+    def _dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
         # Persist intent/reservations BEFORE any possible external effect.
         with self._tx():
             row = self._bound(self.binding(item))
@@ -369,7 +384,7 @@ class Queue:
             review = self.db.execute("SELECT envelope FROM reviews WHERE item=? AND version=?",
                                      (item, row["version"])).fetchone()
             require(review is not None and json.loads(review["envelope"])["verdict"] == "PASS", "No exact Claude PASS")
-            revision = self._policy(row["packet"], authority)
+            revision = self._policy(row["packet"], authority, DISPATCH_VALIDITY_MARGIN_SECONDS)
             key = digest([item, row["version"], row["content_hash"]])
             old = self.db.execute("SELECT * FROM attempts WHERE item=?", (item,)).fetchone()
             if old:
@@ -394,12 +409,20 @@ class Queue:
                                             "authority": authority.__dict__,
                                             "tracks_send_call":bool(getattr(transport,'tracks_send_call',False))})
         self.checkpoint()  # The remote ledger must preserve intent before submit.
-        def before_send(draft_id):
+        draft_id = None
+        def before_send(created_id):
+            nonlocal draft_id
+            draft_id = created_id
             with self._tx():
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
+                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
                 self._event(item,'send-call',{'key':key,'draft_id':draft_id})
             self.checkpoint()  # No /send can precede durable send-call evidence.
+        submit_started = False
         try:
+            # Recheck after the intent checkpoint, before draft creation.
+            self._policy(row['packet'], authority, DISPATCH_VALIDITY_MARGIN_SECONDS)
+            submit_started = True
             if getattr(transport,'tracks_send_call',False):
                 accepted = transport.submit_tracked(row['packet'],key,before_send)
             else:
@@ -415,8 +438,12 @@ class Queue:
             self._outcome(item, 'send-unknown' if crossed else 'approved',
                           'unknown' if crossed else 'rejected', (str(exc) or type(exc).__name__)[:300])
         except Exception as exc:
-            pre_send=(getattr(transport,'tracks_send_call',False)
-                      and not any(e['action']=='send-call' for e in self.events(item)))
+            pre_send=(not submit_started or (getattr(transport,'tracks_send_call',False)
+                      and not any(e['action']=='send-call' for e in self.events(item))))
+            if pre_send:
+                with self._tx():
+                    self._event(item, 'send-aborted', {'key': key, 'draft_id': draft_id,
+                        'evidence': (str(exc) or type(exc).__name__)[:300]})
             self._outcome(item, 'not-sent' if pre_send else 'send-unknown',
                           'not-sent' if pre_send else 'unknown', (str(exc) or type(exc).__name__)[:300])
         else:

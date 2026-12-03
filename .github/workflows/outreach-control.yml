@@ -84,6 +84,8 @@ jobs:
         env:
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}
           CONTROL_ACTION: ${{ inputs.action == 'notes' && 'status' || inputs.action || 'tick' }}
+          # Larger delivery slice only while reviewed letters wait (default 90 s otherwise).
+          OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS: '180'
         run: python3 -m managed.hosted control
       - name: Reconcile receipts
         if: ${{ (inputs.action || 'tick') == 'tick' }}

@@ -138,11 +138,15 @@ def mail_policy(out, mapping):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--test', action='append', default=[], help='Extract only matching test identities')
+    selected = parser.parse_args().test
     out = Path(__file__).parent / 'cases'
     mapping_path = Path(__file__).parent / 'test-map.json'
     mapping = json.loads(mapping_path.read_text())
     for path in out.glob('*.json'):
-        if json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
+        if not selected and json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
     modules = ['test_sandbox_pool', 'test_sandbox_groups', 'test_pool_adopt', 'test_cleanup_recovery',
                'test_automation', 'test_owner_sent', 'test_draft_revision', 'test_stale_owner_draft',
                'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit']
@@ -158,6 +162,9 @@ def main():
         for test in flatten(suite):
             identity = test.id()
             if not identity.startswith(module_name + '.'): continue
+            if selected and not any(name in identity for name in selected):continue
+            for case_id in mapping.get(identity, []):
+                (out / (case_id + '.json')).unlink(missing_ok=True)
             mapping[identity] = []
             depth = 0
             def capture_operation(stage, operation, function, pool, ledger, cfg, root, args, kwargs):
@@ -204,6 +211,7 @@ def main():
                     hooks.enter_context(patch.object(ledger, 'save', save))
                     # Capture task clocks exactly, including tests that mutate time mid-stage.
                     update_times = []
+                    queue_clock_values = []
                     original_update = ledger.tasks.update
                     def update(*a, **kw):
                         result = original_update(*a, **kw)
@@ -214,6 +222,16 @@ def main():
                     # Each typed CMA operation is an adapter boundary. Retirement
                     # remains the CMA adapter's bounded stop/delete protocol.
                     if stage == 'delivery':
+                        original_queue_init = Queue.__init__
+                        def queue_with_clock(q, *args, **kwargs):
+                            original_queue_init(q, *args, **kwargs)
+                            clock = q.clock
+                            def observe():
+                                at = clock()
+                                queue_clock_values.append(at)
+                                return at
+                            q.clock = observe
+                        hooks.enter_context(patch.object(Queue, '__init__', queue_with_clock))
                         original_register = delivery._register_reply_evidence
                         def register(policy, directory):
                             def perform(evidence):
@@ -250,6 +268,7 @@ def main():
                 if stage == 'pool': case['expected_runtime'] = runtime(pool)
                 case['expected_result'] = encode(result)
                 case['update_times'] = update_times
+                if queue_clock_values: case['queue_clock_values'] = queue_clock_values
                 case.update(script=capture.entries, admissions=frame['admissions'],
                             expected_final_rows=logical(dump(ledger.tasks)), expected_final_files=files(root),
                             expected_writes=writes(capture.entries))

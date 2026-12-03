@@ -9,7 +9,7 @@ from .queue import digest
 from .tasks import matches_workflow
 
 from .location import DATA_ROOT as ROOT
-CHECKS = ('send-registry', 'owner-draft', 'publication', 'submissions', 'affairs', 'failed')
+CHECKS = ('send-registry', 'delivery', 'owner-draft', 'publication', 'submissions', 'affairs', 'failed')
 SECTIONS = ('tasks', 'affairs_tasks', 'follow_up', 'reviews', 'user_questions',
             'owner_drafts', 'short_note_deliveries', 'mathesis_deliveries_needed',
             'registry_updates', 'parked_holds')
@@ -80,7 +80,7 @@ class SnapshotTasks:
                         row[key] = item[key]
                 row['data'].update(item.get('data') or {})
                 for key in ('result', 'review', 'draft_receipt', 'draft_intent_expired', 'sent_receipt', 'last_error',
-                            'reason', 'packet', 'packet_override', *RECOVERY):
+                            'reason', 'packet', 'packet_override', 'delivery_blocker', *RECOVERY):
                     if item.get(key) is not None:
                         row['data'][key] = item[key]
                 row['kind'] = row['kind'] or row['request'].get('kind', '')
@@ -153,6 +153,8 @@ def inventory(work, root=ROOT):
                 add('send-registry', identity, 'Verified send receipt lacks table-1 outgoing event'
                     + ('' if addresses else '; recipient identity unavailable'),
                     'data.sent_receipt; tables/contacts.json:' + ','.join(sorted(missing)))
+        if row['state'] == 'awaiting-mailbox' and data.get('delivery_blocker'):
+            add('delivery', identity, data['delivery_blocker']['reason'], 'data.delivery_blocker; recheck:delivery-blocker')
         if row['state'] == 'owner-draft' and row['kind'] in {'reply', 'firstcontact'}:
             reasons = []
             if not (data.get('draft_receipt') or receipt):

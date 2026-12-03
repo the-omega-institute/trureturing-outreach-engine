@@ -117,13 +117,14 @@ impl mail::Mailbox for Mailbox {
             if entry["adapter"] != "boundary" || entry["method"] != "send_call" {
                 break;
             }
-            self.fake.0.borrow_mut().call(
+            let recorded = self.fake.0.borrow_mut().call(
                 "boundary",
                 "send_call",
                 array(&entry["args"]).to_vec(),
                 object([]),
-            )?;
+            );
             boundary.before_send(s(&entry["args"][0]))?;
+            recorded?;
         }
         outcome
     }

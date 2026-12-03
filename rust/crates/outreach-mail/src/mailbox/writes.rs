@@ -402,6 +402,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     "Created reply is not in the original conversation",
                 )?;
             }
+            self.remember_history_write("drafts", &observed, false);
             Ok(observed)
         })();
         if result.is_err() {
@@ -498,8 +499,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     pub(super) fn delete(&mut self, id: &str) -> StageResult<Value> {
         check(!id.trim().is_empty(), "Missing draft remote ID")?;
         self.drafts = None;
-        self.graph
-            .request(&format!("/me/messages/{}", quote(id)), "DELETE", None)
+        let deleted = self
+            .graph
+            .request(&format!("/me/messages/{}", quote(id)), "DELETE", None)?;
+        self.remember_history_write("drafts", &object([("id", id.into())]), true);
+        Ok(deleted)
     }
     // Private: there is no public unpermitted send or raw Graph escape hatch on
     // GraphMailbox. The core's send permit is the sole public caller.
@@ -524,6 +528,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             error("NotSent", &reason.chars().take(300).collect::<String>())
         })?;
         let id = s(&draft["id"]);
+        check(
+            self.preflight_expires
+                .is_none_or(|expires| self.graph.runtime.now() < expires),
+            "Missing, expired or mis-scoped send authority",
+        )?;
         boundary.before_send(id)?;
         self.drafts = None;
         self.graph.request(
@@ -531,6 +540,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             "POST",
             Some(&object([])),
         )?;
+        self.remember_history_write("drafts", &draft, true);
+        let mut sent = draft.clone();
+        sent["isDraft"] = false.into();
+        sent["sentDateTime"] = stamp(self.graph.runtime.now())?.into();
+        self.remember_history_write("sentitems", &sent, false);
         self.sent = None;
         Ok(object([("locator", id.into())]))
     }

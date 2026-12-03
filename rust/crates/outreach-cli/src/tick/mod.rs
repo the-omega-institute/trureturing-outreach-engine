@@ -551,7 +551,23 @@ pub fn run<T: ReadTransport + Send>(
         options.grace,
         &state(&tables, "tick_deferred"),
     )?;
-    b.configure(&env.config, array(&tables["tasks"]["rows"]), &options.caps)?;
+    let backlog = outreach_core::delivery::sendable_backlog(&Replay::new(
+        tables.clone(),
+        options.generation,
+        options.now,
+        env,
+        &|_| {
+            Err(outreach_canon::Error::new(
+                "No resource read during budget planning",
+            ))
+        },
+    ))?;
+    b.configure(
+        &env.config,
+        array(&tables["tasks"]["rows"]),
+        &options.caps,
+        backlog,
+    )?;
     let plan = b.plan()?;
     let rotation = b.stages.clone();
     let budget = Arc::new(Mutex::new(b));

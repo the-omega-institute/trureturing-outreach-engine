@@ -345,7 +345,7 @@ class AutomationTests(unittest.TestCase):
                 elif name=='incoming':graph.inbound['internetMessageId']='<newer>'
                 elif name=='other-incoming':
                     box.settings['cross_conversation_guard']=True
-                    box.recipient_history=lambda recipient:[{**graph.inbound,'folder':'inbox',
+                    box.recipient_history=lambda recipient, **kwargs:[{**graph.inbound,'folder':'inbox',
                         'conversationId':'other-thread','receivedDateTime':'2026-11-02T05:00:00Z'}]
                 elif name=='recipients':
                     graph.inbound['ccRecipients']=[{'emailAddress':{'address':'colleague@example.invalid'}}]
@@ -377,6 +377,185 @@ class AutomationTests(unittest.TestCase):
                 self.assertFalse(graph.mimes)
                 self.assertTrue(all(method=='GET' for _,method,_ in graph.calls))
                 self.ledger.tasks.update(row['id'],current['revision'],'superseded',current['data'])
+
+    def test_deterministic_delivery_backoff_tracks_binding_and_interval(self):
+        from managed import recheck
+        blockers = [
+            'Actual Sent to author@example.invalid after the latest incoming message in another conversation; re-check whether this reply is still needed',
+            'Mail workflow changed; re-review the current version',
+            'Mail review no longer binds the exact result; re-review',
+            'Owner-controlled line: register incoming facts only; preserve user work',
+            'Mail requires exact independent review',
+            'Mail ownership or decision route changed',
+            'Owner-controlled participant in thread: register incoming facts only; preserve user work',
+        ]
+        now = [self.ledger.tasks.clock()]
+        self.ledger.tasks.clock = lambda: now[0]
+        for route in ('auto', 'owner'):
+            for index, blocker in enumerate(blockers):
+                row, graph, box = self.reviewed_delivery_graph(f'backoff-{route}-{index}', route=route)
+                with patch.object(box, 'preflight', side_effect=GateError(blocker)) as check:
+                    delivery.advance(self.ledger, self.cfg, self.root, box)
+                    failed = self.ledger.tasks.get(row['id'])
+                    self.assertEqual(failed['data']['delivery_blocker']['reason'], blocker)
+                    self.assertEqual(failed['data']['delivery_blocker']['binding']['packet_hash'],
+                                     digest(failed['data']['result']['packet']))
+                    revision = failed['revision']
+                    for _ in range(2): delivery.advance(self.ledger, self.cfg, self.root, box)
+                    self.assertEqual(check.call_count, 1)
+                    self.assertEqual(self.ledger.tasks.get(row['id'])['revision'], revision)
+                    retry = recheck.next_at(self.ledger.tasks, 'delivery-blocker', row['id'],
+                                           delivery._delivery_recheck_binding(failed, workflow('reply'), self.root))
+                    self.assertEqual(retry, now[0] + delivery.DELIVERY_BLOCKER_RECHECK_SECONDS)
+                    now[0] = retry
+                    delivery.advance(self.ledger, self.cfg, self.root, box)
+                    self.assertEqual(check.call_count, 2)
+                    current = self.ledger.tasks.get(row['id'])
+                    self.ledger.tasks.update(row['id'], current['revision'], current['state'],
+                        {**current['data'], 'mailbox_history': {'observed_at': now[0], 'messages': []}})
+                    delivery.advance(self.ledger, self.cfg, self.root, box)
+                    self.assertEqual(check.call_count, 3)
+                current = self.ledger.tasks.get(row['id'])
+                self.ledger.tasks.update(row['id'], current['revision'], 'superseded', current['data'])
+                self.assertFalse(graph.mimes)
+
+    def test_backed_off_owner_draft_yields_to_sendable_mail(self):
+        self.register_recipient('second@example.invalid')
+        blocked, graph, box = self.reviewed_delivery_graph('blocked-owner', route='owner')
+        with patch.object(box, 'preflight', side_effect=GateError(
+                'Mail workflow changed; re-review the current version')):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        ready = self.add('ready-mail')
+        result = self.result(ready)
+        result['packet']['to'] = ['second@example.invalid']
+        result['packet']['thread_id'] = 'second-thread'
+        self.review(ready, result); self.route()
+        self.ledger.tick = Tick(100)
+        self.ledger.tick.bind(self.ledger)
+        self.ledger.tick.previous = {'delivery': [blocked['id']]}
+        sending = Mailbox()
+        delivery.advance(self.ledger, self.cfg, self.root, sending)
+        self.assertEqual(len(sending.calls), 1)
+        self.assertEqual(sending.calls[0][0]['to'], ['second@example.invalid'])
+        self.assertFalse(sending.saved)
+        self.assertNotIn(blocked['id'], self.ledger.tick.pending.get('delivery', []))
+
+    def test_due_blocked_owner_save_follows_sendable_mail(self):
+        from managed import recheck
+        owner, graph, box = self.reviewed_delivery_graph('due-owner', route='owner')
+        with patch.object(box, 'preflight', side_effect=GateError(
+                'Mail workflow changed; re-review the current version')):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        current = self.ledger.tasks.get(owner['id'])
+        retry = recheck.next_at(self.ledger.tasks, 'delivery-blocker', owner['id'],
+                               delivery._delivery_recheck_binding(current, workflow('reply'), self.root))
+        self.ledger.tasks.clock = lambda: retry
+        ready = self.add('due-ready')
+        result = self.result(ready)
+        result['packet']['to'] = ['second@example.invalid']
+        self.register_recipient('second@example.invalid')
+        self.review(ready, result); self.route()
+        sending = Mailbox()
+        order = []
+        preflight = sending.preflight
+        def observe(packet, request):
+            order.append(packet['to'][0])
+            return preflight(packet, request)
+        sending.preflight = observe
+        delivery.advance(self.ledger, self.cfg, self.root, sending)
+        self.assertEqual(order, ['second@example.invalid', 'author@example.invalid'])
+        self.assertEqual((len(sending.calls), len(sending.saved)), (1, 1))
+
+    def test_two_sends_share_complete_history_but_have_separate_preflights(self):
+        from test_firstcontact_history import HistoryGraph
+        from urllib.parse import parse_qs, urlsplit
+        graph = HistoryGraph()
+        unrelated = {'id': 'unrelated', 'from': {'emailAddress': {'address': 'other@example.invalid'}}}
+        for folder in graph.rows:graph.search_rows[folder] = [unrelated] * 1000
+        observed = mailbox.GraphMailbox(graph, {'account': 'sender@example.invalid', 'reconciled': True})
+        box = Mailbox()
+        box.preflight = observed.preflight
+        box.drafts_for = observed.drafts_for
+        self.cfg['kinds']['firstcontact'] = True
+        self.register_recipient('second@example.invalid')
+        for index, recipient in enumerate(('author@example.invalid', 'second@example.invalid')):
+            req = request(f'two-send-{index}', 'contact-a', 'firstcontact')
+            req['inputs'] = {'automation_contract': 1, 'recipient_emails': [recipient]}
+            row = self.ledger.tasks.add(req)
+            result = self.result(row)
+            result['packet'] = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+            result['packet']['to'] = [recipient]
+            with patch.object(control, 'ROOT', self.root):self.review(row, result)
+        self.route()
+        self.ledger.tick = Tick(100)
+        self.ledger.tick.bind(self.ledger)
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertEqual(len(box.calls), 2)
+        for folder in graph.rows:
+            paths = [p for p in graph.paths if '/'+folder+'/' in p]
+            self.assertEqual(len(paths), 4 if folder == 'drafts' else 2)
+            self.assertEqual(sum('$search' in parse_qs(urlsplit(p).query) for p in paths), 1)
+        events = self.ledger.tasks.db.execute("SELECT count(*) FROM events WHERE action='policy-updated'").fetchone()[0]
+        self.assertEqual(events, 2)
+        self.assertEqual(self.ledger.tasks.db.execute('SELECT count(*) FROM attempts').fetchone()[0], 2)
+
+    def test_second_send_near_end_of_shared_window_aborts_then_retries(self):
+        from test_firstcontact_history import HistoryGraph
+        from managed.queue import Queue
+        now = [time.time()]
+        graph = HistoryGraph()
+        unrelated = {'id': 'unrelated', 'from': {'emailAddress': {'address': 'other@example.invalid'}}}
+        for folder in graph.rows:
+            graph.search_rows[folder] = [unrelated] * 1000
+        observed = mailbox.GraphMailbox(graph, {'account': 'sender@example.invalid', 'reconciled': True},
+                                         clock=lambda: now[0])
+        box = Mailbox()
+        box.preflight = observed.preflight
+        box.drafts_for = observed.drafts_for
+        box.before_send = lambda: now.__setitem__(0, now[0] + 50)
+        self.cfg['kinds']['firstcontact'] = True
+        self.register_recipient('second@example.invalid')
+        for index, recipient in enumerate(('author@example.invalid', 'second@example.invalid')):
+            req = request(f'late-send-{index}', 'contact-a', 'firstcontact')
+            req['inputs'] = {'automation_contract': 1, 'recipient_emails': [recipient]}
+            row = self.ledger.tasks.add(req)
+            result = self.result(row)
+            result['packet'] = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+            result['packet']['to'] = [recipient]
+            with patch.object(control, 'ROOT', self.root):
+                self.review(row, result)
+        self.route()
+        queue_init = Queue.__init__
+        with patch.object(Queue, '__init__', lambda q, path, workflows, reviewer='claude-loop',
+                clock=None, checkpoint=lambda: None: queue_init(q, path, workflows, reviewer,
+                    lambda: now[0], checkpoint)):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+            self.assertEqual(len(box.calls), 1)
+            q = self.mail_queue()
+            try:
+                self.assertEqual(q.get('late-send-1')['state'], 'approved')
+                self.assertIsNone(q.db.execute('SELECT * FROM attempts WHERE item=?', ('late-send-1',)).fetchone())
+                self.assertTrue(any(e['action'] == 'send-aborted' for e in q.events('late-send-1')))
+            finally:
+                q.close()
+            now[0] += 11
+            observed.begin_history_tick()
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+            self.assertEqual(len(box.calls), 2)
+
+    def test_workflow_change_bypasses_existing_delivery_delay(self):
+        row, graph, box = self.reviewed_delivery_graph('workflow-delay')
+        with patch('managed.control.workflow', return_value='c'*64):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+            failed = self.ledger.tasks.get(row['id'])
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+            self.assertEqual(self.ledger.tasks.get(row['id']), failed)
+        with patch('managed.control.workflow', return_value='d'*64):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+            changed = self.ledger.tasks.get(row['id'])
+            self.assertGreater(changed['revision'], failed['revision'])
+            self.assertEqual(changed['data']['delivery_blocker']['binding']['workflow'], 'd'*64)
+        self.assertFalse(graph.calls)
 
     def test_owner_draft_receipts_intents_and_stale_conflicts_are_not_terminal(self):
         blocker='Current conversation has an active table-3 refusal: author@example.invalid'
@@ -421,6 +600,123 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn('hold_kind',current['data'])
         self.assertEqual(graph.drafts[draft['id']],draft)
         self.assertFalse(graph.mimes)
+
+    def test_lifting_decisions_or_contact_owner_hold_bypasses_delivery_backoff(self):
+        for source in ('decisions', 'contact', 'hub'):
+            with self.subTest(source=source):
+                from test_reply_threading import DraftGraph
+                row = self.add('lift-hold-' + source)
+                result = self.result(row)
+                result['packet']['thread_id'] = 'lift-thread-' + source
+                self.review(row, result)
+                self.route()
+                graph = DraftGraph(result['packet'])
+                box = mailbox.GraphMailbox(graph, {'account': result['packet']['sender'], 'reconciled': True})
+                self.tables('decisions', {'owner_controlled_threads': []})
+                contacts = json.loads((self.root/'tables/contacts.json').read_text())
+                person = contacts['contacts'][0]
+                person.pop('owner_controlled', None)
+                person['hub'].pop('owner_controlled', None)
+                if source == 'decisions':
+                    self.tables('decisions', {'owner_controlled_threads': [person['name']]})
+                elif source == 'contact':
+                    person['owner_controlled'] = True
+                else:
+                    person['hub']['owner_controlled'] = True
+                self.tables('contacts', contacts)
+                delivery.advance(self.ledger, self.cfg, self.root, box)
+                blocked = self.ledger.tasks.get(row['id'])
+                self.assertIn('Owner-controlled', blocked['data']['delivery_blocker']['reason'])
+                delivery.advance(self.ledger, self.cfg, self.root, box)
+                self.assertEqual(self.ledger.tasks.get(row['id']), blocked)
+                self.tables('decisions', {'owner_controlled_threads': []})
+                person.pop('owner_controlled', None)
+                person['hub'].pop('owner_controlled', None)
+                self.tables('contacts', contacts)
+                delivery.advance(self.ledger, self.cfg, self.root, box)
+                self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls), 1)
+                current = self.ledger.tasks.get(row['id'])
+                self.ledger.tasks.update(row['id'], current['revision'], 'superseded', current['data'])
+
+    def test_expiry_after_draft_creation_aborts_cleans_and_retries(self):
+        from managed.queue import Queue
+        row, result, graph, box = self.graph_reply()
+        now = [time.time()]
+        box.clock = lambda: now[0]
+        queue_init = Queue.__init__
+        create = box.create_draft
+        def slow_create(*args, **kwargs):
+            draft = create(*args, **kwargs)
+            now[0] += 51
+            return draft
+        with patch.object(Queue, '__init__', lambda q, path, workflows, reviewer='claude-loop',
+                clock=None, checkpoint=lambda: None: queue_init(q, path, workflows, reviewer,
+                    lambda: now[0], checkpoint)), patch.object(box, 'create_draft', side_effect=slow_create):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        q = self.mail_queue()
+        try:
+            self.assertEqual(q.get(row['id'])['state'], 'not-sent')
+            actions = [e['action'] for e in q.events(row['id'])]
+            self.assertIn('send-aborted', actions)
+            self.assertIn('draft-cleaned', actions)
+            self.assertNotIn('send-call', actions)
+        finally:
+            q.close()
+        self.assertFalse(graph.drafts)
+        self.assertFalse(any(c[0].endswith('/send') for c in graph.calls))
+        box.clock = time.time
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls), 1)
+
+    def test_stuck_rows_do_not_keep_backlog_reserve_open(self):
+        from managed import recheck
+        row, graph, box = self.reviewed_delivery_graph('reserve-blocker')
+        with patch.object(box, 'preflight', side_effect=GateError(
+                'Mail ownership or decision route changed')):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        recheck.clear(self.ledger.tasks, 'delivery-blocker', row['id'])
+        self.assertTrue(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        self.cfg['automation']['automatic_mail'] = False
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        self.cfg['automation']['automatic_mail'] = True
+        self.cfg['kinds']['reply'] = False
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        self.cfg['kinds']['reply'] = True
+        q = self.mail_queue()
+        try:
+            q.add(row['id'], row['data']['result']['packet'])
+            q.db.execute("INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority) "
+                         "VALUES(?,?,?,'unknown',1,1,'{}')", (row['id'], 'synthetic-key', 'microsoft-graph'))
+        finally:
+            q.close()
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+
+
+    def test_new_owner_draft_after_snapshot_blocks_automatic_firstcontact(self):
+        from test_firstcontact_history import HistoryGraph, addr
+        graph = HistoryGraph()
+        observed = mailbox.GraphMailbox(graph, {'account': 'sender@example.invalid', 'reconciled': True})
+        observed._complete_history_folder('drafts')
+        graph.rows['drafts'] = [{'id': 'new-owner-draft', 'isDraft': True,
+            'toRecipients': [addr('author@example.invalid')], 'ccRecipients': []}]
+        req = request('new-owner-draft-firstcontact', 'contact-a', 'firstcontact')
+        req['inputs'] = {'automation_contract': 1, 'recipient_emails': ['author@example.invalid']}
+        row = self.ledger.tasks.add(req)
+        result = self.result(row)
+        result['packet'] = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        self.cfg['kinds']['firstcontact'] = True
+        with patch.object(control, 'ROOT', self.root):
+            self.review(row, result)
+        self.route()
+        box = Mailbox()
+        box.preflight = observed.preflight
+        box.drafts_for = observed.drafts_for
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        current = self.ledger.tasks.get(row['id'])
+        self.assertEqual(current['state'], 'held')
+        self.assertEqual(current['data']['conflicting_draft_ids'], ['new-owner-draft'])
+        self.assertFalse(box.calls)
 
     def test_transient_and_unknown_delivery_errors_keep_retrying(self):
         from urllib.error import HTTPError

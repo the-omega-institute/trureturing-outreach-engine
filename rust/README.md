@@ -3,7 +3,7 @@
 `outreach-canon` implements Python's byte contracts; `outreach-model` supplies
 ordered, lossless read models; `outreach-ledger` opens closed SQLite snapshots
 with `mode=ro&immutable=1`. `outreach-core` builds operator views from supplied
-values, and `outreach-cli` exposes `outreach control status --compact`, `reviews`,
+values, and `outreach-cli` exposes `outreach control status [--compact]`, `reviews`,
 `review-digest`, and `exceptions`. The scheduled coordinator still gives Python production write authority. The
 explicit Rust writer and snapshot composition are described under "Fenced ledger
 writer" below. These commands perform local reads and never download Releases, initialize a database,

@@ -89,6 +89,7 @@
           "submission_scope": "independent-team"
         }
       },
+      "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "rows": [
         {
           "queue_order": 1,
@@ -216,7 +217,8 @@
           "rows": []
         }
       },
-      "reservations": {}
+      "reservations": {},
+      "blocked": {}
     },
     "resources": {
       "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe": "JVBERi0xLjQKU3ludGhldGljIGNoZWNrZWQgbm90ZQ==",
@@ -374,7 +376,7 @@
             "saved"
           ],
           "value": {
-            "snapshot_hash": "ff6838b869c622d46ca589f215222dcd4f9804f93cb7e09957df5285c059fc5a",
+            "snapshot_hash": "bec82e8379093143ca7aecc2cf4e57eba059a6cbec05676f2a8b2fd0249c585f",
             "generation": 2,
             "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
           }
@@ -446,7 +448,7 @@
             "saved"
           ],
           "value": {
-            "snapshot_hash": "1bf95ec593ff08e380d5272a9dcd219f74fbf247635faf6194fe3836ae8dd6b5",
+            "snapshot_hash": "4ade6d7239dcf073b9ceb48fa42be2c3046f8853d41ff76c58b94683168c6513",
             "generation": 4,
             "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
           }
@@ -651,7 +653,7 @@
             "saved",
             "snapshot_hash"
           ],
-          "value": "a725fab07a32cc9b385de4038dac502759c75ec83aa1cbb7ba6e8d514e3e008a"
+          "value": "aeaa7d844bb82149b96e9d07d8978ebbeeb7a44af26fce8b7bb7c0aeada775b0"
         },
         {
           "path": [
@@ -2532,7 +2534,7 @@
             "saved",
             "snapshot_hash"
           ],
-          "value": "de590ef5594196dcdfcf260cecdb3d5aa5df4be98ce176801ccd4dda5af89544"
+          "value": "87a51b5a65514263afe49d1f1a12d01939bb848f8670abbbe28ba6e0cbcb2fda"
         }
       ],
       "expected": {
@@ -4275,6 +4277,1947 @@
         "states": [],
         "reason": "Pending legacy predecessor must finish first"
       }
+    },
+    {
+      "id": "shadow-exact-envelope",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "would-deliver",
+        "shadow": "would-deliver",
+        "envelope": "python-selection"
+      }
+    },
+    {
+      "id": "shadow-legacy-unstarted",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            1
+          ],
+          "value": {
+            "queue_order": 1,
+            "id": "legacy-child",
+            "request": {
+              "id": "legacy-child",
+              "inputs": {
+                "note_sources": [
+                  {
+                    "task_id": "note-1",
+                    "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a"
+                  }
+                ]
+              },
+              "kind": "mathesis",
+              "owner": "scholar-a",
+              "schema_version": 1,
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+            },
+            "request_hash": "2ca094512d8c173a05ab7ff3c59dbd2f895de155ead7deecf38affb9b9762689",
+            "owner": "scholar-a",
+            "kind": "mathesis",
+            "state": "queued",
+            "revision": 4,
+            "data": {},
+            "updated": 2000000000.0
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "would-deliver",
+        "shadow": "would-deliver",
+        "envelope": "python-selection"
+      }
+    },
+    {
+      "id": "shadow-saved-original-post",
+      "base": "saved",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "claimed",
+        "shadow": "claimed"
+      }
+    },
+    {
+      "id": "shadow-delivered-queues-public-reading-link",
+      "base": "delivered",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "claimed",
+        "shadow": "claimed"
+      }
+    },
+    {
+      "id": "shadow-downloads-exact-bytes",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": "download",
+        "states": []
+      }
+    },
+    {
+      "id": "shadow-validates-exact-package",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "observation",
+            "validated_package"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": "validate-package",
+        "states": []
+      }
+    },
+    {
+      "id": "shadow-privacy-refused",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "observation",
+            "rejected_package"
+          ],
+          "value": "c45784b8cb398bd255ab897a8556087821800e679235223a6b5286dfe63a2667"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Reviewed package failed scientific-only/privacy validation",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-review-binding",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Short note requires its exact final PASS binding",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-signature",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Invalid signed review: review signature failed",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-draft",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "request",
+            "inputs",
+            "note_round"
+          ],
+          "value": "draft"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Short note requires its exact final PASS binding",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-archive-only",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "hold_kind"
+          ],
+          "value": "archive-only"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Archive-only, trivial or incomplete closure blocks the note chain",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-deliver-mode",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "mathesis",
+            "mode"
+          ],
+          "value": "prepare"
+        },
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Mathesis delivery is inactive",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-paused",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "paused"
+          ],
+          "value": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Mathesis delivery is inactive",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-authorship",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "independent_authors",
+            0
+          ],
+          "value": "Other Author"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "independent_authors",
+            1
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "joint work needs its own publication decision",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-standing",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "No standing publication authorization",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-table-hold",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "holds",
+            1
+          ],
+          "value": {
+            "problem_ids": [
+              "problem-alpha"
+            ],
+            "decision": "HOLD"
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "held in tables/decisions.json",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-trivial",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "value_assessment",
+            "verdict"
+          ],
+          "value": "trivial"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "abd4cd5772862f932dc99f75a6d3b231a4bbee343960fc240677ab0f6904d4f3"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "b348ed78185e4edc82fbfd2bb244b4e96aa943d36bc4b64991fbbf3d6713d71f"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Archive-only, trivial or incomplete closure blocks the note chain",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-gate-closure",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "formalization_gaps"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "b1ce3c4d994b7c5846cdaadd3662165684322f88705be5d36d75fec30d0942c4"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "c326d412302388b855d7aca550690c7d55d8b5767702fe36e3ae8ce4c3a04054"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Archive-only, trivial or incomplete closure blocks the note chain",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-prior-evidence-required",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "artifacts",
+            3
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "8a7b3f40b32cc55f9570d404d37243566d18def94ed101f812423438f7df9429"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "5e0b59330326263d6e709b807ad8cea72d5611f154d32dbc4ac1ef4de1169a69"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Explicit first-known/prior-exists prior-work evidence required",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-owner-controlled-line",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "contacts",
+            "contacts",
+            0
+          ],
+          "value": {
+            "id": "scholar-a",
+            "name": "Synthetic Owner Line",
+            "email": "owner@example.invalid",
+            "owner_controlled": true
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Owner-controlled line: register incoming facts only; preserve user work",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "shadow-joint-work",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "joint_work"
+          ],
+          "value": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "914c9219ca1e807045d2815cca20e13c41229fca9c7908fc34abda743854099e"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "3d0c51ec3fccfd063015a7fa15bef1d72028a5cfb0d4a61b8cca93e9a6534811"
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "joint work needs its own publication decision",
+        "shadow": "refused",
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-unchanged-skips-all-io",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "blocked unchanged",
+        "blocked": false
+      }
+    },
+    {
+      "id": "blocked-changed-decision",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": "download",
+        "states": [],
+        "blocked": false
+      }
+    },
+    {
+      "id": "blocked-changed-hold",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "holds",
+            1
+          ],
+          "value": {
+            "decision": "HOLD",
+            "problem_ids": [
+              "problem-alpha"
+            ]
+          }
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-review",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "reason"
+          ],
+          "value": "Changed synthetic review"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-workflow",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "request",
+            "workflow_hash"
+          ],
+          "value": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-result",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "report"
+          ],
+          "value": "Changed exact result"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-joint-work",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "joint_work"
+          ],
+          "value": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-mode",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "mathesis",
+            "mode"
+          ],
+          "value": "prepare"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-engine-revision",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "engine_revision"
+          ],
+          "value": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-owner",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "contacts",
+            "contacts",
+            0
+          ],
+          "value": {
+            "id": "scholar-a",
+            "email": "owner@example.invalid",
+            "name": "Synthetic Owner",
+            "owner_controlled": true
+          }
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-policy",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "author_policy",
+            "locked_statement_without_lean"
+          ],
+          "value": "Changed policy"
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-changed-related-row",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            1
+          ],
+          "value": {
+            "queue_order": 1,
+            "id": "related-note",
+            "request": {
+              "id": "note-1",
+              "inputs": {},
+              "kind": "shortnote",
+              "owner": "scholar-a",
+              "schema_version": 1,
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f"
+            },
+            "request_hash": "2ca094512d8c173a05ab7ff3c59dbd2f895de155ead7deecf38affb9b9762689",
+            "owner": "scholar-a",
+            "kind": "shortnote",
+            "state": "handoff-ready",
+            "revision": 4,
+            "data": {
+              "review": {
+                "verdict": "HOLD"
+              }
+            },
+            "updated": 2000000000.0
+          }
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "blocked": true
+      }
+    },
+    {
+      "id": "blocked-prior-unchanged",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "result",
+            "artifacts",
+            3
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "binding",
+            "result_hash"
+          ],
+          "value": "8a7b3f40b32cc55f9570d404d37243566d18def94ed101f812423438f7df9429"
+        },
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "data",
+            "review",
+            "signature"
+          ],
+          "value": "5e0b59330326263d6e709b807ad8cea72d5611f154d32dbc4ac1ef4de1169a69"
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "7e09e8ec6f3a6e39c4c33395acf292618ef0b815b61b48964ff04f68d60a4ac5",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "8a7b3f40b32cc55f9570d404d37243566d18def94ed101f812423438f7df9429",
+            "review_hash": "c51499c781664f18c99b41bf2ab26378f76a0a86d95ee3b771f51c550d5d3728",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "Explicit first-known/prior-exists prior-work evidence required",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "blocked unchanged",
+        "blocked": false
+      }
+    },
+    {
+      "id": "blocked-prior-corrected-review",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "7e09e8ec6f3a6e39c4c33395acf292618ef0b815b61b48964ff04f68d60a4ac5",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "8a7b3f40b32cc55f9570d404d37243566d18def94ed101f812423438f7df9429",
+            "review_hash": "c51499c781664f18c99b41bf2ab26378f76a0a86d95ee3b771f51c550d5d3728",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "Explicit first-known/prior-exists prior-work evidence required",
+            "shadow": null
+          }
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [
+          "handoff-ready"
+        ],
+        "reason": "reserved"
+      }
+    },
+    {
+      "id": "blocked-revision-only-is-unchanged",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "rows",
+            0,
+            "revision"
+          ],
+          "value": 5
+        },
+        {
+          "path": [
+            "snapshot",
+            "tables",
+            "decisions",
+            "short_note_publication",
+            "enabled"
+          ],
+          "value": false
+        },
+        {
+          "path": [
+            "snapshot",
+            "blocked",
+            "note-1"
+          ],
+          "value": {
+            "inputs_hash": "2f3c4afc1a5aaa8f7b55b95b0a29b37ba61037c8daf0d485e505589a9ed589cc",
+            "engine_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "result_hash": "4a6d66edddbdd3fd43b48d8dfc336e40a75bb02633c7816e0fe9fe9ff6c0033a",
+            "review_hash": "81bde4324e976c5b6725742bdb1d16392034b8d4cfbf63c432f058a1d5fda687",
+            "workflow_hash": "459c2521c09ac69188456c3a0935de2fbb122bb8033e39e441bec59494030b9f",
+            "identifiers": [],
+            "reason": "No standing publication authorization",
+            "shadow": null
+          }
+        },
+        {
+          "path": [
+            "resources",
+            "50e53fbce07574b3a07de8b9587b72f652aeda6f5f6f1ee9b6acd1f3a2d0626f"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "787dc4efdc5804d34140060a2c7d7411b290f9b8fd029dd4745cb626481e79c6"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "97bcbb4b681266b6bce9936174cb03feef739569009df058973dac4d45769ffe"
+          ],
+          "remove": true
+        },
+        {
+          "path": [
+            "resources",
+            "cbf7682ecffa343377130d35d2d787244f96e1f96a3a305e970362bd921f9925"
+          ],
+          "remove": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "blocked unchanged",
+        "blocked": false
+      }
+    },
+    {
+      "id": "shadow-observation-failure-is-retryable",
+      "base": "base",
+      "patch": [
+        {
+          "path": [
+            "snapshot",
+            "config",
+            "note_chain",
+            "mathesis"
+          ],
+          "value": "shadow"
+        },
+        {
+          "path": [
+            "observation",
+            "unavailable"
+          ],
+          "value": true
+        }
+      ],
+      "expected": {
+        "effect": null,
+        "states": [],
+        "reason": "Observation unavailable",
+        "blocked": false,
+        "shadow": "refused"
+      }
+    },
+    {
+      "id": "shadow-to-enabled-reserves",
+      "base": "base",
+      "patch": [],
+      "expected": {
+        "effect": null,
+        "states": [
+          "handoff-ready"
+        ],
+        "reason": "reserved"
+      }
     }
   ],
   "bridge_sequences": [
@@ -4286,9 +6229,32 @@
     "test_failed_metadata_rescope_never_claims_or_posts",
     "test_same_tick_versions_wait_for_the_actual_predecessor",
     "test_late_legacy_child_is_superseded_before_replay_and_after_delivery",
-    "test_link_queue_lost_response_retries_without_post_or_readback"
+    "test_link_queue_lost_response_retries_without_post_or_readback",
+    "test_blocked_cache_skips_download_rescope_and_duplicate_errors",
+    "test_metadata_only_refusal_cache_retains_scope_until_hold_changes",
+    "test_privacy_refusal_is_cached_and_shadow_has_one_safe_line",
+    "test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally",
+    "test_cache_records_wait_for_end_of_tick_save_and_status_retains_refusals",
+    "test_shadow_cache_skips_downloads_and_unrelated_rows_and_config",
+    "test_code_revision_invalidates_refusal_and_shadow_success_caches",
+    "test_true_to_shadow_reports_in_flight_handles_and_only_counts_completed_rows",
+    "test_shadow_budget_defers_every_unfinished_candidate_and_reconcile_gets_its_slice",
+    "test_native_and_artifact_timeouts_use_remaining_allowance",
+    "test_policy_latency_consumes_allowance_and_timeout_restores_tick",
+    "test_shadow_mixed_task_ids_remain_distinct_on_refusal_failure_and_deferral",
+    "test_private_artifact_is_capped_valid_json_and_counts_omissions"
+  ],
+  "tick_sequences": [
+    "test_shadow_overrun_does_not_spend_reconcile_slice_in_same_tick"
   ],
   "reducer_sequences": [
-    "lost-post-receipt-readback-reading-link"
+    "lost-post-receipt-readback-reading-link",
+    "blocked-input-changes",
+    "shadow-to-enabled",
+    "true-to-shadow-claimed",
+    "engine-revision-invalidation",
+    "scoped-cache-unrelated-inputs",
+    "aggregate-private-artifact-bound",
+    "shadow-deferral-preserves-legacy"
   ]
 }

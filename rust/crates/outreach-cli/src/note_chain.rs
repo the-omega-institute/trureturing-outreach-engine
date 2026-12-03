@@ -11,6 +11,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut input = CanonValue::parse(&raw)?.into_value();
     let option = std::env::args().nth(1);
+    if matches!(
+        option.as_deref(),
+        Some("--policy" | "--report" | "--status")
+    ) {
+        let value = match option.as_deref() {
+            Some("--policy") => outreach_core::note_chain::policy(),
+            Some("--status") => outreach_core::note_chain::refusal_counts(&input)?,
+            _ => outreach_core::note_chain::report(&input)?,
+        };
+        println!("{}", dumps(&value, SerializeOptions::default())?);
+        return Ok(());
+    }
     if matches!(option.as_deref(), Some("--plan" | "--rescope")) {
         let secret = input["secret"].as_str().ok_or("Missing key")?.as_bytes();
         let response = if option.as_deref() == Some("--rescope") {

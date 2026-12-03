@@ -26,7 +26,7 @@ def sha(path):
 
 def compare(binary, root, snapshot, work, now, commands=None, expect_failure=False, engine_root=None):
     supplied_commands = commands is not None
-    commands = commands if supplied_commands else [['status', '--compact'], ['reviews'], ['exceptions'], ['exceptions', '--format', 'text']]
+    commands = commands if supplied_commands else [['status', '--compact'], ['status'], ['reviews'], ['exceptions'], ['exceptions', '--format', 'text']]
     if work and not supplied_commands:
         commands += [['review-digest', '--work', str(work)], ['review-digest', '--work', str(work), '--format', 'json'],
                      ['exceptions', '--work', str(work)], ['exceptions', '--work', str(work), '--format', 'text']]
@@ -81,8 +81,8 @@ def main():
             total = 0
             for name, root, snapshot, work in fixtures:
                 total += compare(args.binary.resolve(), root, snapshot, work, NOW)
-                print(f'{name}: 8 command variants, all equal', flush=True)
-            print(f'Positive parity: 8 command variants x {len(fixtures)} fixtures = {total} comparisons, all equal; snapshots unchanged')
+                print(f'{name}: 9 command variants, all equal', flush=True)
+            print(f'Positive parity: 9 command variants x {len(fixtures)} fixtures = {total} comparisons, all equal; snapshots unchanged')
             from regressions import run
             extra, failures = run(args.binary.resolve(), Path(folder) / 'review-regressions')
             print(f'Review regressions: {extra} comparisons, including {failures} expected failures; no Rust panics; snapshots and sidecars unchanged')

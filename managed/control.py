@@ -3869,11 +3869,11 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # Clear a pipeline deferral recorded before reconciliation had its own slice.
     setup_pending=tick.pending.get('setup',[])
     if 'pipeline' in setup_pending:setup_pending.remove('pipeline')
+    from .note_chain import advance as advance_note_chain
+    advance_note_chain(ledger,config,ROOT,folder)
     with phase(ledger,'pipeline'),finished(tick,'pipeline'):
         with unit(ledger,'pipeline','reconcile') as ready:
             if ready:
-                from .note_chain import advance as advance_note_chain
-                advance_note_chain(ledger,config,ROOT,folder)
                 reconcile(ledger,config,ROOT,revision=revision)
     record_errors()
     # Request stop/delete without waiting (~25 s per retirement at 5 s);
@@ -3956,6 +3956,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     """Bounded operator view shared by tick and status --compact."""
     from .pipeline import status as pipeline_status
     from .reply_holding import counts as holding_counts
+    from .note_chain import refusal_counts as note_chain_refusals
     rows=tasks.lane_rows()
     counts=tasks.counts()
     stored=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
@@ -3967,6 +3968,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     rejected=ingest_rejections(tasks)
     return {'schema_version':1,'paused':config['paused'],
             'reply_holding':holding_counts(tasks),
+            'note_chain_refusals':note_chain_refusals(tasks),
             'counts':counts,'counts_by_kind':tasks.counts('kind'),
             'lanes':lane_summary(rows,config,linked_contacts(rows,ROOT,config)),
             'pipeline':pipeline_status(tasks,ROOT,config,compact=True),
@@ -4232,7 +4234,9 @@ def _main(argv=None):
                 else:
                     from .prior_work_issues import inventory_view as prior_work_view
                     rows=ledger.tasks.all()
+                    from .note_chain import refusal_counts as note_chain_refusals
                     result={'schema_version':1,'paused':config['paused'],'tasks':rows,
+                            'note_chain_refusals':note_chain_refusals(ledger.tasks),
                             'admission_errors':ingest_errors,
                             'connector_errors':connector_errors,
                             **prior_work_view(ledger.tasks),

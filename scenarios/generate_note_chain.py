@@ -8,6 +8,11 @@ import test_note_chain as test
 x=test.NoteChainTests();x.setUp();x.ledger.tasks.clock=lambda:2_000_000_000.0
 try:
  row=x.setup_chain()
+ request=x.request
+ def synthetic_request(*args, **kwargs):
+  value=request(*args, **kwargs);value['snapshot']['engine_revision']='a'*40
+  return value
+ x.request=synthetic_request
  baseline=x.request(row)
  pdf=next(a for a in row['data']['result']['artifacts'] if a['role']=='note-pdf')
  source=next(a for a in row['data']['result']['artifacts'] if a['role']=='source-archive')
@@ -186,6 +191,60 @@ try:
  for case in cases:
   if case['expected'].get('effect')=='post':case['expected']['envelope']='python-selection'
   if case['id']=='reserve-exact-passed-files':case['expected']['envelope']='python-selection'
+ # Shadow and blocked-cache contracts are authored in Python first.
+ from note_chain_cases import blocked_record
+ shadow=copy.deepcopy(baseline);shadow['snapshot']['config']['note_chain']['mathesis']='shadow'
+ add('shadow-exact-envelope',shadow,{**expect(reason='would-deliver'), 'shadow':'would-deliver', 'envelope':'python-selection'})
+ for source_id in ('legacy-unstarted', 'saved-original-post', 'delivered-queues-public-reading-link'):
+  req=copy.deepcopy(next(c['input'] for c in cases if c['id']==source_id));req['snapshot']['config']['note_chain']['mathesis']='shadow'
+  claimed=source_id!='legacy-unstarted'
+  add('shadow-'+source_id,req,{**expect(reason='claimed' if claimed else 'would-deliver'),
+      'shadow':'claimed' if claimed else 'would-deliver', **({} if claimed else {'envelope':'python-selection'})})
+ req=copy.deepcopy(shadow);req['resources']={}
+ add('shadow-downloads-exact-bytes',req,expect('download'))
+ req=copy.deepcopy(shadow);req['observation']={}
+ add('shadow-validates-exact-package',req,expect('validate-package'))
+ req=copy.deepcopy(shadow);req['observation']['rejected_package']=digest(package)
+ add('shadow-privacy-refused',req,{**expect(reason='Reviewed package failed scientific-only/privacy validation'), 'shadow':'refused','blocked':True})
+ for original in list(cases):
+  if original['id'].startswith('gate-') or original['id'] in ('joint-work','owner-controlled-line','prior-evidence-required'):
+   req=copy.deepcopy(original['input']);req['snapshot']['config']['note_chain']['mathesis']='shadow'
+   add('shadow-'+original['id'],req,{**original['expected'],'shadow':'refused','blocked':True})
+ blocked=copy.deepcopy(baseline)
+ blocked['snapshot']['tables']['decisions']['short_note_publication']['enabled']=False
+ blocked['snapshot']['blocked']={row['id']:blocked_record(blocked,'No standing publication authorization')}
+ blocked['resources']={}
+ add('blocked-unchanged-skips-all-io',blocked,{**expect(reason='blocked unchanged'),'blocked':False})
+ for label,change in [
+  ('decision', lambda r:r['snapshot']['tables']['decisions']['short_note_publication'].update(enabled=True)),
+  ('hold', lambda r:r['snapshot']['tables']['decisions']['holds'].append({'decision':'HOLD','problem_ids':['problem-alpha']})),
+  ('review', lambda r:r['snapshot']['rows'][0]['data']['review'].update(reason='Changed synthetic review')),
+  ('workflow', lambda r:r['snapshot']['rows'][0]['request'].update(workflow_hash='f'*64)),
+  ('result', lambda r:r['snapshot']['rows'][0]['data']['result'].update(report='Changed exact result')),
+  ('joint-work', lambda r:r['snapshot']['rows'][0]['data'].update(joint_work=True)),
+  ('mode', lambda r:r['snapshot']['config']['mathesis'].update(mode='prepare')),
+  ('engine-revision', lambda r:r['snapshot'].update(engine_revision='b'*40)),
+  ('owner', lambda r:r['snapshot']['tables']['contacts']['contacts'].append({'id':row['owner'],'email':'owner@example.invalid','name':'Synthetic Owner','owner_controlled':True})),
+  ('policy', lambda r:r['snapshot']['tables']['author_policy'].update(locked_statement_without_lean='Changed policy')),
+  ('related-row', lambda r:r['snapshot']['rows'].append({**copy.deepcopy(row),'id':'related-note','data':{'review':{'verdict':'HOLD'}}})),
+ ]:
+  req=copy.deepcopy(blocked);change(req)
+  # An input change must leave the cache. Some gates refuse before download.
+  expected=expect('download') if label=='decision' else expect()
+  expected['blocked']=label!='decision'
+  add('blocked-changed-'+label,req,expected)
+ prior_blocked=copy.deepcopy(next(c['input'] for c in cases if c['id']=='prior-evidence-required'))
+ prior_blocked['snapshot']['blocked']={row['id']:blocked_record(prior_blocked,'Explicit first-known/prior-exists prior-work evidence required')}
+ prior_blocked['resources']={}
+ add('blocked-prior-unchanged',prior_blocked,{**expect(reason='blocked unchanged'),'blocked':False})
+ req=copy.deepcopy(baseline);req['snapshot']['blocked']=prior_blocked['snapshot']['blocked']
+ add('blocked-prior-corrected-review',req,expect(edits=[row['state']],reason='reserved'))
+ revision_only=copy.deepcopy(blocked);revision_only['snapshot']['rows'][0]['revision']+=1
+ add('blocked-revision-only-is-unchanged',revision_only,{**expect(reason='blocked unchanged'),'blocked':False})
+ unavailable=copy.deepcopy(shadow);unavailable['observation']['unavailable']=True
+ add('shadow-observation-failure-is-retryable',unavailable,{**expect(reason='Observation unavailable'),'blocked':False,'shadow':'refused'})
+ enabled_after_shadow=copy.deepcopy(shadow);enabled_after_shadow['snapshot']['config']['note_chain']['mathesis']=True
+ add('shadow-to-enabled-reserves',enabled_after_shadow,expect(edits=[row['state']],reason='reserved'))
  # Sparse paths preserve explicit deletion and list append semantics. The
  # common exact-PASS snapshot and bytes are committed once, not in every case.
  def delta(before,after,path=()):
@@ -207,8 +266,24 @@ try:
               'test_failed_metadata_rescope_never_claims_or_posts',
               'test_same_tick_versions_wait_for_the_actual_predecessor',
               'test_late_legacy_child_is_superseded_before_replay_and_after_delivery',
-              'test_link_queue_lost_response_retries_without_post_or_readback'],
-          'reducer_sequences':['lost-post-receipt-readback-reading-link']}
+              'test_link_queue_lost_response_retries_without_post_or_readback',
+              'test_blocked_cache_skips_download_rescope_and_duplicate_errors',
+              'test_metadata_only_refusal_cache_retains_scope_until_hold_changes',
+              'test_privacy_refusal_is_cached_and_shadow_has_one_safe_line',
+              'test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally',
+              'test_cache_records_wait_for_end_of_tick_save_and_status_retains_refusals',
+              'test_shadow_cache_skips_downloads_and_unrelated_rows_and_config',
+              'test_code_revision_invalidates_refusal_and_shadow_success_caches',
+              'test_true_to_shadow_reports_in_flight_handles_and_only_counts_completed_rows',
+              'test_shadow_budget_defers_every_unfinished_candidate_and_reconcile_gets_its_slice',
+              'test_native_and_artifact_timeouts_use_remaining_allowance',
+              'test_policy_latency_consumes_allowance_and_timeout_restores_tick',
+              'test_shadow_mixed_task_ids_remain_distinct_on_refusal_failure_and_deferral',
+              'test_private_artifact_is_capped_valid_json_and_counts_omissions'],
+          'tick_sequences':['test_shadow_overrun_does_not_spend_reconcile_slice_in_same_tick'],
+          'reducer_sequences':['lost-post-receipt-readback-reading-link','blocked-input-changes','shadow-to-enabled',
+              'true-to-shadow-claimed','engine-revision-invalidation','scoped-cache-unrelated-inputs',
+              'aggregate-private-artifact-bound','shadow-deferral-preserves-legacy']}
  available={'base':baseline}
  def smallest(value):
   choices=[(key,delta(base,value)) for key,base in available.items()]

@@ -14,6 +14,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def blocked_record(request, reason):
+    """Independent cache-format fixture; expectations never call the reducer."""
+    import hashlib
+    from managed.queue import digest
+    snapshot = request['snapshot']
+    row = next(r for r in snapshot['rows'] if r['id'] == request['task_id'])
+    config = snapshot['config']
+    deciding = {key: snapshot.get(key) for key in ('engine_revision', 'tables', 'reservations')}
+    deciding['config'] = dict(paused=config.get('paused'), mathesis_enabled=config.get('kinds', {}).get('mathesis'),
+        mode=config.get('mathesis', {}).get('mode'), test_only=config.get('mathesis', {}).get('test_only'),
+        note_chain={key: config.get('note_chain', {}).get(key) for key in ('enabled', 'mathesis')},
+        identity={'direct_display_decision_ref': config.get('identity', {}).get('direct_display_decision_ref')})
+    deciding.update(rules='note-chain-blocked.v1',
+        rows=[{key: r.get(key) for key in ('id', 'kind', 'owner', 'state', 'request', 'data')} for r in snapshot['rows']],
+        states=snapshot['ledger_tables'], review_key_hash=hashlib.sha256(request['secret'].encode()).hexdigest())
+    return dict(inputs_hash=digest(deciding), engine_revision=snapshot.get('engine_revision'), result_hash=digest(row['data']['result']),
+        review_hash=digest(row['data']['review']), workflow_hash=row['request']['workflow_hash'],
+        identifiers=[], reason=reason, shadow=None)
+
+
 def cases():
     collection = json.loads((ROOT / 'scenarios/note-chain.json').read_text())
     assert collection['schema'] == 'outreach.note-chain-scenarios.v2'
@@ -99,8 +119,13 @@ def check(case, value):
     if 'reason' in expected:
         assert value['reason'] == expected['reason'], (case['id'], value)
     if 'envelope' in expected:
-        actual = effect['payload'] if effect else value['edits'][0]['data']['mathesis_delivery']['envelope']
+        actual = value['shadow']['envelope'] if value['shadow'] and value['shadow']['outcome'] == 'would-deliver' else (effect['payload'] if effect else value['edits'][0]['data']['mathesis_delivery']['envelope'])
         assert actual == expected['envelope'], (case['id'], actual, expected['envelope'])
+    if 'blocked' in expected:
+        assert (value['blocked'] is not None) == expected['blocked'], (case['id'], value)
+    if expected.get('shadow'):
+        assert value['shadow']['outcome'] == expected['shadow'], (case['id'], value)
+        assert value['reservation'] is None and not value['edits']
     if case['id'] == 'predecessor-collected':
         assert value['edits'][0]['data']['mathesis_delivery']['envelope']['metadata']['previous_version'] == 1
 
@@ -119,7 +144,7 @@ def run():
                 snapshot['tables'] = plan['tables']
                 snapshot['ledger_tables']['pipeline_state']['rows'] = [
                     s for s in snapshot['ledger_tables']['pipeline_state']['rows'] if s['key'] in plan['state_keys']]
-                snapshot['scope'] = {'identifiers': plan['identifiers']}
+                snapshot['scope'] = {'identifiers': plan['identifiers'], 'work_id': plan['work_id']}
                 return request
             plan = call_native(full, '--plan')['plans'][0]
             assert plan['rows'] == [full['task_id']]
@@ -139,8 +164,10 @@ def run_sequences():
     import unittest
     sys.path.insert(0, str(ROOT / 'managed/tests'))
     from test_note_chain import NoteChainTests
+    from test_tick_budget import TickBudgetTests
     collection = json.loads((ROOT / 'scenarios/note-chain.json').read_text())
     suite = unittest.TestSuite(NoteChainTests(name) for name in collection['bridge_sequences'])
+    suite.addTests(TickBudgetTests(name) for name in collection.get('tick_sequences', []))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream).run(suite)
     assert result.wasSuccessful(), stream.getvalue()

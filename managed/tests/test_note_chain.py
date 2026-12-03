@@ -251,7 +251,7 @@ class NoteChainTests(unittest.TestCase):
         self.resign(row, lambda data: data['result'].update(artifacts=artifacts))
         self.run_chain()
         self.assertFalse(self.claim()); self.assertEqual(self.client.posts, 0)
-        self.assertEqual(self.ledger.connector_errors[-1]['error'], 'ValueError')
+        self.assertIn('privacy validation', self.ledger.connector_errors[-1]['reason'])
 
     def test_chain_and_zenodo_progress_independently(self):
         self.setup_chain(); self.run_chain()
@@ -272,7 +272,7 @@ class NoteChainTests(unittest.TestCase):
         for bad in (None, [], False, {'enabled':1}, {'mathesis':'yes'}, {'firstcontact':None}):
             path.write_text(json.dumps({'note_chain':bad}))
             with self.subTest(bad=bad), self.assertRaises(ValueError): location.load_config(self.root)
-        for value in ({}, {'note_chain':{}}, {'note_chain':{'enabled':False,'mathesis':False,'firstcontact':False}}):
+        for value in ({}, {'note_chain':{}}, {'note_chain':{'enabled':True,'mathesis':'shadow'}}, {'note_chain':{'enabled':False,'mathesis':False,'firstcontact':False}}):
             path.write_text(json.dumps(value)); self.assertEqual(location.load_config(self.root),value)
 
     def reserve(self, row):
@@ -478,8 +478,387 @@ class NoteChainTests(unittest.TestCase):
         with self.assertRaises(ValueError): n.execute({'kind':'unknown','payload':{}}, self.ledger,{}, {},self.folder,self.client)
 
 
+    def test_blocked_cache_skips_download_rescope_and_duplicate_errors(self):
+        row = self.setup_chain(prior_text=None)
+        before = copy.deepcopy(row)
+        self.run_chain()
+        self.assertEqual(self.ledger.tasks.get(row['id']), before)
+        errors = copy.deepcopy(self.ledger.connector_errors)
+        cached = self.ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key=?",
+            ('note-chain-blocked:' + row['id'],)).fetchone()[0]
+        with patch.object(n, 'execute', side_effect=AssertionError('unchanged blocked candidate performed I/O')):
+            self.run_chain()
+        self.assertEqual(self.ledger.connector_errors, errors)
+        self.assertEqual(self.ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key=?",
+            ('note-chain-blocked:' + row['id'],)).fetchone()[0], cached)
+        self.assertFalse(self.claim())
+        # A corrected, newly reviewed evidence artifact releases the old refusal.
+        evidence = self.artifact(row, 'prior-fixed.md',
+            b'## Prior-work check\nVerdict: first-known\nOracle GPT Pro response reference: synthetic:fixed\n', 'evidence')
+        self.resign(row, lambda d: d['result']['artifacts'].append(evidence))
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+
+    def test_metadata_only_refusal_cache_retains_scope_until_hold_changes(self):
+        self.setup_chain(metadata={**self.metadata, 'problem_ids': ['metadata-only'],
+            'evidence_url': 'https://github.com/example/proof/blob/' + 'ab' * 20 + '/Note.lean'})
+        self.table['holds'].append({'problem_ids': ['metadata-only'], 'decision': 'HOLD'})
+        self.write_decisions()
+        self.run_chain()
+        self.assertFalse(self.claim())
+        errors = copy.deepcopy(self.ledger.connector_errors)
+        with patch.object(n, 'execute', side_effect=AssertionError('unchanged metadata refusal downloaded again')):
+            self.run_chain()
+        self.assertEqual(self.ledger.connector_errors, errors)
+        self.table['holds'].clear(); self.write_decisions()
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+
+    def test_privacy_refusal_is_cached_and_shadow_has_one_safe_line(self):
+        import io
+        from contextlib import redirect_stderr
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        records = []
+        with patch('scripts.short_notes.workflow.prepare', side_effect=ValueError('private phrase never public')), \
+             patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))):
+            for _ in range(2):
+                log = io.StringIO()
+                with redirect_stderr(log):
+                    self.run_chain()
+                lines = [line for line in log.getvalue().splitlines() if line.startswith('note-chain-shadow ')]
+                self.assertEqual(len(lines), 1, lines)
+                self.assertEqual(json.loads(lines[0].split(' ', 1)[1])['refused']['privacy'], 1)
+                self.assertNotIn('private phrase', lines[0])
+        self.assertFalse(self.claim())
+        self.assertEqual(len(records), 2)
+        self.assertEqual(self.client.posts, 0)
+
+    def test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally(self):
+        import io
+        from contextlib import redirect_stderr
+        row = self.setup_chain()
+        child_request = f.request('legacy-shadow-child', kind='mathesis')
+        child_request['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+        self.ledger.tasks.add(child_request)
+        self.config['note_chain']['mathesis'] = 'shadow'
+        before = self.ledger.tasks.all()
+        records, lines, effects = [], [], []
+        execute = n.execute
+        def observe(effect, *args, **kwargs):
+            effects.append(effect['kind'])
+            return execute(effect, *args, **kwargs)
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))), \
+             patch('managed.run_log.OUTPUT') as output, patch.object(n, 'execute', side_effect=observe), \
+             patch.object(self.client, 'verify_owner', side_effect=AssertionError('shadow owner I/O')):
+            output.get.return_value = lines.append
+            with redirect_stderr(io.StringIO()):
+                self.run_chain()
+        self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertEqual(self.client.posts, 0)
+        self.assertEqual(effects, ['download', 'validate-package'])
+        self.assertFalse(self.ledger.tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'mathesis-collection:%'").fetchone())
+        lines = [line for line in lines if line.startswith('note-chain-shadow ')]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0].split(' ', 1)[1])['would-deliver'], 1)
+        self.assertNotIn(row['id'], lines[0])
+        self.assertNotIn('alpha', lines[0])
+        envelope = records[0]['candidates'][0]['envelope']
+        self.assertEqual(envelope['metadata']['work_id'], 'alpha')
+        self.assertEqual(envelope['metadata']['version'], 1)
+        self.assertNotIn('content_b64', json.dumps(records))
+        self.assertFalse(n.owns(self.ledger.tasks.get(row['id'])))
+        self.config['note_chain']['mathesis'] = True
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+        self.assertEqual(self.client.posts, 1)
+        self.assertEqual(self.ledger.tasks.get(child_request['id'])['state'], 'superseded')
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['envelope'], envelope)
+
+    def test_shadow_observation_failure_logs_once_and_retries(self):
+        import io
+        from contextlib import redirect_stderr
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        before = self.ledger.tasks.all()
+        records = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: records.append(json.loads(p.read_text()))), \
+             patch.object(n, 'execute', side_effect=TimeoutError('synthetic private transport detail')):
+            log = io.StringIO()
+            with redirect_stderr(log):
+                self.run_chain()
+        self.assertEqual(len([line for line in log.getvalue().splitlines() if line.startswith('note-chain-shadow ')]), 1)
+        self.assertIn('observation-unavailable', log.getvalue())
+        self.assertNotIn('transport detail', log.getvalue())
+        self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertFalse(self.ledger.tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'note-chain-blocked:%'").fetchone())
+        self.assertEqual(records[0]['candidates'][0]['outcome'], 'refused')
+        self.assertEqual(self.client.posts, 0)
+
+    def test_cache_records_wait_for_end_of_tick_save_and_status_retains_refusals(self):
+        row = self.setup_chain(prior_text=None)
+        with patch.object(self.ledger, 'save', side_effect=AssertionError('cache forced a save')):
+            self.run_chain()
+        self.assertFalse(self.claim())
+        self.ledger.connector_errors.clear()
+        with patch.object(n, 'execute', side_effect=AssertionError('cached refusal did I/O')):
+            self.run_chain()
+        counts = n.refusal_counts(self.ledger.tasks)
+        self.assertEqual(counts['prior-work'], 1)
+        with patch.object(control, 'ROOT', self.root):
+            self.assertEqual(control.status_summary(self.ledger.tasks, self.config)['note_chain_refusals'], counts)
+        # The ordinary final save, rather than the refusal path, closes the cache.
+        self.ledger.save()
+        self.ledger.tasks.close()
+        restored = self.root / 'cache-restored'; restored.mkdir()
+        self.ledger = control.Ledger(self.remote, restored)
+        self.assertEqual(n.refusal_counts(self.ledger.tasks), counts)
+        row = self.ledger.tasks.get(row['id'])
+        self.resign(row, lambda d: d['result'].update(report='Changed synthetic result'))
+        self.assertEqual(n.refusal_counts(self.ledger.tasks)['prior-work'], 0)
+
+    def test_shadow_cache_skips_downloads_and_unrelated_rows_and_config(self):
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        artifacts, public = [], []
+        from managed import run_log
+        token = run_log.OUTPUT.set(public.append)
+        self.addCleanup(run_log.OUTPUT.reset, token)
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))), \
+             patch.object(self.ledger, 'save', side_effect=AssertionError('shadow cache forced a save')):
+            self.run_chain()
+            for kind in ('mathesis', 'reply'):
+                value = f.request('unrelated-' + kind, kind=kind)
+                other = self.ledger.tasks.add(value)
+                self.ledger.tasks.update(other['id'], other['revision'], 'verified', {
+                    'sent_receipt': {'remote_id': 'synthetic-other'},
+                    'mathesis_delivery': {'envelope': {'metadata': {'work_id': 'other-work'}}}})
+            self.config['sandbox_pool'] = {'unrelated_capacity': 99}
+            self.config['mathesis']['max_publications_per_tick'] = 97
+            self.config['note_chain']['firstcontact'] = True
+            self.config['identity']['firstcontact_signature'] = 'Unrelated synthetic mail signature'
+            with patch.object(n, 'execute', side_effect=AssertionError('unchanged shadow candidate did I/O')):
+                self.run_chain()
+        self.assertEqual(len(artifacts), 2)
+        self.assertEqual(artifacts[0]['candidates'], artifacts[1]['candidates'])
+        lines = [line for line in public if line.startswith('note-chain-shadow ')]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertEqual(json.loads(line.split(' ', 1)[1])['would-deliver'], 1)
+            for private in ('note-1', 'alpha', 'work_id', 'version', 'envelope', 'note_id'):
+                self.assertNotIn(private, line)
+        self.assertEqual(self.client.posts, 0)
+
+    def test_code_revision_invalidates_refusal_and_shadow_success_caches(self):
+        from managed import location
+        self.setup_chain(prior_text=None)
+        self.setup_chain('note-ready', metadata={**self.metadata, 'id': 'beta', 'problem_ids': ['problem-beta']})
+        self.config['note_chain']['mathesis'] = 'shadow'
+        artifacts = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))):
+            with patch.object(location, 'source_head', return_value='a' * 40):
+                self.run_chain()
+                with patch.object(n, 'execute', side_effect=AssertionError('unchanged revision did I/O')):
+                    self.run_chain()
+            with patch.object(location, 'source_head', return_value='b' * 40), \
+                 patch.object(n, 'execute', wraps=n.execute) as effects:
+                self.run_chain()
+        self.assertEqual(sum(call.args[0]['kind'] == 'download' for call in effects.call_args_list), 2)
+        for artifact in artifacts:
+            self.assertEqual(artifact['counts']['would-deliver'], 1)
+            self.assertEqual(artifact['counts']['refused']['prior-work'], 1)
+
+    def test_true_to_shadow_reports_in_flight_handles_and_only_counts_completed_rows(self):
+        row = self.reserve(self.setup_chain())
+        self.config['note_chain']['mathesis'] = 'shadow'
+        artifacts = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))), \
+             patch.object(n, 'execute', side_effect=AssertionError('claimed shadow performed I/O')):
+            before = self.ledger.tasks.all()
+            self.run_chain()
+            self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertEqual(artifacts[-1]['candidates'][0]['outcome'], 'claimed')
+        self.assertEqual(artifacts[-1]['counts']['claimed'], 1)
+        self.assertEqual(self.claim()['phase'], 'reserved')
+        self.config['note_chain']['mathesis'] = True
+        self.run_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))), \
+             patch.object(n, 'execute', side_effect=AssertionError('delivered shadow performed I/O')), \
+             patch.object(n, 'snapshot', wraps=n.snapshot) as snapshots:
+            before = self.ledger.tasks.all()
+            for _ in range(3):
+                self.run_chain()
+            self.assertEqual(self.ledger.tasks.all(), before)
+        self.assertEqual(snapshots.call_count, 3)
+        for artifact in artifacts[-3:]:
+            self.assertEqual(artifact['candidates'], [])
+            self.assertEqual(artifact['counts']['completed'], 1)
+            self.assertEqual(artifact['counts']['claimed'], 0)
+        self.assertEqual(self.client.posts, 1)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['mathesis_delivery']['phase'], 'delivered')
+
+    def test_shadow_budget_defers_every_unfinished_candidate_and_reconcile_gets_its_slice(self):
+        from managed.tick import Tick, unit, artifact_io_timeout
+        self.setup_chain()
+        self.setup_chain('note-beta', metadata={**self.metadata, 'id': 'beta', 'problem_ids': ['problem-beta']})
+        self.config['note_chain']['mathesis'] = 'shadow'
+        now = [100.0]
+        tick = Tick(seconds=5, clock=lambda: now[0])
+        tick.resume = 'advance'
+        tick.order(['advance', 'delivery', 'maintenance'])
+        tick.current = 'reply-holding'
+        self.ledger.tick = tick
+        tick.reserve('pipeline', 5, dedicated=True, hold=False)
+        artifacts, public = [], []
+        execute = n.execute
+        def slow(effect, *args, **kwargs):
+            self.assertGreater(artifact_io_timeout(), 0)
+            self.assertLessEqual(artifact_io_timeout(), 10)
+            execute(effect, *args, **kwargs)
+            now[0] += 11
+        def upload(path, tick):
+            self.assertGreater(artifact_io_timeout(), 0)
+            self.assertLessEqual(artifact_io_timeout(), 10)
+            artifacts.append(json.loads(path.read_text()))
+        from managed import run_log
+        token = run_log.OUTPUT.set(public.append)
+        self.addCleanup(run_log.OUTPUT.reset, token)
+        with patch.object(n, 'execute', side_effect=slow) as effects, \
+             patch('managed.run_log._upload', side_effect=upload):
+            self.run_chain()
+        self.assertEqual(effects.call_count, 1)
+        self.assertEqual(tick.current, 'reply-holding')
+        self.assertFalse(tick.exhausted)
+        self.assertEqual(tick.resume, 'advance')
+        self.assertEqual(tick.pending['note-chain'], ['note-1', 'note-beta'])
+        self.assertEqual(artifacts[0]['counts']['deferred'], 2)
+        self.assertEqual([c['outcome'] for c in artifacts[0]['candidates']], ['deferred', 'deferred'])
+        self.assertTrue(any(json.loads(line.split(' ', 1)[1])['deferred'] == 2
+                            for line in public if line.startswith('note-chain-shadow ')))
+        # This is the same stage boundary used by control.run_tick. Even with
+        # the shared tick expired, legacy derivation receives its whole slice.
+        with control.finished(tick, 'pipeline'), unit(self.ledger, 'pipeline', 'reconcile') as ready:
+            self.assertTrue(ready)
+            self.assertEqual(tick.limit() - now[0], 5)
+        # A listed legacy stage now exhausts the shared tick and must still
+        # advance rotation. Note-chain's own exhaustion cannot consume it.
+        with control.finished(tick, 'delivery'), unit(self.ledger, 'delivery', 'legacy') as ready:
+            self.assertFalse(ready)
+        self.assertTrue(tick.exhausted)
+        self.assertEqual(tick.resume, 'maintenance')
+        self.assertFalse(self.claim())
+        self.assertEqual(self.client.posts, 0)
+
+    def test_native_and_artifact_timeouts_use_remaining_allowance(self):
+        from managed.tick import Tick, artifact_io_timeout
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        now = [100.0]
+        self.ledger.tick = Tick(seconds=5, clock=lambda: now[0])
+        transport = self.remote.run
+        observed = []
+        def download(*args, **kwargs):
+            remaining = artifact_io_timeout()
+            self.assertGreater(remaining, 0)
+            self.assertLessEqual(remaining, 10)
+            observed.append(remaining)
+            now[0] += 0.1
+            return transport(*args, **kwargs)
+        with patch.object(self.remote, 'run', side_effect=download), \
+             patch.object(n.subprocess, 'run', wraps=n.subprocess.run) as calls, \
+             patch('managed.run_log._upload'):
+            self.run_chain()
+        self.assertTrue(observed)
+        native_calls = [call for call in calls.call_args_list if str(call.args[0][0]).endswith('outreach-note-chain')]
+        self.assertTrue(any(call.args[0][-1] == '--policy' for call in native_calls))
+        for call in native_calls:
+            self.assertGreater(call.kwargs['timeout'], 0)
+            self.assertLessEqual(call.kwargs['timeout'], 10)
+
+    def test_policy_latency_consumes_allowance_and_timeout_restores_tick(self):
+        from managed.tick import Tick, artifact_io_timeout
+        self.setup_chain()
+        now = [100.0]
+        self.ledger.tick = tick = Tick(seconds=100, clock=lambda: now[0])
+        tick.current = 'reply-holding'
+        tick.resume = 'delivery'
+        native = n.call_native
+        remaining = []
+        def slow(request, *args):
+            remaining.append((args, artifact_io_timeout()))
+            if args == ('--policy',):
+                now[0] += 3
+            return native(request, *args)
+        with patch.object(n, 'call_native', side_effect=slow):
+            self.run_chain()
+        self.assertEqual(remaining[0], (('--policy',), 10))
+        self.assertEqual(remaining[1], (('--plan',), 7))
+        self.assertEqual(self.claim()['phase'], 'delivered')
+        for exhausted in (False, True):
+            with self.subTest(exhausted=exhausted):
+                tick.exhausted = exhausted
+                with patch.object(n.subprocess, 'run', side_effect=subprocess.TimeoutExpired('helper', 10)) as calls:
+                    self.run_chain()
+                self.assertEqual(calls.call_args.kwargs['timeout'], 10)
+                self.assertEqual(tick.current, 'reply-holding')
+                self.assertEqual(tick.exhausted, exhausted)
+                self.assertEqual(tick.resume, 'delivery')
+                self.assertEqual(self.ledger.connector_errors[-1]['error'], 'TimeoutExpired')
+                self.assertIsNone(artifact_io_timeout())
+
+    def test_shadow_mixed_task_ids_remain_distinct_on_refusal_failure_and_deferral(self):
+        import hashlib
+        from managed.tick import Tick
+        ids = ['note-ascii', '笔记甲', '笔记乙', '-note-leading', '_note-leading', '.note-leading']
+        expected = [ids[0]] + ['sha256:' + hashlib.sha256(task_id.encode()).hexdigest() for task_id in ids[1:]]
+        for index, task_id in enumerate(ids):
+            self.setup_chain(task_id, metadata={**self.metadata, 'id': 'work-' + str(index),
+                                                'problem_ids': ['problem-' + str(index)]}, prior_text=None)
+        self.config['note_chain']['mathesis'] = 'shadow'
+        artifacts = []
+        with patch('managed.run_log._upload', side_effect=lambda p, tick: artifacts.append(json.loads(p.read_text()))):
+            self.run_chain()
+            self.run_chain()
+            # Exercise the adapter's raw-ID observation-failure summaries too.
+            with patch.object(n, 'native', side_effect=RuntimeError('synthetic failure')):
+                self.run_chain()
+            now = [100.0]
+            self.ledger.tick = Tick(seconds=100, clock=lambda: now[0])
+            native = n.call_native
+            def expire_after_plan(request, *args):
+                value = native(request, *args)
+                if args == ('--plan',):
+                    now[0] += 11
+                return value
+            with patch.object(n, 'call_native', side_effect=expire_after_plan):
+                self.run_chain()
+        self.assertEqual(len(artifacts), 4)
+        for artifact in artifacts:
+            self.assertEqual([candidate['note_id'] for candidate in artifact['candidates']], expected)
+            self.assertEqual(len(artifact['candidates']), len(ids))
+        for artifact in artifacts[:2]:
+            self.assertEqual(artifact['counts']['refused']['prior-work'], len(ids))
+            self.assertEqual(artifact['counts']['deferred'], 0)
+        self.assertEqual(artifacts[2]['counts']['refused']['observation-unavailable'], len(ids))
+        self.assertEqual(artifacts[3]['counts']['deferred'], len(ids))
+        self.assertEqual(self.client.posts, 0)
+        self.assertFalse(any(error.get('error') == 'CalledProcessError' for error in self.ledger.connector_errors))
+
+    def test_private_artifact_is_capped_valid_json_and_counts_omissions(self):
+        record = {'note_id': 'synthetic-large', 'outcome': 'would-deliver', 'reason': '',
+                  'work_id': 'synthetic-work', 'version': 1, 'predecessor': None,
+                  'envelope': {'synthetic': 'x' * (2 * 1024 * 1024)}}
+        report = n.call_native({'planned': ['synthetic-large', 'synthetic-deferred'], 'candidates': [record]}, '--report')
+        raw = json.dumps(report['artifact'], separators=(',', ':')).encode()
+        self.assertLessEqual(len(raw), 2 * 1024 * 1024)
+        self.assertEqual(report['artifact']['omitted_candidates'], 1)
+        self.assertEqual(report['counts']['would-deliver'], 1)
+        self.assertEqual(report['counts']['deferred'], 1)
+        self.assertEqual(report['artifact']['candidates'][0]['outcome'], 'deferred')
+
+
 def setUpModule():
     from unittest import addModuleCleanup
     mocked = patch('managed.location.settings', side_effect=lambda key: location.example_config()[key])
     mocked.start(); addModuleCleanup(mocked.stop)
-

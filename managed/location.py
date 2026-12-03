@@ -58,8 +58,8 @@ def validate_note_chain(config):
     if not isinstance(section, dict):
         raise ValueError('note_chain must be an object')
     for key in ('enabled', 'mathesis', 'firstcontact'):
-        if key in section and type(section[key]) is not bool:
-            raise ValueError(f'note_chain.{key} must be a boolean')
+        if key in section and type(section[key]) is not bool and not (key == 'mathesis' and section[key] == 'shadow'):
+            raise ValueError(f'note_chain.{key} must be a boolean' + (' or shadow' if key == 'mathesis' else ''))
 
 
 def validate_advance(config):

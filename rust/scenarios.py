@@ -41,7 +41,7 @@ def main():
     # envelope expectations without calling Rust for its oracle. It compares
     # contract fields, so keep its count distinct from complete stage parity.
     counts['note_chain_python_contracts_equal'] = len(json.loads((ROOT / 'scenarios/note-chain.json').read_text())['cases'])
-    counts['note_chain_reducer_sequences_passed'] = 1
+    counts['note_chain_reducer_sequences_passed'] = len(json.loads((ROOT / 'scenarios/note-chain.json').read_text())['reducer_sequences'])
     print(json.dumps(counts, sort_keys=True))
 
 

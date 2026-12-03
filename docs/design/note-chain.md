@@ -54,20 +54,27 @@ Public paper metadata uses the same scientific projection as legacy packaging. T
 
 **Part 2: refusal caching and shadow.** The Rust reducer persists a blocked-input
 digest outside tasks, under `note-chain-blocked:<task-id>`. Its dependency
-projection binds exact result/review/workflow inputs, current configuration,
+projection binds exact result/review/workflow inputs, engine source revision, gate configuration,
 deciding tables, related rows, coverage and reservations. It retains metadata
 identities to reconstruct that scope without another download or rescope.
 Unchanged refusals return no edits, effects or fresh errors; changed inputs
 re-evaluate against the current snapshot, including earlier progress in the same
-tick. Transport and public-byte observations remain retryable.
+tick. Shadow successes use the same digest cache. Cache writes wait for the normal
+end-of-tick save; forced saves remain delivery gates. Stable per-reason counts
+remain visible in status after transient connector diagnostics clear. Transport
+and public-byte observations remain retryable. The chain has a separate 10-second
+cooperative allowance; reconciliation starts its own dedicated slice afterwards.
 
 `note_chain.mathesis` accepts booleans and `"shadow"`, validated on load in both
 languages. Shadow evaluates the same candidate and builds the same envelope,
 then returns it before ownership, reservations or effects. It never changes task
 rows, supersedes legacy children, posts or queues a reading link. The legacy path
-continues. One public-safe structured line per evaluated candidate reports note
-ID, disposition, work ID, version and predecessor; full envelopes without file
-bytes use the existing private run-artifact upload and retention. Refusals may
+continues. Public output contains aggregate counts only: would-deliver, claimed,
+deferred and refusals by reason class. Candidate IDs, work IDs, versions,
+predecessors and full envelopes without file bytes use the private run artifact,
+capped at 2 MiB of valid JSON with an omitted-candidate count and retained for the
+last three workflow runs. Claimed/in-flight rows remain `claimed` after true to
+shadow, with no observation or delivery effects. Refusals may
 persist their digest and fixed reason without claiming tasks. Switching to true
 re-evaluates and acquires ownership normally.
 

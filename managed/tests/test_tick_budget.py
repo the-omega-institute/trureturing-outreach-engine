@@ -90,7 +90,7 @@ class TickBudgetTests(unittest.TestCase):
             try:return {r['id']:r for r in ledger.tasks.all()}
             finally:ledger.tasks.close()
 
-    def run_tick(self,seconds=600,mail=None,mailbox=None):
+    def run_tick(self,seconds=600,mail=None,mailbox=None,reconcile=None):
         log=io.StringIO();forced=[];save=Ledger.save
         def record_save(ledger,force=False):
             forced.append(force)
@@ -106,7 +106,7 @@ class TickBudgetTests(unittest.TestCase):
                 'managed.control.CMA':{'return_value':self.cma},
                 'managed.control.Tick':{'side_effect':lambda:Tick(clock=self.clock)},
                 'managed.mailbox.configured':{'return_value':mailbox},
-                'managed.pipeline.reconcile':{},'managed.pipeline.status':{'return_value':{}},
+                'managed.pipeline.reconcile':{'side_effect':reconcile},'managed.pipeline.status':{'return_value':{}},
             }.items():stack.enter_context(patch(name,**kwargs))
             if mail:stack.enter_context(patch('managed.delivery.advance',side_effect=mail))
             self.assertIsNone(control.main(['--output',str(output),'tick']))
@@ -182,6 +182,23 @@ class TickBudgetTests(unittest.TestCase):
         with patch('managed.note_chain.advance') as chain:
             self.run_tick(600)
         self.assertEqual(chain.call_count, 1)
+
+    def test_shadow_overrun_does_not_spend_reconcile_slice_in_same_tick(self):
+        self.seed([])
+        calls = []
+        def chain(ledger, config, root, folder):
+            calls.append('shadow')
+            # A cooperative operation may overrun. Reconcile must still start
+            # its dedicated deadline after that operation, even on a tiny tick.
+            self.clock.advance(40)
+        def reconcile(ledger, config, root, revision):
+            calls.append('reconcile')
+            self.assertEqual(ledger.tick.current, 'pipeline')
+            self.assertGreater(ledger.tick.limit(), self.clock())
+            self.assertTrue(ledger.tick.allow('pipeline-notes', 'synthetic-legacy-note'))
+        with patch('managed.note_chain.advance', side_effect=chain):
+            self.run_tick(5, reconcile=reconcile)
+        self.assertEqual(calls, ['shadow', 'reconcile'])
 
     def test_sent_events_keeps_one_page_when_advance_and_delivery_use_their_slices(self):
         self.seed([])

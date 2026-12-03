@@ -8,6 +8,11 @@ import test_note_chain as test
 x=test.NoteChainTests();x.setUp();x.ledger.tasks.clock=lambda:2_000_000_000.0
 try:
  row=x.setup_chain()
+ request=x.request
+ def synthetic_request(*args, **kwargs):
+  value=request(*args, **kwargs);value['snapshot']['engine_revision']='a'*40
+  return value
+ x.request=synthetic_request
  baseline=x.request(row)
  pdf=next(a for a in row['data']['result']['artifacts'] if a['role']=='note-pdf')
  source=next(a for a in row['data']['result']['artifacts'] if a['role']=='source-archive')
@@ -192,7 +197,9 @@ try:
  add('shadow-exact-envelope',shadow,{**expect(reason='would-deliver'), 'shadow':'would-deliver', 'envelope':'python-selection'})
  for source_id in ('legacy-unstarted', 'saved-original-post', 'delivered-queues-public-reading-link'):
   req=copy.deepcopy(next(c['input'] for c in cases if c['id']==source_id));req['snapshot']['config']['note_chain']['mathesis']='shadow'
-  add('shadow-'+source_id,req,{**expect(reason='would-deliver'), 'shadow':'would-deliver','envelope':'python-selection'})
+  claimed=source_id!='legacy-unstarted'
+  add('shadow-'+source_id,req,{**expect(reason='claimed' if claimed else 'would-deliver'),
+      'shadow':'claimed' if claimed else 'would-deliver', **({} if claimed else {'envelope':'python-selection'})})
  req=copy.deepcopy(shadow);req['resources']={}
  add('shadow-downloads-exact-bytes',req,expect('download'))
  req=copy.deepcopy(shadow);req['observation']={}
@@ -216,6 +223,7 @@ try:
   ('result', lambda r:r['snapshot']['rows'][0]['data']['result'].update(report='Changed exact result')),
   ('joint-work', lambda r:r['snapshot']['rows'][0]['data'].update(joint_work=True)),
   ('mode', lambda r:r['snapshot']['config']['mathesis'].update(mode='prepare')),
+  ('engine-revision', lambda r:r['snapshot'].update(engine_revision='b'*40)),
   ('owner', lambda r:r['snapshot']['tables']['contacts']['contacts'].append({'id':row['owner'],'email':'owner@example.invalid','name':'Synthetic Owner','owner_controlled':True})),
   ('policy', lambda r:r['snapshot']['tables']['author_policy'].update(locked_statement_without_lean='Changed policy')),
   ('related-row', lambda r:r['snapshot']['rows'].append({**copy.deepcopy(row),'id':'related-note','data':{'review':{'verdict':'HOLD'}}})),
@@ -262,8 +270,18 @@ try:
               'test_blocked_cache_skips_download_rescope_and_duplicate_errors',
               'test_metadata_only_refusal_cache_retains_scope_until_hold_changes',
               'test_privacy_refusal_is_cached_and_shadow_has_one_safe_line',
-              'test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally'],
-          'reducer_sequences':['lost-post-receipt-readback-reading-link','blocked-input-changes','shadow-to-enabled']}
+              'test_shadow_has_no_effects_or_task_edits_and_enable_claims_normally',
+              'test_cache_records_wait_for_end_of_tick_save_and_status_retains_refusals',
+              'test_shadow_cache_skips_downloads_and_unrelated_rows_and_config',
+              'test_code_revision_invalidates_refusal_and_shadow_success_caches',
+              'test_true_to_shadow_reports_claimed_in_flight_and_delivered_handles',
+              'test_shadow_budget_defers_every_unfinished_candidate_and_reconcile_gets_its_slice',
+              'test_native_and_artifact_timeouts_use_remaining_allowance',
+              'test_private_artifact_is_capped_valid_json_and_counts_omissions'],
+          'tick_sequences':['test_shadow_overrun_does_not_spend_reconcile_slice_in_same_tick'],
+          'reducer_sequences':['lost-post-receipt-readback-reading-link','blocked-input-changes','shadow-to-enabled',
+              'true-to-shadow-claimed','engine-revision-invalidation','scoped-cache-unrelated-inputs',
+              'aggregate-private-artifact-bound','shadow-deferral-preserves-legacy']}
  available={'base':baseline}
  def smallest(value):
   choices=[(key,delta(base,value)) for key,base in available.items()]

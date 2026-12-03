@@ -15,10 +15,33 @@ impl Default for Context {
     }
 }
 
+fn config(config: &Value) -> Value {
+    object([
+        ("paused", config["paused"].clone()),
+        ("mathesis_enabled", config["kinds"]["mathesis"].clone()),
+        ("mode", config["mathesis"]["mode"].clone()),
+        ("test_only", config["mathesis"]["test_only"].clone()),
+        (
+            "note_chain",
+            object([
+                ("enabled", config["note_chain"]["enabled"].clone()),
+                ("mathesis", config["note_chain"]["mathesis"].clone()),
+            ]),
+        ),
+        (
+            "identity",
+            object([(
+                "direct_display_decision_ref",
+                config["identity"]["direct_display_decision_ref"].clone(),
+            )]),
+        ),
+    ])
+}
 pub(super) fn inputs(snapshot: &Value, secret: &[u8]) -> Result<String> {
     digest(&object([
         ("rules", string("note-chain-blocked.v1")),
-        ("config", snapshot["config"].clone()),
+        ("engine_revision", snapshot["engine_revision"].clone()),
+        ("config", config(&snapshot["config"])),
         // Revisions and timestamps acknowledge writes; they are not gate inputs.
         (
             "rows",
@@ -88,19 +111,23 @@ pub(super) fn summary(row: &Value, metadata: &Value, reason: &str, envelope: &Va
         ("note_id", safe_id(&row["id"])),
         (
             "outcome",
-            string(if reason == "would-deliver" {
-                "would-deliver"
-            } else {
-                "refused"
-            }),
+            string(
+                if ["would-deliver", "claimed", "deferred"].contains(&reason) {
+                    reason
+                } else {
+                    "refused"
+                },
+            ),
         ),
         (
             "reason",
-            string(if reason == "would-deliver" {
-                ""
-            } else {
-                public_reason(reason)
-            }),
+            string(
+                if ["would-deliver", "claimed", "deferred"].contains(&reason) {
+                    ""
+                } else {
+                    public_reason(reason)
+                },
+            ),
         ),
         ("work_id", safe_id(&metadata["id"])),
         (
@@ -130,34 +157,50 @@ pub(super) fn refused(
         value["shadow"] = summary.clone();
     }
     if context.cacheable {
-        let mut identifiers = scope::identities(row, &input["snapshot"]);
-        identifiers.extend(publication::identities(row, &context.metadata));
-        identifiers.extend(
-            array(&input["snapshot"]["scope"]["identifiers"])
-                .iter()
-                .map(|id| s(id).to_owned()),
-        );
-        value["blocked"] = object([
-            (
-                "key",
-                string(format!("note-chain-blocked:{}", s(&row["id"]))),
-            ),
-            (
-                "value",
-                object([
-                    ("inputs_hash", string(inputs(&input["snapshot"], secret)?)),
-                    ("result_hash", string(digest(&row["data"]["result"])?)),
-                    ("review_hash", string(digest(&row["data"]["review"])?)),
-                    ("workflow_hash", row["request"]["workflow_hash"].clone()),
-                    (
-                        "identifiers",
-                        Value::Array(identifiers.into_iter().map(string).collect()),
-                    ),
-                    ("reason", string(reason)),
-                    ("shadow", summary),
-                ]),
-            ),
-        ]);
+        value["blocked"] = record(input, row, &context.metadata, reason, summary, secret)?;
     }
     Ok(value)
+}
+
+pub(super) fn record(
+    input: &Value,
+    row: &Value,
+    metadata: &Value,
+    reason: &str,
+    summary: Value,
+    secret: &[u8],
+) -> Result<Value> {
+    let mut identifiers = scope::identities(row, &input["snapshot"]);
+    identifiers.extend(publication::identities(row, metadata));
+    identifiers.extend(
+        array(&input["snapshot"]["scope"]["identifiers"])
+            .iter()
+            .map(|id| s(id).to_owned()),
+    );
+    Ok(object([
+        (
+            "key",
+            string(format!("note-chain-blocked:{}", s(&row["id"]))),
+        ),
+        (
+            "value",
+            object([
+                ("inputs_hash", string(inputs(&input["snapshot"], secret)?)),
+                (
+                    "engine_revision",
+                    input["snapshot"]["engine_revision"].clone(),
+                ),
+                ("result_hash", string(digest(&row["data"]["result"])?)),
+                ("review_hash", string(digest(&row["data"]["review"])?)),
+                ("claim_hash", string(digest(&row["data"]["note_chain"])?)),
+                ("workflow_hash", row["request"]["workflow_hash"].clone()),
+                (
+                    "identifiers",
+                    Value::Array(identifiers.into_iter().map(string).collect()),
+                ),
+                ("reason", string(reason)),
+                ("shadow", summary),
+            ]),
+        ),
+    ]))
 }

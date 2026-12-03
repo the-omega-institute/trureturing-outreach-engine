@@ -103,12 +103,13 @@ pub(super) fn after_metadata(snapshot: &Value, row: &Value, metadata: &Value) ->
         .collect();
     let mut required = identities(row, snapshot);
     required.extend(publication::identities(row, metadata));
-    if required.is_subset(&covered) {
+    if required.is_subset(&covered) && scope["work_id"] == metadata["id"] {
         return None;
     }
     covered.extend(required);
     Some(object([
         ("id", row["id"].clone()),
+        ("work_id", metadata["id"].clone()),
         (
             "identifiers",
             Value::Array(covered.into_iter().map(string).collect()),
@@ -175,12 +176,16 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         r["kind"] == "shortnote" && requested.is_none_or(|scope| scope["id"] == r["id"])
     }) {
         let old = &row["data"]["note_chain"];
+        let claimed_shadow =
+            shadow(&snapshot["config"]) && (owns(row) || truth(&row["data"]["mathesis_delivery"]));
         let children: Vec<_> = rows
             .iter()
             .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
             .collect();
         let changed = truth(old) && !owns(row);
-        if changed {
+        if claimed_shadow {
+            // Retain in-flight and completed handles in shadow telemetry.
+        } else if changed {
             if truth(&old["hold_reason"]) {
                 continue;
             }
@@ -215,24 +220,21 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
                     .map(|id| s(id).to_owned()),
             );
         }
-        // Before downloading metadata, any saved delivery may be a predecessor.
-        // After selection, only this work's original handles are required.
-        let work = &row["data"]["mathesis_delivery"]["envelope"]["metadata"]["work_id"];
+        // Unknown metadata triggers rescope before selection. Cached metadata
+        // lets later ticks select only this work's predecessor handles.
+        let work = [
+            &row["data"]["mathesis_delivery"]["envelope"]["metadata"]["work_id"],
+            &requested.unwrap_or(&Value::Null)["work_id"],
+            &cached["shadow"]["work_id"],
+        ]
+        .into_iter()
+        .find(|v| truth(v))
+        .cloned()
+        .unwrap_or(Value::Null);
         for other in rows {
             let d = &other["data"]["mathesis_delivery"];
             let m = &d.get("collection_envelope").unwrap_or(&d["envelope"])["metadata"];
-            if (truth(d) && (!truth(work) || m["work_id"] == *work))
-                || (!truth(work) && other["kind"] == "mathesis")
-            {
-                selected.insert(s(&other["id"]).to_owned());
-            }
-            // Metadata-only problem IDs are unknown until the first download.
-            // A claimed note already carries those IDs in its frozen envelope.
-            if other["kind"] == "reply"
-                && other["state"] == "verified"
-                && truth(&other["data"]["sent_receipt"])
-                && !truth(work)
-            {
+            if truth(&work) && truth(d) && m["work_id"] == work {
                 selected.insert(s(&other["id"]).to_owned());
             }
         }
@@ -318,7 +320,7 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
                 "identifiers",
                 Value::Array(ids.into_iter().map(string).collect()),
             ),
-            ("work_id", work.clone()),
+            ("work_id", work),
             (
                 "rows",
                 Value::Array(

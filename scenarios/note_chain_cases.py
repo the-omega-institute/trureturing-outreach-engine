@@ -20,11 +20,16 @@ def blocked_record(request, reason):
     from managed.queue import digest
     snapshot = request['snapshot']
     row = next(r for r in snapshot['rows'] if r['id'] == request['task_id'])
-    deciding = {key: snapshot.get(key) for key in ('config', 'tables', 'reservations')}
+    config = snapshot['config']
+    deciding = {key: snapshot.get(key) for key in ('engine_revision', 'tables', 'reservations')}
+    deciding['config'] = dict(paused=config.get('paused'), mathesis_enabled=config.get('kinds', {}).get('mathesis'),
+        mode=config.get('mathesis', {}).get('mode'), test_only=config.get('mathesis', {}).get('test_only'),
+        note_chain={key: config.get('note_chain', {}).get(key) for key in ('enabled', 'mathesis')},
+        identity={'direct_display_decision_ref': config.get('identity', {}).get('direct_display_decision_ref')})
     deciding.update(rules='note-chain-blocked.v1',
         rows=[{key: r.get(key) for key in ('id', 'kind', 'owner', 'state', 'request', 'data')} for r in snapshot['rows']],
         states=snapshot['ledger_tables'], review_key_hash=hashlib.sha256(request['secret'].encode()).hexdigest())
-    return dict(inputs_hash=digest(deciding), result_hash=digest(row['data']['result']),
+    return dict(inputs_hash=digest(deciding), engine_revision=snapshot.get('engine_revision'), result_hash=digest(row['data']['result']),
         review_hash=digest(row['data']['review']), workflow_hash=row['request']['workflow_hash'],
         identifiers=[], reason=reason, shadow=None)
 
@@ -139,7 +144,7 @@ def run():
                 snapshot['tables'] = plan['tables']
                 snapshot['ledger_tables']['pipeline_state']['rows'] = [
                     s for s in snapshot['ledger_tables']['pipeline_state']['rows'] if s['key'] in plan['state_keys']]
-                snapshot['scope'] = {'identifiers': plan['identifiers']}
+                snapshot['scope'] = {'identifiers': plan['identifiers'], 'work_id': plan['work_id']}
                 return request
             plan = call_native(full, '--plan')['plans'][0]
             assert plan['rows'] == [full['task_id']]
@@ -159,8 +164,10 @@ def run_sequences():
     import unittest
     sys.path.insert(0, str(ROOT / 'managed/tests'))
     from test_note_chain import NoteChainTests
+    from test_tick_budget import TickBudgetTests
     collection = json.loads((ROOT / 'scenarios/note-chain.json').read_text())
     suite = unittest.TestSuite(NoteChainTests(name) for name in collection['bridge_sequences'])
+    suite.addTests(TickBudgetTests(name) for name in collection.get('tick_sequences', []))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream).run(suite)
     assert result.wasSuccessful(), stream.getvalue()

@@ -10,7 +10,9 @@ use outreach_canon::{Result, Value, digest, parse_unique, sha256};
 pub const SCHEMA: &str = "outreach.note-chain.v1";
 mod blocked;
 mod scope;
+mod telemetry;
 pub use scope::{plan, rescope};
+pub use telemetry::{policy, refusal_counts, report};
 
 pub fn validate_config(config: &Value) -> Result<()> {
     if let Some(section) = config.get("note_chain") {
@@ -201,6 +203,18 @@ pub fn reduce(
         .iter()
         .find(|r| r["id"] == input["task_id"])
         .ok_or_else(|| outreach_canon::Error::new("Unknown note task"))?;
+    // A frozen claim survives true -> shadow. Report its original handle without
+    // downloading, revalidating or implying that another delivery would occur.
+    if shadow(config) && (owns(row) || truth(&row["data"]["mathesis_delivery"])) {
+        let envelope = &row["data"]["mathesis_delivery"]["envelope"];
+        let metadata = object([
+            ("id", envelope["metadata"]["work_id"].clone()),
+            ("revision", envelope["metadata"]["version"].clone()),
+        ]);
+        let mut value = response(input, vec![], Value::Null, Value::Null, "claimed")?;
+        value["shadow"] = blocked::summary(row, &metadata, "claimed", envelope);
+        return Ok(value);
+    }
     let cached = &input["snapshot"]["blocked"][s(&row["id"])];
     if blocked::unchanged(input, cached, secret)? {
         let mut value = response(input, vec![], Value::Null, Value::Null, "blocked unchanged")?;
@@ -647,6 +661,14 @@ fn advance(
     if is_shadow {
         let mut value = response(input, vec![], Value::Null, Value::Null, "would-deliver")?;
         value["shadow"] = blocked::summary(row, &metadata, "would-deliver", &envelope);
+        value["blocked"] = blocked::record(
+            input,
+            row,
+            &metadata,
+            "would-deliver",
+            value["shadow"].clone(),
+            secret,
+        )?;
         return Ok(value);
     }
     context.cacheable = false;

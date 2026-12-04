@@ -206,6 +206,259 @@ class NoteChainTests(unittest.TestCase):
         self.assertFalse(self.claim())
         self.assertFalse(self.ledger.tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'mathesis-collection:%'").fetchone())
 
+    def test_large_ledger_projection_stays_well_below_input_bound(self):
+        row = self.setup_chain()
+        # Production counts, with payloads in the measured hot paths rather
+        # than padding only in fields the first projection already omitted.
+        report = 'Synthetic mathematical report. ' + 'r' * (16 * 1024)
+        audit = 'Synthetic audit and contact evidence. ' + 'a' * (4 * 1024)
+        encoded = base64.b64encode(b'%PDF-synthetic-' + b'p' * (2 * 1024 * 1024)).decode()
+        descriptors = [{'role': role, 'release_tag': 'outreach-task-synthetic',
+                        'name': name, 'sha256': str(index) * 64, 'bytes': 1000}
+                       for index, (role, name) in enumerate([
+                           ('note-pdf', 'note-v1.pdf'), ('source-archive', 'source-v1.zip'),
+                           ('evidence', 'evidence.md')])]
+        rows = [row]
+        for kind, count in [('shortnote', 6706), ('mathesis', 543), ('reply', 1494)]:
+            for index in range(count):
+                result = {'outcome': 'completed', 'report': report, 'artifacts': descriptors,
+                          'self_audit': audit, 'author_contacts': [{'evidence': audit}],
+                          'formalization_gaps': [],
+                          'value_assessment': {'verdict': 'substantial', 'reasons': 'Synthetic reason'}}
+                if kind == 'reply':
+                    result['packet'] = {'body': report, 'attachments': [
+                        {'name': 'note-v2.pdf', 'content_b64': encoded}] if index < 24 else []}
+                template = {'id': f'synthetic-{kind}-{index}', 'kind': kind,
+                            'state': 'verified' if kind == 'reply' else 'queued',
+                            'revision': 1, 'owner': 'synthetic-owner',
+                            'request': {'kind': kind, 'inputs': {'previous_result': result}},
+                            'data': {'result': result, 'prompt': audit, 'response_text': audit,
+                                     'thread_inputs': {'context': audit, 'selected_inputs': []}}}
+                if kind == 'reply' and index < 2:
+                    template['data']['packet_override'] = result['packet']
+                rows.append(template)
+        # Measure serialized bytes, without materializing a second huge ledger
+        # string or writing public fixtures containing hundreds of MiB.
+        raw_bytes = sum(len(n.canonical(r).encode()) for r in rows)
+        self.assertGreater(raw_bytes, 300 * 1024 * 1024)
+        with patch.object(self.ledger.tasks, 'of_kinds', return_value=rows):
+            state = n.snapshot(self.ledger, self.config, self.root)
+        request = {'snapshot': state, 'secret': 'secret'}
+        serialized = n.canonical(request)
+        self.assertEqual(len(state['rows']), 6707 + 543 + 1494)
+        self.assertLess(len(serialized.encode()), n.MAX_JSON // 10)
+        for omitted in (report, audit, encoded):
+            self.assertNotIn(omitted, serialized)
+        plan = n.call_native(request, '--plan')
+        self.assertEqual([scope['id'] for scope in plan['plans']], [row['id']])
+
+    def test_projection_matches_raw_plans_rescopes_and_preserves_edited_data(self):
+        row = self.setup_chain()
+        extra = {'prompt': 'synthetic execution context', 'response_text': 'synthetic provider output',
+                 'thread_inputs': {'context': 'synthetic thread history'},
+                 'publication_loop': {'note_id': 'alpha', 'unused': 'synthetic publication context'},
+                 'unrelated': {'nested': 'synthetic retained data'}}
+        row = self.ledger.tasks.update(row['id'], row['revision'], row['state'], {**row['data'], **extra})
+        child_request = f.request('synthetic-child', kind='mathesis')
+        child_request['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+        child = self.ledger.tasks.add(child_request)
+        child_extra = {'unrelated': {'synthetic': 'child data'},
+                       'publication_loop': {'unused': 'child publication context'}}
+        self.ledger.tasks.update(child['id'], child['revision'], child['state'], child_extra)
+        with patch.object(n, 'project_row', side_effect=lambda row: row):
+            raw = n.snapshot(self.ledger, self.config, self.root)
+        projected = n.snapshot(self.ledger, self.config, self.root)
+        self.assertNotIn('prompt', projected['rows'][0]['data'])
+        self.assertEqual(projected['rows'][0]['data']['publication_loop'], {'note_id': 'alpha'})
+        plans = [n.call_native({'snapshot': state, 'secret': 'secret'}, '--plan') for state in (raw, projected)]
+        self.assertEqual(plans[0], plans[1])
+        requested = {'id': row['id'], 'identifiers': ['problem-alpha'], 'work_id': 'alpha'}
+        rescopes = [n.call_native({'snapshot': state, 'secret': 'secret', 'scope': requested}, '--rescope')
+                    for state in (raw, projected)]
+        self.assertEqual(rescopes[0], rescopes[1])
+        scope = {**rescopes[1]['plans'][0], 'table_hashes': n.table_hashes(self.root)}
+        scoped = n.snapshot(self.ledger, self.config, self.root, scope)
+        self.assertEqual(scoped['rows'], [r for r in projected['rows'] if r['id'] in scope['rows']])
+        raw_request = self.request(row, validated=True)
+        raw_request['snapshot'] = raw
+        response = n.native(raw_request)
+        projected_request = {**raw_request, 'snapshot': projected}
+        compact_response = n.native(projected_request)
+        self.assertEqual(compact_response['snapshot_hash'], digest(projected))
+        # Rehydrate the native data delta, exactly as apply does, to compare the
+        # original reducer's full edit to the projected reducer's edit.
+        for change in compact_response['edits']:
+            before = next(r['data'] for r in projected['rows'] if r['id'] == change['id'])
+            current = self.ledger.tasks.get(change['id'])['data']
+            change['data'] = {**current, **{k: v for k, v in change['data'].items() if k not in before or v != before[k]}}
+        compact_response['snapshot_hash'] = response['snapshot_hash']
+        self.assertEqual(compact_response, response)
+        self.run_chain()
+        self.assertEqual(self.claim()['phase'], 'delivered', self.ledger.connector_errors)
+        for key, value in extra.items():
+            self.assertEqual(self.ledger.tasks.get(row['id'])['data'][key], value)
+        retired = self.ledger.tasks.get(child['id'])
+        self.assertEqual(retired['state'], 'superseded')
+        for key, value in child_extra.items():
+            self.assertEqual(retired['data'][key], value)
+
+    def test_reply_projection_preserves_sent_revision_hash_checks_and_filters_unverified(self):
+        row = self.reserve(self.setup_chain())
+        packet = {'problem_ids': ['problem-alpha'], 'body': 'synthetic signed body', 'attachments': [
+            {'name': 'note.pdf', 'content_b64': base64.b64encode(b'%PDF-synthetic-revision').decode()}]}
+        for state in ('queued', 'approved', 'verified'):
+            reply = self.ledger.tasks.add(f.request('synthetic-reply-' + state, kind='reply'))
+            result = {'packet': packet, 'report': 'synthetic full result hash dependency'}
+            data = {'result': result, 'prompt': 'synthetic dropped prompt',
+                    'thread_inputs': {'context': 'synthetic dropped history', 'selected_inputs': []},
+                    'sent_receipt': {'remote_id': 'synthetic-sent', 'evidence_ref': 'test:sent',
+                                     'content_hash': digest(packet), 'at': '2026-12-03T00:00:00Z'}}
+            self.ledger.tasks.update(reply['id'], reply['revision'], state, data)
+        state = n.snapshot(self.ledger, self.config, self.root)
+        replies = [r for r in state['rows'] if r['kind'] == 'reply']
+        self.assertEqual([r['id'] for r in replies], ['synthetic-reply-verified'])
+        projected_packet = replies[0]['data']['result']['packet']
+        self.assertEqual(projected_packet['_note_chain_sha256'], digest(packet))
+        self.assertNotIn('body', projected_packet)
+        self.assertNotIn('report', replies[0]['data']['result'])
+        self.assertNotIn('content_b64', projected_packet['attachments'][0])
+        self.assertEqual(replies[0]['_note_chain_projection']['result_hash'], digest(result))
+        self.assertEqual(replies[0]['data']['thread_inputs'], {'selected_inputs': []})
+        response = n.native({**self.request(row), 'snapshot': state})
+        self.assertIn('revision', response['reason'].lower())
+        self.assertIsNone(response['effect'])
+        # The digest still binds the original packet body and attachment bytes.
+        # A genuinely mismatched receipt must still remove sent evidence.
+        replies[0]['data']['sent_receipt']['content_hash'] = '0' * 64
+        response = n.native({**self.request(row), 'snapshot': state})
+        self.assertNotIn('revision', response['reason'].lower())
+
+    def test_projected_executor_key_presence_still_blocks_legacy_cutover(self):
+        row = self.setup_chain()
+        request = f.request('synthetic-started-child', kind='mathesis')
+        request['inputs']['note_sources'] = [{'task_id': row['id'], 'result_hash': digest(row['data']['result'])}]
+        child = self.ledger.tasks.add(request)
+        for key in ('agent_id', 'operation_id', 'response_id', 'create_body', 'create_key',
+                    'command_key', 'owned_sandbox_id', 'response_text', 'prompt'):
+            with self.subTest(key=key):
+                child = self.ledger.tasks.update(child['id'], child['revision'], 'queued', {key: 'synthetic handle'})
+                state = n.snapshot(self.ledger, self.config, self.root)
+                self.assertIsNone(state['rows'][1]['data'][key])
+                projected = n.call_native({'snapshot': state, 'secret': 'secret'}, '--plan')
+                with patch.object(n, 'project_row', side_effect=lambda row: row):
+                    raw = n.snapshot(self.ledger, self.config, self.root)
+                self.assertEqual(n.call_native({'snapshot': raw, 'secret': 'secret'}, '--plan'), projected)
+                self.assertEqual(projected['plans'], [])
+
+    def test_attachment_digests_match_raw_plans_and_python_sent_revision_evidence(self):
+        from managed.note_revisions import Revisions
+        row = self.setup_chain(inputs={'problem_ids': ['problem-alpha']})
+        pdf = next(a for a in row['data']['result']['artifacts'] if a['role'] == 'note-pdf')
+        original = self.remote.files[pdf['release_tag'], pdf['name']]
+        reply = self.ledger.tasks.add(f.request('synthetic-sent-digests', kind='reply'))
+        for override in (False, True):
+            for raw_bytes in (original, b'%PDF-synthetic-new-sent-revision'):
+                with self.subTest(override=override, bytes=raw_bytes):
+                    packet = {'body': 'Synthetic receipt-bound body', 'problem_ids': ['problem-alpha'],
+                              'attachments': [{'name': 'note-v2.pdf', 'content_b64': base64.b64encode(raw_bytes).decode()}]}
+                    # An override must win even over another valid packet.
+                    data = {'result': {'packet': {'body': 'unused'} if override else packet,
+                                       'report': 'Synthetic result bound by its original hash'},
+                            'sent_receipt': {'remote_id': 'synthetic-sent', 'evidence_ref': 'test:sent',
+                                             'content_hash': digest(packet), 'at': '2026-12-03T00:00:00Z'}}
+                    if override:
+                        data['packet_override'] = packet
+                    reply = self.ledger.tasks.update(reply['id'], reply['revision'], 'verified', data)
+                    with patch.object(n, 'project_row', side_effect=lambda r: r):
+                        raw = n.snapshot(self.ledger, self.config, self.root)
+                    projected = n.snapshot(self.ledger, self.config, self.root)
+                    plans = [n.call_native({'snapshot': state, 'secret': 'secret'}, '--plan') for state in (raw, projected)]
+                    self.assertEqual(plans[0], plans[1])
+                    self.assertIn(reply['id'], plans[1]['plans'][0]['rows'])
+                    references = [Revisions(self.ledger.tasks, state['rows']) for state in (raw, projected)]
+                    self.assertEqual(references[0].sent, references[1].sent)
+                    self.assertEqual(references[0].files, references[1].files)
+                    reasons = [r.reason(state['rows'][0]) for r, state in zip(references, (raw, projected))]
+                    responses = [n.native({**self.request(row), 'snapshot': state}) for state in (raw, projected)]
+                    self.assertEqual(responses[0]['reason'], responses[1]['reason'])
+                    self.assertEqual(responses[0]['effect'], responses[1]['effect'])
+                    if raw_bytes != original:
+                        self.assertIn('revision', reasons[1].lower())
+                        self.assertIn('revision', responses[1]['reason'].lower())
+                    else:
+                        self.assertIsNone(reasons[1])
+                        self.assertEqual(responses[1]['effect']['kind'], 'validate-package')
+                    # Digest-only callers also work; when both encodings are
+                    # present the digest wins, without decoding malformed data.
+                    compact_data = projected['rows'][-1]['data']
+                    compact_packet = compact_data['packet_override'] if override else compact_data['result']['packet']
+                    item = compact_packet['attachments'][0]
+                    item.pop('content_bytes')
+                    item['content_b64'] = 'a'
+                    self.assertEqual(Revisions(self.ledger.tasks, projected['rows']).reason(projected['rows'][0]), reasons[1])
+                    response = n.native({**self.request(row), 'snapshot': projected})
+                    self.assertEqual(response['reason'], responses[1]['reason'])
+                    self.assertEqual(response['effect'], responses[1]['effect'])
+
+    def test_malformed_attachment_keeps_legacy_decoding_and_refusal_class(self):
+        import binascii
+        from managed.note_revisions import Revisions
+        row = self.setup_chain(inputs={'problem_ids': ['problem-alpha']})
+        reply = self.ledger.tasks.add(f.request('synthetic-malformed-sent', kind='reply'))
+        for encoded, error in [('YQ', binascii.Error), ('a', binascii.Error), ('\N{SNOWMAN}', ValueError),
+                               (None, TypeError), ('Y Q==', None), ('YQ==extra', None)]:
+            with self.subTest(encoded=encoded):
+                packet = {'problem_ids': ['problem-alpha'], 'attachments': [{'name': 'note.pdf', 'content_b64': encoded}]}
+                reply = self.ledger.tasks.update(reply['id'], reply['revision'], 'verified', {
+                    'result': {'packet': packet}, 'sent_receipt': {'remote_id': 'synthetic-sent',
+                    'evidence_ref': 'test:sent', 'content_hash': digest(packet), 'at': '2026-12-03T00:00:00Z'}})
+                with patch.object(n, 'project_row', side_effect=lambda r: r):
+                    raw = n.snapshot(self.ledger, self.config, self.root)
+                projected = n.snapshot(self.ledger, self.config, self.root)
+                item = projected['rows'][-1]['data']['result']['packet']['attachments'][0]
+                self.assertEqual(item['content_b64'], encoded)
+                self.assertNotIn('content_sha256', item)
+                responses = [n.native({**self.request(row), 'snapshot': state}) for state in (raw, projected)]
+                self.assertEqual(responses[0]['reason'], responses[1]['reason'])
+                self.assertEqual(responses[0]['effect'], responses[1]['effect'])
+                for state in (raw, projected):
+                    if error:
+                        with self.assertRaises(error):
+                            Revisions(self.ledger.tasks, state['rows'])
+                    else:
+                        self.assertIn('revision', Revisions(self.ledger.tasks, state['rows']).reason(state['rows'][0]).lower())
+
+    def test_previous_result_fingerprint_preserves_parent_equality_and_rejects_payload_changes(self):
+        parent_request = f.request('synthetic-draft-parent', kind='shortnote')
+        parent_request['inputs']['note_round'] = 'draft'
+        parent = self.ledger.tasks.add(parent_request)
+        result = {'outcome': 'completed', 'report': 'Synthetic long draft report ' * 1000,
+                  'self_audit': {'numeric': [True, 0, 2**60, 0.125]}, 'artifacts': []}
+        parent = self.ledger.tasks.update(parent['id'], parent['revision'], 'round-complete', {'result': result})
+        row = self.setup_chain(inputs={'note_round': 'uplift', 'previous_result': result,
+            'automation_parent': {'task_id': parent['id'], 'result_hash': digest(result), 'purpose': 'shortnote-uplift'}})
+        request = self.request(row)
+        with patch.object(n, 'project_row', side_effect=lambda r: r):
+            raw = n.snapshot(self.ledger, self.config, self.root)
+        for change, equal in [(lambda r: None, True),
+                              (lambda r: r['self_audit'].update(numeric=[1.0, -0.0, float(2**60), 0.125]), True),
+                              (lambda r: r.update(report='Changed omitted report'), False),
+                              (lambda r: r['self_audit'].update(numeric=[1, 0, 2**60+1, 0.125]), False),
+                              (lambda r: r.update(author_contacts=['Changed omitted contact']), False)]:
+            state = copy.deepcopy(raw)
+            previous = next(r for r in state['rows'] if r['id'] == row['id'])['request']['inputs']['previous_result']
+            change(previous)
+            compact = {**state, 'rows': [n.project_row(r) for r in state['rows']]}
+            self.assertNotIn('previous_result', compact['rows'][-1]['request']['inputs'])
+            responses = [n.native({**request, 'snapshot': value}) for value in (state, compact)]
+            self.assertEqual(responses[0]['reason'], responses[1]['reason'])
+            self.assertEqual(responses[0]['effect'], responses[1]['effect'])
+            if equal:
+                self.assertEqual(responses[1]['effect']['kind'], 'validate-package')
+            else:
+                self.assertEqual(responses[1]['reason'], 'Shortnote uplift must carry the exact previous result')
+                self.assertIsNone(responses[1]['effect'])
+
     def test_legacy_queued_superseded_uncertain_keeps_handles(self):
         row = self.setup_chain()
         request = f.request('legacy',kind='mathesis')
@@ -444,13 +697,53 @@ class NoteChainTests(unittest.TestCase):
         self.setup_chain()
         import io
         from contextlib import redirect_stderr
-        for error in (FileNotFoundError('missing helper'), subprocess.CalledProcessError(1, ['helper'])):
+        for error, reason in ((FileNotFoundError('missing helper'), 'missing-file'),
+                              (subprocess.CalledProcessError(1, ['helper']), 'native-failure')):
             self.ledger.connector_errors = []
             log = io.StringIO()
             with patch.object(n, 'call_native', side_effect=error), redirect_stderr(log):
                 self.run_chain()
-            self.assertEqual(log.getvalue().splitlines(), ['note-chain-unavailable ' + type(error).__name__])
-            self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', 'error': type(error).__name__}])
+            expected = {'error': type(error).__name__, 'reason': reason}
+            self.assertEqual(log.getvalue().splitlines(), ['note-chain-unavailable ' + n.canonical(expected)])
+            self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', **expected}])
+        self.assertFalse(self.claim())
+        self.assertEqual(self.client.posts, 0)
+
+    def test_shadow_planner_unavailable_logs_only_fixed_reason_categories(self):
+        import io
+        from contextlib import redirect_stderr
+        self.setup_chain()
+        self.config['note_chain']['mathesis'] = 'shadow'
+        before = self.ledger.tasks.all()
+        native = n.call_native
+        cases = [
+            (None, 'input-bound', 'GateError'),
+            (GateError('Note-chain response exceeds bound'), 'response-bound', 'GateError'),
+            (GateError('synthetic-private-id secret detail'), 'validation', 'GateError'),
+            (subprocess.TimeoutExpired('synthetic-private-id', 1), 'timeout', 'TimeoutExpired'),
+            (subprocess.CalledProcessError(1, ['synthetic-private-id']), 'native-failure', 'CalledProcessError'),
+            (json.JSONDecodeError('synthetic-private-id', 'private body', 0), 'invalid-response', 'JSONDecodeError'),
+        ]
+        for error, reason, name in cases:
+            with self.subTest(reason=reason):
+                def fail_plan(request, *args):
+                    if args == ('--plan',) and error is not None:
+                        raise error
+                    return native(request, *args)
+                self.ledger.connector_errors.clear()
+                public, log = [], io.StringIO()
+                with patch.object(n, 'call_native', side_effect=fail_plan), \
+                     patch.object(n, 'MAX_JSON', 1024 if error is None else n.MAX_JSON), \
+                     patch('managed.run_log.OUTPUT') as output, redirect_stderr(log):
+                    output.get.return_value = public.append
+                    self.run_chain()
+                expected = {'error': name, 'reason': reason}
+                public = [line for line in public if line.startswith('note-chain-unavailable ')]
+                self.assertEqual(public, ['note-chain-unavailable ' + n.canonical(expected)])
+                lines = [line for line in log.getvalue().splitlines() if line.startswith('note-chain-unavailable ')]
+                self.assertEqual(lines, public)
+                self.assertEqual(self.ledger.connector_errors, [{'connector': 'note-chain', **expected}])
+                self.assertEqual(self.ledger.tasks.all(), before)
         self.assertFalse(self.claim())
         self.assertEqual(self.client.posts, 0)
 

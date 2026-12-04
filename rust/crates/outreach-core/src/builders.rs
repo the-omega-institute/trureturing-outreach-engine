@@ -394,7 +394,7 @@ pub fn mathesis(
     let mut value = object([
         ("schema_version", 1.into()),
         ("task_id", row["id"].clone()),
-        ("result_hash", string(digest(&row["data"]["result"])?)),
+        ("result_hash", string(crate::note_chain::result_hash(row)?)),
         ("workflow_hash", row["request"]["workflow_hash"].clone()),
         ("decision_ref", decisions["decision_ref"].clone()),
         ("metadata", Value::Null),
@@ -615,7 +615,7 @@ pub fn prior_work(row: &Value, resource: &dyn Fn(&Value) -> Result<Vec<u8>>) -> 
         ]);
         if let Some(m)=regex(r"https://chatgpt\.com/c/[A-Za-z0-9-]+")?.find(section) {check["oracle_response_ref"]=string(m.as_str());} else if let Some(c)=regex(r"(?i)(?:response ref(?:erence)?|Oracle (?:response|task)(?: ID)?)\s*[:=]\s*`?([^\n`]+)")?.captures(section) {check["oracle_response_ref"]=string(c[1].trim_matches(crate::text::whitespace));}
         check["task_id"] = row["id"].clone();
-        check["result_hash"] = string(digest(&row["data"]["result"])?);
+        check["result_hash"] = string(crate::note_chain::result_hash(row)?);
         check["evidence"] = a.clone();
         return Ok(check);
     }

@@ -4,6 +4,8 @@ Selection, gates, version ownership, reservations and recovery are Rust decision
 The only existing Python validation boundary is short_notes.workflow.prepare.
 """
 import base64
+import binascii
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ import sys
 import tempfile
 
 from .location import ENGINE_ROOT
-from .queue import canonical, digest, require
+from .queue import GateError, canonical, digest, require
 from . import recording
 from .tick import Tick, units, allowed, phase, artifact_io_budget, artifact_io_timeout
 
@@ -28,7 +30,11 @@ def owns(row):
     claim = row['data'].get('note_chain', {})
     return (row['kind'] == 'shortnote' and isinstance(claim, dict) and claim.get('schema') == SCHEMA
             and claim.get('workflow_hash') == row['request'].get('workflow_hash')
-            and claim.get('result_hash') == digest(row['data'].get('result')))
+            and claim.get('result_hash') == result_hash(row))
+
+
+def result_hash(row):
+    return row.get('_note_chain_projection', {}).get('result_hash') or digest(row['data'].get('result'))
 
 
 def call_native(request, *args, program='outreach-note-chain'):
@@ -118,6 +124,132 @@ def native(request):
     return value
 
 
+def _fields(value, names):
+    if not isinstance(value, dict):
+        return value
+    return {name: value[name] for name in names if name in value}
+
+
+def _equality_hash(value):
+    """Fingerprint JSON equality, including Python's recursive bool/number rule.
+
+    Tag every node so user objects cannot collide with the normalization. Exact
+    ratios preserve large integers, binary64 fractions and signed-zero equality.
+    This is a transport encoding; Rust still decides whether a parent matches.
+    """
+    def normalized(value):
+        if isinstance(value, (int, float)):
+            numerator, denominator = value.as_integer_ratio()
+            return ['number', str(numerator), str(denominator)]
+        if isinstance(value, dict):
+            return ['object', [[key, normalized(value[key])] for key in sorted(value)]]
+        if isinstance(value, list):
+            return ['array', [normalized(item) for item in value]]
+        return [type(value).__name__, value]
+    return digest(normalized(value))
+
+
+def _attachment(item):
+    if not isinstance(item, dict):
+        return item
+    value = _fields(item, ('name', 'content_b64'))
+    try:
+        # Strict decoding bounds this optimization to the shared canonical
+        # encoding. Preserve the original fallback for malformed/nonstandard
+        # inputs, including Python's exception and Rust's permissive decoder.
+        raw = base64.b64decode(item['content_b64'], validate=True)
+    except (KeyError, ValueError, TypeError, binascii.Error):
+        return value
+    value.pop('content_b64')
+    value.update(content_sha256=hashlib.sha256(raw).hexdigest(), content_bytes=len(raw))
+    return value
+
+
+def _descriptors(value):
+    if not isinstance(value, list):
+        return value
+    return [_fields(item, ('name', 'role', 'release_tag', 'sha256', 'bytes')) for item in value]
+
+
+def _packet(packet, *, reply):
+    value = _fields(packet, ('problem_ids',))
+    if isinstance(packet, dict) and packet:
+        # Preserve truthiness (packet_override precedence) and the receipt's
+        # digest of the ORIGINAL complete packet, including body and bytes.
+        value['_note_chain_sha256'] = digest(packet)
+        if reply and 'attachments' in packet:
+            items = packet['attachments']
+            value['attachments'] = [_attachment(item) for item in items] if isinstance(items, list) else items
+    return value
+
+
+def project_row(row):
+    """Mechanical wire projection shared by planning, rescoping and reduction.
+
+    Hash omitted payloads BEFORE trimming. Signed reviews, frozen delivery
+    envelopes, mutable claims and exact reviewed descriptors stay complete.
+    See rust/README.md's note-chain snapshot contract for the transitive reads.
+    """
+    if row['kind'] not in ('shortnote', 'mathesis', 'reply') or (row['kind'] == 'reply' and row['state'] != 'verified'):
+        return None
+    value = _fields(row, ('id', 'kind', 'owner', 'state', 'revision'))
+    request = value['request'] = _fields(row['request'], ('id', 'kind', 'owner', 'workflow_hash'))
+    inputs = row['request'].get('inputs', {})
+    request['inputs'] = _fields(inputs, (
+        'id', 'result_id', 'problem_id', 'result_ids', 'problem_ids',
+        'pipeline', 'automation_parent', 'note_sources', 'selected_inputs', 'owner_ids',
+        'note_round', 'note_value_uplifts', 'sent_revision_result_id',
+        'joint_work', 'authorship'))
+    if 'pipeline' in inputs:
+        request['inputs']['pipeline'] = _fields(inputs['pipeline'], (
+            'scenario', 'source_identity', 'note_task_id', 'note_result_hash',
+            'id', 'result_id', 'problem_id', 'result_ids', 'problem_ids'))
+    if 'selected_inputs' in inputs:
+        request['inputs']['selected_inputs'] = _descriptors(inputs['selected_inputs'])
+    request['_note_chain_projection'] = {'previous_result_equality_hash': _equality_hash(inputs.get('previous_result'))}
+    value['_note_chain_projection'] = {
+        'result_hash': digest(row['data'].get('result')),
+        'result_equality_hash': _equality_hash(row['data'].get('result'))}
+    if 'result' in inputs:
+        request['inputs']['result'] = _fields(inputs['result'], ('id', 'result_id', 'problem_id', 'result_ids', 'problem_ids'))
+    original = row['data']
+    data = value['data'] = _fields(original, (
+        'note_chain', 'mathesis_delivery', 'hold_kind',
+        'joint_work', 'authorship', 'continuation_id'))
+    if 'result' in original:
+        result = original['result']
+        keys = ('artifacts', 'note_sources', 'joint_work', 'authorship')
+        if row['kind'] == 'shortnote':
+            keys += ('outcome', 'formalization_gaps', 'value_assessment')
+        data['result'] = _fields(result, keys)
+        if row['kind'] != 'shortnote' and isinstance(result, dict) and 'artifacts' in result:
+            data['result']['artifacts'] = _descriptors(result['artifacts'])
+        if isinstance(result, dict) and 'packet' in result:
+            data['result']['packet'] = _packet(result['packet'], reply=row['kind'] == 'reply')
+    if 'review' in original:
+        data['review'] = original['review'] if row['kind'] == 'shortnote' else _fields(original['review'], ('verdict',))
+    if 'packet_override' in original:
+        data['packet_override'] = _packet(original['packet_override'], reply=row['kind'] == 'reply')
+    if 'sent_receipt' in original:
+        data['sent_receipt'] = _fields(original['sent_receipt'], ('remote_id', 'evidence_ref', 'content_hash', 'at'))
+        if original['sent_receipt'] and not data['sent_receipt']:
+            data['sent_receipt'] = {'_note_chain_nonempty': True}
+    if 'publication_loop' in original:
+        data['publication_loop'] = _fields(original['publication_loop'], (
+            'id', 'result_id', 'problem_id', 'result_ids', 'problem_ids', 'note_id'))
+    if 'thread_inputs' in original:
+        data['thread_inputs'] = _fields(original['thread_inputs'], ('selected_inputs',))
+        if isinstance(data['thread_inputs'], dict) and 'selected_inputs' in data['thread_inputs']:
+            data['thread_inputs']['selected_inputs'] = _descriptors(data['thread_inputs']['selected_inputs'])
+    if row['kind'] == 'mathesis':
+        # ingest::unstarted reads presence only for these executor handles. Null
+        # preserves that presence without retransmitting prompts/responses.
+        data.update({key: None for key in (
+            'agent_id', 'operation_id', 'response_id', 'create_body', 'create_key',
+            'command_key', 'owned_sandbox_id', 'response_text', 'prompt') if key in original})
+    return value
+
+
 def snapshot(ledger, config, root, scope=None, engine_revision=None):
     from .policy import policy_text
     from .location import source_head
@@ -139,6 +271,7 @@ def snapshot(ledger, config, root, scope=None, engine_revision=None):
              OR json_extract(data, '$.mathesis_delivery.collection_envelope.metadata.work_id')=?))""",
             (scope.get('work_id'), scope.get('work_id'), scope.get('work_id'))))
         rows = sorted((ledger.tasks.get(task_id) for task_id in selected), key=lambda r: r['queue_order'])
+    rows = [value for row in rows if (value := project_row(row)) is not None]
     states = [{'key': key, 'payload': json.loads(payload)}
               for key, payload in ledger.tasks.db.execute("""SELECT key,payload FROM pipeline_state
               WHERE key LIKE 'note-coverage:%' OR key LIKE 'mathesis-collection:%'
@@ -178,7 +311,16 @@ def apply(ledger, config, root, request, response, scope=None):
         for change in response['edits']:
             current = ledger.tasks.get(change['id'])
             require(current['revision'] == change['revision'], 'Stale note-chain task revision')
-            ledger.tasks._update(current['id'], change['revision'], change['state'], change['data'])
+            before = next(row['data'] for row in request['snapshot']['rows'] if row['id'] == change['id'])
+            # The reducer clones its input data before editing it. Apply only
+            # that delta to the full row, preserving fields omitted on the wire.
+            data = dict(current['data'])
+            for key in before.keys() | change['data'].keys():
+                if key not in change['data']:
+                    data.pop(key, None)
+                elif key not in before or change['data'][key] != before[key]:
+                    data[key] = change['data'][key]
+            ledger.tasks._update(current['id'], change['revision'], change['state'], data)
         for record in (response['reservation'], response['blocked']):
             if record is not None:
                 ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
@@ -240,6 +382,35 @@ def execute(effect, ledger, resources, observation, folder, client, root=None, n
         raise ValueError('Unknown native note-chain effect')
 
 
+def _unavailable(ledger, error):
+    """Expose fixed transport/refusal categories, never exception text or IDs."""
+    reason = 'unavailable'
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        reason = 'timeout'
+    elif isinstance(error, FileNotFoundError):
+        reason = 'missing-file'
+    elif isinstance(error, subprocess.CalledProcessError):
+        reason = 'native-failure'
+    elif isinstance(error, json.JSONDecodeError):
+        reason = 'invalid-response'
+    elif isinstance(error, GateError):
+        reason = {
+            'Note-chain input exceeds bound': 'input-bound',
+            'Note-chain response exceeds bound': 'response-bound',
+            'Invalid native note-chain plan': 'invalid-response',
+            'Invalid native completed count': 'invalid-response',
+            'Note-chain policy differs from native helper': 'policy-mismatch',
+        }.get(str(error), 'validation')
+    record = {'error': type(error).__name__, 'reason': reason}
+    ledger.connector_errors.append({'connector': 'note-chain', **record})
+    line = 'note-chain-unavailable ' + canonical(record)
+    print(line, file=sys.stderr, flush=True)
+    from . import run_log
+    emit = run_log.OUTPUT.get()
+    if emit is not None:
+        emit(line)
+
+
 def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None):
     switches = config.get('note_chain', {})
     if switches.get('enabled') is not True or switches.get('mathesis') not in (True, 'shadow'):
@@ -249,8 +420,7 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
         # bounded by the allowance. A stale binary must not extend this slice.
         seconds = json.loads(POLICY.read_text())['budget_seconds']
     except Exception as error:
-        ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
-        print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
+        _unavailable(ledger, error)
         return
     outer = getattr(ledger, 'tick', None)
     tick = outer or Tick(seconds=seconds)
@@ -266,8 +436,7 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
                 policy = call_native({}, '--policy')
             require(policy['budget_seconds'] == seconds, 'Note-chain policy differs from native helper')
         except Exception as error:
-            ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
-            print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
+            _unavailable(ledger, error)
             return
         with phase(ledger, 'note-chain'):
             _advance(ledger, config, root, folder, client, secret, note_gh)
@@ -305,8 +474,7 @@ def _advance(ledger, config, root, folder, client=None, secret=None, note_gh=Non
         completed = value['completed']
         require(type(completed) is int and completed >= 0, 'Invalid native completed count')
     except Exception as error:
-        ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
-        print('note-chain-unavailable ' + type(error).__name__, file=sys.stderr, flush=True)
+        _unavailable(ledger, error)
         return
     for scope in units(ledger, 'note-chain', scopes, key=lambda r: r['id'], timed=False):
         scope['table_hashes'] = hashes

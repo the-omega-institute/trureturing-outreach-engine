@@ -1673,3 +1673,78 @@ collection/retirement scenario invokes `advance` in both languages; runtime
 records compare artifact I/O deadlines, deferrals and consumed history slots.
 Synthetic shadow tests also cover runtime rollback, the real Python tick deadline
 projection, and the default-off live file-content gate.
+
+
+## Note-chain snapshot wire projection
+
+`managed.note_chain.project_row` is the mechanical adapter for the existing
+Rust planner and reducer. `snapshot()` applies it to both the full planning /
+rescope input and every scoped continuation, including compare-and-swap and
+pre-effect rechecks. Rows retain their ledger order and revision; only verified
+replies enter the snapshot. Planning still sees every shortnote and mathesis row.
+Execution prompts, provider responses, unrelated request context and reply
+thread history are omitted. They are not replaced in the durable ledger: native
+edits are applied as a data-key delta against the projected input, after the
+snapshot and row revision checks, preserving omitted fields in the full row.
+
+The field audit follows every snapshot access in `note_chain.rs`,
+`note_chain/{scope,blocked,telemetry,projection}.rs`, `note_chain_persistence.rs`
+and the CLI bridge, including the transitive calls below. The adapter hashes
+original values before trimming them. Row `_note_chain_projection.result_hash`
+keeps the original result digest for review bindings, coverage, ownership,
+source-version gates, prior-work evidence and signed delivery construction.
+Packet `_note_chain_sha256` keeps the original complete packet digest for sent
+receipts, including its body and attachments. Both have raw-value fallbacks.
+These transport annotations stay outside durable task data.
+
+| Rust consumer | Row inputs retained by the adapter |
+| --- | --- |
+| `scope::{links,identities,select,after_metadata}` | Row ID/kind/state/owner; request owner and owner IDs; pipeline identity fields, automation parent, note sources and selected descriptors; problem/result identities; publication-loop identities; result artifacts and packet problem IDs; claims and delivery envelopes |
+| `scope::select`, `gates::note_revisions` | Verified reply packet/override problem IDs and attachment names plus `content_sha256` of decoded bytes; the packet digest still checks the original receipt. The Python reference also uses `content_bytes` when reconstructing artifact descriptors |
+| `note_chain::{owns,exact,advance,legacy_source,legacy_exact}` | Revision for edits; workflow hash; note round; hold kind; shortnote outcome, full closure/value assessment and exact artifact descriptors; original result digest; full signed shortnote review, claim and frozen delivery state; legacy parent links |
+| `gates::{pipeline,parent,owner}`, `transitions::eligible` | Request ID/kind/owner/workflow; pipeline source identities, automation parent and owner IDs; note sources, note round/value-uplift count; continuation ID; result digest, outcome/closure and review verdict. Previous-result payloads become equality fingerprints, described below |
+| `gates::{problem_ids,note_revisions,source_rows,note_files}` | Identity fields on inputs, input result and publication loop; owner; result digest, note-source links, artifact descriptors, packet digest/attachments and sent receipt fields; request/thread selected descriptors; pipeline/automation parent; sent-revision result ID; delivery metadata |
+| `publication::{lineage,identities,exclusion}` | Parent links and source identities; joint-work/authorship flags on inputs, data and result; review verdict; publication-loop note/problem IDs |
+| `ingest::unstarted` (mathesis children only) | Presence of agent/operation/response IDs, create body/key, command key, owned sandbox ID, response text and prompt; null placeholders preserve presence. Result and review also retain their original presence |
+| `builders::{mathesis,prior_work}`, `envelopes::{mathesis_reviewed,validate_review,validate_mathesis}` | Result digest; complete reviewed shortnote descriptors and signed review; workflow and task IDs; pipeline note ID; complete frozen delivery envelope |
+| `blocked::{inputs,record}`, `telemetry::refusal_counts`, persistence acknowledgement | Projected snapshot including original-value digest annotations; original result digest, full shortnote review/claim, engine revision and workflow; config, tables, coverage, reservations and blocked records |
+
+The uplift parent gate compares the request's
+`_note_chain_projection.previous_result_equality_hash` against the parent's
+`_note_chain_projection.result_equality_hash`. The adapter fingerprints tagged
+JSON nodes, sorting object keys and representing numbers as exact numerator /
+denominator strings. This preserves Python's recursive equality of booleans,
+integers and binary64 values, including signed zero and integers too large for
+binary64, while omitting all previous-result payloads. Raw snapshots continue to
+use `python_eq`; incomplete or invalid digest annotations fail closed. Rust owns
+the gate and all policy decisions.
+
+Canonical base64 attachments become `{name, content_sha256, content_bytes}`.
+Strict Python decoding limits this optimization to encodings shared by both
+implementations. Malformed and nonstandard encodings retain `content_b64` and
+follow the existing decoders: Rust's permissive path and Python's existing
+exceptions remain unchanged. Attachment digest annotations take precedence when
+present, and invalid digest strings fail closed. A nonempty packet override
+remains nonempty after trimming, preserving its precedence over the result packet.
+
+Reports, self-audits, author contacts, previous-result payloads, packet bodies,
+execution context and unused descriptor fields are omitted. Full signed reviews,
+frozen envelopes and shortnote artifact descriptors remain because signatures,
+validation, resource keys and delivery payloads consume their complete values.
+`pipeline` retains its scenario/source and identity fields; complete
+`automation_parent` and `note_sources` links retain extra keys that strict Rust
+validators may reject. General parent branches for research triage and submission
+rounds cannot accept these snapshot row kinds and continue to fail closed.
+
+The size regression uses 6,707 shortnotes, 543 mathesis rows and 1,494 verified
+replies with long result/previous-result reports, audit/contact payloads and
+multi-MiB reply/override attachments. It measures serialized raw rows above
+300 MiB, asserts a full projected planning request below 10% of the 224 MiB input
+bound, and exercises the native planner. Additional parity cases cover raw and
+projected plans, rescopes, reducer outcomes, sent-revision evidence, malformed
+base64, numeric previous-result equality and preservation of durable data.
+
+Unavailable planning reports fixed categories (`input-bound`, `response-bound`,
+`timeout`, `missing-file`, `native-failure`, `invalid-response`, `policy-mismatch`,
+`validation`, or `unavailable`) through stderr and the existing run-log output.
+Exception messages, task IDs and input contents do not enter those public lines.

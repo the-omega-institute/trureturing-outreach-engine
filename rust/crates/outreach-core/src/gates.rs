@@ -104,7 +104,7 @@ pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Resul
         "The source note needs independent review",
     )?;
     require(
-        link["note_result_hash"] == digest(&p["data"]["result"])?,
+        link["note_result_hash"] == crate::note_chain::result_hash(p)?,
         "The approved note version changed",
     )?;
     let pl = &p["request"]["inputs"]["pipeline"];
@@ -134,7 +134,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
             "Direct note chain owns this version; legacy packaging cannot execute",
         )?;
         require(
-            link["result_hash"] == digest(&p["data"]["result"])?,
+            link["result_hash"] == crate::note_chain::result_hash(p)?,
             "Continuation source version changed",
         )?;
         let reviewed = [
@@ -163,7 +163,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                         && p["data"]["review"]["verdict"] == "PASS"
                         && p["data"]["review"]["binding"]["task_id"] == p["id"]
                         && p["data"]["review"]["binding"]["result_hash"]
-                            == digest(&p["data"]["result"])?,
+                            == crate::note_chain::result_hash(p)?,
                     "Holding continuation needs the exact triage PASS",
                 )?;
                 let inputs = &request["inputs"];
@@ -200,7 +200,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                     let source = get(rows, &l["task_id"])?;
                     require(
                         keys(l, &["task_id", "result_hash"], &[])
-                            && l["result_hash"] == digest(&source["data"]["result"])?,
+                            && l["result_hash"] == crate::note_chain::result_hash(source)?,
                         "Sent note merge source version changed",
                     )?;
                     require(
@@ -295,7 +295,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                     "Shortnote continuation must preserve the value uplift count",
                 )?;
                 require(
-                    python_eq(&request["inputs"]["previous_result"], &p["data"]["result"]),
+                    crate::note_chain::previous_matches(request, p)?,
                     "Shortnote uplift must carry the exact previous result",
                 )?;
             }
@@ -517,7 +517,7 @@ fn source_rows<'a>(row: &Value, rows: &'a [Value]) -> Result<Vec<&'a Value>> {
         if let Some(p) = rows
             .iter()
             .find(|r| r["id"] == l["task_id"] && r["kind"] == "shortnote")
-            && l["result_hash"] == digest(&p["data"]["result"])?
+            && l["result_hash"] == crate::note_chain::result_hash(p)?
         {
             out.push(p);
         }
@@ -564,6 +564,26 @@ pub(crate) fn base64(raw: &str) -> Vec<u8> {
         }
     }
     out
+}
+pub(crate) fn packet_hash(packet: &Value) -> Result<String> {
+    match packet.get("_note_chain_sha256") {
+        Some(hash) => {
+            require(hex(hash, 64), "Invalid projected packet digest")?;
+            Ok(s(hash).to_owned())
+        }
+        None => digest(packet),
+    }
+}
+pub(crate) fn attachment_hash(attachment: &Value) -> Result<String> {
+    match attachment.get("content_sha256") {
+        Some(hash) => {
+            require(hex(hash, 64), "Invalid projected attachment digest")?;
+            Ok(s(hash).to_owned())
+        }
+        None => Ok(outreach_canon::sha256(&base64(s(
+            &attachment["content_b64"],
+        )))),
+    }
 }
 pub fn stamp(v: &Value) -> Option<f64> {
     let micros = instant_micros(v)?;
@@ -661,7 +681,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
             .iter()
             .find(|p| p["key"] == format!("note-coverage:{name}"));
         if let Some(c) = coverage
-            && c["payload"]["result_hash"] == digest(&r["data"]["result"])?
+            && c["payload"]["result_hash"] == crate::note_chain::result_hash(r)?
         {
             ids.entry(name.into()).or_default().extend(
                 array(&c["payload"]["problem_ids"])
@@ -698,7 +718,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
         if !truth(&receipt["remote_id"])
             || !truth(&receipt["evidence_ref"])
             || !truth(&packet["attachments"])
-            || receipt["content_hash"] != digest(packet)?
+            || receipt["content_hash"] != packet_hash(packet)?
         {
             continue;
         }
@@ -746,8 +766,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
         }
         let mut attached = BTreeMap::new();
         for a in array(&packet["attachments"]) {
-            let raw = base64(s(&a["content_b64"]));
-            let hash = outreach_canon::sha256(&raw);
+            let hash = attachment_hash(a)?;
             let reference = known.get(&hash).cloned().unwrap_or(object([]));
             let role = if ["note-pdf", "note-tex", "source-archive"]
                 .contains(&s(&reference["role"]))
@@ -766,7 +785,6 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
             let mut v = reference.clone();
             v["role"] = string(role);
             v["sha256"] = string(&hash);
-            v["bytes"] = raw.len().into();
             attached.insert(hash, v);
         }
         if attached.is_empty() {
@@ -816,7 +834,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
                 for link in array(&r["request"]["inputs"]["note_sources"]) {
                     if let Some(reply) = replies.get(s(&link["task_id"]))
                         && keys(link, &["task_id", "result_hash"], &[])
-                        && link["result_hash"] == digest(&reply["data"]["result"])?
+                        && link["result_hash"] == crate::note_chain::result_hash(reply)?
                     {
                         hashes.extend(
                             files

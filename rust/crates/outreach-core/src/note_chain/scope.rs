@@ -24,7 +24,8 @@ pub(super) fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
     ids.extend(publication::identities(row, &Value::Null));
     for state in array(&snapshot["ledger_tables"]["pipeline_state"]["rows"]) {
         if state["key"] == format!("note-coverage:{}", s(&row["id"]))
-            && digest(&row["data"]["result"]).is_ok_and(|h| state["payload"]["result_hash"] == h)
+            && crate::note_chain::result_hash(row)
+                .is_ok_and(|h| state["payload"]["result_hash"] == h)
         {
             ids.extend(
                 array(&state["payload"]["problem_ids"])
@@ -167,7 +168,7 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
             &reply["data"]["result"]["packet"]
         };
         for artifact in array(&packet["attachments"]) {
-            let hash = sha256(&gates::base64(s(&artifact["content_b64"])));
+            let hash = gates::attachment_hash(artifact)?;
             refs.extend(files.get(hash.as_str()).into_iter().flatten().cloned());
         }
     }

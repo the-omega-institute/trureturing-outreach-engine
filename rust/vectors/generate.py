@@ -344,7 +344,8 @@ def reference_attempt_key(item, version, content_hash):
                'kind': 'reply', 'thread_id': 'synthetic', 'latest_inbound_message_id': 'synthetic'}}
     queue = SimpleNamespace(_tx=nullcontext, _bound=lambda _: row, binding=lambda _: None,
                             _policy=lambda *_: 1, db=SimpleNamespace(execute=execute),
-                            _event=lambda *_: None, checkpoint=checkpoint)
+                            _event=lambda *_: None, events=lambda _: [], checkpoint=checkpoint)
+    queue.check_submission_budget = lambda item: Queue.check_submission_budget(queue, item)
     queue._dispatch = lambda *args: Queue._dispatch(queue, *args)
     try:
         Queue.dispatch(queue, item, SimpleNamespace(kind='reply', name='synthetic'), SimpleNamespace())

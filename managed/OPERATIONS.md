@@ -120,6 +120,27 @@ can proceed with the reserved send window. It does not reapply an elapsed I/O
 deadline. Bounded deletion of receipts covered by all retained snapshots runs
 after delivery, outside the preflight validity window.
 
+The submission limit remains three charged attempts per row. The monotone
+`attempts.calls` field identifies every intent, including pre-send aborts; it is
+not the usage counter. Rust derives usage from the recorded attempt history.
+An attempt is free only when its own ordered evidence includes `send-aborted`
+with no draft ID, `not-sent`, and `draft-cleaned` for that call number, with no
+draft ID or send-call evidence in that attempt. Missing or uncertain evidence
+remains charged. A created draft remains charged after cleanup, and any durable
+send-call receipt permanently prevents another submission. Existing rows
+refused solely because of clean aborts recover from their history automatically.
+
+Three clean aborts within a rolling 24-hour window defer new attempts until
+the oldest of those three leaves the window. The queue records
+`clean-abort-backoff` with its reason and `retry_at`, once per deadline. Backoff
+and charged-budget refusals precede preflight and mailbox writes for an
+already-cleaned unsent row and exclude it from the optional delivery backlog
+reserve. The final read-only original-attempt Sent observation remains eligible
+to establish a matching prior send. These refusals retain the original
+attempt, reservations and review; uncertain sends continue through read-only
+reconciliation. Receipt call numbers may exceed three because they identify
+intents, while the separate charged budget still bounds actual submissions.
+
 Delivery evaluates mailbox-free owner, workflow, exact review, route and policy
 refusal gates before preflight and mailbox writes. Deterministically blocked
 rows keep their state and record `delivery_blocker`

@@ -472,8 +472,14 @@ def sendable_backlog(tasks, config, root):
             continue
         attempt = tasks.db.execute('SELECT status,calls FROM attempts WHERE item=?', (row['id'],)).fetchone() \
             if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone() else None
-        if attempt and (attempt[0] not in {'not-sent', 'rejected'} or attempt[1] >= Queue.MAX_SUBMISSIONS):
+        if attempt and attempt[0] not in {'not-sent', 'rejected'}:
             continue
+        if attempt and attempt[1] >= Queue.MAX_SUBMISSIONS:
+            from .send_journal import native
+            budget = native('submission-budget', attempt={'calls': attempt[1]}, at=tasks.clock(),
+                            events=[dict(e) for e in tasks.db.execute(
+                                'SELECT * FROM events WHERE item=? ORDER BY seq', (row['id'],))])
+            if budget['reason']:continue
         if attempt and attempt[0] == 'not-sent' and not tasks.db.execute(
                 "SELECT 1 FROM events WHERE item=? AND action='draft-cleaned' "
                 "AND json_extract(data, '$.calls')=?", (row['id'], attempt[1])).fetchone():
@@ -1238,7 +1244,14 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                 try:
                     if row['state']=='owner-draft' and not data.get('draft_receipt'):
                         _check_expired_draft_intents(mailbox, row)
-                    existing=queue.db.execute('SELECT 1 FROM attempts WHERE item=?',(row['id'],)).fetchone()
+                    existing=queue.db.execute('SELECT * FROM attempts WHERE item=?',(row['id'],)).fetchone()
+                    if existing and row['state']=='awaiting-mailbox' and (
+                            existing['status']=='rejected' or existing['status']=='not-sent'
+                            and queue._cleaned(row['id'], existing['calls'])):
+                        try:queue.check_submission_budget(row['id'], tasks.clock())
+                        except GateError:
+                            gated.add(row['id'])
+                            raise
                     # A migrated task may retain an old automatic attempt even
                     # after its replacement owner draft has its own receipt.
                     if existing and not data.get('draft_receipt'):
@@ -1317,6 +1330,11 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         require(route=='awaiting-mailbox' or data.get('routing_override'),
                                 'Automatic attempt cannot become an owner draft')
                         queue.cleanup_not_sent(row['id'],Channel(mailbox,row['kind']))
+                        if route=='awaiting-mailbox':
+                            try:queue.check_submission_budget(row['id'], tasks.clock())
+                            except GateError:
+                                gated.add(row['id'])
+                                raise
                     if route=='owner-draft':
                         if not allowed(ledger,'delivery',row['id']):continue
                         row=_retire_stale_owner_draft(ledger,mailbox,row,packet,config,root)

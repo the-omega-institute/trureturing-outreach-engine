@@ -4058,5 +4058,24 @@
   "test_automation.AutomationTests.test_blocked_not_sent_attempt_still_checks_positive_sent_evidence": [
     "delivery-test_automation-AutomationTests-test_blocked_not_sent_attempt_still_checks_positive_sent_evidence-1",
     "delivery-test_automation-AutomationTests-test_blocked_not_sent_attempt_still_checks_positive_sent_evidence-2"
+  ],
+  "test_automation.AutomationTests.test_submission_budget_clean_abort_backoff_precedes_mailbox_reads": [
+    "delivery-test_automation-AutomationTests-test_submission_budget_clean_abort_backoff_precedes_mailbox_reads-1",
+    "delivery-test_automation-AutomationTests-test_submission_budget_clean_abort_backoff_precedes_mailbox_reads-2",
+    "delivery-test_automation-AutomationTests-test_submission_budget_clean_abort_backoff_precedes_mailbox_reads-3"
+  ],
+  "test_automation.AutomationTests.test_submission_budget_created_then_cleaned_drafts_exhaust_budget": [
+    "delivery-test_automation-AutomationTests-test_submission_budget_created_then_cleaned_drafts_exhaust_budget-1"
+  ],
+  "test_automation.AutomationTests.test_submission_budget_send_call_evidence_never_retries": [
+    "delivery-test_automation-AutomationTests-test_submission_budget_send_call_evidence_never_retries-1",
+    "delivery-test_automation-AutomationTests-test_submission_budget_send_call_evidence_never_retries-2"
+  ],
+  "test_automation.AutomationTests.test_submission_budget_three_clean_aborts_send_in_later_tick": [
+    "delivery-test_automation-AutomationTests-test_submission_budget_three_clean_aborts_send_in_later_tick-1",
+    "delivery-test_automation-AutomationTests-test_submission_budget_three_clean_aborts_send_in_later_tick-2"
+  ],
+  "test_automation.AutomationTests.test_submission_budget_pending_cleanup_can_finish_before_refusal": [
+    "delivery-test_automation-AutomationTests-test_submission_budget_pending_cleanup_can_finish_before_refusal-1"
   ]
 }

@@ -3,6 +3,7 @@ use outreach_canon::{SerializeOptions, dumps, sha256};
 use outreach_core::mathesis_delivery::SourceFile;
 use outreach_core::persistence::Persisted;
 use outreach_core::publication::{GitHubReleases, Registration, ReleaseIntent, UploadIntent};
+use outreach_core::{array, s};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +104,60 @@ pub struct Releases<T, C, R> {
     repository_id: Option<String>,
 }
 impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
+    /// One complete inventory per delivery pass. Receipt bytes are fetched by
+    /// original asset ID and verified by their content-addressed name; they
+    /// never trigger a second inventory for each letter.
+    pub fn journal_receipts(&mut self, known: &BTreeSet<String>) -> StageResult<Vec<Value>> {
+        let release = self.full_release("outreach-control")?;
+        let mut receipts = vec![];
+        for asset in array(&release["assets"]) {
+            if !s(&asset["name"]).starts_with(outreach_core::send_journal::PREFIX)
+                || known.contains(&outreach_canon::input_identity(asset)?)
+            {
+                continue;
+            }
+            let mut observed = object([("name", asset["name"].clone()), ("asset", asset.clone())]);
+            let mut downloading = false;
+            let result: StageResult<()> = (|| {
+                let mut handle = Asset::parse(asset)?;
+                if handle.size == 0 || handle.size > outreach_core::send_journal::MAX_RECEIPT as u64
+                {
+                    return Err(error("ValueError", "Invalid journal asset size"));
+                }
+                if handle.digest.is_none() {
+                    let hash = handle
+                        .name
+                        .strip_prefix(outreach_core::send_journal::PREFIX)
+                        .and_then(|n| n.strip_suffix(".json"))
+                        .filter(|h| {
+                            h.len() == 64
+                                && h.bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        })
+                        .ok_or_else(|| error("ValueError", "Invalid journal asset name"))?;
+                    handle.digest = Some(format!("sha256:{hash}"));
+                }
+                downloading = true;
+                let raw = self.download_bytes(&handle, None, Retry::Never)?;
+                downloading = false;
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| error("ValueError", "Invalid journal bytes"))?;
+                let receipt = outreach_canon::parse(text)?;
+                observed["receipt"] = receipt.clone();
+                handle.verify_metadata(&handle.name, &raw)?;
+                outreach_core::send_journal::verify(&handle.name, &receipt, text)?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                if downloading {
+                    return Err(e);
+                }
+                observed["invalid"] = true.into();
+            }
+            receipts.push(observed);
+        }
+        Ok(receipts)
+    }
     /// Preserve a core-authorized reading-link request on its task Release.
     pub fn upload_reading_link(
         &mut self,

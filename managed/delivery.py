@@ -970,19 +970,88 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
 
 @recording.stage_frame('delivery')
 def advance(ledger, config, root, mailbox=None):
+    from . import send_journal
+    journal = callable(getattr(ledger.releases, 'send_journal_assets', None))
+    if journal:
+        if not send_journal.replay(ledger):return
+        ledger._send_journal_base = False
+        ledger._send_journal_receipts = 0
+        ledger._delivery_forced_saves = 0
+        ledger._delivery_journal_active = True
+    try:
+        return _advance(ledger, config, root, mailbox, journal=journal)
+    finally:
+        ledger._delivery_journal_active = False
+        if journal:ledger.prune_send_journal()
+
+
+def _advance(ledger, config, root, mailbox=None, *, journal=False):
     if mailbox is None:return
     from .control import workflow
     from .pipeline import source_gate
     from . import note_closure
+    from .send_journal import checkpoint as journal_checkpoint
+    from .send_journal import admit as send_journal_admit
     from .automation import approved_route, parent_gate, paper_gate, owner_gate
     tasks=ledger.tasks
+    from . import send_journal as send_journal_policy
+    policy=send_journal_policy.native('barrier', entries=[entry for _,entry in send_journal_policy.entries(ledger)]) if journal else {
+        'block_all':False, 'allow_not_sent':True, 'blocked_tasks':[]}
+    quarantined_tasks=set(policy['blocked_tasks'])
     suffixes=home_domains(config)
     queue=Queue(tasks.path,{k:workflow(k) for k in ('firstcontact','reply')},
                 # Queue checkpoints are durability barriers: send-intent,
                 # send-call and the proof/cleanup of a definitely unsent draft.
-                reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True))
+                reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True),
+                **({'journal':lambda q, item, phase: journal_checkpoint(ledger, q, item, phase),
+                    'journal_admit':lambda **kwargs:send_journal_admit(ledger, **kwargs)} if journal else {}))
+    queue.journal_complete=policy['allow_not_sent']
+    queue.journal_blocked_tasks=quarantined_tasks
+    queue.journal_block_all=policy['block_all']
     try:
-        rows=[r for r in tasks.all() if r['kind'] in {'firstcontact','reply'} and r['state'] in {'awaiting-mailbox','owner-draft'}]
+        prepare=getattr(mailbox, 'prepare_sent_readback', None)
+        if journal and callable(prepare):
+            # A mailbox adapter can be reused across ticks. No prior scan may
+            # establish absence for this delivery pass, even with no pending keys.
+            try:prepare([])
+            except Exception:pass
+            from .send_journal import native
+            pending=native('pending',attempts=[dict(a) for a in queue.db.execute('SELECT * FROM attempts')],
+                           events=[dict(e) for e in queue.db.execute("SELECT item,at,action FROM events WHERE action='send-intent'")])
+            if pending:
+                with unit(ledger,'delivery','sent-readback-batch','sent-readback') as ready:
+                    if ready:
+                        try:prepare(pending)
+                        except Exception:
+                            # Batch readback is an optimization. The adapter
+                            # discards failed scans; isolate individual failures.
+                            pass
+                        for attempt in pending:
+                            try:row=tasks.get(attempt['item'])
+                            except ValueError:continue  # Quarantined receipt for a deleted task.
+                            data=dict(row['data'])
+                            if data.get('send_journal_quarantine') or row['id'] in quarantined_tasks:continue
+                            if data.get('draft_receipt'):continue
+                            mailbox.attempt_started=attempt['started']
+                            try:
+                                current=queue.reconcile(row['id'],Channel(mailbox,row['kind']))
+                                if current['state']=='verified':
+                                    receipt=json.loads(queue.db.execute(
+                                        'SELECT readback FROM attempts WHERE item=?',(row['id'],)).fetchone()[0])
+                                    data.pop('last_error',None);data.pop('delivery_blocker',None)
+                                    recheck.clear(tasks,'delivery-blocker',row['id'])
+                                    tasks.update(row['id'],row['revision'],'verified',{**data,'sent_receipt':receipt})
+                            except Exception as exc:
+                                tasks.update(row['id'],row['revision'],row['state'],
+                                             {**data,'last_error':(str(exc) or type(exc).__name__)[:300]})
+                        ledger.save()
+        rows=[r for r in tasks.all() if r['kind'] in {'firstcontact','reply'}
+              and r['state'] in {'awaiting-mailbox','owner-draft'} and not r['data'].get('send_journal_quarantine')
+              and r['id'] not in quarantined_tasks]
+        # An unreadable receipt without a task identity cannot exclude any
+        # letter. Preserve observation progress but defer mailbox writes.
+        if policy['block_all']:
+            return
         # Send reviewed mail before reconciling saved owner drafts: one
         # owner-sent check took 86 s on 2026-11-08, and 33 of them ahead of 11
         # reviewed first contacts used the whole delivery slice every tick.
@@ -1087,7 +1156,6 @@ def advance(ledger, config, root, mailbox=None):
                         if current['state'] in {'sending','send-unknown','sent','not-sent'}:
                             current=queue.reconcile(row['id'],transport)
                         if current['state']=='verified':
-                            import json
                             receipt=json.loads(queue.db.execute('SELECT readback FROM attempts WHERE item=?',(row['id'],)).fetchone()[0])
                             data.pop('last_error',None)
                             data.pop('delivery_blocker',None)
@@ -1125,7 +1193,7 @@ def advance(ledger, config, root, mailbox=None):
                     expired_intent=None
                     if route=='owner-draft' and data.get('draft_intent'):
                         intent=data['draft_intent'];mailbox.attempt_started=intent['at']
-                        ledger.save(force=True)
+                        if not journal:ledger.save(force=True)
                         sent=mailbox.lookup(packet,intent['key'])
                         if sent is not None:
                             require(sent.content_hash==digest(packet),'Actual Sent differs from reviewed packet')
@@ -1139,6 +1207,8 @@ def advance(ledger, config, root, mailbox=None):
                             # evidence with a new key before any new create call.
                             expired_intent={**intent,'confirmed_at':tasks.clock()}
                         if expired_intent is None:
+                            if journal and not send_journal_admit(ledger):continue
+                            if journal:ledger.save(force=True)
                             receipt=mailbox.save_draft(packet,intent['key'],recovery=True)
                             require(receipt['content_hash']==digest(packet),'Saved draft differs from reviewed packet')
                             data.pop('last_error',None)
@@ -1181,6 +1251,7 @@ def advance(ledger, config, root, mailbox=None):
                     data.pop('delivery_blocker',None)
                     recheck.clear(tasks, 'delivery-blocker', row['id'])
                     if route=='owner-draft':
+                        if journal and not send_journal_admit(ledger):continue
                         intent=data.get('draft_intent')
                         if intent is None or expired_intent is not None:
                             key=(digest(['owner-draft-retry',intent['key']]) if expired_intent is not None

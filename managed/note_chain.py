@@ -42,11 +42,11 @@ def result_hash(row):
     return row.get('_note_chain_projection', {}).get('result_hash') or digest(row['data'].get('result'))
 
 
-def call_native(request, *args, program='outreach-note-chain'):
+def call_native(request, *args, program='outreach-note-chain', timeout=30):
     raw = canonical(request)
     require(len(raw.encode()) <= MAX_JSON, 'Note-chain input exceeds bound')
     result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release' / program), *args],
-                            input=raw, text=True, capture_output=True, timeout=artifact_io_timeout(30), check=True)
+                            input=raw, text=True, capture_output=True, timeout=artifact_io_timeout(timeout), check=True)
     require(len(result.stdout.encode()) <= 32 * 1024 * 1024, 'Note-chain response exceeds bound')
     return json.loads(result.stdout)
 

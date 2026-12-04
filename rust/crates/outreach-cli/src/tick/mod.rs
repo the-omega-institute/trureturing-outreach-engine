@@ -908,17 +908,42 @@ pub fn run<T: ReadTransport + Send>(
                     }
                     p.report_memory(&mut replay, &rows)?;
                 }
-                "delivery" => outreach_core::delivery::advance(
-                    &mut replay,
-                    &mut mailbox,
-                    &mut store,
-                    &mut ports,
-                    &outreach_core::delivery::Options {
-                        absent,
-                        queue_now: clock.wall(),
-                        previous: ports_previous(&budget, "delivery"),
-                    },
-                )?,
+                "delivery" => {
+                    // Replay the complete immutable inventory before mail work,
+                    // including boundaries newer than the restored snapshot.
+                    let mut known: std::collections::BTreeSet<_> = replay
+                        .rows("input_asset_receipts")
+                        .iter()
+                        .filter_map(|r| r["identity"].as_str().map(str::to_owned))
+                        .collect();
+                    for row in replay.rows("pipeline_state") {
+                        let identity = || outreach_canon::input_identity(&row["payload"]["asset"]);
+                        if s(&row["key"]).starts_with("send-journal-quarantine:") {
+                            known.remove(&identity()?);
+                        } else if s(&row["key"]).starts_with("send-journal-resolved:")
+                            && row["payload"]["resolution"] == "retired"
+                        {
+                            known.insert(identity()?);
+                        }
+                    }
+                    let journal_receipts = if absent {
+                        vec![]
+                    } else {
+                        gh.journal_receipts(&known)?
+                    };
+                    outreach_core::delivery::advance(
+                        &mut replay,
+                        &mut mailbox,
+                        &mut store,
+                        &mut ports,
+                        &outreach_core::delivery::Options {
+                            absent,
+                            queue_now: clock.wall(),
+                            previous: ports_previous(&budget, "delivery"),
+                            journal_receipts,
+                        },
+                    )?;
+                }
                 "sent-events" => {
                     outreach_core::sent_events::advance(
                         &mut replay,

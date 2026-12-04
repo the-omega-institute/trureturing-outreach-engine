@@ -65,6 +65,241 @@ pub(crate) fn initialize(r: &mut Replay<'_>) {
         }
     }
 }
+pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResult<()> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let mut receipts = receipts.to_vec();
+    receipts.sort_by(|a, b| {
+        num(&a["receipt"]["at"])
+            .total_cmp(&num(&b["receipt"]["at"]))
+            .then_with(|| {
+                (a["receipt"]["phase"] == "send-call").cmp(&(b["receipt"]["phase"] == "send-call"))
+            })
+    });
+    for observed in receipts {
+        let before = r.tables.clone();
+        let result: StageResult<()> = (|| {
+            let receipt = &observed["receipt"];
+            check(!truth(&observed["invalid"]), "Invalid journal bytes")?;
+            check(
+                observed["name"] == crate::send_journal::name(receipt)?,
+                "Send journal asset identity mismatch",
+            )?;
+            let id = &receipt["task_id"];
+            let item = if r.rows("items").iter().any(|i| i["id"] == *id) {
+                get(r, id)?
+            } else {
+                Value::Null
+            };
+            let plan = crate::send_journal::replay(&object([
+                ("receipt", receipt.clone()),
+                ("task", r.task(id)?),
+                ("item", item),
+                ("attempt", attempt(r, id)),
+                ("events", Value::Array(events(r, id).cloned().collect())),
+            ]))?;
+            if truth(&plan["create"]) {
+                insert(
+                    r,
+                    "items",
+                    object([
+                        ("id", id.clone()),
+                        ("state", string("sending")),
+                        ("version", receipt["packet_version"].clone()),
+                        ("kind", plan["packet"]["kind"].clone()),
+                        ("reason", string("")),
+                    ]),
+                );
+                insert(
+                    r,
+                    "versions",
+                    object([
+                        ("item", id.clone()),
+                        ("version", receipt["packet_version"].clone()),
+                        ("hash", receipt["packet_hash"].clone()),
+                        ("workflow", receipt["workflow_hash"].clone()),
+                        ("packet", plan["packet"].clone()),
+                    ]),
+                );
+                insert(
+                    r,
+                    "reviews",
+                    object([
+                        ("item", id.clone()),
+                        ("version", receipt["packet_version"].clone()),
+                        ("envelope", plan["review"].clone()),
+                    ]),
+                );
+            }
+            if truth(&plan["attempt"]) {
+                insert(
+                    r,
+                    "attempts",
+                    object([
+                        ("item", id.clone()),
+                        ("key", receipt["attempt_key"].clone()),
+                        ("transport", string("microsoft-graph")),
+                        ("status", string("sending")),
+                        ("calls", receipt["calls"].clone()),
+                        ("policy_revision", 0.into()),
+                        ("authority", object([])),
+                        ("locator", string("")),
+                        ("readback", string("")),
+                    ]),
+                );
+            }
+            if truth(&plan["advance"]) {
+                let mut a = attempt(r, id);
+                a["calls"] = receipt["calls"].clone();
+                a["status"] = string("sending");
+                set(r, "attempts", "item", id, a);
+                item_state(r, id, "sending", string(""));
+            }
+            for token in array(&receipt["reservations"]) {
+                let old = r.rows("reservations").iter().find(|v| v["token"] == *token);
+                check(
+                    old.is_none_or(|v| v["item"] == *id),
+                    "Journal reservation conflict",
+                )?;
+                if old.is_none() {
+                    insert(
+                        r,
+                        "reservations",
+                        object([("token", token.clone()), ("item", id.clone())]),
+                    );
+                }
+            }
+            for action in ["send-intent", "send-call"] {
+                if (action == "send-intent" && truth(&plan["intent"]))
+                    || (action == "send-call"
+                        && truth(&plan["event"])
+                        && receipt["phase"] == "send-call")
+                {
+                    let seq = r
+                        .rows("events")
+                        .iter()
+                        .filter_map(|v| v["seq"].as_u64())
+                        .max()
+                        .unwrap_or(0)
+                        .max(
+                            r.rows("sqlite_sequence")
+                                .iter()
+                                .find(|v| v["name"] == "events")
+                                .and_then(|v| v["seq"].as_u64())
+                                .unwrap_or(0),
+                        )
+                        + 1;
+                    insert(
+                        r,
+                        "events",
+                        object([
+                            ("seq", seq.into()),
+                            ("at", receipt["at"].clone()),
+                            ("item", id.clone()),
+                            ("action", string(action)),
+                            (
+                                "data",
+                                object([
+                                    ("key", receipt["attempt_key"].clone()),
+                                    ("tracks_send_call", true.into()),
+                                    ("journal", true.into()),
+                                ]),
+                            ),
+                        ]),
+                    );
+                    set(
+                        r,
+                        "sqlite_sequence",
+                        "name",
+                        &string("events"),
+                        object([("name", string("events")), ("seq", seq.into())]),
+                    );
+                }
+            }
+            if truth(&plan["uncertain"]) {
+                item_state(r, id, "send-unknown", string("Durable send-call journal"));
+                let mut a = attempt(r, id);
+                a["status"] = string("unknown");
+                a["locator"] = string("Durable send-call journal");
+                set(r, "attempts", "item", id, a);
+            }
+            if observed["asset"].is_object() {
+                r.receipt(&observed["asset"])?;
+            }
+            clear_quarantine(r, &observed)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            r.tables = before;
+            let id = &observed["receipt"]["task_id"];
+            let task = r.task(id).unwrap_or(Value::Null);
+            let plan = crate::send_journal::quarantine(&observed, &task)?;
+            r.set_state(s(&plan["key"]), plan["payload"].clone())?;
+            if !task.is_null() {
+                let mut held = task;
+                held["state"] = string("held");
+                held["data"] = plan["data"].clone();
+                set(r, "tasks", "id", id, held);
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn journal_entries(r: &Replay<'_>) -> Vec<Value> {
+    r.rows("pipeline_state")
+        .iter()
+        .filter(|e| {
+            s(&e["key"]).starts_with("send-journal-quarantine:")
+                || s(&e["key"]).starts_with("send-journal-resolved:")
+        })
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+fn clear_quarantine(r: &mut Replay<'_>, observed: &Value) -> StageResult<()> {
+    let asset = observed
+        .get("asset")
+        .cloned()
+        .unwrap_or_else(|| object([("name", observed["name"].clone())]));
+    let identity = outreach_canon::input_identity(&asset)?;
+    let key = format!(
+        "send-journal-quarantine:{}",
+        outreach_canon::sha256(identity.as_bytes())
+    );
+    let Some(entry) = r
+        .rows("pipeline_state")
+        .iter()
+        .find(|e| e["key"] == key)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let id = &observed["receipt"]["task_id"];
+    let task = r.task(id)?;
+    let remaining = r.rows("pipeline_state").iter().any(|e| {
+        s(&e["key"]).starts_with("send-journal-quarantine:")
+            && e["key"] != key
+            && e["payload"]["task_id"] == *id
+    });
+    let plan = crate::send_journal::settle(&object([
+        ("entry", entry["payload"].clone()),
+        ("task", task.clone()),
+        ("reason", string("Receipt loaded and replayed")),
+        ("at", observed["receipt"]["at"].clone()),
+        ("remaining", remaining.into()),
+    ]))?;
+    r.clear_state(&key)?;
+    r.set_state(
+        &key.replace("send-journal-quarantine:", "send-journal-resolved:"),
+        plan["payload"].clone(),
+    )?;
+    let mut updated = task;
+    updated["state"] = plan["state"].clone();
+    updated["data"] = plan["data"].clone();
+    set(r, "tasks", "id", id, updated);
+    Ok(())
+}
 fn rows_mut<'a>(r: &'a mut Replay<'_>, name: &str) -> &'a mut Vec<Value> {
     r.tables[name]["rows"].as_array_mut().expect("queue table")
 }
@@ -401,7 +636,13 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             get(self.replay, &self.id)?["state"] == "sending",
             "Attempt changed before send",
         )?;
-        if let Err(e) = self.fresh(10.) {
+        let margin = 10.
+            + if self.ports.send_journal_enabled() {
+                crate::send_journal::RECEIPT_IO_SECONDS as f64
+            } else {
+                0.
+            };
+        if let Err(e) = self.fresh(margin) {
             self.abort(&error_text(&e))?;
             return Err(e);
         }
@@ -412,9 +653,34 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             "send-call",
             object([("key", string(&self.key)), ("draft_id", string(draft))]),
         )?;
-        self.ports.save_forced(&self.replay.tables)?;
-        Ok(())
+        if self.ports.send_journal_enabled() {
+            let receipt = journal_receipt(self.replay, &self.id, "send-call", self.now)?;
+            self.ports
+                .journal_checkpoint(&receipt, &self.replay.tables)?;
+        } else {
+            self.ports.save_forced(&self.replay.tables)?;
+        }
+        // The I/O margin was reserved before the durable event. After verified
+        // readback only actual authority expiry can prevent the HTTP call.
+        self.fresh(0.)
     }
+}
+fn journal_receipt(r: &Replay<'_>, id: &Value, phase: &str, now: f64) -> StageResult<Value> {
+    let mut tokens: Vec<_> = r
+        .rows("reservations")
+        .iter()
+        .filter(|a| a["item"] == *id)
+        .map(|a| a["token"].clone())
+        .collect();
+    tokens.sort_by(|a, b| s(a).cmp(s(b)));
+    Ok(crate::send_journal::prepare(&object([
+        ("task", r.task(id)?),
+        ("item", get(r, id)?),
+        ("attempt", attempt(r, id)),
+        ("phase", string(phase)),
+        ("at", now.into()),
+        ("reservations", Value::Array(tokens)),
+    ]))?)
 }
 pub(crate) struct Dispatch<'a> {
     pub row: &'a Value,
@@ -439,6 +705,9 @@ pub(crate) fn dispatch(
         now,
     } = input;
     let id = &row["id"];
+    if !ports.journal_admit(&r.tables, true)? {
+        return get(r, id);
+    }
     let current = bound(r, id, workflow)?;
     let packet = current["packet"].clone();
     check(
@@ -501,6 +770,14 @@ pub(crate) fn dispatch(
     ]))?;
     let old = attempt(r, id);
     let tracked = box_.supports(MailboxFeature::TrackedSend);
+    check(
+        !ports.send_journal_enabled() || tracked,
+        "Journal delivery requires a tracked transport",
+    )?;
+    check(
+        !ports.send_journal_enabled() || !crossed(r, id),
+        "An attempt that reached send cannot be repeated",
+    )?;
     if !old.is_null() {
         check(
             ["rejected", "not-sent"].contains(&s(&old["status"]))
@@ -588,14 +865,16 @@ pub(crate) fn dispatch(
             ("tracks_send_call", tracked.into()),
         ]),
     )?;
-    let permit = Persisted::save(
-        SendIntent {
-            packet,
-            key: key.clone(),
-        },
-        ports,
-        &r.tables,
-    )?;
+    let intent = SendIntent {
+        packet,
+        key: key.clone(),
+    };
+    let permit = if ports.send_journal_enabled() {
+        let receipt = journal_receipt(r, id, "intent", now)?;
+        Persisted::journal(intent, &receipt, ports, &r.tables)?
+    } else {
+        Persisted::save(intent, ports, &r.tables)?
+    };
     let mut boundary = Boundary {
         replay: r,
         ports,
@@ -696,6 +975,12 @@ pub(crate) fn reconcile(
         key: s(&a["key"]).into(),
     })?;
     if read.is_null() {
+        if !crate::send_journal::barrier(&journal_entries(r), false)["allow_not_sent"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            return Ok(row);
+        }
         let intent = events(r, id)
             .rfind(|e| e["action"] == "send-intent")
             .cloned()
@@ -723,7 +1008,9 @@ pub(crate) fn reconcile(
                 "not-sent",
                 s(&evidence).chars().take(300).collect(),
             )?;
-            ports.save_forced(&r.tables)?;
+            if !ports.send_journal_enabled() {
+                ports.save_forced(&r.tables)?;
+            }
             return get(r, id);
         }
         if row["state"] == "sending" {
@@ -778,6 +1065,10 @@ pub(crate) fn cleanup(
     if cleaned(r, id, &a["calls"]) {
         return Ok(());
     }
+    check(
+        ports.journal_admit(&r.tables, false)?,
+        "Delivery checkpoint budget exhausted; defer safely",
+    )?;
     let evidence = box_.discard_draft(Persisted::save(
         DraftAttempt {
             packet: row["packet"].clone(),
@@ -793,6 +1084,8 @@ pub(crate) fn cleanup(
         "draft-cleaned",
         object([("calls", a["calls"].clone()), ("evidence", evidence)]),
     )?;
-    ports.save_forced(&r.tables)?;
+    if !ports.send_journal_enabled() {
+        ports.save_forced(&r.tables)?;
+    }
     Ok(())
 }

@@ -330,6 +330,107 @@ fn python_parity_exact_query_encoding_paging_and_identity() {
         },
     );
 }
+
+#[test]
+fn python_parity_owner_key_outside_batch_and_failed_batch_use_individual_lookup() {
+    for failed in [false, true] {
+        let p = packet();
+        let mut sent = message(&p);
+        sent["isDraft"] = false.into();
+        let attempts = vec![object([
+            (
+                "key",
+                (if failed {
+                    "stable-attempt".to_owned()
+                } else {
+                    "a".repeat(64)
+                })
+                .into(),
+            ),
+            ("started", 2_000_000_000.0.into()),
+        ])];
+        let first = if failed {
+            object([("status", 400.into()), ("json", object([]))])
+        } else {
+            page(vec![])
+        };
+        parity(
+            "batch_then_lookup",
+            vec![attempts.clone().into(), p.clone(), "stable-attempt".into()],
+            vec![
+                first,
+                page(vec![object([("id", sent["id"].clone())])]),
+                response(sent),
+                page(vec![attachment(&p)]),
+            ],
+            |b| {
+                let _ = delivery::Mailbox::observe(
+                    b,
+                    delivery::MailboxRead::PrepareSentReadback(attempts.into()),
+                );
+                delivery::Mailbox::observe(
+                    b,
+                    delivery::MailboxRead::Lookup {
+                        packet: p,
+                        key: "stable-attempt".into(),
+                    },
+                )
+            },
+        );
+    }
+}
+
+#[test]
+fn python_parity_five_sent_readbacks_share_one_scan_and_recheck_identity() {
+    for changed in [false, true] {
+        let p = packet();
+        let mut attempts = vec![];
+        let mut messages = vec![];
+        for i in 0..5 {
+            let key = format!("{i:064x}");
+            attempts.push(object([
+                ("key", key.clone().into()),
+                ("started", 2_000_000_000.0.into()),
+            ]));
+            let mut m = message(&p);
+            m["id"] = format!("sent-{i}").into();
+            m["isDraft"] = false.into();
+            m["internetMessageHeaders"][0]["value"] = key.into();
+            messages.push(m);
+        }
+        let mut responses = vec![page(messages.clone())];
+        for mut m in messages {
+            if changed {
+                m["internetMessageHeaders"] = Value::Array(vec![]);
+            }
+            responses.push(response(m));
+            responses.push(page(vec![attachment(&p)]));
+        }
+        let packets = vec![p.clone(); 5];
+        parity(
+            "batch_lookup",
+            vec![attempts.clone().into(), packets.clone().into()],
+            responses,
+            |b| {
+                delivery::Mailbox::observe(
+                    b,
+                    delivery::MailboxRead::PrepareSentReadback(attempts.clone().into()),
+                )?;
+                let mut result = vec![];
+                for (attempt, packet) in attempts.iter().zip(packets) {
+                    result.push(delivery::Mailbox::observe(
+                        b,
+                        delivery::MailboxRead::Lookup {
+                            packet,
+                            key: s(&attempt["key"]).into(),
+                        },
+                    )?);
+                }
+                Ok(result.into())
+            },
+        );
+    }
+}
 #[test]
 fn python_parity_matching_and_readback() {
     let p = packet();

@@ -213,7 +213,9 @@ class Releases:
         return done.stdout
     def release(self):
         raw=self.run('api',f'repos/{self.repo}/releases/tags/{self.tag}',missing=True)
-        return json.loads(raw) if raw else None
+        value=json.loads(raw) if raw else None
+        if value:self._journal_release_id=value['id']
+        return value
     def ensure(self):
         if self.release() is None:
             self.run('release','create',self.tag,'--repo',self.repo,'--title','Private Outreach task ledger',
@@ -221,6 +223,22 @@ class Releases:
     def require_private(self):
         raw = self.run('api', f'repos/{self.repo}', '--jq', '.private')
         require(raw.strip() == b'true', 'Private data operations require a private repository')
+
+    def send_journal_assets(self):
+        rel = self.release()
+        if rel is None or not rel.get('id') or not isinstance(rel.get('assets'), list):return []
+        from .note_chain import call_native
+        return call_native({'schema':'outreach.send-journal-io.v1', 'operation':'inventory',
+                            'repository':self.repo, 'release_id':rel['id']},
+                           program='outreach-creation-recovery')
+
+    def send_checkpoint(self, receipt, *, timeout=None):
+        from .note_chain import call_native
+        from .send_journal import RECEIPT_IO_SECONDS
+        return call_native({'schema':'outreach.send-journal-io.v1', 'repository':self.repo,
+                            'release_id':self._journal_release_id, 'receipt':receipt},
+                           program='outreach-creation-recovery', timeout=min(timeout,RECEIPT_IO_SECONDS)
+                           if timeout is not None else RECEIPT_IO_SECONDS)
 
     def prune_logs(self, keep, *, tick, incoming=None):
         from .run_log import log_run_id, log_workflow_id
@@ -361,13 +379,38 @@ class Releases:
         for line in raw.decode().splitlines():
             if not line.strip():continue
             asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
-            identity=input_identity({'id':asset_id,'name':name,'digest':asset_digest})
-            if name.startswith(INPUT_PREFIXES) and name.endswith('.json') and identity in covered:
+            identity=input_identity({'id':asset_id,'name':name,'digest':asset_digest or None})
+            if name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and identity in covered:
                 victims.append((asset_id,name))
         deleted=0
         for asset_id,_ in units(self,'input-prune',victims,key=lambda r:r[0]):
             self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset_id}');deleted+=1
         return deleted
+
+    def prune_journal(self, receipts):
+        """Mandatory bounded sweep; independent of optional maintenance units."""
+        from .send_journal import native
+        rel=self.release()
+        if rel is None:return 0
+        pointer=json.loads(rel.get('body') or '{}')
+        plan=native('prune-coverage',pointer=pointer,receipts=receipts)
+        oldest=plan['snapshot'];eligible=plan['receipts']
+        if not eligible:return 0
+        cache=getattr(self,'_journal_coverage_cache',None)
+        if cache is None or cache[0]!=oldest['name']:
+            cache=(oldest['name'],self.snapshot_receipts(oldest))
+            self._journal_coverage_cache=cache
+        raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
+                     '--jq','.[]|select(.name|startswith("send-journal-"))|[.id,.name,(.digest // "")]|@tsv')
+        assets=[]
+        for line in raw.decode().splitlines():
+            if not line.strip():continue
+            asset_id,name,asset_digest=(line.split('\t')+[''])[:3]
+            assets.append({'id':asset_id,'name':name,'digest':asset_digest or None})
+        victims=native('prune', assets=assets, covered=eligible, retained=cache[1])
+        for asset in victims:
+            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset["id"]}')
+        return len(victims)
     def download(self,name,folder):
         self.run('release','download',self.tag,'--repo',self.repo,'--pattern',name,'--dir',str(folder))
         return Path(folder)/name
@@ -409,7 +452,7 @@ class Releases:
 
 
 SNAPSHOTS_KEPT=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -464,11 +507,15 @@ class Ledger:
 
         force=True is mandatory at the end of a tick and BEFORE an external
         side effect: persist its intent, original handles and idempotency keys
-        first. A forced failure must prevent the call. Replaying observations
+        first, unless its dedicated journal provides that barrier. A forced
+        failure must prevent the call. Replaying observations
         and deterministic derivations may use ordinary debounced saves.
         """
         version=self.version()
         if version==self.saved_version and self.published_run==self.run_id:return False
+        if force and getattr(self, '_delivery_journal_active', False):
+            from .send_journal import force as journal_force
+            journal_force(self)
         if not force and self.last_saved_at is not None and self.clock()-self.last_saved_at<SAVE_INTERVAL:
             return False
         generation=self.generation+1
@@ -512,6 +559,16 @@ class Ledger:
                 except Exception:pass
         return True
 
+    def prune_send_journal(self):
+        """Post-delivery maintenance; never charge the preflight validity window."""
+        if hasattr(self.releases,'prune_journal'):
+            try:
+                count=self.releases.prune_journal(self.ingestion_receipts())
+                self._journal_pruned=getattr(self,'_journal_pruned',0)+count
+                print('send-journal-pruned '+str(count),file=sys.stderr)
+            except Exception as exc:
+                self.connector_errors.append({'connector':'journal-prune','error':type(exc).__name__})
+
     def ingestion_receipts(self):
         return dict(self.tasks.db.execute('SELECT identity,generation FROM input_asset_receipts'))
 
@@ -547,7 +604,8 @@ class Ledger:
         present_identities={input_identity(a) for a in assets}
         known=self.ingestion_receipts()
         self.tasks.db.executemany('DELETE FROM input_asset_receipts WHERE identity=?',
-                                  ((identity,) for identity in known if identity not in present_identities))
+                                  ((identity,) for identity in known if identity not in present_identities
+                                   and not json.loads(identity)[1].startswith('send-journal-')))
         # Legacy snapshots have no receipts. Give-ups remain authoritative;
         # seed fresh identity coverage without retrying or changing counters.
         given_up=given_up_digests(retained)
@@ -586,6 +644,9 @@ class Ledger:
                 elif name.startswith('independent-review-reset-'):
                     from .independent_review import reset
                     reset(self,value,review_secret)
+                elif name.startswith('journal-resolution-'):
+                    from .send_journal import resolve
+                    resolve(self,value,review_secret)
                 elif name.startswith('local-result-'):
                     from .local_run import ingest
                     ingest(self,value,review_secret)
@@ -771,7 +832,7 @@ def review_dry_run(envelope, releases):
     """
     from .automation import mail_routing_override
     with tempfile.TemporaryDirectory() as temp:
-        ledger=Ledger(releases,temp)
+        ledger=Ledger(releases,temp)  # Read-only commands never replay journals.
         try:
             try:
                 report = {}
@@ -4023,6 +4084,8 @@ def _main(argv=None):
     p=commands.add_parser('pool-clear-check');p.add_argument('--sandbox',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('task-clear-check');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('independent-review-reset');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
+    p=commands.add_parser('send-journal-resolve');p.add_argument('--quarantine',required=True)
+    p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('enqueue');p.add_argument('request',type=Path)
     p=commands.add_parser('review');p.add_argument('envelope',type=Path)
     p=commands.add_parser('decision');p.add_argument('envelope',type=Path)
@@ -4087,6 +4150,20 @@ def _main(argv=None):
             secret=review_key()
             envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
             result=stage(envelope,prefix,releases,folder)
+        elif args.action=='send-journal-resolve':
+            from .send_journal import entries
+            require(args.reason.strip(),'Journal resolution needs a reason')
+            ledger=Ledger(releases,folder)
+            try:
+                entry=dict(entries(ledger)).get(args.quarantine)
+                require(args.quarantine.startswith('send-journal-quarantine:') and entry is not None,
+                        'No active journal quarantine')
+                envelope={'schema_version':1,'key':args.quarantine,'entry_hash':digest(entry),
+                          'task_id':args.task,'reason':args.reason}
+            finally:ledger.tasks.close()
+            secret=review_key()
+            envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
+            result=stage(envelope,'journal-resolution',releases,folder)
         elif args.action=='todo':
             from .owner_todo import owner_todo, render_markdown
             value=owner_todo(json.loads(args.work.read_text()),ROOT)
@@ -4097,7 +4174,8 @@ def _main(argv=None):
                 snapshot=json.loads(args.work.read_text())
             else:
                 ledger=Ledger(releases,folder)
-                try:snapshot={'tasks':ledger.tasks.all()}
+                try:snapshot={'tasks':ledger.tasks.all(), 'send_journal_quarantines':[json.loads(r[0])
+                    for r in ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%' ORDER BY key")]}
                 finally:ledger.tasks.close()
             result=render(inventory(snapshot,ROOT),args.format)
         elif args.action=='review-digest':

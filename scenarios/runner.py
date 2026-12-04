@@ -188,7 +188,7 @@ def execute(case, *, capture=False):
         import subprocess
         native_run = subprocess.run
         def allowed_process(args, *a, **kw):
-            if (case.get('operation') == 'memory-tick' and
+            if (case.get('operation') in {'memory-tick', 'journal-replay'} and
                     args == [str(ROOT / 'rust/target/release/outreach-creation-recovery')]):
                 return native_run(args, *a, **kw)
             raise AssertionError('process forbidden')
@@ -309,6 +309,9 @@ def execute(case, *, capture=False):
                     if case['operation'] == 'mathesis-once': result = mailbox.GraphMailbox._require_mathesis_not_introduced(box, *case['arguments'])
                     else: result = mailbox.mathesis_introduced(*case['arguments'])
                     if not capture: assert encode(result) == case.get('expected_result')
+                elif case['stage'] == 'delivery' and case.get('operation') == 'journal-replay':
+                    from send_journal import replay as replay_journal
+                    replay_journal(case, ledger)
                 elif case['stage'] == 'delivery' and case.get('operation') == 'backlog':
                     from managed import delivery
                     result = delivery.sendable_backlog(tasks, case['config'], root)

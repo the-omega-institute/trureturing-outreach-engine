@@ -2,15 +2,48 @@ use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
 use outreach_core::object;
 use std::io::Read;
 
+// The command host supplies OS time to adapters; reducers receive explicit time.
+#[allow(clippy::disallowed_methods)]
+fn monotonic() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = String::new();
     std::io::stdin()
-        .take(32 * 1024 * 1024 + 1)
+        .take(224 * 1024 * 1024 + 1)
         .read_to_string(&mut raw)?;
-    if raw.len() > 32 * 1024 * 1024 {
+    if raw.len() > 224 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == "outreach.send-journal-io.v1" {
+        let mut store = outreach_live::github::Gh {
+            repository: request["repository"]
+                .as_str()
+                .ok_or("Missing repository")?
+                .into(),
+            credentials: outreach_live::credentials::Environment,
+            temporary_root: std::env::temp_dir(),
+            monotonic,
+        };
+        let response = if request["operation"] == "inventory" {
+            store.send_journal_assets(&request["release_id"])
+        } else {
+            store.send_checkpoint(&request["release_id"], &request["receipt"])
+        }
+        .map_err(|e| format!("send journal checkpoint failed: {:?}", e.summary))?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.send-journal.v1" {
+        let response = outreach_core::send_journal::reduce(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if raw.len() > 32 * 1024 * 1024 {
+        return Err("recovery input exceeds bound".into());
+    }
     if request["schema"] == "outreach.note-chain-status.v1" {
         let response = outreach_core::note_chain::refusal_counts(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

@@ -73,6 +73,14 @@ pub trait MathesisClient {
     fn collected_file(&mut self, work: &str, version: &Value, kind: &str) -> StageResult<Vec<u8>>;
 }
 pub trait DeliveryServices {
+    fn send_journal_enabled(&self) -> bool {
+        false
+    }
+    /// Upload immutable receipt bytes and return their independent remote
+    /// readback. The core checks exact bytes before authorizing a mail effect.
+    fn send_checkpoint(&mut self, _receipt: &Value) -> StageResult<String> {
+        Err(outreach_canon::Error::new("Send journal unavailable").into())
+    }
     /// Receipt and logical digest from an independently verified closed snapshot.
     /// Implementations must not infer this from the current mutable input.
     fn restored_snapshot(&mut self) -> StageResult<Option<(SavedSnapshot, String)>> {
@@ -107,10 +115,22 @@ pub trait DeliveryServices {
 /// ```
 pub trait DeliveryPorts: DeliveryServices + crate::persistence::sealed::Sealed {
     fn saved_snapshot(&self) -> Option<(&SavedSnapshot, &str)>;
+    fn journal_checkpoint(&mut self, receipt: &Value, tables: &Value) -> StageResult<String>;
+    fn journal_admit(&mut self, tables: &Value, base: bool) -> StageResult<bool>;
+    fn mail_tick(&mut self, active: bool);
 }
 impl<S: DeliveryServices> DeliveryPorts for Ledger<S> {
     fn saved_snapshot(&self) -> Option<(&SavedSnapshot, &str)> {
         self.saved_snapshot()
+    }
+    fn journal_checkpoint(&mut self, receipt: &Value, tables: &Value) -> StageResult<String> {
+        self.journal_checkpoint(receipt, tables)
+    }
+    fn mail_tick(&mut self, active: bool) {
+        self.mail_tick(active);
+    }
+    fn journal_admit(&mut self, tables: &Value, base: bool) -> StageResult<bool> {
+        self.journal_admit(tables, base)
     }
 }
 

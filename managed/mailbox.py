@@ -450,6 +450,8 @@ class GraphMailbox:
         self._history_observed = {}
         self._history_started = None
         self._reply_draft_rows = None
+        self._send_readback = None
+        self._send_readback_attempts = {}
 
     def _history_window(self):
         now = self.clock()
@@ -1231,13 +1233,38 @@ class GraphMailbox:
         self._remember_history_write('drafts', {'id': remote_id}, remove=True)
         return moved
 
+    def prepare_sent_readback(self, attempts):
+        from .send_journal import native
+        from .tick import stage_timing
+        # Publish the batch only after a complete successful scan. A failed
+        # scan invalidates an older batch and every row uses its own lookup.
+        self._send_readback = None
+        self._send_readback_attempts = {}
+        if not attempts:return
+        since=datetime.fromtimestamp(min(a['started'] for a in attempts)-300,timezone.utc).isoformat().replace('+00:00','Z')
+        with stage_timing('delivery-sent-readback'):
+            rows=self.messages('sentitems',{'$filter':'sentDateTime ge '+since})
+            matches=native('sent-matches',attempts=attempts,messages=rows)
+        self._send_readback_attempts = {a['key']:a for a in attempts}
+        self._send_readback = matches
+
     def lookup(self, packet, key):
         from .tick import stage_timing
         with stage_timing('delivery-sent-readback'):
-            message=self.find('sentitems',key)
+            if self._send_readback is not None and key in self._send_readback_attempts:
+                ids=self._send_readback[key]
+                require(len(ids)<=1, 'Multiple mailbox copies share an attempt; reconcile manually')
+                message=self.message(ids[0]) if ids else None
+                if message is not None:
+                    from .send_journal import native
+                    observed=native('sent-matches',attempts=[self._send_readback_attempts[key]],messages=[message])
+                    require(message.get('id') == ids[0] and observed[key] == ids,
+                            'Sent identity changed after batch scan')
+            else:message=self.find('sentitems',key)
             if message is None:return None
             require(not message.get('isDraft') and self.matches(message,packet,exact_large=True),
                     'Actual Sent differs from the reviewed packet')
+            require(message.get('internetMessageId') and message.get('sentDateTime'), 'Sent receipt is incomplete')
             return Readback(key,digest(packet),message['id'],'graph:sent:'+message['internetMessageId'],message['sentDateTime'])
 
     def save_draft(self, packet, key, recovery=False):

@@ -10,7 +10,7 @@ use outreach_canon::{
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 13] = [
+pub const INPUT_PREFIXES: [&str; 14] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -22,6 +22,7 @@ pub const INPUT_PREFIXES: [&str; 13] = [
     "failed-requeue-",
     "pool-adopt-",
     "independent-review-reset-",
+    "journal-resolution-",
     "formalization-backfill-",
     "prior-work-backfill-",
 ];
@@ -381,11 +382,59 @@ impl<'a> Replay<'a> {
             "failed-requeue-" => self.failed_requeue(v, secret),
             "pool-adopt-" => self.pool_adopt(v, secret),
             "independent-review-reset-" => self.independent_review_reset(v, secret),
+            "journal-resolution-" => self.journal_resolution(v, secret),
             "formalization-backfill-" | "prior-work-backfill-" => self.backfill(family, v, secret),
             "local-result-" => self.local_result(v, secret),
             "mathesis-" => self.mathesis(v, secret),
             _ => Err(Error::new("Unknown input family")),
         }
+    }
+    fn journal_resolution(&mut self, v: &Value, key: &[u8]) -> Result<()> {
+        crate::send_journal::authorize_resolution(v, std::str::from_utf8(key).unwrap_or(""))?;
+        if self.seen(&digest(v)?) {
+            return Ok(());
+        }
+        let key = s(&v["key"]);
+        let entry = self.state(key);
+        require(
+            key.starts_with("send-journal-quarantine:")
+                && !entry.is_null()
+                && digest(&entry)? == v["entry_hash"],
+            "Journal quarantine changed",
+        )?;
+        let id = &v["task_id"];
+        let task = self.task(id).unwrap_or(Value::Null);
+        let remaining = self.rows("pipeline_state").iter().any(|e| {
+            s(&e["key"]).starts_with("send-journal-quarantine:")
+                && e["key"] != key
+                && e["payload"]["task_id"] == *id
+        });
+        let plan = crate::send_journal::settle(&object([
+            ("entry", entry),
+            ("task", task.clone()),
+            ("task_id", id.clone()),
+            ("retired", true.into()),
+            ("remaining", remaining.into()),
+            ("reason", v["reason"].clone()),
+            ("at", self.now.into()),
+        ]))?;
+        self.clear_state(key)?;
+        self.set_state(
+            &key.replace("send-journal-quarantine:", "send-journal-resolved:"),
+            plan["payload"].clone(),
+        )?;
+        if !task.is_null() {
+            let mut row = task;
+            row["state"] = plan["state"].clone();
+            row["data"] = plan["data"].clone();
+            let index = self
+                .rows("tasks")
+                .iter()
+                .position(|r| r["id"] == *id)
+                .unwrap();
+            self.replace_row("tasks", index, row)?;
+        }
+        self.control(v)
     }
     fn independent_review_reset(&mut self, v: &Value, key: &[u8]) -> Result<()> {
         require(
@@ -1162,7 +1211,7 @@ impl<'a> Replay<'a> {
         data["mathesis_delivery"] = object([("phase", string("ready")), ("envelope", v.clone())]);
         self.update(&row, s(&row["state"]), data)
     }
-    fn receipt(&mut self, asset: &Value) -> Result<()> {
+    pub(crate) fn receipt(&mut self, asset: &Value) -> Result<()> {
         let identity = string(input_identity(asset)?);
         let generation = increment(self.generation)?.into();
         if !self
@@ -1256,6 +1305,7 @@ impl<'a> Replay<'a> {
                         "failed-requeue-",
                         "pool-adopt-",
                         "independent-review-reset-",
+                        "journal-resolution-",
                         "local-result-",
                     ]
                     .contains(&family)

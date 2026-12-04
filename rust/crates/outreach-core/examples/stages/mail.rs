@@ -42,6 +42,9 @@ impl mail::Mailbox for Mailbox {
     fn attempt_started(&mut self, _at: f64) {}
     fn observe(&mut self, read: R) -> StageResult<Value> {
         let (method, args, kwargs) = match read {
+            R::PrepareSentReadback(attempts) => {
+                ("prepare_sent_readback", vec![attempts], object([]))
+            }
             R::Preflight {
                 packet,
                 request,

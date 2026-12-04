@@ -159,6 +159,7 @@ fn snapshot(mut work: Value) -> Result<Vec<Value>> {
                 "packet",
                 "packet_override",
                 "delivery_blocker",
+                "send_journal_quarantine",
             ]
             .into_iter()
             .chain(RECOVERY)
@@ -330,6 +331,7 @@ fn reviewed(row: &Value) -> Result<bool> {
         && review["binding"]["workflow_hash"] == row["request"]["workflow_hash"])
 }
 pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
+    let quarantines = array(&work["send_journal_quarantines"]).to_vec();
     let rows = snapshot(work)?;
     for row in &rows {
         if !row["request"]["inputs"].is_object() {
@@ -339,12 +341,34 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
     let persons = registry::people(&env.tables)?;
     let mut current = BTreeMap::new();
     let mut items = Vec::new();
+    for entry in quarantines {
+        if !rows.iter().any(|r| r["id"] == entry["task_id"]) {
+            add(
+                &mut items,
+                "delivery",
+                "asset",
+                &entry["asset"]["name"],
+                "Send journal quarantined; operator reconciliation required",
+                "Original Release asset retained; source task unavailable",
+            );
+        }
+    }
     for row in &rows {
         let data = &row["data"];
         let id = &row["id"];
         let result = &data["result"];
         let review = &data["review"];
         let receipt = &data["sent_receipt"];
+        if truth(&data["send_journal_quarantine"]) {
+            add(
+                &mut items,
+                "delivery",
+                "task_id",
+                id,
+                "Send journal quarantined; operator reconciliation required",
+                "data.send_journal_quarantine; original Release asset retained",
+            );
+        }
         if ["reply", "firstcontact"].contains(&s(&row["kind"])) && truth(receipt) {
             let packet = fallback(&[&data["packet_override"], &data["packet"], &result["packet"]]);
             let mut addresses: BTreeSet<_> = array(&packet["to"])
@@ -685,7 +709,12 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
     items.sort_by_key(|i| {
         (
             CHECKS.iter().position(|c| i["check"] == *c).unwrap(),
-            py_str(fallback(&[&i["task_id"], &i["paper_id"], &i["affair_id"]])),
+            py_str(fallback(&[
+                &i["task_id"],
+                &i["paper_id"],
+                &i["affair_id"],
+                &i["asset"],
+            ])),
             py_str(&i["reason"]),
         )
     });
@@ -725,7 +754,12 @@ pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
         output += &format!(
             "{} {}: {} [{}]\n",
             py_str(&i["check"]),
-            py_str(fallback(&[&i["task_id"], &i["paper_id"], &i["affair_id"]])),
+            py_str(fallback(&[
+                &i["task_id"],
+                &i["paper_id"],
+                &i["affair_id"],
+                &i["asset"]
+            ])),
             py_str(&i["reason"]),
             py_str(&i["evidence"])
         );

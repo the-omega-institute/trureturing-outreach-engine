@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Python signing and 13-family ingestion differential tests. Synthetic only."""
+"""Live Python signing and immutable-input ingestion differential tests. Synthetic only."""
 import copy
 from contextlib import redirect_stderr
 import hashlib
@@ -154,9 +154,17 @@ def fixture(root):
     reset_request = sign({'schema_version':1, 'task_id':reset_row['id'],
                           'reason':'Synthetic operator corrected reviewer profile',
                           **reset_binding(tasks, reset_row['id'])})
+    journal_asset = {'name':'send-journal-synthetic-malformed.json'}
+    journal_entry = {'asset':journal_asset,'task_id':'journal-retire','reason':'Synthetic malformed receipt'}
+    journal_key = 'send-journal-quarantine:' + 'e'*64
+    add('journal-retire', 'reply', 'held', {'result':research,'hold_kind':'send-journal',
+        'send_journal_quarantine':{'asset':journal_asset,'state':'awaiting-mailbox'}})
+    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(journal_key,canonical(journal_entry)))
+    journal_resolution = sign({'schema_version':1,'key':journal_key,'entry_hash':digest(journal_entry),
+        'task_id':'journal-retire','reason':'Synthetic operator retirement; evidence retained'})
     envelopes = {'request': req, 'review': sign(review), 'decision': sign(decision), 'draft-revision': sign(draft),
                  'submission-review': sign(sub), 'local-result': sign(local), 'prompt-requeue': prompt, 'failed-requeue': sign(failed),
-                 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
+                 'journal-resolution':journal_resolution, 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
     tasks.close()
     from managed.queue import Queue
     queue = Queue(snapshot, {'reply': control.workflow('reply')}, clock=lambda: NOW - 50)
@@ -246,6 +254,12 @@ def main():
         root = folder / 'data'
         snapshot, envelopes, review, close, edit, rows = fixture(root)
         scenarios = [(f'family-{k}', [(k, v)]) for k, v in envelopes.items()]
+        resolution = envelopes['journal-resolution']
+        scenarios.append(('journal-resolution-replay', [('journal-resolution', resolution)] * 2))
+        for field, value in [('entry_hash','0'*64), ('task_id','unrelated-task'), ('reason','')]:
+            unsigned = {k:v for k,v in resolution.items() if k != 'signature'}
+            scenarios.append(('journal-resolution-changed-'+field, [('journal-resolution', sign({**unsigned,field:value}))]))
+        scenarios.append(('journal-resolution-forged', [('journal-resolution', {**resolution,'reason':'forged'})]))
         reset_value = envelopes['independent-review-reset']
         scenarios.append(('reset-replay', [('independent-review-reset', reset_value)] * 2))
         for field, value in [('review_digest','0'*64), ('row_revision',True), ('row_revision',999), ('reason','')]:

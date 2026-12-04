@@ -18,6 +18,7 @@ pub const SEND_GUARD_REASON: &str =
     "Unsent owner draft to the same recipient exists; consolidate before sending";
 pub enum MailboxFeature {
     TrackedSend,
+    BatchReadback,
     DraftsFor,
     RecipientHistory,
     Message,
@@ -39,6 +40,7 @@ impl MailboxFeature {
     pub fn name(&self) -> &'static str {
         match self {
             Self::TrackedSend => "submit_tracked",
+            Self::BatchReadback => "prepare_sent_readback",
             Self::DraftsFor => "drafts_for",
             Self::RecipientHistory => "recipient_history",
             Self::Message => "message",
@@ -59,6 +61,7 @@ impl MailboxFeature {
     }
 }
 pub enum MailboxRead {
+    PrepareSentReadback(Value),
     Preflight {
         packet: Value,
         request: Value,
@@ -122,7 +125,8 @@ pub trait SendBoundary {
     fn before_send(&mut self, draft: &str) -> StageResult<()>;
 }
 /// Draft writes and automatic sends have separate capabilities. All writes
-/// consume a snapshot-bound permit; reads cannot authorize an automatic retry.
+/// consume a durable permit (snapshot or verified send journal); reads cannot
+/// authorize an automatic retry.
 /// ```compile_fail
 /// use outreach_core::{delivery::{Mailbox,DraftIntent,SendBoundary},persistence::Persisted};
 /// fn owner_cannot_send(box_:&mut impl Mailbox,draft:Persisted<DraftIntent>,boundary:&mut dyn SendBoundary) {
@@ -155,6 +159,7 @@ pub struct Options {
     pub absent: bool,
     pub previous: Vec<String>,
     pub queue_now: f64,
+    pub journal_receipts: Vec<Value>,
 }
 fn num(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
@@ -573,7 +578,7 @@ fn override_home(p: &Value, config: &Value) -> Value {
         ])
     }
 }
-fn route(row: &Value) -> &str {
+pub(crate) fn route(row: &Value) -> &str {
     let result = &row["data"]["result"];
     let route = &result["routing"];
     if truth(&route["questions"]) {
@@ -639,11 +644,89 @@ pub fn advance(
     ports: &mut impl DeliveryPorts,
     options: &Options,
 ) -> StageResult<()> {
+    ports.mail_tick(true);
+    let result = advance_inner(r, box_, registry, ports, options);
+    ports.mail_tick(false);
+    result
+}
+/// Restore-only entry point for adapters and exact SQLite/model replay parity.
+/// It performs no mailbox work. Each receipt either commits atomically or
+/// retains its evidence in quarantine while independent receipts continue.
+pub fn restore_journal(tables: Value, receipts: &[Value]) -> StageResult<Value> {
+    let workflow = |_: &str| Ok(Value::Null);
+    let resource = |_: &Value| Ok(vec![]);
+    let env = Environment {
+        config: object([]),
+        tables: object([]),
+        workflow: &workflow,
+    };
+    let mut replay = Replay::new(tables, 0, 0., &env, &resource);
+    queue::initialize(&mut replay);
+    queue::fold_journal(&mut replay, receipts)?;
+    Ok(replay.tables)
+}
+fn advance_inner(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    registry: &mut impl MailRegistry,
+    ports: &mut impl DeliveryPorts,
+    options: &Options,
+) -> StageResult<()> {
     if options.absent {
         return Ok(());
     }
     queue::initialize(r);
+    queue::fold_journal(r, &options.journal_receipts)?;
+    let barrier = crate::send_journal::barrier(&queue::journal_entries(r), false);
+    let quarantined: BTreeSet<_> = array(&barrier["blocked_tasks"])
+        .iter()
+        .map(|v| s(v).to_owned())
+        .collect();
+    if ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback) {
+        let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
+        let pending = crate::send_journal::pending(r.rows("attempts"), r.rows("events"))?;
+        if !pending.is_empty() && ports.allow("delivery", "sent-readback-batch") {
+            let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
+                pending.clone(),
+            )));
+            for attempt in pending {
+                let id = &attempt["item"];
+                let Ok(row) = r.task(id) else {
+                    continue;
+                };
+                if truth(&row["data"]["send_journal_quarantine"]) || quarantined.contains(s(id)) {
+                    continue;
+                }
+                if truth(&row["data"]["draft_receipt"]) {
+                    continue;
+                }
+                box_.attempt_started(num(&attempt["started"]));
+                let result = queue::reconcile(r, box_, ports, id, options.queue_now);
+                let mut data = row["data"].clone();
+                match result {
+                    Ok(current) if current["state"] == "verified" => {
+                        remove(&mut data, "last_error");
+                        remove(&mut data, "delivery_blocker");
+                        r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
+                        data["sent_receipt"] = queue::attempt(r, id)["readback"].clone();
+                        r.update(&row, "verified", data)?;
+                    }
+                    Err(e) if !terminal_error(&e) => {
+                        data["last_error"] =
+                            string(error_text(&e).chars().take(300).collect::<String>());
+                        r.update(&row, s(&row["state"]), data)?;
+                    }
+                    Err(e) => return Err(e),
+                    _ => (),
+                }
+            }
+            ports.save(&r.tables)?;
+        }
+    }
     let config = r.environment.config.clone();
+    if barrier["block_all"] == true {
+        return Ok(());
+    }
     let mut tables = r.environment.tables.clone();
     let group = |row: &Value| {
         if row["state"] == "awaiting-mailbox" {
@@ -662,6 +745,9 @@ pub fn advance(
         .filter(|row| {
             ["firstcontact", "reply"].contains(&s(&row["kind"]))
                 && ["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
+                && !truth(&row["data"]["send_journal_quarantine"])
+                && !truth(&row["data"]["send_journal_retired"])
+                && !quarantined.contains(s(&row["id"]))
         })
         .cloned()
         .collect();
@@ -895,7 +981,9 @@ pub fn advance(
             if route == "owner-draft" && truth(&data["draft_intent"]) {
                 let intent = data["draft_intent"].clone();
                 box_.attempt_started(num(&intent["at"]));
-                ports.save_forced(&r.tables)?;
+                if !ports.send_journal_enabled() {
+                    ports.save_forced(&r.tables)?;
+                }
                 let sent = box_.observe(MailboxRead::Lookup {
                     packet: p.clone(),
                     key: s(&intent["key"]).into(),
@@ -925,15 +1013,20 @@ pub fn advance(
                     expired_intent["confirmed_at"] = r.clock_value.clone();
                 }
                 if expired_intent.is_null() {
-                    let receipt = box_.save_draft(Persisted::saved(
-                        DraftIntent {
-                            packet: p.clone(),
-                            key: s(&intent["key"]).into(),
-                            recovery: true,
-                        },
-                        ports,
-                        &r.tables,
-                    )?)?;
+                    if !ports.journal_admit(&r.tables, false)? {
+                        return Ok(());
+                    }
+                    let draft = DraftIntent {
+                        packet: p.clone(),
+                        key: s(&intent["key"]).into(),
+                        recovery: true,
+                    };
+                    let permit = if ports.send_journal_enabled() {
+                        Persisted::save(draft, ports, &r.tables)?
+                    } else {
+                        Persisted::saved(draft, ports, &r.tables)?
+                    };
+                    let receipt = box_.save_draft(permit)?;
                     check(
                         receipt["content_hash"] == digest(&p)?,
                         "Saved draft differs from reviewed packet",
@@ -1009,6 +1102,9 @@ pub fn advance(
             remove(&mut data, "delivery_blocker");
             r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
             if route == "owner-draft" {
+                if !ports.journal_admit(&r.tables, false)? {
+                    return Ok(());
+                }
                 let mut intent = data["draft_intent"].clone();
                 let recovery = !intent.is_null() && expired_intent.is_null();
                 if intent.is_null() || !expired_intent.is_null() {

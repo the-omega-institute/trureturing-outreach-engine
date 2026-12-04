@@ -12,6 +12,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from managed import mailbox
 
 
+class _ModuleSleep:
+    """Record only the adapter's own sleeps.
+
+    Patching time.sleep globally also captured CPython's subprocess wait loop
+    (the native sent-matches helper), so a slow runner recorded extra sleeps.
+    """
+    def __init__(self, module, sleep):
+        self._module, self.sleep = module, sleep
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
 def normalized_body(raw, headers):
     if raw is None:
         return None
@@ -74,11 +86,22 @@ def main(case):
     box = mailbox.GraphMailbox(mailbox.Graph('synthetic-placeholder'), case.get('settings', {'account': 'sender@example.invalid', 'reconciled': True}), clock=lambda: 2_000_000_000.)
     box.attempt_started = case.get('attempt_started', 2_000_000_000.)
     sleeps = []
-    with patch.object(mailbox, 'build_opener', return_value=Opener()), patch.object(mailbox.time, 'sleep', side_effect=sleeps.append), patch.object(mailbox.os, 'urandom', return_value=b'\x00'):
+    with patch.object(mailbox, 'build_opener', return_value=Opener()), patch.object(mailbox, 'time', _ModuleSleep(mailbox.time, sleeps.append)), patch.object(mailbox.os, 'urandom', return_value=b'\x00'):
         op = case['op']; args = case.get('args', [])
         if op == 'sent_items' and args and args[0] is not None: args = [datetime.fromtimestamp(args[0], timezone.utc)]
         if op == '_read_sent_subjects': args = [datetime.fromtimestamp(v / 1_000_000, timezone.utc) for v in args]
         try:
+            if op == 'batch_lookup':
+                attempts, packets = args
+                box.prepare_sent_readback(attempts)
+                result = [vars(box.lookup(packet, attempt['key'])) for packet, attempt in zip(packets, attempts)]
+                return {'result': result, 'calls': calls, 'sleeps': sleeps}
+            if op == 'batch_then_lookup':
+                attempts, packet, key = args
+                try: box.prepare_sent_readback(attempts)
+                except Exception: pass
+                observed = box.lookup(packet, key)
+                return {'result': vars(observed) if observed else None, 'calls': calls, 'sleeps': sleeps}
             result = getattr(box, op)(*args, **case.get('kwargs', {}))
             if isinstance(result, tuple): result = list(result)
             if hasattr(result, '__dataclass_fields__'): result = vars(result)

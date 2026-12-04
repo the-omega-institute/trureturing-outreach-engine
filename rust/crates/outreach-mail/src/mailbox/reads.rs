@@ -327,13 +327,70 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
     fn observe(&mut self, read: delivery::MailboxRead) -> StageResult<Value> {
         use delivery::MailboxRead as Read;
         match read {
+            Read::PrepareSentReadback(attempts) => {
+                self.send_readback = None;
+                self.send_readback_attempts = Value::Null;
+                if array(&attempts).is_empty() {
+                    return Ok(Value::Null);
+                }
+                let since = array(&attempts)
+                    .iter()
+                    .filter_map(|a| a["started"].as_f64())
+                    .fold(f64::INFINITY, f64::min);
+                let messages = self.messages(
+                    "sentitems",
+                    &[(
+                        "$filter",
+                        format!("sentDateTime ge {}", stamp(since - 300.)?),
+                    )],
+                    false,
+                )?;
+                self.send_readback = Some(outreach_core::send_journal::sent_matches(&object([
+                    ("attempts", attempts.clone()),
+                    ("messages", messages.into()),
+                ]))?);
+                self.send_readback_attempts = attempts;
+                Ok(Value::Null)
+            }
             Read::Preflight {
                 packet,
                 request,
                 allow_draft,
             } => self.preflight(&packet, &request, allow_draft.as_deref()),
             Read::Lookup { packet, key } => {
-                let m = self.find("sentitems", &key)?;
+                let m = if let Some(matches) = self.send_readback.as_ref().filter(|_| {
+                    array(&self.send_readback_attempts)
+                        .iter()
+                        .any(|a| a["key"] == key)
+                }) {
+                    let ids = array(&matches[&key]);
+                    check(
+                        ids.len() <= 1,
+                        "Multiple mailbox copies share an attempt; reconcile manually",
+                    )?;
+                    let id = ids.first().cloned();
+                    if let Some(id) = id {
+                        let m = self.message(s(&id))?;
+                        let attempts = array(&self.send_readback_attempts)
+                            .iter()
+                            .filter(|a| a["key"] == key)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let correlated = outreach_core::send_journal::sent_matches(&object([
+                            ("attempts", attempts.into()),
+                            ("messages", vec![m.clone()].into()),
+                        ]))?;
+                        check(
+                            m["id"] == id && array(&correlated[&key]) == [id],
+                            "Sent identity changed after batch scan",
+                        )?;
+                        m
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    self.find("sentitems", &key)?
+                };
                 if m.is_null() {
                     return Ok(m);
                 }

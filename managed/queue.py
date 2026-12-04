@@ -164,16 +164,18 @@ class Queue:
     MAX_SUBMISSIONS = 3
 
     def __init__(self, path, workflows: dict, reviewer="claude-loop", clock: Callable = time.time,
-                 checkpoint: Callable = lambda: None):
+                 checkpoint: Callable = lambda: None, journal=None, journal_admit=None):
         require(workflows and all(k in {"firstcontact", "daily", "reply"} and isinstance(v, str)
                 and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in workflows.items()), "Invalid workflow digest registry")
         self.workflows = dict(workflows)
         self.reviewer = reviewer
         from . import recording
         self.clock = recording.queue_clock(clock)
-        # The coordinator supplies a FORCED remote save here. send-intent,
-        # send-call and draft deletion proofs must never be debounced.
+        # Intent/send-call use the supplied durable journal. Legacy callers
+        # and draft-cleanup proofs retain the forced snapshot barrier.
         self.checkpoint = checkpoint
+        self.journal = journal
+        self.journal_admit = journal_admit
         self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -376,6 +378,15 @@ class Queue:
             raise
 
     def _dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
+        require(not getattr(self, 'journal_block_all', False)
+                and item not in getattr(self, 'journal_blocked_tasks', set()), 'Send journal evidence unresolved')
+        # Capacity and the reviewed-task base must precede the intent transaction.
+        # A deferred row has not consumed a submission or changed queue state.
+        if getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
+        require(not getattr(self, 'journal', None) or getattr(transport,'tracks_send_call',False),
+                'Journal delivery requires a tracked transport')
+        require(not getattr(self, 'journal', None) or not any(e['action']=='send-call' for e in self.events(item)),
+                'An attempt that reached send cannot be repeated')
         # Persist intent/reservations BEFORE any possible external effect.
         with self._tx():
             row = self._bound(self.binding(item))
@@ -408,16 +419,22 @@ class Queue:
             self._event(item, "send-intent", {"key": key, "transport": transport.name, "policy_revision": revision,
                                             "authority": authority.__dict__,
                                             "tracks_send_call":bool(getattr(transport,'tracks_send_call',False))})
-        self.checkpoint()  # The remote ledger must preserve intent before submit.
+        if getattr(self, 'journal', None):self.journal(self, item, 'intent')
+        else:self.checkpoint()
         draft_id = None
         def before_send(created_id):
             nonlocal draft_id
             draft_id = created_id
             with self._tx():
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
-                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
+                from .send_journal import RECEIPT_IO_SECONDS
+                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS +
+                             (RECEIPT_IO_SECONDS if self.journal else 0))
                 self._event(item,'send-call',{'key':key,'draft_id':draft_id})
-            self.checkpoint()  # No /send can precede durable send-call evidence.
+            if getattr(self, 'journal', None):
+                self.journal(self, item, 'send-call')
+            else:self.checkpoint()
+            require(authority.expires_at > self.clock(), 'Missing, expired or mis-scoped send authority')
         submit_started = False
         try:
             # Recheck after the intent checkpoint, before draft creation.
@@ -471,6 +488,7 @@ class Queue:
         require(attempt and attempt["transport"] == transport.name and transport.kind == row["kind"], "Wrong original transport")
         observed = transport.lookup(row["packet"], attempt["key"])
         if observed is None:
+            if not getattr(self, 'journal_complete', True):return row
             events=self.events(item)
             intent=next(e for e in reversed(events) if e['action']=='send-intent')
             crossed=any(e['action']=='send-call' for e in events)
@@ -487,7 +505,7 @@ class Queue:
                     if callable(check):evidence=check(row['packet'],attempt['key'])
             if evidence:
                 self._outcome(item,'not-sent','not-sent',evidence[:300])
-                self.checkpoint()
+                if not self.journal:self.checkpoint()
                 return self.get(item)
             # A crash may have left sending. Absence does NOT prove no effect.
             if row["state"] == "sending":
@@ -517,11 +535,15 @@ class Queue:
         require(not any(e['action']=='send-call' for e in self.events(item)),
                 'An attempt that reached send cannot be cleaned up for retry')
         if self._cleaned(item,attempt['calls']):return
+        if self.journal_admit:
+            require(self.journal_admit(), 'Delivery checkpoint budget exhausted; defer safely')
         self.checkpoint()  # Preserve the not-sent proof before any deletion.
         evidence=transport.discard_draft(row['packet'],attempt['key'])
         with self._tx():
             self._event(item,'draft-cleaned',{'calls':attempt['calls'],'evidence':evidence})
-        self.checkpoint()
+        # Deletion is idempotent by the original key. Repeating it after a
+        # crash is safe; dispatch's base/receipt persists the following intent.
+        if not self.journal:self.checkpoint()
 
     def events(self, item):
         return [dict(r) for r in self.db.execute("SELECT * FROM events WHERE item=? ORDER BY seq", (item,))]

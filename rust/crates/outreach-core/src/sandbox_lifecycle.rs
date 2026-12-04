@@ -105,6 +105,34 @@ pub fn create_due(records: &Value, group: &Value, now: f64) -> bool {
         .any(|r| r["group"] == *group && timestamp(&r["next_at"]).is_some_and(|at| now < at))
 }
 
+/// Classify once per health snapshot; task retirement retains its original
+/// Agent handle even when a failed Sandbox has left the admission pool.
+pub fn retire_sandboxes(entries: &Value, failed: &Value) -> Value {
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in
+        array(failed)
+            .iter()
+            .chain(array(entries).iter().filter(|e| {
+                e["state"] == "failed" || truth(&e["stalled"]) || truth(&e["lifecycle_stall"])
+            }))
+    {
+        if truth(&entry["sandbox_id"]) {
+            ids.insert(s(&entry["sandbox_id"]).to_owned());
+        }
+    }
+    Value::Array(ids.into_iter().map(string).collect())
+}
+
+/// A slow observation spends time, not a refusal attempt or a new lifecycle key.
+pub fn retire_backoff(cleanup: &Value, now: f64) -> Result<Value> {
+    let mut cleanup = cleanup.clone();
+    let previous = cleanup["retire_backoff_seconds"].as_u64().unwrap_or(0);
+    let seconds = previous.saturating_mul(2).clamp(900, 21600);
+    cleanup["retire_backoff_seconds"] = seconds.into();
+    cleanup["next_at"] = float(now + seconds as f64)?;
+    Ok(cleanup)
+}
+
 pub fn quota_waiting(row: &Value) -> bool {
     row["data"]["recovery"]["kind"] == "sandbox-replacement-quota"
         && row["data"]["recovery"]["status"] == "retry-scheduled"
@@ -185,6 +213,8 @@ pub fn request(input: &Value) -> Result<Value> {
         "retire-allowed" => Ok(retire_allowed(&input["sandbox"]).into()),
         "replacement" => Ok(replacement(&input["replacements"], &input["entry"])),
         "create-due" => Ok(create_due(&input["replacements"], &input["group"], now).into()),
+        "retire-sandboxes" => Ok(retire_sandboxes(&input["entries"], &input["failed"])),
+        "retire-backoff" => retire_backoff(&input["cleanup"], now),
         "quota-waiting" => Ok(quota_waiting(&input["task"]).into()),
         "create-attempt" => {
             let mut data = input["task"]["data"].clone();
@@ -254,6 +284,45 @@ mod tests {
         json(
             r#"{"status":"reviving","lifecycle":{"operation":{"id":"op_synthetic","purpose":"revive","started_at":1000},"result":{"state":"recoverable_pending","continuing":true,"actions":["retire"]}}}"#,
         )
+    }
+
+    #[test]
+    fn slow_retire_backoff_keeps_handles_and_caps_at_six_hours() {
+        let mut cleanup = json(
+            r#"{"agent_id":"agt_synthetic","deleted":false,"cleanup_attempts":0,"delete_outcome":"accepted"}"#,
+        );
+        for seconds in [900, 1800, 3600, 7200, 14400, 21600, 21600] {
+            cleanup = request(&object([
+                ("operation", string("retire-backoff")),
+                ("cleanup", cleanup),
+                ("now", 1000.into()),
+            ]))
+            .unwrap();
+            assert_eq!(cleanup["retire_backoff_seconds"], seconds);
+            assert_eq!(cleanup["next_at"], (1000 + seconds) as f64);
+            assert_eq!(cleanup["cleanup_attempts"], 0);
+            assert_eq!(cleanup["agent_id"], "agt_synthetic");
+            assert_eq!(cleanup["delete_outcome"], "accepted");
+            assert_eq!(cleanup["deleted"], false);
+        }
+    }
+
+    #[test]
+    fn retire_backoff_covers_failed_cleanup_and_stalled_sandboxes_only() {
+        let result = request(&json(
+            r#"{"operation":"retire-sandboxes","entries":[
+            {"sandbox_id":"sbx_healthy","state":"active"},
+            {"sandbox_id":"sbx_failed","state":"failed"},
+            {"sandbox_id":"sbx_stalled","stalled":"revive"},
+            {"sandbox_id":"sbx_lifecycle","lifecycle_stall":{"broken":false}}],
+            "failed":[{"sandbox_id":"sbx_cleanup","state":"retiring"},
+                      {"sandbox_id":"sbx_failed","state":"failed"}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            result,
+            json(r#"["sbx_cleanup","sbx_failed","sbx_lifecycle","sbx_stalled"]"#)
+        );
     }
 
     #[test]

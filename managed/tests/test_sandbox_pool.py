@@ -368,16 +368,16 @@ class AdmissionRetirementTests(PoolFixture,unittest.TestCase):
         self.assertTrue(all(self.ledger.tasks.get(r['id'])['data']['cleanup']['deleted'] for r in finished))
         self.assertFalse(any(tick.pending.values()))
 
-    def test_admission_fills_group_and_lifts_retirement_cap_in_same_tick(self):
+    def test_full_existing_entry_still_reserves_retirement_budget_for_creation(self):
         first,second=[self.finished(i) for i in range(2)]
         queued=[self.queue('queued-'+str(i)) for i in range(3)]
         self.cfg['advance']['retire_budget_fraction']=0.025  # 10 s; one retirement spends 25 s.
         tick=self.timed_tick([first['id']])
-        self.assertEqual([event[0] for event in self.events],['admit','retire','admit','retire','admit'])
-        self.assertEqual(self.retirement_loads,[3,3])
-        self.assertTrue(self.ledger.tasks.get(second['id'])['data']['cleanup']['deleted'])
+        self.assertEqual([event[0] for event in self.events],['admit','retire','admit','admit'])
+        self.assertEqual(self.retirement_loads,[3])
+        self.assertFalse(self.ledger.tasks.get(second['id'])['data'].get('cleanup',{}).get('deleted'))
         self.assertTrue(all(self.ledger.tasks.get(r['id'])['state']=='running' for r in queued))
-        self.assertTrue(all(body.get('workspace_id')==self.entry['workspace_id'] for body in self.cma.creates.values()))
+        self.assertEqual(sum('workspace_id' not in body for body in self.cma.creates.values()),1)
         self.assertFalse(any(tick.pending.values()))
 
     def bookkeeping(self,deleted):
@@ -419,6 +419,9 @@ class AdmissionRetirementTests(PoolFixture,unittest.TestCase):
                     rows=case.bookkeeping(deleted=False);queued=case.queue('queued')
                     if mode=='legacy':case.cfg.pop('advance')
                     else:
+                        # Full means no slot can be created either. With room
+                        # for another Sandbox this group now admits first.
+                        case.cfg['sandbox_pool']['groups'][0]['max_sandboxes']=1
                         for i in range(3):case.occupy(case.entry,i)
                     case.timed_tick([r['id'] for r in rows]+[queued['id']])
                     self.assertEqual(case.ledger.tasks.get(queued['id'])['state'],'queued')

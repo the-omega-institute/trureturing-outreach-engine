@@ -8,7 +8,7 @@ activated, reconciled adapter; public publication/Mathesis submission is separat
 from . import recording
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -38,7 +38,7 @@ from .thread_staging import (answer_continuation, effective_inputs, later_inboun
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
 from .tick import Tick, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
-from . import note_closure, note_revisions, recheck
+from . import note_closure, note_revisions, recheck, sandbox_lifecycle
 from .formalization_requests import BACKFILL_PREFIX
 from .prior_work_issues import BACKFILL_PREFIX as PRIOR_WORK_BACKFILL
 
@@ -2787,7 +2787,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # and review-reservation counts. This performs no provider I/O and does
         # not claim a slot or bypass any later admission gate.
         if retire_fraction is None or not pool or config['paused']:return set()
-        from .sandbox_pool import live_reference
         current=current_rows()
         active=[r for r in current if r['state'] in ACTIVE]
         if len(active)>=config['max_active']:return set()
@@ -2804,10 +2803,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             group=pool.group(row)
             if group in checked:continue
             checked.add(group)
-            if any((not grouped or entry.get('group')==group) and
-                   entry['sandbox_id'] in pool.available and
-                   sum(live_reference(r,entry) for r in current)<pool.admission_limit(entry,current)
-                   for entry in pool.entries):groups.add(group)
+            if pool.can_admit(row,current):groups.add(group)
         return groups
     def retirement_ready():
         # Share-only skips keep their ordinary tier next tick. The row still
@@ -2825,6 +2821,28 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     with phase(ledger,'execution-recovery'):recover_execution_failures(ledger,cma,config,rows=current_rows())
     with phase(ledger,'pool-health'):
         if failure_pool:failure_pool.health(cma,rows=current_rows())
+    retire_entries=getattr(failure_pool,'entries',None)
+    retire_failed=getattr(failure_pool,'failed',None)
+    retire_entries=retire_entries if isinstance(retire_entries,list) else []
+    retire_failed=retire_failed if isinstance(retire_failed,list) else []
+    # Healthy pools need no lifecycle policy call (including fixed-count
+    # operation when the optional memory-admission native binary is absent).
+    retire_candidates=[e for e in retire_entries if e.get('state')=='failed' or
+                       e.get('stalled') or e.get('lifecycle_stall')]
+    retire_sandboxes=set(sandbox_lifecycle.native('retire-sandboxes',
+        entries=retire_candidates,failed=retire_failed)) if retire_candidates or retire_failed else set()
+    deferred_sandboxes={}
+    def retire_sandbox(data):
+        return next((data[key] for key in ('pool_sandbox_id','sandbox_id','owned_sandbox_id')
+                     if data.get(key) in retire_sandboxes),None)
+    def retire_deferred(task_id,sandbox_id,retry_at):
+        if tick:
+            pending=tick.pending.setdefault('advance',[])
+            if task_id not in pending:pending.append(task_id)
+            tick.retire_deferred.add(task_id)
+        retry_iso=datetime.fromtimestamp(retry_at,timezone.utc).isoformat()
+        print(f'retire-deferred {task_id} sandbox={sandbox_id[-12:]} retry_at={retry_iso}',
+              file=sys.stderr,flush=True)
     # Limit fresh Sandbox creates after capacity failures in the same group.
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
@@ -3091,16 +3109,37 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if row['state'] in ACTIVE:continue
             if not retirement_ready():continue
             history=list(data.get('execution_history',[]));index=original['history_index'];entry=dict(history[index])
+            retry_sandbox=retire_sandbox(entry)
+            cleanup=entry.get('cleanup') or {}
+            # A row that is not due keeps its revision: no bookkeeping write.
+            if retry_sandbox and tasks.clock()<cleanup.get('next_at',0):continue
+            if retry_sandbox in deferred_sandboxes:
+                retry_at=max(cleanup.get('next_at',0),deferred_sandboxes[retry_sandbox])
+                entry['cleanup']={**cleanup,'next_at':retry_at}
+                history[index]=entry;data['execution_history']=history
+                tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
+                retire_deferred(original['id'],retry_sandbox,retry_at)
+                continue
             history_retired+=1
             with retirement_time():
+                retire_started=advance_clock();retire_timed_out=False
                 try:
                     entry['cleanup']=cma.retire(entry['agent_id'],
                         'outreach-retire-history-'+row['request_hash']+'-'+str(index),None,
                         previous=entry.get('cleanup'),now=tasks.clock())
+                    if cleanup.get('retire_backoff_seconds'):
+                        entry['cleanup']['retire_backoff_seconds']=cleanup['retire_backoff_seconds']
                     entry.pop('cleanup_error',None)
                 except Exception as exc:
                     entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
-                    entry['cleanup_errors']=entry.get('cleanup_errors',0)+1
+                    retire_timed_out=isinstance(exc,(TimeoutError,ConnectionError))
+                    if not (retry_sandbox and (retire_timed_out or advance_clock()-retire_started>=recheck.SLOW_SECONDS)):
+                        entry['cleanup_errors']=entry.get('cleanup_errors',0)+1
+                if retry_sandbox and (retire_timed_out or advance_clock()-retire_started>=recheck.SLOW_SECONDS):
+                    entry['cleanup']=sandbox_lifecycle.native('retire-backoff',
+                        cleanup=entry.get('cleanup') or {},now=tasks.clock())
+                    deferred_sandboxes[retry_sandbox]=entry['cleanup']['next_at']
+                    retire_deferred(original['id'],retry_sandbox,entry['cleanup']['next_at'])
             history[index]=entry;data['execution_history']=history
             tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
             continue
@@ -3415,7 +3454,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if not ready:continue
                     if not data.get('operation_id'):
                         if not credit.allow(row):continue
-                        from . import sandbox_lifecycle
                         if sandbox_lifecycle.quota_waiting(row):
                             data=sandbox_lifecycle.native('create-attempt',task=row,now=tasks.clock())
                             row=tasks.update(row['id'],row['revision'],row['state'],data)
@@ -3640,6 +3678,23 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             owned_sandbox=pool.owned_sandbox(data) if pool else data.get('owned_sandbox_id')
             if data.get('pool_sandbox_id'):owned_sandbox=None
             agent_inflight=not cleanup.get('deleted') and cleanup.get('delete_outcome')=='accepted'
+            retry_sandbox=retire_sandbox(data)
+            needs_retire=(row['state'] not in ACTIVE and not repair_pending and data.get('agent_id') and
+                          (not cleanup.get('deleted') or (owned_sandbox and not cleanup.get('sandbox_retired'))))
+            # Only a row that would call retire in this tick is fenced; rows that
+            # are not due or are on an operator check keep their revision.
+            due_retire=(needs_retire and (not cleanup.get('operator_check') or agent_inflight) and
+                        (cleanup.get('cleanup_attempts',0)<RETIRE_TASK_RETRIES or agent_inflight) and
+                        tasks.clock()>=cleanup.get('next_at',0))
+            if due_retire and retry_sandbox in deferred_sandboxes:
+                # One slow call fences this Sandbox for the rest of the tick.
+                # Carry the row through ordinary fairness bookkeeping without
+                # spending an attempt or increasing its exponential delay.
+                retry_at=max(cleanup.get('next_at',0),deferred_sandboxes[retry_sandbox])
+                data['cleanup']={**cleanup,'next_at':retry_at}
+                tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
+                retire_deferred(row['id'],retry_sandbox,retry_at)
+                continue
             if row['state'] not in ACTIVE and not repair_pending and data.get('agent_id') and \
                     (not cleanup.get('operator_check') or agent_inflight) and \
                     (cleanup.get('cleanup_attempts',0)<RETIRE_TASK_RETRIES or agent_inflight) and \
@@ -3650,13 +3705,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 # Deleting an Agent can destroy the only remaining artifact copy.
                 # Preserve verified result/readback (or exhausted repair evidence) first.
                 with unit(ledger,'advance',row['id'],'retire') as ready, \
-                        recheck.attempt(ledger,'retire',row['id'],data['agent_id']), retirement_time():
+                        (nullcontext() if retry_sandbox else
+                         recheck.attempt(ledger,'retire',row['id'],data['agent_id'])), retirement_time():
                     if not ready:continue
                     if pool:pool.observe_live(current_rows())
                     ledger.save(force=True)
                     retire_key='outreach-retire-'+row['request_hash']
                     if data.get('execution_restart'):retire_key+='-execution-'+data['execution_restart']
                     prior_attempts=cleanup.get('cleanup_attempts',0)
+                    retire_started=advance_clock();retire_timed_out=False
                     acknowledgement=cleanup.get('operator_check_acknowledged')
                     if acknowledgement:retire_key+='-ack-'+acknowledgement
                     if prior_attempts:retire_key+='-retry-'+str(prior_attempts)
@@ -3667,16 +3724,23 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         # A lost transport response is an observation failure;
                         # recover it under the original handle/key instead of
                         # spending the lifecycle refusal budget.
-                        if recover_cleanup_transport_exception(ledger,row,exc,config):
+                        retire_timed_out=isinstance(exc,(TimeoutError,ConnectionError))
+                        slow=retire_timed_out or advance_clock()-retire_started>=recheck.SLOW_SECONDS
+                        if retry_sandbox and slow:
+                            result={**cleanup,'deleted':False,
+                                    'cleanup_attempts':prior_attempts,
+                                    'cleanup_error':type(exc).__name__+': '+str(exc)[:300]}
+                        elif recover_cleanup_transport_exception(ledger,row,exc,config):
                             continue
-                        attempts=prior_attempts+1
-                        result={**cleanup,'agent_id':data['agent_id'],
-                                'deleted':False,'cleanup_attempts':attempts,
-                                'cleanup_error':type(exc).__name__+': '+str(exc)[:300]}
-                        if attempts>=RETIRE_TASK_RETRIES:
-                            result['operator_check']={'kind':'cma-agent-cleanup',
-                                'agent_id':data['agent_id'],
-                                'reason':'Agent retirement raised errors after three bounded attempts'}
+                        else:
+                            attempts=prior_attempts+1
+                            result={**cleanup,'agent_id':data['agent_id'],
+                                    'deleted':False,'cleanup_attempts':attempts,
+                                    'cleanup_error':type(exc).__name__+': '+str(exc)[:300]}
+                            if attempts>=RETIRE_TASK_RETRIES:
+                                result['operator_check']={'kind':'cma-agent-cleanup',
+                                    'agent_id':data['agent_id'],
+                                    'reason':'Agent retirement raised errors after three bounded attempts'}
                     else:
                         # Only a refusal/error consumes the bounded cleanup
                         # budget. In-flight stopping/deleting observations are
@@ -3689,6 +3753,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                      result.get('sandbox_delete_error')))
                         attempts=prior_attempts+(1 if failed else 0)
                         result={**result,'cleanup_attempts':attempts}
+                        if cleanup.get('retire_backoff_seconds'):
+                            result['retire_backoff_seconds']=cleanup['retire_backoff_seconds']
                         if (unfinished and attempts>=RETIRE_TASK_RETRIES and
                                 not (not result.get('deleted') and result.get('delete_outcome')=='accepted') and
                                 not result.get('operator_check')):
@@ -3696,6 +3762,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                 'agent_id':data['agent_id'],
                                 'reason':'Agent or owned Sandbox retirement did not complete after three bounded attempts'}
                     if acknowledgement:result['operator_check_acknowledged']=acknowledgement
+                    if retry_sandbox and (retire_timed_out or advance_clock()-retire_started>=recheck.SLOW_SECONDS):
+                        result=sandbox_lifecycle.native('retire-backoff',cleanup=result,now=tasks.clock())
+                        deferred_sandboxes[retry_sandbox]=result['next_at']
+                        recheck.defer(tasks,'retire',row['id'],data['agent_id'],result['retire_backoff_seconds'])
+                        retire_deferred(row['id'],retry_sandbox,result['next_at'])
                     data['cleanup']=result
                     row=tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
         except Exception as exc:
@@ -4329,6 +4400,7 @@ def _main(argv=None):
                 elif args.action=='tick' or getattr(args,'compact',False):
                     result=status_summary(ledger.tasks,config,
                                           ingest_errors if tick else None,connector_errors if tick else None)
+                    if tick:result['retire_deferred']=len(tick.retire_deferred)
                 else:
                     from .prior_work_issues import inventory_view as prior_work_view
                     rows=ledger.tasks.all()

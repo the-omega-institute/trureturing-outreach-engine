@@ -115,6 +115,29 @@ class OwnerSentTests(unittest.TestCase):
         self.assertEqual(self.graph.mimes, [])
         self.assertEqual(self.ledger.tasks.db.execute('SELECT COUNT(*) FROM attempts').fetchone()[0], 0)
 
+    def test_blocked_saved_owner_draft_is_still_observed_and_never_revised(self):
+        self.outlook_send()
+        self.update(draft_revision_requests=[{'id':'synthetic-revision'}])
+        with patch('managed.control.workflow',return_value='c'*64), \
+             patch.object(self.box,'preflight',side_effect=AssertionError('Blocked mail preflight')), \
+             patch.object(delivery,'_advance_draft_revision',side_effect=AssertionError('Blocked draft revision')):
+            self.tick()
+            self.assertEqual(self.row()['state'],'verified')
+            self.assertEqual(self.row()['data']['sent_receipt']['remote_id'],'sent-1')
+            self.assertEqual(self.row()['data']['sent_receipt']['sent_by'],'owner-outlook')
+            self.tick()
+        self.assertEqual(self.row()['state'],'verified')
+
+    def test_blocked_saved_owner_read_failure_preserves_delivery_blocker(self):
+        with patch('managed.control.workflow',return_value='c'*64), \
+             patch.object(self.box,'message',side_effect=TimeoutError('Synthetic read failure')):
+            self.tick()
+        row=self.row()
+        self.assertEqual(row['state'],'owner-draft')
+        self.assertEqual(row['data']['last_error'],'Synthetic read failure')
+        self.assertEqual(row['data']['delivery_blocker']['reason'],
+                         'Mail workflow changed; re-review the current version')
+
     def test_todo_draft_observations_use_one_listing_and_strictly_later_sent(self):
         saved = '2026-11-03T00:40:00Z'
         self.update(draft_receipt={**self.row()['data']['draft_receipt'], 'at': saved})

@@ -139,14 +139,20 @@ class AutomationTests(unittest.TestCase):
             if packet['kind']=='reply':now[0]+=90
             return preflight(packet,request)
         box.preflight=slow
-        box.lookup=lambda *args: self.fail('Blocked original attempt must not read Sent')
+        lookup=box.lookup;readbacks=[]
+        def read(packet,key):
+            self.assertEqual(len(box.calls),2)
+            readbacks.append(key)
+            return lookup(packet,key)
+        box.lookup=read
         actual=control.workflow
         with patch('managed.control.workflow',side_effect=lambda kind: 'c'*64 if kind=='reply' else actual(kind)):
             delivery.advance(self.ledger,self.cfg,self.root,box)
         self.assertEqual(len(box.calls),2)
         self.assertEqual(box.calls[-1][0]['to'],['second@example.invalid'])
         row=self.ledger.tasks.get(blocked['id'])
-        self.assertEqual(row['data']['delivery_blocker']['reason'],'Mail workflow changed; re-review the current version')
+        self.assertEqual(row['state'],'verified')
+        self.assertEqual(readbacks,[box.calls[0][1]])
         self.assertLess(now[0]-tick.started,80)
 
     def test_expired_mid_tick_preflight_refreshes_once_and_sends(self):
@@ -388,14 +394,6 @@ class AutomationTests(unittest.TestCase):
         original=copy.deepcopy(row['data'])
         delivery.advance(self.ledger,self.cfg,self.root,box)
         held=self.ledger.tasks.get(row['id'])
-        if delivery._deterministic_blocker(GateError(blocker)):
-            self.assertEqual(held['state'],row['state'])
-            self.assertEqual(held['data']['delivery_blocker']['reason'],blocker)
-            self.assertFalse(graph.calls)
-            delivery.advance(self.ledger,self.cfg,self.root,box)
-            self.assertEqual(self.ledger.tasks.get(row['id']),held)
-            self.assertFalse(graph.calls)
-            return
         self.assertEqual(held['state'],'held')
         self.assertEqual(held['data']['hold_kind'],'delivery-terminal')
         self.assertEqual(held['data']['hold_reason'],blocker)
@@ -448,6 +446,23 @@ class AutomationTests(unittest.TestCase):
                 self.assert_terminal_delivery(row,graph,box,blocker)
                 self.assertEqual(graph.drafts,drafts)
                 self.tables('refusals',{'refusals':[]})
+
+    def test_cleared_refusal_cannot_release_terminal_letter(self):
+        for route in ('auto','owner'):
+            row,graph,box=self.reviewed_delivery_graph('refused-'+route,route=route)
+            self.tables('refusals',{'refusals':[{'id':'refusal-a','name':'Professor Example',
+                        'emails':['author@example.invalid'],'active':True}]})
+            self.ledger.tasks.update(row['id'],row['revision'],row['state'],
+                {**row['data'],'thread_inputs':{'thread':[graph.inbound]}})
+            delivery.advance(self.ledger,self.cfg,self.root,box)
+            held=self.ledger.tasks.get(row['id'])
+            self.assertEqual(held['state'],'held')
+            self.assertEqual(held['data']['hold_kind'],'delivery-terminal')
+            self.tables('refusals',{'refusals':[]})
+            with patch.object(self.ledger.tasks,'clock',return_value=held['updated']+delivery.DELIVERY_BLOCKER_RECHECK_SECONDS+1):
+                delivery.advance(self.ledger,self.cfg,self.root,box)
+            self.assertEqual(self.ledger.tasks.get(row['id']),held)
+            self.assertFalse(graph.calls);self.assertFalse(graph.mimes)
 
     def test_unsaved_owner_draft_transient_and_unknown_errors_keep_backoff(self):
         errors=[TimeoutError('Connector timeout'),GateError('Unrecognized mailbox blocker')]
@@ -1151,6 +1166,8 @@ class AutomationTests(unittest.TestCase):
             delivery.advance(self.ledger,self.cfg,self.root,box)
             work=automation.work(self.ledger.tasks,self.root)
             self.assertEqual(work['owner_drafts'][0]['blocker'],'workflow-changed')
+            self.assertIsNotNone(self.ledger.tasks.db.execute(
+                "SELECT 1 FROM pipeline_state WHERE key=?",('recheck:owner-sent:'+row['id'],)).fetchone())
             item=work['owner_draft_rebind'][0]
             env=sign_review({'binding':item['binding'],'rebind_workflow_hash':item['rebind_workflow_hash'],
                              'reviewer':'local-claude-loop','verdict':'PASS',
@@ -1166,6 +1183,46 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(row['state'],'owner-draft')
         self.assertEqual(row['data']['draft_receipt'],original['data']['draft_receipt'])
         self.assertEqual(len(box.saved),1);self.assertFalse(box.calls)
+
+    def test_blocked_original_send_is_verified_after_sendable_work(self):
+        row=self.add('blocked-sent');self.review(row,self.result(row));self.route();box=Mailbox()
+        delivery.advance(self.ledger,self.cfg,self.root,box)
+        original_key=box.calls[0][1]
+        ready=self.ready_firstcontact('fresh-send')
+        # Only the original task has an obsolete workflow binding.
+        current=self.ledger.tasks.get(row['id'])
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+            (json.dumps({**current['request'],'workflow_hash':'c'*64}),row['id']))
+        order=[];lookup=box.lookup;preflight=box.preflight
+        box.lookup=lambda p,k:(order.append(('lookup',k)),lookup(p,k))[1]
+        box.preflight=lambda p,r:(order.append(('preflight',r['id'])),preflight(p,r))[1]
+        delivery.advance(self.ledger,self.cfg,self.root,box)
+        self.assertEqual(order,[('preflight',ready['id']),('lookup',original_key)])
+        verified=self.ledger.tasks.get(row['id'])
+        self.assertEqual(verified['state'],'verified')
+        self.assertEqual(verified['data']['sent_receipt']['idempotency_key'],original_key)
+        delivery.advance(self.ledger,self.cfg,self.root,box)
+        self.assertEqual(len(box.calls),2)
+        self.assertEqual([k for action,k in order if action=='lookup'].count(original_key),1)
+
+    def test_blocked_not_sent_attempt_still_checks_positive_sent_evidence(self):
+        row=self.add('blocked-not-sent');self.review(row,self.result(row));self.route();box=Mailbox()
+        delivery.advance(self.ledger,self.cfg,self.root,box)
+        # A later mailbox observation must take precedence over an older
+        # not-sent classification, even while the workflow prevents retry.
+        q=self.mail_queue()
+        with q._tx():
+            q.db.execute("UPDATE items SET state='not-sent' WHERE id=?",(row['id'],))
+            q.db.execute("UPDATE attempts SET status='not-sent' WHERE item=?",(row['id'],))
+        q.close()
+        lookup=box.lookup
+        with patch('managed.control.workflow',return_value='c'*64), \
+             patch.object(box,'lookup',wraps=lookup) as read:
+            delivery.advance(self.ledger,self.cfg,self.root,box)
+        read.assert_called_once()
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'],'verified')
+        self.assertEqual(len(box.calls),1)
+        self.assertFalse(box.saved)
 
     def test_pending_rebind_cannot_approve_a_changed_result(self):
         row=self.add();self.review(row,self.result(row));self.route()

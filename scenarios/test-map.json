@@ -4036,5 +4036,27 @@
   "test_automation.AutomationTests.test_preflight_refresh_is_bounded_and_yields_when_tick_expires": [
     "delivery-test_automation-AutomationTests-test_preflight_refresh_is_bounded_and_yields_when_tick_expires-1",
     "delivery-test_automation-AutomationTests-test_preflight_refresh_is_bounded_and_yields_when_tick_expires-2"
+  ],
+  "test_automation.AutomationTests.test_blocked_original_send_is_verified_after_sendable_work": [
+    "delivery-test_automation-AutomationTests-test_blocked_original_send_is_verified_after_sendable_work-1",
+    "delivery-test_automation-AutomationTests-test_blocked_original_send_is_verified_after_sendable_work-2",
+    "delivery-test_automation-AutomationTests-test_blocked_original_send_is_verified_after_sendable_work-3"
+  ],
+  "test_owner_sent.OwnerSentTests.test_blocked_saved_owner_draft_is_still_observed_and_never_revised": [
+    "delivery-test_owner_sent-OwnerSentTests-test_blocked_saved_owner_draft_is_still_observed_and_never_revised-1",
+    "delivery-test_owner_sent-OwnerSentTests-test_blocked_saved_owner_draft_is_still_observed_and_never_revised-2"
+  ],
+  "test_automation.AutomationTests.test_cleared_refusal_cannot_release_terminal_letter": [
+    "delivery-test_automation-AutomationTests-test_cleared_refusal_cannot_release_terminal_letter-1",
+    "delivery-test_automation-AutomationTests-test_cleared_refusal_cannot_release_terminal_letter-2",
+    "delivery-test_automation-AutomationTests-test_cleared_refusal_cannot_release_terminal_letter-3",
+    "delivery-test_automation-AutomationTests-test_cleared_refusal_cannot_release_terminal_letter-4"
+  ],
+  "test_owner_sent.OwnerSentTests.test_blocked_saved_owner_read_failure_preserves_delivery_blocker": [
+    "delivery-test_owner_sent-OwnerSentTests-test_blocked_saved_owner_read_failure_preserves_delivery_blocker-1"
+  ],
+  "test_automation.AutomationTests.test_blocked_not_sent_attempt_still_checks_positive_sent_evidence": [
+    "delivery-test_automation-AutomationTests-test_blocked_not_sent_attempt_still_checks_positive_sent_evidence-1",
+    "delivery-test_automation-AutomationTests-test_blocked_not_sent_attempt_still_checks_positive_sent_evidence-2"
   ]
 }

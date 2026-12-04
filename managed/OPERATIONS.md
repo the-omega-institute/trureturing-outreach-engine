@@ -57,6 +57,9 @@ the original Release asset. While any quarantine is active, reconciliation can
 verify a matching Sent message but cannot infer `not-sent`. An identified
 quarantine blocks only that task's mailbox writes; an unidentified quarantine
 blocks every send and owner-draft write. Other identified tasks can still send.
+Quarantines record `validated`: only bytes that passed immutable-name and exact
+byte validation may supply a task identity. A parseable task ID in rejected
+bytes, or an older marker without validation evidence, remains unidentified.
 
 Every tick retries quarantined receipts. Once the bytes verify and replay against
 the original task and reservation, the coordinator removes that quarantine,
@@ -118,14 +121,20 @@ deadline. Bounded deletion of receipts covered by all retained snapshots runs
 after delivery, outside the preflight validity window.
 
 Delivery evaluates mailbox-free owner, workflow, exact review, route and policy
-refusal gates before shared Sent scans or per-task mailbox reads. Failed
+refusal gates before preflight and mailbox writes. Deterministically blocked
 rows keep their state and record `delivery_blocker`
 with task revision, packet hash, workflow, review, latest saved mailbox
 observation, decisions/refusals tables and contact ownership. Existing automatic
-attempts and saved drafts keep their original handles and status while gated. The recheck ledger
-backs these rows off for six hours, or until that binding changes; they consume
-no delivery units while deferred and never enter batch scans. Lifting an owner
-hold or changing a refusal rechecks immediately. Saved owner drafts resume their recovery paths when the gates clear. Existing
+attempts and saved drafts keep their original handles while gated. The recheck ledger
+backs off eligibility checks for six hours, or until that binding changes.
+After all sendable work, blocked original attempts enter a read-only Sent batch,
+and saved owner drafts retain their independent owner-sent recheck. A match
+records verified send evidence; these observations never send, save, revise or
+delete mail. Unattempted blocked rows need no mailbox reads. A current-conversation
+table-3 refusal retains its existing permanent `held` / `delivery-terminal`
+outcome for automatic letters and unattempted owner drafts. Clearing the refusal
+does not release that letter without review. Other changed eligibility bindings
+can recheck immediately. Existing
 stale-draft conflict observations retain their separate read-only recovery path:
 those observations are required before a reviewer can rebind the workflow. They
 never authorize mail; the current gates still precede any subsequent write.

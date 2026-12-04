@@ -6,7 +6,11 @@ lifted through decisions or contact flags, and deferred owner-draft priority.
 Timing cases record queue clocks and verify clean aborts after draft creation.
 A second send near the end of a shared observation window refreshes its own
 preflight and sends in the same tick. A slow deterministically blocked row is
-excluded before mailbox reads, allowing a cheap reviewed row to send. An expired
+excluded from preflight, allowing a cheap reviewed row to send. Its original
+attempt can still gain verified evidence from the final read-only Sent scan.
+Saved owner drafts likewise retain owner-sent observations while their workflow
+is blocked. Table-3 refusal holds remain terminal even after the refusal clears.
+An expired
 preflight gets at most one refresh within the remaining tick budget; an exhausted
 tick or still-expired refresh creates no attempt. A newly saved owner draft vetoes automatic
 first contact even after a shared snapshot. Native mailbox tests check the
@@ -23,6 +27,11 @@ deterministic_delivery_backoff --test backed_off_owner --test due_blocked_owner
 --test stuck_rows --test slow_blocked_row --test expired_mid_tick
 --test preflight_refresh_is_bounded`, followed by
 `python3.12 scenarios/test_delivery_throughput.py --extract`.
+
+Read-only recovery and permanent refusal fixtures can be refreshed with
+`python3.12 scenarios/extract_pool_delivery.py --test blocked_original_send
+--test blocked_saved_owner --test cleared_refusal --test saved_owner_inventory_rebind
+--test terminal_delivery_blockers`.
 
 The committed cases contain synthetic data and language-independent observations.
 `schema.json` describes fixtures (version 1) and bounded recording frames (version
@@ -67,7 +76,7 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,078 scenarios**, including 245 pure mail presentation cases in
+There are **3,090 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

@@ -728,22 +728,85 @@ fn expected_cost(row: &Value, r: &Replay<'_>) -> (bool, bool, usize) {
         count,
     )
 }
+fn observe_saved_owner(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    ports: &mut impl DeliveryPorts,
+    row: &Value,
+    config: &Value,
+) -> StageResult<bool> {
+    let mut row = row.clone();
+    let id = &row["id"].clone();
+    let mut data = row["data"].clone();
+    let b = Value::Array(vec![
+        data["draft_receipt"].clone(),
+        packet(&row),
+        data["draft_revision_requests"].clone(),
+        data["draft_revision_intent"].clone(),
+    ]);
+    let revising = truth(&data["draft_revision_requests"]) || truth(&data["draft_revision_intent"]);
+    let missing =
+        ["draft-missing-not-sent", "sent-ambiguous"].contains(&s(&data["owner_draft_status"]));
+    if !due(r, "owner-sent", id, &b)? && (!revising || missing) {
+        return Ok(true);
+    }
+    if !ports.allow("delivery", s(id)) {
+        return Ok(true);
+    }
+    let result = (|| -> StageResult<bool> {
+        expired(box_, &row)?;
+        if truth(&data["draft_intent_expired"]) && truth(&data["last_error"]) {
+            remove(&mut data, "last_error");
+            r.update(&row, s(&row["state"]), data.clone())?;
+            row = r.task(id)?;
+        }
+        let gone = drafts::reconcile_owner(r, box_, ports, &row, config)?;
+        if gone || !revising {
+            defer(r, "owner-sent", id, &b, 1800.)?;
+            ports.save(&r.tables)?;
+        }
+        Ok(gone)
+    })();
+    match result {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(e) => {
+            if terminal_error(&e) {
+                return Err(e);
+            }
+            let current = r.task(id)?;
+            let mut data = current["data"].clone();
+            let text = error_text(&e);
+            data["last_error"] = string(if text.is_empty() {
+                s(&e.summary["type"]).to_owned()
+            } else {
+                text.chars().take(300).collect()
+            });
+            r.update(&current, s(&current["state"]), data)?;
+            ports.save(&r.tables)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn batch_readback(
     r: &mut Replay<'_>,
     box_: &mut impl Mailbox,
     ports: &mut impl DeliveryPorts,
     options: &Options,
     original_pending: &[Value],
-    gated: &BTreeSet<String>,
     quarantined: &BTreeSet<String>,
+    blocked: bool,
 ) -> StageResult<()> {
-    if ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback) {
-        let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
+    let batch = ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback);
+    if blocked || batch {
+        if batch {
+            let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
+        }
         let pending: Vec<_> = original_pending
             .iter()
             .filter(|a| {
-                !gated.contains(s(&a["item"]))
-                    && !quarantined.contains(s(&a["item"]))
+                !quarantined.contains(s(&a["item"]))
                     && r.task(&a["item"])
                         .is_ok_and(|row| !truth(&row["data"]["draft_receipt"]))
             })
@@ -751,9 +814,11 @@ fn batch_readback(
             .collect();
         if !pending.is_empty() && ports.allow("delivery", "sent-readback-batch") {
             let started = box_.readback_clock();
-            let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
-                pending.clone(),
-            )));
+            if batch {
+                let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
+                    pending.clone(),
+                )));
+            }
             let shared_seconds = (box_.readback_clock() - started).max(0.);
             for attempt in pending {
                 let id = &attempt["item"];
@@ -790,6 +855,39 @@ fn batch_readback(
                 }
             }
             ports.save(&r.tables)?;
+        }
+    }
+    Ok(())
+}
+fn observe_blocked(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    ports: &mut impl DeliveryPorts,
+    options: &Options,
+    original_pending: &[Value],
+    gated: &BTreeSet<String>,
+    quarantined: &BTreeSet<String>,
+) -> StageResult<()> {
+    if gated.is_empty() {
+        return Ok(());
+    }
+    let pending: Vec<_> = original_pending
+        .iter()
+        .filter(|a| gated.contains(s(&a["item"])))
+        .cloned()
+        .collect();
+    batch_readback(r, box_, ports, options, &pending, quarantined, true)?;
+    let config = r.environment.config.clone();
+    for row in r.rows("tasks").to_vec() {
+        if gated.contains(s(&row["id"]))
+            && row["state"] == "owner-draft"
+            && truth(&row["data"]["draft_receipt"])
+            && !truth(&config["paused"])
+            && truth(&config["kinds"][s(&row["kind"])])
+            && !quarantined.contains(s(&row["id"]))
+            && !truth(&row["data"]["send_journal_quarantine"])
+        {
+            observe_saved_owner(r, box_, ports, &row, &config)?;
         }
     }
     Ok(())
@@ -838,15 +936,33 @@ fn advance_inner(
             if terminal_error(&e) {
                 return Err(e);
             }
-            failed(r, ports, &row["id"], &e, false)?;
+            let hold = error_text(&e)
+                .starts_with("Current conversation has an active table-3 refusal: ")
+                && terminal(&e, r, box_, &row, &Value::Null);
+            failed(r, ports, &row["id"], &e, hold)?;
             gated.insert(s(&row["id"]).to_owned());
         }
     }
-    let original_pending = crate::send_journal::pending(r.rows("attempts"), r.rows("events"))?;
+    let original_pending =
+        crate::send_journal::pending(r.rows("attempts"), r.rows("events"), true)?;
+    let sendable_pending: Vec<_> = original_pending
+        .iter()
+        .filter(|a| !gated.contains(s(&a["item"])) && a["status"] != "not-sent")
+        .cloned()
+        .collect();
     let mut batch_done = false;
     let config = r.environment.config.clone();
     if barrier["block_all"] == true {
         batch_readback(
+            r,
+            box_,
+            ports,
+            options,
+            &sendable_pending,
+            &quarantined,
+            false,
+        )?;
+        observe_blocked(
             r,
             box_,
             ports,
@@ -919,9 +1035,9 @@ fn advance_inner(
                 box_,
                 ports,
                 options,
-                &original_pending,
-                &gated,
+                &sendable_pending,
                 &quarantined,
+                false,
             )?;
             batch_done = true;
         }
@@ -977,47 +1093,11 @@ fn advance_inner(
             && !truth(&config["paused"])
             && truth(&config["kinds"][s(&row["kind"])])
         {
-            let b = Value::Array(vec![
-                data["draft_receipt"].clone(),
-                packet(&row),
-                data["draft_revision_requests"].clone(),
-                data["draft_revision_intent"].clone(),
-            ]);
-            let revising =
-                truth(&data["draft_revision_requests"]) || truth(&data["draft_revision_intent"]);
-            let missing = ["draft-missing-not-sent", "sent-ambiguous"]
-                .contains(&s(&data["owner_draft_status"]));
-            if !due(r, "owner-sent", id, &b)? && (!revising || missing) {
+            if observe_saved_owner(r, box_, ports, &row, &config)? {
                 continue;
             }
-            if !ports.allow("delivery", s(id)) {
-                continue;
-            }
-            let result = (|| -> StageResult<bool> {
-                expired(box_, &row)?;
-                if truth(&data["draft_intent_expired"]) && truth(&data["last_error"]) {
-                    remove(&mut data, "last_error");
-                    r.update(&row, s(&row["state"]), data.clone())?;
-                    row = r.task(id)?;
-                }
-                let gone = drafts::reconcile_owner(r, box_, ports, &row, &config)?;
-                if gone || !revising {
-                    defer(r, "owner-sent", id, &b, 1800.)?;
-                    ports.save(&r.tables)?;
-                }
-                Ok(gone)
-            })();
-            match result {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    if terminal_error(&e) {
-                        return Err(e);
-                    }
-                    failed(r, ports, id, &e, false)?;
-                    continue;
-                }
-            }
+            row = r.task(id)?;
+            data = row["data"].clone();
         }
         if row["state"] == "owner-draft"
             && (truth(&data["draft_revision_requests"]) || truth(&data["draft_revision_intent"]))
@@ -1416,11 +1496,20 @@ fn advance_inner(
             box_,
             ports,
             options,
-            &original_pending,
-            &gated,
+            &sendable_pending,
             &quarantined,
+            false,
         )?;
     }
+    observe_blocked(
+        r,
+        box_,
+        ports,
+        options,
+        &original_pending,
+        &gated,
+        &quarantined,
+    )?;
     Ok(())
 }
 fn terminal_error(e: &StageError) -> bool {

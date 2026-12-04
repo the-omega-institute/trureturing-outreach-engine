@@ -125,6 +125,21 @@ class SendJournalTests(unittest.TestCase):
             with patch('managed.control.ROOT',self.h.root):self.h.review(row,result)
         self.h.route()
         self.remote.uploads.clear()
+    def mismatched_receipt(self, item):
+        # Validated immutable bytes identify a task even when replay cannot
+        # bind its review. A task_id in malformed bytes has no such authority.
+        from hashlib import sha256
+        from managed.queue import canonical
+        row=self.h.ledger.tasks.get(item);packet_hash=digest(row['data']['result']['packet'])
+        receipt={'schema':'outreach.send-journal.v1','task_id':item,'task_revision':row['revision'],
+            'review_hash':'0'*64,'packet_hash':packet_hash,'workflow_hash':row['request']['workflow_hash'],
+            'attempt_key':digest([item,1,packet_hash]),'packet_version':1,'calls':1,'phase':'intent',
+            'at':time.time(),'reservations':[]}
+        raw=canonical(receipt).encode()
+        asset={'name':'send-journal-'+sha256(raw).hexdigest()+'.json'}
+        self.remote.assets[asset['name']]=raw
+        return asset
+
     def advance(self):delivery.advance(self.h.ledger,self.h.cfg,self.h.root,self.box)
     def restore(self):
         self.h.ledger.tasks.close()
@@ -265,6 +280,17 @@ class SendJournalTests(unittest.TestCase):
         self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'verified')
         self.assertEqual(graph.scans,2)  # One batch plus the omitted owner key.
 
+    def test_blocked_original_attempts_share_final_sent_scan(self):
+        self.ready(3);self.advance();graph=SentGraph(self.box.calls)
+        observed=mailbox.GraphMailbox(graph,{'account':'sender@example.invalid','reconciled':True})
+        with patch('managed.control.workflow',return_value='c'*64):
+            delivery.advance(self.h.ledger,self.h.cfg,self.h.root,observed)
+            delivery.advance(self.h.ledger,self.h.cfg,self.h.root,observed)
+        self.assertEqual(graph.scans,1)
+        self.assertEqual(len(self.box.calls),3)
+        self.assertTrue(all(r['state']=='verified' and r['data']['sent_receipt']
+                            for r in self.h.ledger.tasks.all()))
+
     def test_failed_batch_falls_back_and_one_lookup_error_is_isolated(self):
         self.ready(3);self.advance();graph=SentGraph(self.box.calls)
         pages=graph.pages
@@ -379,8 +405,11 @@ class SendJournalTests(unittest.TestCase):
             ledger=Ledger(self.remote,folder)
             self.addCleanup(ledger.tasks.close)
             send_journal.replay(ledger)
-            self.assertEqual(ledger.tasks.get('journal-0')['state'],'held')
-            self.assertTrue(ledger.tasks.get('journal-0')['data']['send_journal_quarantine'])
+            self.assertEqual(ledger.tasks.get('journal-0')['state'],'awaiting-mailbox')
+            records=[e for _,e in send_journal.entries(ledger)]
+            self.assertTrue(records)
+            self.assertTrue(all(e['task_id'] is None and e['validated'] is False for e in records))
+            self.assertTrue(send_journal.native('barrier',entries=records)['block_all'])
             self.assertEqual(len(self.remote.send_journal_assets()),2)
     def test_replay_recreates_missing_later_queue_rows_and_is_idempotent(self):
         self.ready(3);self.advance();self.assertEqual(len(self.box.calls),3)
@@ -423,7 +452,7 @@ class SendJournalTests(unittest.TestCase):
         self.assertEqual(graph.scans,1)
         self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'awaiting-mailbox')
         self.assertEqual([r['state'] for r in self.h.ledger.tasks.all()].count('verified'),2)
-    def test_blocked_original_is_excluded_from_batch_and_new_send_runs_first(self):
+    def test_blocked_original_is_in_final_batch_and_new_send_runs_first(self):
         self.ready(2);self.advance()
         row=self.h.ledger.tasks.get('journal-0')
         changed=copy.deepcopy(row['request']);changed['workflow_hash']='c'*64
@@ -433,18 +462,18 @@ class SendJournalTests(unittest.TestCase):
         def prepare(attempts):
             if attempts:
                 order.append('batch')
-                self.assertEqual([a['item'] for a in attempts],['journal-1'])
+                self.assertEqual([a['item'] for a in attempts],['journal-1'] if order.count('batch')==1 else ['journal-0'])
         def read(packet,key):
-            self.assertNotEqual(packet['to'],['author@example.invalid'])
+            self.assertEqual(order[0],'send')
             return lookup(packet,key)
         self.box.prepare_sent_readback=prepare;self.box.lookup=read
         self.box.submit_tracked=lambda *args:(order.append('send') or submit(*args))
         self.advance()
-        self.assertEqual(order,['send','batch'])
+        self.assertEqual(order,['send','batch','batch'])
         self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'verified')
-        self.assertEqual(self.h.ledger.tasks.get('journal-0')['data']['delivery_blocker']['reason'],
-                         'Mail workflow changed; re-review the current version')
-        self.assertEqual(self.queue().get('journal-0')['state'],'sent')
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'verified')
+        self.assertEqual(self.queue().get('journal-0')['state'],'verified')
+        self.assertEqual(len(self.box.calls),3)
 
     def test_row_readback_log_includes_shared_scan_duration(self):
         import io
@@ -564,8 +593,7 @@ class SendJournalTests(unittest.TestCase):
     def test_identified_quarantine_blocks_all_absence_but_only_affected_sends(self):
         self.ready(3);self.remote.crash=('intent','journal-0')
         with self.assertRaises(ProcessDeath):self.advance()
-        # A malformed but identified receipt affects journal-1 only.
-        self.remote.assets['send-journal-bad.json']=b'{"task_id":"journal-1"}'
+        self.mismatched_receipt('journal-1')
         self.box.prepare_sent_readback=lambda attempts:None
         self.advance();q=self.queue()
         self.assertEqual(q.get('journal-0')['state'],'sending')
@@ -576,6 +604,29 @@ class SendJournalTests(unittest.TestCase):
         self.assertEqual(self.h.ledger.tasks.get('journal-2')['state'],'verified')
         self.assertFalse(any(e['action']=='not-sent' for e in q.events('journal-0')))
         self.assertEqual(len(self.box.calls),1)
+
+    def test_unvalidated_task_id_blocks_every_letter_and_matches_rust_fold(self):
+        from managed.scenario_contract import dump,logical
+        self.ready(2)
+        asset=self.mismatched_receipt('journal-0')
+        receipt=json.loads(self.remote.assets[asset['name']])
+        # The fields parse, but the bytes do not match this immutable name.
+        receipt['task_id']='journal-1'
+        self.remote.assets[asset['name']]=json.dumps(receipt).encode()
+        tables=dump(self.h.ledger.tasks)
+        asset=next(a for a in self.remote.send_journal_assets() if a['name']==asset['name'])
+        mirrored=send_journal.native('fold',tables=tables,receipts=[
+            {'name':asset['name'],'asset':asset,'receipt':receipt,'invalid':True}])
+        self.assertTrue(send_journal.replay(self.h.ledger))
+        actual=dump(self.h.ledger.tasks)
+        actual.pop('input_asset_receipts');mirrored.pop('input_asset_receipts')
+        self.assertEqual(logical(actual),logical(mirrored))
+        self.advance();self.advance()
+        self.assertFalse(self.box.calls);self.assertFalse(self.box.drafts)
+        records=[e for _,e in send_journal.entries(self.h.ledger)]
+        self.assertEqual(len(records),1)
+        self.assertIsNone(records[0]['task_id']);self.assertIs(records[0]['validated'],False)
+        self.assertTrue(all(row['state']=='awaiting-mailbox' for row in self.h.ledger.tasks.all()))
 
     def test_quarantine_retries_and_lifts_after_review_binding_is_restored(self):
         self.ready();self.advance()
@@ -629,8 +680,7 @@ class SendJournalTests(unittest.TestCase):
     def test_operator_resolution_is_signed_bound_idempotent_and_never_reenables_task(self):
         import hashlib,hmac
         self.ready(2)
-        asset={'name':'send-journal-malformed.json'}
-        self.remote.assets[asset['name']]=b'{"task_id":"journal-0"}'
+        asset=self.mismatched_receipt('journal-0')
         self.advance()
         key,entry=next((k,e) for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-quarantine:'))
         value={'schema_version':1,'key':key,'entry_hash':digest(entry),'task_id':'journal-0',
@@ -661,8 +711,7 @@ class SendJournalTests(unittest.TestCase):
 
     def test_deleted_identified_quarantine_resolves_without_downloading_evidence(self):
         self.ready(2)
-        asset={'name':'send-journal-missing.json'}
-        self.remote.assets[asset['name']]=b'{"task_id":"journal-0"}'
+        asset=self.mismatched_receipt('journal-0')
         self.advance()
         key,entry=next((k,e) for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-quarantine:'))
         del self.remote.assets[asset['name']]

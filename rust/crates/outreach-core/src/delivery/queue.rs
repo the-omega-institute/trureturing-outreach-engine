@@ -77,7 +77,8 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
                 (a["receipt"]["phase"] == "send-call").cmp(&(b["receipt"]["phase"] == "send-call"))
             })
     });
-    for observed in receipts {
+    for mut observed in receipts {
+        observed["validated"] = false.into();
         let asset = observed
             .get("asset")
             .cloned()
@@ -97,6 +98,8 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
                 observed["name"] == crate::send_journal::name(receipt)?,
                 "Send journal asset identity mismatch",
             )?;
+            observed["validated"] = true.into();
+            let receipt = &observed["receipt"];
             let id = &receipt["task_id"];
             let item = if r.rows("items").iter().any(|i| i["id"] == *id) {
                 get(r, id)?
@@ -244,7 +247,11 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
         if result.is_err() {
             r.tables = before;
             let id = &observed["receipt"]["task_id"];
-            let task = r.task(id).unwrap_or(Value::Null);
+            let task = if observed["validated"] == true {
+                r.task(id).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             let plan = crate::send_journal::quarantine(&observed, &task)?;
             r.set_state(s(&plan["key"]), plan["payload"].clone())?;
             if !task.is_null() {

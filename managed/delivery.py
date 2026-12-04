@@ -485,6 +485,40 @@ def sendable_backlog(tasks, config, root):
     return False
 
 
+def _observe_saved_owner(ledger, config, mailbox, row):
+    tasks = ledger.tasks
+    data = dict(row['data'])
+    binding=[data['draft_receipt'],data.get('packet_override') or data.get('result',{}).get('packet'),
+             data.get('draft_revision_requests'),data.get('draft_revision_intent')]
+    # This cache only delays observation; it never authorizes a
+    # mailbox write. A missing/ambiguous draft must still stop all
+    # revision work. Changed draft/packet/revision intent rechecks.
+    revising=bool(data.get('draft_revision_requests') or data.get('draft_revision_intent'))
+    missing=data.get('owner_draft_status') in {'draft-missing-not-sent','sent-ambiguous'}
+    if not recheck.due(tasks,'owner-sent',row['id'],binding) and (not revising or missing):return True
+    try:
+        with unit(ledger,'delivery',row['id'],'owner-sent') as ready, \
+                recheck.attempt(ledger,'owner-sent',row['id'],binding,timeouts=False):
+            if not ready:return True
+            _check_expired_draft_intents(mailbox, row)
+            if data.get('draft_intent_expired') and data.get('last_error'):
+                data.pop('last_error')
+                row=tasks.update(row['id'],row['revision'],row['state'],data)
+            gone=_reconcile_owner_sent(ledger, config, mailbox, row)
+            if gone or not revising:
+                recheck.defer(tasks,'owner-sent',row['id'],binding,OWNER_SENT_RECHECK_SECONDS)
+                ledger.save()
+            if gone:return True
+    except Exception as exc:
+        current=tasks.get(row['id'])
+        tasks.update(row['id'], current['revision'], current['state'],
+                     {**current['data'], 'last_error':(str(exc) or type(exc).__name__)[:300]})
+        _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))
+        ledger.save()
+        return True
+    return False
+
+
 def _reconcile_owner_sent(ledger, config, mailbox, row):
     """Observe an Outlook send without writing to Graph. Return true if gone.
 
@@ -1061,28 +1095,34 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                 data={**row['data'],'last_error':(str(exc) or type(exc).__name__)[:300]}
                 data.pop('delivery_blocker',None)
                 recheck.clear(tasks,'delivery-blocker',row['id'])
-                tasks.update(row['id'],row['revision'],row['state'],data)
+                terminal=(str(exc).startswith('Current conversation has an active table-3 refusal: ')
+                          and _delivery_terminal(exc,row,mailbox,None,queue))
+                if terminal:data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
+                tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
                 _defer_unsaved_owner_draft_failure(tasks,tasks.get(row['id']))
-                _defer_delivery_blocker(tasks,tasks.get(row['id']),exc,current_hash,root)
+                if not terminal:_defer_delivery_blocker(tasks,tasks.get(row['id']),exc,current_hash,root)
                 ledger.save();gated.add(row['id'])
-        original_pending=send_journal_policy.native('pending',attempts=[dict(a) for a in queue.db.execute('SELECT * FROM attempts')],
-            events=[dict(e) for e in queue.db.execute("SELECT item,at,action FROM events WHERE action='send-intent'")]) if journal else []
-        def batch_readback():
+        original_pending=send_journal_policy.native('pending',include_not_sent=True,
+            attempts=[dict(a) for a in queue.db.execute('SELECT * FROM attempts')],
+            events=[dict(e) for e in queue.db.execute("SELECT item,at,action FROM events WHERE action='send-intent'")])
+        def batch_readback(*, blocked=False):
             prepare=getattr(mailbox, 'prepare_sent_readback', None)
-            if journal and callable(prepare):
+            if blocked or (journal and callable(prepare)):
                 # A mailbox adapter can be reused across ticks. No prior scan may
                 # establish absence for this delivery pass, even with no pending keys.
-                try:prepare([])
-                except Exception:pass
-                from .send_journal import native
+                if journal and callable(prepare):
+                    try:prepare([])
+                    except Exception:pass
                 pending=original_pending
-                pending=[a for a in pending if a['item'] not in gated and a['item'] not in quarantined_tasks
+                pending=[a for a in pending if (a['item'] in gated)==blocked and (blocked or a['status']!='not-sent')
+                         and a['item'] not in quarantined_tasks
                          and any(r['id']==a['item'] and not r['data'].get('draft_receipt') for r in tasks.all())]
                 if pending:
                     with unit(ledger,'delivery','sent-readback-batch','sent-readback') as ready:
                         if ready:
                             started=time.monotonic()
-                            try:prepare(pending)
+                            try:
+                                if journal and callable(prepare):prepare(pending)
                             except Exception:
                                 # Batch readback is an optimization. The adapter
                                 # discards failed scans; isolate individual failures.
@@ -1108,6 +1148,18 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                                     tasks.update(row['id'],row['revision'],row['state'],
                                                  {**data,'last_error':(str(exc) or type(exc).__name__)[:300]})
                             ledger.save()
+        def observe_blocked():
+            if not gated:return
+            # These rows may establish an earlier effect, but can never create,
+            # revise, clean up or send mail. Run after all sendable work.
+            batch_readback(blocked=True)
+            for row in tasks.all():
+                if (row['id'] in gated and row['state']=='owner-draft'
+                        and row['data'].get('draft_receipt') and not config['paused']
+                        and config['kinds'].get(row['kind'])
+                        and row['id'] not in quarantined_tasks
+                        and not row['data'].get('send_journal_quarantine')):
+                    _observe_saved_owner(ledger, config, mailbox, row)
         batch_done=False
         rows=[r for r in tasks.all() if r['kind'] in {'firstcontact','reply'}
               and r['state'] in {'awaiting-mailbox','owner-draft'} and not r['data'].get('send_journal_quarantine')
@@ -1116,6 +1168,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
         # letter. Preserve observation progress but defer mailbox writes.
         if policy['block_all']:
             batch_readback()
+            observe_blocked()
             return
         # Send reviewed mail before reconciling saved owner drafts: one
         # owner-sent check took 86 s on 2026-11-08, and 33 of them ahead of 11
@@ -1162,34 +1215,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     continue
             if row['state']=='owner-draft' and data.get('draft_receipt') and not config['paused'] \
                     and config['kinds'].get(row['kind']):
-                binding=[data['draft_receipt'],data.get('packet_override') or data.get('result',{}).get('packet'),
-                         data.get('draft_revision_requests'),data.get('draft_revision_intent')]
-                # This cache only delays observation; it never authorizes a
-                # mailbox write. A missing/ambiguous draft must still stop all
-                # revision work. Changed draft/packet/revision intent rechecks.
-                revising=bool(data.get('draft_revision_requests') or data.get('draft_revision_intent'))
-                missing=data.get('owner_draft_status') in {'draft-missing-not-sent','sent-ambiguous'}
-                if not recheck.due(tasks,'owner-sent',row['id'],binding) and (not revising or missing):continue
-                try:
-                    with unit(ledger,'delivery',row['id'],'owner-sent') as ready, \
-                            recheck.attempt(ledger,'owner-sent',row['id'],binding,timeouts=False):
-                        if not ready:continue
-                        _check_expired_draft_intents(mailbox, row)
-                        if data.get('draft_intent_expired') and data.get('last_error'):
-                            data.pop('last_error')
-                            row=tasks.update(row['id'],row['revision'],row['state'],data)
-                        gone=_reconcile_owner_sent(ledger, config, mailbox, row)
-                        if gone or not revising:
-                            recheck.defer(tasks,'owner-sent',row['id'],binding,OWNER_SENT_RECHECK_SECONDS)
-                            ledger.save()
-                        if gone:continue
-                except Exception as exc:
-                    current=tasks.get(row['id'])
-                    tasks.update(row['id'], current['revision'], current['state'],
-                                 {**current['data'], 'last_error':(str(exc) or type(exc).__name__)[:300]})
-                    _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))
-                    ledger.save()
-                    continue
+                if _observe_saved_owner(ledger, config, mailbox, row):continue
+                row=tasks.get(row['id']);data=dict(row['data'])
             if row['state']=='owner-draft' and (data.get('draft_revision_requests') or
                                                 data.get('draft_revision_intent')):
                 try:
@@ -1413,4 +1440,5 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         _defer_delivery_blocker(tasks, tasks.get(row['id']), exc, workflow(row['kind']), root)
                     ledger.save()
         if not batch_done:batch_readback()
+        observe_blocked()
     finally:queue.close()

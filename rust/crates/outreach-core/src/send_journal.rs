@@ -18,13 +18,23 @@ pub fn capacity(used: u64, needed: u64, reserve: u64) -> bool {
 /// Evidence stays on the Release; the local marker is never ingestion coverage.
 /// Quarantine changes no review revision or original attempt/reservation.
 pub fn quarantine(observed: &Value, task: &Value) -> Result<Value> {
+    let validated = observed["validated"] == true;
+    let task_id = if validated {
+        observed["receipt"]["task_id"].clone()
+    } else {
+        Value::Null
+    };
     let asset = observed
         .get("asset")
         .cloned()
         .unwrap_or_else(|| object([("name", observed["name"].clone())]));
     let identity = outreach_canon::input_identity(&asset)?;
     let reason = "Send journal quarantined; retrying receipt replay";
-    let mut data = task["data"].clone();
+    let mut data = if validated && task["id"] == task_id {
+        task["data"].clone()
+    } else {
+        Value::Null
+    };
     if data.is_object() {
         if !data["send_journal_quarantine"].is_object() {
             data["send_journal_quarantine"] = object([
@@ -49,7 +59,8 @@ pub fn quarantine(observed: &Value, task: &Value) -> Result<Value> {
             "payload",
             object([
                 ("asset", asset),
-                ("task_id", observed["receipt"]["task_id"].clone()),
+                ("task_id", task_id),
+                ("validated", validated.into()),
                 ("reason", string(reason)),
             ]),
         ),
@@ -76,7 +87,9 @@ pub fn barrier(entries: &[Value], incomplete: bool) -> Value {
             continue;
         }
         unresolved |= entry["resolution"] != "retired";
-        match entry["task_id"].as_str().filter(|id| !id.is_empty()) {
+        match entry["task_id"].as_str().filter(|id| {
+            !id.is_empty() && (entry["validated"] == true || entry["resolution"] == "retired")
+        }) {
             Some(id) => {
                 blocked.insert(id.to_owned());
             }
@@ -103,7 +116,7 @@ pub fn settle(input: &Value) -> Result<Value> {
         "Journal resolution needs a reason",
     )?;
     require(
-        !retired || !s(&entry["task_id"]).is_empty(),
+        !retired || (entry["validated"] == true && !s(&entry["task_id"]).is_empty()),
         "Unidentified receipt must load and replay before its quarantine can clear",
     )?;
     let id = if retired {
@@ -116,7 +129,7 @@ pub fn settle(input: &Value) -> Result<Value> {
         "Journal resolution needs an identified task",
     )?;
     require(
-        s(&entry["task_id"]).is_empty() || entry["task_id"] == *id,
+        entry["validated"] != true || s(&entry["task_id"]).is_empty() || entry["task_id"] == *id,
         "Journal resolution task changed",
     )?;
     let mut record = entry.clone();
@@ -166,7 +179,10 @@ pub fn resolution_scope(input: &Value) -> Result<Value> {
     let entry = &input["entry"];
     require(entry.is_object(), "No active journal quarantine")?;
     let mut ids = std::collections::BTreeSet::new();
-    if let Some(id) = entry["task_id"].as_str().filter(|id| !id.is_empty()) {
+    if let Some(id) = entry["task_id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && entry["validated"] == true)
+    {
         ids.insert(id.to_owned());
     } else {
         let tables = &input["tables"];
@@ -568,10 +584,12 @@ pub fn sent_matches(input: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub fn pending(attempts: &[Value], events: &[Value]) -> Result<Vec<Value>> {
+pub fn pending(attempts: &[Value], events: &[Value], include_not_sent: bool) -> Result<Vec<Value>> {
     let mut batch = vec![];
     for attempt in attempts {
-        if !["sending", "unknown", "accepted"].contains(&s(&attempt["status"])) {
+        let pending = ["sending", "unknown", "accepted"].contains(&s(&attempt["status"]))
+            || (include_not_sent && attempt["status"] == "not-sent");
+        if !pending {
             continue;
         }
         let started = events
@@ -638,7 +656,12 @@ pub fn reduce(input: &Value) -> Result<Value> {
         }),
         "prune" => prune(input),
         "prune-coverage" => prune_coverage(input),
-        "pending" => Ok(pending(array(&input["attempts"]), array(&input["events"]))?.into()),
+        "pending" => Ok(pending(
+            array(&input["attempts"]),
+            array(&input["events"]),
+            input["include_not_sent"] == true,
+        )?
+        .into()),
         "force" => Ok((input["used"].as_u64().is_some_and(|n| n < FORCE_LIMIT)).into()),
         "receipt-capacity" => Ok(input["used"]
             .as_u64()
@@ -720,7 +743,10 @@ mod tests {
     fn unresolved_receipts_never_prove_absence_and_scope_send_fences() {
         assert_eq!(barrier(&[], true)["block_all"], true);
         assert_eq!(barrier(&[], true)["allow_not_sent"], false);
-        let identified = object([("task_id", string("synthetic-task"))]);
+        let identified = object([
+            ("task_id", string("synthetic-task")),
+            ("validated", true.into()),
+        ]);
         let policy = barrier(std::slice::from_ref(&identified), false);
         assert_eq!(policy["allow_not_sent"], false);
         assert_eq!(policy["block_all"], false);
@@ -731,6 +757,36 @@ mod tests {
         assert_eq!(barrier(&[], false)["allow_not_sent"], true);
     }
     #[test]
+    fn unvalidated_identity_cannot_narrow_quarantine_or_hold_a_guessed_task() {
+        let (task, receipt) = fixture();
+        for validated in [Value::Null, false.into()] {
+            let observed = object([
+                ("name", string("send-journal-invalid.json")),
+                ("receipt", receipt.clone()),
+                ("validated", validated.clone()),
+            ]);
+            let plan = quarantine(&observed, &task).unwrap();
+            assert!(plan["payload"]["task_id"].is_null());
+            assert_eq!(plan["payload"]["validated"], false);
+            assert!(plan["data"].is_null());
+            let mut legacy = plan["payload"].clone();
+            legacy["task_id"] = task["id"].clone();
+            legacy["validated"] = validated;
+            let policy = barrier(&[legacy.clone()], false);
+            assert_eq!(policy["block_all"], true);
+            assert!(array(&policy["blocked_tasks"]).is_empty());
+            let scope = resolution_scope(&object([
+                ("entry", legacy),
+                (
+                    "tables",
+                    object([("tasks", object([("rows", vec![task.clone()].into())]))]),
+                ),
+            ]))
+            .unwrap();
+            assert_eq!(scope, Value::Array(vec![task["id"].clone()]));
+        }
+    }
+    #[test]
     fn replay_resolution_restores_prior_state_and_operator_retirement_keeps_evidence() {
         let (mut task, receipt) = fixture();
         task["state"] = string("owner-draft");
@@ -738,6 +794,7 @@ mod tests {
         let observed = object([
             ("name", string(name(&receipt).unwrap())),
             ("receipt", receipt),
+            ("validated", true.into()),
         ]);
         let held = quarantine(&observed, &task).unwrap();
         task["state"] = string("held");

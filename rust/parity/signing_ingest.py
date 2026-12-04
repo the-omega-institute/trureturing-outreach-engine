@@ -155,7 +155,7 @@ def fixture(root):
                           'reason':'Synthetic operator corrected reviewer profile',
                           **reset_binding(tasks, reset_row['id'])})
     journal_asset = {'name':'send-journal-synthetic-malformed.json'}
-    journal_entry = {'asset':journal_asset,'task_id':'journal-retire','reason':'Synthetic malformed receipt'}
+    journal_entry = {'asset':journal_asset,'validated':True,'task_id':'journal-retire','reason':'Synthetic malformed receipt'}
     journal_key = 'send-journal-quarantine:' + hashlib.sha256(control.input_identity(journal_asset).encode()).hexdigest()
     add('journal-retire', 'reply', 'held', {'result':research,'hold_kind':'send-journal',
         'send_journal_quarantine':{'asset':journal_asset,'state':'awaiting-mailbox'}})

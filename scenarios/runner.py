@@ -188,9 +188,15 @@ def execute(case, *, capture=False):
         import subprocess
         native_run = subprocess.run
         def allowed_process(args, *a, **kw):
-            if (case.get('operation') in {'memory-tick', 'journal-replay'} and
-                    args == [str(ROOT / 'rust/target/release/outreach-creation-recovery')]):
-                return native_run(args, *a, **kw)
+            if args == [str(ROOT / 'rust/target/release/outreach-creation-recovery')]:
+                if case.get('operation') in {'memory-tick', 'journal-replay'}:
+                    return native_run(args, *a, **kw)
+                # Delivery selects original readback handles through the pure
+                # Rust journal reducer, including on the legacy non-journal path.
+                request = json.loads(kw.get('input', '{}'))
+                if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.send-journal.v1'
+                        and request.get('operation') == 'pending'):
+                    return native_run(args, *a, **kw)
             raise AssertionError('process forbidden')
         stack.enter_context(patch('subprocess.run', side_effect=allowed_process))
         stack.enter_context(patch('subprocess.check_output', side_effect=AssertionError('process forbidden')))

@@ -88,7 +88,7 @@ def replay(ledger):
                                   attempt=dict(attempt) if attempt else None, events=queue.events(item))
                     _apply(queue, plan)
             except (ValueError, subprocess.CalledProcessError):
-                quarantine(ledger, asset, receipt)
+                quarantine(ledger, asset, receipt, validated=True)
             else:
                 # Commit transitions before coverage on the other connection.
                 with ledger.tasks.tx():
@@ -153,12 +153,13 @@ def resolve(ledger, value, secret):
         ledger.tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event, canonical(value)))
 
 
-def quarantine(ledger, asset, receipt):
-    task_id = receipt.get('task_id') if isinstance(receipt, dict) else None
+def quarantine(ledger, asset, receipt, *, validated=False):
+    task_id = receipt.get('task_id') if validated and isinstance(receipt, dict) else None
     if not isinstance(task_id, str):task_id = None
     row = ledger.tasks.db.execute('SELECT id FROM tasks WHERE id=?', (task_id,)).fetchone()
     task = ledger.tasks.get(task_id) if row else None
-    plan = native('quarantine', observed={'name':asset['name'], 'asset':asset, 'receipt':receipt}, task=task)
+    plan = native('quarantine', observed={'name':asset['name'], 'asset':asset, 'receipt':receipt,
+                                        'validated':validated}, task=task)
     with ledger.tasks.tx():
         ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
                                (plan['key'], canonical(plan['payload'])))

@@ -22,19 +22,27 @@ fn timestamp(value: &Value) -> Option<f64> {
 }
 
 pub fn retire_allowed(sandbox: &Value) -> bool {
-    array(&sandbox["lifecycle"]["actions"])
-        .iter()
-        .any(|v| v == "retire")
+    let lifecycle = &sandbox["lifecycle"];
+    let actions = lifecycle["result"]
+        .get("actions")
+        .unwrap_or(&lifecycle["actions"]);
+    array(actions).iter().any(|v| v == "retire")
 }
 
 pub fn observe(entry: &Value, sandbox: &Value, now: f64, bound: u64) -> Result<Value> {
     let mut entry = entry.clone();
     let lifecycle = &sandbox["lifecycle"];
-    let operation = &sandbox["operation"];
-    let pending = (sandbox["status"] == "reviving" || operation["purpose"] == "revive")
+    let operation = lifecycle
+        .get("operation")
+        .or_else(|| sandbox.get("operation"))
+        .unwrap_or(&Value::Null);
+    let reviving = sandbox["status"] == "reviving" || operation["purpose"] == "revive";
+    let pending = reviving
         && lifecycle["result"]["state"] == "recoverable_pending"
         && lifecycle["result"]["continuing"] == true;
-    let interrupted = truth(&lifecycle["interruption"]);
+    // Production keeps historical interruption metadata on healthy Sandboxes.
+    // Its persistence matters only while the current revive is incomplete.
+    let interrupted = reviving && truth(&lifecycle["interruption"]);
     // A drained entry cannot return to admission. Refresh only its action gate
     // while the existing task-failure and ownership reconciliation completes.
     if entry["lifecycle_stall"]["broken"] == true {
@@ -51,19 +59,23 @@ pub fn observe(entry: &Value, sandbox: &Value, now: f64, bound: u64) -> Result<V
         "lifecycle_interruption"
     };
     let previous = &entry["lifecycle_stall"];
-    let same = previous["reason"] == reason && previous["operation_id"] == operation["id"];
-    let started = if pending {
-        timestamp(&operation["started_at"])
-    } else {
-        timestamp(&lifecycle["interruption"]["started_at"])
-            .or_else(|| timestamp(&lifecycle["interruption"]["at"]))
-    };
+    let operation_id = operation
+        .get("id")
+        .unwrap_or(&lifecycle["result"]["operation_id"]);
+    let same = previous["reason"] == reason && previous["operation_id"] == *operation_id;
+    // A phase change does not restart the operation's deadline. Only the
+    // documented interruption timestamp may supply a missing operation time.
+    let started = timestamp(&operation["started_at"]).or_else(|| {
+        interrupted
+            .then(|| timestamp(&lifecycle["interruption"]["detected_at"]))
+            .flatten()
+    });
     let since = started
         .or_else(|| same.then(|| timestamp(&previous["since"])).flatten())
         .unwrap_or(now);
     entry["lifecycle_stall"] = object([
         ("reason", string(reason)),
-        ("operation_id", operation["id"].clone()),
+        ("operation_id", operation_id.clone()),
         ("since", float(since)?),
         ("broken", (now - since >= bound as f64).into()),
         ("retire_allowed", retire_allowed(sandbox).into()),
@@ -240,7 +252,7 @@ mod tests {
     }
     fn reviving() -> Value {
         json(
-            r#"{"status":"reviving","operation":{"id":"op_synthetic","purpose":"revive","started_at":1000},"lifecycle":{"result":{"state":"recoverable_pending","continuing":true},"actions":["retire"]}}"#,
+            r#"{"status":"reviving","lifecycle":{"operation":{"id":"op_synthetic","purpose":"revive","started_at":1000},"result":{"state":"recoverable_pending","continuing":true,"actions":["retire"]}}}"#,
         )
     }
 
@@ -267,7 +279,7 @@ mod tests {
         }
         let mut view = reviving();
         view["status"] = string("paused");
-        view["operation"]["started_at"] = string("1970-01-01T00:16:40Z");
+        view["lifecycle"]["operation"]["started_at"] = string("1970-01-01T00:16:40Z");
         assert_eq!(
             observe(&entry, &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
             true
@@ -275,9 +287,10 @@ mod tests {
     }
 
     #[test]
-    fn interruption_clock_survives_restore_and_recovery_starts_a_new_clock() {
-        let view =
-            json(r#"{"status":"paused","lifecycle":{"interruption":{"reason":"synthetic"}}}"#);
+    fn incomplete_revive_interruption_clock_survives_restore_and_recovery() {
+        let view = json(
+            r#"{"status":"reviving","lifecycle":{"interruption":{"cause":"runtime_unavailable"}}}"#,
+        );
         let first = observe(&object([]), &view, 1000., 7200).unwrap();
         assert_eq!(
             observe(&first, &view, 8199., 7200).unwrap()["lifecycle_stall"]["broken"],
@@ -296,16 +309,109 @@ mod tests {
     }
 
     #[test]
+    fn live_cma_shapes_keep_healthy_capacity_and_bound_both_revive_phases() {
+        let views = json(include_str!(
+            "../../../../managed/tests/fixtures/cma/sandbox-lifecycle.json"
+        ));
+        let now = timestamp(&string("2026-12-04T01:16:29Z")).unwrap();
+        for name in [
+            "healthy_active_plain",
+            "healthy_active_with_old_interruption",
+        ] {
+            let mut entry = object([]);
+            for age in [0., 7199., 7200., 30. * 86400., 365. * 86400.] {
+                entry = observe(&entry, &views[name], now + age, 7200).unwrap();
+                assert!(entry.get("lifecycle_stall").is_none());
+            }
+        }
+        for status in ["active", "paused", "pausing"] {
+            let mut view = views["healthy_active_with_old_interruption"].clone();
+            view["status"] = status.into();
+            assert!(
+                observe(&object([]), &view, now, 7200)
+                    .unwrap()
+                    .get("lifecycle_stall")
+                    .is_none()
+            );
+        }
+        for name in ["stuck_reviving_a", "stuck_reviving_b"] {
+            let view = &views[name];
+            let started = timestamp(&view["lifecycle"]["operation"]["started_at"]).unwrap();
+            let waiting = observe(&object([]), view, started + 7199., 7200).unwrap();
+            assert_eq!(waiting["lifecycle_stall"]["broken"], false);
+            assert_eq!(waiting["lifecycle_stall"]["since"], float(started).unwrap());
+            let broken = observe(&waiting, view, started + 7200., 7200).unwrap();
+            assert_eq!(broken["lifecycle_stall"]["broken"], true);
+            assert_eq!(broken["lifecycle_stall"]["retire_allowed"], true);
+        }
+        let mut view = views["stuck_reviving_a"].clone();
+        let started = timestamp(&view["lifecycle"]["operation"]["started_at"]).unwrap();
+        let waiting = observe(&object([]), &view, started + 7199., 7200).unwrap();
+        view["lifecycle"]["operation"]["phase"] = "checkpoint_verification".into();
+        // Later result and interruption times must not shift the operation bound.
+        view["lifecycle"]["result"]["started_at"] = float(started + 7199.).unwrap();
+        view["lifecycle"]["interruption"]["detected_at"] = float(started + 7199.).unwrap();
+        assert_eq!(
+            observe(&waiting, &view, started + 7200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+    }
+
+    #[test]
+    fn live_fields_take_precedence_and_only_documented_interruption_time_counts() {
+        let mut view = reviving();
+        // A compatibility operation must never override a nested operation.
+        view["operation"] = json(r#"{"purpose":"other","started_at":9000}"#);
+        assert_eq!(
+            observe(&object([]), &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+        let nested = view["lifecycle"]["operation"].clone();
+        remove(&mut view["lifecycle"], "operation");
+        view["operation"] = nested;
+        view["status"] = "paused".into();
+        assert_eq!(
+            observe(&object([]), &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+
+        let mut view = json(
+            r#"{"status":"reviving","lifecycle":{
+            "interruption":{"detected_at":"1970-01-01T00:16:40Z"}}}"#,
+        );
+        assert_eq!(
+            observe(&object([]), &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+        remove(&mut view["lifecycle"]["interruption"], "detected_at");
+        view["lifecycle"]["interruption"]["started_at"] = 1000.into();
+        view["lifecycle"]["interruption"]["at"] = 1000.into();
+        assert_eq!(
+            observe(&object([]), &view, 8200., 7200).unwrap()["lifecycle_stall"]["since"],
+            8200.
+        );
+
+        let mut view = reviving();
+        view["lifecycle"]["actions"] = json(r#"["retire"]"#);
+        view["lifecycle"]["result"]["actions"] = json("[]");
+        assert!(!retire_allowed(&view));
+        remove(&mut view["lifecycle"]["result"], "actions");
+        assert!(retire_allowed(&view));
+        view["lifecycle"]["result"]["actions"] = "retire".into();
+        assert!(!retire_allowed(&view));
+    }
+
+    #[test]
     fn invalid_or_future_time_waits_and_changed_operation_resets_missing_time() {
         let mut view = reviving();
         for time in [Value::Null, string("invalid"), 9000.into()] {
-            view["operation"]["started_at"] = time;
+            view["lifecycle"]["operation"]["started_at"] = time;
             let first = observe(&object([]), &view, 8200., 7200).unwrap();
             assert_eq!(first["lifecycle_stall"]["broken"], false);
         }
-        view["operation"]["started_at"] = Value::Null;
+        view["lifecycle"]["operation"]["started_at"] = Value::Null;
         let first = observe(&object([]), &view, 1000., 7200).unwrap();
-        view["operation"]["id"] = string("op_synthetic_new");
+        view["lifecycle"]["operation"]["id"] = string("op_synthetic_new");
         assert_eq!(
             observe(&first, &view, 9000., 7200).unwrap()["lifecycle_stall"]["broken"],
             false

@@ -1,5 +1,6 @@
 """Pool ordering, asynchronous reservations, lifecycle cleanup and turn retries."""
 import copy
+from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
@@ -141,9 +142,9 @@ class StuckReviveTests(PoolFixture,unittest.TestCase):
 
     def reviving(self, **fields):
         return {'status':'reviving',
-                'operation':{'id':'op_synthetic_revive','purpose':'revive','started_at':1000},
-                'lifecycle':{'actions':['retire'],
-                    'result':{'state':'recoverable_pending','continuing':True}}, **fields}
+                'lifecycle':{
+                    'operation':{'id':'op_synthetic_revive','purpose':'revive','started_at':1000},
+                    'result':{'state':'recoverable_pending','continuing':True,'actions':['retire']}}, **fields}
 
     def deletes(self):
         return [path for path,method,_ in self.cma.calls if method=='DELETE']
@@ -205,21 +206,24 @@ class StuckReviveTests(PoolFixture,unittest.TestCase):
         self.assertEqual([e['sandbox_id'] for e in self.state()],[healthy['sandbox_id']])
         self.assertEqual(next(iter(self.cma.creates.values()))['workspace_id'],healthy['workspace_id'])
 
-    def test_nested_interruption_persisting_past_bound_retires(self):
+    def test_nested_interruption_on_paused_sandbox_stays_healthy(self):
         self.cma.statuses[self.entry['sandbox_id']]={
-            'status':'paused','lifecycle':{'actions':['retire'],'interruption':{'reason':'Synthetic runtime unavailable'}}}
+            'status':'paused','lifecycle':{'result':{'actions':['retire']},
+                'interruption':{'cause':'runtime_unavailable','detected_at':'1970-01-01T00:00:00Z'}}}
         pool=SandboxPool(self.ledger,self.cfg['sandbox_pool']);pool.health(self.cma)
-        self.now+=7199;pool.health(self.cma);self.assertFalse(self.deletes())
-        self.now+=1;pool.health(self.cma)
-        self.assertEqual(self.deletes(),['/api/v1/sandboxes/'+self.entry['sandbox_id']])
+        self.now+=7200;pool.health(self.cma)
+        self.now+=30*86400;pool.health(self.cma)
+        self.assertFalse(self.deletes());self.assertFalse(pool.failed)
+        self.assertEqual(pool.entries[0]['state'],'paused')
+        self.assertNotIn('lifecycle_stall',pool.entries[0])
 
     def test_missing_retire_action_drains_without_deleting_and_rechecks(self):
-        self.cma.statuses[self.entry['sandbox_id']]['lifecycle']['actions']=[]
+        self.cma.statuses[self.entry['sandbox_id']]['lifecycle']['result']['actions']=[]
         self.queue('replacement');self.now+=7200;self.tick()
         self.assertFalse(self.deletes())
         self.assertEqual(self.state('sandbox_pool_cleanup')[0]['stalled'],'revive')
         self.assertEqual(self.ledger.tasks.get('replacement')['state'],'running')
-        self.cma.statuses[self.entry['sandbox_id']]['lifecycle']['actions']=['retire']
+        self.cma.statuses[self.entry['sandbox_id']]['lifecycle']['result']['actions']=['retire']
         self.tick()
         self.assertEqual(self.deletes(),['/api/v1/sandboxes/'+self.entry['sandbox_id']])
 
@@ -247,12 +251,79 @@ class StuckReviveTests(PoolFixture,unittest.TestCase):
     def test_configured_bound_and_purpose_with_iso_operation_time(self):
         self.cfg['sandbox_pool']['revive_stall_seconds']=30
         view=self.reviving(status='paused')
-        view['operation']['started_at']='1970-01-01T00:16:40Z'
+        view['lifecycle']['operation']['started_at']='1970-01-01T00:16:40Z'
         self.cma.statuses[self.entry['sandbox_id']]=view
         pool=SandboxPool(self.ledger,self.cfg['sandbox_pool'])
         self.now+=29;pool.health(self.cma);self.assertFalse(self.deletes())
         self.now+=1;pool.health(self.cma)
         self.assertEqual(self.deletes(),['/api/v1/sandboxes/'+self.entry['sandbox_id']])
+
+
+class LiveCmaLifecycleTests(PoolFixture,unittest.TestCase):
+    """Exact synthetic CMA GET shapes, replayed by both scenario engines."""
+    def setUp(self):
+        super().setUp()
+        self.views=json.loads((Path(__file__).parent/'fixtures/cma/sandbox-lifecycle.json').read_text())
+        self.cfg['sandbox_pool'].update(max_sandboxes=1,groups=[
+            {'name':'notes','max_sandboxes':1,'kinds':['research']}])
+        self.entry=self.seed_pool()[0]
+
+    def healthy_at_any_age(self,name):
+        self.cma.statuses[self.entry['sandbox_id']]=self.views[name]
+        pool=SandboxPool(self.ledger,self.cfg['sandbox_pool'])
+        for age in (0,7199,7200,30*86400,365*86400):
+            self.now=datetime.fromisoformat('2026-12-04T01:16:29Z').timestamp()+age
+            pool.health(self.cma)
+            self.assertEqual(pool.entries[0]['state'],'active')
+            self.assertIn(self.entry['sandbox_id'],pool.available)
+            self.assertNotIn('lifecycle_stall',pool.entries[0])
+            self.assertFalse(pool.failed)
+            self.assertFalse(self.state('sandbox_pool_replacements'))
+            self.assertFalse(any(method=='DELETE' for _,method,_ in self.cma.calls))
+
+    def test_healthy_active_plain_at_any_age(self):
+        self.healthy_at_any_age('healthy_active_plain')
+
+    def test_healthy_active_with_old_interruption_at_any_age(self):
+        self.healthy_at_any_age('healthy_active_with_old_interruption')
+
+    def stuck(self,name,age):
+        view=self.views[name]
+        self.cma.statuses[self.entry['sandbox_id']]=view
+        started=datetime.fromisoformat(view['lifecycle']['operation']['started_at']).timestamp()
+        self.queue('waiting')
+        self.now=started+age;self.tick()
+        deletes=[path for path,method,_ in self.cma.calls if method=='DELETE']
+        if age<7200:
+            self.assertEqual(self.ledger.tasks.get('waiting')['state'],'queued')
+            self.assertEqual(self.state()[0]['state'],'reviving')
+            self.assertEqual(self.state()[0]['lifecycle_stall']['since'],started)
+            self.assertFalse(self.state()[0]['lifecycle_stall']['broken'])
+            self.assertFalse(deletes);self.assertFalse(self.cma.creates)
+            self.assertFalse(self.state('sandbox_pool_cleanup'))
+            self.assertFalse(self.state('sandbox_pool_replacements'))
+        else:
+            self.assertEqual(deletes,['/api/v1/sandboxes/'+self.entry['sandbox_id']])
+            drained=self.state('sandbox_pool_cleanup')[0]
+            self.assertEqual(drained['stalled'],'revive')
+            self.assertEqual(drained['lifecycle_stall']['since'],started)
+            self.assertTrue(drained['cleanup']['require_retire_action'])
+            self.assertEqual(self.state()[0]['group'],'notes')
+            self.assertNotEqual(self.state()[0]['sandbox_id'],self.entry['sandbox_id'])
+            self.assertNotIn('workspace_id',next(iter(self.cma.creates.values())))
+            self.assertEqual(self.ledger.tasks.get('waiting')['state'],'running')
+
+    def test_stuck_reviving_a_within_bound_waits(self):
+        self.stuck('stuck_reviving_a',7199)
+
+    def test_stuck_reviving_b_within_bound_waits(self):
+        self.stuck('stuck_reviving_b',7199)
+
+    def test_stuck_reviving_a_past_bound_drains_retires_and_replaces(self):
+        self.stuck('stuck_reviving_a',7201)
+
+    def test_stuck_reviving_b_past_bound_drains_retires_and_replaces(self):
+        self.stuck('stuck_reviving_b',7201)
 
 
 class AdmissionRetirementTests(PoolFixture,unittest.TestCase):
@@ -580,12 +651,12 @@ class PoolTests(PoolFixture,unittest.TestCase):
         self.now+=1;self.tick()
         self.assertEqual(len(calls),2)
 
-    def test_retired_and_interrupted_entries_drop_without_deletion(self):
+    def test_retired_entry_drops_but_active_interrupted_entry_stays_healthy(self):
         entries=self.seed_pool(3);self.cfg['paused']=True
         self.cma.statuses[entries[0]['sandbox_id']]={'status':'retired'}
         self.cma.statuses[entries[1]['sandbox_id']]={'status':'active','lifecycle_interruption':{'reason':'runtime lost'}}
         self.tick()
-        self.assertEqual(self.state(),[{**entries[2],'agents_placed':0}])
+        self.assertEqual(self.state(),[{**entry,'agents_placed':0} for entry in entries[1:]])
         self.assertEqual(len(self.cma.calls),3)
 
     def test_health_read_failure_preserves_entry_and_waits(self):

@@ -1443,11 +1443,6 @@
     "pool-test_sandbox_pool-PoolTests-test_retained_failed_sandbox_is_rechecked_with_backoff-8",
     "pool-test_sandbox_pool-PoolTests-test_retained_failed_sandbox_is_rechecked_with_backoff-9"
   ],
-  "test_sandbox_pool.PoolTests.test_retired_and_interrupted_entries_drop_without_deletion": [
-    "pool-test_sandbox_pool-PoolTests-test_retired_and_interrupted_entries_drop_without_deletion-1",
-    "pool-test_sandbox_pool-PoolTests-test_retired_and_interrupted_entries_drop_without_deletion-2",
-    "pool-test_sandbox_pool-PoolTests-test_retired_and_interrupted_entries_drop_without_deletion-3"
-  ],
   "test_sandbox_pool.PoolTests.test_retiring_failed_entry_reconciles_agents_and_clears_stale_error": [
     "pool-test_sandbox_pool-PoolTests-test_retiring_failed_entry_reconciles_agents_and_clears_stale_error-1",
     "pool-test_sandbox_pool-PoolTests-test_retiring_failed_entry_reconciles_agents_and_clears_stale_error-2"
@@ -4112,12 +4107,6 @@
     "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-4",
     "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-5"
   ],
-  "test_sandbox_pool.StuckReviveTests.test_nested_interruption_persisting_past_bound_retires": [
-    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-1",
-    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-2",
-    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-3",
-    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-4"
-  ],
   "test_sandbox_pool.StuckReviveTests.test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore": [
     "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-1",
     "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-2",
@@ -4170,5 +4159,60 @@
   "test_sandbox_pool.StuckReviveTests.test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox": [
     "pool-test_sandbox_pool-StuckReviveTests-test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox-1",
     "pool-test_sandbox_pool-StuckReviveTests-test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox-2"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_healthy_active_plain_at_any_age": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-4",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-5",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_plain_at_any_age-6"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_healthy_active_with_old_interruption_at_any_age": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-4",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-5",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_healthy_active_with_old_interruption_at_any_age-6"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_stuck_reviving_a_past_bound_drains_retires_and_replaces": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-4",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-5",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_past_bound_drains_retires_and_replaces-6"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_stuck_reviving_a_within_bound_waits": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_within_bound_waits-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_within_bound_waits-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_within_bound_waits-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_a_within_bound_waits-4"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_stuck_reviving_b_past_bound_drains_retires_and_replaces": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-4",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-5",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_past_bound_drains_retires_and_replaces-6"
+  ],
+  "test_sandbox_pool.LiveCmaLifecycleTests.test_stuck_reviving_b_within_bound_waits": [
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_within_bound_waits-1",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_within_bound_waits-2",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_within_bound_waits-3",
+    "pool-test_sandbox_pool-LiveCmaLifecycleTests-test_stuck_reviving_b_within_bound_waits-4"
+  ],
+  "test_sandbox_pool.PoolTests.test_retired_entry_drops_but_active_interrupted_entry_stays_healthy": [
+    "pool-test_sandbox_pool-PoolTests-test_retired_entry_drops_but_active_interrupted_entry_stays_healthy-1",
+    "pool-test_sandbox_pool-PoolTests-test_retired_entry_drops_but_active_interrupted_entry_stays_healthy-2",
+    "pool-test_sandbox_pool-PoolTests-test_retired_entry_drops_but_active_interrupted_entry_stays_healthy-3"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_nested_interruption_on_paused_sandbox_stays_healthy": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_on_paused_sandbox_stays_healthy-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_on_paused_sandbox_stays_healthy-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_on_paused_sandbox_stays_healthy-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_on_paused_sandbox_stays_healthy-4"
   ]
 }

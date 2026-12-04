@@ -1013,10 +1013,7 @@ impl SandboxPool {
                             group: Value::Null,
                         },
                     )?;
-                } else if ["retired", "retiring", "failed"].contains(&s(&status))
-                    || (truth(&sandbox["lifecycle_interruption"])
-                        && !["paused", "pausing", "reviving"].contains(&s(&status)))
-                {
+                } else if ["retired", "retiring", "failed"].contains(&s(&status)) {
                     if status == "failed" {
                         self.failed_entry(
                             r,

@@ -702,7 +702,7 @@ fn stalled_retirement_requires_fresh_action_before_inventory_or_deletion() {
     let previous = json(r#"{"require_retire_action":true}"#);
     let now = 100.into();
     let c = client(Fake::values(&[
-        r#"{"status":"reviving","lifecycle":{"actions":[]}}"#,
+        r#"{"status":"reviving","lifecycle":{"result":{"actions":[]},"actions":["retire"]}}"#,
     ]));
     let retained = c
         .cleanup_sandbox(sweep(&previous, &empty, &empty, &now))
@@ -714,7 +714,7 @@ fn stalled_retirement_requires_fresh_action_before_inventory_or_deletion() {
     );
     assert_eq!(c.transport.calls.lock().unwrap().len(), 1);
     let c = client(Fake::values(&[
-        r#"{"status":"reviving","lifecycle":{"actions":["retire"]}}"#,
+        r#"{"status":"reviving","lifecycle":{"result":{"actions":["observe","retire"]}}}"#,
         r#"{"items":[{"id":"agt_synthetic_foreign","status":"ready"}]}"#,
     ]));
     let retained = c

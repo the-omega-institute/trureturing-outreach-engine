@@ -699,18 +699,27 @@ The former `rotate_after_agents` and `quota_blocked_max_agents_placed` keys are
 unused; they remain optional and are still validated as positive integers.
 
 `sandbox_pool.revive_stall_seconds` is a positive integer (default 7200).
-A Sandbox reporting `reviving`, or an operation whose purpose is `revive`,
+A Sandbox reporting `reviving`, or `lifecycle.operation.purpose: revive`,
 with `lifecycle.result.state: recoverable_pending` and `continuing: true`
-is broken once `operation.started_at` reaches this age. Numeric Unix seconds
-and ISO timestamps are accepted. A nested `lifecycle.interruption` persisting
-for the same bound is also broken; absent a provider timestamp, the first
-observation starts its clock. Recovery before the bound clears the observation.
+is broken once `lifecycle.operation.started_at` reaches this age, including
+after a phase change such as `runtime_provisioning` to `checkpoint_verification`.
+Only when `lifecycle.operation` is absent is a supplied top-level `operation`
+used for compatibility. Numeric Unix seconds and ISO timestamps are accepted.
+A nested `lifecycle.interruption` persisting for the same bound also marks an
+incomplete revive as broken, using the operation start time or, if absent,
+`lifecycle.interruption.detected_at`. No other interruption timestamp fields
+are inferred. Absent a provider timestamp, the first observation starts the
+clock. Interruption metadata alone never marks a Sandbox as broken: active,
+paused and pausing Sandboxes without a revive operation remain healthy even
+with old interruption records. Recovery before the bound clears the observation.
 Missing or future timestamps never establish an already-expired deadline.
 
 Health drains broken entries into the existing failed-Sandbox cleanup path,
 preserving group identity. Such an entry does not count as a group's healthy
-Sandbox. Retirement requires `retire` in CMA's current `lifecycle.actions`;
-live task references, foreign Agents and additional workspaces retain their
+Sandbox. Retirement requires `retire` in CMA's current
+`lifecycle.result.actions` (falling back to `lifecycle.actions` only when the
+result action list is absent). Live task references, foreign Agents and
+additional workspaces retain their
 existing reconciliation protections. Tasks on the drained Sandbox use ordinary
 Sandbox-failure recovery. The next eligible task creates replacement capacity
 through the normal create path in its own group.

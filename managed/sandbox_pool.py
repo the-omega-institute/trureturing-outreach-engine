@@ -556,8 +556,7 @@ class SandboxPool:
                     self.write('sandbox_pool_replacements',replacements)
                     entry=self.failed_entry(sandbox_id,entry.get('workspace_id'),
                                             stalled=entry['lifecycle_stall']['reason'])
-                elif (status in {'retired','retiring','failed'} or
-                        (sandbox.get('lifecycle_interruption') and status not in {'paused','pausing','reviving'})):
+                elif status in {'retired','retiring','failed'}:
                     if status=='failed':entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
                     else:self.drop(sandbox_id)
                     self.write('sandbox_pool_cleanup',self.failed)

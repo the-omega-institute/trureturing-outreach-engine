@@ -150,6 +150,39 @@ class SendJournalTests(unittest.TestCase):
         from managed.control import workflow
         q=Queue(self.h.ledger.tasks.path,{k:workflow(k) for k in ('firstcontact','reply')})
         self.addCleanup(q.close);return q
+
+    def test_fourth_attempt_after_clean_aborts_has_replayable_receipts(self):
+        self.ready()
+        row = self.h.ledger.tasks.get('journal-0')
+        self.h.submission_history(row)
+        from managed.scenario_contract import dump, logical
+        self.advance()
+        self.assertEqual(len(self.box.calls), 1)
+        receipts = [json.loads(raw) for name, raw in self.remote.assets.items()
+                    if name.startswith('send-journal-')]
+        self.assertEqual({r['phase'] for r in receipts}, {'intent', 'send-call'})
+        self.assertTrue(all(r['calls'] == 4 for r in receipts))
+        observed = [{'name': a['name'], 'receipt': json.loads(self.remote.assets[a['name']])}
+                    for a in self.remote.send_journal_assets()]
+        from managed.tasks import Tasks
+        with tempfile.TemporaryDirectory() as folder:
+            base = Tasks(self.remote.download(self.remote.body['snapshot']['name'], folder))
+            try:before = dump(base)
+            finally:base.close()
+        mirrored = send_journal.native('fold', tables=before, receipts=observed)
+        # The durable base predates the fourth intent; both reducers must add
+        # that intent when restoring, retaining the three older clean aborts.
+        self.restore()
+        actual = dump(self.h.ledger.tasks)
+        actual.pop('input_asset_receipts'); mirrored.pop('input_asset_receipts')
+        self.assertEqual(logical(actual), logical(mirrored))
+        q = self.queue()
+        self.assertEqual(q.submission_budget('journal-0', time.time())['charged'], 1)
+        self.assertEqual(q.get('journal-0')['state'], 'send-unknown')
+        self.box.calls.clear()  # No matching Sent copy: the receipt still fences retry.
+        self.advance();self.advance()
+        self.assertFalse(self.box.calls)
+
     def test_two_and_three_sends_share_one_full_checkpoint(self):
         for count in (2,3):
             with self.subTest(count=count):

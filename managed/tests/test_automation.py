@@ -774,6 +774,120 @@ class AutomationTests(unittest.TestCase):
         delivery.advance(self.ledger, self.cfg, self.root, box)
         self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls), 1)
 
+    def submission_history(self, row, *, age=90000, created_draft=False):
+        """A pre-#83 ledger: three intents with their original cleanup proofs."""
+        from managed.queue import delivery_tokens
+        q = self.mail_queue()
+        try:
+            item = row['id']; packet = row['data']['result']['packet']
+            q.add(item, packet); binding = q.binding(item)
+            q.research_checked(binding, 'fixture:research'); q.enqueue(binding)
+            q.verdict({'schema_version': 1, **binding, 'reviewer': q.reviewer,
+                       'verdict': 'PASS', 'reason': 'Synthetic review', 'evidence_ref': 'fixture:review'})
+            key = digest([item, 1, digest(packet)])
+            with q._tx():
+                q.db.execute("INSERT INTO attempts VALUES(?,?,?,'not-sent',3,1,'{}','','')",
+                             (item, key, 'microsoft-graph'))
+                for token in delivery_tokens(packet):
+                    q.db.execute('INSERT INTO reservations VALUES(?,?)', (token, item))
+                q.db.execute("UPDATE items SET state='not-sent',reason='Submission budget exhausted' WHERE id=?", (item,))
+                for call in range(1, 4):
+                    at = time.time() - age + call
+                    for action, data in [
+                        ('send-intent', {'key': key, 'tracks_send_call': True}),
+                        ('send-aborted', {'key': key, 'draft_id': 'synthetic-draft' if created_draft else None,
+                                          'evidence': 'Insufficient send validity margin; repeat fresh checks'}),
+                        ('not-sent', {'status': 'not-sent', 'evidence': 'Synthetic pre-send abort'}),
+                        ('draft-cleaned', {'calls': call, 'evidence': 'Own unsent attempt draft removed or confirmed absent'}),
+                    ]:
+                        q.db.execute('INSERT INTO events(at,item,action,data) VALUES(?,?,?,?)',
+                                     (at, item, action, canonical(data)))
+            return key
+        finally:q.close()
+
+    def test_submission_budget_three_clean_aborts_send_in_later_tick(self):
+        row, graph, box = self.reviewed_delivery_graph('clean-budget')
+        self.submission_history(row)
+        self.assertTrue(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        q = self.mail_queue()
+        try:
+            self.assertEqual(q.get(row['id'])['state'], 'sent')
+            self.assertEqual(q.db.execute('SELECT calls FROM attempts').fetchone()[0], 4)
+            budget = q.submission_budget(row['id'], time.time())
+            self.assertEqual((budget['charged'], budget['clean_aborts']), (1, 3))
+        finally:q.close()
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertEqual(sum(c[0].endswith('/send') for c in graph.calls), 1)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'verified')
+
+    def test_submission_budget_clean_abort_backoff_precedes_mailbox_reads(self):
+        row, graph, box = self.reviewed_delivery_graph('clean-backoff')
+        key = self.submission_history(row, age=60)
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertTrue(all(c[1] == 'GET' for c in graph.calls))
+        self.assertIn('Clean pre-send abort backoff', self.ledger.tasks.get(row['id'])['data']['last_error'])
+        q = self.mail_queue()
+        try:
+            events = [e for e in q.events(row['id']) if e['action'] == 'clean-abort-backoff']
+            self.assertEqual(len(events), 1)
+            self.assertGreater(json.loads(events[0]['data'])['retry_at'], time.time())
+            self.assertEqual(q.db.execute('SELECT calls FROM attempts').fetchone()[0], 3)
+        finally:q.close()
+        # As with the other #83 gates, the final read-only original-attempt
+        # observation may still verify an earlier matching Sent message.
+        packet = row['data']['result']['packet']
+        with patch.object(box, 'lookup', return_value=Readback(
+                key, digest(packet), 'synthetic-prior-sent', 'fixture:sent')):
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'verified')
+
+    def test_submission_budget_created_then_cleaned_drafts_exhaust_budget(self):
+        row, graph, box = self.reviewed_delivery_graph('draft-budget')
+        self.submission_history(row, created_draft=True)
+        self.assertFalse(delivery.sendable_backlog(self.ledger.tasks, self.cfg, self.root))
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertTrue(all(c[1] == 'GET' for c in graph.calls))
+        q = self.mail_queue()
+        try:
+            budget = q.submission_budget(row['id'], time.time())
+            self.assertEqual((budget['charged'], budget['clean_aborts']), (3, 0))
+        finally:q.close()
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['last_error'], 'Submission budget exhausted')
+
+    def test_submission_budget_send_call_evidence_never_retries(self):
+        row, graph, box = self.reviewed_delivery_graph('call-budget')
+        key = self.submission_history(row)
+        q = self.mail_queue()
+        try:
+            # Replayed durable send-call evidence overrides even a saved cleanup.
+            q._event(row['id'], 'send-call', {'key': key, 'journal': True})
+            q.db.execute("UPDATE items SET state='send-unknown' WHERE id=?", (row['id'],))
+            q.db.execute("UPDATE attempts SET status='unknown' WHERE item=?", (row['id'],))
+            self.assertEqual(q.submission_budget(row['id'], time.time())['charged'], 1)
+        finally:q.close()
+        for _ in range(2):delivery.advance(self.ledger, self.cfg, self.root, box)
+        self.assertFalse(any(c[0].endswith('/send') or c[1] != 'GET' for c in graph.calls))
+
+    def test_submission_budget_pending_cleanup_can_finish_before_refusal(self):
+        row, graph, box = self.reviewed_delivery_graph('pending-cleanup-budget')
+        self.submission_history(row, created_draft=True)
+        q = self.mail_queue()
+        try:
+            q.db.execute("DELETE FROM events WHERE item=? AND action='draft-cleaned' AND json_extract(data,'$.calls')=3",
+                         (row['id'],))
+        finally:q.close()
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        q = self.mail_queue()
+        try:
+            self.assertTrue(q._cleaned(row['id'], 3))
+            self.assertEqual(q.submission_budget(row['id'], time.time())['charged'], 3)
+        finally:q.close()
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['last_error'], 'Submission budget exhausted')
+        self.assertFalse(any(c[0].endswith('/send') for c in graph.calls))
+
     def test_stuck_rows_do_not_keep_backlog_reserve_open(self):
         from managed import recheck
         row, graph, box = self.reviewed_delivery_graph('reserve-blocker')

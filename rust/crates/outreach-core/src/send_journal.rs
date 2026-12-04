@@ -410,7 +410,6 @@ pub fn validate(r: &Value) -> Result<()> {
             && ["task_revision", "packet_version", "calls"]
                 .iter()
                 .all(|k| r[k].as_u64().is_some_and(|v| v > 0))
-            && r["calls"].as_u64().is_some_and(|v| v <= 3)
             && r["at"].as_f64().is_some_and(|n| n.is_finite() && n > 0.)
             && r["reservations"].is_array()
             && array(&r["reservations"]).iter().all(hash)
@@ -507,6 +506,9 @@ pub fn replay(input: &Value) -> Result<Value> {
         .iter()
         .any(|e| e["action"] == "send-call");
     let call = receipt["phase"] == "send-call";
+    let advance = (attempt.is_null() || attempt["calls"].as_u64() < receipt["calls"].as_u64())
+        && !crossed
+        && !["verified", "sent"].contains(&s(&item["state"]));
     let exists = array(&input["events"])
         .iter()
         .any(|e| e["action"] == if call { "send-call" } else { "send-intent" });
@@ -528,20 +530,15 @@ pub fn replay(input: &Value) -> Result<Value> {
         ("review", envelope),
         (
             "intent",
-            (!array(&input["events"])
-                .iter()
-                .any(|e| e["action"] == "send-intent"))
+            (advance
+                || !array(&input["events"])
+                    .iter()
+                    .any(|e| e["action"] == "send-intent"))
             .into(),
         ),
         ("create", item.is_null().into()),
         ("attempt", attempt.is_null().into()),
-        (
-            "advance",
-            ((attempt.is_null() || attempt["calls"].as_u64() < receipt["calls"].as_u64())
-                && !crossed
-                && !["verified", "sent"].contains(&s(&item["state"])))
-            .into(),
-        ),
+        ("advance", advance.into()),
         ("event", (!exists).into()),
         (
             "uncertain",
@@ -610,6 +607,7 @@ pub fn pending(attempts: &[Value], events: &[Value], include_not_sent: bool) -> 
 
 pub fn reduce(input: &Value) -> Result<Value> {
     match s(&input["operation"]) {
+        "submission-budget" => crate::submission_budget::request(input),
         "fold" => {
             crate::delivery::restore_journal(input["tables"].clone(), array(&input["receipts"]))
                 .map_err(|_| outreach_canon::Error::new("Send journal replay refused"))

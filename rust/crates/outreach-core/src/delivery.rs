@@ -603,11 +603,12 @@ pub fn sendable_backlog(r: &Replay<'_>) -> StageResult<bool> {
             || !["reply", "firstcontact"].contains(&s(&row["kind"]))
             || !truth(&config["kinds"][s(&row["kind"])])
             || r.rows("attempts").iter().any(|a| {
-                a["item"] == row["id"]
-                    && (!["not-sent", "rejected"].contains(&s(&a["status"]))
-                        || a["calls"].as_i64().unwrap_or(0) >= 3)
+                a["item"] == row["id"] && !["not-sent", "rejected"].contains(&s(&a["status"]))
             })
         {
+            continue;
+        }
+        if !s(&queue::budget(r, &row["id"], r.now)?["reason"]).is_empty() {
             continue;
         }
         if r.rows("attempts").iter().any(|a| {
@@ -1132,6 +1133,17 @@ fn advance_inner(
                 expired(box_, &row)?;
             }
             let existing = !queue::attempt(r, id).is_null();
+            let original_attempt = queue::attempt(r, id);
+            if existing
+                && row["state"] == "awaiting-mailbox"
+                && (original_attempt["status"] == "rejected"
+                    || original_attempt["status"] == "not-sent"
+                        && queue::cleaned(r, id, &original_attempt["calls"]))
+                && let Err(e) = queue::check_budget(r, id, r.now)
+            {
+                gated.insert(s(id).to_owned());
+                return Err(e);
+            }
             if existing && !truth(&data["draft_receipt"]) {
                 let mut current = queue::get(r, id)?;
                 let started = queue::events(r, id)
@@ -1275,6 +1287,12 @@ fn advance_inner(
                     "Automatic attempt cannot become an owner draft",
                 )?;
                 queue::cleanup(r, box_, ports, id, options.queue_now)?;
+                if route == "awaiting-mailbox"
+                    && let Err(e) = queue::check_budget(r, id, r.now)
+                {
+                    gated.insert(s(id).to_owned());
+                    return Err(e);
+                }
             }
             if route == "owner-draft" {
                 if !ports.allow("delivery", s(id)) {

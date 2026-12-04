@@ -709,6 +709,29 @@ pub(crate) struct Dispatch<'a> {
     pub revision: i64,
     pub now: f64,
 }
+pub(crate) fn budget(r: &Replay<'_>, id: &Value, now: f64) -> StageResult<Value> {
+    Ok(crate::submission_budget::usage(
+        &attempt(r, id),
+        &events(r, id).cloned().collect::<Vec<_>>(),
+        now,
+    )?)
+}
+pub(crate) fn check_budget(r: &mut Replay<'_>, id: &Value, now: f64) -> StageResult<()> {
+    if attempt(r, id)["calls"].as_u64().unwrap_or(0) < crate::submission_budget::MAX_SUBMISSIONS {
+        return Ok(());
+    }
+    let budget = budget(r, id, now)?;
+    if !s(&budget["reason"]).is_empty()
+        && !budget["retry_at"].is_null()
+        && budget["charged"].as_u64().unwrap_or(0) < crate::submission_budget::MAX_SUBMISSIONS
+        && !events(r, id).any(|e| {
+            e["action"] == "clean-abort-backoff" && e["data"]["retry_at"] == budget["retry_at"]
+        })
+    {
+        event(r, now, id, "clean-abort-backoff", budget.clone())?;
+    }
+    check(s(&budget["reason"]).is_empty(), s(&budget["reason"]))
+}
 fn journal_send_check(r: &Replay<'_>, row: &Value) -> StageResult<()> {
     let id = &row["id"];
     let barrier = crate::send_journal::barrier(&journal_entries(r), false);
@@ -739,6 +762,10 @@ pub(crate) fn dispatch(
     journal_send_check(r, row)?;
     if !admitted && !ports.journal_admit(&r.tables, true)? {
         return get(r, id);
+    }
+    if attempt(r, id)["calls"].as_u64().unwrap_or(0) >= crate::submission_budget::MAX_SUBMISSIONS {
+        let at = r.queue_clock_values.pop_front().unwrap_or(now);
+        check_budget(r, id, at)?;
     }
     let current = bound(r, id, workflow)?;
     let packet = current["packet"].clone();
@@ -807,7 +834,7 @@ pub(crate) fn dispatch(
         "Journal delivery requires a tracked transport",
     )?;
     check(
-        !ports.send_journal_enabled() || !crossed(r, id),
+        !crossed(r, id),
         "An attempt that reached send cannot be repeated",
     )?;
     if !old.is_null() {
@@ -823,10 +850,6 @@ pub(crate) fn dispatch(
                 "Remove the proven unsent attempt draft before retry",
             )?;
         }
-        check(
-            old["calls"].as_i64().unwrap_or(0) < 3,
-            "Submission budget exhausted",
-        )?;
         let mut a = old.clone();
         a["status"] = string("sending");
         a["calls"] = (old["calls"].as_i64().unwrap_or(0) + 1).into();
@@ -1074,7 +1097,7 @@ pub(crate) fn reconcile(
     event(r, now, id, "verified", read)?;
     get(r, id)
 }
-fn cleaned(r: &Replay<'_>, id: &Value, calls: &Value) -> bool {
+pub(crate) fn cleaned(r: &Replay<'_>, id: &Value, calls: &Value) -> bool {
     events(r, id).any(|e| e["action"] == "draft-cleaned" && e["data"]["calls"] == *calls)
 }
 pub(crate) fn cleanup(

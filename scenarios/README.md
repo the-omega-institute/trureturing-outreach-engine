@@ -10,6 +10,11 @@ excluded from preflight, allowing a cheap reviewed row to send. Its original
 attempt can still gain verified evidence from the final read-only Sent scan.
 Saved owner drafts likewise retain owner-sent observations while their workflow
 is blocked. Table-3 refusal holds remain terminal even after the refusal clears.
+Nine submission-budget cases cover recovery from three historical clean aborts,
+a fourth send and its later verification, counted drafts after cleanup, permanent
+send-call barriers, rolling clean-abort backoff, positive Sent evidence while
+backed off, and completing pending cleanup before budget refusal. Refresh only
+these with `python3.12 scenarios/extract_pool_delivery.py --test submission_budget`.
 An expired
 preflight gets at most one refresh within the remaining tick budget; an exhausted
 tick or still-expired refresh creates no attempt. A newly saved owner draft vetoes automatic
@@ -76,7 +81,7 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,090 scenarios**, including 245 pure mail presentation cases in
+There are **3,099 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

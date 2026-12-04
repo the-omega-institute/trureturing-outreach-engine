@@ -375,6 +375,23 @@ class Queue:
         self._admitted_dispatch = item
         return True
 
+    def submission_budget(self, item, at):
+        from .send_journal import native
+        attempt = self.db.execute('SELECT * FROM attempts WHERE item=?', (item,)).fetchone()
+        return native('submission-budget', attempt=dict(attempt) if attempt else None,
+                      events=self.events(item), at=at)
+
+    def check_submission_budget(self, item, at=None):
+        attempt = self.db.execute('SELECT calls FROM attempts WHERE item=?', (item,)).fetchone()
+        if not attempt or attempt['calls'] < self.MAX_SUBMISSIONS:return
+        budget = self.submission_budget(item, self.clock() if at is None else at)
+        if budget['reason'] and budget['retry_at'] is not None and budget['charged'] < self.MAX_SUBMISSIONS:
+            if not any(e['action'] == 'clean-abort-backoff' and
+                       json.loads(e['data']).get('retry_at') == budget['retry_at'] for e in self.events(item)):
+                with self._tx():
+                    self._event(item, 'clean-abort-backoff', budget)
+        require(not budget['reason'], budget['reason'])
+
     def dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
         try:
             return self._dispatch(item, transport, authority, recipient_keys)
@@ -394,8 +411,9 @@ class Queue:
         if not admitted and getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
         require(not getattr(self, 'journal', None) or getattr(transport,'tracks_send_call',False),
                 'Journal delivery requires a tracked transport')
-        require(not getattr(self, 'journal', None) or not any(e['action']=='send-call' for e in self.events(item)),
+        require(not any(e['action']=='send-call' for e in self.events(item)),
                 'An attempt that reached send cannot be repeated')
+        self.check_submission_budget(item)
         # Persist intent/reservations BEFORE any possible external effect.
         with self._tx():
             row = self._bound(self.binding(item))
@@ -412,7 +430,6 @@ class Queue:
                         and old["transport"] == transport.name, "Uncertain/accepted attempt cannot be repeated or moved")
                 if old['status']=='not-sent':
                     require(self._cleaned(item,old['calls']), 'Remove the proven unsent attempt draft before retry')
-                require(old["calls"] < self.MAX_SUBMISSIONS, "Submission budget exhausted")
                 self.db.execute("UPDATE attempts SET status='sending',calls=calls+1,policy_revision=?,authority=? WHERE item=?",
                                 (revision, canonical(authority.__dict__), item))
             else:

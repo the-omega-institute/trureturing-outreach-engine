@@ -26,6 +26,7 @@ pub mod send_journal;
 pub mod sent_events;
 pub mod shortnote_package;
 mod status;
+pub mod submission_budget;
 pub mod task_writes;
 mod text;
 pub mod transitions;

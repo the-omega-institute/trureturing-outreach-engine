@@ -195,7 +195,7 @@ def execute(case, *, capture=False):
                 # Rust journal reducer, including on the legacy non-journal path.
                 request = json.loads(kw.get('input', '{}'))
                 if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.send-journal.v1'
-                        and request.get('operation') == 'pending'):
+                        and request.get('operation') in {'pending', 'submission-budget'}):
                     return native_run(args, *a, **kw)
             raise AssertionError('process forbidden')
         stack.enter_context(patch('subprocess.run', side_effect=allowed_process))

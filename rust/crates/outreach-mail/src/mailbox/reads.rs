@@ -324,6 +324,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
     fn attempt_started(&mut self, at: f64) {
         self.attempt_started = at;
     }
+    fn readback_clock(&mut self) -> f64 {
+        self.graph.runtime.now()
+    }
+    fn record_readback(&mut self, task: &str, seconds: f64) {
+        eprintln!("delivery-row {task} readback {seconds:.3}s");
+    }
     fn observe(&mut self, read: delivery::MailboxRead) -> StageResult<Value> {
         use delivery::MailboxRead as Read;
         match read {

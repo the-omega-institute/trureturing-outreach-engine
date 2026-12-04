@@ -126,6 +126,23 @@ def resolve(ledger, value, secret):
     from .queue import digest
     authorization=native('authorize-resolution', value=value, secret=secret)
     require(authorization['valid'], authorization.get('error','Journal resolution refused'))
+    if value.get('schema_version') == 2:
+        from .scenario_contract import dump
+        event=digest(value)
+        with ledger.tasks.tx():
+            if ledger.tasks.db.execute('SELECT 1 FROM control_events WHERE id=?',(event,)).fetchone():return
+            entry=dict(entries(ledger)).get(value.get('key'))
+            require(entry is not None,'Journal quarantine changed')
+            result=native('operator-resolution',value=value,secret=secret,entry=entry,tables=dump(ledger.tasks),at=ledger.tasks.clock())
+            require('plan' in result,result.get('error','Journal resolution refused'))
+            plan=result['plan']
+            ledger.tasks.db.execute('DELETE FROM pipeline_state WHERE key=?',(value['key'],))
+            ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                (value['key'].replace('send-journal-quarantine:','send-journal-resolved:'),canonical(plan['payload'])))
+            for row in plan['tasks']:
+                ledger.tasks.db.execute('UPDATE tasks SET state=?,data=? WHERE id=?',(row['state'],canonical(row['data']),row['id']))
+            ledger.tasks.db.execute('INSERT INTO control_events VALUES(?,?)',(event,canonical(value)))
+        return
     event = digest(value)
     with ledger.tasks.tx():
         if ledger.tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (event,)).fetchone():return

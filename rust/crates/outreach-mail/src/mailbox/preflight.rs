@@ -7,6 +7,17 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         allow: Option<&str>,
     ) -> StageResult<Value> {
         self.preflight_started = self.graph.runtime.now();
+        if self
+            .history_observed
+            .iter()
+            .filter(|(folder, _)| folder.as_str() != "drafts")
+            .map(|(_, at)| at)
+            .any(|at| self.preflight_started - at > 30.)
+        {
+            self.history.clear();
+            self.history_observed.clear();
+            self.history_started = None;
+        }
         let account = self.owner()?;
         check(
             account == s(&p["sender"]),

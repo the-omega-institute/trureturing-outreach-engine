@@ -423,6 +423,48 @@ class SendJournalTests(unittest.TestCase):
         self.assertEqual(graph.scans,1)
         self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'awaiting-mailbox')
         self.assertEqual([r['state'] for r in self.h.ledger.tasks.all()].count('verified'),2)
+    def test_blocked_original_is_excluded_from_batch_and_new_send_runs_first(self):
+        self.ready(2);self.advance()
+        row=self.h.ledger.tasks.get('journal-0')
+        changed=copy.deepcopy(row['request']);changed['workflow_hash']='c'*64
+        self.h.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',(json.dumps(changed),row['id']))
+        self.h.ready_firstcontact('journal-new','fresh@example.invalid')
+        order=[];lookup=self.box.lookup;submit=self.box.submit_tracked
+        def prepare(attempts):
+            if attempts:
+                order.append('batch')
+                self.assertEqual([a['item'] for a in attempts],['journal-1'])
+        def read(packet,key):
+            self.assertNotEqual(packet['to'],['author@example.invalid'])
+            return lookup(packet,key)
+        self.box.prepare_sent_readback=prepare;self.box.lookup=read
+        self.box.submit_tracked=lambda *args:(order.append('send') or submit(*args))
+        self.advance()
+        self.assertEqual(order,['send','batch'])
+        self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'verified')
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['data']['delivery_blocker']['reason'],
+                         'Mail workflow changed; re-review the current version')
+        self.assertEqual(self.queue().get('journal-0')['state'],'sent')
+
+    def test_row_readback_log_includes_shared_scan_duration(self):
+        import io
+        from contextlib import redirect_stderr
+        self.ready();self.advance()
+        now=[100.];lookup=self.box.lookup
+        def prepare(attempts):
+            if attempts:now[0]+=7
+        def read(*args):
+            now[0]+=2
+            return lookup(*args)
+        self.box.prepare_sent_readback=prepare;self.box.lookup=read
+        output=io.StringIO()
+        with patch('managed.delivery.time.monotonic',side_effect=lambda:now[0]),redirect_stderr(output):
+            self.advance()
+        self.assertIn('delivery-row journal-0 readback 9.000s',output.getvalue())
+        self.assertNotIn('@',output.getvalue())
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'verified')
+
     def test_batch_rechecks_full_message_identity(self):
         self.ready();self.advance();graph=SentGraph(self.box.calls,changed=True)
         observed=mailbox.GraphMailbox(graph,{'account':'sender@example.invalid','reconciled':True})
@@ -606,6 +648,70 @@ class SendJournalTests(unittest.TestCase):
         records=send_journal.entries(self.h.ledger)
         self.assertTrue(any(e.get('resolution_reason')==value['reason'] for _,e in records))
         self.assertFalse(any(k.startswith('send-journal-quarantine:') for k,_ in records))
+
+    def signed_resolution(self,key,entry,ids=None):
+        import hashlib,hmac
+        from managed.scenario_contract import dump
+        from managed.queue import canonical
+        scope=send_journal.native('resolution-scope',entry=entry,tables=dump(self.h.ledger.tasks))
+        value={'schema_version':2,'key':key,'entry_hash':digest(entry),'task_ids':scope if ids is None else ids,
+               'reason':'Synthetic operator investigation: original asset permanently unavailable; retire all possible tasks'}
+        value['signature']=hmac.new(b'fixture-key',canonical(value).encode(),hashlib.sha256).hexdigest()
+        return value
+
+    def test_deleted_identified_quarantine_resolves_without_downloading_evidence(self):
+        self.ready(2)
+        asset={'name':'send-journal-missing.json'}
+        self.remote.assets[asset['name']]=b'{"task_id":"journal-0"}'
+        self.advance()
+        key,entry=next((k,e) for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-quarantine:'))
+        del self.remote.assets[asset['name']]
+        before=len(self.box.calls);self.advance();self.assertEqual(len(self.box.calls),before)
+        value=self.signed_resolution(key,entry)
+        with patch.object(self.remote,'download',side_effect=AssertionError('No download for operator resolution')):
+            send_journal.resolve(self.h.ledger,value,'fixture-key')
+        send_journal.resolve(self.h.ledger,value,'fixture-key')
+        self.advance()
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'held')
+        record=next(e for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-resolved:'))
+        self.assertEqual(record['asset'],entry['asset'])
+        self.assertEqual(record['operator_record'],value)
+        self.assertEqual(record['retired_task_ids'],['journal-0'])
+        self.assertNotIn(__import__('managed.control',fromlist=['input_identity']).input_identity(entry['asset']),self.h.ledger.ingestion_receipts())
+
+    def test_unidentified_unreadable_resolution_holds_snapshot_and_survives_restore(self):
+        self.ready(2)
+        asset={'name':'send-journal-unidentified.json'};self.remote.assets[asset['name']]=b'{'
+        self.advance()
+        key,entry=next((k,e) for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-quarantine:'))
+        packet=self.h.ledger.tasks.get('journal-0')['data']['result']['packet']
+        self.queue().add('journal-orphan',packet)
+        with patch.object(self.remote,'download',side_effect=OSError('Permanently unreadable')):
+            self.advance()
+            with self.assertRaisesRegex(Exception,'every possibly affected'):
+                send_journal.resolve(self.h.ledger,self.signed_resolution(key,entry,['journal-0']),'fixture-key')
+            value=self.signed_resolution(key,entry)
+            with self.assertRaisesRegex(Exception,'signature'):
+                send_journal.resolve(self.h.ledger,value,'wrong-key')
+            stale={**entry,'reason':'Changed investigation'}
+            self.h.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',(json.dumps(stale),key))
+            with self.assertRaisesRegex(Exception,'changed'):send_journal.resolve(self.h.ledger,value,'fixture-key')
+            self.h.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',(json.dumps(entry),key))
+            send_journal.resolve(self.h.ledger,value,'fixture-key')
+        self.h.ledger.save(force=True);self.restore()
+        self.assertTrue(all(r['state']=='held' for r in self.h.ledger.tasks.all()))
+        self.assertFalse(self.box.calls)
+        self.assertIn(asset['name'],self.remote.assets)
+        # Re-routing cannot release the permanent per-identity barrier.
+        row=self.h.ledger.tasks.get('journal-0')
+        self.h.ledger.tasks.db.execute("UPDATE tasks SET state='awaiting-mailbox' WHERE id=?",(row['id'],))
+        self.advance();self.assertFalse(self.box.calls)
+        policy=send_journal.native('barrier',entries=[e for _,e in send_journal.entries(self.h.ledger)])
+        self.assertFalse(policy['block_all']);self.assertEqual(policy['blocked_tasks'],['journal-0','journal-1','journal-orphan'])
+        self.h.ready_firstcontact('journal-new','fresh@example.invalid')
+        self.advance()
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.box.calls[0][0]['to'],['fresh@example.invalid'])
 
     def test_journal_deletion_runs_after_all_delivery_preflights_and_sends(self):
         self.ready(2);events=[];preflight=self.box.preflight

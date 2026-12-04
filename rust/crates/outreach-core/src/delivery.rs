@@ -136,6 +136,11 @@ pub trait SendBoundary {
 pub trait Mailbox {
     fn supports(&self, feature: MailboxFeature) -> bool;
     fn attempt_started(&mut self, at: f64);
+    /// Instrumentation only: the adapter supplies time and owns log output.
+    fn readback_clock(&mut self) -> f64 {
+        0.
+    }
+    fn record_readback(&mut self, _task: &str, _seconds: f64) {}
     fn observe(&mut self, read: MailboxRead) -> StageResult<Value>;
     fn save_draft(&mut self, intent: Persisted<DraftIntent>) -> StageResult<Value>;
     fn submit(
@@ -247,6 +252,7 @@ fn blocker_binding(row: &Value, workflow: &Value, tables: &Value) -> StageResult
         ("workflow", workflow.clone()),
         ("decisions_hash", string(digest(&tables["decisions"])?)),
         ("contacts_hash", string(digest(&ownership)?)),
+        ("refusals_hash", string(digest(&tables["refusals"])?)),
         (
             "mailbox_observation",
             results::effective_inputs(row)["mailbox_observation"].clone(),
@@ -266,8 +272,13 @@ fn deterministic_blocker(e: &StageError) -> bool {
      "Mail review no longer binds the exact result; re-review",
      "Mail requires exact independent review",
      "Mail ownership or decision route changed",
+     "Recipient has an active table-3 boundary",
+     REFUSAL_INVITATION_BLOCKER,
+     "Historical thread is closed or declined",
      "Owner-controlled line: register incoming facts only; preserve user work",
      "Owner-controlled participant in thread: register incoming facts only; preserve user work"].contains(&reason.as_str())
+     || reason.starts_with("Current conversation has an active table-3 refusal: ")
+     || reason.starts_with("Historical thread blocked by active table-3 refusal: ")
      || (reason.starts_with("Actual Sent to ") && reason.ends_with(" after the latest incoming message in another conversation; re-check whether this reply is still needed"))
 }
 fn due(r: &Replay<'_>, lane: &str, id: &Value, b: &Value) -> StageResult<bool> {
@@ -315,18 +326,7 @@ fn failed(
     {
         defer(r, "owner-draft", id, &binding(&row), 1800.)?;
     }
-    if !terminal
-        && deterministic_blocker(e)
-        && ![
-            "draft_receipt",
-            "draft_intent",
-            "draft_revision_intent",
-            "stale_draft_conflict",
-        ]
-        .iter()
-        .any(|k| truth(&row["data"][k]))
-        && !r.rows("attempts").iter().any(|a| a["item"] == *id)
-    {
+    if !terminal && deterministic_blocker(e) {
         let hash = (r.environment.workflow)(s(&row["kind"]))?;
         let mut b = blocker_binding(&row, &hash, &r.environment.tables)?;
         b["task_revision"] = (row["revision"].as_i64().unwrap_or(0) + 1).into();
@@ -665,30 +665,96 @@ pub fn restore_journal(tables: Value, receipts: &[Value]) -> StageResult<Value> 
     queue::fold_journal(&mut replay, receipts)?;
     Ok(replay.tables)
 }
-fn advance_inner(
+/// No provider observations. These checks precede batching and row admission.
+fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
+    gates::owner(&row["request"], env)?;
+    let hash = (env.workflow)(s(&row["kind"]))?;
+    check(
+        row["data"]["review"]["verdict"] == "PASS",
+        "Mail requires exact independent review",
+    )?;
+    check(
+        crate::reviews::matches_workflow(row, &hash),
+        "Mail workflow changed; re-review the current version",
+    )?;
+    check(
+        crate::transitions::review_current(row, &hash)?,
+        "Mail review no longer binds the exact result; re-review",
+    )?;
+    gates::thread(&row["request"], row["data"].get("thread_inputs"), env)?;
+    check(
+        route(row) == s(&row["state"]),
+        "Mail ownership or decision route changed",
+    )?;
+    if ["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"])) {
+        let p = packet(row);
+        let mut refused = false;
+        let people = crate::registry::people(&env.tables)?;
+        for a in array(&p["to"]).iter().chain(array(&p["cc"])) {
+            let blocked = if row["kind"] == "reply" {
+                crate::registry::reply_refusal(s(a), "", &env.tables, &people)?
+            } else {
+                crate::registry::preflight(s(a), "", &env.tables, &people)?
+                    .iter()
+                    .any(|v| v == "table-3-refusal-or-stop-boundary")
+            };
+            check(!blocked, "Recipient has an active table-3 boundary")?;
+            refused |= crate::registry::preflight(s(a), "", &env.tables, &people)?
+                .iter()
+                .any(|v| v == "table-3-refusal-or-stop-boundary");
+        }
+        if row["kind"] == "reply" && refused {
+            check(
+                !casefold(mathesis::own_text(s(&p["body"]))).contains("mathesis-omega-research"),
+                REFUSAL_INVITATION_BLOCKER,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn expected_cost(row: &Value, r: &Replay<'_>) -> (bool, bool, usize) {
+    let inputs = results::effective_inputs(row);
+    let history = &row["data"]["mailbox_history"];
+    let count = array(&inputs["thread"]).len()
+        + array(if history.is_object() {
+            &history["messages"]
+        } else {
+            history
+        })
+        .len();
+    (
+        !queue::attempt(r, &row["id"]).is_null(),
+        row["kind"] == "reply",
+        count,
+    )
+}
+fn batch_readback(
     r: &mut Replay<'_>,
     box_: &mut impl Mailbox,
-    registry: &mut impl MailRegistry,
     ports: &mut impl DeliveryPorts,
     options: &Options,
+    original_pending: &[Value],
+    gated: &BTreeSet<String>,
+    quarantined: &BTreeSet<String>,
 ) -> StageResult<()> {
-    if options.absent {
-        return Ok(());
-    }
-    queue::initialize(r);
-    queue::fold_journal(r, &options.journal_receipts)?;
-    let barrier = crate::send_journal::barrier(&queue::journal_entries(r), false);
-    let quarantined: BTreeSet<_> = array(&barrier["blocked_tasks"])
-        .iter()
-        .map(|v| s(v).to_owned())
-        .collect();
     if ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback) {
         let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
-        let pending = crate::send_journal::pending(r.rows("attempts"), r.rows("events"))?;
+        let pending: Vec<_> = original_pending
+            .iter()
+            .filter(|a| {
+                !gated.contains(s(&a["item"]))
+                    && !quarantined.contains(s(&a["item"]))
+                    && r.task(&a["item"])
+                        .is_ok_and(|row| !truth(&row["data"]["draft_receipt"]))
+            })
+            .cloned()
+            .collect();
         if !pending.is_empty() && ports.allow("delivery", "sent-readback-batch") {
+            let started = box_.readback_clock();
             let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
                 pending.clone(),
             )));
+            let shared_seconds = (box_.readback_clock() - started).max(0.);
             for attempt in pending {
                 let id = &attempt["item"];
                 let Ok(row) = r.task(id) else {
@@ -701,7 +767,10 @@ fn advance_inner(
                     continue;
                 }
                 box_.attempt_started(num(&attempt["started"]));
+                let started = box_.readback_clock();
                 let result = queue::reconcile(r, box_, ports, id, options.queue_now);
+                let seconds = shared_seconds + (box_.readback_clock() - started).max(0.);
+                box_.record_readback(s(id), seconds);
                 let mut data = row["data"].clone();
                 match result {
                     Ok(current) if current["state"] == "verified" => {
@@ -723,8 +792,69 @@ fn advance_inner(
             ports.save(&r.tables)?;
         }
     }
+    Ok(())
+}
+fn advance_inner(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    registry: &mut impl MailRegistry,
+    ports: &mut impl DeliveryPorts,
+    options: &Options,
+) -> StageResult<()> {
+    if options.absent {
+        return Ok(());
+    }
+    queue::initialize(r);
+    queue::fold_journal(r, &options.journal_receipts)?;
+    let barrier = crate::send_journal::barrier(&queue::journal_entries(r), false);
+    let quarantined: BTreeSet<_> = array(&barrier["blocked_tasks"])
+        .iter()
+        .map(|v| s(v).to_owned())
+        .collect();
+    let mut gated = BTreeSet::new();
+    for row in r.rows("tasks").to_vec() {
+        if !["firstcontact", "reply"].contains(&s(&row["kind"]))
+            || !["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
+        {
+            continue;
+        }
+        // Conflict observations unblock review rebinding; they grant no mail permit.
+        if truth(&row["data"]["stale_draft_conflict"]) {
+            continue;
+        }
+        let hash = (r.environment.workflow)(s(&row["kind"]))?;
+        if truth(&row["data"]["delivery_blocker"])
+            && !due(
+                r,
+                "delivery-blocker",
+                &row["id"],
+                &blocker_binding(&row, &hash, &r.environment.tables)?,
+            )?
+        {
+            gated.insert(s(&row["id"]).to_owned());
+            continue;
+        }
+        if let Err(e) = deterministic_gates(&row, r.environment) {
+            if terminal_error(&e) {
+                return Err(e);
+            }
+            failed(r, ports, &row["id"], &e, false)?;
+            gated.insert(s(&row["id"]).to_owned());
+        }
+    }
+    let original_pending = crate::send_journal::pending(r.rows("attempts"), r.rows("events"))?;
+    let mut batch_done = false;
     let config = r.environment.config.clone();
     if barrier["block_all"] == true {
+        batch_readback(
+            r,
+            box_,
+            ports,
+            options,
+            &original_pending,
+            &gated,
+            &quarantined,
+        )?;
         return Ok(());
     }
     let mut tables = r.environment.tables.clone();
@@ -748,12 +878,14 @@ fn advance_inner(
                 && !truth(&row["data"]["send_journal_quarantine"])
                 && !truth(&row["data"]["send_journal_retired"])
                 && !quarantined.contains(s(&row["id"]))
+                && !gated.contains(s(&row["id"]))
         })
         .cloned()
         .collect();
     rows.sort_by_key(|row| {
         (
             group(row),
+            expected_cost(row, r),
             options
                 .previous
                 .iter()
@@ -781,11 +913,26 @@ fn advance_inner(
         }
     }
     for original in admitted {
+        if !batch_done && expected_cost(&original, r).0 {
+            batch_readback(
+                r,
+                box_,
+                ports,
+                options,
+                &original_pending,
+                &gated,
+                &quarantined,
+            )?;
+            batch_done = true;
+        }
         let id = &original["id"];
         if !ports.allow("delivery", s(id)) {
             continue;
         }
         let mut row = r.task(id)?;
+        if !["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"])) {
+            continue;
+        }
         let mut data = row["data"].clone();
         if row["state"] == "owner-draft" && truth(&data["stale_draft_conflict"]) {
             if !ports.allow("delivery", s(id)) {
@@ -913,7 +1060,11 @@ fn advance_inner(
                     .unwrap_or(0.);
                 box_.attempt_started(started);
                 if ["sending", "send-unknown", "sent", "not-sent"].contains(&s(&current["state"])) {
-                    current = queue::reconcile(r, box_, ports, id, options.queue_now)?;
+                    let started = box_.readback_clock();
+                    let result = queue::reconcile(r, box_, ports, id, options.queue_now);
+                    let seconds = (box_.readback_clock() - started).max(0.);
+                    box_.record_readback(s(id), seconds);
+                    current = result?;
                 }
                 if current["state"] == "verified" {
                     remove(&mut data, "last_error");
@@ -1059,11 +1210,25 @@ fn advance_inner(
             let mut request = row["request"].clone();
             request["inputs"] = results::effective_inputs(&row);
             checking = true;
-            let mut policy = box_.observe(MailboxRead::Preflight {
+            let mut refreshed = false;
+            let read = || MailboxRead::Preflight {
                 packet: p.clone(),
-                request,
+                request: request.clone(),
                 allow_draft: None,
-            })?;
+            };
+            let mut policy = match box_.observe(read()) {
+                Err(e)
+                    if e.summary["type"] == "GateError"
+                        && error_text(&e) == "Mailbox preflight expired; repeat fresh checks" =>
+                {
+                    if !ports.allow("delivery", s(id)) {
+                        return Ok(());
+                    }
+                    refreshed = true;
+                    box_.observe(read())?
+                }
+                result => result?,
+            };
             checking = false;
             if !ports.allow("delivery", s(id)) {
                 return Ok(());
@@ -1172,6 +1337,39 @@ fn advance_inner(
                 return Ok(());
             }
             queue::prepare(r, &row, &p, &queue_hash, options.queue_now)?;
+            if !ports.journal_admit(&r.tables, true)? {
+                return Ok(());
+            }
+            let margin_now = r
+                .queue_clock_values
+                .pop_front()
+                .unwrap_or(options.queue_now);
+            if num(&policy["expires_at"]) - margin_now < 30. && !refreshed {
+                if !ports.allow("delivery", s(id)) {
+                    return Ok(());
+                }
+                deterministic_gates(
+                    &row,
+                    &Environment {
+                        config: config.clone(),
+                        tables: tables.clone(),
+                        workflow: r.environment.workflow,
+                    },
+                )?;
+                policy = box_.observe(read())?;
+                if !ports.allow("delivery", s(id)) {
+                    return Ok(());
+                }
+                register(registry, &mut tables, &policy)?;
+                remove(&mut policy, "mail_thread_contacts");
+                let exception = policy["recipient_exception"].clone();
+                remove(&mut policy, "recipient_exception");
+                if truth(&exception) {
+                    data["recipient_exception"] = exception;
+                    r.update(&row, s(&row["state"]), data.clone())?;
+                    row = r.task(id)?;
+                }
+            }
             let revision = queue::policy(r, &row["kind"], policy.clone(), options.queue_now)?;
             if !existing {
                 box_.attempt_started(r.now);
@@ -1186,6 +1384,7 @@ fn advance_inner(
                     keys,
                     policy: &policy,
                     revision,
+                    admitted: true,
                     now: options.queue_now,
                 },
             )?;
@@ -1210,6 +1409,17 @@ fn advance_inner(
             let hold = checking && terminal(&e, r, box_, &row, &p);
             failed(r, ports, id, &e, hold)?;
         }
+    }
+    if !batch_done {
+        batch_readback(
+            r,
+            box_,
+            ports,
+            options,
+            &original_pending,
+            &gated,
+            &quarantined,
+        )?;
     }
     Ok(())
 }

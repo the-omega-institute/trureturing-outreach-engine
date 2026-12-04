@@ -78,6 +78,17 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
             })
     });
     for observed in receipts {
+        let asset = observed
+            .get("asset")
+            .cloned()
+            .unwrap_or_else(|| object([("name", observed["name"].clone())]));
+        if journal_entries(r).iter().any(|entry| {
+            entry["resolution"] == "retired"
+                && outreach_canon::input_identity(&entry["asset"]).ok()
+                    == outreach_canon::input_identity(&asset).ok()
+        }) {
+            continue;
+        }
         let before = r.tables.clone();
         let result: StageResult<()> = (|| {
             let receipt = &observed["receipt"];
@@ -687,8 +698,20 @@ pub(crate) struct Dispatch<'a> {
     pub workflow: &'a Value,
     pub keys: Vec<String>,
     pub policy: &'a Value,
+    pub admitted: bool,
     pub revision: i64,
     pub now: f64,
+}
+fn journal_send_check(r: &Replay<'_>, row: &Value) -> StageResult<()> {
+    let id = &row["id"];
+    let barrier = crate::send_journal::barrier(&journal_entries(r), false);
+    check(
+        barrier["block_all"] != true
+            && !array(&barrier["blocked_tasks"]).contains(id)
+            && !truth(&row["data"]["send_journal_quarantine"])
+            && !truth(&row["data"]["send_journal_retired"]),
+        "Send journal evidence unresolved",
+    )
 }
 pub(crate) fn dispatch(
     r: &mut Replay<'_>,
@@ -702,10 +725,12 @@ pub(crate) fn dispatch(
         keys,
         policy,
         revision,
+        admitted,
         now,
     } = input;
     let id = &row["id"];
-    if !ports.journal_admit(&r.tables, true)? {
+    journal_send_check(r, row)?;
+    if !admitted && !ports.journal_admit(&r.tables, true)? {
         return get(r, id);
     }
     let current = bound(r, id, workflow)?;
@@ -1088,4 +1113,64 @@ pub(crate) fn cleanup(
         ports.save_forced(&r.tables)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod journal_gate_tests {
+    use super::*;
+    #[test]
+    fn quarantined_task_is_refused_without_relying_on_row_filtering() {
+        let workflow = |_: &str| Ok(Value::Null);
+        let resource = |_: &Value| Ok(vec![]);
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &workflow,
+        };
+        let row = object([("id", string("synthetic-task")), ("data", object([]))]);
+        let clean = Replay::new(object([]), 1, 1000., &env, &resource);
+        assert!(journal_send_check(&clean, &row).is_ok());
+        for marker in ["send_journal_quarantine", "send_journal_retired"] {
+            let mut marked = row.clone();
+            marked["data"][marker] = object([("asset", string("synthetic-evidence"))]);
+            assert_eq!(
+                error_text(&journal_send_check(&clean, &marked).unwrap_err()),
+                "Send journal evidence unresolved"
+            );
+        }
+        for entry in [
+            object([("task_id", string("synthetic-task"))]),
+            object([("task_id", Value::Null)]),
+            object([
+                ("resolution", string("retired")),
+                ("retired_task_ids", vec![string("synthetic-task")].into()),
+            ]),
+        ] {
+            let tables = object([(
+                "pipeline_state",
+                object([(
+                    "rows",
+                    vec![object([
+                        ("key", string("send-journal-quarantine:synthetic")),
+                        ("payload", entry),
+                    ])]
+                    .into(),
+                )]),
+            )]);
+            let r = Replay::new(tables, 1, 1000., &env, &resource);
+            assert_eq!(
+                error_text(&journal_send_check(&r, &row).unwrap_err()),
+                "Send journal evidence unresolved"
+            );
+            assert!(
+                journal_send_check(
+                    &r,
+                    &object([("id", string("unrelated")), ("data", object([]))])
+                )
+                .is_ok()
+                    || crate::send_journal::barrier(&journal_entries(&r), false)["block_all"]
+                        == true
+            );
+        }
+    }
 }

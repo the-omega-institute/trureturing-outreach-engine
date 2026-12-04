@@ -113,9 +113,10 @@ class TickBudgetTests(unittest.TestCase):
         self.assertTrue(forced[-1], 'The final save must be forced')
         return log.getvalue(),json.loads(output.read_text())
 
-    def approve(self,ledger,name,kind='reply',route='auto'):
+    def approve(self,ledger,name,kind='reply',route='auto',packet=None):
         row=ledger.tasks.add(request(name,name,kind))
         result={'outcome':'completed','report':'Checked result','routing':{'mail':route}}
+        if packet is not None:result['packet']=packet
         if kind == 'shortnote':
             result.update(formalization_gaps=[], value_assessment={
                 'verdict': 'substantial', 'reasons': 'Resolves the general case.'})
@@ -446,15 +447,16 @@ class TickBudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             ledger=Ledger(self.remote,folder);tick=Tick(0,self.clock);tick.bind(ledger)
             try:
-                row=ledger.tasks.add(request('mail','mail','reply'))
-                ledger.tasks.update(row['id'],row['revision'],'awaiting-mailbox',{'result':{'packet':{'body':'PRIVATE'}}})
+                packet=json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+                row=self.approve(ledger,'mail',packet=packet)
+                ledger.tasks.update(row['id'],row['revision'],'awaiting-mailbox',row['data'])
                 row=ledger.tasks.add(request('math','math','mathesis'))
                 ledger.tasks.update(row['id'],row['revision'],'handoff-ready',
                                     {'mathesis_delivery':{'phase':'ready','envelope':{}}})
                 config={'paused':False,'kinds':{'reply':True,'mathesis':True},'mathesis':{'mode':'deliver'}}
                 from unittest.mock import Mock
                 box=Mock();client=Mock()
-                delivery.advance(ledger,config,control.ROOT,box)
+                delivery.advance(ledger,config,self.folder,box)
                 mathesis_delivery.advance(ledger,config,control.ROOT,folder,client=client)
                 self.assertFalse(box.mock_calls);self.assertFalse(client.mock_calls)
                 self.assertIn('mail',tick.pending['delivery'])
@@ -467,16 +469,12 @@ class TickBudgetTests(unittest.TestCase):
             ledger=Ledger(self.remote,folder);tick=Tick(5,self.clock);tick.bind(ledger)
             try:
                 packet=json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
-                row=ledger.tasks.add(request('mail','mail','reply'))
-                result={'packet':packet}
-                ledger.tasks.update(row['id'],row['revision'],'awaiting-mailbox',{
-                    'result':result,'review':{'verdict':'PASS','binding':{
-                        'task_id':row['id'],'result_hash':digest(result),
-                        'workflow_hash':row['request']['workflow_hash']}}})
+                row=self.approve(ledger,'mail',packet=packet)
+                ledger.tasks.update(row['id'],row['revision'],'awaiting-mailbox',row['data'])
                 box=Mock()
                 def preflight(*args):self.clock.advance(6);return {}
                 box.preflight.side_effect=preflight
-                delivery.advance(ledger,{'paused':False,'kinds':{'reply':True}},control.ROOT,box)
+                delivery.advance(ledger,{'paused':False,'kinds':{'reply':True}},self.folder,box)
                 self.assertEqual(box.preflight.call_count,1)
                 self.assertFalse(box.submit.called);self.assertFalse(box.save_draft.called)
                 self.assertIn('mail',tick.pending['delivery'])

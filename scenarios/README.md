@@ -3,9 +3,12 @@
 Delivery throughput scenarios cover all seven deterministic blockers in both
 delivery states, six-hour rechecks, workflow and mailbox changes, owner holds
 lifted through decisions or contact flags, and deferred owner-draft priority.
-Timing cases record queue clocks and verify clean aborts after draft creation
-and before a second send near the end of a shared observation window. The same
-reviewed letter retries after cleanup. A newly saved owner draft vetoes automatic
+Timing cases record queue clocks and verify clean aborts after draft creation.
+A second send near the end of a shared observation window refreshes its own
+preflight and sends in the same tick. A slow deterministically blocked row is
+excluded before mailbox reads, allowing a cheap reviewed row to send. An expired
+preflight gets at most one refresh within the remaining tick budget; an exhausted
+tick or still-expired refresh creates no attempt. A newly saved owner draft vetoes automatic
 first contact even after a shared snapshot. Native mailbox tests check the
 immediate, uncached full Drafts read again at creation. Shared Inbox/Sent reads
 retain their own observation times; Drafts does not age an unrelated preflight.
@@ -17,7 +20,8 @@ Refresh these cases with `python3.12 scenarios/extract_pool_delivery.py --test
 deterministic_delivery_backoff --test backed_off_owner --test due_blocked_owner
 --test two_sends_share --test workflow_change_bypasses --test lifting_decisions
 --test expiry_after_draft --test second_send_near --test new_owner_draft_after
---test stuck_rows`, followed by
+--test stuck_rows --test slow_blocked_row --test expired_mid_tick
+--test preflight_refresh_is_bounded`, followed by
 `python3.12 scenarios/test_delivery_throughput.py --extract`.
 
 The committed cases contain synthetic data and language-independent observations.
@@ -63,7 +67,7 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,066 scenarios**, including 245 pure mail presentation cases in
+There are **3,078 scenarios**, including 245 pure mail presentation cases in
 `mail-html.json`. Refresh that family with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's

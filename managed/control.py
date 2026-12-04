@@ -4085,7 +4085,9 @@ def _main(argv=None):
     p=commands.add_parser('task-clear-check');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('independent-review-reset');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('send-journal-resolve');p.add_argument('--quarantine',required=True)
-    p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
+    scope=p.add_mutually_exclusive_group(required=True)
+    scope.add_argument('--task',action='append');scope.add_argument('--all-mail-tasks',action='store_true')
+    p.add_argument('--reason',required=True)
     p=commands.add_parser('enqueue');p.add_argument('request',type=Path)
     p=commands.add_parser('review');p.add_argument('envelope',type=Path)
     p=commands.add_parser('decision');p.add_argument('envelope',type=Path)
@@ -4151,15 +4153,19 @@ def _main(argv=None):
             envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
             result=stage(envelope,prefix,releases,folder)
         elif args.action=='send-journal-resolve':
-            from .send_journal import entries
+            from .send_journal import entries, native
+            from .scenario_contract import dump
             require(args.reason.strip(),'Journal resolution needs a reason')
             ledger=Ledger(releases,folder)
             try:
                 entry=dict(entries(ledger)).get(args.quarantine)
                 require(args.quarantine.startswith('send-journal-quarantine:') and entry is not None,
                         'No active journal quarantine')
-                envelope={'schema_version':1,'key':args.quarantine,'entry_hash':digest(entry),
-                          'task_id':args.task,'reason':args.reason}
+                affected=native('resolution-scope',entry=entry,tables=dump(ledger.tasks))
+                require(args.all_mail_tasks or sorted(set(args.task))==affected,
+                        'Journal resolution must retire every possibly affected mail identity; use --all-mail-tasks for an unidentified receipt')
+                envelope={'schema_version':2,'key':args.quarantine,'entry_hash':digest(entry),
+                          'task_ids':affected,'reason':args.reason}
             finally:ledger.tasks.close()
             secret=review_key()
             envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()

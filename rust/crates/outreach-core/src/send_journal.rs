@@ -67,6 +67,14 @@ pub fn barrier(entries: &[Value], incomplete: bool) -> Value {
         if entry["resolution"] == "replayed" {
             continue;
         }
+        if entry["resolution"] == "retired" && entry["retired_task_ids"].is_array() {
+            blocked.extend(
+                array(&entry["retired_task_ids"])
+                    .iter()
+                    .map(|v| s(v).to_owned()),
+            );
+            continue;
+        }
         unresolved |= entry["resolution"] != "retired";
         match entry["task_id"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => {
@@ -152,12 +160,41 @@ pub fn settle(input: &Value) -> Result<Value> {
     ]))
 }
 
-pub fn authorize_resolution(value: &Value, secret: &str) -> Result<()> {
-    use crate::validation::{keys, one, signature_type};
-    require(
-        !secret.is_empty(),
-        "Journal resolution verification key is not configured",
-    )?;
+/// An unidentified receipt may concern any mail identity in this snapshot,
+/// including orphaned queue/reservation rows. Never guess its task from its name.
+pub fn resolution_scope(input: &Value) -> Result<Value> {
+    let entry = &input["entry"];
+    require(entry.is_object(), "No active journal quarantine")?;
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(id) = entry["task_id"].as_str().filter(|id| !id.is_empty()) {
+        ids.insert(id.to_owned());
+    } else {
+        let tables = &input["tables"];
+        for row in array(&tables["tasks"]["rows"]) {
+            if ["reply", "firstcontact"].contains(&s(&row["kind"])) {
+                ids.insert(s(&row["id"]).to_owned());
+            }
+        }
+        for (table, column) in [
+            ("items", "id"),
+            ("attempts", "item"),
+            ("reservations", "item"),
+        ] {
+            for row in array(&tables[table]["rows"]) {
+                ids.insert(s(&row[column]).to_owned());
+            }
+        }
+    }
+    require(!ids.contains(""), "Invalid journal resolution scope")?;
+    Ok(ids.into_iter().map(string).collect::<Vec<_>>().into())
+}
+
+/// A signed, immutable operator decision substitutes permanent task retirement
+/// for missing bytes. It preserves the quarantine and signature, grants no
+/// retry, and does not mark the original asset as ingested or safe to prune.
+pub fn operator_resolution(input: &Value) -> Result<Value> {
+    use crate::validation::{keys, signature_type};
+    let value = &input["value"];
     require(
         keys(
             value,
@@ -165,14 +202,93 @@ pub fn authorize_resolution(value: &Value, secret: &str) -> Result<()> {
                 "schema_version",
                 "key",
                 "entry_hash",
-                "task_id",
+                "task_ids",
                 "reason",
                 "signature",
             ],
             &[],
-        ) && one(&value["schema_version"]),
-        "Invalid journal resolution",
+        ) && value["schema_version"].as_u64() == Some(2),
+        "Invalid journal operator resolution",
     )?;
+    require(
+        !s(&input["secret"]).is_empty(),
+        "Journal resolution verification key is not configured",
+    )?;
+    signature_type(value, true, "Journal resolution signature failed")?;
+    require(
+        outreach_canon::verify_envelope(value, s(&input["secret"]).as_bytes())?,
+        "Journal resolution signature failed",
+    )?;
+    let entry = &input["entry"];
+    let identity = outreach_canon::input_identity(&entry["asset"])?;
+    require(
+        value["key"] == format!("send-journal-quarantine:{}", sha256(identity.as_bytes()))
+            && value["entry_hash"] == digest(entry)?
+            && entry["resolution"].is_null(),
+        "Journal quarantine changed",
+    )?;
+    require(
+        !s(&value["reason"]).trim().is_empty(),
+        "Journal resolution needs a reason",
+    )?;
+    let scope = resolution_scope(input)?;
+    require(
+        value["task_ids"] == scope,
+        "Journal resolution must retire every possibly affected mail identity in the current snapshot",
+    )?;
+    let mut record = entry.clone();
+    record["resolution"] = string("retired");
+    record["resolution_reason"] = value["reason"].clone();
+    record["resolved_at"] = input["at"].clone();
+    record["retired_task_ids"] = scope.clone();
+    record["operator_record"] = value.clone();
+    let mut tasks = vec![];
+    for task in array(&input["tables"]["tasks"]["rows"]) {
+        if !array(&scope).contains(&task["id"]) {
+            continue;
+        }
+        let mut task = task.clone();
+        task["state"] = string("held");
+        task["data"]["send_journal_retired"] = record.clone();
+        task["data"]["hold_kind"] = string("send-journal-retired");
+        task["data"]["hold_reason"] = value["reason"].clone();
+        // Other quarantines keep their independent evidence and barriers.
+        task["data"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("send_journal_quarantine");
+        tasks.push(task);
+    }
+    Ok(object([("payload", record), ("tasks", tasks.into())]))
+}
+
+pub fn authorize_resolution(value: &Value, secret: &str) -> Result<()> {
+    use crate::validation::{keys, one, signature_type};
+    require(
+        !secret.is_empty(),
+        "Journal resolution verification key is not configured",
+    )?;
+    let fields = if value["schema_version"].as_u64() == Some(2) {
+        vec![
+            "schema_version",
+            "key",
+            "entry_hash",
+            "task_ids",
+            "reason",
+            "signature",
+        ]
+    } else {
+        require(one(&value["schema_version"]), "Invalid journal resolution")?;
+        vec![
+            "schema_version",
+            "key",
+            "entry_hash",
+            "task_id",
+            "reason",
+            "signature",
+        ]
+    };
+    require(keys(value, &fields, &[]), "Invalid journal resolution")?;
     signature_type(value, true, "Journal resolution signature failed")?;
     require(
         outreach_canon::verify_envelope(value, secret.as_bytes())?,
@@ -504,6 +620,11 @@ pub fn reduce(input: &Value) -> Result<Value> {
             array(&input["entries"]),
             input["incomplete"] == true,
         )),
+        "resolution-scope" => resolution_scope(input),
+        "operator-resolution" => Ok(match operator_resolution(input) {
+            Ok(plan) => object([("plan", plan)]),
+            Err(e) => object([("error", string(e.to_string()))]),
+        }),
         "settle" => settle(input),
         "authorize-resolution" => Ok(
             match authorize_resolution(&input["value"], s(&input["secret"])) {

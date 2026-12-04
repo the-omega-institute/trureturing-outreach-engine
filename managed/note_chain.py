@@ -23,6 +23,11 @@ SCHEMA = 'outreach.note-chain.v1'
 # limit, require 160 MiB of base64 before snapshot and evidence overhead.
 MAX_JSON = 224 * 1024 * 1024
 POLICY = ENGINE_ROOT / 'rust/crates/outreach-core/src/note_chain/policy.json'
+# Every editable key crosses the wire in full. All other data is read-only;
+# projected and omitted values can never replace durable ledger payloads.
+EDITABLE_DATA_KEYS = frozenset((
+    'note_chain', 'mathesis_delivery', 'hold_kind', 'joint_work', 'authorship',
+    'continuation_id', 'note_chain_successor'))
 
 
 def owns(row):
@@ -152,16 +157,15 @@ def _equality_hash(value):
 def _attachment(item):
     if not isinstance(item, dict):
         return item
-    value = _fields(item, ('name', 'content_b64'))
+    from .note_revisions import attachment_fingerprint
+    value = _fields(item, ('name', 'content_b64', 'content_sha256', 'content_bytes'))
     try:
-        # Strict decoding bounds this optimization to the shared canonical
-        # encoding. Preserve the original fallback for malformed/nonstandard
-        # inputs, including Python's exception and Rust's permissive decoder.
-        raw = base64.b64decode(item['content_b64'], validate=True)
+        sha, size = attachment_fingerprint(item)
     except (KeyError, ValueError, TypeError, binascii.Error):
+        # Retain malformed or conflicting evidence so Rust refuses it too.
         return value
-    value.pop('content_b64')
-    value.update(content_sha256=hashlib.sha256(raw).hexdigest(), content_bytes=len(raw))
+    value.pop('content_b64', None)
+    value.update(content_sha256=sha, content_bytes=size)
     return value
 
 
@@ -171,12 +175,15 @@ def _descriptors(value):
     return [_fields(item, ('name', 'role', 'release_tag', 'sha256', 'bytes')) for item in value]
 
 
-def _packet(packet, *, reply):
+def _packet(packet, *, reply, receipt):
     value = _fields(packet, ('problem_ids',))
     if isinstance(packet, dict) and packet:
         # Preserve truthiness (packet_override precedence) and the receipt's
         # digest of the ORIGINAL complete packet, including body and bytes.
-        value['_note_chain_sha256'] = digest(packet)
+        if receipt:
+            value['_note_chain_sha256'] = digest(packet)
+        else:
+            value['_note_chain_nonempty'] = True
         if reply and 'attachments' in packet:
             items = packet['attachments']
             value['attachments'] = [_attachment(item) for item in items] if isinstance(items, list) else items
@@ -206,16 +213,20 @@ def project_row(row):
             'id', 'result_id', 'problem_id', 'result_ids', 'problem_ids'))
     if 'selected_inputs' in inputs:
         request['inputs']['selected_inputs'] = _descriptors(inputs['selected_inputs'])
-    request['_note_chain_projection'] = {'previous_result_equality_hash': _equality_hash(inputs.get('previous_result'))}
-    value['_note_chain_projection'] = {
-        'result_hash': digest(row['data'].get('result')),
-        'result_equality_hash': _equality_hash(row['data'].get('result'))}
+    request['_note_chain_projection'] = {}
+    parent = inputs.get('automation_parent')
+    if isinstance(parent, dict) and parent.get('purpose') in (
+            'shortnote-uplift', 'shortnote-value-uplift', 'shortnote-closure'):
+        request['_note_chain_projection']['previous_result_equality_hash'] = _equality_hash(inputs.get('previous_result'))
+    hashes = value['_note_chain_projection'] = {}
+    if (row['data'].get('review') or row['data'].get('note_chain')
+            or (row['kind'] == 'shortnote' and row['state'] in ('handoff-ready', 'verified', 'round-complete'))
+            or (row['kind'] == 'reply' and row['data'].get('sent_receipt'))):
+        hashes['result_hash'] = digest(row['data'].get('result'))
     if 'result' in inputs:
         request['inputs']['result'] = _fields(inputs['result'], ('id', 'result_id', 'problem_id', 'result_ids', 'problem_ids'))
     original = row['data']
-    data = value['data'] = _fields(original, (
-        'note_chain', 'mathesis_delivery', 'hold_kind',
-        'joint_work', 'authorship', 'continuation_id'))
+    data = value['data'] = _fields(original, sorted(EDITABLE_DATA_KEYS))
     if 'result' in original:
         result = original['result']
         keys = ('artifacts', 'note_sources', 'joint_work', 'authorship')
@@ -225,11 +236,11 @@ def project_row(row):
         if row['kind'] != 'shortnote' and isinstance(result, dict) and 'artifacts' in result:
             data['result']['artifacts'] = _descriptors(result['artifacts'])
         if isinstance(result, dict) and 'packet' in result:
-            data['result']['packet'] = _packet(result['packet'], reply=row['kind'] == 'reply')
+            data['result']['packet'] = _packet(result['packet'], reply=row['kind'] == 'reply', receipt=bool(original.get('sent_receipt')))
     if 'review' in original:
         data['review'] = original['review'] if row['kind'] == 'shortnote' else _fields(original['review'], ('verdict',))
     if 'packet_override' in original:
-        data['packet_override'] = _packet(original['packet_override'], reply=row['kind'] == 'reply')
+        data['packet_override'] = _packet(original['packet_override'], reply=row['kind'] == 'reply', receipt=bool(original.get('sent_receipt')))
     if 'sent_receipt' in original:
         data['sent_receipt'] = _fields(original['sent_receipt'], ('remote_id', 'evidence_ref', 'content_hash', 'at'))
         if original['sent_receipt'] and not data['sent_receipt']:
@@ -271,11 +282,49 @@ def snapshot(ledger, config, root, scope=None, engine_revision=None):
              OR json_extract(data, '$.mathesis_delivery.collection_envelope.metadata.work_id')=?))""",
             (scope.get('work_id'), scope.get('work_id'), scope.get('work_id'))))
         rows = sorted((ledger.tasks.get(task_id) for task_id in selected), key=lambda r: r['queue_order'])
-    rows = [value for row in rows if (value := project_row(row)) is not None]
+    # Project once, then hash only explicitly referenced originals. No payload
+    # serialization/copy is needed to discover these dependency handles.
+    originals, projected, required_hashes, equality_hashes = {}, {}, set(), set()
+    for row in rows:
+        value = project_row(row)
+        if value is None:
+            continue
+        originals[row['id']] = row
+        projected[row['id']] = value
+        inputs = row['request'].get('inputs', {})
+        result = row['data'].get('result')
+        links = []
+        for source in (inputs, result):
+            items = source.get('note_sources') if isinstance(source, dict) else None
+            if isinstance(items, list):
+                links.extend(item for item in items if isinstance(item, dict))
+        parent = inputs.get('automation_parent')
+        pipeline = inputs.get('pipeline')
+        if isinstance(parent, dict):
+            links.append(parent)
+        if isinstance(pipeline, dict) and isinstance(pipeline.get('note_task_id'), str):
+            required_hashes.add(pipeline['note_task_id'])
+        required_hashes.update(link['task_id'] for link in links if isinstance(link.get('task_id'), str))
+        if 'previous_result_equality_hash' in value['request'].get('_note_chain_projection', {}):
+            if isinstance(parent.get('task_id'), str):
+                equality_hashes.add(parent['task_id'])
+    rows = list(projected.values())
     states = [{'key': key, 'payload': json.loads(payload)}
               for key, payload in ledger.tasks.db.execute("""SELECT key,payload FROM pipeline_state
               WHERE key LIKE 'note-coverage:%' OR key LIKE 'mathesis-collection:%'
               OR key LIKE 'note-chain-blocked:%' ORDER BY key""")]
+    required_hashes.update(r['key'].removeprefix('note-coverage:') for r in states if r['key'].startswith('note-coverage:'))
+    for task_id in required_hashes | equality_hashes:
+        if task_id not in projected:
+            continue
+        hashes = projected[task_id].get('_note_chain_projection')
+        if hashes is None:
+            continue
+        original = originals[task_id]['data'].get('result')
+        if task_id in required_hashes and 'result_hash' not in hashes:
+            hashes['result_hash'] = digest(original)
+        if task_id in equality_hashes and 'result_equality_hash' not in hashes:
+            hashes['result_equality_hash'] = _equality_hash(original)
     reservations = {r['key']: r['payload'] for r in states if r['key'].startswith('mathesis-collection:')}
     if scope is not None:
         target = next(r for r in rows if r['id'] == scope['id'])
@@ -283,9 +332,10 @@ def snapshot(ledger, config, root, scope=None, engine_revision=None):
         if metadata:
             key = 'mathesis-collection:' + digest([metadata[k] for k in ('producer', 'work_id', 'version')])
             reservations = {key: reservations[key]} if key in reservations else {}
+    state_keys = set(scope['state_keys']) if scope is not None else None
     value = {'config': config, 'engine_revision': engine_revision or source_head(ENGINE_ROOT), 'rows': rows, 'tables': tables,
             'ledger_tables': {'pipeline_state': {'rows': [r for r in states if r['key'].startswith('note-coverage:')
-                and (scope is None or r['key'] in scope['state_keys'])]}},
+                and (state_keys is None or r['key'] in state_keys)]}},
             'reservations': reservations,
             'blocked': {r['key'].removeprefix('note-chain-blocked:'): r['payload'] for r in states
                         if r['key'].startswith('note-chain-blocked:') and (scope is None or r['key'] == 'note-chain-blocked:' + scope['id'])}}
@@ -308,17 +358,22 @@ def apply(ledger, config, root, request, response, scope=None):
     require(response['snapshot_hash'] == digest(request['snapshot']), 'Mismatched native snapshot')
     with ledger.tasks.tx():
         require(digest(snapshot(ledger, config, root, scope, request['snapshot']['engine_revision'])) == response['snapshot_hash'], 'Stale note-chain snapshot')
+        by_id = {row['id']: row['data'] for row in request['snapshot']['rows']}
         for change in response['edits']:
             current = ledger.tasks.get(change['id'])
             require(current['revision'] == change['revision'], 'Stale note-chain task revision')
-            before = next(row['data'] for row in request['snapshot']['rows'] if row['id'] == change['id'])
+            before = by_id[change['id']]
             # The reducer clones its input data before editing it. Apply only
             # that delta to the full row, preserving fields omitted on the wire.
             data = dict(current['data'])
             for key in before.keys() | change['data'].keys():
+                changed = (key not in before or key not in change['data'] or change['data'][key] != before[key])
+                if not changed:
+                    continue
+                require(key in EDITABLE_DATA_KEYS, 'Native edit changes read-only projected data')
                 if key not in change['data']:
                     data.pop(key, None)
-                elif key not in before or change['data'][key] != before[key]:
+                else:
                     data[key] = change['data'][key]
             ledger.tasks._update(current['id'], change['revision'], change['state'], data)
         for record in (response['reservation'], response['blocked']):
@@ -589,10 +644,16 @@ def _advance(ledger, config, root, folder, client=None, secret=None, note_gh=Non
 
 
 def refusal_counts(tasks):
-    records = [{'row': tasks.get(row['id']), 'cache': json.loads(row['payload'])}
-               for row in tasks.db.execute("""SELECT tasks.id, pipeline_state.payload FROM pipeline_state
+    records = []
+    for record in tasks.db.execute("""SELECT tasks.id, pipeline_state.payload FROM pipeline_state
                    JOIN tasks ON pipeline_state.key='note-chain-blocked:' || tasks.id
-                   WHERE tasks.kind='shortnote' AND json_extract(pipeline_state.payload, '$.shadow.outcome')='refused'""")]
+                   WHERE tasks.kind='shortnote' AND json_extract(pipeline_state.payload, '$.shadow.outcome')='refused'"""):
+        row = tasks.get(record['id'])
+        projected = project_row(row)
+        hashes = projected['_note_chain_projection']
+        if 'result_hash' not in hashes:
+            hashes['result_hash'] = digest(row['data'].get('result'))
+        records.append({'row': projected, 'cache': json.loads(record['payload'])})
     # Status must also work after disabling the optional chain. The coordinator
     # already builds this shared read-only policy bridge on every tick.
     return call_native({'schema': 'outreach.note-chain-status.v1', 'cached': records},

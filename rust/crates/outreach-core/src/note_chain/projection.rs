@@ -8,7 +8,13 @@ pub(crate) fn result_hash(row: &Value) -> Result<String> {
             require(hex(hash, 64), "Invalid projected result digest")?;
             Ok(s(hash).to_owned())
         }
-        None => digest(&row["data"]["result"]),
+        None => {
+            require(
+                row.get("_note_chain_projection").is_none(),
+                "Missing projected result digest",
+            )?;
+            digest(&row["data"]["result"])
+        }
     }
 }
 

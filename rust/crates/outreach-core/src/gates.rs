@@ -116,6 +116,13 @@ pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Resul
     )
 }
 pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<()> {
+    let by_id: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), r)).collect();
+    let get = |id: &Value| {
+        by_id
+            .get(s(id))
+            .copied()
+            .ok_or_else(|| Error::new("Unknown task"))
+    };
     let mut request = request;
     let mut seen = BTreeSet::new();
     while !request["inputs"]["automation_parent"].is_null() {
@@ -128,7 +135,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
             keys(link, &["task_id", "result_hash", "purpose"], &[]),
             "Invalid continuation parent",
         )?;
-        let p = get(rows, &link["task_id"])?;
+        let p = get(&link["task_id"])?;
         require(
             request["kind"] != "mathesis" || !crate::note_chain::owns(p),
             "Direct note chain owns this version; legacy packaging cannot execute",
@@ -197,7 +204,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                     "Sent note merge needs exact source note and reply bindings",
                 )?;
                 for (n, l) in array(links).iter().enumerate() {
-                    let source = get(rows, &l["task_id"])?;
+                    let source = get(&l["task_id"])?;
                     require(
                         keys(l, &["task_id", "result_hash"], &[])
                             && l["result_hash"] == crate::note_chain::result_hash(source)?,
@@ -499,7 +506,7 @@ fn note_files(row: &Value) -> Vec<Value> {
         .cloned()
         .collect()
 }
-fn source_rows<'a>(row: &Value, rows: &'a [Value]) -> Result<Vec<&'a Value>> {
+fn source_rows<'a>(row: &Value, rows: &BTreeMap<&str, &'a Value>) -> Result<Vec<&'a Value>> {
     let i = &row["request"]["inputs"];
     let mut links = array(&i["note_sources"]).to_vec();
     links.extend_from_slice(array(&row["data"]["result"]["note_sources"]));
@@ -515,8 +522,9 @@ fn source_rows<'a>(row: &Value, rows: &'a [Value]) -> Result<Vec<&'a Value>> {
     let mut out = Vec::new();
     for l in links {
         if let Some(p) = rows
-            .iter()
-            .find(|r| r["id"] == l["task_id"] && r["kind"] == "shortnote")
+            .get(s(&l["task_id"]))
+            .copied()
+            .filter(|r| r["kind"] == "shortnote")
             && l["result_hash"] == crate::note_chain::result_hash(p)?
         {
             out.push(p);
@@ -543,27 +551,38 @@ fn attachment_role(name: &str) -> Option<&'static str> {
         None
     }
 }
-pub(crate) fn base64(raw: &str) -> Vec<u8> {
+fn base64(raw: &Value) -> Result<Vec<u8>> {
+    let raw = raw
+        .as_str()
+        .ok_or_else(|| Error::new("Invalid attachment base64"))?
+        .as_bytes();
+    let padding = raw.iter().rev().take_while(|b| **b == b'=').count();
+    require(
+        raw.len().is_multiple_of(4) && padding <= 2,
+        "Invalid attachment base64",
+    )?;
     let mut bits = 0u32;
     let mut count = 0;
-    let mut out = Vec::new();
-    for c in raw.bytes() {
-        if c == b'=' {
-            break;
-        }
-        if let Some(v) = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-            .iter()
-            .position(|b| *b == c)
-        {
-            bits = (bits << 6) | (v as u32);
-            count += 6;
-            if count >= 8 {
-                count -= 8;
-                out.push((bits >> count) as u8);
-            }
+    let mut out = Vec::with_capacity(raw.len() / 4 * 3);
+    for c in &raw[..raw.len() - padding] {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(Error::new("Invalid attachment base64")),
+        };
+        bits = (bits << 6) | u32::from(v);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
         }
     }
-    out
+    // Like Python's validate=True, accept nonzero pad bits. Alphabet, exact
+    // padding and the absence of any bytes after padding are version invariant.
+    Ok(out)
 }
 pub(crate) fn packet_hash(packet: &Value) -> Result<String> {
     match packet.get("_note_chain_sha256") {
@@ -575,14 +594,19 @@ pub(crate) fn packet_hash(packet: &Value) -> Result<String> {
     }
 }
 pub(crate) fn attachment_hash(attachment: &Value) -> Result<String> {
-    match attachment.get("content_sha256") {
-        Some(hash) => {
-            require(hex(hash, 64), "Invalid projected attachment digest")?;
-            Ok(s(hash).to_owned())
-        }
-        None => Ok(outreach_canon::sha256(&base64(s(
-            &attachment["content_b64"],
-        )))),
+    let decoded = attachment
+        .get("content_b64")
+        .map(|raw| base64(raw).map(|bytes| outreach_canon::sha256(&bytes)))
+        .transpose()?;
+    if let Some(hash) = attachment.get("content_sha256") {
+        require(hex(hash, 64), "Invalid projected attachment digest")?;
+        require(
+            decoded.as_ref().is_none_or(|decoded| decoded == s(hash)),
+            "Attachment digest differs from decoded bytes",
+        )?;
+        Ok(s(hash).to_owned())
+    } else {
+        decoded.ok_or_else(|| Error::new("Missing attachment content"))
     }
 }
 pub fn stamp(v: &Value) -> Option<f64> {
@@ -665,6 +689,15 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
     if !["mathesis", "shortnote"].contains(&s(&row["kind"])) {
         return Ok(());
     }
+    let by_id: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), r)).collect();
+    let coverage: BTreeMap<_, _> = array(&tables["pipeline_state"]["rows"])
+        .iter()
+        .filter_map(|state| {
+            s(&state["key"])
+                .strip_prefix("note-coverage:")
+                .map(|id| (id, state))
+        })
+        .collect();
     let mut ids = BTreeMap::<String, BTreeSet<String>>::new();
     let mut shaids = BTreeMap::<String, BTreeSet<String>>::new();
     let mut files = BTreeMap::<String, Vec<Value>>::new();
@@ -677,10 +710,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
     }
     for r in rows.iter().filter(|r| r["kind"] == "shortnote") {
         let name = s(&r["id"]);
-        let coverage = array(&tables["pipeline_state"]["rows"])
-            .iter()
-            .find(|p| p["key"] == format!("note-coverage:{name}"));
-        if let Some(c) = coverage
+        if let Some(c) = coverage.get(name)
             && c["payload"]["result_hash"] == crate::note_chain::result_hash(r)?
         {
             ids.entry(name.into()).or_default().extend(
@@ -742,7 +772,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
             known.insert(s(&a["sha256"]).into(), a);
         }
         let mut source_ids = BTreeMap::<String, BTreeSet<String>>::new();
-        for p in source_rows(r, rows)? {
+        for p in source_rows(r, &by_id)? {
             for a in files.get(s(&p["id"])).into_iter().flatten() {
                 known.entry(s(&a["sha256"]).into()).or_insert(a.clone());
                 source_ids
@@ -846,7 +876,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
                     }
                 }
             }
-            pending.extend(source_rows(r, rows)?);
+            pending.extend(source_rows(r, &by_id)?);
         }
         Ok(hashes)
     };
@@ -866,7 +896,7 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
         &metadata["origin"],
         &metadata["review"]["record"],
     ]));
-    for p in source_rows(row, rows)? {
+    for p in source_rows(row, &by_id)? {
         result_ids.extend(ids.get(s(&p["id"])).into_iter().flatten().cloned());
     }
     for id in result_ids {
@@ -888,4 +918,55 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn exact_base64_padding_alphabet_and_dual_digest() {
+        for (encoded, raw) in [
+            ("", ""),
+            ("YQ==", "a"),
+            ("YR==", "a"),
+            ("YWI=", "ab"),
+            ("YWJ=", "ab"),
+            ("YWJj", "abc"),
+        ] {
+            let hash = outreach_canon::sha256(raw.as_bytes());
+            let mut attachment = object([("content_b64", string(encoded))]);
+            assert_eq!(attachment_hash(&attachment).unwrap(), hash);
+            attachment["content_sha256"] = string(&hash);
+            assert_eq!(attachment_hash(&attachment).unwrap(), hash);
+            attachment["content_sha256"] = string("0".repeat(64));
+            assert!(attachment_hash(&attachment).is_err(), "{encoded}");
+            attachment
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("content_b64");
+            assert_eq!(attachment_hash(&attachment).unwrap(), "0".repeat(64));
+        }
+        for encoded in [
+            "YQ",
+            "a",
+            "☃",
+            "Y Q==",
+            "YQ==extra",
+            "YQ===",
+            "YQ=",
+            "YWJj=",
+            "====",
+            "=YQ=",
+            "YQ==\n",
+            "YQ==$",
+        ] {
+            let mut attachment = object([("content_b64", string(encoded))]);
+            assert!(attachment_hash(&attachment).is_err(), "{encoded}");
+            attachment["content_sha256"] = string("0".repeat(64));
+            assert!(attachment_hash(&attachment).is_err(), "{encoded}");
+        }
+        assert!(attachment_hash(&object([("content_b64", Value::Null)])).is_err());
+        assert!(attachment_hash(&object([])).is_err());
+    }
 }

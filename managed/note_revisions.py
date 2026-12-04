@@ -1,5 +1,6 @@
 """Reconcile short-note revisions with attachments on verified reply tasks."""
 import base64
+import binascii
 from collections import defaultdict
 import hashlib
 import json
@@ -61,6 +62,36 @@ def attachment_role(name):
     if re.fullmatch(r'source-v[1-9][0-9]*\.zip', name, re.I):
         return 'source-archive'
     return None
+
+
+def strict_base64(encoded):
+    """The same exact alphabet/padding contract on Python 3.12 and 3.15."""
+    if not isinstance(encoded, str):
+        raise TypeError('Attachment base64 must be a string')
+    if not encoded.isascii():
+        raise ValueError('Attachment base64 must be ASCII')
+    if (len(encoded) % 4 or not re.fullmatch(r'[A-Za-z0-9+/]*={0,2}', encoded)
+            or (encoded.endswith('==') and len(encoded.rstrip('=')) % 4 != 2)
+            or (encoded.endswith('=') and not encoded.endswith('==') and len(encoded.rstrip('=')) % 4 != 3)):
+        raise binascii.Error('Invalid attachment base64')
+    return base64.b64decode(encoded, validate=True)
+
+
+def attachment_fingerprint(item):
+    try:
+        raw = strict_base64(item['content_b64']) if 'content_b64' in item else None
+    except (ValueError, TypeError):
+        require(False, 'Invalid attachment base64')
+    decoded = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    if 'content_sha256' in item:
+        sha = item['content_sha256']
+        require(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha),
+                'Invalid projected attachment digest')
+        require(decoded is None or decoded == sha, 'Attachment digest differs from decoded bytes')
+    else:
+        require(decoded is not None, 'Missing attachment content')
+        sha = decoded
+    return sha, len(raw) if raw is not None else item.get('content_bytes')
 
 
 def merge_identity(result_id, head, replies):
@@ -171,13 +202,7 @@ class Revisions:
                 ids.update(self.shortnote_ids_by_sha[a.get('sha256')])
         attached = {}
         for item in packet['attachments']:
-            if 'content_sha256' in item:
-                sha, size = item['content_sha256'], item.get('content_bytes')
-                require(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha),
-                        'Invalid projected attachment digest')
-            else:
-                raw = base64.b64decode(item['content_b64'])
-                sha, size = hashlib.sha256(raw).hexdigest(), len(raw)
+            sha, size = attachment_fingerprint(item)
             ref = known.get(sha, {})
             if size is None:
                 size = ref.get('bytes')
@@ -310,7 +335,7 @@ class Revisions:
                'name': 'sent-note-' + ref['sha256'] + suffix}
         with tempfile.TemporaryDirectory(prefix='sent-note-') as temp:
             path = Path(temp) / ref['name']
-            path.write_bytes(base64.b64decode(item['content_b64']))
+            path.write_bytes(strict_base64(item['content_b64']))
             ledger.releases.preserve_task(path, ref['release_tag'])
             verify_artifacts({'artifacts': [ref]}, ledger.releases, temp)
         return ref

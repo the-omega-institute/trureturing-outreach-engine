@@ -72,7 +72,8 @@ pub(super) fn inputs(snapshot: &Value, secret: &[u8]) -> Result<String> {
     ]))
 }
 pub(super) fn unchanged(input: &Value, cached: &Value, secret: &[u8]) -> Result<bool> {
-    Ok(cached["inputs_hash"] == inputs(&input["snapshot"], secret)?)
+    Ok(cached["inputs_hash"].is_string()
+        && cached["inputs_hash"] == inputs(&input["snapshot"], secret)?)
 }
 
 // Only fixed categories enter public logs. Gate diagnostics and signed records

@@ -592,3 +592,69 @@ fn shadow_deferral_keeps_legacy_executor_eligible_in_same_tick() {
     assert!(outreach_core::ingest::unstarted(child));
     assert_eq!(input["snapshot"]["rows"], before);
 }
+
+#[test]
+fn planner_follows_reverse_ordered_dependencies_coverage_and_identity_edges() {
+    let cases = python_cases();
+    let mut input = cases
+        .iter()
+        .find(|c| c["id"] == "shadow-exact-envelope")
+        .unwrap()["input"]
+        .clone();
+    let root = input["snapshot"]["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let make_row = |id: String, inputs: Value| {
+        object([
+            ("id", string(id)),
+            ("kind", string("shortnote")),
+            ("state", string("queued")),
+            ("request", object([("inputs", inputs)])),
+            ("data", object([("result", object([]))])),
+        ])
+    };
+    let rows = input["snapshot"]["rows"].as_array_mut().unwrap();
+    // Reverse arrival order forces a scan-based closure to revisit the whole
+    // ledger at every depth. Coverage links the far end to another identity.
+    rows.push(make_row(
+        "synthetic-family".into(),
+        object([("problem_id", string("synthetic-covered"))]),
+    ));
+    for index in (0..1024).rev() {
+        let parent = if index == 0 {
+            root.clone()
+        } else {
+            format!("synthetic-chain-{}", index - 1)
+        };
+        rows.push(make_row(
+            format!("synthetic-chain-{index}"),
+            object([(
+                "note_sources",
+                Value::Array(vec![object([("task_id", string(parent))])]),
+            )]),
+        ));
+    }
+    let expected: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+    rows.push(make_row("synthetic-unrelated".into(), object([])));
+    input["snapshot"]["ledger_tables"]["pipeline_state"]["rows"] = Value::Array(vec![object([
+        ("key", string("note-coverage:synthetic-chain-1023")),
+        (
+            "payload",
+            object([
+                ("result_hash", string(digest(&object([])).unwrap())),
+                (
+                    "problem_ids",
+                    Value::Array(vec![string("synthetic-covered")]),
+                ),
+            ]),
+        ),
+    ])]);
+    let plan = invoke_args(&input, &["--plan"]);
+    assert_eq!(plan["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["plans"][0]["rows"], Value::Array(expected));
+    assert_eq!(
+        plan["plans"][0]["state_keys"],
+        Value::Array(vec![string("note-coverage:synthetic-chain-1023")])
+    );
+}

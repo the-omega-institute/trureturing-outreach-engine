@@ -18,22 +18,25 @@ fn links(row: &Value) -> BTreeSet<String> {
         .collect()
 }
 pub(super) fn identities(row: &Value, snapshot: &Value) -> BTreeSet<String> {
+    let coverage = array(&snapshot["ledger_tables"]["pipeline_state"]["rows"])
+        .iter()
+        .find(|state| state["key"] == format!("note-coverage:{}", s(&row["id"])));
+    identities_with_coverage(row, coverage)
+}
+fn identities_with_coverage(row: &Value, coverage: Option<&Value>) -> BTreeSet<String> {
     let mut ids = gates::problem_ids(row);
     // Share publication's exact identities, including publication_loop.note_id.
     // Those identities also find related rows carrying joint-work decisions.
     ids.extend(publication::identities(row, &Value::Null));
-    for state in array(&snapshot["ledger_tables"]["pipeline_state"]["rows"]) {
-        if state["key"] == format!("note-coverage:{}", s(&row["id"]))
-            && crate::note_chain::result_hash(row)
-                .is_ok_and(|h| state["payload"]["result_hash"] == h)
-        {
-            ids.extend(
-                array(&state["payload"]["problem_ids"])
-                    .iter()
-                    .map(|v| s(v).to_owned()),
-            );
-            ids.insert(s(&state["payload"]["note_id"]).to_owned());
-        }
+    if let Some(state) = coverage
+        && crate::note_chain::result_hash(row).is_ok_and(|h| state["payload"]["result_hash"] == h)
+    {
+        ids.extend(
+            array(&state["payload"]["problem_ids"])
+                .iter()
+                .map(|v| s(v).to_owned()),
+        );
+        ids.insert(s(&state["payload"]["note_id"]).to_owned());
     }
     ids.extend(
         array(&row["data"]["result"]["packet"]["problem_ids"])
@@ -128,9 +131,28 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         ]));
     }
     let rows = array(&snapshot["rows"]);
+    let coverage: BTreeMap<_, _> = array(&snapshot["ledger_tables"]["pipeline_state"]["rows"])
+        .iter()
+        .enumerate()
+        .filter_map(|(index, state)| {
+            s(&state["key"])
+                .strip_prefix("note-coverage:")
+                .map(|id| (id, (index, state)))
+        })
+        .collect();
+    let by_id: BTreeMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (s(&r["id"]), i))
+        .collect();
     let indexed: BTreeMap<_, _> = rows
         .iter()
-        .map(|r| (s(&r["id"]), identities(r, snapshot)))
+        .map(|r| {
+            (
+                s(&r["id"]),
+                identities_with_coverage(r, coverage.get(s(&r["id"])).map(|(_, state)| *state)),
+            )
+        })
         .collect();
     let mut parents: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), links(r))).collect();
     let mut files = BTreeMap::<&str, BTreeSet<String>>::new();
@@ -172,7 +194,47 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
             refs.extend(files.get(hash.as_str()).into_iter().flatten().cloned());
         }
     }
+    // Build reverse edges once. A candidate then visits only its dependency
+    // closure, including backward source links and forward dependent links.
+    let mut dependents = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut by_identity = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut by_work = BTreeMap::<&str, Vec<&str>>::new();
+    for row in rows {
+        let id = s(&row["id"]);
+        for parent in &parents[id] {
+            dependents.entry(parent).or_default().insert(id);
+        }
+        for identity in &indexed[id] {
+            by_identity.entry(identity).or_default().insert(id);
+        }
+        let delivery = &row["data"]["mathesis_delivery"];
+        let metadata = &delivery
+            .get("collection_envelope")
+            .unwrap_or(&delivery["envelope"])["metadata"];
+        if truth(delivery) && truth(&metadata["work_id"]) {
+            by_work.entry(s(&metadata["work_id"])).or_default().push(id);
+        }
+    }
     let people = crate::registry::people(&snapshot["tables"])?;
+    let mut by_owner = BTreeMap::<&str, BTreeSet<usize>>::new();
+    for (index, person) in people.iter().enumerate() {
+        by_owner.entry(s(&person["id"])).or_default().insert(index);
+        for record in array(&person["records"]) {
+            by_owner.entry(s(&record["id"])).or_default().insert(index);
+        }
+    }
+    let all_refusals = array(&snapshot["tables"]["refusals"]["refusals"]);
+    let mut by_email = BTreeMap::<&str, BTreeSet<usize>>::new();
+    for (index, refusal) in all_refusals.iter().enumerate() {
+        for email in array(&refusal["emails"]) {
+            by_email.entry(s(email)).or_default().insert(index);
+        }
+    }
+    let all_results = array(&snapshot["tables"]["results"]["results"]);
+    let mut by_result = BTreeMap::<&str, Vec<usize>>::new();
+    for (index, result) in all_results.iter().enumerate() {
+        by_result.entry(s(&result["id"])).or_default().push(index);
+    }
     let mut plans = vec![];
     let mut completed = 0_u64;
     for row in rows.iter().filter(|r| {
@@ -191,34 +253,42 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         }
         let claimed_shadow =
             shadow(&snapshot["config"]) && (owns(row) || truth(&row["data"]["mathesis_delivery"]));
-        let children: Vec<_> = rows
-            .iter()
-            .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
-            .collect();
         let changed = truth(old) && !owns(row);
-        if claimed_shadow {
-            // Retain handles that still have delivery or reading-link work.
-        } else if changed {
-            if truth(&old["hold_reason"]) {
+        if !claimed_shadow {
+            if changed {
+                if truth(&old["hold_reason"]) {
+                    continue;
+                }
+            } else if old["phase"] == "conflict"
+                || exact(row, secret).is_err()
+                || (!owns(row) && truth(delivery))
+            {
+                // Reject ineligible notes before looking for any children.
                 continue;
             }
-        } else if (owns(row)
-            && old["phase"] == "delivered"
-            && row["data"]["mathesis_delivery"]["public_link"]["phase"] == "queued"
-            && children.is_empty())
-            || old["phase"] == "conflict"
-            || exact(row, secret).is_err()
-            || (!owns(row) && truth(&row["data"]["mathesis_delivery"]))
-            || children.iter().any(|r| {
-                !legacy_exact(r, row)
-                    || r["state"] != "queued"
-                    || !ingest::unstarted(r)
-                    || truth(&r["data"]["mathesis_delivery"])
-            })
+        }
+        let children: Vec<_> = dependents
+            .get(s(&row["id"]))
+            .into_iter()
+            .flatten()
+            .map(|id| &rows[by_id[id]])
+            .filter(|r| legacy_source(r, row) && r["state"] != "superseded")
+            .collect();
+        if !claimed_shadow
+            && !changed
+            && ((owns(row)
+                && old["phase"] == "delivered"
+                && delivery["public_link"]["phase"] == "queued"
+                && children.is_empty())
+                || children.iter().any(|r| {
+                    !legacy_exact(r, row)
+                        || r["state"] != "queued"
+                        || !ingest::unstarted(r)
+                        || truth(&r["data"]["mathesis_delivery"])
+                }))
         {
             continue;
         }
-        let mut selected = BTreeSet::from([s(&row["id"]).to_owned()]);
         let mut ids = indexed[s(&row["id"])].clone();
         let cached = &snapshot["blocked"][s(&row["id"])];
         ids.extend(
@@ -244,29 +314,47 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
         .find(|v| truth(v))
         .cloned()
         .unwrap_or(Value::Null);
-        for other in rows {
-            let d = &other["data"]["mathesis_delivery"];
-            let m = &d.get("collection_envelope").unwrap_or(&d["envelope"])["metadata"];
-            if truth(&work) && truth(d) && m["work_id"] == work {
-                selected.insert(s(&other["id"]).to_owned());
+        let mut selected = BTreeSet::new();
+        let mut pending = vec![s(&row["id"]).to_owned()];
+        pending.extend(
+            by_work
+                .get(s(&work))
+                .into_iter()
+                .flatten()
+                .map(|id| (*id).to_owned()),
+        );
+        let mut pending_ids: Vec<_> = ids.iter().cloned().collect();
+        while !pending.is_empty() || !pending_ids.is_empty() {
+            while let Some(identity) = pending_ids.pop() {
+                pending.extend(
+                    by_identity
+                        .get(identity.as_str())
+                        .into_iter()
+                        .flatten()
+                        .map(|id| (*id).to_owned()),
+                );
             }
-        }
-        loop {
-            let before = (selected.len(), ids.len());
-            for other in rows {
-                let other_ids = &indexed[s(&other["id"])];
-                let parents = &parents[s(&other["id"])];
-                if selected.contains(s(&other["id"]))
-                    || !ids.is_disjoint(other_ids)
-                    || !selected.is_disjoint(parents)
-                {
-                    selected.insert(s(&other["id"]).to_owned());
-                    selected.extend(parents.iter().cloned());
-                    ids.extend(other_ids.iter().cloned());
+            while let Some(id) = pending.pop() {
+                if !selected.insert(id.clone()) {
+                    continue;
                 }
-            }
-            if (selected.len(), ids.len()) == before {
-                break;
+                if let Some(links) = parents.get(id.as_str()) {
+                    pending.extend(links.iter().cloned());
+                }
+                pending.extend(
+                    dependents
+                        .get(id.as_str())
+                        .into_iter()
+                        .flatten()
+                        .map(|id| (*id).to_owned()),
+                );
+                if let Some(identities) = indexed.get(id.as_str()) {
+                    for identity in identities {
+                        if ids.insert(identity.clone()) {
+                            pending_ids.push(identity.clone());
+                        }
+                    }
+                }
             }
         }
         let mut tables = object([
@@ -283,49 +371,52 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
             ),
             ("author_policy", snapshot["tables"]["author_policy"].clone()),
         ]);
-        let owners: Vec<_> = array(&row["request"]["inputs"]["owner_ids"])
+        let owners = array(&row["request"]["inputs"]["owner_ids"])
             .iter()
-            .chain(std::iter::once(&row["request"]["owner"]))
-            .cloned()
+            .chain(std::iter::once(&row["request"]["owner"]));
+        let selected_people: BTreeSet<_> = owners
+            .flat_map(|id| by_owner.get(s(id)).into_iter().flatten().copied())
             .collect();
-        let people: Vec<_> = people
+        let contacts = selected_people
             .iter()
-            .filter(|p| {
-                owners.contains(&p["id"])
-                    || array(&p["records"])
-                        .iter()
-                        .any(|r| owners.contains(&r["id"]))
-            })
+            .flat_map(|i| array(&people[*i]["records"]).iter().map(owner_contact))
             .collect();
-        let contacts = people
+        let selected_refusals: BTreeSet<_> = selected_people
             .iter()
-            .flat_map(|p| array(&p["records"]).iter().map(owner_contact))
+            .flat_map(|i| array(&people[*i]["emails"]).iter())
+            .flat_map(|email| by_email.get(s(email)).into_iter().flatten().copied())
             .collect();
-        let emails: BTreeSet<_> = people
-            .iter()
-            .flat_map(|p| array(&p["emails"]).iter().map(s))
-            .collect();
-        let refusals = array(&snapshot["tables"]["refusals"]["refusals"])
-            .iter()
-            .filter(|r| array(&r["emails"]).iter().any(|e| emails.contains(s(e))))
-            .map(|r| fields(r, &["emails"]))
+        let refusals = selected_refusals
+            .into_iter()
+            .map(|i| fields(&all_refusals[i], &["emails"]))
             .collect();
         tables["contacts"] = object([("contacts", Value::Array(contacts))]);
         tables["refusals"] = object([("refusals", Value::Array(refusals))]);
-        let results = array(&snapshot["tables"]["results"]["results"])
+        let selected_results: BTreeSet<_> = ids
             .iter()
-            .filter(|r| ids.contains(s(&r["id"])))
-            .cloned()
+            .flat_map(|id| by_result.get(id.as_str()).into_iter().flatten().copied())
             .collect();
-        tables["results"] = object([("results", Value::Array(results))]);
-        let state_keys = array(&snapshot["ledger_tables"]["pipeline_state"]["rows"])
+        tables["results"] = object([(
+            "results",
+            Value::Array(
+                selected_results
+                    .into_iter()
+                    .map(|i| all_results[i].clone())
+                    .collect(),
+            ),
+        )]);
+        let mut selected_states: Vec<_> = selected
             .iter()
-            .filter(|r| {
-                s(&r["key"])
-                    .strip_prefix("note-coverage:")
-                    .is_some_and(|id| selected.contains(id))
-            })
-            .map(|r| r["key"].clone())
+            .filter_map(|id| coverage.get(id.as_str()))
+            .collect();
+        selected_states.sort_by_key(|(index, _)| *index);
+        let state_keys = selected_states
+            .into_iter()
+            .map(|(_, state)| state["key"].clone())
+            .collect();
+        let selected_rows: BTreeSet<_> = selected
+            .iter()
+            .filter_map(|id| by_id.get(id.as_str()).copied())
             .collect();
         plans.push(object([
             ("id", row["id"].clone()),
@@ -337,9 +428,9 @@ fn select(snapshot: &Value, secret: &[u8], requested: Option<&Value>) -> Result<
             (
                 "rows",
                 Value::Array(
-                    rows.iter()
-                        .filter(|r| selected.contains(s(&r["id"])))
-                        .map(|r| r["id"].clone())
+                    selected_rows
+                        .into_iter()
+                        .map(|i| rows[i]["id"].clone())
                         .collect(),
                 ),
             ),

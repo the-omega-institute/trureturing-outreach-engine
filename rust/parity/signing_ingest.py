@@ -178,7 +178,7 @@ def write_inputs(directory, values):
         (directory / f'{family}-{n:04d}-{digest(value)}.json').write_text(canonical(value))
 
 
-def sent_revision_snapshot(snapshot, path, review, envelope, *, repair, link):
+def sent_revision_snapshot(snapshot, path, review, envelope, *, repair, link, attachment_mode=None):
     """Real note PASS + verified sent attachment, exercising both revision gates."""
     shutil.copyfile(snapshot, path)
     tasks = Tasks(path, clock=lambda: NOW - 20)
@@ -202,6 +202,11 @@ def sent_revision_snapshot(snapshot, path, review, envelope, *, repair, link):
                   'subject': 'Synthetic revision', 'body': 'Synthetic checked reply', 'problem_ids': [result_id],
                   'attachments': [{'name': 'note-v2.pdf', 'media_type': 'application/pdf', 'content_b64': base64.b64encode(raw).decode()}],
                   'thread_id': 'synthetic-thread', 'latest_inbound_message_id': '<synthetic@example.invalid>', 'user_decision_ever': False}
+        attachment = packet['attachments'][0]
+        if attachment_mode in ('dual-match', 'dual-mismatch'):
+            attachment['content_sha256'] = sha if attachment_mode == 'dual-match' else '0' * 64
+        elif attachment_mode is not None:
+            attachment['content_b64'] = attachment_mode
         reply_req = {**req, 'id': 'sent-reply', 'kind': 'reply', 'workflow_hash': control.workflow('reply'), 'inputs': {'result_id': result_id}}
         reply = tasks.add(reply_req)
         tasks.update(reply['id'], reply['revision'], 'verified', {'result': {'outcome': 'completed', 'packet': packet, 'artifacts': []},
@@ -371,6 +376,16 @@ def main():
             expected, actual = compare(derived, directory, root, KEY, passes=4, generation=7, now=NOW)
             assert canonical(expected) == canonical(actual), label
             assert bool(expected['errors'][0]) == (not link), label
+            cases += 1; replay_passes += 4; rejected += sum(len(e) for e in expected['errors'])
+        for index, mode in enumerate(('dual-match', 'dual-mismatch', 'YQ==extra', 'Y Q==', 'YQ===', 'YWJj=', 'YR==')):
+            label = f'sent-attachment-{index}'
+            derived = folder / (label + '.sqlite3')
+            value = sent_revision_snapshot(snapshot, derived, review, envelopes['mathesis'],
+                                           repair=True, link=True, attachment_mode=mode)
+            directory = folder / label;write_inputs(directory, [('mathesis', value)])
+            expected, actual = compare(derived, directory, root, KEY, passes=4, generation=7, now=NOW)
+            assert canonical(expected) == canonical(actual), label
+            assert bool(expected['errors'][0]) == (mode != 'dual-match'), label
             cases += 1; replay_passes += 4; rejected += sum(len(e) for e in expected['errors'])
         for n, (before, after) in enumerate([
             ('2026-11-24T01:02:03.000001Z', '2026-11-24T01:02:03.000002Z'),

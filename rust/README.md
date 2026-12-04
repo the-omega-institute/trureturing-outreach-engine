@@ -1685,17 +1685,28 @@ replies enter the snapshot. Planning still sees every shortnote and mathesis row
 Execution prompts, provider responses, unrelated request context and reply
 thread history are omitted. They are not replaced in the durable ledger: native
 edits are applied as a data-key delta against the projected input, after the
-snapshot and row revision checks, preserving omitted fields in the full row.
+snapshot and row revision checks. Only `note_chain`, `mathesis_delivery`,
+`hold_kind`, `joint_work`, `authorship`, `continuation_id` and
+`note_chain_successor` are editable, and each crosses the wire in full. Any
+insertion, replacement or deletion of another data key is rejected atomically,
+so trimmed or omitted values cannot overwrite full ledger values.
 
 The field audit follows every snapshot access in `note_chain.rs`,
 `note_chain/{scope,blocked,telemetry,projection}.rs`, `note_chain_persistence.rs`
 and the CLI bridge, including the transitive calls below. The adapter hashes
-original values before trimming them. Row `_note_chain_projection.result_hash`
+original values before trimming them. Snapshot construction projects rows once,
+indexes their originals, and computes additional digests only for referenced
+source rows, coverage records and uplift parents. Queued unrelated reports and
+unused previous-result payloads need no digest. Row `_note_chain_projection.result_hash`
 keeps the original result digest for review bindings, coverage, ownership,
 source-version gates, prior-work evidence and signed delivery construction.
 Packet `_note_chain_sha256` keeps the original complete packet digest for sent
-receipts, including its body and attachments. Both have raw-value fallbacks.
-These transport annotations stay outside durable task data.
+receipts, including its body and attachments. Packets without a sent receipt
+retain a constant truthiness marker instead of a digest. Raw snapshots use the
+original values; a projected result missing a required digest fails closed.
+These transport annotations stay outside durable task data. Refusal status uses
+the same row projection and always includes the original result digest, keeping
+large cached result bodies out of the status bridge's 32 MiB input bound.
 
 | Rust consumer | Row inputs retained by the adapter |
 | --- | --- |
@@ -1719,13 +1730,15 @@ binary64, while omitting all previous-result payloads. Raw snapshots continue to
 use `python_eq`; incomplete or invalid digest annotations fail closed. Rust owns
 the gate and all policy decisions.
 
-Canonical base64 attachments become `{name, content_sha256, content_bytes}`.
-Strict Python decoding limits this optimization to encodings shared by both
-implementations. Malformed and nonstandard encodings retain `content_b64` and
-follow the existing decoders: Rust's permissive path and Python's existing
-exceptions remain unchanged. Attachment digest annotations take precedence when
-present, and invalid digest strings fail closed. A nonempty packet override
-remains nonempty after trimming, preserving its precedence over the result packet.
+Valid base64 attachments become `{name, content_sha256, content_bytes}`.
+Python and Rust enforce the same ASCII alphabet, exact quartet length, terminal
+padding and absence of trailing data, independently of Python version. Nonzero
+pad bits remain accepted in both implementations. Malformed encodings retain
+`content_b64` on the wire and are refused by both implementations. Digest-only
+attachments remain supported; when both digest and bytes are present, the digest
+must match the decoded bytes. Projection preserves conflicting evidence for
+refusal rather than replacing its digest. A nonempty packet override remains
+nonempty after trimming, preserving its precedence over the result packet.
 
 Reports, self-audits, author contacts, previous-result payloads, packet bodies,
 execution context and unused descriptor fields are omitted. Full signed reviews,
@@ -1740,7 +1753,13 @@ The size regression uses 6,707 shortnotes, 543 mathesis rows and 1,494 verified
 replies with long result/previous-result reports, audit/contact payloads and
 multi-MiB reply/override attachments. It measures serialized raw rows above
 300 MiB, asserts a full projected planning request below 10% of the 224 MiB input
-bound, and exercises the native planner. Additional parity cases cover raw and
+bound, and requires snapshot construction plus the native planning call to finish
+within a generous five seconds (excluding synthetic fixture construction and
+SQLite loading). The planner indexes parent IDs, identities, coverage, work IDs
+and policy-table lookups once, rejects ineligible notes before child lookup, and
+walks each selected dependency closure without rescanning unrelated rows. The
+sent-revision gate also indexes source rows and coverage once per reduction.
+Additional parity cases cover raw and
 projected plans, rescopes, reducer outcomes, sent-revision evidence, malformed
 base64, numeric previous-result equality and preservation of durable data.
 

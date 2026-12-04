@@ -57,6 +57,9 @@ the original Release asset. While any quarantine is active, reconciliation can
 verify a matching Sent message but cannot infer `not-sent`. An identified
 quarantine blocks only that task's mailbox writes; an unidentified quarantine
 blocks every send and owner-draft write. Other identified tasks can still send.
+Quarantines record `validated`: only bytes that passed immutable-name and exact
+byte validation may supply a task identity. A parseable task ID in rejected
+bytes, or an older marker without validation evidence, remains unidentified.
 
 Every tick retries quarantined receipts. Once the bytes verify and replay against
 the original task and reservation, the coordinator removes that quarantine,
@@ -65,25 +68,51 @@ restores the task's prior state when its last quarantine clears, and retains a
 send-call receipt remains a permanent barrier against another submission even
 when Sent Items has no visible copy.
 
-For evidence that cannot be repaired, an operator can stage a signed retirement:
+For a quarantined asset that was deleted or is permanently unreadable, stage a
+signed operator retirement without downloading that asset:
 
 ```sh
 python3 -m managed.control send-journal-resolve \
   --quarantine 'send-journal-quarantine:<identity-hash>' \
   --task 'synthetic-task-id' \
-  --reason 'Investigation and evidence establishing the affected task; retire its letter'
+  --reason 'Synthetic investigation: original asset deleted; retire the affected letter'
 ```
 
-Use the exact quarantine key from the ledger's `pipeline_state`. Retirement
-requires an identified receipt and must keep its recorded task. An unidentified
-receipt must first load, verify and replay; a reason alone cannot release its
-global barrier. The command stages an immutable `journal-resolution-` request bound to the current quarantine;
-the serialized coordinator verifies its signature and binding. Retirement keeps
-the original Release evidence and the recorded reason, removes the active
-quarantine, and permanently excludes the affected task from sending, including
-if it is later reintroduced or re-routed. It never authorizes a retry. Unrelated
-tasks resume normally. Replaying the same resolution is idempotent; a stale or
-forged resolution is refused.
+Use the exact active quarantine key from `pipeline_state`. Investigate the
+original Release asset identity, task/attempt handles and reservations first;
+include the evidence references and the reason the bytes cannot be recovered in
+`--reason`. An identified receipt must retain its original task, even if that
+task has been deleted from the current ledger. This operation never retries mail.
+
+For an **unidentified** receipt, use the explicit conservative scope:
+
+```sh
+python3 -m managed.control send-journal-resolve \
+  --quarantine 'send-journal-quarantine:<identity-hash>' \
+  --all-mail-tasks \
+  --reason 'Synthetic investigation: permanently unreadable receipt; retire every possible mail task in this snapshot'
+```
+
+This retires every first-contact/reply task in the current snapshot, plus orphaned
+queue, attempt and reservation identities. Review this consequence before staging.
+The command signs a schema-2 record containing the exact quarantine hash and the
+sorted affected task IDs, then uploads an immutable `journal-resolution-` request.
+The serialized coordinator verifies the HMAC signature, asset identity, quarantine
+binding and complete current scope. If the unidentified scope changes before
+ingestion, the request is refused; inspect the new snapshot and stage a new record.
+A forged record, omitted task, stale quarantine or changed task identity is refused.
+Previously staged schema-1 identified retirements remain supported.
+
+Retirement moves the full quarantine entry to `send-journal-resolved:`, retaining
+its original asset metadata, task identity (including null), operator signature,
+reason, affected identities and resolution time. It retains any surviving Release
+asset and never marks it as replayed, ingested or eligible for pruning. The
+coordinator does not need the missing bytes. Every affected task is held with
+`hold_kind: send-journal-retired`; the permanent identity barrier also protects
+missing tasks if reintroduced, or existing tasks if re-routed. Other quarantines
+keep their independent barriers. Replaying the same signed record is idempotent.
+Unrelated tasks may resume after retirement; no affected task gains permission
+to send or infer an original attempt was not sent.
 
 The five-second receipt I/O budget is reserved before recording the send-call
 boundary. After readback verifies, delivery checks actual authority expiry and
@@ -91,16 +120,43 @@ can proceed with the reserved send window. It does not reapply an elapsed I/O
 deadline. Bounded deletion of receipts covered by all retained snapshots runs
 after delivery, outside the preflight validity window.
 
-Recognized deterministic delivery refusals (changed workflow or exact review,
-owner gates, and an already answered cross-conversation reply) keep their state
-and record `delivery_blocker` with the task revision, packet hash, workflow,
-review, latest saved mailbox observation, the decisions table, and contact
-identity and owner-controlled state. Lifting an owner hold rechecks immediately.
-The existing recheck ledger delays them for six hours, or until the binding changes. They consume no delivery units
-while deferred. Existing terminal holds, transient retries, original uncertain
-attempt reconciliation and stale-draft recovery keep their existing behavior.
-Eligible owner drafts still save before automatic mail and saved-draft
-reconciliation. Backed-off drafts yield to sendable mail.
+Delivery evaluates mailbox-free owner, workflow, exact review, route and policy
+refusal gates before preflight and mailbox writes. Deterministically blocked
+rows keep their state and record `delivery_blocker`
+with task revision, packet hash, workflow, review, latest saved mailbox
+observation, decisions/refusals tables and contact ownership. Existing automatic
+attempts and saved drafts keep their original handles while gated. The recheck ledger
+backs off eligibility checks for six hours, or until that binding changes.
+After all sendable work, blocked original attempts enter a read-only Sent batch,
+and saved owner drafts retain their independent owner-sent recheck. A match
+records verified send evidence; these observations never send, save, revise or
+delete mail. Unattempted blocked rows need no mailbox reads. A current-conversation
+table-3 refusal retains its existing permanent `held` / `delivery-terminal`
+outcome for automatic letters and unattempted owner drafts. Clearing the refusal
+does not release that letter without review. Other changed eligibility bindings
+can recheck immediately. Existing
+stale-draft conflict observations retain their separate read-only recovery path:
+those observations are required before a reviewer can rebind the workflow. They
+never authorize mail; the current gates still precede any subsequent write.
+
+Eligible owner drafts still save first. Within each delivery group, new first
+contacts precede replies and original-attempt readbacks; saved thread/history
+size orders otherwise comparable rows, followed by deferred-first rotation.
+The shared original-attempt Sent readback runs after cheap new sends and before
+the rows that need it, using only attempts present at tick entry. Each original
+lookup logs `delivery-row <task-id> readback <seconds>s`, including failures,
+without recipient names or addresses. Batch rows include the shared scan duration;
+those row durations overlap and must not be summed as total tick time.
+
+Each send retains its own preflight. Once the durable base and capacity have
+been admitted, a row with less than 30 seconds of validity gets one fresh
+preflight if the tick still admits work. An expired first preflight uses that
+same single retry. Shared Inbox/Sent observations older than the dispatch margin
+are discarded and read again; their timestamps are never extended. A failed or
+still-short refresh aborts the row. No refresh occurs after send intent or a
+send-call boundary. Capacity remains required before intent, unread receipt
+barriers still prohibit not-sent inference, and a verified send-call receipt
+leaves only actual authority expiry before submission.
 
 Private log timing lines `delivery-policy-snapshot`, `delivery-preflight-mailbox`,
 `delivery-draft-create`, `delivery-send-call` and `delivery-sent-readback` contain
@@ -110,7 +166,8 @@ the tick. Drafts conflict checks and each first-contact creation read the comple
 Drafts folder immediately without using the shared history cache. Drafts history
 does not set the validity window of a preflight that uses Inbox/Sent evidence.
 Uncapped searches remain fresh on every call. Shared observations expire after
-60 seconds; a second preflight cannot extend their validity. Confirmed local
+60 seconds; a second preflight reuses them only with the dispatch margin and
+otherwise reads them again. Confirmed local
 draft/send writes update these snapshots, and each send retains its own
 preflight, policy and original attempt. Sent readback always uses its original
 handle and reads Graph again.

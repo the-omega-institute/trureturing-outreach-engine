@@ -884,6 +884,10 @@ class GraphMailbox:
 
     def preflight(self, packet, request, allow_draft_id=None):
         started = self.clock()
+        if any(started - at > 30 for folder, at in self._history_observed.items() if folder != 'drafts'):
+            self._history_folders = {}
+            self._history_observed = {}
+            self._history_started = None
         self._preflight_history_started = started
         account=self.verify_owner()
         require(account == packet['sender'], 'Approved sender differs from actual mailbox owner')

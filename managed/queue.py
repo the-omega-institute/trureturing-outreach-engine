@@ -368,6 +368,13 @@ class Queue:
                 "Insufficient send validity margin; repeat fresh checks")
         return policy["revision"]
 
+    def admit_dispatch(self, item):
+        require(not getattr(self, 'journal_block_all', False)
+                and item not in getattr(self, 'journal_blocked_tasks', set()), 'Send journal evidence unresolved')
+        if self.journal_admit and not self.journal_admit(base=True):return False
+        self._admitted_dispatch = item
+        return True
+
     def dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
         try:
             return self._dispatch(item, transport, authority, recipient_keys)
@@ -382,7 +389,9 @@ class Queue:
                 and item not in getattr(self, 'journal_blocked_tasks', set()), 'Send journal evidence unresolved')
         # Capacity and the reviewed-task base must precede the intent transaction.
         # A deferred row has not consumed a submission or changed queue state.
-        if getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
+        admitted = getattr(self, '_admitted_dispatch', None) == item
+        self._admitted_dispatch = None
+        if not admitted and getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
         require(not getattr(self, 'journal', None) or getattr(transport,'tracks_send_call',False),
                 'Journal delivery requires a tracked transport')
         require(not getattr(self, 'journal', None) or not any(e['action']=='send-call' for e in self.events(item)),

@@ -172,13 +172,15 @@ class DeliveryThreadRecipientTests(unittest.TestCase):
 
     def test_refusal_and_changed_packet_still_block_mail(self):
         row, _, box = self.run_delivery(refused=True)
-        self.assertIn('Table 3', row['data']['last_error'])
+        self.assertEqual(row['data']['last_error'], 'Recipient has an active table-3 boundary')
+        self.assertIn('delivery_blocker', row['data'])
         box.save_draft.assert_not_called()
         box.submit.assert_not_called()
 
     def test_refusal_still_blocks_automatic_send(self):
         row, _, box = self.run_delivery(route='auto', refused=True)
-        self.assertIn('Table 3', row['data']['last_error'])
+        self.assertEqual(row['data']['last_error'], 'Recipient has an active table-3 boundary')
+        self.assertIn('delivery_blocker', row['data'])
         box.submit.assert_not_called()
 
     def test_changed_packet_cannot_use_exact_pass(self):

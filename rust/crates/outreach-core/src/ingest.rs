@@ -394,6 +394,7 @@ impl<'a> Replay<'a> {
         if self.seen(&digest(v)?) {
             return Ok(());
         }
+        let secret = std::str::from_utf8(key).unwrap_or("").to_owned();
         let key = s(&v["key"]);
         let entry = self.state(key);
         require(
@@ -402,6 +403,29 @@ impl<'a> Replay<'a> {
                 && digest(&entry)? == v["entry_hash"],
             "Journal quarantine changed",
         )?;
+        if v["schema_version"].as_u64() == Some(2) {
+            let plan = crate::send_journal::operator_resolution(&object([
+                ("value", v.clone()),
+                ("secret", string(secret)),
+                ("entry", entry),
+                ("tables", self.tables.clone()),
+                ("at", self.now.into()),
+            ]))?;
+            self.clear_state(key)?;
+            self.set_state(
+                &key.replace("send-journal-quarantine:", "send-journal-resolved:"),
+                plan["payload"].clone(),
+            )?;
+            for row in array(&plan["tasks"]) {
+                let index = self
+                    .rows("tasks")
+                    .iter()
+                    .position(|r| r["id"] == row["id"])
+                    .unwrap();
+                self.replace_row("tasks", index, row.clone())?;
+            }
+            return self.control(v);
+        }
         let id = &v["task_id"];
         let task = self.task(id).unwrap_or(Value::Null);
         let remaining = self.rows("pipeline_state").iter().any(|e| {

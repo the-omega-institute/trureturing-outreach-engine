@@ -155,8 +155,8 @@ def fixture(root):
                           'reason':'Synthetic operator corrected reviewer profile',
                           **reset_binding(tasks, reset_row['id'])})
     journal_asset = {'name':'send-journal-synthetic-malformed.json'}
-    journal_entry = {'asset':journal_asset,'task_id':'journal-retire','reason':'Synthetic malformed receipt'}
-    journal_key = 'send-journal-quarantine:' + 'e'*64
+    journal_entry = {'asset':journal_asset,'validated':True,'task_id':'journal-retire','reason':'Synthetic malformed receipt'}
+    journal_key = 'send-journal-quarantine:' + hashlib.sha256(control.input_identity(journal_asset).encode()).hexdigest()
     add('journal-retire', 'reply', 'held', {'result':research,'hold_kind':'send-journal',
         'send_journal_quarantine':{'asset':journal_asset,'state':'awaiting-mailbox'}})
     tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(journal_key,canonical(journal_entry)))
@@ -260,6 +260,25 @@ def main():
             unsigned = {k:v for k,v in resolution.items() if k != 'signature'}
             scenarios.append(('journal-resolution-changed-'+field, [('journal-resolution', sign({**unsigned,field:value}))]))
         scenarios.append(('journal-resolution-forged', [('journal-resolution', {**resolution,'reason':'forged'})]))
+        v2=sign({'schema_version':2,'key':resolution['key'],'entry_hash':resolution['entry_hash'],
+                 'task_ids':['journal-retire'],'reason':'Synthetic missing asset; permanently retire'})
+        scenarios.append(('journal-v2-identified-replay',[('journal-resolution',v2)]*2))
+        from managed import send_journal
+        from managed.scenario_contract import dump
+        tasks=Tasks(snapshot,clock=lambda:NOW)
+        try:
+            asset={'name':'send-journal-unidentified.json'}
+            observed=send_journal.native('quarantine',observed={'asset':asset,'receipt':None},task=None)
+            tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(observed['key'],canonical(observed['payload'])))
+            scope=send_journal.native('resolution-scope',entry=observed['payload'],tables=dump(tasks))
+            unknown=sign({'schema_version':2,'key':observed['key'],'entry_hash':digest(observed['payload']),
+                          'task_ids':scope,'reason':'Synthetic unreadable receipt; retire the entire snapshot scope'})
+        finally:tasks.close()
+        scenarios.append(('journal-v2-unidentified-replay',[('journal-resolution',unknown)]*2))
+        for field,value in [('task_ids',[]),('entry_hash','0'*64),('reason','')]:
+            unsigned={k:v for k,v in unknown.items() if k!='signature'}
+            scenarios.append(('journal-v2-changed-'+field,[('journal-resolution',sign({**unsigned,field:value}))]))
+        scenarios.append(('journal-v2-forged',[('journal-resolution',{**unknown,'reason':'forged'})]))
         reset_value = envelopes['independent-review-reset']
         scenarios.append(('reset-replay', [('independent-review-reset', reset_value)] * 2))
         for field, value in [('review_digest','0'*64), ('row_revision',True), ('row_revision',999), ('reason','')]:

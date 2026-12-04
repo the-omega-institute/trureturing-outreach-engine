@@ -149,6 +149,11 @@ pub fn execute(
             &param(0, "row"),
             operation == "clear_capacity_failure",
         )?,
+        "replacement_quota" => {
+            result = pool
+                .replacement_quota(replay, ports, &arg(0), &arg(1), &arg(2))?
+                .into();
+        }
         _ => return Err(outreach_canon::Error::new("Unsupported pool operation").into()),
     }
     if canonical(&pool.runtime)? != canonical(&case["expected_runtime"])?

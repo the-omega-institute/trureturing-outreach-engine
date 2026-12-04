@@ -54,6 +54,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.sandbox-lifecycle.v1" {
+        let response = outreach_core::sandbox_lifecycle::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.deposition-page.v1" {
         let response = outreach_core::deposition_inventory::page(
             &request["rows"],

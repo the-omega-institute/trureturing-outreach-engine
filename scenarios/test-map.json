@@ -4077,5 +4077,98 @@
   ],
   "test_automation.AutomationTests.test_submission_budget_pending_cleanup_can_finish_before_refusal": [
     "delivery-test_automation-AutomationTests-test_submission_budget_pending_cleanup_can_finish_before_refusal-1"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_configured_bound_and_purpose_with_iso_operation_time": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_configured_bound_and_purpose_with_iso_operation_time-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_configured_bound_and_purpose_with_iso_operation_time-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_configured_bound_and_purpose_with_iso_operation_time-3"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_live_agent_uses_failure_recovery_before_pool_cleanup": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-5",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-6",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-7",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-8",
+    "pool-test_sandbox_pool-StuckReviveTests-test_live_agent_uses_failure_recovery_before_pool_cleanup-9"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_missing_retire_action_drains_without_deleting_and_rechecks": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-5",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-6",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-7",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-8",
+    "pool-test_sandbox_pool-StuckReviveTests-test_missing_retire_action_drains_without_deleting_and_rechecks-9"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_mixed_group_retires_only_stuck_and_keeps_healthy_capacity-5"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_nested_interruption_persisting_past_bound_retires": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_nested_interruption_persisting_past_bound_retires-4"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-5",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-6",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-7",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-8",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-9",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-10",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-11",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-12",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-13",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-14",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-15",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-16",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-17",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-18",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-19",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-20",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-21",
+    "pool-test_sandbox_pool-StuckReviveTests-test_replacement_quota_records_check_keeps_work_and_backs_off_across_restore-22"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_revive_recovers_before_bound_without_retirement": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-5",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-6",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-7",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-8",
+    "pool-test_sandbox_pool-StuckReviveTests-test_revive_recovers_before_bound_without_retirement-9"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_stuck_revive_past_bound_retires_and_replaces_in_same_group": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-4",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-5",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_past_bound_retires_and_replaces_in_same_group-6"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_stuck_revive_within_bound_waits": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_within_bound_waits-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_within_bound_waits-2",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_within_bound_waits-3",
+    "pool-test_sandbox_pool-StuckReviveTests-test_stuck_revive_within_bound_waits-4"
+  ],
+  "test_sandbox_pool.StuckReviveTests.test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox": [
+    "pool-test_sandbox_pool-StuckReviveTests-test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox-1",
+    "pool-test_sandbox_pool-StuckReviveTests-test_unreconciled_result_keeps_its_agent_and_workspace_on_drained_sandbox-2"
   ]
 }

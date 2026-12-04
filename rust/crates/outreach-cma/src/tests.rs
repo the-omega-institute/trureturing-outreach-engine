@@ -697,6 +697,42 @@ fn sweep<'a>(
     }
 }
 #[test]
+fn stalled_retirement_requires_fresh_action_before_inventory_or_deletion() {
+    let empty = BTreeSet::new();
+    let previous = json(r#"{"require_retire_action":true}"#);
+    let now = 100.into();
+    let c = client(Fake::values(&[
+        r#"{"status":"reviving","lifecycle":{"actions":[]}}"#,
+    ]));
+    let retained = c
+        .cleanup_sandbox(sweep(&previous, &empty, &empty, &now))
+        .unwrap();
+    assert_eq!(retained["sandbox_retired"], false);
+    assert_eq!(
+        retained["reason"],
+        "CMA lifecycle does not advertise retire"
+    );
+    assert_eq!(c.transport.calls.lock().unwrap().len(), 1);
+    let c = client(Fake::values(&[
+        r#"{"status":"reviving","lifecycle":{"actions":["retire"]}}"#,
+        r#"{"items":[{"id":"agt_synthetic_foreign","status":"ready"}]}"#,
+    ]));
+    let retained = c
+        .cleanup_sandbox(sweep(&previous, &empty, &empty, &now))
+        .unwrap();
+    assert_eq!(retained["sandbox_retired"], false);
+    assert!(retained["operator_check"].is_object());
+    assert!(
+        c.transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call.method == "GET")
+    );
+}
+
+#[test]
 fn sandbox_retirement_preserves_foreign_agents_workspaces_and_uncertain_keys() {
     let empty = BTreeSet::new();
     let previous = object([]);

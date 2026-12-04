@@ -1,0 +1,400 @@
+//! Bounded lifecycle health and replacement quota recovery. The coordinator
+//! supplies observations and persists decisions; this policy performs no I/O.
+use crate::{Value, array, gates::instant_micros, object, s, sandbox_pool::remove, string, truth};
+use outreach_canon::{Error, Result, float};
+
+pub const REVIVE_STALL_SECONDS: u64 = 7200;
+
+pub fn stall_seconds(config: &Value) -> Result<u64> {
+    match config.get("revive_stall_seconds") {
+        None => Ok(REVIVE_STALL_SECONDS),
+        Some(v) => v.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+            Error::new("sandbox_pool.revive_stall_seconds must be a positive integer")
+        }),
+    }
+}
+
+fn timestamp(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .or_else(|| instant_micros(value).map(|n| n as f64 / 1_000_000.))
+}
+
+pub fn retire_allowed(sandbox: &Value) -> bool {
+    array(&sandbox["lifecycle"]["actions"])
+        .iter()
+        .any(|v| v == "retire")
+}
+
+pub fn observe(entry: &Value, sandbox: &Value, now: f64, bound: u64) -> Result<Value> {
+    let mut entry = entry.clone();
+    let lifecycle = &sandbox["lifecycle"];
+    let operation = &sandbox["operation"];
+    let pending = (sandbox["status"] == "reviving" || operation["purpose"] == "revive")
+        && lifecycle["result"]["state"] == "recoverable_pending"
+        && lifecycle["result"]["continuing"] == true;
+    let interrupted = truth(&lifecycle["interruption"]);
+    // A drained entry cannot return to admission. Refresh only its action gate
+    // while the existing task-failure and ownership reconciliation completes.
+    if entry["lifecycle_stall"]["broken"] == true {
+        entry["lifecycle_stall"]["retire_allowed"] = retire_allowed(sandbox).into();
+        return Ok(entry);
+    }
+    if !pending && !interrupted {
+        remove(&mut entry, "lifecycle_stall");
+        return Ok(entry);
+    }
+    let reason = if pending {
+        "revive"
+    } else {
+        "lifecycle_interruption"
+    };
+    let previous = &entry["lifecycle_stall"];
+    let same = previous["reason"] == reason && previous["operation_id"] == operation["id"];
+    let started = if pending {
+        timestamp(&operation["started_at"])
+    } else {
+        timestamp(&lifecycle["interruption"]["started_at"])
+            .or_else(|| timestamp(&lifecycle["interruption"]["at"]))
+    };
+    let since = started
+        .or_else(|| same.then(|| timestamp(&previous["since"])).flatten())
+        .unwrap_or(now);
+    entry["lifecycle_stall"] = object([
+        ("reason", string(reason)),
+        ("operation_id", operation["id"].clone()),
+        ("since", float(since)?),
+        ("broken", (now - since >= bound as f64).into()),
+        ("retire_allowed", retire_allowed(sandbox).into()),
+    ]);
+    Ok(entry)
+}
+
+/// One replacement reservation per drained Sandbox; group identity survives
+/// removal from the active pool and the cleanup list. No task handles change.
+pub fn replacement(records: &Value, entry: &Value) -> Value {
+    let mut records = array(records).to_vec();
+    if !records
+        .iter()
+        .any(|r| r["sandbox_id"] == entry["sandbox_id"])
+    {
+        records.push(object([
+            ("sandbox_id", entry["sandbox_id"].clone()),
+            ("group", entry["group"].clone()),
+        ]));
+    }
+    Value::Array(records)
+}
+
+pub fn create_due(records: &Value, group: &Value, now: f64) -> bool {
+    !array(records)
+        .iter()
+        .any(|r| r["group"] == *group && timestamp(&r["next_at"]).is_some_and(|at| now < at))
+}
+
+pub fn quota_waiting(row: &Value) -> bool {
+    row["data"]["recovery"]["kind"] == "sandbox-replacement-quota"
+        && row["data"]["recovery"]["status"] == "retry-scheduled"
+        && !truth(&row["data"]["operation_id"])
+        && !truth(&row["data"]["agent_id"])
+}
+
+pub fn quota(
+    records: &Value,
+    checks: &Value,
+    group: &Value,
+    now: f64,
+    reason: &str,
+) -> Result<Value> {
+    let mut records = array(records).to_vec();
+    let mut checks = array(checks).to_vec();
+    let mut handled = false;
+    for record in records.iter_mut().filter(|r| r["group"] == *group) {
+        handled = true;
+        let attempts = record["attempts"].as_u64().unwrap_or(0).saturating_add(1);
+        record["attempts"] = attempts.into();
+        record["next_at"] =
+            float(now + (60u64 * (1u64 << attempts.saturating_sub(1).min(6))).min(3600) as f64)?;
+        let check = object([
+            ("kind", string("cma-sandbox-replacement")),
+            ("reason", string(reason)),
+            ("http_status", 429.into()),
+            ("retry_at", record["next_at"].clone()),
+        ]);
+        checks.retain(|c| {
+            !(c["sandbox_id"] == record["sandbox_id"]
+                && c["check"]["kind"] == "cma-sandbox-replacement")
+        });
+        checks.push(object([
+            ("sandbox_id", record["sandbox_id"].clone()),
+            ("group", group.clone()),
+            ("check", check),
+        ]));
+    }
+    Ok(object([
+        ("handled", handled.into()),
+        ("replacements", Value::Array(records)),
+        ("checks", Value::Array(checks)),
+    ]))
+}
+
+pub fn clear(records: &Value, checks: &Value, group: &Value) -> Value {
+    let mut records = array(records).to_vec();
+    let ids: Vec<_> = records
+        .iter()
+        .filter(|r| r["group"] == *group)
+        .map(|r| r["sandbox_id"].clone())
+        .collect();
+    records.retain(|r| r["group"] != *group);
+    let checks = array(checks)
+        .iter()
+        .filter(|c| {
+            !(ids.contains(&c["sandbox_id"]) && c["check"]["kind"] == "cma-sandbox-replacement")
+        })
+        .cloned()
+        .collect();
+    object([
+        ("replacements", Value::Array(records)),
+        ("checks", Value::Array(checks)),
+    ])
+}
+
+pub fn request(input: &Value) -> Result<Value> {
+    let now = input["now"].as_f64().unwrap_or(0.);
+    match s(&input["operation"]) {
+        "validate" => Ok(stall_seconds(&input["config"])?.into()),
+        "observe" => observe(
+            &input["entry"],
+            &input["sandbox"],
+            now,
+            stall_seconds(&input["config"])?,
+        ),
+        "retire-allowed" => Ok(retire_allowed(&input["sandbox"]).into()),
+        "replacement" => Ok(replacement(&input["replacements"], &input["entry"])),
+        "create-due" => Ok(create_due(&input["replacements"], &input["group"], now).into()),
+        "quota-waiting" => Ok(quota_waiting(&input["task"]).into()),
+        "create-attempt" => {
+            let mut data = input["task"]["data"].clone();
+            if quota_waiting(&input["task"]) {
+                data["pool_create_started_at"] = float(now)?;
+                remove(&mut data, "recovery");
+                remove(&mut data, "last_error");
+            }
+            Ok(data)
+        }
+        "quota" => {
+            let mut result = if input["status"] == 429
+                && input["task"]["data"]["pool_create"] == true
+                && !truth(&input["task"]["data"]["operation_id"])
+                && !truth(&input["task"]["data"]["agent_id"])
+            {
+                quota(
+                    &input["replacements"],
+                    &input["checks"],
+                    &input["group"],
+                    now,
+                    s(&input["reason"]),
+                )?
+            } else {
+                object([("handled", false.into())])
+            };
+            if result["handled"] == true {
+                let mut task = input["task"].clone();
+                let record = array(&result["replacements"])
+                    .iter()
+                    .find(|r| r["group"] == input["group"])
+                    .expect("handled replacement");
+                task["state"] = string("provision-unknown");
+                task["data"]["last_error"] = input["reason"].clone();
+                task["data"]["recovery"] = object([
+                    ("kind", string("sandbox-replacement-quota")),
+                    ("scope", string("observation")),
+                    ("error_class", string("rate-limit")),
+                    ("status", string("retry-scheduled")),
+                    ("retry_state", string("provisioning")),
+                    (
+                        "reason",
+                        string("Replacement quota refused; reconcile the original create key"),
+                    ),
+                    ("next_at", record["next_at"].clone()),
+                ]);
+                result["task"] = task;
+            }
+            Ok(result)
+        }
+        "clear" => Ok(clear(
+            &input["replacements"],
+            &input["checks"],
+            &input["group"],
+        )),
+        _ => Err(Error::new("Invalid Sandbox lifecycle operation")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn json(raw: &str) -> Value {
+        outreach_canon::CanonValue::parse(raw).unwrap().into_value()
+    }
+    fn reviving() -> Value {
+        json(
+            r#"{"status":"reviving","operation":{"id":"op_synthetic","purpose":"revive","started_at":1000},"lifecycle":{"result":{"state":"recoverable_pending","continuing":true},"actions":["retire"]}}"#,
+        )
+    }
+
+    #[test]
+    fn revive_deadline_requires_continuing_pending_evidence() {
+        let entry = object([]);
+        assert_eq!(
+            observe(&entry, &reviving(), 8199., 7200).unwrap()["lifecycle_stall"]["broken"],
+            false
+        );
+        assert_eq!(
+            observe(&entry, &reviving(), 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+        for (key, value) in [("state", string("succeeded")), ("continuing", false.into())] {
+            let mut view = reviving();
+            view["lifecycle"]["result"][key] = value;
+            assert!(
+                observe(&entry, &view, 9000., 7200)
+                    .unwrap()
+                    .get("lifecycle_stall")
+                    .is_none()
+            );
+        }
+        let mut view = reviving();
+        view["status"] = string("paused");
+        view["operation"]["started_at"] = string("1970-01-01T00:16:40Z");
+        assert_eq!(
+            observe(&entry, &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+    }
+
+    #[test]
+    fn interruption_clock_survives_restore_and_recovery_starts_a_new_clock() {
+        let view =
+            json(r#"{"status":"paused","lifecycle":{"interruption":{"reason":"synthetic"}}}"#);
+        let first = observe(&object([]), &view, 1000., 7200).unwrap();
+        assert_eq!(
+            observe(&first, &view, 8199., 7200).unwrap()["lifecycle_stall"]["broken"],
+            false
+        );
+        let recovered = observe(&first, &json(r#"{"status":"active"}"#), 8100., 7200).unwrap();
+        assert!(recovered.get("lifecycle_stall").is_none());
+        assert_eq!(
+            observe(&recovered, &view, 8200., 7200).unwrap()["lifecycle_stall"]["since"],
+            8200.
+        );
+        assert_eq!(
+            observe(&first, &view, 8200., 7200).unwrap()["lifecycle_stall"]["broken"],
+            true
+        );
+    }
+
+    #[test]
+    fn invalid_or_future_time_waits_and_changed_operation_resets_missing_time() {
+        let mut view = reviving();
+        for time in [Value::Null, string("invalid"), 9000.into()] {
+            view["operation"]["started_at"] = time;
+            let first = observe(&object([]), &view, 8200., 7200).unwrap();
+            assert_eq!(first["lifecycle_stall"]["broken"], false);
+        }
+        view["operation"]["started_at"] = Value::Null;
+        let first = observe(&object([]), &view, 1000., 7200).unwrap();
+        view["operation"]["id"] = string("op_synthetic_new");
+        assert_eq!(
+            observe(&first, &view, 9000., 7200).unwrap()["lifecycle_stall"]["broken"],
+            false
+        );
+    }
+
+    #[test]
+    fn retire_gate_refreshes_on_drained_entries_and_config_is_strict() {
+        let first = observe(&object([]), &reviving(), 8200., 7200).unwrap();
+        let retained = observe(
+            &first,
+            &json(r#"{"status":"active","lifecycle":{"actions":[]}}"#),
+            8300.,
+            7200,
+        )
+        .unwrap();
+        assert_eq!(retained["lifecycle_stall"]["broken"], true);
+        assert_eq!(retained["lifecycle_stall"]["retire_allowed"], false);
+        assert!(!retire_allowed(&json(
+            r#"{"lifecycle":{"actions":"retire"}}"#
+        )));
+        for value in [0.into(), (-1).into(), true.into(), 1.5.into(), string("30")] {
+            assert!(stall_seconds(&object([("revive_stall_seconds", value)])).is_err());
+        }
+        assert_eq!(stall_seconds(&object([])).unwrap(), 7200);
+    }
+
+    #[test]
+    fn quota_backoff_is_group_scoped_capped_and_preserves_original_task() {
+        let entry = json(r#"{"sandbox_id":"sbx_synthetic","group":"notes"}"#);
+        let records = replacement(&Value::Null, &entry);
+        assert_eq!(replacement(&records, &entry), records);
+        let task = json(
+            r#"{"state":"provisioning","data":{"pool_create":true,"create_key":"original-synthetic-key","create_body":{"name":"synthetic-work"}}}"#,
+        );
+        let mut input = object([
+            ("operation", string("quota")),
+            ("status", 429.into()),
+            ("task", task.clone()),
+            ("replacements", records),
+            ("checks", Value::Array(vec![])),
+            ("group", string("notes")),
+            ("now", 1000.into()),
+            ("reason", string("Synthetic quota exhausted")),
+        ]);
+        for attempt in 0..9 {
+            let result = request(&input).unwrap();
+            assert_eq!(result["handled"], true);
+            let record = &result["replacements"][0];
+            let next = record["next_at"].as_f64().unwrap();
+            assert_eq!(
+                next,
+                1000. + (60u64 * (1u64 << attempt.min(6))).min(3600) as f64
+            );
+            assert!(!create_due(
+                &result["replacements"],
+                &string("notes"),
+                next - 1.
+            ));
+            assert!(create_due(
+                &result["replacements"],
+                &string("mail"),
+                next - 1.
+            ));
+            assert!(quota_waiting(&result["task"]));
+            let accepted = request(&object([
+                ("operation", string("create-attempt")),
+                ("task", result["task"].clone()),
+                ("now", 10000.into()),
+            ]))
+            .unwrap();
+            assert_eq!(accepted["pool_create_started_at"], 10000.);
+            assert!(accepted.get("recovery").is_none());
+            assert_eq!(
+                result["task"]["data"]["create_body"],
+                task["data"]["create_body"]
+            );
+            assert_eq!(
+                result["task"]["data"]["create_key"],
+                task["data"]["create_key"]
+            );
+            assert_eq!(array(&result["checks"]).len(), 1);
+            input["replacements"] = result["replacements"].clone();
+            input["checks"] = result["checks"].clone();
+        }
+        input["task"]["data"]["operation_id"] = string("op_unreconciled");
+        assert_eq!(request(&input).unwrap()["handled"], false);
+        let cleared = clear(&input["replacements"], &input["checks"], &string("notes"));
+        assert!(array(&cleared["replacements"]).is_empty());
+        assert!(array(&cleared["checks"]).is_empty());
+    }
+}

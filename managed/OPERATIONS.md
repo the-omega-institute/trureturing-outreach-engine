@@ -698,6 +698,31 @@ retires idle Sandboxes the same way. Running Agents are never stopped or moved.
 The former `rotate_after_agents` and `quota_blocked_max_agents_placed` keys are
 unused; they remain optional and are still validated as positive integers.
 
+`sandbox_pool.revive_stall_seconds` is a positive integer (default 7200).
+A Sandbox reporting `reviving`, or an operation whose purpose is `revive`,
+with `lifecycle.result.state: recoverable_pending` and `continuing: true`
+is broken once `operation.started_at` reaches this age. Numeric Unix seconds
+and ISO timestamps are accepted. A nested `lifecycle.interruption` persisting
+for the same bound is also broken; absent a provider timestamp, the first
+observation starts its clock. Recovery before the bound clears the observation.
+Missing or future timestamps never establish an already-expired deadline.
+
+Health drains broken entries into the existing failed-Sandbox cleanup path,
+preserving group identity. Such an entry does not count as a group's healthy
+Sandbox. Retirement requires `retire` in CMA's current `lifecycle.actions`;
+live task references, foreign Agents and additional workspaces retain their
+existing reconciliation protections. Tasks on the drained Sandbox use ordinary
+Sandbox-failure recovery. The next eligible task creates replacement capacity
+through the normal create path in its own group.
+
+A replacement create refused with HTTP 429 records a
+`cma-sandbox-replacement` pool operator check with the reason and retry time.
+It keeps the task, original create key and group reservation, retrying after
+60 seconds with exponential backoff capped at one hour. This quota wait
+survives restart and the first-Workspace timeout. Existing healthy capacity
+remains usable while replacement creation backs off. Successful replacement
+creation clears its group's replacement checks; cleanup checks remain independent.
+
 ## CMA cleanup observations
 
 Idle `ready` Agents can be deleted directly. Working Agents must first be

@@ -110,7 +110,7 @@ pub fn refusal_counts(input: &Value) -> Result<Value> {
         let reason = s(&cache["shadow"]["reason"]);
         if cache["shadow"]["outcome"] == "refused"
             && REASONS.contains(&reason)
-            && cache["result_hash"] == digest(&row["data"]["result"])?
+            && cache["result_hash"] == crate::note_chain::result_hash(row)?
             && cache["review_hash"] == digest(&row["data"]["review"])?
             && cache["workflow_hash"] == row["request"]["workflow_hash"]
             && cache["claim_hash"] == digest(&row["data"]["note_chain"])?

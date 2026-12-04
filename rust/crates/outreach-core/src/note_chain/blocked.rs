@@ -49,14 +49,18 @@ pub(super) fn inputs(snapshot: &Value, secret: &[u8]) -> Result<String> {
                 array(&snapshot["rows"])
                     .iter()
                     .map(|row| {
-                        object([
+                        let mut value = object([
                             ("id", row["id"].clone()),
                             ("kind", row["kind"].clone()),
                             ("owner", row["owner"].clone()),
                             ("state", row["state"].clone()),
                             ("request", row["request"].clone()),
                             ("data", row["data"].clone()),
-                        ])
+                        ]);
+                        if let Some(hashes) = row.get("_note_chain_projection") {
+                            value["_note_chain_projection"] = hashes.clone();
+                        }
+                        value
                     })
                     .collect(),
             ),
@@ -68,7 +72,8 @@ pub(super) fn inputs(snapshot: &Value, secret: &[u8]) -> Result<String> {
     ]))
 }
 pub(super) fn unchanged(input: &Value, cached: &Value, secret: &[u8]) -> Result<bool> {
-    Ok(cached["inputs_hash"] == inputs(&input["snapshot"], secret)?)
+    Ok(cached["inputs_hash"].is_string()
+        && cached["inputs_hash"] == inputs(&input["snapshot"], secret)?)
 }
 
 // Only fixed categories enter public logs. Gate diagnostics and signed records
@@ -196,7 +201,7 @@ pub(super) fn record(
                     "engine_revision",
                     input["snapshot"]["engine_revision"].clone(),
                 ),
-                ("result_hash", string(digest(&row["data"]["result"])?)),
+                ("result_hash", string(crate::note_chain::result_hash(row)?)),
                 ("review_hash", string(digest(&row["data"]["review"])?)),
                 ("claim_hash", string(digest(&row["data"]["note_chain"])?)),
                 ("workflow_hash", row["request"]["workflow_hash"].clone()),

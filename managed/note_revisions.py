@@ -1,5 +1,6 @@
 """Reconcile short-note revisions with attachments on verified reply tasks."""
 import base64
+import binascii
 from collections import defaultdict
 import hashlib
 import json
@@ -36,7 +37,7 @@ def result(row):
 
 
 def binding(row):
-    return {'task_id': row['id'], 'result_hash': digest(result(row))}
+    return {'task_id': row['id'], 'result_hash': row.get('_note_chain_projection', {}).get('result_hash') or digest(result(row))}
 
 
 def source_links(row):
@@ -61,6 +62,36 @@ def attachment_role(name):
     if re.fullmatch(r'source-v[1-9][0-9]*\.zip', name, re.I):
         return 'source-archive'
     return None
+
+
+def strict_base64(encoded):
+    """The same exact alphabet/padding contract on Python 3.12 and 3.15."""
+    if not isinstance(encoded, str):
+        raise TypeError('Attachment base64 must be a string')
+    if not encoded.isascii():
+        raise ValueError('Attachment base64 must be ASCII')
+    if (len(encoded) % 4 or not re.fullmatch(r'[A-Za-z0-9+/]*={0,2}', encoded)
+            or (encoded.endswith('==') and len(encoded.rstrip('=')) % 4 != 2)
+            or (encoded.endswith('=') and not encoded.endswith('==') and len(encoded.rstrip('=')) % 4 != 3)):
+        raise binascii.Error('Invalid attachment base64')
+    return base64.b64decode(encoded, validate=True)
+
+
+def attachment_fingerprint(item):
+    try:
+        raw = strict_base64(item['content_b64']) if 'content_b64' in item else None
+    except (ValueError, TypeError):
+        require(False, 'Invalid attachment base64')
+    decoded = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    if 'content_sha256' in item:
+        sha = item['content_sha256']
+        require(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha),
+                'Invalid projected attachment digest')
+        require(decoded is None or decoded == sha, 'Attachment digest differs from decoded bytes')
+    else:
+        require(decoded is not None, 'Missing attachment content')
+        sha = decoded
+    return sha, len(raw) if raw is not None else item.get('content_bytes')
 
 
 def merge_identity(result_id, head, replies):
@@ -117,7 +148,7 @@ class Revisions:
                                       ('note-coverage:' + row['id'],)).fetchone()
             if cached:
                 coverage = json.loads(cached[0])
-                if coverage.get('result_hash') == digest(result(row)):
+                if coverage.get('result_hash') == binding(row)['result_hash']:
                     self.ids[row['id']].update(coverage.get('problem_ids', []))
             self.files[row['id']] = note_files(row)
             for a in self.files[row['id']]:
@@ -145,7 +176,7 @@ class Revisions:
         packet = data.get('packet_override') or result(row).get('packet') or {}
         if not receipt.get('remote_id') or not receipt.get('evidence_ref') or not packet.get('attachments'):
             return
-        if receipt.get('content_hash') != digest(packet):
+        if receipt.get('content_hash') != (packet.get('_note_chain_sha256') or digest(packet)):
             return
         try:
             at = instant(receipt['at']).timestamp()
@@ -171,9 +202,10 @@ class Revisions:
                 ids.update(self.shortnote_ids_by_sha[a.get('sha256')])
         attached = {}
         for item in packet['attachments']:
-            raw = base64.b64decode(item['content_b64'])
-            sha = hashlib.sha256(raw).hexdigest()
+            sha, size = attachment_fingerprint(item)
             ref = known.get(sha, {})
+            if size is None:
+                size = ref.get('bytes')
             role = ref.get('role')
             if role not in NOTE_ROLES:
                 role = attachment_role(item['name']) or attachment_role(ref.get('name', ''))
@@ -181,7 +213,7 @@ class Revisions:
                 continue
             if sha in known:
                 source_ids[sha].update(self.shortnote_ids_by_sha[sha])
-            attached[sha] = {**ref, 'role': role, 'sha256': sha, 'bytes': len(raw)}
+            attached[sha] = {**ref, 'role': role, 'sha256': sha, 'bytes': size}
             self.attachments[row['id'], sha] = item
         if not attached:
             return
@@ -303,7 +335,7 @@ class Revisions:
                'name': 'sent-note-' + ref['sha256'] + suffix}
         with tempfile.TemporaryDirectory(prefix='sent-note-') as temp:
             path = Path(temp) / ref['name']
-            path.write_bytes(base64.b64decode(item['content_b64']))
+            path.write_bytes(strict_base64(item['content_b64']))
             ledger.releases.preserve_task(path, ref['release_tag'])
             verify_artifacts({'artifacts': [ref]}, ledger.releases, temp)
         return ref

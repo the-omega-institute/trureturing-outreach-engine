@@ -9,8 +9,10 @@ use outreach_canon::{Result, Value, digest, parse_unique, sha256};
 
 pub const SCHEMA: &str = "outreach.note-chain.v1";
 mod blocked;
+mod projection;
 mod scope;
 mod telemetry;
+pub(crate) use projection::{previous_matches, result_hash};
 pub use scope::{plan, rescope};
 pub use telemetry::{policy, refusal_counts, report};
 
@@ -44,7 +46,7 @@ pub fn owns(row: &Value) -> bool {
     row["kind"] == "shortnote"
         && claim["schema"] == SCHEMA
         && claim["workflow_hash"] == row["request"]["workflow_hash"]
-        && digest(&row["data"]["result"]).is_ok_and(|h| claim["result_hash"] == h)
+        && result_hash(row).is_ok_and(|h| claim["result_hash"] == h)
 }
 fn stage<T>(result: delivery::StageResult<T>) -> Result<T> {
     result.map_err(|e| outreach_canon::Error::new(s(&e.summary["reason"])))
@@ -125,7 +127,7 @@ pub(super) fn exact(row: &Value, secret: &[u8]) -> Result<()> {
             && r["outcome"] == "completed"
             && review["verdict"] == "PASS"
             && review["binding"]["task_id"] == row["id"]
-            && review["binding"]["result_hash"] == digest(r)?
+            && review["binding"]["result_hash"] == result_hash(row)?
             && review["binding"]["workflow_hash"] == row["request"]["workflow_hash"],
         "Short note requires its exact final PASS binding",
     )?;
@@ -569,7 +571,7 @@ fn advance(
                                 .iter()
                                 .any(|state| {
                                     state["key"] == format!("note-coverage:{}", s(&parent["id"]))
-                                        && digest(&parent["data"]["result"])
+                                        && result_hash(parent)
                                             .is_ok_and(|h| state["payload"]["result_hash"] == h)
                                         && state["payload"]["note_id"] == metadata["id"]
                                 }))
@@ -614,7 +616,7 @@ fn advance(
     } else {
         object([
             ("schema", string(SCHEMA)),
-            ("result_hash", string(digest(&row["data"]["result"])?)),
+            ("result_hash", string(result_hash(row)?)),
             ("workflow_hash", row["request"]["workflow_hash"].clone()),
             ("phase", string("reserved")),
         ])

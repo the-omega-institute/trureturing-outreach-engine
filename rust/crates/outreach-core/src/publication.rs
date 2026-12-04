@@ -88,6 +88,7 @@ fn encoded(value: &Value) -> StageResult<Vec<u8>> {
         .into_bytes())
 }
 fn lineage(row: &Value, rows: &[Value]) -> StageResult<Vec<Value>> {
+    let by_id: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), r)).collect();
     let mut result = vec![];
     let mut current = row;
     let mut seen = BTreeSet::new();
@@ -110,9 +111,9 @@ fn lineage(row: &Value, rows: &[Value]) -> StageResult<Vec<Value>> {
         if !truth(parent) {
             return Ok(result);
         }
-        current = rows
-            .iter()
-            .find(|r| r["id"] == *parent)
+        current = by_id
+            .get(s(parent))
+            .copied()
             .ok_or_else(|| value_error("Unknown task"))?;
     }
 }

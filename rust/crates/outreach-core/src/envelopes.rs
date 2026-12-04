@@ -335,7 +335,7 @@ pub fn mathesis_reviewed(row: &Value) -> Result<()> {
         (row["kind"] == "mathesis" || crate::note_chain::owns(row))
             && result["outcome"] == "completed"
             && review["verdict"] == "PASS"
-            && review["binding"]["result_hash"] == digest(result)?
+            && review["binding"]["result_hash"] == crate::note_chain::result_hash(row)?
             && review["binding"]["workflow_hash"] == row["request"]["workflow_hash"],
         "Mathesis delivery requires the exact independently reviewed result",
     )

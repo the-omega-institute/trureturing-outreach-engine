@@ -1145,6 +1145,36 @@ GET before resuming. No idempotency key is invented: the original
 `x-outreach-attempt` value and provider Internet Message-ID/readback remain the
 identities. The receipt returned after `/send` is acceptance only. The queue must
 use `MailboxRead::Lookup` to obtain a verified Sent Items receipt before completion.
+
+The live legacy coordinator delegates its automatic-mail barriers to the Rust
+`send_journal` reducer and `outreach-live::github::Gh` provider through the
+already-built `outreach-creation-recovery` helper. One forced snapshot per delivery
+phase preserves the reviewed task base. Each later intent or send-call barrier
+uploads a separate immutable `send-journal-<sha256>.json` asset to the private
+control Release and downloads the returned asset ID before authorizing the
+mailbox effect. Receipts contain opaque attempt/task identifiers, task revision,
+review/packet/workflow hashes, packet version, submission count, timestamp, phase
+and hashed reservations, with a 2 KiB ceiling. They contain no addresses, subjects
+or packet bodies. The per-send provider path never lists the Release inventory.
+
+Restore enumerates every journal asset page and folds unreceipted boundaries
+before any delivery. The SQLite adapter applies Rust replay plans atomically;
+the Rust model has the same replay entry point. Send-call evidence is monotone:
+an uncertain attempt can only reconcile with its original key. Intent-only
+recovery uses the existing not-sent proof and draft-cleanup gates. Journal assets
+reuse ingestion receipt identity and the oldest retained snapshot's coverage
+before pruning. Full saves retain their ordinary debounce and final tick flush;
+additional forced saves inside delivery are capped at two, including the base
+snapshot. Exhaustion defers the effect without weakening its barrier.
+
+At the beginning of delivery, one fully paginated Sent Items scan correlates all
+accepted/unverified attempts by attempt header or Internet Message-ID. Each
+candidate still needs its full message, exact reviewed content and attachments
+checked; duplicate identities remain unresolved while other attempts complete.
+The full message identity is checked again after the scan. Tests cover crashes
+at both journal phases, provider failures/mismatches, missing later queue rows,
+idempotent SQLite/Rust replay, multiple sends and five readbacks in one batch.
+
 Draft replacement creates and verifies the new draft before the core retires the
 old one; existing or edited owner drafts are never patched or automatically sent.
 

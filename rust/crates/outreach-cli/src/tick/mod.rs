@@ -917,6 +917,7 @@ pub fn run<T: ReadTransport + Send>(
                         absent,
                         queue_now: clock.wall(),
                         previous: ports_previous(&budget, "delivery"),
+                        journal_receipts: Vec::new(),
                     },
                 )?,
                 "sent-events" => {

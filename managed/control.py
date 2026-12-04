@@ -213,7 +213,9 @@ class Releases:
         return done.stdout
     def release(self):
         raw=self.run('api',f'repos/{self.repo}/releases/tags/{self.tag}',missing=True)
-        return json.loads(raw) if raw else None
+        value=json.loads(raw) if raw else None
+        if value:self._journal_release_id=value['id']
+        return value
     def ensure(self):
         if self.release() is None:
             self.run('release','create',self.tag,'--repo',self.repo,'--title','Private Outreach task ledger',
@@ -221,6 +223,20 @@ class Releases:
     def require_private(self):
         raw = self.run('api', f'repos/{self.repo}', '--jq', '.private')
         require(raw.strip() == b'true', 'Private data operations require a private repository')
+
+    def send_journal_assets(self):
+        rel = self.release()
+        if rel is None or not rel.get('id') or not isinstance(rel.get('assets'), list):return []
+        from .note_chain import call_native
+        return call_native({'schema':'outreach.send-journal-io.v1', 'operation':'inventory',
+                            'repository':self.repo, 'release_id':rel['id']},
+                           program='outreach-creation-recovery')
+
+    def send_checkpoint(self, receipt):
+        from .note_chain import call_native
+        return call_native({'schema':'outreach.send-journal-io.v1', 'repository':self.repo,
+                            'release_id':self._journal_release_id, 'receipt':receipt},
+                           program='outreach-creation-recovery')
 
     def prune_logs(self, keep, *, tick, incoming=None):
         from .run_log import log_run_id, log_workflow_id
@@ -361,8 +377,8 @@ class Releases:
         for line in raw.decode().splitlines():
             if not line.strip():continue
             asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
-            identity=input_identity({'id':asset_id,'name':name,'digest':asset_digest})
-            if name.startswith(INPUT_PREFIXES) and name.endswith('.json') and identity in covered:
+            identity=input_identity({'id':asset_id,'name':name,'digest':asset_digest or None})
+            if name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and identity in covered:
                 victims.append((asset_id,name))
         deleted=0
         for asset_id,_ in units(self,'input-prune',victims,key=lambda r:r[0]):
@@ -454,6 +470,8 @@ class Ledger:
             self._recording_baseline=recording.snapshot_index(self.folder/'state.sqlite3')
             self._recording_saved_input=recording.snapshot_receipt(self.folder/'state.sqlite3',self.snapshot)
         self.tasks=Tasks(self.folder/'state.sqlite3')
+        from .send_journal import replay
+        replay(self)  # Every durable boundary precedes any delivery work.
     def version(self):
         # Queue writes use a second connection to this same SQLite file.
         # total_changes alone would miss its send-intent/send-call markers.
@@ -464,11 +482,15 @@ class Ledger:
 
         force=True is mandatory at the end of a tick and BEFORE an external
         side effect: persist its intent, original handles and idempotency keys
-        first. A forced failure must prevent the call. Replaying observations
+        first, unless its dedicated journal provides that barrier. A forced
+        failure must prevent the call. Replaying observations
         and deterministic derivations may use ordinary debounced saves.
         """
         version=self.version()
         if version==self.saved_version and self.published_run==self.run_id:return False
+        if force and getattr(self, '_delivery_journal_active', False):
+            from .send_journal import force as journal_force
+            journal_force(self)
         if not force and self.last_saved_at is not None and self.clock()-self.last_saved_at<SAVE_INTERVAL:
             return False
         generation=self.generation+1
@@ -547,7 +569,8 @@ class Ledger:
         present_identities={input_identity(a) for a in assets}
         known=self.ingestion_receipts()
         self.tasks.db.executemany('DELETE FROM input_asset_receipts WHERE identity=?',
-                                  ((identity,) for identity in known if identity not in present_identities))
+                                  ((identity,) for identity in known if identity not in present_identities
+                                   and not json.loads(identity)[1].startswith('send-journal-')))
         # Legacy snapshots have no receipts. Give-ups remain authoritative;
         # seed fresh identity coverage without retrying or changing counters.
         given_up=given_up_digests(retained)

@@ -35,6 +35,17 @@ class StubReleases(control.Releases):
 
 
 class InputPruneTests(unittest.TestCase):
+    def test_send_journal_requires_coverage_in_the_oldest_retained_snapshot(self):
+        for digest in ('sha256:journal',''):
+            with self.subTest(digest=digest):
+                asset=('7','send-journal-synthetic.json','2026-12-04T00:00:00Z',digest)
+                releases=StubReleases([asset])
+                identity=control.input_identity({'id':asset[0],'name':asset[1],'digest':asset[3] or None})
+                self.assertEqual(releases.prune_ingested({identity:4}),0)
+                self.assertEqual(releases.deleted,[])
+                releases.covered={identity:4}
+                self.assertEqual(releases.prune_ingested({identity:4}),1)
+                self.assertEqual(releases.deleted,['7'])
     def test_ac_no_eligible_receipts_never_downloads_oldest_snapshot(self):
         for receipts in ({}, {'new-identity':6}):
             with self.subTest(receipts=receipts):

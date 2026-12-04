@@ -65,6 +65,173 @@ pub(crate) fn initialize(r: &mut Replay<'_>) {
         }
     }
 }
+pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResult<()> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let before = r.tables.clone();
+    let result = (|| {
+        let mut receipts = receipts.to_vec();
+        receipts.sort_by(|a, b| {
+            num(&a["receipt"]["at"])
+                .total_cmp(&num(&b["receipt"]["at"]))
+                .then_with(|| {
+                    (a["receipt"]["phase"] == "send-call")
+                        .cmp(&(b["receipt"]["phase"] == "send-call"))
+                })
+        });
+        for observed in receipts {
+            let receipt = &observed["receipt"];
+            check(
+                observed["name"] == crate::send_journal::name(receipt)?,
+                "Send journal asset identity mismatch",
+            )?;
+            let id = &receipt["task_id"];
+            let item = if r.rows("items").iter().any(|i| i["id"] == *id) {
+                get(r, id)?
+            } else {
+                Value::Null
+            };
+            let plan = crate::send_journal::replay(&object([
+                ("receipt", receipt.clone()),
+                ("task", r.task(id)?),
+                ("item", item),
+                ("attempt", attempt(r, id)),
+                ("events", Value::Array(events(r, id).cloned().collect())),
+            ]))?;
+            if truth(&plan["create"]) {
+                insert(
+                    r,
+                    "items",
+                    object([
+                        ("id", id.clone()),
+                        ("state", string("sending")),
+                        ("version", receipt["packet_version"].clone()),
+                        ("kind", plan["packet"]["kind"].clone()),
+                        ("reason", string("")),
+                    ]),
+                );
+                insert(
+                    r,
+                    "versions",
+                    object([
+                        ("item", id.clone()),
+                        ("version", receipt["packet_version"].clone()),
+                        ("hash", receipt["packet_hash"].clone()),
+                        ("workflow", receipt["workflow_hash"].clone()),
+                        ("packet", plan["packet"].clone()),
+                    ]),
+                );
+                insert(
+                    r,
+                    "reviews",
+                    object([
+                        ("item", id.clone()),
+                        ("version", receipt["packet_version"].clone()),
+                        ("envelope", plan["review"].clone()),
+                    ]),
+                );
+            }
+            if truth(&plan["attempt"]) {
+                insert(
+                    r,
+                    "attempts",
+                    object([
+                        ("item", id.clone()),
+                        ("key", receipt["attempt_key"].clone()),
+                        ("transport", string("microsoft-graph")),
+                        ("status", string("sending")),
+                        ("calls", receipt["calls"].clone()),
+                        ("policy_revision", 0.into()),
+                        ("authority", object([])),
+                        ("locator", string("")),
+                        ("readback", string("")),
+                    ]),
+                );
+            }
+            if truth(&plan["advance"]) {
+                let mut a = attempt(r, id);
+                a["calls"] = receipt["calls"].clone();
+                a["status"] = string("sending");
+                set(r, "attempts", "item", id, a);
+                item_state(r, id, "sending", string(""));
+            }
+            for token in array(&receipt["reservations"]) {
+                let old = r.rows("reservations").iter().find(|v| v["token"] == *token);
+                check(
+                    old.is_none_or(|v| v["item"] == *id),
+                    "Journal reservation conflict",
+                )?;
+                if old.is_none() {
+                    insert(
+                        r,
+                        "reservations",
+                        object([("token", token.clone()), ("item", id.clone())]),
+                    );
+                }
+            }
+            for action in ["send-intent", "send-call"] {
+                if (action == "send-intent" && truth(&plan["intent"]))
+                    || (action == "send-call"
+                        && truth(&plan["event"])
+                        && receipt["phase"] == "send-call")
+                {
+                    let seq = r
+                        .rows("events")
+                        .iter()
+                        .filter_map(|v| v["seq"].as_u64())
+                        .max()
+                        .unwrap_or(0)
+                        .max(
+                            r.rows("sqlite_sequence")
+                                .iter()
+                                .find(|v| v["name"] == "events")
+                                .and_then(|v| v["seq"].as_u64())
+                                .unwrap_or(0),
+                        )
+                        + 1;
+                    insert(
+                        r,
+                        "events",
+                        object([
+                            ("seq", seq.into()),
+                            ("at", receipt["at"].clone()),
+                            ("item", id.clone()),
+                            ("action", string(action)),
+                            (
+                                "data",
+                                object([
+                                    ("key", receipt["attempt_key"].clone()),
+                                    ("tracks_send_call", true.into()),
+                                    ("journal", true.into()),
+                                ]),
+                            ),
+                        ]),
+                    );
+                    set(
+                        r,
+                        "sqlite_sequence",
+                        "name",
+                        &string("events"),
+                        object([("name", string("events")), ("seq", seq.into())]),
+                    );
+                }
+            }
+            if truth(&plan["uncertain"]) {
+                item_state(r, id, "send-unknown", string("Durable send-call journal"));
+                let mut a = attempt(r, id);
+                a["status"] = string("unknown");
+                a["locator"] = string("Durable send-call journal");
+                set(r, "attempts", "item", id, a);
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        r.tables = before;
+    }
+    result
+}
 fn rows_mut<'a>(r: &'a mut Replay<'_>, name: &str) -> &'a mut Vec<Value> {
     r.tables[name]["rows"].as_array_mut().expect("queue table")
 }
@@ -412,9 +579,33 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             "send-call",
             object([("key", string(&self.key)), ("draft_id", string(draft))]),
         )?;
-        self.ports.save_forced(&self.replay.tables)?;
+        if self.ports.send_journal_enabled() {
+            let receipt = journal_receipt(self.replay, &self.id, "send-call", self.now)?;
+            self.ports
+                .journal_checkpoint(&receipt, &self.replay.tables)?;
+            self.fresh(10.)?;
+        } else {
+            self.ports.save_forced(&self.replay.tables)?;
+        }
         Ok(())
     }
+}
+fn journal_receipt(r: &Replay<'_>, id: &Value, phase: &str, now: f64) -> StageResult<Value> {
+    let mut tokens: Vec<_> = r
+        .rows("reservations")
+        .iter()
+        .filter(|a| a["item"] == *id)
+        .map(|a| a["token"].clone())
+        .collect();
+    tokens.sort_by(|a, b| s(a).cmp(s(b)));
+    Ok(crate::send_journal::prepare(&object([
+        ("task", r.task(id)?),
+        ("item", get(r, id)?),
+        ("attempt", attempt(r, id)),
+        ("phase", string(phase)),
+        ("at", now.into()),
+        ("reservations", Value::Array(tokens)),
+    ]))?)
 }
 pub(crate) struct Dispatch<'a> {
     pub row: &'a Value,
@@ -501,6 +692,14 @@ pub(crate) fn dispatch(
     ]))?;
     let old = attempt(r, id);
     let tracked = box_.supports(MailboxFeature::TrackedSend);
+    check(
+        !ports.send_journal_enabled() || tracked,
+        "Journal delivery requires a tracked transport",
+    )?;
+    check(
+        !ports.send_journal_enabled() || !crossed(r, id),
+        "An attempt that reached send cannot be repeated",
+    )?;
     if !old.is_null() {
         check(
             ["rejected", "not-sent"].contains(&s(&old["status"]))
@@ -588,14 +787,16 @@ pub(crate) fn dispatch(
             ("tracks_send_call", tracked.into()),
         ]),
     )?;
-    let permit = Persisted::save(
-        SendIntent {
-            packet,
-            key: key.clone(),
-        },
-        ports,
-        &r.tables,
-    )?;
+    let intent = SendIntent {
+        packet,
+        key: key.clone(),
+    };
+    let permit = if ports.send_journal_enabled() {
+        let receipt = journal_receipt(r, id, "intent", now)?;
+        Persisted::journal(intent, &receipt, ports, &r.tables)?
+    } else {
+        Persisted::save(intent, ports, &r.tables)?
+    };
     let mut boundary = Boundary {
         replay: r,
         ports,

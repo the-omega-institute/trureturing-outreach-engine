@@ -22,6 +22,8 @@ class SyntheticReleases(MemoryReleases, control.Releases):
 
     def require_private(self): pass
     def ensure(self): pass
+    def send_journal_assets(self):
+        return [a for a in self.release()['assets'] if a['name'].startswith('send-journal-')]
 
     def release(self):
         value = super().release(); value['id'] = 1

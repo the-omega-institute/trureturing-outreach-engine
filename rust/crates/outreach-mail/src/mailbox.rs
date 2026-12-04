@@ -17,6 +17,8 @@ pub struct GraphMailbox<T, C, R> {
     identity: Option<Value>,
     attempt_started: f64,
     sent: Option<(Option<String>, Vec<Value>)>,
+    send_readback: Option<Value>,
+    send_readback_attempts: Value,
     history: BTreeMap<String, Result<Vec<Value>, Value>>,
     history_started: Option<f64>,
     history_observed: BTreeMap<String, f64>,
@@ -52,6 +54,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             identity: None,
             attempt_started,
             sent: None,
+            send_readback: None,
+            send_readback_attempts: Value::Array(vec![]),
             history: BTreeMap::new(),
             history_started: None,
             history_observed: BTreeMap::new(),
@@ -70,6 +74,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         self.history_observed.clear();
         self.history_started = None;
         self.drafts = None;
+        self.send_readback = None;
+        self.send_readback_attempts = Value::Array(vec![]);
     }
     fn remember_history_write(&mut self, folder: &str, message: &Value, remove: bool) {
         if let Some(Ok(rows)) = self.history.get_mut(folder) {

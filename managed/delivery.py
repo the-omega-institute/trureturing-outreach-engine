@@ -970,18 +970,59 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
 
 @recording.stage_frame('delivery')
 def advance(ledger, config, root, mailbox=None):
+    from . import send_journal
+    journal = callable(getattr(ledger.releases, 'send_journal_assets', None))
+    if journal:
+        send_journal.replay(ledger)
+        ledger._send_journal_base = False
+        ledger._delivery_forced_saves = 0
+        ledger._delivery_journal_active = True
+    try:
+        return _advance(ledger, config, root, mailbox, journal=journal)
+    finally:
+        ledger._delivery_journal_active = False
+
+
+def _advance(ledger, config, root, mailbox=None, *, journal=False):
     if mailbox is None:return
     from .control import workflow
     from .pipeline import source_gate
     from . import note_closure
+    from .send_journal import checkpoint as journal_checkpoint
     from .automation import approved_route, parent_gate, paper_gate, owner_gate
     tasks=ledger.tasks
     suffixes=home_domains(config)
     queue=Queue(tasks.path,{k:workflow(k) for k in ('firstcontact','reply')},
                 # Queue checkpoints are durability barriers: send-intent,
                 # send-call and the proof/cleanup of a definitely unsent draft.
-                reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True))
+                reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True),
+                **({'journal':lambda q, item, phase: journal_checkpoint(ledger, q, item, phase)} if journal else {}))
     try:
+        prepare=getattr(mailbox, 'prepare_sent_readback', None)
+        if journal and callable(prepare):
+            from .send_journal import native
+            pending=native('pending',attempts=[dict(a) for a in queue.db.execute('SELECT * FROM attempts')],
+                           events=[dict(e) for e in queue.db.execute("SELECT item,at,action FROM events WHERE action='send-intent'")])
+            if pending:
+                with unit(ledger,'delivery','sent-readback-batch','sent-readback') as ready:
+                    if ready:
+                        prepare(pending)
+                        for attempt in pending:
+                            row=tasks.get(attempt['item']); data=dict(row['data'])
+                            if data.get('draft_receipt'):continue
+                            mailbox.attempt_started=attempt['started']
+                            try:
+                                current=queue.reconcile(row['id'],Channel(mailbox,row['kind']))
+                                if current['state']=='verified':
+                                    receipt=json.loads(queue.db.execute(
+                                        'SELECT readback FROM attempts WHERE item=?',(row['id'],)).fetchone()[0])
+                                    data.pop('last_error',None);data.pop('delivery_blocker',None)
+                                    recheck.clear(tasks,'delivery-blocker',row['id'])
+                                    tasks.update(row['id'],row['revision'],'verified',{**data,'sent_receipt':receipt})
+                            except Exception as exc:
+                                tasks.update(row['id'],row['revision'],row['state'],
+                                             {**data,'last_error':(str(exc) or type(exc).__name__)[:300]})
+                        ledger.save()
         rows=[r for r in tasks.all() if r['kind'] in {'firstcontact','reply'} and r['state'] in {'awaiting-mailbox','owner-draft'}]
         # Send reviewed mail before reconciling saved owner drafts: one
         # owner-sent check took 86 s on 2026-11-08, and 33 of them ahead of 11
@@ -1087,7 +1128,6 @@ def advance(ledger, config, root, mailbox=None):
                         if current['state'] in {'sending','send-unknown','sent','not-sent'}:
                             current=queue.reconcile(row['id'],transport)
                         if current['state']=='verified':
-                            import json
                             receipt=json.loads(queue.db.execute('SELECT readback FROM attempts WHERE item=?',(row['id'],)).fetchone()[0])
                             data.pop('last_error',None)
                             data.pop('delivery_blocker',None)

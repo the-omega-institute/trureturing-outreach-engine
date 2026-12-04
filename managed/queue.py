@@ -164,16 +164,17 @@ class Queue:
     MAX_SUBMISSIONS = 3
 
     def __init__(self, path, workflows: dict, reviewer="claude-loop", clock: Callable = time.time,
-                 checkpoint: Callable = lambda: None):
+                 checkpoint: Callable = lambda: None, journal=None):
         require(workflows and all(k in {"firstcontact", "daily", "reply"} and isinstance(v, str)
                 and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in workflows.items()), "Invalid workflow digest registry")
         self.workflows = dict(workflows)
         self.reviewer = reviewer
         from . import recording
         self.clock = recording.queue_clock(clock)
-        # The coordinator supplies a FORCED remote save here. send-intent,
-        # send-call and draft deletion proofs must never be debounced.
+        # Intent/send-call use the supplied durable journal. Legacy callers
+        # and draft-cleanup proofs retain the forced snapshot barrier.
         self.checkpoint = checkpoint
+        self.journal = journal
         self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -376,6 +377,10 @@ class Queue:
             raise
 
     def _dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
+        require(not getattr(self, 'journal', None) or getattr(transport,'tracks_send_call',False),
+                'Journal delivery requires a tracked transport')
+        require(not getattr(self, 'journal', None) or not any(e['action']=='send-call' for e in self.events(item)),
+                'An attempt that reached send cannot be repeated')
         # Persist intent/reservations BEFORE any possible external effect.
         with self._tx():
             row = self._bound(self.binding(item))
@@ -408,7 +413,8 @@ class Queue:
             self._event(item, "send-intent", {"key": key, "transport": transport.name, "policy_revision": revision,
                                             "authority": authority.__dict__,
                                             "tracks_send_call":bool(getattr(transport,'tracks_send_call',False))})
-        self.checkpoint()  # The remote ledger must preserve intent before submit.
+        if getattr(self, 'journal', None):self.journal(self, item, 'intent')
+        else:self.checkpoint()
         draft_id = None
         def before_send(created_id):
             nonlocal draft_id
@@ -417,7 +423,10 @@ class Queue:
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
                 self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
                 self._event(item,'send-call',{'key':key,'draft_id':draft_id})
-            self.checkpoint()  # No /send can precede durable send-call evidence.
+            if getattr(self, 'journal', None):
+                self.journal(self, item, 'send-call')
+                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
+            else:self.checkpoint()
         submit_started = False
         try:
             # Recheck after the intent checkpoint, before draft creation.

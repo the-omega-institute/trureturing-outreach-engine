@@ -792,6 +792,7 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
                     absent: case["options"]["mailbox"] == false,
                     previous: options.previous.clone(),
                     queue_now: case["queue_now"].as_f64().unwrap_or(2_000_000_000.),
+                    journal_receipts: array(&case["journal_receipts"]).to_vec(),
                 },
             )
         };

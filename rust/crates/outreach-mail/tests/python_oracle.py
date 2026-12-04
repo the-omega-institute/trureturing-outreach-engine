@@ -79,6 +79,11 @@ def main(case):
         if op == 'sent_items' and args and args[0] is not None: args = [datetime.fromtimestamp(args[0], timezone.utc)]
         if op == '_read_sent_subjects': args = [datetime.fromtimestamp(v / 1_000_000, timezone.utc) for v in args]
         try:
+            if op == 'batch_lookup':
+                attempts, packets = args
+                box.prepare_sent_readback(attempts)
+                result = [vars(box.lookup(packet, attempt['key'])) for packet, attempt in zip(packets, attempts)]
+                return {'result': result, 'calls': calls, 'sleeps': sleeps}
             result = getattr(box, op)(*args, **case.get('kwargs', {}))
             if isinstance(result, tuple): result = list(result)
             if hasattr(result, '__dataclass_fields__'): result = vars(result)

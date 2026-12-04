@@ -6,6 +6,7 @@ use crate::{
 };
 use outreach_canon::Value;
 use outreach_core::{
+    array,
     mathesis_delivery::{LinkIntent, Persisted, SourceFile, StageResult},
     s, string,
 };
@@ -38,6 +39,129 @@ pub struct Gh<C> {
     pub temporary_root: PathBuf,
 }
 impl<C: Credentials> Gh<C> {
+    /// Constant-size immutable upload followed by an independent asset-ID GET.
+    /// No Release inventory or mutable pointer is read at a send boundary.
+    pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
+        let name = outreach_core::send_journal::name(receipt)?;
+        self.safe("outreach-control", &name)?;
+        let id = release_id
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| error("GateError", "Invalid control Release ID"))?;
+        let repo = self.repository.clone();
+        let private = self.run(
+            &["api", &format!("repos/{repo}"), "--jq", ".private"],
+            false,
+        )?;
+        check(
+            private.as_deref() == Some(b"true\n".as_slice()),
+            "GateError",
+            "Private control repository required",
+        )?;
+        let raw = outreach_canon::canonical(receipt)?;
+        let scratch = Scratch::new(&self.temporary_root)?;
+        let path = scratch.path().join(&name);
+        std::fs::write(&path, raw.as_bytes()).map_err(io_error)?;
+        let uploaded = self.run(
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!(
+                    "https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={name}"
+                ),
+                "--header",
+                "Content-Type: application/json",
+                "--input",
+                &path.to_string_lossy(),
+            ],
+            false,
+        )?;
+        let asset = http::json(uploaded.as_deref().unwrap_or_default())?;
+        let asset_id = asset["id"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| error("GateError", "Missing journal asset identity"))?;
+        check(
+            asset["name"] == name
+                && asset["state"] == "uploaded"
+                && asset["size"].as_u64() == Some(raw.len() as u64),
+            "GateError",
+            "Journal upload identity mismatch",
+        )?;
+        check(
+            asset["digest"].is_null()
+                || asset["digest"] == format!("sha256:{}", outreach_canon::sha256(raw.as_bytes())),
+            "GateError",
+            "Journal upload digest mismatch",
+        )?;
+        let observed = self.run(
+            &[
+                "api",
+                &format!("repos/{repo}/releases/assets/{asset_id}"),
+                "--header",
+                "Accept: application/octet-stream",
+            ],
+            false,
+        )?;
+        let observed = String::from_utf8(observed.unwrap_or_default())
+            .map_err(|_| error("GateError", "Journal readback invalid"))?;
+        outreach_core::send_journal::verify(&name, receipt, &observed)?;
+        Ok(outreach_core::object([
+            ("readback", observed.into()),
+            (
+                "asset",
+                outreach_core::object([
+                    ("id", asset_id.into()),
+                    ("name", name.into()),
+                    ("digest", asset["digest"].clone()),
+                ]),
+            ),
+        ]))
+    }
+    /// Enumerate every journal asset, including later pages. A corrupt or
+    /// incomplete inventory never establishes absence of a send boundary.
+    pub fn send_journal_assets(&mut self, release_id: &Value) -> StageResult<Value> {
+        let id = release_id
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| error("GateError", "Invalid control Release ID"))?;
+        self.safe("outreach-control", "journal")?;
+        let repo = self.repository.clone();
+        let raw = self.run(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                &format!("repos/{repo}/releases/{id}/assets?per_page=100"),
+            ],
+            false,
+        )?;
+        let pages = http::json(raw.as_deref().unwrap_or_default())?;
+        check(
+            pages.is_array() && array(&pages).iter().all(Value::is_array),
+            "GateError",
+            "Incomplete journal inventory",
+        )?;
+        let mut rows = vec![];
+        for page in array(&pages) {
+            for asset in array(page) {
+                if s(&asset["name"]).starts_with(outreach_core::send_journal::PREFIX) {
+                    check(
+                        asset["state"] == "uploaded"
+                            && asset["id"].as_u64().is_some_and(|n| n > 0)
+                            && asset["size"].as_u64().is_some_and(|n| {
+                                n > 0 && n <= outreach_core::send_journal::MAX_RECEIPT as u64
+                            }),
+                        "GateError",
+                        "Incomplete journal asset",
+                    )?;
+                    rows.push(asset.clone());
+                }
+            }
+        }
+        Ok(rows.into())
+    }
     fn run(&mut self, args: &[&str], missing: bool) -> StageResult<Option<Vec<u8>>> {
         self.run_with(Command::new("gh"), args, missing)
     }

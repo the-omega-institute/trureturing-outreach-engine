@@ -59,6 +59,9 @@ def check_config(config):
         from .sandbox_memory import validate as validate_memory
         group_config(pool, config['kinds'])
         validate_memory(pool)
+        if 'revive_stall_seconds' in pool:
+            from .sandbox_lifecycle import native
+            native('validate',config=pool)
     review=config.get('independent_review', {})
     if review:
         if (type(review.get('enabled')) is not bool

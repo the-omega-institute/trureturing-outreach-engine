@@ -3,6 +3,7 @@
 //! protocol; retirement receives the original checkpointed handle and ownership.
 use crate::mathesis_delivery::{DeliveryPorts, StageError, StageResult};
 use crate::persistence::Persisted;
+use crate::sandbox_lifecycle;
 use crate::{array, ingest::Replay, object, s, string, truth, validation::require};
 use outreach_canon::Value;
 use std::collections::BTreeSet;
@@ -270,6 +271,7 @@ impl SandboxPool {
             "Invalid pool idle pause seconds",
         )?;
         let (limits, kg) = group_config(config, kinds)?;
+        sandbox_lifecycle::stall_seconds(config)?;
         if let Some(memory) = config.get("memory_admission") {
             crate::sandbox_memory::Config::parse(memory)?.validate_fixed(agents as u64)?;
         }
@@ -292,6 +294,9 @@ impl SandboxPool {
                 ),
             ]),
         };
+        if let Some(bound) = config.get("revive_stall_seconds") {
+            pool.runtime["lifecycle_config"] = object([("revive_stall_seconds", bound.clone())]);
+        }
         if let Some(memory) = config.get("memory_admission") {
             pool.runtime["memory_config"] = memory.clone();
             pool.runtime["memory_states"] = object([]);
@@ -471,16 +476,18 @@ impl SandboxPool {
         active(&row["state"])
             && truth(&row["data"]["pool_create"])
             && !truth(&row["data"]["workspace_id"])
-            && now
-                - num(&default(
-                    &row["data"],
-                    "pool_create_started_at",
-                    row["updated"].clone(),
-                ))
-                < POOL_WAIT_SECONDS
+            && (sandbox_lifecycle::quota_waiting(row)
+                || now
+                    - num(&default(
+                        &row["data"],
+                        "pool_create_started_at",
+                        row["updated"].clone(),
+                    ))
+                    < POOL_WAIT_SECONDS)
     }
     pub fn creation_stalled(&self, row: &Value, now: f64) -> bool {
         active(&row["state"])
+            && !sandbox_lifecycle::quota_waiting(row)
             && truth(&row["data"]["pool_create"])
             && !truth(&row["data"]["workspace_id"])
             && now
@@ -514,6 +521,15 @@ impl SandboxPool {
         clear: bool,
     ) -> StageResult<()> {
         let mut cap = r.state("sandbox_pool_capacity");
+        if clear && truth(&r.state("sandbox_pool_replacements")) {
+            let result = sandbox_lifecycle::clear(
+                &r.state("sandbox_pool_replacements"),
+                &r.state("sandbox_pool_operator_checks"),
+                &self.group(row),
+            );
+            r.set_state("sandbox_pool_replacements", result["replacements"].clone())?;
+            r.set_state("sandbox_pool_operator_checks", result["checks"].clone())?;
+        }
         if !cap.is_object() {
             cap = object([]);
         }
@@ -542,6 +558,37 @@ impl SandboxPool {
         }
         r.set_state("sandbox_pool_capacity", cap)?;
         Ok(())
+    }
+    pub fn replacement_quota(
+        &self,
+        r: &mut Replay<'_>,
+        ports: &mut impl DeliveryPorts,
+        row: &Value,
+        status: &Value,
+        reason: &Value,
+    ) -> StageResult<bool> {
+        let result = sandbox_lifecycle::request(&object([
+            ("operation", string("quota")),
+            ("task", row.clone()),
+            ("status", status.clone()),
+            ("reason", reason.clone()),
+            ("group", self.group(row)),
+            ("now", r.clock_value.clone()),
+            ("replacements", r.state("sandbox_pool_replacements")),
+            ("checks", r.state("sandbox_pool_operator_checks")),
+        ]))?;
+        if result["handled"] != true {
+            return Ok(false);
+        }
+        r.set_state("sandbox_pool_replacements", result["replacements"].clone())?;
+        r.set_state("sandbox_pool_operator_checks", result["checks"].clone())?;
+        r.update(
+            row,
+            s(&result["task"]["state"]),
+            result["task"]["data"].clone(),
+        )?;
+        ports.save(&r.tables)?;
+        Ok(true)
     }
     fn discard_available(&mut self, id: &str) {
         if let Some(a) = self.runtime["available"].as_array_mut() {
@@ -796,6 +843,15 @@ impl SandboxPool {
                 && ["failed", "retiring"].contains(&s(&e["state"]))
                 && status != "retired");
         if dead && !rows.iter().any(|row| live_reference(row, &e)) {
+            if truth(&e["lifecycle_stall"]) {
+                if status != "retired" && e["lifecycle_stall"]["retire_allowed"] != true {
+                    return Ok(());
+                }
+                if !e["cleanup"].is_object() {
+                    e["cleanup"] = object([]);
+                }
+                e["cleanup"]["require_retire_action"] = true.into();
+            }
             if !ports.allow("pool-health", id) {
                 return Ok(());
             }
@@ -859,7 +915,9 @@ impl SandboxPool {
             e["cleanup_checked_at"] = r.clock_value.clone();
             remove(&mut e, "cleanup_error");
             let mut checks = list(&r.state("sandbox_pool_operator_checks"));
-            checks.retain(|x| x["sandbox_id"] != id);
+            checks.retain(|x| {
+                x["sandbox_id"] != id || x["check"]["kind"] == "cma-sandbox-replacement"
+            });
             if truth(&e["cleanup"]["operator_check"]) {
                 e["operator_check"] = e["cleanup"]["operator_check"].clone();
                 checks.push(object([
@@ -931,10 +989,31 @@ impl SandboxPool {
             let result = (|| -> StageResult<()> {
                 let sandbox = cma.sandbox(&id)?;
                 status = sandbox["status"].clone();
-                if ["retired", "retiring", "failed"].contains(&s(&status))
-                    || (truth(&sandbox["lifecycle_interruption"])
-                        && !["paused", "pausing", "reviving"].contains(&s(&status)))
-                {
+                let e = sandbox_lifecycle::observe(
+                    &self.entry(&id),
+                    &sandbox,
+                    r.now,
+                    sandbox_lifecycle::stall_seconds(&self.runtime["lifecycle_config"])?,
+                )?;
+                self.put(e.clone());
+                if self.in_pool(&id) && e["lifecycle_stall"]["broken"] == true {
+                    r.set_state(
+                        "sandbox_pool_replacements",
+                        sandbox_lifecycle::replacement(&r.state("sandbox_pool_replacements"), &e),
+                    )?;
+                    self.failed_entry(
+                        r,
+                        ports,
+                        &id,
+                        PoolFailure {
+                            workspace: e["workspace_id"].clone(),
+                            corrupt: Value::Null,
+                            rotated: Value::Null,
+                            stalled: e["lifecycle_stall"]["reason"].clone(),
+                            group: Value::Null,
+                        },
+                    )?;
+                } else if ["retired", "retiring", "failed"].contains(&s(&status)) {
                     if status == "failed" {
                         self.failed_entry(
                             r,
@@ -1389,7 +1468,8 @@ impl SandboxPool {
                 ))
             && !unknown
             && ((self.entries().len() + legacy.len() + creating) as i64)
-                < count(&self.runtime["max_sandboxes"]);
+                < count(&self.runtime["max_sandboxes"])
+            && sandbox_lifecycle::create_due(&r.state("sandbox_pool_replacements"), &group, r.now);
         for e in entries {
             let id = s(&e["sandbox_id"]);
             if self.runtime["observed"].get(id).is_some()

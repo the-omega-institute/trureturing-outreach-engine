@@ -2000,7 +2000,8 @@ def sandbox_failure(ledger,cma,row,pool=None):
     key='outreach-sandbox-failure-'+row['request_hash']+'-'+str(data.get('sandbox_failures',0))
     data['sandbox_failure_intent']={'sandbox_id':sid,'agent_id':data.get('agent_id'),'key':key}
     row=ledger.tasks.update(row['id'],row['revision'],row['state'],data);ledger.save(force=True)
-    cleanup=cma.retire(data['agent_id'],key,sid if sandbox.get('status')=='failed' else None) if data.get('agent_id') else {}
+    cleanup=cma.retire(data['agent_id'],key,
+        sid if sandbox.get('status')=='failed' and not (known_failed or {}).get('lifecycle_stall') else None) if data.get('agent_id') else {}
     history=[*data.get('sandbox_failure_history',[]),{'sandbox_id':sid,'agent_id':data.get('agent_id'),
              'create_key':data.get('create_key'),'operation_id':data.get('operation_id'),'cleanup':cleanup,
              'failure':({'class':'sandbox_creation_stalled',
@@ -3414,10 +3415,16 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if not ready:continue
                     if not data.get('operation_id'):
                         if not credit.allow(row):continue
+                        from . import sandbox_lifecycle
+                        if sandbox_lifecycle.quota_waiting(row):
+                            data=sandbox_lifecycle.native('create-attempt',task=row,now=tasks.clock())
+                            row=tasks.update(row['id'],row['revision'],row['state'],data)
                         ledger.save(force=True)  # Original create body/key precede CMA creation.
                         try:op=cma.create(data['create_body'],data['create_key'])
                         except Exception as exc:
                             status=getattr(exc,'code',None)
+                            if (pool and data.get('pool_create') and status==429 and
+                                    pool.replacement_quota(row,status,canonical(rejection_detail(exc)))):continue
                             if (pool and data.get('pool_sandbox_id') and isinstance(status,int) and
                                     400<=status<500 and status not in TRANSIENT_HTTP):
                                 pool.drop(data['pool_sandbox_id'])

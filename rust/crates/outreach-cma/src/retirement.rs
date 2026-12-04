@@ -389,6 +389,15 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             Err(e) => return Err(e),
         };
         let retired = sandbox["status"] == "retired";
+        if result["require_retire_action"] == true
+            && !retired
+            && !outreach_core::sandbox_lifecycle::retire_allowed(&sandbox)
+        {
+            result["sandbox_id"] = i.sandbox.into();
+            result["sandbox_retired"] = false.into();
+            result["reason"] = "CMA lifecycle does not advertise retire".into();
+            return Ok(result);
+        }
         if retired
             && !array(&result["agent_cleanup"])
                 .iter()

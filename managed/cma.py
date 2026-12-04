@@ -429,6 +429,11 @@ class CMA:
                 return result
             raise
         retired=sandbox.get('status')=='retired'
+        if result.get('require_retire_action') and not retired:
+            from .sandbox_lifecycle import native
+            if not native('retire-allowed',sandbox=sandbox):
+                return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
+                        'reason':'CMA lifecycle does not advertise retire'}
         unresolved=any(not a.get('deleted') for a in result.get('agent_cleanup',[]))
         if retired and not unresolved:return {**result,'sandbox_id':sandbox_id,'sandbox_retired':True}
         query={'sandbox':sandbox_id,'limit':100}

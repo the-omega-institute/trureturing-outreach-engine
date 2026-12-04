@@ -65,9 +65,9 @@ def workflows(ledger):
 
 POOL_FIELDS = ('correspondence', 'max_sandboxes', 'agents_per_sandbox', 'reserve_review_slots',
                'group_limits', 'kind_groups', 'idle_seconds', 'entries', 'failed', 'available',
-               'observed', 'attempted', 'errors', 'agent_cleanup_remaining')
+               'observed', 'attempted', 'errors', 'agent_cleanup_remaining', 'lifecycle_config')
 POOL_OPS = ('__init__', 'health', 'idle', 'slot', 'assigned', 'remember', 'failed_entry',
-            'record_capacity_failure', 'clear_capacity_failure', 'transition')
+            'record_capacity_failure', 'clear_capacity_failure', 'transition', 'replacement_quota')
 
 def runtime(pool):
     return {k: encode(sorted(v) if isinstance(v, (set, frozenset)) else v)

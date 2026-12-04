@@ -1,0 +1,75 @@
+{
+  "healthy_active_plain": {
+    "lifecycle": {
+      "pause": {"allowed": true},
+      "revive": {"allowed": false, "reason": "not_paused"}
+    },
+    "status": "active"
+  },
+  "healthy_active_with_old_interruption": {
+    "lifecycle": {
+      "interruption": {
+        "cause": "runtime_unavailable",
+        "detected_at": "2026-11-13T12:49:54Z",
+        "memory_limit_mib": 8192
+      },
+      "pause": {"allowed": true},
+      "revive": {"allowed": false, "reason": "not_paused"}
+    },
+    "status": "active"
+  },
+  "stuck_reviving_a": {
+    "lifecycle": {
+      "interruption": {
+        "cause": "runtime_unavailable",
+        "detected_at": "2026-12-04T01:16:29Z",
+        "memory_limit_mib": 8192
+      },
+      "operation": {
+        "phase": "runtime_provisioning",
+        "purpose": "revive",
+        "started_at": "2026-12-04T01:16:29Z"
+      },
+      "pause": {"allowed": false, "reason": "not_active"},
+      "result": {
+        "actions": ["observe", "retire"],
+        "code": "lifecycle_wait_exceeded",
+        "continuing": true,
+        "operation_id": "sandbox-lifecycle-v1:sbx_SYNTHETIC:1",
+        "result_due_at": "2026-12-04T01:17:59Z",
+        "retry_after_seconds": 5,
+        "started_at": "2026-12-04T01:16:29Z",
+        "state": "recoverable_pending"
+      },
+      "revive": {"allowed": false, "reason": "not_paused"}
+    },
+    "status": "reviving"
+  },
+  "stuck_reviving_b": {
+    "lifecycle": {
+      "interruption": {
+        "cause": "runtime_unavailable",
+        "detected_at": "2026-12-03T22:45:14Z",
+        "memory_limit_mib": 8192
+      },
+      "operation": {
+        "phase": "checkpoint_verification",
+        "purpose": "revive",
+        "started_at": "2026-12-03T22:45:14Z"
+      },
+      "pause": {"allowed": false, "reason": "not_active"},
+      "result": {
+        "actions": ["observe", "retire"],
+        "code": "lifecycle_wait_exceeded",
+        "continuing": true,
+        "operation_id": "sandbox-lifecycle-v1:sbx_SYNTHETIC:1",
+        "result_due_at": "2026-12-03T22:46:44Z",
+        "retry_after_seconds": 5,
+        "started_at": "2026-12-03T22:45:14Z",
+        "state": "recoverable_pending"
+      },
+      "revive": {"allowed": false, "reason": "not_paused"}
+    },
+    "status": "reviving"
+  }
+}

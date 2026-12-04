@@ -7,6 +7,7 @@ from .tick import units, unit
 from .queue import canonical, require
 from .tasks import ACTIVE, KINDS
 from . import recording
+from . import sandbox_lifecycle
 
 HEALTHY={'active','paused','pausing','reviving'}
 # A failed Sandbox retained because other Agents remain is rechecked at most
@@ -216,6 +217,9 @@ class SandboxPool:
                     'sandbox_pool.'+key+' must be a positive integer')
         # Enabled kinds only validate group coverage; retirement never reads them.
         self.group_limits, self.kind_groups = group_config(config, kinds or {})
+        if 'revive_stall_seconds' in config:
+            sandbox_lifecycle.native('validate', config=config)
+            self.lifecycle_config={'revive_stall_seconds':config['revive_stall_seconds']}
         self.idle_seconds=float(os.environ.get('OUTREACH_POOL_IDLE_PAUSE_SECONDS','600'))
         require(math.isfinite(self.idle_seconds) and self.idle_seconds>=0,
                 'Invalid pool idle pause seconds')
@@ -299,15 +303,36 @@ class SandboxPool:
             if group in capacity.get('groups', {}):
                 del capacity['groups'][group]
                 self.write('sandbox_pool_capacity', capacity)
+        replacements=self.read('sandbox_pool_replacements')
+        if replacements:
+            result=sandbox_lifecycle.native('clear', replacements=replacements,
+                checks=self.read('sandbox_pool_operator_checks'), group=self.group(row))
+            self.write('sandbox_pool_replacements',result['replacements'])
+            self.write('sandbox_pool_operator_checks',result['checks'])
+
+    @recording.pool_operation
+    def replacement_quota(self, row, status, reason):
+        result=sandbox_lifecycle.native('quota', replacements=self.read('sandbox_pool_replacements'),
+            checks=self.read('sandbox_pool_operator_checks'), group=self.group(row),
+            now=self.ledger.tasks.clock(), task=row, status=status, reason=reason)
+        if not result['handled']:return False
+        self.write('sandbox_pool_replacements',result['replacements'])
+        self.write('sandbox_pool_operator_checks',result['checks'])
+        task=result['task']
+        self.ledger.tasks.update(row['id'],row['revision'],task['state'],task['data'])
+        self.ledger.save()
+        return True
 
     def creation_waiting(self, row):
         data=row['data']
         return (row['state'] in ACTIVE and data.get('pool_create') and not data.get('workspace_id') and
-                self.ledger.tasks.clock()-data.get('pool_create_started_at',row['updated'])<POOL_WAIT_SECONDS)
+                (sandbox_lifecycle.quota_waiting(row) or
+                 self.ledger.tasks.clock()-data.get('pool_create_started_at',row['updated'])<POOL_WAIT_SECONDS))
 
     def creation_stalled(self, row):
         data=row['data']
         return (row['state'] in ACTIVE and data.get('pool_create') and not data.get('workspace_id') and
+                not sandbox_lifecycle.quota_waiting(row) and
                 self.ledger.tasks.clock()-data.get('pool_create_started_at',row['updated'])>=POOL_WAIT_SECONDS)
 
     def capacity_blocked(self, rows, group=None):
@@ -445,6 +470,9 @@ class SandboxPool:
                (entry in self.failed and entry.get('state') in {'failed','retiring'} and
                 status not in {'retired'}))
         if dead and not any(live_reference(r,entry) for r in rows):
+            if entry.get('lifecycle_stall'):
+                if status!='retired' and not entry['lifecycle_stall']['retire_allowed']:return
+                entry.setdefault('cleanup',{})['require_retire_action']=True
             with unit(self.ledger,'pool-health',sandbox_id) as ready:
                 if not ready:return
                 entry.setdefault('cleanup_intent',{'key':'outreach-pool-retire-'+sandbox_id})
@@ -471,13 +499,15 @@ class SandboxPool:
                 if entry['cleanup'].get('operator_check'):
                     entry['operator_check']=entry['cleanup']['operator_check']
                     checks=self.read('sandbox_pool_operator_checks') or []
-                    checks=[item for item in checks if item.get('sandbox_id')!=sandbox_id]
+                    checks=[item for item in checks if item.get('sandbox_id')!=sandbox_id or
+                            item.get('check',{}).get('kind')=='cma-sandbox-replacement']
                     checks.append({'sandbox_id':sandbox_id,'check':entry['operator_check']})
                     self.write('sandbox_pool_operator_checks',checks)
                 else:
                     entry.pop('operator_check',None)
                     checks=self.read('sandbox_pool_operator_checks') or []
-                    checks=[item for item in checks if item.get('sandbox_id')!=sandbox_id]
+                    checks=[item for item in checks if item.get('sandbox_id')!=sandbox_id or
+                            item.get('check',{}).get('kind')=='cma-sandbox-replacement']
                     self.write('sandbox_pool_operator_checks',checks)
         elif status not in {'failed','retiring'} and not dead and not cleanup.get('operator_check'):
             self.write('sandbox_retired_'+sandbox_id,entry)
@@ -517,8 +547,16 @@ class SandboxPool:
             try:
                 sandbox=cma.request('/api/v1/sandboxes/'+sandbox_id)
                 status=sandbox.get('status')
-                if (status in {'retired','retiring','failed'} or
-                        (sandbox.get('lifecycle_interruption') and status not in {'paused','pausing','reviving'})):
+                observed=sandbox_lifecycle.observe(entry,sandbox,now,getattr(self,'lifecycle_config',{}))
+                if observed is not entry:
+                    entry.clear();entry.update(observed)
+                if entry in self.entries and entry.get('lifecycle_stall',{}).get('broken'):
+                    replacements=sandbox_lifecycle.native('replacement',
+                        replacements=self.read('sandbox_pool_replacements'),entry=entry)
+                    self.write('sandbox_pool_replacements',replacements)
+                    entry=self.failed_entry(sandbox_id,entry.get('workspace_id'),
+                                            stalled=entry['lifecycle_stall']['reason'])
+                elif status in {'retired','retiring','failed'}:
                     if status=='failed':entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
                     else:self.drop(sandbox_id)
                     self.write('sandbox_pool_cleanup',self.failed)
@@ -650,6 +688,10 @@ class SandboxPool:
         waiting = any(self.group(r) == group for r in pending)
         can_create = (not waiting and len(entries) < self.group_limits.get(group, self.max_sandboxes)
                       and self.can_create_within_pool(entries, rows, pending))
+        replacements=self.read('sandbox_pool_replacements')
+        if can_create and replacements:
+            can_create=sandbox_lifecycle.native('create-due', replacements=replacements,
+                                                group=group,now=self.ledger.tasks.clock())
         for entry in entries:
             if (entry['sandbox_id'] in self.observed and
                     self.load(entry,rows)<self.admission_limit(entry,rows) and

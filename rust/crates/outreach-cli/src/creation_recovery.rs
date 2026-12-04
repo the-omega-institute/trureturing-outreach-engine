@@ -2,6 +2,12 @@ use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
 use outreach_core::object;
 use std::io::Read;
 
+// The command host supplies OS time to adapters; reducers receive explicit time.
+#[allow(clippy::disallowed_methods)]
+fn monotonic() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = String::new();
     std::io::stdin()
@@ -19,6 +25,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
             credentials: outreach_live::credentials::Environment,
             temporary_root: std::env::temp_dir(),
+            monotonic,
         };
         let response = if request["operation"] == "inventory" {
             store.send_journal_assets(&request["release_id"])

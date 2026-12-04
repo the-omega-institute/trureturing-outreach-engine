@@ -232,11 +232,13 @@ class Releases:
                             'repository':self.repo, 'release_id':rel['id']},
                            program='outreach-creation-recovery')
 
-    def send_checkpoint(self, receipt):
+    def send_checkpoint(self, receipt, *, timeout=None):
         from .note_chain import call_native
+        from .send_journal import RECEIPT_IO_SECONDS
         return call_native({'schema':'outreach.send-journal-io.v1', 'repository':self.repo,
                             'release_id':self._journal_release_id, 'receipt':receipt},
-                           program='outreach-creation-recovery')
+                           program='outreach-creation-recovery', timeout=min(timeout,RECEIPT_IO_SECONDS)
+                           if timeout is not None else RECEIPT_IO_SECONDS)
 
     def prune_logs(self, keep, *, tick, incoming=None):
         from .run_log import log_run_id, log_workflow_id
@@ -384,6 +386,31 @@ class Releases:
         for asset_id,_ in units(self,'input-prune',victims,key=lambda r:r[0]):
             self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset_id}');deleted+=1
         return deleted
+
+    def prune_journal(self, receipts):
+        """Mandatory bounded sweep; independent of optional maintenance units."""
+        from .send_journal import native
+        rel=self.release()
+        if rel is None:return 0
+        pointer=json.loads(rel.get('body') or '{}')
+        plan=native('prune-coverage',pointer=pointer,receipts=receipts)
+        oldest=plan['snapshot'];eligible=plan['receipts']
+        if not eligible:return 0
+        cache=getattr(self,'_journal_coverage_cache',None)
+        if cache is None or cache[0]!=oldest['name']:
+            cache=(oldest['name'],self.snapshot_receipts(oldest))
+            self._journal_coverage_cache=cache
+        raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
+                     '--jq','.[]|select(.name|startswith("send-journal-"))|[.id,.name,(.digest // "")]|@tsv')
+        assets=[]
+        for line in raw.decode().splitlines():
+            if not line.strip():continue
+            asset_id,name,asset_digest=(line.split('\t')+[''])[:3]
+            assets.append({'id':asset_id,'name':name,'digest':asset_digest or None})
+        victims=native('prune', assets=assets, covered=eligible, retained=cache[1])
+        for asset in victims:
+            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset["id"]}')
+        return len(victims)
     def download(self,name,folder):
         self.run('release','download',self.tag,'--repo',self.repo,'--pattern',name,'--dir',str(folder))
         return Path(folder)/name
@@ -470,8 +497,6 @@ class Ledger:
             self._recording_baseline=recording.snapshot_index(self.folder/'state.sqlite3')
             self._recording_saved_input=recording.snapshot_receipt(self.folder/'state.sqlite3',self.snapshot)
         self.tasks=Tasks(self.folder/'state.sqlite3')
-        from .send_journal import replay
-        replay(self)  # Every durable boundary precedes any delivery work.
     def version(self):
         # Queue writes use a second connection to this same SQLite file.
         # total_changes alone would miss its send-intent/send-call markers.
@@ -519,6 +544,13 @@ class Ledger:
         self.saved_version=version;self.last_saved_at=self.clock()
         try:target.unlink()
         except OSError:pass  # Local cleanup cannot invalidate a committed save.
+        if hasattr(self.releases,'prune_journal'):
+            try:
+                count=self.releases.prune_journal(self.ingestion_receipts())
+                self._journal_pruned=getattr(self,'_journal_pruned',0)+count
+                print('send-journal-pruned '+str(count),file=sys.stderr)
+            except Exception as exc:
+                self.connector_errors.append({'connector':'journal-prune','error':type(exc).__name__})
         if hasattr(self.releases,'prune_snapshots'):
             # Part of publication, outside the optional maintenance deadline.
             try:self.releases.prune_snapshots(SNAPSHOTS_KEPT,{self.current})
@@ -794,7 +826,7 @@ def review_dry_run(envelope, releases):
     """
     from .automation import mail_routing_override
     with tempfile.TemporaryDirectory() as temp:
-        ledger=Ledger(releases,temp)
+        ledger=Ledger(releases,temp)  # Read-only commands never replay journals.
         try:
             try:
                 report = {}
@@ -4120,7 +4152,8 @@ def _main(argv=None):
                 snapshot=json.loads(args.work.read_text())
             else:
                 ledger=Ledger(releases,folder)
-                try:snapshot={'tasks':ledger.tasks.all()}
+                try:snapshot={'tasks':ledger.tasks.all(), 'send_journal_quarantines':[json.loads(r[0])
+                    for r in ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%' ORDER BY key")]}
                 finally:ledger.tasks.close()
             result=render(inventory(snapshot,ROOT),args.format)
         elif args.action=='review-digest':

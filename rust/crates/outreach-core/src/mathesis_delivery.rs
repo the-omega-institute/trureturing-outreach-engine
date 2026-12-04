@@ -116,6 +116,7 @@ pub trait DeliveryServices {
 pub trait DeliveryPorts: DeliveryServices + crate::persistence::sealed::Sealed {
     fn saved_snapshot(&self) -> Option<(&SavedSnapshot, &str)>;
     fn journal_checkpoint(&mut self, receipt: &Value, tables: &Value) -> StageResult<String>;
+    fn journal_admit(&mut self, tables: &Value, base: bool) -> StageResult<bool>;
     fn mail_tick(&mut self, active: bool);
 }
 impl<S: DeliveryServices> DeliveryPorts for Ledger<S> {
@@ -127,6 +128,9 @@ impl<S: DeliveryServices> DeliveryPorts for Ledger<S> {
     }
     fn mail_tick(&mut self, active: bool) {
         self.mail_tick(active);
+    }
+    fn journal_admit(&mut self, tables: &Value, base: bool) -> StageResult<bool> {
+        self.journal_admit(tables, base)
     }
 }
 

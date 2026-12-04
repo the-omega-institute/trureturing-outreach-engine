@@ -6,6 +6,96 @@ use outreach_canon::{Result, Value, canonical, digest, sha256};
 pub const PREFIX: &str = "send-journal-";
 pub const MAX_RECEIPT: usize = 2048;
 pub const FORCE_LIMIT: u64 = 2;
+pub const RECEIPT_IO_SECONDS: u64 = 5;
+pub const PRUNE_LIMIT: usize = 64;
+pub const RECEIPT_LIMIT: u64 = 64;
+
+/// Ancillary saves cannot consume the as-yet-unused automatic-send base slot.
+pub fn capacity(used: u64, needed: u64, reserve: u64) -> bool {
+    used.saturating_add(needed).saturating_add(reserve) <= FORCE_LIMIT
+}
+
+/// Evidence stays on the Release; the local marker is never ingestion coverage.
+/// Quarantine changes no review revision or original attempt/reservation.
+pub fn quarantine(observed: &Value, task: &Value) -> Result<Value> {
+    let asset = observed
+        .get("asset")
+        .cloned()
+        .unwrap_or_else(|| object([("name", observed["name"].clone())]));
+    let identity = outreach_canon::input_identity(&asset)?;
+    let reason = "Send journal quarantined; operator reconciliation required";
+    let mut data = task["data"].clone();
+    if data.is_object() {
+        data["send_journal_quarantine"] = object([("asset", asset.clone())]);
+        data["hold_kind"] = string("send-journal");
+        data["hold_reason"] = string(reason);
+    }
+    Ok(object([
+        (
+            "key",
+            string(format!(
+                "send-journal-quarantine:{}",
+                sha256(identity.as_bytes())
+            )),
+        ),
+        (
+            "payload",
+            object([
+                ("asset", asset),
+                ("task_id", observed["receipt"]["task_id"].clone()),
+                ("reason", string(reason)),
+            ]),
+        ),
+        ("data", data),
+    ]))
+}
+
+/// Only exact identities covered by every retained snapshot can disappear.
+pub fn prune_coverage(input: &Value) -> Result<Value> {
+    let history = array(&input["pointer"]["run_history"]);
+    let mut receipts = object([]);
+    let snapshot = if input["pointer"]["schema_version"] == 1 && history.len() >= 2 {
+        history.last().cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    if let (Some(generation), Some(current)) = (
+        snapshot["generation"].as_u64(),
+        input["receipts"].as_object(),
+    ) {
+        for (identity, first) in current {
+            if first.as_u64().is_some_and(|n| n <= generation)
+                && outreach_canon::parse(identity)
+                    .is_ok_and(|id| s(&id[1]).starts_with(PREFIX) && s(&id[1]).ends_with(".json"))
+            {
+                receipts[identity] = first.clone();
+            }
+        }
+    }
+    Ok(object([("snapshot", snapshot), ("receipts", receipts)]))
+}
+
+pub fn prune(input: &Value) -> Result<Value> {
+    let mut victims = vec![];
+    for asset in array(&input["assets"]) {
+        let identity = outreach_canon::input_identity(asset)?;
+        if s(&asset["name"]).starts_with(PREFIX)
+            && s(&asset["name"]).ends_with(".json")
+            && input["covered"].get(&identity).is_some_and(|first| {
+                input.get("retained").is_none() || input["retained"].get(&identity) == Some(first)
+            })
+            && asset["id"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            victims.push(asset.clone());
+            if victims.len() == PRUNE_LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(victims.into())
+}
 
 pub fn name(receipt: &Value) -> Result<String> {
     validate(receipt)?;
@@ -275,8 +365,21 @@ pub fn reduce(input: &Value) -> Result<Value> {
             replay(input)
         }
         "sent-matches" => sent_matches(input),
+        "quarantine" => quarantine(&input["observed"], &input["task"]),
+        "prune" => prune(input),
+        "prune-coverage" => prune_coverage(input),
         "pending" => Ok(pending(array(&input["attempts"]), array(&input["events"]))?.into()),
         "force" => Ok((input["used"].as_u64().is_some_and(|n| n < FORCE_LIMIT)).into()),
+        "receipt-capacity" => Ok(input["used"]
+            .as_u64()
+            .is_some_and(|n| n.saturating_add(2) <= RECEIPT_LIMIT)
+            .into()),
+        "capacity" => Ok(capacity(
+            input["used"].as_u64().unwrap_or(u64::MAX),
+            input["needed"].as_u64().unwrap_or(u64::MAX),
+            input["reserve"].as_u64().unwrap_or(u64::MAX),
+        )
+        .into()),
         _ => Err(outreach_canon::Error::new("Invalid send journal operation")),
     }
 }

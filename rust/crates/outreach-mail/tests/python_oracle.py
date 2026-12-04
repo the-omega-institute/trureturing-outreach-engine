@@ -84,6 +84,12 @@ def main(case):
                 box.prepare_sent_readback(attempts)
                 result = [vars(box.lookup(packet, attempt['key'])) for packet, attempt in zip(packets, attempts)]
                 return {'result': result, 'calls': calls, 'sleeps': sleeps}
+            if op == 'batch_then_lookup':
+                attempts, packet, key = args
+                try: box.prepare_sent_readback(attempts)
+                except Exception: pass
+                observed = box.lookup(packet, key)
+                return {'result': vars(observed) if observed else None, 'calls': calls, 'sleeps': sleeps}
             result = getattr(box, op)(*args, **case.get('kwargs', {}))
             if isinstance(result, tuple): result = list(result)
             if hasattr(result, '__dataclass_fields__'): result = vars(result)

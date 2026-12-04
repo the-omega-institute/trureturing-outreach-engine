@@ -328,8 +328,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
         use delivery::MailboxRead as Read;
         match read {
             Read::PrepareSentReadback(attempts) => {
-                self.send_readback = Some(object([]));
-                self.send_readback_attempts = attempts.clone();
+                self.send_readback = None;
+                self.send_readback_attempts = Value::Null;
+                if array(&attempts).is_empty() {
+                    return Ok(Value::Null);
+                }
                 let since = array(&attempts)
                     .iter()
                     .filter_map(|a| a["started"].as_f64())
@@ -343,9 +346,10 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
                     false,
                 )?;
                 self.send_readback = Some(outreach_core::send_journal::sent_matches(&object([
-                    ("attempts", attempts),
+                    ("attempts", attempts.clone()),
                     ("messages", messages.into()),
                 ]))?);
+                self.send_readback_attempts = attempts;
                 Ok(Value::Null)
             }
             Read::Preflight {
@@ -354,7 +358,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
                 allow_draft,
             } => self.preflight(&packet, &request, allow_draft.as_deref()),
             Read::Lookup { packet, key } => {
-                let m = if let Some(matches) = &self.send_readback {
+                let m = if let Some(matches) = self.send_readback.as_ref().filter(|_| {
+                    array(&self.send_readback_attempts)
+                        .iter()
+                        .any(|a| a["key"] == key)
+                }) {
                     let ids = array(&matches[&key]);
                     check(
                         ids.len() <= 1,

@@ -5,26 +5,32 @@ fall back to an in-memory acknowledgement.
 """
 import json
 import tempfile
+import time
 from .note_chain import call_native
 from .queue import canonical, require
 
+RECEIPT_IO_SECONDS = 5  # Mirrored by Rust; includes upload and independent GET.
 
-def native(operation, **values):
+
+def native(operation, *, _timeout=30, **values):
     return call_native({'schema': 'outreach.send-journal.v1', 'operation': operation, **values},
-                       program='outreach-creation-recovery')
+                       program='outreach-creation-recovery', timeout=_timeout)
 
 
 def checkpoint(ledger, queue, item, phase):
-    if not getattr(ledger, '_send_journal_base', False):
-        ledger.releases.require_private()
-        ledger.save(force=True)
-        ledger._send_journal_base = True
-    prepared = native('prepare', task=ledger.tasks.get(item), item=_item(queue, item),
+    require(getattr(ledger, '_send_journal_base', False), 'Journal base was not admitted')
+    deadline = time.monotonic() + RECEIPT_IO_SECONDS
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:raise TimeoutError('Journal I/O deadline')
+        return left
+    prepared = native('prepare', _timeout=remaining(), task=ledger.tasks.get(item), item=_item(queue, item),
                       attempt=dict(queue.db.execute('SELECT * FROM attempts WHERE item=?', (item,)).fetchone()),
                       phase=phase, at=queue.clock(), reservations=[r[0] for r in queue.db.execute(
                           'SELECT token FROM reservations WHERE item=? ORDER BY token', (item,))])
-    observed = ledger.releases.send_checkpoint(prepared['receipt'])
-    require(native('verify', **prepared, readback=observed['readback']) is True, 'Journal not verified')
+    observed = ledger.releases.send_checkpoint(prepared['receipt'], timeout=remaining())
+    require(native('verify', _timeout=remaining(), **prepared, readback=observed['readback']) is True, 'Journal not verified')
+    remaining()
     ledger.receipt_input(observed['asset'])
 
 
@@ -33,32 +39,56 @@ def replay(ledger):
     from .control import input_identity, workflow
     from .queue import Queue
     known = ledger.ingestion_receipts()
-    pending = [a for a in ledger.releases.send_journal_assets() if input_identity(a) not in known]
+    quarantined = {input_identity(json.loads(r[0])['asset']) for r in ledger.tasks.db.execute(
+        "SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%'")}
+    pending = [a for a in ledger.releases.send_journal_assets()
+               if input_identity(a) not in known and input_identity(a) not in quarantined]
     if not pending:return
     queue = Queue(ledger.tasks.path, {k: workflow(k) for k in ('firstcontact', 'reply')})
     try:
         receipts = []
         with tempfile.TemporaryDirectory(dir=ledger.folder) as temp:
             for asset in pending:
-                path = ledger.releases.download(asset['name'], temp)
-                raw = path.read_text(); path.unlink(); receipt = json.loads(raw)
-                require(native('verify', name=asset['name'], receipt=receipt, readback=raw) is True,
-                        'Journal restore mismatch')
-                receipts.append((asset, receipt))
+                receipt = None
+                try:
+                    path = ledger.releases.download(asset['name'], temp)
+                    raw = path.read_text(); path.unlink(); receipt = json.loads(raw)
+                    require(native('verify', name=asset['name'], receipt=receipt, readback=raw) is True,
+                            'Journal restore mismatch')
+                    receipts.append((asset, receipt))
+                except Exception:
+                    quarantine(ledger, asset, receipt)
         receipts.sort(key=lambda pair: (pair[1]['at'], pair[1]['phase'] == 'send-call'))
-        with queue._tx():
-            for asset, receipt in receipts:
+        for asset, receipt in receipts:
+            try:
                 item = receipt['task_id']
-                present = queue.db.execute('SELECT 1 FROM items WHERE id=?', (item,)).fetchone()
-                attempt = queue.db.execute('SELECT * FROM attempts WHERE item=?', (item,)).fetchone()
-                plan = native('replay', name=asset['name'], receipt=receipt, task=ledger.tasks.get(item),
-                              item=_item(queue, item) if present else None,
-                              attempt=dict(attempt) if attempt else None, events=queue.events(item))
-                _apply(queue, plan)
-        # Separate SQLite connections: commit transitions before coverage. A
-        # crash between them replays the same idempotent transition.
-        for asset, _ in receipts:ledger.receipt_input(asset)
+                with queue._tx():
+                    present = queue.db.execute('SELECT 1 FROM items WHERE id=?', (item,)).fetchone()
+                    attempt = queue.db.execute('SELECT * FROM attempts WHERE item=?', (item,)).fetchone()
+                    plan = native('replay', name=asset['name'], receipt=receipt, task=ledger.tasks.get(item),
+                                  item=_item(queue, item) if present else None,
+                                  attempt=dict(attempt) if attempt else None, events=queue.events(item))
+                    _apply(queue, plan)
+            except Exception:
+                quarantine(ledger, asset, receipt)
+            else:
+                # Commit transitions before coverage on the other connection.
+                ledger.receipt_input(asset)
     finally:queue.close()
+
+
+def quarantine(ledger, asset, receipt):
+    task_id = receipt.get('task_id') if isinstance(receipt, dict) else None
+    if not isinstance(task_id, str):task_id = None
+    row = ledger.tasks.db.execute('SELECT id FROM tasks WHERE id=?', (task_id,)).fetchone()
+    task = ledger.tasks.get(task_id) if row else None
+    plan = native('quarantine', observed={'name':asset['name'], 'asset':asset, 'receipt':receipt}, task=task)
+    with ledger.tasks.tx():
+        ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
+                               (plan['key'], canonical(plan['payload'])))
+        if task:
+            ledger.tasks.db.execute("UPDATE tasks SET state='held',data=? WHERE id=?",
+                                   (canonical(plan['data']), task_id))
 
 
 def _item(queue, item):
@@ -98,5 +128,27 @@ def _apply(queue, plan):
 
 def force(ledger):
     used = getattr(ledger, '_delivery_forced_saves', 0)
-    require(native('force', used=used) is True, 'Delivery checkpoint budget exhausted; defer safely')
+    reserve = int(not getattr(ledger, '_send_journal_base', False)
+                  and not getattr(ledger, '_send_journal_saving_base', False))
+    require(native('capacity', used=used, needed=1, reserve=reserve) is True,
+            'Delivery checkpoint budget exhausted; defer safely')
     ledger._delivery_forced_saves = used + 1
+
+
+def admit(ledger, *, base=False):
+    receipts = getattr(ledger, '_send_journal_receipts', 0)
+    if base and not native('receipt-capacity', used=receipts):return False
+    if base and getattr(ledger, '_send_journal_base', False):
+        ledger._send_journal_receipts = receipts + 2
+        return True
+    used = getattr(ledger, '_delivery_forced_saves', 0)
+    reserve = int(not base and not getattr(ledger, '_send_journal_base', False))
+    if not native('capacity', used=used, needed=1, reserve=reserve):return False
+    if base:
+        ledger.releases.require_private()
+        ledger._send_journal_saving_base = True
+        try:ledger.save(force=True)
+        finally:ledger._send_journal_saving_base = False
+        ledger._send_journal_base = True
+        ledger._send_journal_receipts = receipts + 2
+    return True

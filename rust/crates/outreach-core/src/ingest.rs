@@ -1162,7 +1162,7 @@ impl<'a> Replay<'a> {
         data["mathesis_delivery"] = object([("phase", string("ready")), ("envelope", v.clone())]);
         self.update(&row, s(&row["state"]), data)
     }
-    fn receipt(&mut self, asset: &Value) -> Result<()> {
+    pub(crate) fn receipt(&mut self, asset: &Value) -> Result<()> {
         let identity = string(input_identity(asset)?);
         let generation = increment(self.generation)?.into();
         if !self

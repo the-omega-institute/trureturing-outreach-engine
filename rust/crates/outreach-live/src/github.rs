@@ -14,6 +14,7 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 pub trait ReleaseStore {
@@ -37,11 +38,14 @@ pub struct Gh<C> {
     pub repository: String,
     pub credentials: C,
     pub temporary_root: PathBuf,
+    pub monotonic: fn() -> Instant,
 }
 impl<C: Credentials> Gh<C> {
     /// Constant-size immutable upload followed by an independent asset-ID GET.
     /// No Release inventory or mutable pointer is read at a send boundary.
     pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
+        let deadline = (self.monotonic)()
+            + Duration::from_secs(outreach_core::send_journal::RECEIPT_IO_SECONDS);
         let name = outreach_core::send_journal::name(receipt)?;
         self.safe("outreach-control", &name)?;
         let id = release_id
@@ -49,9 +53,9 @@ impl<C: Credentials> Gh<C> {
             .filter(|v| *v > 0)
             .ok_or_else(|| error("GateError", "Invalid control Release ID"))?;
         let repo = self.repository.clone();
-        let private = self.run(
+        let private = self.run_receipt(
             &["api", &format!("repos/{repo}"), "--jq", ".private"],
-            false,
+            deadline,
         )?;
         check(
             private.as_deref() == Some(b"true\n".as_slice()),
@@ -62,7 +66,7 @@ impl<C: Credentials> Gh<C> {
         let scratch = Scratch::new(&self.temporary_root)?;
         let path = scratch.path().join(&name);
         std::fs::write(&path, raw.as_bytes()).map_err(io_error)?;
-        let uploaded = self.run(
+        let uploaded = self.run_receipt(
             &[
                 "api",
                 "--method",
@@ -75,7 +79,7 @@ impl<C: Credentials> Gh<C> {
                 "--input",
                 &path.to_string_lossy(),
             ],
-            false,
+            deadline,
         )?;
         let asset = http::json(uploaded.as_deref().unwrap_or_default())?;
         let asset_id = asset["id"]
@@ -95,18 +99,21 @@ impl<C: Credentials> Gh<C> {
             "GateError",
             "Journal upload digest mismatch",
         )?;
-        let observed = self.run(
+        let observed = self.run_receipt(
             &[
                 "api",
                 &format!("repos/{repo}/releases/assets/{asset_id}"),
                 "--header",
                 "Accept: application/octet-stream",
             ],
-            false,
+            deadline,
         )?;
         let observed = String::from_utf8(observed.unwrap_or_default())
             .map_err(|_| error("GateError", "Journal readback invalid"))?;
         outreach_core::send_journal::verify(&name, receipt, &observed)?;
+        if (self.monotonic)() >= deadline {
+            return Err(error("TimeoutError", "Journal I/O deadline"));
+        }
         Ok(outreach_core::object([
             ("readback", observed.into()),
             (
@@ -147,15 +154,8 @@ impl<C: Credentials> Gh<C> {
         for page in array(&pages) {
             for asset in array(page) {
                 if s(&asset["name"]).starts_with(outreach_core::send_journal::PREFIX) {
-                    check(
-                        asset["state"] == "uploaded"
-                            && asset["id"].as_u64().is_some_and(|n| n > 0)
-                            && asset["size"].as_u64().is_some_and(|n| {
-                                n > 0 && n <= outreach_core::send_journal::MAX_RECEIPT as u64
-                            }),
-                        "GateError",
-                        "Incomplete journal asset",
-                    )?;
+                    // Individual malformed assets are quarantined by replay.
+                    // Inventory failure itself must still fail closed.
                     rows.push(asset.clone());
                 }
             }
@@ -165,11 +165,23 @@ impl<C: Credentials> Gh<C> {
     fn run(&mut self, args: &[&str], missing: bool) -> StageResult<Option<Vec<u8>>> {
         self.run_with(Command::new("gh"), args, missing)
     }
+    fn run_receipt(&mut self, args: &[&str], deadline: Instant) -> StageResult<Option<Vec<u8>>> {
+        self.run_with_deadline(Command::new("gh"), args, false, Some(deadline))
+    }
     fn run_with(
+        &mut self,
+        command: Command,
+        args: &[&str],
+        missing: bool,
+    ) -> StageResult<Option<Vec<u8>>> {
+        self.run_with_deadline(command, args, missing, None)
+    }
+    fn run_with_deadline(
         &mut self,
         mut command: Command,
         args: &[&str],
         missing: bool,
+        deadline: Option<Instant>,
     ) -> StageResult<Option<Vec<u8>>> {
         command
             .args(args)
@@ -182,7 +194,49 @@ impl<C: Credentials> Gh<C> {
             command.env("GH_TOKEN", secret.expose());
         }
         // Never include argv/stdout/stderr in errors: gh can echo secret headers.
-        let output = command.output().map_err(io_error)?;
+        let output = if let Some(deadline) = deadline {
+            if (self.monotonic)() >= deadline {
+                return Err(error("TimeoutError", "Journal I/O deadline"));
+            }
+            let mut child = command.spawn().map_err(io_error)?;
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let read = |pipe: Box<dyn Read + Send>| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let result = pipe.take(16384).read_to_end(&mut bytes).map(|_| bytes);
+                    let _ = tx.send(result);
+                });
+                rx
+            };
+            let out = read(Box::new(stdout));
+            let err = read(Box::new(stderr));
+            let status = loop {
+                if let Some(status) = child.try_wait().map_err(io_error)? {
+                    break status;
+                }
+                if (self.monotonic)() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error("TimeoutError", "Journal I/O deadline"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            std::process::Output {
+                status,
+                stdout: out
+                    .recv_timeout(deadline.saturating_duration_since((self.monotonic)()))
+                    .map_err(|_| error("TimeoutError", "Journal I/O deadline"))?
+                    .map_err(io_error)?,
+                stderr: err
+                    .recv_timeout(deadline.saturating_duration_since((self.monotonic)()))
+                    .map_err(|_| error("TimeoutError", "Journal I/O deadline"))?
+                    .map_err(io_error)?,
+            }
+        } else {
+            command.output().map_err(io_error)?
+        };
         if output.status.success() {
             return Ok(Some(output.stdout));
         }
@@ -404,6 +458,7 @@ sys.exit(1)
             repository: "example/outreach".into(),
             credentials: Identity,
             temporary_root: std::env::temp_dir(),
+            monotonic: || panic!("Unbounded legacy CLI test does not read a clock"),
         };
         for missing in [false, true] {
             let mut command = Command::new("python3.12");

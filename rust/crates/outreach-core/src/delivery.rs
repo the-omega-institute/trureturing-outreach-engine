@@ -650,7 +650,8 @@ pub fn advance(
     result
 }
 /// Restore-only entry point for adapters and exact SQLite/model replay parity.
-/// It performs no mailbox work and commits all observed boundaries or none.
+/// It performs no mailbox work. Each receipt either commits atomically or
+/// retains its evidence in quarantine while independent receipts continue.
 pub fn restore_journal(tables: Value, receipts: &[Value]) -> StageResult<Value> {
     let workflow = |_: &str| Ok(Value::Null);
     let resource = |_: &Value| Ok(vec![]);
@@ -676,15 +677,27 @@ fn advance_inner(
     }
     queue::initialize(r);
     queue::fold_journal(r, &options.journal_receipts)?;
+    let quarantined: BTreeSet<_> = r
+        .rows("pipeline_state")
+        .iter()
+        .filter(|entry| s(&entry["key"]).starts_with("send-journal-quarantine:"))
+        .filter_map(|entry| entry["payload"]["task_id"].as_str().map(str::to_owned))
+        .collect();
     if ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback) {
+        let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
         let pending = crate::send_journal::pending(r.rows("attempts"), r.rows("events"))?;
         if !pending.is_empty() && ports.allow("delivery", "sent-readback-batch") {
-            box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
+            let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(
                 pending.clone(),
-            )))?;
+            )));
             for attempt in pending {
                 let id = &attempt["item"];
-                let row = r.task(id)?;
+                let Ok(row) = r.task(id) else {
+                    continue;
+                };
+                if truth(&row["data"]["send_journal_quarantine"]) || quarantined.contains(s(id)) {
+                    continue;
+                }
                 if truth(&row["data"]["draft_receipt"]) {
                     continue;
                 }
@@ -712,6 +725,12 @@ fn advance_inner(
         }
     }
     let config = r.environment.config.clone();
+    if r.rows("pipeline_state").iter().any(|entry| {
+        s(&entry["key"]).starts_with("send-journal-quarantine:")
+            && s(&entry["payload"]["task_id"]).is_empty()
+    }) {
+        return Ok(());
+    }
     let mut tables = r.environment.tables.clone();
     let group = |row: &Value| {
         if row["state"] == "awaiting-mailbox" {
@@ -730,6 +749,8 @@ fn advance_inner(
         .filter(|row| {
             ["firstcontact", "reply"].contains(&s(&row["kind"]))
                 && ["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
+                && !truth(&row["data"]["send_journal_quarantine"])
+                && !quarantined.contains(s(&row["id"]))
         })
         .cloned()
         .collect();
@@ -963,7 +984,9 @@ fn advance_inner(
             if route == "owner-draft" && truth(&data["draft_intent"]) {
                 let intent = data["draft_intent"].clone();
                 box_.attempt_started(num(&intent["at"]));
-                ports.save_forced(&r.tables)?;
+                if !ports.send_journal_enabled() {
+                    ports.save_forced(&r.tables)?;
+                }
                 let sent = box_.observe(MailboxRead::Lookup {
                     packet: p.clone(),
                     key: s(&intent["key"]).into(),
@@ -993,15 +1016,20 @@ fn advance_inner(
                     expired_intent["confirmed_at"] = r.clock_value.clone();
                 }
                 if expired_intent.is_null() {
-                    let receipt = box_.save_draft(Persisted::saved(
-                        DraftIntent {
-                            packet: p.clone(),
-                            key: s(&intent["key"]).into(),
-                            recovery: true,
-                        },
-                        ports,
-                        &r.tables,
-                    )?)?;
+                    if !ports.journal_admit(&r.tables, false)? {
+                        return Ok(());
+                    }
+                    let draft = DraftIntent {
+                        packet: p.clone(),
+                        key: s(&intent["key"]).into(),
+                        recovery: true,
+                    };
+                    let permit = if ports.send_journal_enabled() {
+                        Persisted::save(draft, ports, &r.tables)?
+                    } else {
+                        Persisted::saved(draft, ports, &r.tables)?
+                    };
+                    let receipt = box_.save_draft(permit)?;
                     check(
                         receipt["content_hash"] == digest(&p)?,
                         "Saved draft differs from reviewed packet",
@@ -1077,6 +1105,9 @@ fn advance_inner(
             remove(&mut data, "delivery_blocker");
             r.clear_state(&format!("recheck:delivery-blocker:{}", s(id)))?;
             if route == "owner-draft" {
+                if !ports.journal_admit(&r.tables, false)? {
+                    return Ok(());
+                }
                 let mut intent = data["draft_intent"].clone();
                 let recovery = !intent.is_null() && expired_intent.is_null();
                 if intent.is_null() || !expired_intent.is_null() {

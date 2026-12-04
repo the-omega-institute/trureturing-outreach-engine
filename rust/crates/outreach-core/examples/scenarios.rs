@@ -753,7 +753,13 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             fake: Fake(script.clone(), "mailbox".into()),
             features: case["adapter_attributes"]["mailbox"].clone(),
         };
-        let result = if case["operation"] == "backlog" {
+        let result = if case["operation"] == "journal-replay" {
+            outreach_core::delivery::restore_journal(
+                replay.tables.clone(),
+                array(&case["journal_receipts"]),
+            )
+            .map(|tables| replay.tables = tables)
+        } else if case["operation"] == "backlog" {
             outreach_core::delivery::sendable_backlog(&replay).and_then(|actual| {
                 if case["expected_result"] == actual {
                     Ok(())

@@ -1848,6 +1848,60 @@ fn task_input_facade_cannot_write_control_release() {
 }
 
 #[test]
+fn journal_replay_lists_once_fetches_original_ids_and_isolates_bad_bytes() {
+    let receipt = object([
+        ("schema", string("outreach.send-journal.v1")),
+        ("attempt_key", string("a".repeat(64))),
+        ("task_id", string("synthetic-task")),
+        ("task_revision", 1.into()),
+        ("review_hash", string("b".repeat(64))),
+        ("packet_hash", string("c".repeat(64))),
+        ("workflow_hash", string("d".repeat(64))),
+        ("packet_version", 1.into()),
+        ("calls", 1.into()),
+        ("phase", string("intent")),
+        ("at", 2_000_000_000.0.into()),
+        ("reservations", Value::Array(vec![])),
+    ]);
+    let raw = canonical(&receipt).unwrap();
+    let make = |id: u64, bytes: &str| {
+        object([
+            ("id", id.into()),
+            (
+                "name",
+                string(format!("send-journal-{}.json", sha256(bytes.as_bytes()))),
+            ),
+            ("size", (bytes.len() as u64).into()),
+            ("state", string("uploaded")),
+            (
+                "digest",
+                string(format!("sha256:{}", sha256(bytes.as_bytes()))),
+            ),
+        ])
+    };
+    let bad = "{";
+    let mut covered = make(9, &raw);
+    covered["name"] = string("send-journal-covered.json");
+    let known =
+        std::collections::BTreeSet::from([outreach_canon::input_identity(&covered).unwrap()]);
+    let mut client = fixture(vec![
+        tag(),
+        json_response(&vec![make(7, &raw), make(8, bad), covered].into()),
+        response(200, &raw),
+        response(200, bad),
+    ]);
+    let result = client.journal_receipts(&known).unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0]["receipt"], receipt);
+    assert_eq!(result[1]["invalid"], true);
+    let requests = client.into_parts().0.requests;
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    assert!(requests[2].url.ends_with("/releases/assets/7"));
+    assert!(requests[3].url.ends_with("/releases/assets/8"));
+}
+
+#[test]
 fn observed_asset_download_refuses_same_name_replacement_before_reading_bytes() {
     let original = Asset::from_inventory(&asset()).unwrap();
     let mut replacement = asset();

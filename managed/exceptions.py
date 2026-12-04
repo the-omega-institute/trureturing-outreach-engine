@@ -80,7 +80,7 @@ class SnapshotTasks:
                         row[key] = item[key]
                 row['data'].update(item.get('data') or {})
                 for key in ('result', 'review', 'draft_receipt', 'draft_intent_expired', 'sent_receipt', 'last_error',
-                            'reason', 'packet', 'packet_override', 'delivery_blocker', *RECOVERY):
+                            'reason', 'packet', 'packet_override', 'delivery_blocker', 'send_journal_quarantine', *RECOVERY):
                     if item.get(key) is not None:
                         row['data'][key] = item[key]
                 row['kind'] = row['kind'] or row['request'].get('kind', '')
@@ -114,11 +114,19 @@ def inventory(work, root=ROOT):
     def add(check, identity, reason, evidence, key='task_id'):
         items.append({'check': check, key: identity, 'reason': line(reason), 'evidence': evidence})
 
+    for entry in work.get('send_journal_quarantines', []):
+        if not isinstance(entry.get('task_id'),str) or entry.get('task_id') not in tasks.rows:
+            add('delivery', entry['asset']['name'], 'Send journal quarantined; operator reconciliation required',
+                'Original Release asset retained; source task unavailable', key='asset')
+
     current = {}
     for row in rows:
         data = row['data']; identity = row['id']
         result = data.get('result') or {}; review = data.get('review') or {}
         receipt = data.get('sent_receipt') or {}
+        if data.get('send_journal_quarantine'):
+            add('delivery', identity, 'Send journal quarantined; operator reconciliation required',
+                'data.send_journal_quarantine; original Release asset retained')
         if row['kind'] in {'reply', 'firstcontact'} and receipt:
             packet = data.get('packet_override') or data.get('packet') or result.get('packet') or {}
             from .mailbox import address
@@ -252,7 +260,7 @@ def inventory(work, root=ROOT):
             add('failed', row['id'], 'Failed task has no requeue/recovery exit; last_error=' +
                 error_type(data.get('last_error') or data.get('reason')), 'data.reason/last_error/continuation_id')
 
-    items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id'), i['reason']))
+    items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset'), i['reason']))
     counts = Counter(i['check'] for i in items)
     return {'counts': {check: counts[check] for check in CHECKS}, 'items': items}
 
@@ -261,6 +269,6 @@ def render(result, format='json'):
     if format == 'json':
         return json.dumps(result, ensure_ascii=False, separators=(',', ':')) + '\n'
     lines = ['counts: ' + ' '.join(f'{k}={v}' for k, v in result['counts'].items())]
-    lines += [f"{i['check']} {i.get('task_id') or i.get('paper_id') or i.get('affair_id')}: "
+    lines += [f"{i['check']} {i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset')}: "
               f"{i['reason']} [{i['evidence']}]" for i in result['items']]
     return '\n'.join(lines) + '\n'

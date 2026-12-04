@@ -35,6 +35,43 @@ class StubReleases(control.Releases):
 
 
 class InputPruneTests(unittest.TestCase):
+    def test_journal_sweep_is_bounded_and_cannot_be_skipped_by_tick_deadline(self):
+        class Bounded(StubReleases):
+            prune_journal=control.Releases.prune_journal
+            def release(self):
+                rel=super().release();body=control.json.loads(rel['body'])
+                body['run_history'][-1]['generation']=5
+                rel['body']=control.canonical(body);return rel
+            def run(self,*args,**kwargs):
+                if args[:2]==('api','--paginate'):
+                    return '\n'.join('\t'.join((a[0],a[1],a[3])) for a in self.assets).encode()
+                return super().run(*args,**kwargs)
+        assets=[(str(i+1),f'send-journal-{i:064x}.json','2026-12-04T00:00:00Z',f'sha256:{i}') for i in range(70)]
+        remote=Bounded(assets)
+        receipts={control.input_identity({'id':a[0],'name':a[1],'digest':a[3]}):4 for a in assets}
+        remote.covered=receipts
+        with patch('managed.control.units',side_effect=AssertionError('optional admission')):
+            self.assertEqual(remote.prune_journal(receipts),64)
+        self.assertEqual(len(remote.deleted),64)
+        # Same name, replaced identity is never covered.
+        remote.assets=[('999',assets[0][1],assets[0][2],assets[0][3])]
+        self.assertEqual(remote.prune_journal(receipts),0)
+
+    def test_committed_save_runs_journal_sweep_and_reports_count(self):
+        class Remote(Releases):
+            def prune_journal(self,receipts):
+                self.pruned=True;return 7
+        remote=Remote()
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=control.Ledger(remote,folder)
+            try:
+                ledger.tasks.add(request())
+                with patch('managed.control.units',side_effect=AssertionError('optional admission')):
+                    ledger.save(force=True)
+                self.assertTrue(remote.pruned)
+                self.assertEqual(ledger._journal_pruned,7)
+            finally:ledger.tasks.close()
+
     def test_send_journal_requires_coverage_in_the_oldest_retained_snapshot(self):
         for digest in ('sha256:journal',''):
             with self.subTest(digest=digest):

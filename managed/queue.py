@@ -164,7 +164,7 @@ class Queue:
     MAX_SUBMISSIONS = 3
 
     def __init__(self, path, workflows: dict, reviewer="claude-loop", clock: Callable = time.time,
-                 checkpoint: Callable = lambda: None, journal=None):
+                 checkpoint: Callable = lambda: None, journal=None, journal_admit=None):
         require(workflows and all(k in {"firstcontact", "daily", "reply"} and isinstance(v, str)
                 and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in workflows.items()), "Invalid workflow digest registry")
         self.workflows = dict(workflows)
@@ -175,6 +175,7 @@ class Queue:
         # and draft-cleanup proofs retain the forced snapshot barrier.
         self.checkpoint = checkpoint
         self.journal = journal
+        self.journal_admit = journal_admit
         self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -377,6 +378,9 @@ class Queue:
             raise
 
     def _dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
+        # Capacity and the reviewed-task base must precede the intent transaction.
+        # A deferred row has not consumed a submission or changed queue state.
+        if getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
         require(not getattr(self, 'journal', None) or getattr(transport,'tracks_send_call',False),
                 'Journal delivery requires a tracked transport')
         require(not getattr(self, 'journal', None) or not any(e['action']=='send-call' for e in self.events(item)),
@@ -421,11 +425,12 @@ class Queue:
             draft_id = created_id
             with self._tx():
                 require(self.get(item)['state']=='sending', 'Attempt changed before send')
-                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
+                from .send_journal import RECEIPT_IO_SECONDS
+                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS +
+                             (RECEIPT_IO_SECONDS if self.journal else 0))
                 self._event(item,'send-call',{'key':key,'draft_id':draft_id})
             if getattr(self, 'journal', None):
                 self.journal(self, item, 'send-call')
-                self._policy(row['packet'], authority, SEND_VALIDITY_MARGIN_SECONDS)
             else:self.checkpoint()
         submit_started = False
         try:
@@ -496,7 +501,7 @@ class Queue:
                     if callable(check):evidence=check(row['packet'],attempt['key'])
             if evidence:
                 self._outcome(item,'not-sent','not-sent',evidence[:300])
-                self.checkpoint()
+                if not self.journal:self.checkpoint()
                 return self.get(item)
             # A crash may have left sending. Absence does NOT prove no effect.
             if row["state"] == "sending":
@@ -526,11 +531,15 @@ class Queue:
         require(not any(e['action']=='send-call' for e in self.events(item)),
                 'An attempt that reached send cannot be cleaned up for retry')
         if self._cleaned(item,attempt['calls']):return
+        if self.journal_admit:
+            require(self.journal_admit(), 'Delivery checkpoint budget exhausted; defer safely')
         self.checkpoint()  # Preserve the not-sent proof before any deletion.
         evidence=transport.discard_draft(row['packet'],attempt['key'])
         with self._tx():
             self._event(item,'draft-cleaned',{'calls':attempt['calls'],'evidence':evidence})
-        self.checkpoint()
+        # Deletion is idempotent by the original key. Repeating it after a
+        # crash is safe; dispatch's base/receipt persists the following intent.
+        if not self.journal:self.checkpoint()
 
     def events(self, item):
         return [dict(r) for r in self.db.execute("SELECT * FROM events WHERE item=? ORDER BY seq", (item,))]

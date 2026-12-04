@@ -1236,20 +1236,23 @@ class GraphMailbox:
     def prepare_sent_readback(self, attempts):
         from .send_journal import native
         from .tick import stage_timing
-        # Set an empty snapshot before I/O: a failed listing cannot accidentally
-        # fall back to one independent listing per letter later in this tick.
-        self._send_readback = {}
-        self._send_readback_attempts = {a['key']:a for a in attempts}
+        # Publish the batch only after a complete successful scan. A failed
+        # scan invalidates an older batch and every row uses its own lookup.
+        self._send_readback = None
+        self._send_readback_attempts = {}
+        if not attempts:return
         since=datetime.fromtimestamp(min(a['started'] for a in attempts)-300,timezone.utc).isoformat().replace('+00:00','Z')
         with stage_timing('delivery-sent-readback'):
             rows=self.messages('sentitems',{'$filter':'sentDateTime ge '+since})
-            self._send_readback=native('sent-matches',attempts=attempts,messages=rows)
+            matches=native('sent-matches',attempts=attempts,messages=rows)
+        self._send_readback_attempts = {a['key']:a for a in attempts}
+        self._send_readback = matches
 
     def lookup(self, packet, key):
         from .tick import stage_timing
         with stage_timing('delivery-sent-readback'):
-            if self._send_readback is not None:
-                ids=self._send_readback.get(key,[])
+            if self._send_readback is not None and key in self._send_readback_attempts:
+                ids=self._send_readback[key]
                 require(len(ids)<=1, 'Multiple mailbox copies share an attempt; reconcile manually')
                 message=self.message(ids[0]) if ids else None
                 if message is not None:

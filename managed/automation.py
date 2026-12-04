@@ -1011,6 +1011,8 @@ def work(tasks, root, config=None):
                              'routing_override':r['data'].get('routing_override'),
                              'draft_receipt':r['data'].get('draft_receipt'),
                              'sent_receipt':r['data'].get('sent_receipt'),
+                             **({'send_journal_quarantine':r['data']['send_journal_quarantine']}
+                                if r['data'].get('send_journal_quarantine') else {}),
                              **({'cleanup_operator_check':r['data']['cleanup']['operator_check']}
                                 if isinstance(r['data'].get('cleanup'),dict) and
                                 r['data']['cleanup'].get('operator_check') else {})}
@@ -1040,6 +1042,8 @@ def work(tasks, root, config=None):
                                  for r in rows if r['state']=='held'
                                  and r['data'].get('hold_kind')=='delivery-terminal'],
             'failed_unrecovered':failed_unrecovered,
+            'send_journal_quarantines':[json.loads(r[0]) for r in tasks.db.execute(
+                "SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%' ORDER BY key")],
             'parked_holds':[{'task_id':r['id'],'reason':str(r['data']['review'].get('reason',''))[:200]} for r in rows if parked(r)],
             'daily_local':daily,
             'author_contacts_needed':author_contacts_needed,

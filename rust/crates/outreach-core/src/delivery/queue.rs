@@ -69,19 +69,19 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
     if receipts.is_empty() {
         return Ok(());
     }
-    let before = r.tables.clone();
-    let result = (|| {
-        let mut receipts = receipts.to_vec();
-        receipts.sort_by(|a, b| {
-            num(&a["receipt"]["at"])
-                .total_cmp(&num(&b["receipt"]["at"]))
-                .then_with(|| {
-                    (a["receipt"]["phase"] == "send-call")
-                        .cmp(&(b["receipt"]["phase"] == "send-call"))
-                })
-        });
-        for observed in receipts {
+    let mut receipts = receipts.to_vec();
+    receipts.sort_by(|a, b| {
+        num(&a["receipt"]["at"])
+            .total_cmp(&num(&b["receipt"]["at"]))
+            .then_with(|| {
+                (a["receipt"]["phase"] == "send-call").cmp(&(b["receipt"]["phase"] == "send-call"))
+            })
+    });
+    for observed in receipts {
+        let before = r.tables.clone();
+        let result: StageResult<()> = (|| {
             let receipt = &observed["receipt"];
+            check(!truth(&observed["invalid"]), "Invalid journal bytes")?;
             check(
                 observed["name"] == crate::send_journal::name(receipt)?,
                 "Send journal asset identity mismatch",
@@ -224,13 +224,26 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
                 a["locator"] = string("Durable send-call journal");
                 set(r, "attempts", "item", id, a);
             }
+            if observed["asset"].is_object() {
+                r.receipt(&observed["asset"])?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            r.tables = before;
+            let id = &observed["receipt"]["task_id"];
+            let task = r.task(id).unwrap_or(Value::Null);
+            let plan = crate::send_journal::quarantine(&observed, &task)?;
+            r.set_state(s(&plan["key"]), plan["payload"].clone())?;
+            if !task.is_null() {
+                let mut held = task;
+                held["state"] = string("held");
+                held["data"] = plan["data"].clone();
+                set(r, "tasks", "id", id, held);
+            }
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        r.tables = before;
     }
-    result
+    Ok(())
 }
 fn rows_mut<'a>(r: &'a mut Replay<'_>, name: &str) -> &'a mut Vec<Value> {
     r.tables[name]["rows"].as_array_mut().expect("queue table")
@@ -568,7 +581,13 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             get(self.replay, &self.id)?["state"] == "sending",
             "Attempt changed before send",
         )?;
-        if let Err(e) = self.fresh(10.) {
+        let margin = 10.
+            + if self.ports.send_journal_enabled() {
+                crate::send_journal::RECEIPT_IO_SECONDS as f64
+            } else {
+                0.
+            };
+        if let Err(e) = self.fresh(margin) {
             self.abort(&error_text(&e))?;
             return Err(e);
         }
@@ -583,7 +602,6 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
             let receipt = journal_receipt(self.replay, &self.id, "send-call", self.now)?;
             self.ports
                 .journal_checkpoint(&receipt, &self.replay.tables)?;
-            self.fresh(10.)?;
         } else {
             self.ports.save_forced(&self.replay.tables)?;
         }
@@ -630,6 +648,9 @@ pub(crate) fn dispatch(
         now,
     } = input;
     let id = &row["id"];
+    if !ports.journal_admit(&r.tables, true)? {
+        return get(r, id);
+    }
     let current = bound(r, id, workflow)?;
     let packet = current["packet"].clone();
     check(
@@ -924,7 +945,9 @@ pub(crate) fn reconcile(
                 "not-sent",
                 s(&evidence).chars().take(300).collect(),
             )?;
-            ports.save_forced(&r.tables)?;
+            if !ports.send_journal_enabled() {
+                ports.save_forced(&r.tables)?;
+            }
             return get(r, id);
         }
         if row["state"] == "sending" {
@@ -979,6 +1002,10 @@ pub(crate) fn cleanup(
     if cleaned(r, id, &a["calls"]) {
         return Ok(());
     }
+    check(
+        ports.journal_admit(&r.tables, false)?,
+        "Delivery checkpoint budget exhausted; defer safely",
+    )?;
     let evidence = box_.discard_draft(Persisted::save(
         DraftAttempt {
             packet: row["packet"].clone(),
@@ -994,6 +1021,8 @@ pub(crate) fn cleanup(
         "draft-cleaned",
         object([("calls", a["calls"].clone()), ("evidence", evidence)]),
     )?;
-    ports.save_forced(&r.tables)?;
+    if !ports.send_journal_enabled() {
+        ports.save_forced(&r.tables)?;
+    }
     Ok(())
 }

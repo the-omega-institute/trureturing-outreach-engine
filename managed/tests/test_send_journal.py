@@ -28,7 +28,7 @@ class JournalReleases(Releases):
     def require_private(self):pass
     def send_journal_assets(self):
         return [a for a in self.release()['assets'] if a['name'].startswith('send-journal-')]
-    def send_checkpoint(self, receipt):
+    def send_checkpoint(self, receipt, *, timeout=None):
         from managed.queue import canonical
         from hashlib import sha256
         raw=canonical(receipt)
@@ -123,6 +123,7 @@ class SendJournalTests(unittest.TestCase):
         self.h.ledger.tasks.close()
         folder=self.h.root/'restored';folder.mkdir(exist_ok=True)
         self.h.ledger=Ledger(self.remote,folder)
+        send_journal.replay(self.h.ledger)
     def queue(self):
         from managed.control import workflow
         q=Queue(self.h.ledger.tasks.path,{k:workflow(k) for k in ('firstcontact','reply')})
@@ -175,26 +176,205 @@ class SendJournalTests(unittest.TestCase):
         self.assertFalse(self.box.calls);self.assertEqual(len(self.box.drafts),1)
         self.assertEqual(self.queue().get('journal-0')['state'],'send-unknown')
     def test_authority_expiring_during_receipt_io_cannot_send(self):
-        self.ready();now=[time.time()];checkpoint=self.remote.send_checkpoint
+        self.ready();now=[time.time()]
         preflight=self.box.preflight
         self.box.preflight=lambda *args:{**preflight(*args),'checked_at':now[0],'expires_at':now[0]+60}
-        def delayed(receipt):
-            observed=checkpoint(receipt)
-            if receipt['phase']=='send-call':now[0]+=120
-            return observed
-        self.remote.send_checkpoint=delayed
+        submit=self.box.submit_tracked
+        def delayed(packet,key,before_send):
+            def boundary(draft):
+                now[0]+=46  # 14s remains: /send needs 10s and receipt I/O up to 5s.
+                before_send(draft)
+            return submit(packet,key,boundary)
+        self.box.submit_tracked=delayed
         with patch('managed.delivery.Queue',side_effect=lambda *args,**kwargs:Queue(
                 *args,clock=lambda:now[0],**kwargs)):
             self.advance()
-        self.assertFalse(self.box.calls);self.assertEqual(len(self.box.drafts),1)
-        self.assertEqual(self.queue().get('journal-0')['state'],'send-unknown')
+        self.assertFalse(self.box.calls);self.assertFalse(self.box.drafts)
+        q=self.queue()
+        self.assertEqual(q.get('journal-0')['state'],'not-sent')
+        self.assertTrue(any(e['action']=='send-aborted' for e in q.events('journal-0')))
+        self.assertFalse(any(e['action']=='send-call' for e in q.events('journal-0')))
+        self.box.submit_tracked=submit
+        with patch('managed.delivery.Queue',side_effect=lambda *args,**kwargs:Queue(
+                *args,clock=lambda:now[0],**kwargs)):
+            self.advance()
+        self.assertEqual(len(self.box.calls),1)
+
+    def test_intent_crash_recovers_and_healthy_letter_uses_one_submission(self):
+        self.ready(2);self.remote.crash=('intent','journal-0')
+        with self.assertRaises(ProcessDeath):self.advance()
+        self.restore();self.advance();q=self.queue()
+        self.assertEqual(len(self.box.calls),2)
+        self.assertEqual(q.get('journal-1')['state'],'sent')
+        self.assertEqual(q.db.execute("SELECT calls FROM attempts WHERE item='journal-1'").fetchone()[0],1)
+        self.assertLessEqual(self.h.ledger._delivery_forced_saves,2)
+
+    def test_exhausted_capacity_defers_before_attempt_or_intent(self):
+        self.ready();self.h.cfg['paused']=True;self.advance()
+        # Prepare the exact approved queue row without touching a provider.
+        self.h.cfg['paused']=False
+        with patch('managed.send_journal.admit',return_value=False):self.advance()
+        q=self.queue();before=q.get('journal-0')
+        self.assertEqual(before['state'],'approved')
+        self.assertEqual(q.db.execute('SELECT count(*) FROM attempts').fetchone()[0],0)
+        self.assertFalse(any(e['action']=='send-intent' for e in q.events('journal-0')))
+        self.assertFalse(self.box.calls)
+        self.advance();self.assertEqual(len(self.box.calls),1)
+
+    def test_owner_draft_save_cannot_consume_automatic_base_reservation(self):
+        self.ready(3)
+        for item in ('journal-0','journal-1'):
+            row=self.h.ledger.tasks.get(item);data=copy.deepcopy(row['data'])
+            data['result']['routing']['mail']='owner'
+            # Re-sign through the real review gates after changing routing.
+            from managed.control import sign_review
+            row=self.h.ledger.tasks.update(item,row['revision'],'awaiting-review',{'result':data['result']})
+            envelope=sign_review({'binding':self.h.ledger.tasks.review_binding(row),
+                'reviewer':'local-claude-loop','verdict':'PASS','reason':'Synthetic owner routing',
+                'evidence_ref':'fixture:owner'},'journal-secret')
+            self.h.ledger.tasks.verdict(envelope,'journal-secret')
+        self.h.route();self.advance()
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.queue().db.execute("SELECT calls FROM attempts WHERE item='journal-2'").fetchone()[0],1)
+        self.assertLessEqual(self.h.ledger._delivery_forced_saves,2)
+
+    def test_sent_owner_intent_outside_batch_is_individually_found(self):
+        self.ready(2);self.advance()
+        packet,key=self.box.calls[1]
+        row=self.h.ledger.tasks.get('journal-1')
+        data=copy.deepcopy(row['data']);data['draft_intent']={'key':key,'at':time.time()-8000}
+        self.h.ledger.tasks.update(row['id'],row['revision'],'owner-draft',data)
+        q=self.queue()
+        with q._tx():q.db.execute("DELETE FROM attempts WHERE item='journal-1'")
+        graph=SentGraph(self.box.calls)
+        observed=mailbox.GraphMailbox(graph,{'account':'sender@example.invalid','reconciled':True})
+        # Ensure this task's exact reviewed route is owner-draft for the
+        # reconciliation path; no replacement draft may be created.
+        from managed.automation import approved_route as route
+        with patch('managed.automation.approved_route',side_effect=lambda r,*args:
+                   'owner-draft' if r['id']=='journal-1' else route(r,*args)), \
+             patch.object(observed,'save_draft',side_effect=AssertionError('duplicate owner draft')):
+            delivery.advance(self.h.ledger,self.h.cfg,self.h.root,observed)
+        self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'verified')
+        self.assertEqual(graph.scans,2)  # One batch plus the omitted owner key.
+
+    def test_failed_batch_falls_back_and_one_lookup_error_is_isolated(self):
+        self.ready(3);self.advance();graph=SentGraph(self.box.calls)
+        pages=graph.pages
+        def failed(path):
+            if '/sentitems/' in path:
+                graph.scans+=1
+                if graph.scans==1:raise TimeoutError('Synthetic batch failure')
+                graph.scans-=1
+            return pages(path)
+        graph.pages=failed
+        observed=mailbox.GraphMailbox(graph,{'account':'sender@example.invalid','reconciled':True})
+        lookup=observed.lookup
+        def read(packet,key):
+            if key==self.box.calls[0][1]:raise TimeoutError('Synthetic one-row failure')
+            return lookup(packet,key)
+        observed.lookup=read
+        observed._send_readback={'stale':[]}
+        self.h.cfg['paused']=True
+        delivery.advance(self.h.ledger,self.h.cfg,self.h.root,observed)
+        self.assertIsNone(observed._send_readback)
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'awaiting-mailbox')
+        self.assertEqual([r['state'] for r in self.h.ledger.tasks.all()].count('verified'),2)
+
+    def test_bad_receipt_is_quarantined_without_poisoning_other_replay(self):
+        self.ready(3);self.advance()
+        # Change only one restored review; the two other attempts must recover.
+        snap=self.remote.body['snapshot']['name']
+        from managed.scenario_contract import dump,logical
+        from managed.tasks import Tasks
+        with tempfile.TemporaryDirectory() as folder:
+            path=self.remote.download(snap,folder);tasks=Tasks(path)
+            row=tasks.get('journal-1');data=copy.deepcopy(row['data']);data['review']['reason']='Rebound review'
+            tasks.db.execute('UPDATE tasks SET data=? WHERE id=?',(json.dumps(data),row['id']))
+            tables=dump(tasks);tasks.close()
+            self.remote.assets[snap]=path.read_bytes()
+        import hashlib
+        self.remote.body['snapshot']['sha256']=hashlib.sha256(self.remote.assets[snap]).hexdigest()
+        receipts=[{'name':a['name'],'asset':a,'receipt':json.loads(self.remote.assets[a['name']])}
+                  for a in self.remote.send_journal_assets()]
+        mirrored=send_journal.native('fold',tables=tables,receipts=receipts)
+        self.restore();actual=dump(self.h.ledger.tasks)
+        actual.pop('input_asset_receipts');mirrored.pop('input_asset_receipts')
+        self.assertEqual(logical(actual),logical(mirrored))
+        self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'held')
+        self.advance()
+        self.assertEqual(len(self.box.calls),3)
+        self.assertEqual([r['state'] for r in self.h.ledger.tasks.all()].count('verified'),2)
+        from managed.exceptions import inventory
+        for name,value in (('decisions',{}),('submissions',{'papers':[]}),('threads',{'lines':[]})):
+            (self.h.root/'tables'/f'{name}.json').write_text(json.dumps(value))
+        report=inventory({'tasks':self.h.ledger.tasks.all()},self.h.root)
+        self.assertIn('quarantined',json.dumps(report))
+        projected=[{**{k:v for k,v in row.items() if k!='data'},**row['data']}
+                   for row in self.h.ledger.tasks.all()]
+        self.assertEqual(report,inventory({'affairs_tasks':projected},self.h.root))
+
+    def test_readonly_ledger_restore_does_not_replay_or_need_native_helper(self):
+        self.ready();self.advance()
+        with patch.object(self.remote,'send_journal_assets',side_effect=AssertionError('read-only replay')), \
+             patch('managed.send_journal.native',side_effect=AssertionError('read-only native')):
+            with tempfile.TemporaryDirectory() as folder:
+                ledger=Ledger(self.remote,folder);ledger.tasks.close()
+
+    def test_review_dry_run_does_not_read_receipts_or_need_helper(self):
+        from managed import control
+        self.ready();row=self.h.ledger.tasks.get('journal-0')
+        row=self.h.ledger.tasks.update(row['id'],row['revision'],'awaiting-review',row['data'])
+        self.h.ledger.save(force=True)
+        envelope=control.sign_review({'binding':self.h.ledger.tasks.review_binding(row),
+            'reviewer':'local-claude-loop','verdict':'HOLD','reason':'Synthetic operator hold',
+            'evidence_ref':'fixture:review'},'journal-secret')
+        with patch.object(self.remote,'send_journal_assets',side_effect=AssertionError('read-only replay')), \
+             patch('managed.send_journal.native',side_effect=AssertionError('read-only native')), \
+             patch.object(control,'review_key',return_value='journal-secret'):
+            control.review_dry_run(envelope,self.remote)
+
+    def test_deleted_task_receipt_and_orphan_attempt_do_not_stop_other_letters(self):
+        self.ready(2);self.advance()
+        self.h.ledger.tasks.db.execute("DELETE FROM tasks WHERE id='journal-0'")
+        self.h.ledger.tasks.db.execute('DELETE FROM input_asset_receipts')
+        self.advance()
+        self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'verified')
+        self.assertEqual(len(self.box.calls),2)
+        records=list(self.h.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%'"))
+        self.assertTrue(records)
+        self.assertTrue(all(json.loads(r[0])['task_id']=='journal-0' for r in records))
+
+    def test_unidentifiable_receipt_is_visible_and_cannot_authorize_mail_writes(self):
+        self.ready(2)
+        self.remote.assets['send-journal-malformed.json']=b'{'
+        self.advance()
+        self.assertFalse(self.box.calls)
+        self.assertTrue(self.h.ledger.tasks.db.execute(
+            "SELECT 1 FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%'").fetchone())
+        self.assertIn('send-journal-malformed.json',self.remote.assets)
+        send_journal.quarantine(self.h.ledger,{'name':'send-journal-other.json'},{'task_id':'journal-0'})
+        from managed.exceptions import inventory,render
+        for name,value in (('decisions',{}),('submissions',{'papers':[]}),('threads',{'lines':[]})):
+            (self.h.root/'tables'/f'{name}.json').write_text(json.dumps(value))
+        records=[json.loads(r[0]) for r in self.h.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%'")]
+        report=inventory({'tasks':self.h.ledger.tasks.all(),'send_journal_quarantines':records},self.h.root)
+        self.assertEqual(report['counts']['delivery'],2)
+        self.assertIn('delivery send-journal-malformed.json:',render(report,'text'))
     def test_readback_mismatch_cannot_create_or_send(self):
         self.ready();self.remote.mismatch=True;self.advance()
         self.assertFalse(self.box.drafts);self.assertFalse(self.box.calls)
-    def test_restore_mismatch_stops_before_delivery(self):
+    def test_restore_mismatch_quarantines_before_delivery(self):
         self.ready();self.advance();self.remote.mismatch=True
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(Exception):Ledger(self.remote,folder)
+            ledger=Ledger(self.remote,folder)
+            self.addCleanup(ledger.tasks.close)
+            send_journal.replay(ledger)
+            self.assertEqual(ledger.tasks.get('journal-0')['state'],'held')
+            self.assertTrue(ledger.tasks.get('journal-0')['data']['send_journal_quarantine'])
+            self.assertEqual(len(self.remote.send_journal_assets()),2)
     def test_replay_recreates_missing_later_queue_rows_and_is_idempotent(self):
         self.ready(3);self.advance();self.assertEqual(len(self.box.calls),3)
         from managed.scenario_contract import dump,logical
@@ -247,6 +427,7 @@ class SendJournalTests(unittest.TestCase):
     def test_forced_full_saves_are_bounded(self):
         self.ready();self.h.ledger._delivery_journal_active=True
         self.h.ledger._delivery_forced_saves=0
+        self.h.ledger._send_journal_base=True
         for index in range(2):
             self.h.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('fixture',str(index)))
             self.h.ledger.save(force=True)
@@ -266,6 +447,9 @@ class NativeJournalTransportTests(unittest.TestCase):
 root=pathlib.Path(os.environ['SYNTHETIC_JOURNAL_DIR']);args=sys.argv[1:]
 with (root/'calls.jsonl').open('a') as log:log.write(json.dumps(args)+'\\n')
 mode=os.environ.get('SYNTHETIC_JOURNAL_MODE','')
+if mode=='hang':
+    import time
+    time.sleep(60)
 if '.private' in args:
     print('false' if mode=='public' else 'true')
 elif '--slurp' in args:
@@ -291,6 +475,11 @@ else:
                 'SYNTHETIC_JOURNAL_DIR':str(root),'SYNTHETIC_JOURNAL_MODE':mode})
         calls=[json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
         return result,calls,receipt
+    def test_receipt_io_has_one_bounded_deadline(self):
+        started=time.monotonic()
+        result,_,_=self.invoke('hang')
+        self.assertNotEqual(result.returncode,0)
+        self.assertLess(time.monotonic()-started,8)
     def test_constant_size_upload_readback_and_original_asset_id(self):
         result,calls,receipt=self.invoke()
         self.assertEqual(result.returncode,0,result.stderr)

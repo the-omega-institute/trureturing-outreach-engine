@@ -57,7 +57,7 @@ class InputPruneTests(unittest.TestCase):
         remote.assets=[('999',assets[0][1],assets[0][2],assets[0][3])]
         self.assertEqual(remote.prune_journal(receipts),0)
 
-    def test_committed_save_runs_journal_sweep_and_reports_count(self):
+    def test_journal_sweep_is_explicit_post_delivery_maintenance(self):
         class Remote(Releases):
             def prune_journal(self,receipts):
                 self.pruned=True;return 7
@@ -68,6 +68,8 @@ class InputPruneTests(unittest.TestCase):
                 ledger.tasks.add(request())
                 with patch('managed.control.units',side_effect=AssertionError('optional admission')):
                     ledger.save(force=True)
+                self.assertFalse(getattr(remote,'pruned',False))
+                ledger.prune_send_journal()
                 self.assertTrue(remote.pruned)
                 self.assertEqual(ledger._journal_pruned,7)
             finally:ledger.tasks.close()

@@ -1927,3 +1927,41 @@ fn observed_asset_download_refuses_same_name_replacement_before_reading_bytes() 
             .any(|r| r.url.ends_with("/releases/assets/8"))
     );
 }
+
+#[test]
+fn receipt_transport_errors_abort_loading_and_retry_without_quarantine() {
+    let raw = "{}";
+    let asset = object([
+        ("id", 7.into()),
+        (
+            "name",
+            string(format!("send-journal-{}.json", sha256(raw.as_bytes()))),
+        ),
+        ("size", 2.into()),
+        ("state", string("uploaded")),
+    ]);
+    let known = BTreeSet::new();
+    for failure in [
+        Err(Failure::Network),
+        Err(Failure::Timeout),
+        response(429, "{}"),
+        response(500, "{}"),
+        response(503, "{}"),
+    ] {
+        let mut client = fixture(vec![
+            tag(),
+            json_response(&vec![asset.clone()].into()),
+            failure,
+        ]);
+        assert!(client.journal_receipts(&known).is_err());
+        assert_eq!(client.into_parts().0.requests.len(), 3);
+    }
+    let mut client = fixture(vec![
+        tag(),
+        json_response(&vec![asset].into()),
+        response(200, raw),
+    ]);
+    let receipts = client.journal_receipts(&known).unwrap();
+    // A successful transport of malformed bytes is a genuine quarantine input.
+    assert_eq!(receipts[0]["invalid"], true);
+}

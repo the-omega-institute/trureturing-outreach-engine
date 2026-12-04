@@ -452,7 +452,7 @@ class Releases:
 
 
 SNAPSHOTS_KEPT=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -544,13 +544,6 @@ class Ledger:
         self.saved_version=version;self.last_saved_at=self.clock()
         try:target.unlink()
         except OSError:pass  # Local cleanup cannot invalidate a committed save.
-        if hasattr(self.releases,'prune_journal'):
-            try:
-                count=self.releases.prune_journal(self.ingestion_receipts())
-                self._journal_pruned=getattr(self,'_journal_pruned',0)+count
-                print('send-journal-pruned '+str(count),file=sys.stderr)
-            except Exception as exc:
-                self.connector_errors.append({'connector':'journal-prune','error':type(exc).__name__})
         if hasattr(self.releases,'prune_snapshots'):
             # Part of publication, outside the optional maintenance deadline.
             try:self.releases.prune_snapshots(SNAPSHOTS_KEPT,{self.current})
@@ -565,6 +558,16 @@ class Ledger:
                 try:print('connector-error snapshot-prune '+type(exc).__name__,file=sys.stderr)
                 except Exception:pass
         return True
+
+    def prune_send_journal(self):
+        """Post-delivery maintenance; never charge the preflight validity window."""
+        if hasattr(self.releases,'prune_journal'):
+            try:
+                count=self.releases.prune_journal(self.ingestion_receipts())
+                self._journal_pruned=getattr(self,'_journal_pruned',0)+count
+                print('send-journal-pruned '+str(count),file=sys.stderr)
+            except Exception as exc:
+                self.connector_errors.append({'connector':'journal-prune','error':type(exc).__name__})
 
     def ingestion_receipts(self):
         return dict(self.tasks.db.execute('SELECT identity,generation FROM input_asset_receipts'))
@@ -641,6 +644,9 @@ class Ledger:
                 elif name.startswith('independent-review-reset-'):
                     from .independent_review import reset
                     reset(self,value,review_secret)
+                elif name.startswith('journal-resolution-'):
+                    from .send_journal import resolve
+                    resolve(self,value,review_secret)
                 elif name.startswith('local-result-'):
                     from .local_run import ingest
                     ingest(self,value,review_secret)
@@ -4078,6 +4084,8 @@ def _main(argv=None):
     p=commands.add_parser('pool-clear-check');p.add_argument('--sandbox',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('task-clear-check');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('independent-review-reset');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
+    p=commands.add_parser('send-journal-resolve');p.add_argument('--quarantine',required=True)
+    p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('enqueue');p.add_argument('request',type=Path)
     p=commands.add_parser('review');p.add_argument('envelope',type=Path)
     p=commands.add_parser('decision');p.add_argument('envelope',type=Path)
@@ -4142,6 +4150,20 @@ def _main(argv=None):
             secret=review_key()
             envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
             result=stage(envelope,prefix,releases,folder)
+        elif args.action=='send-journal-resolve':
+            from .send_journal import entries
+            require(args.reason.strip(),'Journal resolution needs a reason')
+            ledger=Ledger(releases,folder)
+            try:
+                entry=dict(entries(ledger)).get(args.quarantine)
+                require(args.quarantine.startswith('send-journal-quarantine:') and entry is not None,
+                        'No active journal quarantine')
+                envelope={'schema_version':1,'key':args.quarantine,'entry_hash':digest(entry),
+                          'task_id':args.task,'reason':args.reason}
+            finally:ledger.tasks.close()
+            secret=review_key()
+            envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
+            result=stage(envelope,'journal-resolution',releases,folder)
         elif args.action=='todo':
             from .owner_todo import owner_todo, render_markdown
             value=owner_todo(json.loads(args.work.read_text()),ROOT)

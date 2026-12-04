@@ -917,8 +917,13 @@ pub fn run<T: ReadTransport + Send>(
                         .filter_map(|r| r["identity"].as_str().map(str::to_owned))
                         .collect();
                     for row in replay.rows("pipeline_state") {
+                        let identity = || outreach_canon::input_identity(&row["payload"]["asset"]);
                         if s(&row["key"]).starts_with("send-journal-quarantine:") {
-                            known.insert(outreach_canon::input_identity(&row["payload"]["asset"])?);
+                            known.remove(&identity()?);
+                        } else if s(&row["key"]).starts_with("send-journal-resolved:")
+                            && row["payload"]["resolution"] == "retired"
+                        {
+                            known.insert(identity()?);
                         }
                     }
                     let journal_receipts = if absent {

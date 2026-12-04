@@ -578,7 +578,7 @@ fn override_home(p: &Value, config: &Value) -> Value {
         ])
     }
 }
-fn route(row: &Value) -> &str {
+pub(crate) fn route(row: &Value) -> &str {
     let result = &row["data"]["result"];
     let route = &result["routing"];
     if truth(&route["questions"]) {
@@ -677,11 +677,10 @@ fn advance_inner(
     }
     queue::initialize(r);
     queue::fold_journal(r, &options.journal_receipts)?;
-    let quarantined: BTreeSet<_> = r
-        .rows("pipeline_state")
+    let barrier = crate::send_journal::barrier(&queue::journal_entries(r), false);
+    let quarantined: BTreeSet<_> = array(&barrier["blocked_tasks"])
         .iter()
-        .filter(|entry| s(&entry["key"]).starts_with("send-journal-quarantine:"))
-        .filter_map(|entry| entry["payload"]["task_id"].as_str().map(str::to_owned))
+        .map(|v| s(v).to_owned())
         .collect();
     if ports.send_journal_enabled() && box_.supports(MailboxFeature::BatchReadback) {
         let _ = box_.observe(MailboxRead::PrepareSentReadback(Value::Array(vec![])));
@@ -725,10 +724,7 @@ fn advance_inner(
         }
     }
     let config = r.environment.config.clone();
-    if r.rows("pipeline_state").iter().any(|entry| {
-        s(&entry["key"]).starts_with("send-journal-quarantine:")
-            && s(&entry["payload"]["task_id"]).is_empty()
-    }) {
+    if barrier["block_all"] == true {
         return Ok(());
     }
     let mut tables = r.environment.tables.clone();
@@ -750,6 +746,7 @@ fn advance_inner(
             ["firstcontact", "reply"].contains(&s(&row["kind"]))
                 && ["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
                 && !truth(&row["data"]["send_journal_quarantine"])
+                && !truth(&row["data"]["send_journal_retired"])
                 && !quarantined.contains(s(&row["id"]))
         })
         .cloned()

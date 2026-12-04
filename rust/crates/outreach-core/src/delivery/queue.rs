@@ -227,6 +227,7 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
             if observed["asset"].is_object() {
                 r.receipt(&observed["asset"])?;
             }
+            clear_quarantine(r, &observed)?;
             Ok(())
         })();
         if result.is_err() {
@@ -243,6 +244,60 @@ pub(crate) fn fold_journal(r: &mut Replay<'_>, receipts: &[Value]) -> StageResul
             }
         }
     }
+    Ok(())
+}
+pub(crate) fn journal_entries(r: &Replay<'_>) -> Vec<Value> {
+    r.rows("pipeline_state")
+        .iter()
+        .filter(|e| {
+            s(&e["key"]).starts_with("send-journal-quarantine:")
+                || s(&e["key"]).starts_with("send-journal-resolved:")
+        })
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+fn clear_quarantine(r: &mut Replay<'_>, observed: &Value) -> StageResult<()> {
+    let asset = observed
+        .get("asset")
+        .cloned()
+        .unwrap_or_else(|| object([("name", observed["name"].clone())]));
+    let identity = outreach_canon::input_identity(&asset)?;
+    let key = format!(
+        "send-journal-quarantine:{}",
+        outreach_canon::sha256(identity.as_bytes())
+    );
+    let Some(entry) = r
+        .rows("pipeline_state")
+        .iter()
+        .find(|e| e["key"] == key)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let id = &observed["receipt"]["task_id"];
+    let task = r.task(id)?;
+    let remaining = r.rows("pipeline_state").iter().any(|e| {
+        s(&e["key"]).starts_with("send-journal-quarantine:")
+            && e["key"] != key
+            && e["payload"]["task_id"] == *id
+    });
+    let plan = crate::send_journal::settle(&object([
+        ("entry", entry["payload"].clone()),
+        ("task", task.clone()),
+        ("reason", string("Receipt loaded and replayed")),
+        ("at", observed["receipt"]["at"].clone()),
+        ("remaining", remaining.into()),
+    ]))?;
+    r.clear_state(&key)?;
+    r.set_state(
+        &key.replace("send-journal-quarantine:", "send-journal-resolved:"),
+        plan["payload"].clone(),
+    )?;
+    let mut updated = task;
+    updated["state"] = plan["state"].clone();
+    updated["data"] = plan["data"].clone();
+    set(r, "tasks", "id", id, updated);
     Ok(())
 }
 fn rows_mut<'a>(r: &'a mut Replay<'_>, name: &str) -> &'a mut Vec<Value> {
@@ -605,7 +660,9 @@ impl<P: DeliveryPorts> SendBoundary for Boundary<'_, '_, P> {
         } else {
             self.ports.save_forced(&self.replay.tables)?;
         }
-        Ok(())
+        // The I/O margin was reserved before the durable event. After verified
+        // readback only actual authority expiry can prevent the HTTP call.
+        self.fresh(0.)
     }
 }
 fn journal_receipt(r: &Replay<'_>, id: &Value, phase: &str, now: f64) -> StageResult<Value> {
@@ -918,6 +975,12 @@ pub(crate) fn reconcile(
         key: s(&a["key"]).into(),
     })?;
     if read.is_null() {
+        if !crate::send_journal::barrier(&journal_entries(r), false)["allow_not_sent"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            return Ok(row);
+        }
         let intent = events(r, id)
             .rfind(|e| e["action"] == "send-intent")
             .cloned()

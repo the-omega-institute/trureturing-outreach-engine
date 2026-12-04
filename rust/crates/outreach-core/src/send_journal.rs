@@ -23,10 +23,17 @@ pub fn quarantine(observed: &Value, task: &Value) -> Result<Value> {
         .cloned()
         .unwrap_or_else(|| object([("name", observed["name"].clone())]));
     let identity = outreach_canon::input_identity(&asset)?;
-    let reason = "Send journal quarantined; operator reconciliation required";
+    let reason = "Send journal quarantined; retrying receipt replay";
     let mut data = task["data"].clone();
     if data.is_object() {
-        data["send_journal_quarantine"] = object([("asset", asset.clone())]);
+        if !data["send_journal_quarantine"].is_object() {
+            data["send_journal_quarantine"] = object([
+                ("asset", asset.clone()),
+                ("state", task["state"].clone()),
+                ("hold_kind", data["hold_kind"].clone()),
+                ("hold_reason", data["hold_reason"].clone()),
+            ]);
+        }
         data["hold_kind"] = string("send-journal");
         data["hold_reason"] = string(reason);
     }
@@ -48,6 +55,133 @@ pub fn quarantine(observed: &Value, task: &Value) -> Result<Value> {
         ),
         ("data", data),
     ]))
+}
+
+/// Missing evidence can certify presence, never absence. Identified failures
+/// fence that task; an unidentified failure fences all mailbox writes.
+pub fn barrier(entries: &[Value], incomplete: bool) -> Value {
+    let mut blocked = std::collections::BTreeSet::new();
+    let mut all = incomplete;
+    let mut unresolved = incomplete;
+    for entry in entries {
+        if entry["resolution"] == "replayed" {
+            continue;
+        }
+        unresolved |= entry["resolution"] != "retired";
+        match entry["task_id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => {
+                blocked.insert(id.to_owned());
+            }
+            None => all = true,
+        }
+    }
+    object([
+        ("allow_not_sent", (!unresolved).into()),
+        ("block_all", all.into()),
+        (
+            "blocked_tasks",
+            blocked.into_iter().map(string).collect::<Vec<_>>().into(),
+        ),
+    ])
+}
+
+/// Keep the full quarantine evidence after automatic replay or operator
+/// retirement. Retirement never authorizes another send of the affected task.
+pub fn settle(input: &Value) -> Result<Value> {
+    let entry = &input["entry"];
+    let retired = input["retired"] == true;
+    require(
+        !s(&input["reason"]).trim().is_empty(),
+        "Journal resolution needs a reason",
+    )?;
+    require(
+        !retired || !s(&entry["task_id"]).is_empty(),
+        "Unidentified receipt must load and replay before its quarantine can clear",
+    )?;
+    let id = if retired {
+        &input["task_id"]
+    } else {
+        &input["task"]["id"]
+    };
+    require(
+        !s(id).is_empty(),
+        "Journal resolution needs an identified task",
+    )?;
+    require(
+        s(&entry["task_id"]).is_empty() || entry["task_id"] == *id,
+        "Journal resolution task changed",
+    )?;
+    let mut record = entry.clone();
+    record["task_id"] = id.clone();
+    record["resolution"] = string(if retired { "retired" } else { "replayed" });
+    record["resolution_reason"] = input["reason"].clone();
+    record["resolved_at"] = input["at"].clone();
+    let task = &input["task"];
+    let mut data = task["data"].clone();
+    let mut state = task["state"].clone();
+    if data.is_object() {
+        if retired {
+            data["send_journal_retired"] = record.clone();
+            state = string("held");
+        }
+        if input["remaining"] == false && data["hold_kind"] == "send-journal" {
+            let prior = data["send_journal_quarantine"].clone();
+            for key in ["hold_kind", "hold_reason"] {
+                if prior[key].is_null() {
+                    data.as_object_mut().unwrap().shift_remove(key);
+                } else {
+                    data[key] = prior[key].clone();
+                }
+            }
+            data.as_object_mut()
+                .unwrap()
+                .shift_remove("send_journal_quarantine");
+            if !retired && !data["send_journal_retired"].is_object() && state == "held" {
+                state = prior
+                    .get("state")
+                    .filter(|v| v.is_string())
+                    .cloned()
+                    .unwrap_or_else(|| string(crate::delivery::route(task)));
+            }
+        }
+    }
+    Ok(object([
+        ("payload", record),
+        ("data", data),
+        ("state", state),
+    ]))
+}
+
+pub fn authorize_resolution(value: &Value, secret: &str) -> Result<()> {
+    use crate::validation::{keys, one, signature_type};
+    require(
+        !secret.is_empty(),
+        "Journal resolution verification key is not configured",
+    )?;
+    require(
+        keys(
+            value,
+            &[
+                "schema_version",
+                "key",
+                "entry_hash",
+                "task_id",
+                "reason",
+                "signature",
+            ],
+            &[],
+        ) && one(&value["schema_version"]),
+        "Invalid journal resolution",
+    )?;
+    signature_type(value, true, "Journal resolution signature failed")?;
+    require(
+        outreach_canon::verify_envelope(value, secret.as_bytes())?,
+        "Journal resolution signature failed",
+    )?;
+    require(
+        !s(&value["reason"]).trim().is_empty(),
+        "Journal resolution needs a reason",
+    )
 }
 
 /// Only exact identities covered by every retained snapshot can disappear.
@@ -366,6 +500,21 @@ pub fn reduce(input: &Value) -> Result<Value> {
         }
         "sent-matches" => sent_matches(input),
         "quarantine" => quarantine(&input["observed"], &input["task"]),
+        "barrier" => Ok(barrier(
+            array(&input["entries"]),
+            input["incomplete"] == true,
+        )),
+        "settle" => settle(input),
+        "authorize-resolution" => Ok(
+            match authorize_resolution(&input["value"], s(&input["secret"])) {
+                Ok(()) => object([("valid", true.into())]),
+                Err(e) => object([("valid", false.into()), ("error", string(e.to_string()))]),
+            },
+        ),
+        "checked-settle" => Ok(match settle(input) {
+            Ok(plan) => object([("plan", plan)]),
+            Err(e) => object([("error", string(e.to_string()))]),
+        }),
         "prune" => prune(input),
         "prune-coverage" => prune_coverage(input),
         "pending" => Ok(pending(array(&input["attempts"]), array(&input["events"]))?.into()),
@@ -446,6 +595,70 @@ pub(crate) fn fixture() -> (Value, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_receipts_never_prove_absence_and_scope_send_fences() {
+        assert_eq!(barrier(&[], true)["block_all"], true);
+        assert_eq!(barrier(&[], true)["allow_not_sent"], false);
+        let identified = object([("task_id", string("synthetic-task"))]);
+        let policy = barrier(std::slice::from_ref(&identified), false);
+        assert_eq!(policy["allow_not_sent"], false);
+        assert_eq!(policy["block_all"], false);
+        assert_eq!(array(&policy["blocked_tasks"]), &[string("synthetic-task")]);
+        let policy = barrier(&[identified, object([])], false);
+        assert_eq!(policy["allow_not_sent"], false);
+        assert_eq!(policy["block_all"], true);
+        assert_eq!(barrier(&[], false)["allow_not_sent"], true);
+    }
+    #[test]
+    fn replay_resolution_restores_prior_state_and_operator_retirement_keeps_evidence() {
+        let (mut task, receipt) = fixture();
+        task["state"] = string("owner-draft");
+        task["data"]["hold_reason"] = string("Prior owner reason");
+        let observed = object([
+            ("name", string(name(&receipt).unwrap())),
+            ("receipt", receipt),
+        ]);
+        let held = quarantine(&observed, &task).unwrap();
+        task["state"] = string("held");
+        task["data"] = held["data"].clone();
+        let mut input = object([
+            ("entry", held["payload"].clone()),
+            ("task", task),
+            ("reason", string("Synthetic verified recovery")),
+            ("at", 2000000001.into()),
+            ("remaining", false.into()),
+        ]);
+        let replayed = settle(&input).unwrap();
+        assert_eq!(replayed["state"], "owner-draft");
+        assert_eq!(replayed["data"]["hold_reason"], "Prior owner reason");
+        assert!(replayed["data"]["send_journal_quarantine"].is_null());
+        assert_eq!(
+            barrier(&[replayed["payload"].clone()], false)["allow_not_sent"],
+            true
+        );
+        // Old quarantines stored only the asset. Recover their reviewed owner
+        // route as well, without depending on a newer prior-state marker.
+        input["task"]["data"]["send_journal_quarantine"] = object([]);
+        input["task"]["data"]["result"]["routing"] = object([("mail", string("owner"))]);
+        assert_eq!(settle(&input).unwrap()["state"], "owner-draft");
+        input["retired"] = true.into();
+        input["task_id"] = string("synthetic-task");
+        let retired = settle(&input).unwrap();
+        assert_eq!(retired["state"], "held");
+        assert_eq!(retired["payload"]["asset"], held["payload"]["asset"]);
+        let policy = barrier(&[retired["payload"].clone()], false);
+        assert_eq!(policy["allow_not_sent"], true);
+        assert_eq!(array(&policy["blocked_tasks"]), &[string("synthetic-task")]);
+        let identified = input["entry"]["task_id"].clone();
+        input["entry"]["task_id"] = Value::Null;
+        assert!(settle(&input).is_err());
+        input["entry"]["task_id"] = identified;
+        input["task_id"] = string("unrelated-task");
+        assert!(settle(&input).is_err());
+        input["task_id"] = string("synthetic-task");
+        input["reason"] = string(" ");
+        assert!(settle(&input).is_err());
+    }
     #[test]
     fn immutable_bytes_names_and_privacy_fields_are_enforced() {
         let (_, receipt) = fixture();

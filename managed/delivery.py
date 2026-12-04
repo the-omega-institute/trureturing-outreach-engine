@@ -973,7 +973,7 @@ def advance(ledger, config, root, mailbox=None):
     from . import send_journal
     journal = callable(getattr(ledger.releases, 'send_journal_assets', None))
     if journal:
-        send_journal.replay(ledger)
+        if not send_journal.replay(ledger):return
         ledger._send_journal_base = False
         ledger._send_journal_receipts = 0
         ledger._delivery_forced_saves = 0
@@ -982,6 +982,7 @@ def advance(ledger, config, root, mailbox=None):
         return _advance(ledger, config, root, mailbox, journal=journal)
     finally:
         ledger._delivery_journal_active = False
+        if journal:ledger.prune_send_journal()
 
 
 def _advance(ledger, config, root, mailbox=None, *, journal=False):
@@ -993,9 +994,10 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
     from .send_journal import admit as send_journal_admit
     from .automation import approved_route, parent_gate, paper_gate, owner_gate
     tasks=ledger.tasks
-    quarantines=[json.loads(r[0]) for r in tasks.db.execute(
-        "SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%'")]
-    quarantined_tasks={entry['task_id'] for entry in quarantines if isinstance(entry.get('task_id'),str)}
+    from . import send_journal as send_journal_policy
+    policy=send_journal_policy.native('barrier', entries=[entry for _,entry in send_journal_policy.entries(ledger)]) if journal else {
+        'block_all':False, 'allow_not_sent':True, 'blocked_tasks':[]}
+    quarantined_tasks=set(policy['blocked_tasks'])
     suffixes=home_domains(config)
     queue=Queue(tasks.path,{k:workflow(k) for k in ('firstcontact','reply')},
                 # Queue checkpoints are durability barriers: send-intent,
@@ -1003,6 +1005,9 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                 reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True),
                 **({'journal':lambda q, item, phase: journal_checkpoint(ledger, q, item, phase),
                     'journal_admit':lambda **kwargs:send_journal_admit(ledger, **kwargs)} if journal else {}))
+    queue.journal_complete=policy['allow_not_sent']
+    queue.journal_blocked_tasks=quarantined_tasks
+    queue.journal_block_all=policy['block_all']
     try:
         prepare=getattr(mailbox, 'prepare_sent_readback', None)
         if journal and callable(prepare):
@@ -1045,7 +1050,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
               and r['id'] not in quarantined_tasks]
         # An unreadable receipt without a task identity cannot exclude any
         # letter. Preserve observation progress but defer mailbox writes.
-        if journal and any(not isinstance(entry.get('task_id'),str) or not entry.get('task_id') for entry in quarantines):
+        if policy['block_all']:
             return
         # Send reviewed mail before reconciling saved owner drafts: one
         # owner-sent check took 86 s on 2026-11-08, and 33 of them ahead of 11

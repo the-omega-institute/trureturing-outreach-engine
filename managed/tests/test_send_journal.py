@@ -54,12 +54,19 @@ class JournalReleases(Releases):
 class TrackedMailbox(fixtures.Mailbox):
     def __init__(self,remote):
         super().__init__();self.remote=remote;self.drafts={};self.lookups=0
+    def phases(self):
+        phases=[]
+        for name,raw in self.remote.assets.items():
+            if not name.startswith('send-journal-'):continue
+            try:phases.append(json.loads(raw).get('phase'))
+            except ValueError:pass
+        return phases
     def submit_tracked(self,packet,key,before_send):
-        phases=[json.loads(v)['phase'] for n,v in self.remote.assets.items() if n.startswith('send-journal-')]
+        phases=self.phases()
         assert 'intent' in phases
         self.drafts[key]=copy.deepcopy(packet)
         before_send('draft-'+key)
-        phases=[json.loads(v)['phase'] for n,v in self.remote.assets.items() if n.startswith('send-journal-')]
+        phases=self.phases()
         assert 'send-call' in phases
         self.calls.append((copy.deepcopy(packet),key))
         return Submission('draft-'+key)
@@ -435,6 +442,178 @@ class SendJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'budget exhausted'):self.h.ledger.save(force=True)
         self.h.ledger._delivery_journal_active=False
         self.h.ledger.save(force=True)  # Final tick flush retains its authority.
+
+    def emulate_base_without_send_call(self):
+        self.ready();self.remote.crash='send-call'
+        with self.assertRaises(ProcessDeath):self.advance()
+        self.restore();q=self.queue()
+        with q._tx():
+            q.db.execute("DELETE FROM events WHERE action IN ('send-call','send-unknown')")
+            q.db.execute("UPDATE items SET state='sending'")
+            q.db.execute("UPDATE attempts SET status='sending',locator=''")
+        self.h.ledger.tasks.db.execute('DELETE FROM input_asset_receipts')
+        self.box.prepare_sent_readback=lambda attempts:None
+        return q
+
+    def test_transient_receipt_download_aborts_before_batch_and_recovers(self):
+        from urllib.error import HTTPError
+        q=self.emulate_base_without_send_call()
+        download=self.remote.download
+        errors=[TimeoutError('network'),OSError('disk'),subprocess.TimeoutExpired('gh',1),
+                HTTPError('https://example.invalid',503,'Unavailable',{},None),
+                HTTPError('https://example.invalid',429,'Rate limit',{},None),
+                RuntimeError('GitHub HTTP 502')]
+        for error in errors:
+            with self.subTest(error=str(error)):
+                def flaky(name,folder):
+                    if json.loads(self.remote.assets[name]).get('phase')=='send-call':raise error
+                    return download(name,folder)
+                with patch.object(self.remote,'download',side_effect=flaky), \
+                     patch.object(self.box,'prepare_sent_readback',side_effect=AssertionError('batch after failed load')):
+                    self.advance()
+                self.assertEqual(q.get('journal-0')['state'],'sending')
+                self.assertFalse(send_journal.entries(self.h.ledger))
+                self.assertFalse(self.box.calls)
+                self.assertFalse(any(e['action']=='not-sent' for e in q.events('journal-0')))
+        self.advance();self.advance()
+        self.assertEqual(q.get('journal-0')['state'],'send-unknown')
+        self.assertFalse(self.box.calls)
+        self.assertTrue(any(e['action']=='send-call' for e in q.events('journal-0')))
+
+    def test_transient_receipt_failure_defers_owner_draft_for_only_one_tick(self):
+        self.ready();self.remote.crash='send-call'
+        with self.assertRaises(ProcessDeath):self.advance()
+        self.h.register_recipient('owner@example.invalid')
+        row=self.h.ledger.tasks.add({**request('journal-owner','contact-a','firstcontact'),
+            'inputs':{'automation_contract':1,'recipient_emails':['owner@example.invalid']}})
+        result=self.h.result(row,route='owner')
+        result['packet']=json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        result['packet']['to']=['owner@example.invalid'];result['routing']['mail']='owner'
+        with patch('managed.control.ROOT',self.h.root):self.h.review(row,result)
+        self.h.route()
+        self.h.ledger.tasks.db.execute('DELETE FROM input_asset_receipts')
+        with patch.object(self.remote,'download',side_effect=TimeoutError('Synthetic transient read')):
+            self.advance()
+        self.assertFalse(self.box.saved)
+        self.assertFalse(send_journal.entries(self.h.ledger))
+        self.advance()
+        self.assertEqual(len(self.box.saved),1)
+        self.assertEqual(self.h.ledger.tasks.get('journal-owner')['state'],'owner-draft')
+        self.advance();self.assertEqual(len(self.box.saved),1)
+        self.assertFalse(self.box.calls)
+
+    def test_unidentified_quarantine_blocks_batch_absence_and_every_send(self):
+        q=self.emulate_base_without_send_call()
+        # Keep only the intent receipt, as if the other asset cannot be parsed.
+        call=next(n for n,v in self.remote.assets.items() if n.startswith('send-journal-')
+                  and json.loads(v)['phase']=='send-call')
+        raw=self.remote.assets[call];self.remote.assets[call]=b'{'
+        for _ in range(2):self.advance()
+        self.assertEqual(q.get('journal-0')['state'],'sending')
+        self.assertFalse(self.box.calls)
+        self.assertFalse(any(e['action']=='not-sent' for e in q.events('journal-0')))
+        self.assertTrue(any(e.get('task_id') is None for _,e in send_journal.entries(self.h.ledger)))
+        self.remote.assets[call]=raw
+        self.advance()
+        self.assertEqual(q.get('journal-0')['state'],'send-unknown')
+        self.assertFalse(self.box.calls)
+        self.assertFalse(any(k.startswith('send-journal-quarantine:') for k,_ in send_journal.entries(self.h.ledger)))
+
+    def test_identified_quarantine_blocks_all_absence_but_only_affected_sends(self):
+        self.ready(3);self.remote.crash=('intent','journal-0')
+        with self.assertRaises(ProcessDeath):self.advance()
+        # A malformed but identified receipt affects journal-1 only.
+        self.remote.assets['send-journal-bad.json']=b'{"task_id":"journal-1"}'
+        self.box.prepare_sent_readback=lambda attempts:None
+        self.advance();q=self.queue()
+        self.assertEqual(q.get('journal-0')['state'],'sending')
+        self.assertEqual(self.h.ledger.tasks.get('journal-1')['state'],'held')
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.box.calls[0][0]['to'],['author2@example.invalid'])
+        self.advance()
+        self.assertEqual(self.h.ledger.tasks.get('journal-2')['state'],'verified')
+        self.assertFalse(any(e['action']=='not-sent' for e in q.events('journal-0')))
+        self.assertEqual(len(self.box.calls),1)
+
+    def test_quarantine_retries_and_lifts_after_review_binding_is_restored(self):
+        self.ready();self.advance()
+        row=self.h.ledger.tasks.get('journal-0');original=copy.deepcopy(row['data'])
+        changed=copy.deepcopy(original);changed['review']['reason']='Rebound review'
+        self.h.ledger.tasks.db.execute('UPDATE tasks SET data=? WHERE id=?',(json.dumps(changed),row['id']))
+        self.h.ledger.tasks.db.execute('DELETE FROM input_asset_receipts')
+        self.advance()
+        held=self.h.ledger.tasks.get(row['id']);self.assertEqual(held['state'],'held')
+        held['data']['review']=original['review']
+        self.h.ledger.tasks.db.execute('UPDATE tasks SET data=? WHERE id=?',(json.dumps(held['data']),row['id']))
+        from managed.scenario_contract import dump,logical
+        tables=dump(self.h.ledger.tasks)
+        receipts=[{'name':a['name'],'asset':a,'receipt':json.loads(self.remote.assets[a['name']])}
+                  for a in self.remote.send_journal_assets()]
+        mirrored=send_journal.native('fold',tables=tables,receipts=receipts)
+        self.assertTrue(send_journal.replay(self.h.ledger))
+        actual=dump(self.h.ledger.tasks)
+        actual.pop('input_asset_receipts');mirrored.pop('input_asset_receipts')
+        self.assertEqual(logical(actual),logical(mirrored))
+        self.advance()
+        self.assertEqual(self.h.ledger.tasks.get(row['id'])['state'],'verified')
+        self.assertEqual(len(self.box.calls),1)
+        self.assertTrue(all(e['resolution']=='replayed' for _,e in send_journal.entries(self.h.ledger)))
+
+    def test_verified_slow_send_call_receipt_does_not_lose_the_submission(self):
+        self.ready();real=self.remote.send_checkpoint;base=time.monotonic;skew=[0]
+        def slow(receipt,*,timeout=None):
+            result=real(receipt,timeout=timeout)
+            if receipt['phase']=='send-call':skew[0]+=6
+            return result
+        with patch.object(self.remote,'send_checkpoint',side_effect=slow), \
+             patch('managed.send_journal.time.monotonic',side_effect=lambda:base()+skew[0]):self.advance()
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.queue().get('journal-0')['state'],'sent')
+        self.advance();self.assertEqual(len(self.box.calls),1)
+
+    def test_verified_receipt_still_checks_actual_authority_expiry(self):
+        self.ready();now=[time.time()];real=self.remote.send_checkpoint;preflight=self.box.preflight
+        self.box.preflight=lambda *args:{**preflight(*args),'checked_at':now[0],'expires_at':now[0]+60}
+        def expires(receipt,*,timeout=None):
+            observed=real(receipt,timeout=timeout)
+            if receipt['phase']=='send-call':now[0]+=3600
+            return observed
+        with patch.object(self.remote,'send_checkpoint',side_effect=expires), \
+             patch('managed.delivery.Queue',side_effect=lambda *args,**kwargs:Queue(*args,clock=lambda:now[0],**kwargs)):
+            self.advance()
+        self.assertFalse(self.box.calls)
+        self.assertEqual(self.queue().get('journal-0')['state'],'send-unknown')
+
+    def test_operator_resolution_is_signed_bound_idempotent_and_never_reenables_task(self):
+        import hashlib,hmac
+        self.ready(2)
+        asset={'name':'send-journal-malformed.json'}
+        self.remote.assets[asset['name']]=b'{"task_id":"journal-0"}'
+        self.advance()
+        key,entry=next((k,e) for k,e in send_journal.entries(self.h.ledger) if k.startswith('send-journal-quarantine:'))
+        value={'schema_version':1,'key':key,'entry_hash':digest(entry),'task_id':'journal-0',
+               'reason':'Synthetic investigation: retire this task; preserve receipt'}
+        value['signature']=hmac.new(b'fixture-key',json.dumps(value,sort_keys=True,separators=(',',':')).encode(),hashlib.sha256).hexdigest()
+        with self.assertRaises(Exception):send_journal.resolve(self.h.ledger,value,'wrong-key')
+        from managed.scenario_contract import dump,logical
+        send_journal.resolve(self.h.ledger,value,'fixture-key')
+        before=logical(dump(self.h.ledger.tasks));send_journal.resolve(self.h.ledger,value,'fixture-key')
+        self.assertEqual(before,logical(dump(self.h.ledger.tasks)))
+        self.advance();self.advance()
+        self.assertEqual(len(self.box.calls),1)
+        self.assertEqual(self.h.ledger.tasks.get('journal-0')['state'],'held')
+        self.assertIn(asset['name'],self.remote.assets)
+        records=send_journal.entries(self.h.ledger)
+        self.assertTrue(any(e.get('resolution_reason')==value['reason'] for _,e in records))
+        self.assertFalse(any(k.startswith('send-journal-quarantine:') for k,_ in records))
+
+    def test_journal_deletion_runs_after_all_delivery_preflights_and_sends(self):
+        self.ready(2);events=[];preflight=self.box.preflight
+        self.box.preflight=lambda *args:(events.append('preflight') or preflight(*args))
+        self.remote.prune_journal=lambda receipts:(events.append('prune') or 0)
+        self.advance()
+        self.assertEqual(len(self.box.calls),2)
+        self.assertEqual(events,['preflight','preflight','prune'])
 
 
 class NativeJournalTransportTests(unittest.TestCase):

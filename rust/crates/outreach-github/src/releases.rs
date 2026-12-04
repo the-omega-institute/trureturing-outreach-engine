@@ -117,6 +117,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
                 continue;
             }
             let mut observed = object([("name", asset["name"].clone()), ("asset", asset.clone())]);
+            let mut downloading = false;
             let result: StageResult<()> = (|| {
                 let mut handle = Asset::parse(asset)?;
                 if handle.size == 0 || handle.size > outreach_core::send_journal::MAX_RECEIPT as u64
@@ -136,7 +137,9 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
                         .ok_or_else(|| error("ValueError", "Invalid journal asset name"))?;
                     handle.digest = Some(format!("sha256:{hash}"));
                 }
+                downloading = true;
                 let raw = self.download_bytes(&handle, None, Retry::Never)?;
+                downloading = false;
                 let text = std::str::from_utf8(&raw)
                     .map_err(|_| error("ValueError", "Invalid journal bytes"))?;
                 let receipt = outreach_canon::parse(text)?;
@@ -145,7 +148,10 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
                 outreach_core::send_journal::verify(&handle.name, &receipt, text)?;
                 Ok(())
             })();
-            if result.is_err() {
+            if let Err(e) = result {
+                if downloading {
+                    return Err(e);
+                }
                 observed["invalid"] = true.into();
             }
             receipts.push(observed);

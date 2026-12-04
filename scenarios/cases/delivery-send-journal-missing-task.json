@@ -630,7 +630,7 @@
             "asset": {
               "name": "send-journal-51271503ecc4eafef170f98e07ac91e51908d11e5f803ecf4012e19bd29e98af.json"
             },
-            "reason": "Send journal quarantined; operator reconciliation required",
+            "reason": "Send journal quarantined; retrying receipt replay",
             "task_id": "two-send-0"
           }
         }

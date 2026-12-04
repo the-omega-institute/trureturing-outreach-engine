@@ -378,6 +378,8 @@ class Queue:
             raise
 
     def _dispatch(self, item, transport: Transport, authority: Authority, recipient_keys=()):
+        require(not getattr(self, 'journal_block_all', False)
+                and item not in getattr(self, 'journal_blocked_tasks', set()), 'Send journal evidence unresolved')
         # Capacity and the reviewed-task base must precede the intent transaction.
         # A deferred row has not consumed a submission or changed queue state.
         if getattr(self, 'journal_admit', None) and not self.journal_admit(base=True):return self.get(item)
@@ -432,6 +434,7 @@ class Queue:
             if getattr(self, 'journal', None):
                 self.journal(self, item, 'send-call')
             else:self.checkpoint()
+            require(authority.expires_at > self.clock(), 'Missing, expired or mis-scoped send authority')
         submit_started = False
         try:
             # Recheck after the intent checkpoint, before draft creation.
@@ -485,6 +488,7 @@ class Queue:
         require(attempt and attempt["transport"] == transport.name and transport.kind == row["kind"], "Wrong original transport")
         observed = transport.lookup(row["packet"], attempt["key"])
         if observed is None:
+            if not getattr(self, 'journal_complete', True):return row
             events=self.events(item)
             intent=next(e for e in reversed(events) if e['action']=='send-intent')
             crossed=any(e['action']=='send-call' for e in events)

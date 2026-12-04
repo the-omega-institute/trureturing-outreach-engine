@@ -48,6 +48,49 @@ the durable send-call checkpoint. An expired or short window aborts before that
 boundary, records `send-aborted`, and cleans up only the unchanged coordinator
 draft using durable not-sent evidence. The row remains retryable.
 
+Mail delivery restores the immutable send journal before doing mailbox work.
+A receipt inventory, download, timeout, network, rate-limit, server or local I/O
+failure stops delivery for that tick. It does not create a quarantine or infer
+`not-sent`; the next tick retries the read. A malformed receipt, missing task,
+changed review/packet or conflicting reservation creates a quarantine and retains
+the original Release asset. While any quarantine is active, reconciliation can
+verify a matching Sent message but cannot infer `not-sent`. An identified
+quarantine blocks only that task's mailbox writes; an unidentified quarantine
+blocks every send and owner-draft write. Other identified tasks can still send.
+
+Every tick retries quarantined receipts. Once the bytes verify and replay against
+the original task and reservation, the coordinator removes that quarantine,
+restores the task's prior state when its last quarantine clears, and retains a
+`send-journal-resolved:` record with the asset identity and replay reason. A
+send-call receipt remains a permanent barrier against another submission even
+when Sent Items has no visible copy.
+
+For evidence that cannot be repaired, an operator can stage a signed retirement:
+
+```sh
+python3 -m managed.control send-journal-resolve \
+  --quarantine 'send-journal-quarantine:<identity-hash>' \
+  --task 'synthetic-task-id' \
+  --reason 'Investigation and evidence establishing the affected task; retire its letter'
+```
+
+Use the exact quarantine key from the ledger's `pipeline_state`. Retirement
+requires an identified receipt and must keep its recorded task. An unidentified
+receipt must first load, verify and replay; a reason alone cannot release its
+global barrier. The command stages an immutable `journal-resolution-` request bound to the current quarantine;
+the serialized coordinator verifies its signature and binding. Retirement keeps
+the original Release evidence and the recorded reason, removes the active
+quarantine, and permanently excludes the affected task from sending, including
+if it is later reintroduced or re-routed. It never authorizes a retry. Unrelated
+tasks resume normally. Replaying the same resolution is idempotent; a stale or
+forged resolution is refused.
+
+The five-second receipt I/O budget is reserved before recording the send-call
+boundary. After readback verifies, delivery checks actual authority expiry and
+can proceed with the reserved send window. It does not reapply an elapsed I/O
+deadline. Bounded deletion of receipts covered by all retained snapshots runs
+after delivery, outside the preflight validity window.
+
 Recognized deterministic delivery refusals (changed workflow or exact review,
 owner gates, and an already answered cross-conversation reply) keep their state
 and record `delivery_blocker` with the task revision, packet hash, workflow,

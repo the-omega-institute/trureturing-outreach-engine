@@ -111,9 +111,6 @@ impl<C: Credentials> Gh<C> {
         let observed = String::from_utf8(observed.unwrap_or_default())
             .map_err(|_| error("GateError", "Journal readback invalid"))?;
         outreach_core::send_journal::verify(&name, receipt, &observed)?;
-        if (self.monotonic)() >= deadline {
-            return Err(error("TimeoutError", "Journal I/O deadline"));
-        }
         Ok(outreach_core::object([
             ("readback", observed.into()),
             (

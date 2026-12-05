@@ -163,20 +163,38 @@ def ledger_agents(rows):
     return frozenset(found)
 
 
+def revive_stall(entry):
+    """A pool Sandbox drained only because its CMA revive outlasted the bound.
+
+    Its cleanup waits for CMA to allow retirement. When CMA later completes the
+    revive, the Sandbox is usable again but would hold an account-quota slot
+    indefinitely (2026-12-05: sbx_7f98...); the operator may verify it active
+    and readopt it.
+    """
+    stall = entry.get('lifecycle_stall') or {}
+    return (entry.get('state') == 'failed' and entry.get('stalled') == 'revive'
+            and stall.get('reason') == 'revive' and not entry.get('corrupt'))
+
+
 def readoption_refusal(entry, rows):
     """Why a cleanup-list Sandbox may not return to the pool, or None.
 
-    Only a soft rotation whose retirement CMA declined (other Agents or
-    Workspaces remain) is still a usable Sandbox. Retired or retiring,
-    failed, corrupt and stalled Sandboxes stay on the cleanup list, as does
-    one with an unresolved cleanup error or a live Agent of ours.
+    A soft rotation whose retirement CMA declined (other Agents or Workspaces
+    remain) is still a usable Sandbox, and so is a revive-stalled Sandbox that
+    CMA has not retired. Other retired or retiring, failed, corrupt and stalled
+    Sandboxes stay on the cleanup list, as does one with an unresolved cleanup
+    error or a live Agent of ours.
     """
     cleanup = entry.get('cleanup') or {}
-    if not entry.get('rotated') or entry.get('state') != 'retiring':
+    revived = revive_stall(entry)
+    if not revived and (not entry.get('rotated') or entry.get('state') != 'retiring'):
         return 'not a rotated Sandbox'
-    if entry.get('corrupt') or entry.get('stalled'):
+    if entry.get('corrupt') or (entry.get('stalled') and not revived):
         return 'corrupt or stalled'
-    if cleanup.get('sandbox_retired') is not False or not cleanup.get('reason') or entry.get('cleanup_error'):
+    if revived:
+        if cleanup.get('sandbox_retired') or cleanup.get('sandbox_delete_requested') or entry.get('cleanup_error'):
+            return 'CMA has not retained it'
+    elif cleanup.get('sandbox_retired') is not False or not cleanup.get('reason') or entry.get('cleanup_error'):
         return 'CMA has not retained it'
     if any(live_reference(row, entry) for row in rows):
         return 'a live Agent of ours references it'

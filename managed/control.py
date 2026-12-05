@@ -1776,9 +1776,9 @@ def adopt_pool_sandbox(ledger,value,secret):
     and a healthy Sandbox of ours exists outside the pool (owner decision
     2026-11-22: replies and first contacts keep separate Sandboxes). Pool
     health verifies the Sandbox on the next tick.
-    A Sandbox on the cleanup list returns only from a rotation CMA retained
-    (sandbox_pool.readoption_refusal); it leaves that list in the same
-    transaction and keeps its placement count.
+    A Sandbox on the cleanup list returns only from a rotation CMA retained or
+    a revive stall CMA has since completed (sandbox_pool.readoption_refusal);
+    it leaves that list in the same transaction and keeps its placement count.
     """
     require(bool(secret),'Recovery verification key is not configured')
     require(set(value)=={'schema_version','sandbox_id','workspace_id','group','reason','signature'}
@@ -1814,7 +1814,7 @@ def adopt_pool_sandbox(ledger,value,secret):
             require(refusal is None,'Sandbox is on the cleanup list: '+str(refusal))
             cleanup.remove(prior)
             entry.update(agents_placed=prior.get('agents_placed',0),
-                         readopted={'rotated':prior['rotated'],'cleanup_reason':prior['cleanup']['reason']})
+                         readopted={'rotated':prior.get('rotated'),'cleanup_reason':(prior.get('cleanup') or {}).get('reason')})
             db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('sandbox_pool_cleanup',canonical(cleanup)))
         entries.append(entry)
         db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('sandbox_pool',canonical(entries)))

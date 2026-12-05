@@ -1011,13 +1011,27 @@ impl<'a> Replay<'a> {
             .position(|e| e["sandbox_id"] == v["sandbox_id"])
         {
             let prior = &cleanup[index];
-            let refusal = if !truth(&prior["rotated"]) || prior["state"] != "retiring" {
+            // A revive-stalled Sandbox CMA has not retired may return once the
+            // operator has verified that CMA completed its revive.
+            let revived = prior["state"] == "failed"
+                && prior["stalled"] == "revive"
+                && prior["lifecycle_stall"]["reason"] == "revive"
+                && !truth(&prior["corrupt"]);
+            let refusal = if !revived && (!truth(&prior["rotated"]) || prior["state"] != "retiring")
+            {
                 Some("not a rotated Sandbox")
-            } else if truth(&prior["corrupt"]) || truth(&prior["stalled"]) {
+            } else if truth(&prior["corrupt"]) || (truth(&prior["stalled"]) && !revived) {
                 Some("corrupt or stalled")
-            } else if prior["cleanup"]["sandbox_retired"] != false
-                || !truth(&prior["cleanup"]["reason"])
-                || truth(&prior["cleanup_error"])
+            } else if revived
+                && (truth(&prior["cleanup"]["sandbox_retired"])
+                    || truth(&prior["cleanup"]["sandbox_delete_requested"])
+                    || truth(&prior["cleanup_error"]))
+            {
+                Some("CMA has not retained it")
+            } else if !revived
+                && (prior["cleanup"]["sandbox_retired"] != false
+                    || !truth(&prior["cleanup"]["reason"])
+                    || truth(&prior["cleanup_error"]))
             {
                 Some("CMA has not retained it")
             } else if self.rows("tasks").iter().any(|r| live_reference(r, prior)) {

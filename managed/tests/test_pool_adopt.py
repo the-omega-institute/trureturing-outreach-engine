@@ -100,6 +100,53 @@ class PoolAdoptTests(PoolFixture, unittest.TestCase):
         self.assertEqual(pool.slot(row), (True, pool.entries[0]))
         self.assertEqual(pool.entries[0]['agents_placed'], 75)
 
+    def revive_stalled(self, **changes):
+        """A pool Sandbox drained after its CMA revive outlasted the bound."""
+        return {'sandbox_id': 'sbx_orphan', 'workspace_id': 'wks_orphan', 'created_by_task': 'seed-0',
+                'state': 'failed', 'stalled': 'revive', 'group': 'notes', 'agents_placed': 58,
+                'idle_since': self.now - 9000, 'cleanup_intent': {'key': 'outreach-pool-retire-sbx_orphan'},
+                'lifecycle_stall': {'broken': True, 'reason': 'revive', 'retire_allowed': False,
+                                    'since': self.now - 90000, 'operation_id': 'op-1'},
+                'cleanup': {'agent_sweep_version': 1, 'reason': 'Engine Agent cleanup pending'}, **changes}
+
+    def test_revive_stalled_sandbox_cma_completed_returns_from_the_cleanup_list(self):
+        # 2026-12-05: CMA finished the revive of a drained Sandbox, but it stayed on
+        # the cleanup list holding an account-quota slot while no Sandbox could be created.
+        self.set_cleanup([self.revive_stalled()])
+        self.adopt(self.envelope(group='notes'))
+        self.assertEqual(self.state('sandbox_pool_cleanup'), [])
+        [entry] = self.state()
+        self.assertEqual({k: entry[k] for k in ('sandbox_id', 'group', 'state', 'agents_placed', 'readopted')},
+                         {'sandbox_id': 'sbx_orphan', 'group': 'notes', 'state': 'active', 'agents_placed': 58,
+                          'readopted': {'rotated': None, 'cleanup_reason': 'Engine Agent cleanup pending'}})
+        self.assertNotIn('lifecycle_stall', entry)
+        pool = SandboxPool(self.ledger, {'max_sandboxes': 2, 'agents_per_sandbox': 6, **GROUPS},
+                           {'firstcontact': True, 'reply': True})
+        pool.health(self.cma)
+        self.assertIn('sbx_orphan', pool.available)
+
+    def test_revive_stalled_sandbox_is_refused_once_cma_retires_it_or_it_is_corrupt(self):
+        cases = {
+            'retired': (self.revive_stalled(cleanup={'sandbox_retired': True}), 'CMA has not retained it'),
+            'delete-requested': (self.revive_stalled(cleanup={'sandbox_delete_requested': True}),
+                                 'CMA has not retained it'),
+            'cleanup-error': (self.revive_stalled(cleanup_error='TimeoutError'), 'CMA has not retained it'),
+            'corrupt': (self.revive_stalled(corrupt='runtime journal corrupt'), 'not a rotated Sandbox'),
+            'other-stall': (self.revive_stalled(stalled='credential_rotating'), 'not a rotated Sandbox'),
+            'live-agent': (self.revive_stalled(), 'a live Agent of ours references it'),
+        }
+        for name, (entry, reason) in cases.items():
+            with self.subTest(name=name):
+                if name == 'live-agent':
+                    row = self.ledger.tasks.add(request('still-running', 'owner', 'firstcontact'))
+                    self.ledger.tasks.update(row['id'], row['revision'], 'running',
+                                             {'agent_id': 'agt_ours', 'pool_sandbox_id': 'sbx_orphan'})
+                self.set_cleanup([entry])
+                with self.assertRaisesRegex(ValueError, 'Sandbox is on the cleanup list: ' + reason + '$'):
+                    self.adopt(self.envelope(group='notes'))
+                self.assertEqual(self.state('sandbox_pool_cleanup'), [entry])
+                self.assertEqual(self.state(), [])
+
     def test_every_other_cleanup_list_case_is_still_refused(self):
         retained = 'CMA has not retained it'
         cases = {

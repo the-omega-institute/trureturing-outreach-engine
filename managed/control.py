@@ -2554,6 +2554,22 @@ def self_contact_ids(config,root):
         return frozenset()
 
 
+def ingest_reserve(budget):
+    """Floor for review/decision/local-result ingest, which runs first.
+
+    Ingest shares the setup lane, which gets only what the stage reserves
+    leave. With mail waiting, the delivery backlog reserve raised their sum
+    (advance 243 + delivery 180 + mathesis 81 + intake 54 + sent-events 27 +
+    automation 15 + owner drafts 10 + review 30 = 640 s) past the 540 s
+    budget, and ingest ran 0 units on consecutive ticks on 2026-12-05: signed
+    reviews and local results stayed unconsumed while the letters they would
+    release waited. A floor gives ingest its own slice from its first unit.
+    """
+    seconds=float(os.environ.get('OUTREACH_INGEST_RESERVE_SECONDS','60'))
+    require(math.isfinite(seconds) and seconds>=0,'Invalid ingest reserve seconds')
+    return min(seconds,0.10*budget)
+
+
 def stage_reserves(budget, *, awaiting_mailbox=False):
     """Per-tick slices kept for stages that otherwise starve.
 
@@ -3980,7 +3996,9 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     if not config['paused'] and config.get('automation',{}).get('enabled'):
         # In-flight CMA work can finish well past the shared deadline.
         tick.reserve('automation',min(15,0.05*budget),dedicated=True)
-    with phase(ledger,'ingest'):
+    # Ingest keeps a floor: the stage reserves can exceed the whole budget.
+    tick.reserve('ingest',ingest_reserve(budget),floor=True)
+    with phase(ledger,'ingest'),finished(tick,'ingest'):
         ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'))
         migrate_workflows(ledger.tasks)
         migrate_home_recipients(ledger.tasks,config)

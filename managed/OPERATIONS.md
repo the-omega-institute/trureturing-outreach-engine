@@ -50,6 +50,9 @@ reserve a larger slice while automatic mail and the kind are enabled and retryab
 a finite nonnegative number of seconds, capped at the tick budget, and never
 reduces the ordinary delivery reserve. Other phases retain their own reserves;
 the cooperative deadline admits complete operations and never cancels a send.
+Ingest of reviews, decisions and local results runs first with its own floor
+(`OUTREACH_INGEST_RESERVE_SECONDS`, default 60, capped at 10% of the tick), so
+it still runs when the other reserves together exceed the tick budget.
 This setting changes scheduling only: every letter still runs fresh preflight,
 and policy authority expires within 60 seconds of its oldest mailbox read.
 Dispatch requires at least 30 seconds remaining for the intent checkpoint and

@@ -356,9 +356,11 @@ class TickBudgetTests(unittest.TestCase):
         def mail(ledger,*args):
             for row in units(ledger,'delivery',[ledger.tasks.get('b')]):
                 delivered.append(row['id'])
-        self.run_tick(5,mail)
-        self.assertEqual(delivered,[])
-        log,_=self.run_tick(5,mail)
+        # Delivery now has a floor; a zero reserve leaves only the rotation under test.
+        with patch.dict('os.environ',{'OUTREACH_DELIVERY_RESERVE_SECONDS':'0'}):
+            self.run_tick(5,mail)
+            self.assertEqual(delivered,[])
+            log,_=self.run_tick(5,mail)
         self.assertEqual(delivered,['b'])
         self.assertLess(log.index('tick-phase delivery '),log.index('tick-phase advance '))
 
@@ -521,6 +523,21 @@ class TickBudgetTests(unittest.TestCase):
             log,status=self.run_tick(seconds=540)
         self.assertEqual(observed,[('ingest',True,True)])
         self.assertIn('tick-phase ingest',log)
+
+    def test_delivery_keeps_a_floor_when_later_reserves_exhaust_shared_time(self):
+        # 2026-12-05: delivery ran before advance and mathesis in the rotation; their
+        # held reserves left it no shared time and reviewed letters were never sent.
+        observed=[]
+        def mail(ledger,*args,**kwargs):
+            tick=ledger.tick
+            self.clock.advance(300)  # setup and earlier stages used most of the shared time
+            shared=tick.deadline-sum(s for k,s in tick.reserves.items()
+                                     if k!='delivery' and k not in tick.finished and k not in tick.unheld)
+            observed.append((tick.current,shared<self.clock(),tick.allow('delivery','send')))
+        with patch('managed.control.stage_reserves',return_value={'delivery':100,'mathesis':300}), \
+                patch('managed.control.refresh_oracle_capacity'):
+            self.run_tick(seconds=540,mail=mail)
+        self.assertEqual(observed,[('delivery',True,True)])
 
     def test_ingest_reserve_default_and_validation(self):
         with patch.dict('os.environ',{},clear=True):

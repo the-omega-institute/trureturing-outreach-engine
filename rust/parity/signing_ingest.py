@@ -122,6 +122,14 @@ def fixture(root):
     failed = {'schema_version': 1, 'task_id': row['id'], 'request_hash': row['request_hash'], 'failed_revision': row['revision'], 'reason': 'Synthetic retry'}
     group = config['sandbox_pool']['groups'][0]['name']
     pool = {'schema_version': 1, 'sandbox_id': 'sbx_synthetic', 'workspace_id': 'wks_synthetic', 'group': group, 'reason': 'Synthetic adoption'}
+    # Revive-stalled cleanup entries: one CMA has not retired (readoptable), one it has.
+    stall = {'broken': True, 'operation_id': 'sandbox-lifecycle-v1:synthetic:1', 'reason': 'revive',
+             'retire_allowed': False, 'since': NOW - 90000}
+    revived = [{'sandbox_id': sandbox, 'workspace_id': 'wks_' + sandbox[4:], 'group': group, 'state': 'failed',
+                'stalled': 'revive', 'lifecycle_stall': stall, 'agents_placed': 58, 'idle_since': NOW - 9000,
+                'cleanup_intent': {'key': 'outreach-pool-retire-' + sandbox}, 'cleanup': {**extra, 'reason': 'Engine Agent cleanup pending'}}
+               for sandbox, extra in (('sbx_revived', {}), ('sbx_revived_retired', {'sandbox_retired': True}))]
+    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('sandbox_pool_cleanup', canonical(revived)))
     gap = {'statement': 'Synthetic lemma', 'note_locator': 'Lemma 1', 'source_doi': '10.1234/synthetic',
            'source_arxiv': None, 'source_url': None, 'source_locator': 'Theorem 2', 'why_it_matters': 'Synthetic obstruction'}
     note = {**research, 'formalization_gaps': [gap], 'value_assessment': {'verdict': 'substantial', 'reasons': 'Synthetic contribution'}}
@@ -279,6 +287,11 @@ def main():
             unsigned={k:v for k,v in unknown.items() if k!='signature'}
             scenarios.append(('journal-v2-changed-'+field,[('journal-resolution',sign({**unsigned,field:value}))]))
         scenarios.append(('journal-v2-forged',[('journal-resolution',{**unknown,'reason':'forged'})]))
+        adopt = {k: v for k, v in envelopes['pool-adopt'].items() if k != 'signature'}
+        for sandbox in ('sbx_revived', 'sbx_revived_retired'):
+            scenarios.append(('pool-adopt-' + sandbox[4:], [('pool-adopt', sign({
+                **adopt, 'sandbox_id': sandbox, 'workspace_id': 'wks_' + sandbox[4:], 'reason': 'Synthetic revive readoption'})
+            )]))
         reset_value = envelopes['independent-review-reset']
         scenarios.append(('reset-replay', [('independent-review-reset', reset_value)] * 2))
         for field, value in [('review_digest','0'*64), ('row_revision',True), ('row_revision',999), ('reason','')]:

@@ -1017,22 +1017,21 @@ impl<'a> Replay<'a> {
                 && prior["stalled"] == "revive"
                 && prior["lifecycle_stall"]["reason"] == "revive"
                 && !truth(&prior["corrupt"]);
+            let not_retained = if revived {
+                truth(&prior["cleanup"]["sandbox_retired"])
+                    || truth(&prior["cleanup"]["sandbox_delete_requested"])
+                    || truth(&prior["cleanup_error"])
+            } else {
+                prior["cleanup"]["sandbox_retired"] != false
+                    || !truth(&prior["cleanup"]["reason"])
+                    || truth(&prior["cleanup_error"])
+            };
             let refusal = if !revived && (!truth(&prior["rotated"]) || prior["state"] != "retiring")
             {
                 Some("not a rotated Sandbox")
             } else if truth(&prior["corrupt"]) || (truth(&prior["stalled"]) && !revived) {
                 Some("corrupt or stalled")
-            } else if revived
-                && (truth(&prior["cleanup"]["sandbox_retired"])
-                    || truth(&prior["cleanup"]["sandbox_delete_requested"])
-                    || truth(&prior["cleanup_error"]))
-            {
-                Some("CMA has not retained it")
-            } else if !revived
-                && (prior["cleanup"]["sandbox_retired"] != false
-                    || !truth(&prior["cleanup"]["reason"])
-                    || truth(&prior["cleanup_error"]))
-            {
+            } else if not_retained {
                 Some("CMA has not retained it")
             } else if self.rows("tasks").iter().any(|r| live_reference(r, prior)) {
                 Some("a live Agent of ours references it")

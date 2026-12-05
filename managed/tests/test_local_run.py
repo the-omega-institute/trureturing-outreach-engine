@@ -85,6 +85,34 @@ class LocalRunTests(unittest.TestCase):
         self.remote.assets[name] = canonical(envelope).encode()
         return name
 
+    def polished(self, name, kind, original, polished):
+        directory = self.directory / ('polish-' + name)
+        (directory / 'polish').mkdir(parents=True)
+        (directory / 'polish' / 'body.txt').write_text(polished)
+        result = {**copy.deepcopy(self.result), 'packet': {'body': original}}
+        return local_run.polish(result, directory, {}, kind), directory
+
+    def test_firstcontact_polish_keeps_the_required_closing_and_signature(self):
+        # 2026-12-05: the polish brief said "no affiliation lines", so a local first
+        # contact lost the required signature line and its PASS was rejected.
+        def gate(body):
+            control.require(body.rstrip().endswith('Wenlin and Haobo\nAffiliation'), 'closing')
+        signed = 'Dear Dr. Example,\n\nResult.\n\nBest regards,\nWenlin and Haobo\nAffiliation'
+        stripped = 'Dear Dr. Example,\n\nThe result.\n\nBest regards,\nWenlin and Haobo'
+        kept = 'Dear Dr. Example,\n\nThe result.\n\nBest regards,\nWenlin and Haobo\nAffiliation'
+        with patch('managed.control.firstcontact_review_body_gate', side_effect=gate):
+            result, directory = self.polished('stripped', 'firstcontact', signed, stripped)
+            self.assertEqual(result['packet']['body'], signed)
+            self.assertIn('closing', (directory / 'polish' / 'skipped.txt').read_text())
+            result, directory = self.polished('kept', 'firstcontact', signed, kept)
+            self.assertEqual(result['packet']['body'], kept)
+            self.assertFalse((directory / 'polish' / 'skipped.txt').exists())
+            # A reply keeps its ordinary ending and has no first-contact closing guard.
+            result, _ = self.polished('reply', 'reply', signed, stripped)
+            self.assertEqual(result['packet']['body'], stripped)
+        self.assertIn('affiliation line', local_run.ENDINGS['firstcontact'])
+        self.assertIn('no affiliation lines', local_run.ENDINGS['reply'])
+
     def test_list_mail_first_oldest_first_and_only_unstarted(self):
         tasks = self.ledger.tasks
         reply = tasks.add(request('reply-old', 'other', 'reply'))

@@ -170,6 +170,40 @@ class NoteRevisionTests(unittest.TestCase):
             view = automation.work(self.tasks, self.root, self.cfg)
         self.assertEqual({row['merge_task_id'] for row in view['diverged_short_notes']}, {merge['id']})
 
+    def bounced_merge(self):
+        self.cfg['automation']['max_new_tasks_per_tick'] = 4
+        self.head()
+        self.reply()
+        self.continue_work()
+        merge, = self.merges()
+        merge = self.ready(merge, artifact(merge['id'], 'note.pdf', 'note-pdf', b'merged'), state='awaiting-review')
+        review = {**merge['data']['review'], 'verdict': 'REVISE', 'reason': 'Tighten the proof.'}
+        merge = self.tasks.update(merge['id'], merge['revision'], 'bounced', {**merge['data'], 'review': review})
+        self.continue_work()
+        parent = self.tasks.get(merge['id'])
+        self.assertEqual(parent['state'], 'revising')
+        return parent, self.tasks.get(parent['data']['continuation_id'])
+
+    def test_review_continuation_of_a_merge_is_not_superseded_as_its_duplicate(self):
+        # 2026-11-29: dedupe superseded a bounced merge's continuation with the merge
+        # itself as successor; the merge waited on it in revising for a week.
+        parent, child = self.bounced_merge()
+        self.assertEqual(child['request']['inputs']['automation_parent']['purpose'], 'revision')
+        self.continue_work()
+        self.assertEqual(self.tasks.get(child['id'])['state'], 'queued')
+        self.assertEqual(self.tasks.get(parent['id'])['data']['continuation_id'], child['id'])
+
+    def test_continuation_superseded_as_duplicate_of_its_parent_is_requeued(self):
+        parent, child = self.bounced_merge()
+        self.tasks.update(child['id'], child['revision'], 'superseded', {
+            **child['data'], 'reason': note_revisions.DUPLICATE_REASON, 'successor': parent['id']})
+        self.continue_work()
+        revived = self.tasks.get(child['id'])
+        self.assertEqual(revived['state'], 'queued')
+        self.assertNotIn('reason', revived['data'])
+        self.assertNotIn('successor', revived['data'])
+        self.assertEqual(self.tasks.get(parent['id'])['state'], 'revising')
+
     def test_merge_superseded_by_coverage_is_restaged_once(self):
         self.head()
         self.reply()

@@ -108,10 +108,17 @@ def sources_key(head, replies):
     return canonical([binding(head), *(binding(r) for r in replies)])
 
 
+def original_merge(row):
+    """A staged merge. Its review, user-answer and guard continuations copy the
+    same note_sources but carry their own automation_parent purpose."""
+    return (Revisions.is_merge(row)
+            and (row['request']['inputs'].get('automation_parent') or {}).get('purpose') == PURPOSE)
+
+
 def merges_by_sources(rows):
     found = {}
     for row in rows.values():  # Ledger creation order: the earliest merge wins.
-        if (row['kind'] == 'shortnote' and Revisions.is_merge(row) and row['state'] != 'superseded'):
+        if (row['kind'] == 'shortnote' and original_merge(row) and row['state'] != 'superseded'):
             found.setdefault(canonical(row['request']['inputs'].get('note_sources', [])), row['id'])
     return found
 
@@ -359,9 +366,10 @@ def hold_stale(ledger, revisions):
 def dedupe(ledger, revisions):
     """Supersede unstarted duplicate merges of the same note version pair."""
     from .tasks import unstarted
+    revive_continuations(ledger, revisions)
     keep = merges_by_sources(revisions.rows)
     for row in list(revisions.rows.values()):
-        if (row['kind'] == 'shortnote' and Revisions.is_merge(row) and row['state'] == 'queued'
+        if (row['kind'] == 'shortnote' and original_merge(row) and row['state'] == 'queued'
                 and unstarted(row)):
             key = canonical(row['request']['inputs'].get('note_sources', []))
             if keep.get(key) not in (None, row['id']):
@@ -370,6 +378,27 @@ def dedupe(ledger, revisions):
                                                'successor': keep[key]})
                 revisions.rows[row['id']] = updated or ledger.tasks.get(row['id'])
                 ledger.save()
+
+
+def revive_continuations(ledger, revisions):
+    """Requeue a merge's continuation that dedupe superseded as a duplicate of its
+    own parent. The parent stays revising on that continuation_id and could never
+    finish (2026-11-29 to 2026-12-05, before dedupe compared original merges only)."""
+    from .tasks import unstarted
+    for row in list(revisions.rows.values()):
+        if (row['kind'] != 'shortnote' or row['state'] != 'superseded' or not Revisions.is_merge(row)
+                or original_merge(row) or row['data'].get('reason') != DUPLICATE_REASON
+                or not unstarted(row)):
+            continue
+        parent = revisions.rows.get((row['request']['inputs'].get('automation_parent') or {}).get('task_id'))
+        if (not parent or parent['state'] != 'revising'
+                or parent['data'].get('continuation_id') != row['id']
+                or row['data'].get('successor') != parent['id']):
+            continue
+        data = {k: v for k, v in row['data'].items() if k not in {'reason', 'successor'}}
+        updated = ledger.tasks.update(row['id'], row['revision'], 'queued', data)
+        revisions.rows[row['id']] = updated or ledger.tasks.get(row['id'])
+        ledger.save()
 
 
 def stage(ledger, revisions, revision, budget):

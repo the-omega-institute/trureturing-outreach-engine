@@ -506,6 +506,32 @@ class TickBudgetTests(unittest.TestCase):
         tick.finished.add('advance');tick.current='delivery'
         self.assertTrue(tick.allow('delivery','send'))
 
+    def test_ingest_keeps_a_floor_when_stage_reserves_exceed_the_budget(self):
+        # 2026-12-05: with mail waiting, the reserves summed past the budget and
+        # ingest ran 0 units on consecutive ticks, so signed reviews stayed unread.
+        observed=[]
+        def observe(ledger,review_secret=None):
+            tick=ledger.tick
+            observed.append((tick.current,tick.allow('setup','ingest-list'),
+                             tick.deadline-sum(tick.reserves[s] for s in ('advance','delivery'))<self.clock()))
+            return []
+        with patch('managed.control.stage_reserves',return_value={'advance':300,'delivery':300}), \
+                patch.object(Ledger,'ingest',autospec=True,side_effect=observe), \
+                patch('managed.control.refresh_oracle_capacity'):
+            log,status=self.run_tick(seconds=540)
+        self.assertEqual(observed,[('ingest',True,True)])
+        self.assertIn('tick-phase ingest',log)
+
+    def test_ingest_reserve_default_and_validation(self):
+        with patch.dict('os.environ',{},clear=True):
+            self.assertEqual(control.ingest_reserve(540),54)
+            self.assertEqual(control.ingest_reserve(1000),60)
+        with patch.dict('os.environ',{'OUTREACH_INGEST_RESERVE_SECONDS':'20'}):
+            self.assertEqual(control.ingest_reserve(540),20)
+        for invalid in ('nan','inf','-1'):
+            with patch.dict('os.environ',{'OUTREACH_INGEST_RESERVE_SECONDS':invalid}):
+                with self.assertRaises(ValueError):control.ingest_reserve(540)
+
     def test_publication_stage_has_its_own_reserve(self):
         with patch.dict('os.environ',{},clear=True):
             self.assertEqual(control.stage_reserves(600),{'advance':270,'delivery':90,'mathesis':90,

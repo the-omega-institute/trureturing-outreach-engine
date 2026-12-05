@@ -3986,7 +3986,12 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     for stage,seconds in stage_reserves(budget,awaiting_mailbox=awaiting_mailbox).items():
         # Sent Items recording is cheap but ran 0 pages per tick once setup and
         # the other reserves exceeded the budget; give it a floor (2026-11-15).
-        tick.reserve(stage,seconds,floor=stage=='sent-events',dedicated=stage in {'mailbox-intake','pipeline'},
+        # Delivery needs one too: when the rotation puts it before advance and
+        # mathesis, their held reserves (~390 s) leave it no shared time once
+        # setup has used ~150 s, and reviewed letters waited with 0 delivery
+        # units on every tick (2026-12-05, after ingest gained its floor).
+        tick.reserve(stage,seconds,floor=stage in {'sent-events','delivery'},
+                     dedicated=stage in {'mailbox-intake','pipeline'},
                      hold=stage!='pipeline')
     if not config['paused'] and ledger.tasks.db.execute("""
             SELECT 1 FROM tasks WHERE state='owner-draft'

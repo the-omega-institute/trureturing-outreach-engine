@@ -265,9 +265,32 @@ friendly and concise rather than stiffly academic. Write plainly: do not use em
 dashes or en dashes as sentence punctuation (use a comma, a period or "and"
 instead); hyphens inside words and minus signs in formulas are fine. Keep every fact, number,
 formula, link, attachment mention, commitment and scope statement exactly; add
-no new claims; keep the salutation; end with "Best regards," followed by "{signoff}" and no affiliation lines.
+no new claims; keep the salutation; {ending}
 Write only the new body text to polish/body.txt and a two-line change note to polish/notes.txt.
 """
+
+
+ENDINGS = {
+    'reply': 'end with "Best regards," followed by "{signoff}" and no affiliation lines.',
+    # The first-contact review gate requires the configured closing and signature verbatim.
+    'firstcontact': 'keep the closing invitation sentence, the two closing paragraphs after it and the '
+                    'signature block exactly as in the draft, including its affiliation line.',
+}
+
+
+def closing_guard(kind, original, polished):
+    """A first contact whose draft passes the closing gate must still pass it after polishing."""
+    if kind != 'firstcontact':
+        return None
+    try:
+        control.firstcontact_review_body_gate(original)
+    except ValueError:
+        return None  # The draft already fails; the review reports it unchanged.
+    try:
+        control.firstcontact_review_body_gate(polished)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def env_without_review_key():
@@ -286,7 +309,7 @@ def polish_guard(original, polished):
     return missing
 
 
-def polish(result, directory, env):
+def polish(result, directory, env, kind='reply'):
     """Last step for every letter: one Codex pass over the full thread context."""
     packet = result.get('packet')
     if result.get('outcome') != 'completed' or not isinstance(packet, dict) or not packet.get('body'):
@@ -296,7 +319,8 @@ def polish(result, directory, env):
     if not out.exists():
         (directory / 'polish').mkdir(exist_ok=True)
         signoff = ' and '.join(control.settings('identity')['first_names'])
-        (directory / 'polish' / 'brief.txt').write_text(POLISH.format(signoff=signoff))
+        ending = ENDINGS.get(kind, ENDINGS['reply']).format(signoff=signoff)
+        (directory / 'polish' / 'brief.txt').write_text(POLISH.format(ending=ending))
         with (directory / 'polish' / 'codex.jsonl').open('a') as log:
             process = subprocess.Popen(['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
                                         '-c', 'approval_policy="never"',
@@ -320,6 +344,10 @@ def polish(result, directory, env):
     if not body.strip() or missing:
         (directory / 'polish' / 'skipped.txt').write_text('Guard kept the original body; missing: ' +
                                                          ', '.join(missing) + '\n')
+        return result
+    closing = closing_guard(kind, packet['body'], body)
+    if closing:
+        (directory / 'polish' / 'skipped.txt').write_text('Guard kept the original body; ' + closing + '\n')
         return result
     result = copy.deepcopy(result)
     result['packet']['body'] = body
@@ -407,7 +435,7 @@ def execute(row, releases, directory, config, capacity, takeover=False):
                 if 'alias_of' in patch: patch['alias_of'] = None
                 patch['new_contact'] = None
         if row['kind'] in {'reply', 'firstcontact'}:
-            raw = polish(raw, directory, env_without_review_key())
+            raw = polish(raw, directory, env_without_review_key(), row['kind'])
         result = preserve(raw, row, releases, directory)
         envelope = control.sign_review({'schema_version': 1, **binding, 'executor': 'local-codex',
                                         'session_id': session, 'context': context, 'result': result}, control.review_key())

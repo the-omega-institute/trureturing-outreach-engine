@@ -41,6 +41,7 @@ class Tick:
         self.deadline=self.started+seconds;self.previous={};self.pending={}
         self.count=0;self.exhausted=False;self.resume=None;self.stages=[];self.current=None;self.timings={}
         self.reserves={};self.finished=set();self.stage_started={};self.floors=set();self.dedicated=set();self.unheld=set()
+        self.retire_deferred=set()
 
     def bind(self,ledger):
         self.ledger=ledger;ledger.tick=self
@@ -156,6 +157,8 @@ class Tick:
             count=len({key for keys in pending.values() for key in keys})
             print(f'tick-budget exhausted after {self.clock()-self.started:.3f}s; deferred {count} tasks',
                   file=sys.stderr,flush=True)
+        if self.retire_deferred:
+            print(f'tick-retire deferred={len(self.retire_deferred)}',file=sys.stderr,flush=True)
 
 
 def phase(ledger,name):

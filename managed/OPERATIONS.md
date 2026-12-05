@@ -33,6 +33,16 @@ downloads take the cold path; failed cache uploads leave delivery results
 intact. Cache files are never written or committed to the private data branch.
 
 The coordinator keeps its 540-second tick budget and 15-minute schedule.
+The retirement budget share also protects queued work in empty groups when a
+slot may create a Sandbox, including a due replacement; the check creates nothing.
+A slow (at least 20 seconds) or timed-out Agent retire on a failed, cleanup-listed
+or lifecycle-stalled Sandbox defers further retires on that Sandbox for the tick.
+Each attempted task retains its original handles and backs off for 15 minutes,
+30 minutes, 1 hour, 2 hours, 4 hours, then at most 6 hours; skipped tasks consume
+no attempt. `retire-deferred` logs give retry times and tick status includes
+`retire_deferred`. Result preservation and observed-retirement reconciliation
+continue through their existing paths; healthy-Sandbox retries keep their delay.
+
 Delivery keeps its existing reserve (90 seconds, capped at 15% of the tick) by
 default. Set `OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS`, for example `240`, to
 reserve a larger slice while automatic mail and the kind are enabled and retryable

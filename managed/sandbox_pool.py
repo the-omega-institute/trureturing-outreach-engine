@@ -671,9 +671,19 @@ class SandboxPool:
     def slot(self, row=None, *, cma=None, rows=None):
         rows=self.ledger.tasks.all() if rows is None else rows
         if self.memory:self.memory.observe(self.entries,cma,rows,self.observed)
+        allowed,entry,sleeping=self.slot_decision(row,rows)
+        if sleeping and cma is not None and self.observed[sleeping['sandbox_id']].get('status')=='paused':
+            self.transition(cma,sleeping,'revive')
+        return allowed,entry
+
+    def can_admit(self, row, rows):
+        """Read health's slot decision without observation, revival or creation."""
+        return self.slot_decision(row,rows)[0]
+
+    def slot_decision(self, row, rows):
         group = self.group(row)
         if self.group_limits and group not in self.group_limits:
-            return False, None
+            return False, None, None
         entries = [e for e in self.entries if e.get('group') == group] if self.group_limits else self.entries
         # Every healthy Sandbox admits up to its limit, however many Agents it
         # has already hosted.
@@ -682,7 +692,7 @@ class SandboxPool:
                     if entry['sandbox_id'] in self.available]
         candidates=[candidate for candidate in candidates if candidate[0]<self.admission_limit(candidate[2],rows)]
         if candidates:
-            return True,min(candidates,key=lambda candidate:candidate[:2])[2]
+            return True,min(candidates,key=lambda candidate:candidate[:2])[2],None
         # Only a pending first Workspace in this group serializes its creation.
         pending = [r for r in rows if self.creation_waiting(r)]
         waiting = any(self.group(r) == group for r in pending)
@@ -696,10 +706,8 @@ class SandboxPool:
             if (entry['sandbox_id'] in self.observed and
                     self.load(entry,rows)<self.admission_limit(entry,rows) and
                     entry.get('state') in {'paused','pausing','reviving'}):
-                if cma is not None and self.observed[entry['sandbox_id']].get('status')=='paused':
-                    self.transition(cma,entry,'revive')
-                return False,None  # Sleeping/in-flight capacity reserves its place in the pool.
-        return can_create, None
+                return False,None,entry  # Sleeping/in-flight capacity reserves its place in the pool.
+        return can_create, None, None
 
     def can_create_within_pool(self, entries, rows, pending):
         now=self.ledger.tasks.clock()

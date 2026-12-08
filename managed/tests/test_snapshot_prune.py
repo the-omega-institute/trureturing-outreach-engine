@@ -1,9 +1,12 @@
 """Ledger snapshots are pruned so the control release stays below 1000 assets."""
 import unittest
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from managed import control
 from managed.control import Ledger, Releases
+from managed.queue import canonical
 from test_tasks import Releases as MemoryReleases, request
 
 
@@ -14,7 +17,11 @@ class Fake(Releases):
     def run(self,*args,missing=False):
         if args[0]=='api' and '-X' in args:
             self.deleted.append(args[-1].rsplit('/',1)[1]);return b''
-        return '\n'.join('\t'.join(r[:2]) for r in self.rows).encode()
+        self.assert_paginated(args)
+        return '\n'.join('\t'.join(r) for r in self.rows).encode()
+    def assert_paginated(self,args):
+        assert args[:2]==('api','--paginate'),args
+        assert '.created_at' in args[-1],args
 
 
 class RetentionReleases(MemoryReleases):
@@ -51,6 +58,55 @@ class RetentionReleases(MemoryReleases):
 
 
 class PruneTests(unittest.TestCase):
+    def test_grace_keeps_recent_in_run_snapshot_and_prunes_expired_or_unknown_dates(self):
+        rows=[('1','state-current.sqlite3',''),
+              ('2','state-in-run.sqlite3','2026-12-08T00:59:15Z'),
+              ('3','state-boundary.sqlite3','2026-12-08T00:40:00Z'),
+              ('4','state-expired.sqlite3','2026-12-08T00:39:59Z'),
+              ('5','state-missing.sqlite3'),
+              ('6','state-invalid.sqlite3','invalid'),
+              ('7','state-future.sqlite3','2026-12-08T01:00:01Z'),
+              ('8','state-empty.sqlite3','')]
+        f=Fake(rows);f.clock=lambda:datetime(2026,12,8,1,tzinfo=timezone.utc).timestamp()
+        pointer={'schema_version':1,'snapshot':{'name':'state-current.sqlite3'}}
+        with patch.object(f,'release',return_value={'id':1,'body':canonical(pointer)}):
+            self.assertEqual(f.prune_snapshots(3),5)
+            self.assertEqual(f.deleted,['4','5','6','7','8'])
+            # The exact same asset ages out on the next maintenance pass.
+            f.deleted=[];f.clock=lambda:datetime(2026,12,8,1,20,2,tzinfo=timezone.utc).timestamp()
+            self.assertEqual(f.prune_snapshots(3),7)
+            self.assertNotIn('1',f.deleted)
+
+    def test_grace_cap_selects_newest_extras_without_charging_committed_or_explicit_protection(self):
+        rows=[(str(i),f'state-{i:02}.sqlite3',f'2026-12-08T00:59:{i:02}Z') for i in range(12)]
+        f=Fake(rows);f.clock=lambda:datetime(2026,12,8,1,tzinfo=timezone.utc).timestamp()
+        pointer={'schema_version':1,'snapshot':{'name':'state-11.sqlite3'},
+                 'run_history':[{'name':'state-10.sqlite3'},{'name':'state-09.sqlite3'}]}
+        with patch.object(f,'release',return_value={'id':1,'body':canonical(pointer)}):
+            self.assertEqual(f.prune_snapshots(3,{'state-08.sqlite3'}),2)
+        self.assertEqual(f.deleted,['0','1'])
+        self.assertEqual(len(rows)-len(f.deleted),4+control.SNAPSHOT_READ_GRACE_MAX_EXTRA)
+
+    def test_capacity_discards_grace_before_logs_and_preserves_committed_chain(self):
+        remote=RetentionReleases();remote.clock=lambda:datetime(2026,11,23,tzinfo=timezone.utc).timestamp()
+        for name in ('current','previous','oldest','in-run'):
+            remote.assets[f'state-{name}.sqlite3']=b'synthetic'
+        remote.body={'schema_version':1,'snapshot':{'name':'state-current.sqlite3'},
+                     'run_history':[{'name':'state-previous.sqlite3'},{'name':'state-oldest.sqlite3'}]}
+        self.assertEqual(remote.prune_snapshots(3),0)
+        upload=remote.upload
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'state-incoming.sqlite3';path.write_bytes(b'incoming')
+            with patch.object(remote,'upload',side_effect=[RuntimeError('file_count limited'),None]) as attempt, \
+                    patch.object(remote,'prune_logs',side_effect=AssertionError('Grace must go first')), \
+                    patch.object(remote,'prune_ingested',side_effect=AssertionError('Inputs must survive')):
+                remote.upload_retained(path)
+            self.assertEqual(attempt.call_count,2)
+            self.assertEqual(remote.deleted,['state-in-run.sqlite3'])
+            upload(path)
+        self.assertEqual(set(remote.assets),{'state-current.sqlite3','state-previous.sqlite3',
+                                             'state-oldest.sqlite3','state-incoming.sqlite3'})
+
     def test_no_valid_pointer_never_prunes_even_with_more_than_three_snapshots(self):
         rows=[(str(i),f'state-{i}.sqlite3','same-time') for i in range(10)]
         for body in (None, '{}', '{"schema_version":1,"snapshot":null}', 'invalid-json', '[]'):
@@ -83,7 +139,7 @@ class PruneTests(unittest.TestCase):
                     self.limited=False
                     raise RuntimeError('file_count limited')
                 super().upload(path)
-            def prune_snapshots(self,keep,protect):
+            def prune_snapshots(self,keep,protect,**kwargs):
                 self.pruned=getattr(self,'pruned',[])+[(keep,protect)]
             def prune_logs(self,*args,**kwargs):pass
             def evict_oldest_log(self,*args):return 0
@@ -215,6 +271,104 @@ class PruneTests(unittest.TestCase):
                     self.assertEqual(set(remote.assets),snapshots)
                     self.assertEqual(len(snapshots),1)
                 finally:ledger.tasks.close()
+
+
+class RestoreTests(unittest.TestCase):
+    def fixture(self):
+        remote=MemoryReleases()
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=Ledger(remote,folder)
+            try:
+                ledger.run_id='previous-run';row=ledger.tasks.add(request());ledger.save(force=True)
+                older=remote.release()
+                ledger.run_id='new-run'
+                ledger.tasks.update(row['id'],row['revision'],'held',{'reason':'new snapshot'})
+                ledger.save(force=True)
+            finally:ledger.tasks.close()
+        return remote,older
+
+    def test_missing_asset_refreshes_pointer_and_verifies_second_snapshot(self):
+        for error in ('no assets match the file pattern', 'Not Found (HTTP 404)'):
+            with self.subTest(error=error):
+                remote,older=self.fixture();newer=remote.release();download=remote.download;names=[]
+                old=control.json.loads(older['body'])['snapshot']['name']
+                def disappearing(name,folder):
+                    names.append(name)
+                    if name==old:
+                        (Path(folder)/name).write_bytes(b'partial download')
+                        raise RuntimeError('GitHub release operation failed: '+error)
+                    return download(name,folder)
+                with tempfile.TemporaryDirectory() as folder, \
+                        patch.object(remote,'release',side_effect=[older,newer]) as pointer, \
+                        patch.object(remote,'download',side_effect=disappearing):
+                    check=Ledger(remote,folder)
+                    try:
+                        self.assertEqual(names,[old,check.current])
+                        self.assertEqual(pointer.call_count,2)
+                        self.assertFalse((Path(folder)/old).exists())
+                        self.assertEqual(check.generation,remote.body['generation'])
+                        self.assertEqual(check.published_run,'new-run')
+                        self.assertEqual(check.run_history,remote.body['run_history'])
+                        self.assertEqual(check.tasks.get('job-1')['data']['reason'],'new snapshot')
+                    finally:check.tasks.close()
+
+    def test_missing_asset_stops_at_three_attempts_even_if_pointer_keeps_advancing(self):
+        remote,older=self.fixture();pointers=[]
+        for i in range(control.SNAPSHOT_READ_ATTEMPTS+1):
+            pointer=control.json.loads(older['body'])
+            pointer['snapshot']['name']=f'state-missing-{i}.sqlite3'
+            pointer['generation']=i+1
+            pointers.append({'body':canonical(pointer)})
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(remote,'release',side_effect=pointers) as pointer, \
+                patch.object(remote,'download',side_effect=RuntimeError('no assets match the file pattern')) as download:
+            with self.assertRaisesRegex(RuntimeError,'no assets match'):Ledger(remote,folder)
+            self.assertEqual(pointer.call_count,control.SNAPSHOT_READ_ATTEMPTS)
+            self.assertEqual(download.call_count,control.SNAPSHOT_READ_ATTEMPTS)
+            self.assertEqual([call.args[0] for call in download.call_args_list],
+                             [f'state-missing-{i}.sqlite3' for i in range(control.SNAPSHOT_READ_ATTEMPTS)])
+            self.assertFalse((Path(folder)/'state.sqlite3').exists())
+
+    def test_same_pointer_retry_cleans_partial_download(self):
+        remote,_=self.fixture();download=remote.download;attempts=[]
+        def interrupted(name,folder):
+            path=Path(folder)/name
+            self.assertFalse(path.exists())
+            attempts.append(name)
+            if len(attempts)==1:
+                path.write_bytes(b'partial')
+                raise RuntimeError('HTTP 404')
+            return download(name,folder)
+        with tempfile.TemporaryDirectory() as folder, patch.object(remote,'download',side_effect=interrupted):
+            check=Ledger(remote,folder)
+            try:self.assertEqual(attempts,[check.current,check.current])
+            finally:check.tasks.close()
+
+    def test_other_download_errors_and_hash_mismatches_never_refresh_pointer(self):
+        for failure in ('HTTP 403','HTTP 500','network timeout','checksum'):
+            with self.subTest(failure=failure):
+                remote,_=self.fixture()
+                if failure=='checksum':
+                    remote.assets[remote.body['snapshot']['name']]=b'wrong bytes'
+                    download=remote.download
+                else:
+                    def download(*args):raise RuntimeError(failure)
+                with tempfile.TemporaryDirectory() as folder, \
+                        patch.object(remote,'release',wraps=remote.release) as pointer, \
+                        patch.object(remote,'download',side_effect=download) as attempt:
+                    with self.assertRaisesRegex(Exception,'Control snapshot mismatch' if failure=='checksum' else failure):
+                        Ledger(remote,folder)
+                    self.assertEqual(pointer.call_count,1)
+                    self.assertEqual(attempt.call_count,1)
+
+    def test_refreshed_pointer_cannot_silently_restore_an_empty_database(self):
+        remote,older=self.fixture()
+        for refreshed in (None,{'body':canonical({'schema_version':1,'snapshot':None})}):
+            with self.subTest(refreshed=refreshed), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(remote,'release',side_effect=[older,refreshed]), \
+                    patch.object(remote,'download',side_effect=RuntimeError('HTTP 404')):
+                with self.assertRaisesRegex(Exception,'disappeared during restore'):Ledger(remote,folder)
+                self.assertFalse((Path(folder)/'state.sqlite3').exists())
 
 
 if __name__=='__main__':unittest.main()

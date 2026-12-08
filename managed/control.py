@@ -191,7 +191,7 @@ def refresh_oracle_capacity(ledger,fetcher=None,now=None):
 
 
 class Releases:
-    def __init__(self,repo=REPO,tag=TAG):self.repo=repo;self.tag=tag
+    def __init__(self,repo=REPO,tag=TAG,clock=time.time):self.repo=repo;self.tag=tag;self.clock=clock
     # Read-only release calls are retried on transient GitHub 5xx errors: one
     # asset download HTTP 500 aborted a whole tick on 2026-11-07. Writes are
     # never retried here, so an upload can never be duplicated.
@@ -308,24 +308,26 @@ class Releases:
         try:self.upload(path)
         except RuntimeError as exc:
             if 'file_count limited' not in str(exc):raise
-            # Stop once a cleanup frees space; an optional later cleanup must
-            # not prevent a now-possible checkpoint or diagnostics upload.
+            # At capacity, give up read grace first (never the live pointer,
+            # committed run history or explicit protection), then excess tick
+            # and run logs, the oldest diagnostic, and finally covered inputs.
+            # Stop after the first cleanup that frees space.
             incoming=path.name if path.name.startswith('run-log-') else log_name()
-            for cleanup in (lambda:self.prune_logs(TICK_LOGS_KEPT,tick=True,
+            for cleanup in (lambda:self.prune_snapshots(SNAPSHOTS_KEPT,{path.name,*protect},read_grace=False),
+                            lambda:self.prune_logs(TICK_LOGS_KEPT,tick=True,
                                                   incoming=path.name if path.name.startswith('tick-log-') else None),
                             lambda:self.prune_logs(RUN_LOGS_KEPT,tick=False,incoming=incoming),
-                            lambda:self.prune_snapshots(SNAPSHOTS_KEPT,{path.name,*protect}),
                             lambda:self.evict_oldest_log({path.name,*protect}),
                             self.prune_ingested):
                 if cleanup():break
             self.upload(path)
     def snapshot_rows(self,rel):
         raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
-                     '--jq','.[]|select(.name|startswith("state-"))|[.id,.name]|@tsv')
+                     '--jq','.[]|select(.name|startswith("state-"))|[.id,.name,.created_at]|@tsv')
         return [line.split('\t') for line in raw.decode().splitlines() if line.strip()]
 
-    def prune_snapshots(self,keep,protect=()):
-        """Delete superseded snapshots while preserving the committed chain."""
+    def prune_snapshots(self,keep,protect=(),*,read_grace=True):
+        """Preserve the committed chain plus a bounded window for slow readers."""
         rel=self.release()
         if rel is None:return 0
         try:pointer=json.loads(rel.get('body') or '{}')
@@ -338,10 +340,11 @@ class Releases:
         protected=set(protect)
         protected.add(current)
         protected.update(item['name'] for item in pointer.get('run_history',[])[:max(keep-1,0)])
+        if read_grace:protected.update(snapshot_read_grace(rows,protected,getattr(self,'clock',time.time)()))
         victims=[r for r in rows if r[1] not in protected]
         deleted=0
-        for asset_id,_ in units(self,'snapshot-prune',victims,key=lambda r:r[0]):
-            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset_id}');deleted+=1
+        for row in units(self,'snapshot-prune',victims,key=lambda r:r[0]):
+            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{row[0]}');deleted+=1
         return deleted
     def snapshot_receipts(self,snapshot):
         """Read receipts from verified immutable bytes, without migrating them."""
@@ -452,9 +455,30 @@ class Releases:
 
 
 SNAPSHOTS_KEPT=3
+SNAPSHOT_READ_GRACE_SECONDS=1200
+SNAPSHOT_READ_GRACE_MAX_EXTRA=6
+SNAPSHOT_READ_ATTEMPTS=3
 INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
+
+
+def snapshot_read_grace(rows,protected,now):
+    """Newest extras only; missing/invalid provider timestamps earn no grace.
+
+    This legacy policy mirrors outreach_core::snapshot_retention::read_grace.
+    It never promotes in-run uploads into committed rollback history.
+    """
+    recent=[]
+    for row in rows:
+        if row[1] in protected or len(row)<3:continue
+        try:
+            created=datetime.fromisoformat(row[2].replace('Z','+00:00'))
+            if created.tzinfo is None:continue
+            at=created.timestamp()
+        except (AttributeError,TypeError,ValueError,OverflowError):continue
+        if 0<=now-at<=SNAPSHOT_READ_GRACE_SECONDS:recent.append((at,row[1]))
+    return {name for _,name in sorted(recent,reverse=True)[:SNAPSHOT_READ_GRACE_MAX_EXTRA]}
 
 
 def ingest_rejections(tasks):
@@ -480,11 +504,22 @@ class Ledger:
         self.connector_errors=[];self.snapshot=None
         rel=releases.release();self.generation=0;self.current=None
         if rel:
-            pointer=json.loads(rel.get('body') or '{}')
-            require(pointer.get('schema_version')==1,'Unknown control ledger')
-            snap=pointer.get('snapshot')
-            if snap:
-                path=releases.download(snap['name'],self.folder)
+            for attempt in range(SNAPSHOT_READ_ATTEMPTS):
+                pointer=json.loads(rel.get('body') or '{}')
+                require(pointer.get('schema_version')==1,'Unknown control ledger')
+                snap=pointer.get('snapshot')
+                require(snap or attempt==0,'Control snapshot disappeared during restore')
+                if not snap:break
+                try:path=releases.download(snap['name'],self.folder)
+                except RuntimeError as exc:
+                    # Only a pruned/missing asset may follow a refreshed live
+                    # pointer. Other failures and digest mismatches fail closed.
+                    if attempt+1>=SNAPSHOT_READ_ATTEMPTS or not re.search(
+                            r'no assets match the file pattern|\bHTTP 404\b',str(exc),re.I):raise
+                    (self.folder/snap['name']).unlink(missing_ok=True)
+                    rel=releases.release()
+                    require(rel is not None,'Control ledger disappeared during restore')
+                    continue
                 with path.open('rb') as stream:
                     require(hashlib.file_digest(stream,'sha256').hexdigest()==snap['sha256'],'Control snapshot mismatch')
                 path.rename(self.folder/'state.sqlite3')
@@ -492,6 +527,7 @@ class Ledger:
                 self.snapshot={**snap,'generation':self.generation,'run_id':pointer.get('run_id')}
                 self.published_run=pointer.get('run_id')
                 self.run_history=pointer.get('run_history',[])[:SNAPSHOTS_KEPT-1]
+                break
         if recording.enabled():recording.pointer('start', json.loads(rel.get('body') or '{}') if rel else None)
         if recording.enabled():
             self._recording_baseline=recording.snapshot_index(self.folder/'state.sqlite3')

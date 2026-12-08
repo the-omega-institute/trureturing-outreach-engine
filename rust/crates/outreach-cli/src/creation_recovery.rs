@@ -60,29 +60,118 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == "outreach.deposition-page.v1" {
-        let response = outreach_core::deposition_inventory::page(
+        let mut response = outreach_core::deposition_inventory::page(
             &request["rows"],
             &request["seen"],
             &request["identity_matches"],
         )?;
+        response["diagnostics"] = outreach_core::creation_diagnostics::merge(
+            &request["diagnostics"],
+            &outreach_core::creation_diagnostics::inventory(
+                &request["rows"],
+                &request["identity_matches"],
+                request["note_id"].as_str().ok_or("Missing note identity")?,
+                request["revision"].as_str().ok_or("Missing revision")?,
+            ),
+        );
         println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.creation-diagnostics.v1" {
+        let mut addition = request["addition"].clone();
+        if let Some(record) = request.get("response") {
+            addition = outreach_core::object([(
+                "responses",
+                Value::Array(vec![outreach_core::creation_diagnostics::response(
+                    request["source"]
+                        .as_str()
+                        .ok_or("Missing response source")?,
+                    record,
+                )]),
+            )]);
+        }
+        let response = outreach_core::creation_diagnostics::merge(&request["discovery"], &addition);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.receipt-state.v1" {
+        // A versioned envelope lets adapters reject stale scheduling-only
+        // binaries before writing their output as a durable receipt.
+        let body = String::from_utf8(outreach_core::creation_diagnostics::receipt_bytes(
+            &request["state"],
+        )?)?;
+        println!(
+            "{}",
+            dumps(
+                &object([
+                    ("schema", "outreach.receipt-state.v1".into()),
+                    ("body", body.into()),
+                ]),
+                SerializeOptions::default()
+            )?
+        );
+        return Ok(());
+    }
+    if request["schema"] == "outreach.newversion-inventory.v1" {
+        let ids = outreach_core::creation_recovery::inventory_drafts(
+            &request["parent"],
+            &request["rows"],
+            &request["original_record_id"],
+            &request["versions"],
+            request["revision"].as_str().ok_or("Missing revision")?,
+            request["note_id"].as_str().ok_or("Missing note identity")?,
+        );
+        println!(
+            "{}",
+            dumps(
+                &Value::Array(ids.into_iter().map(Value::from).collect()),
+                SerializeOptions::default()
+            )?
+        );
         return Ok(());
     }
     if raw.len() > 128 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
     if request["schema"] == "outreach.newversion-draft.v1" {
-        use outreach_core::creation_recovery::{NewversionDraft, newversion_draft};
-        let decision = newversion_draft(
-            &request["prior"],
-            request.get("draft"),
-            &request["versions"],
-            request["revision"].as_str().ok_or("Missing revision")?,
-            request["note_id"].as_str().ok_or("Missing note identity")?,
-        );
+        use outreach_core::creation_recovery::{
+            NewversionDraft, newversion_candidate, newversion_draft, newversion_response,
+        };
+        let revision = request["revision"].as_str().ok_or("Missing revision")?;
+        let note_id = request["note_id"].as_str().ok_or("Missing note identity")?;
+        let decision = if let Some(candidate) = request.get("candidate") {
+            newversion_candidate(
+                &request["prior"],
+                candidate,
+                &request["original_record_id"],
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        } else if let Some(original_id) = request.get("original_record_id") {
+            newversion_response(
+                &request["prior"],
+                request.get("parent"),
+                original_id,
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        } else {
+            newversion_draft(
+                &request["prior"],
+                request.get("draft"),
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        };
         let (action, path, record_id) = match decision {
             NewversionDraft::Read { path, record_id } => {
                 ("read", Value::from(path), Value::from(record_id))
+            }
+            NewversionDraft::ReadParent { path, record_id } => {
+                ("read_parent", Value::from(path), Value::from(record_id))
             }
             NewversionDraft::Adopt => ("adopt", Value::Null, Value::Null),
             NewversionDraft::NoDraft => ("newversion_no_draft", Value::Null, Value::Null),
@@ -176,8 +265,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 fn main() {
-    if run().is_err() {
-        eprintln!("Creation-recovery scheduling input invalid; no admission established");
+    if let Err(error) = run() {
+        // Only this fixed, content-free error is safe to surface from private
+        // receipt input. Keep other parse/policy failures generic.
+        let oversized = outreach_core::creation_diagnostics::RECEIPT_REQUIRED_FIELDS_TOO_LARGE;
+        if error.to_string() == oversized {
+            eprintln!("{oversized}");
+        } else {
+            eprintln!("Creation-recovery scheduling input invalid; no admission established");
+        }
         std::process::exit(1);
     }
 }

@@ -203,6 +203,106 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(state['versions']), 2)
         self.assertEqual(state['versions']['1']['concept_doi'], state['versions']['2']['concept_doi'])
 
+    def test_rdm_newversion_returns_draft_with_self_link_and_cleared_version(self):
+        state = self.deliver(2)
+        package, folder = self.package(7)
+        original = self.zenodo.request
+
+        def rdm(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'POST' and path.endswith('/actions/newversion'):
+                # Current Zenodo-RDM returns the new draft; the parent's
+                # latest_draft still points at the parent itself.
+                self.zenodo.records[1]['links']['latest_draft'] = self.zenodo.base + '/deposit/depositions/1'
+                draft = self.zenodo.records[2]
+                draft['metadata'].pop('version')
+                return copy.deepcopy(draft)
+            return result
+
+        with patch.object(self.zenodo, 'request', side_effect=rdm):
+            state = w.publish(package, folder, state, self.save, self.zenodo)
+        entry = state['versions']['7']
+        self.assertEqual((entry['record_id'], entry['phase']), (2, 'published'))
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 1)
+        self.assertNotIn('discovery', entry)
+
+    def test_distinct_newversion_post_needs_a_matching_published_parent(self):
+        state = self.deliver(2)
+        note = metadata(7)
+        response = copy.deepcopy(self.zenodo.record(2, w.zenodo_metadata(metadata(2))))
+        response.update(conceptrecid='999', state='unsubmitted')
+        # A response cannot establish its own concept anchor even if it has
+        # the right note keyword, and cannot cause another POST on rejection.
+        original = self.zenodo.request
+
+        def unrelated(method, path, data=None):
+            if method == 'POST':
+                self.zenodo.calls.append((method, path))
+                return copy.deepcopy(response)
+            return original(method, path, data)
+
+        entry = {'phase': 'creating', 'creation_retry_attempted_at': '2026-12-08T12:00:00Z'}
+        state['versions']['7'] = entry
+        self.zenodo.calls.clear()
+        with patch.object(self.zenodo, 'request', side_effect=unrelated), self.assertRaises(RuntimeError):
+            w.create_deposition(w.zenodo_metadata(note), state, entry, state['versions']['2'],
+                                self.save, self.zenodo, note)
+        self.assertEqual(entry['discovery']['reason'], 'newversion_draft_rejected')
+        self.assertNotIn('record_id', entry)
+        self.assertEqual(self.zenodo.calls, [('POST', '/deposit/depositions/1/actions/newversion'),
+                                            ('GET', '/deposit/depositions/1')])
+
+    def test_no_draft_response_evidence_survives_failure_and_later_discovery(self):
+        state = self.deliver(2)
+        package, folder = self.package(7)
+        note = package['metadata']
+        parent = copy.deepcopy(self.zenodo.records[1])
+        parent['links'] = {'latest_draft': self.zenodo.base + '/deposit/depositions/1',
+                           'bucket': 'https://example.invalid/files?access_token=SYNTHETIC_SECRET'}
+        parent['metadata']['description'] = 'SYNTHETIC_SECRET'
+        original = self.zenodo.request
+
+        def no_draft(method, path, data=None):
+            if method == 'POST' or path == '/deposit/depositions/1':
+                self.zenodo.calls.append((method, path))
+                return copy.deepcopy(parent)
+            return original(method, path, data)
+
+        with patch.object(self.zenodo, 'request', side_effect=no_draft), self.assertRaises(RuntimeError):
+            w.publish(package, folder, state, self.save, self.zenodo)
+        state = self.saved
+        entry = state['versions']['7']
+        self.assertEqual(entry['discovery']['reason'], 'newversion_no_draft')
+        self.assertEqual({r['source'] for r in entry['discovery']['responses']}, {'newversion_post', 'prior_get'})
+        # Query returns the prior revision and a large unrelated account. The
+        # inherited identity row must remain visible in the bounded evidence.
+        with self.assertRaises(RuntimeError):
+            w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+        evidence = self.saved['versions']['7']['discovery']
+        self.assertEqual(evidence['skipped_candidates'][0]['id'], '1')
+        self.assertEqual(evidence['skipped_candidates'][0]['identity_mismatch'], 'version')
+        self.assertIn('newversion_post', {r['source'] for r in evidence['responses']})
+        self.assertNotIn('SYNTHETIC_SECRET', json.dumps(evidence))
+        self.assertNotIn('https:', json.dumps(evidence))
+
+    def test_failed_parent_read_records_read_error_and_best_effort_post_evidence(self):
+        state = self.deliver(2)
+        package, folder = self.package(7)
+        response = copy.deepcopy(self.zenodo.record(2, w.zenodo_metadata(metadata(2))))
+        response['conceptrecid'] = '1'
+
+        def unavailable(method, path, data=None):
+            if method == 'POST':
+                return copy.deepcopy(response)
+            raise TimeoutError('synthetic unavailable read')
+
+        with patch.object(self.zenodo, 'request', side_effect=unavailable), self.assertRaisesRegex(RuntimeError, 'needs_attention'):
+            w.publish(package, folder, state, self.save, self.zenodo)
+        entry = self.saved['versions']['7']
+        self.assertNotIn('record_id', entry)
+        self.assertEqual(entry['discovery']['reason'], 'read_error')
+        self.assertEqual(entry['discovery']['responses'][0]['id'], '2')
+
     def test_changed_bytes_cannot_reuse_a_revision(self):
         package, folder = self.package()
         state = w.publish(package, folder, None, self.save, self.zenodo)
@@ -471,20 +571,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('record_id', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
-    def newversion_500_without_draft(self):
+    def newversion_500_without_draft(self, *, timeout=False):
         self.deliver()
         package, folder = self.package(2, title='A revised example theorem')
         original = self.zenodo.request
         def failed_newversion(method, path, data=None):
             if method == 'POST' and path.endswith('/actions/newversion'):
                 self.zenodo.calls.append((method, path))
+                if timeout:
+                    raise TimeoutError('Synthetic lost new-version request')
                 raise w.ZenodoHTTPError(method, 500)
             return original(method, path, data)
         with (patch.object(self.zenodo, 'request', side_effect=failed_newversion),
               patch.object(w, 'now', return_value='2026-01-01T00:00:00+00:00'),
-              self.assertRaises(w.ZenodoHTTPError) as raised):
+              self.assertRaises(TimeoutError if timeout else w.ZenodoHTTPError) as raised):
             w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo)
-        self.assertEqual(raised.exception.code, 500)
+        if not timeout:
+            self.assertEqual(raised.exception.code, 500)
         self.assertEqual(set(self.zenodo.records), {1})
         self.assertTrue(self.zenodo.records[1]['submitted'])
         self.assertNotIn('record_id', self.saved['versions']['2'])
@@ -493,13 +596,13 @@ class WorkflowTests(unittest.TestCase):
     @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
     def test_newversion_no_draft_retries_once_after_two_spaced_complete_observations(self):
         case_root = self.root
-        for absent in (True, False):
-            with self.subTest(absent=absent):
-                self.root = case_root / str(absent)
+        for absent, timeout in ((True, False), (False, False), (False, True)):
+            with self.subTest(absent=absent, timeout=timeout):
+                self.root = case_root / f'{absent}-{timeout}'
                 self.root.mkdir()
                 self.zenodo = FakeZenodo()
                 self.saved = None
-                package, folder, state = self.newversion_500_without_draft()
+                package, folder, state = self.newversion_500_without_draft(timeout=timeout)
                 prior_before = copy.deepcopy(self.zenodo.records[1])
                 if absent:
                     self.zenodo.records[1]['links'].pop('latest_draft')
@@ -626,7 +729,96 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(self.zenodo.records), {1})
 
     @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
-    def test_orphan_draft_with_inherited_metadata_in_full_inventory_blocks_newversion_retry(self):
+    def test_newversion_retry_post_crash_preserves_marker_and_never_posts_again(self):
+        package, folder, state = self.newversion_500_without_draft()
+        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        original = self.zenodo.request
+        class Crash(BaseException):
+            pass
+        def crash_on_post(method, path, data=None):
+            if method == 'POST' and path.endswith('/actions/newversion'):
+                self.assertIn('creation_retry_attempted_at', self.saved['versions']['2'])
+                self.zenodo.calls.append((method, path))
+                raise Crash()
+            return original(method, path, data)
+        with patch.object(self.zenodo, 'request', side_effect=crash_on_post), self.assertRaises(Crash):
+            w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+        marker = self.saved['versions']['2']['creation_retry_attempted_at']
+        with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
+            w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo, discover=True)
+        self.assertEqual(self.saved['versions']['2']['discovery']['reason'], 'retry_consumed')
+        self.assertEqual(self.saved['versions']['2']['creation_retry_attempted_at'], marker)
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 2)
+
+    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
+    def test_newversion_marker_must_save_before_retry_post(self):
+        package, folder, state = self.newversion_500_without_draft()
+        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        def failed_save(value):
+            if value['versions']['2'].get('creation_retry_attempted_at'):
+                raise RuntimeError('Synthetic receipt failure')
+            self.save(value)
+        with self.assertRaisesRegex(RuntimeError, 'receipt failure'):
+            w.publish(package, folder, state, failed_save, self.zenodo, discover=True)
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 1)
+
+    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
+    def test_newversion_retry_crash_before_identity_save_adopts_the_created_draft(self):
+        package, folder, state = self.newversion_500_without_draft()
+        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        class Crash(BaseException):
+            pass
+        def crash_after_create(value):
+            if value['versions']['2'].get('record_id'):
+                raise Crash()
+            self.save(value)
+        with self.assertRaises(Crash):
+            w.publish(package, folder, state, crash_after_create, self.zenodo, discover=True)
+        self.assertIn('creation_retry_attempted_at', self.saved['versions']['2'])
+        self.assertNotIn('record_id', self.saved['versions']['2'])
+        self.assertFalse(self.zenodo.records[2]['submitted'])
+        result = w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo, discover=True)
+        self.assertEqual(result['versions']['2']['phase'], 'published')
+        self.assertEqual(result['versions']['2']['record_id'], 2)
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 2)
+
+    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
+    def test_newversion_retry_adoption_uses_rust_rejection_before_metadata_or_publish(self):
+        package, folder, state = self.newversion_500_without_draft()
+        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        original = self.zenodo.request
+        def cross_concept_retry(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'POST' and path.endswith('/actions/newversion'):
+                self.zenodo.records[2]['conceptrecid'] = '999'
+            return result
+        self.zenodo.calls.clear()
+        with patch.object(self.zenodo, 'request', side_effect=cross_concept_retry), self.assertRaises(RuntimeError):
+            w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+        entry = self.saved['versions']['2']
+        self.assertEqual(entry['discovery']['reason'], 'newversion_draft_rejected')
+        self.assertIn('creation_retry_attempted_at', entry)
+        self.assertNotIn('record_id', entry)
+        self.assertFalse(self.zenodo.records[2]['submitted'])
+        self.assertEqual(self.zenodo.records[2]['metadata']['version'], '1')
+        self.assertEqual([call for call in self.zenodo.calls if call[0] != 'GET'],
+                         [('POST', '/deposit/depositions/1/actions/newversion')])
+
+    def test_historical_retry_marker_remains_consumed_during_empty_discovery(self):
+        package, folder, state = self.newversion_500_without_draft()
+        marker = '2026-01-01T02:00:00Z'
+        state['versions']['2']['creation_retry_attempted_at'] = marker
+        self.zenodo.calls.clear()
+        for stamp in ('2026-02-01T03:00:00Z', '2026-03-01T03:00:00Z'):
+            with patch.object(w, 'now', return_value=stamp), self.assertRaisesRegex(RuntimeError, 'needs_attention'):
+                w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+            state = copy.deepcopy(self.saved)
+            self.assertEqual(state['versions']['2']['discovery']['reason'], 'retry_consumed')
+            self.assertEqual(state['versions']['2']['creation_retry_attempted_at'], marker)
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
+    def test_inherited_inventory_draft_is_adopted_only_with_verified_parent_and_concept(self):
         case_root = self.root
         for concept, listing in (('1', 'draft'), ('999', 'published'), ('1', 'changed')):
             with self.subTest(concept=concept, listing=listing):
@@ -662,6 +854,13 @@ class WorkflowTests(unittest.TestCase):
                             return [row] if page <= 2 else []
                     return original(method, path, data)
                 self.zenodo.calls.clear()
+                if listing == 'draft':
+                    with patch.object(self.zenodo, 'request', side_effect=hide_from_narrowed_drafts):
+                        result = w.publish(package, folder, state, self.save, self.zenodo, discover=True)
+                    self.assertEqual(result['versions']['2']['record_id'], 2)
+                    self.assertFalse(any(method == 'POST' and path.endswith('/newversion')
+                                         for method, path in self.zenodo.calls))
+                    continue
                 with (patch.object(self.zenodo, 'request', side_effect=hide_from_narrowed_drafts),
                       self.assertRaisesRegex(RuntimeError, 'needs_attention')):
                     w.publish(package, folder, state, self.save, self.zenodo, discover=True)
@@ -757,81 +956,66 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(w.pending_creation_discovery(entry))
                 self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
-    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
-    def test_newversion_retry_post_crash_preserves_marker_and_never_posts_again(self):
+    def test_discovery_read_crash_preserves_historical_marker_and_never_posts(self):
         package, folder, state = self.newversion_500_without_draft()
-        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        marker = '2026-01-01T01:00:00Z'
+        state['versions']['2']['creation_retry_attempted_at'] = marker
         original = self.zenodo.request
         class Crash(BaseException):
             pass
-        def crash_on_post(method, path, data=None):
-            if method == 'POST' and path.endswith('/actions/newversion'):
-                self.assertIn('creation_retry_attempted_at', self.saved['versions']['2'])
-                self.zenodo.calls.append((method, path))
+        def crash_on_read(method, path, data=None):
+            if method == 'GET' and '?' in path:
                 raise Crash()
             return original(method, path, data)
-        with patch.object(self.zenodo, 'request', side_effect=crash_on_post), self.assertRaises(Crash):
+        self.zenodo.calls.clear()
+        with patch.object(self.zenodo, 'request', side_effect=crash_on_read), self.assertRaises(Crash):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
-        marker = self.saved['versions']['2']['creation_retry_attempted_at']
+        self.assertEqual(self.saved['versions']['2']['creation_retry_attempted_at'], marker)
         with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
             w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo, discover=True)
         self.assertEqual(self.saved['versions']['2']['discovery']['reason'], 'retry_consumed')
-        self.assertEqual(self.saved['versions']['2']['creation_retry_attempted_at'], marker)
-        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 2)
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
-    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
-    def test_newversion_marker_must_save_before_retry_post(self):
+    def test_newversion_discovery_receipt_failure_never_posts(self):
         package, folder, state = self.newversion_500_without_draft()
-        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
         def failed_save(value):
-            if value['versions']['2'].get('creation_retry_attempted_at'):
-                raise RuntimeError('Synthetic receipt failure')
-            self.save(value)
+            raise RuntimeError('Synthetic receipt failure')
+        self.zenodo.calls.clear()
         with self.assertRaisesRegex(RuntimeError, 'receipt failure'):
             w.publish(package, folder, state, failed_save, self.zenodo, discover=True)
-        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 1)
+        self.assertEqual(self.zenodo.calls, [])
 
-    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
-    def test_newversion_retry_crash_before_identity_save_adopts_the_created_draft(self):
+    def test_newversion_crash_before_adoption_save_recovers_without_creation(self):
         package, folder, state = self.newversion_500_without_draft()
-        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
+        draft = self.zenodo.record(2, self.zenodo.records[1]['metadata'])
+        draft['conceptrecid'] = '1'
         class Crash(BaseException):
             pass
-        def crash_after_create(value):
+        def crash_after_adoption(value):
             if value['versions']['2'].get('record_id'):
                 raise Crash()
             self.save(value)
-        with self.assertRaises(Crash):
-            w.publish(package, folder, state, crash_after_create, self.zenodo, discover=True)
-        self.assertIn('creation_retry_attempted_at', self.saved['versions']['2'])
-        self.assertNotIn('record_id', self.saved['versions']['2'])
-        self.assertFalse(self.zenodo.records[2]['submitted'])
-        result = w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo, discover=True)
-        self.assertEqual(result['versions']['2']['phase'], 'published')
-        self.assertEqual(result['versions']['2']['record_id'], 2)
-        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 2)
-
-    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
-    def test_newversion_retry_adoption_uses_rust_rejection_before_metadata_or_publish(self):
-        package, folder, state = self.newversion_500_without_draft()
-        state['versions']['2']['discovery_empty_at'] = '2026-01-01T01:00:00+00:00'
-        original = self.zenodo.request
-        def cross_concept_retry(method, path, data=None):
-            result = original(method, path, data)
-            if method == 'POST' and path.endswith('/actions/newversion'):
-                self.zenodo.records[2]['conceptrecid'] = '999'
-            return result
         self.zenodo.calls.clear()
-        with patch.object(self.zenodo, 'request', side_effect=cross_concept_retry), self.assertRaises(RuntimeError):
+        with self.assertRaises(Crash):
+            w.publish(package, folder, state, crash_after_adoption, self.zenodo, discover=True)
+        self.assertNotIn('record_id', self.saved['versions']['2'])
+        result = w.publish(package, folder, copy.deepcopy(self.saved), self.save, self.zenodo,
+                           discover=True, reserve_only=True)
+        self.assertEqual(result['versions']['2']['record_id'], 2)
+        self.assertTrue(all(method != 'POST' for method, _ in self.zenodo.calls))
+
+    def test_newversion_inventory_uses_rust_rejection_before_metadata_or_publish(self):
+        package, folder, state = self.newversion_500_without_draft()
+        draft = self.zenodo.record(2, self.zenodo.records[1]['metadata'])
+        draft['conceptrecid'] = '999'
+        self.zenodo.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         entry = self.saved['versions']['2']
         self.assertEqual(entry['discovery']['reason'], 'newversion_draft_rejected')
-        self.assertIn('creation_retry_attempted_at', entry)
         self.assertNotIn('record_id', entry)
         self.assertFalse(self.zenodo.records[2]['submitted'])
-        self.assertEqual(self.zenodo.records[2]['metadata']['version'], '1')
-        self.assertEqual([call for call in self.zenodo.calls if call[0] != 'GET'],
-                         [('POST', '/deposit/depositions/1/actions/newversion')])
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
     @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
     def test_direct_recovery_read_errors_remain_retryable_and_can_later_publish(self):
@@ -958,8 +1142,13 @@ class WorkflowTests(unittest.TestCase):
             w.publish(package, folder, state, self.save, self.zenodo, discover=True)
         entry = self.saved['versions']['1']
         self.assertEqual(entry['phase'], 'needs_attention')
-        self.assertEqual(entry['discovery'], {'draft_candidates': 0, 'published_candidates': 0, 'pages': 4,
-                                              'skipped_submitted': 2, 'reason': 'empty'})
+        self.assertEqual({key: entry['discovery'][key] for key in (
+            'draft_candidates', 'published_candidates', 'pages', 'skipped_submitted', 'reason')},
+            {'draft_candidates': 0, 'published_candidates': 0, 'pages': 4,
+             'skipped_submitted': 2, 'reason': 'empty'})
+        skipped = entry['discovery']['skipped_candidates']
+        self.assertEqual({row['submitted'] for row in skipped}, {False, True})
+        self.assertTrue(all(row['id'] == '1' and row['identity_mismatch'] == 'version' for row in skipped))
         self.assertTrue(entry['discovery_pending'])
         self.assertIn('discovery_empty_at', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))

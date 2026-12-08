@@ -138,7 +138,7 @@ def main():
             with ExitStack() as stack:
                 stack.enter_context(patch.object(control, 'ROOT', root))
                 stack.enter_context(patch.object(control, 'Releases', return_value=capture))
-                stack.enter_context(patch.object(control, 'Ledger', side_effect=ledger))
+                stack.enter_context(patch('managed.operator_snapshot.read', side_effect=ledger))
                 stack.enter_context(patch.dict(os.environ, {'OUTREACH_REVIEW_KEY': KEY}))
                 stack.enter_context(patch.object(location, 'load_config', return_value=json.loads((root / 'config.json').read_text())))
                 stack.enter_context(redirect_stdout(io.StringIO()))
@@ -162,7 +162,7 @@ def main():
             with ExitStack() as stack:
                 stack.enter_context(patch.object(control, 'ROOT', root))
                 stack.enter_context(patch.object(control, 'Releases', return_value=Capture()))
-                stack.enter_context(patch.object(control, 'Ledger', side_effect=ledger))
+                stack.enter_context(patch('managed.operator_snapshot.read', side_effect=ledger))
                 stack.enter_context(patch.dict(os.environ, {'OUTREACH_REVIEW_KEY': KEY}))
                 stack.enter_context(patch.object(location, 'load_config', return_value=json.loads((root / 'config.json').read_text())))
                 stack.enter_context(redirect_stdout(io.StringIO()))

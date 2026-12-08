@@ -13,7 +13,7 @@ class ReviewDryRunTests(unittest.TestCase):
 
     def test_rejected_verdict_fails_before_staging(self):
         ledger = self.ledger(ValueError('An agent-held result accepts only BOUNCE or HOLD, never PASS'))
-        with patch.object(control, 'Ledger', return_value=ledger), \
+        with patch('managed.operator_snapshot.read', return_value=ledger), \
                 patch.object(control, 'review_key', return_value='secret'):
             with self.assertRaisesRegex(ValueError, 'would be rejected by the coordinator: An agent-held'):
                 control.review_dry_run({'verdict': 'PASS'}, object())
@@ -22,7 +22,7 @@ class ReviewDryRunTests(unittest.TestCase):
 
     def test_accepted_verdict_is_not_saved(self):
         ledger = self.ledger()
-        with patch.object(control, 'Ledger', return_value=ledger), \
+        with patch('managed.operator_snapshot.read', return_value=ledger), \
                 patch.object(control, 'review_key', return_value='secret'):
             control.review_dry_run({'verdict': 'HOLD'}, object())
         ledger.tasks.verdict.assert_called_once_with({'verdict': 'HOLD'}, 'secret')

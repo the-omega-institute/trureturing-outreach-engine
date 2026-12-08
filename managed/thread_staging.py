@@ -258,12 +258,13 @@ def stage_thread(thread_id, kind, instructions, root, releases, folder):
 
 
 def stage_inbound(message_id, owner, instructions, root, releases, folder):
-    from .control import Ledger, stage
+    from .control import stage
+    from .operator_snapshot import read
     from .tasks import validate_request
     value = build_inbound_request(message_id, owner, instructions, root)
     validate_request(value)
     with TemporaryDirectory(dir=folder) as snapshot:
-        ledger = Ledger(releases, snapshot)
+        ledger = read(releases, snapshot, lambda tasks: require_uncovered_inbound(value, tasks))
         try:
             require_uncovered_inbound(value, ledger.tasks)
         finally:

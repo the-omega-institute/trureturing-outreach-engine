@@ -58,6 +58,16 @@ class RetentionReleases(MemoryReleases):
 
 
 class PruneTests(unittest.TestCase):
+    def test_45_second_cadence_grace_is_bounded_and_not_a_1200_second_lease(self):
+        now=datetime(2026,12,8,1,tzinfo=timezone.utc).timestamp()
+        rows=[(str(age),f'state-{age}.sqlite3',
+               datetime.fromtimestamp(now-age,timezone.utc).isoformat())
+              for age in range(control.SAVE_INTERVAL,control.SNAPSHOT_READ_GRACE_SECONDS,control.SAVE_INTERVAL)]
+        grace=control.snapshot_read_grace(rows,set(),now)
+        self.assertEqual(grace,{f'state-{age}.sqlite3' for age in
+                              range(control.SAVE_INTERVAL,control.SAVE_INTERVAL*7,control.SAVE_INTERVAL)})
+        self.assertEqual(len(grace),control.SNAPSHOT_READ_GRACE_MAX_EXTRA)
+
     def test_grace_keeps_recent_in_run_snapshot_and_prunes_expired_or_unknown_dates(self):
         rows=[('1','state-current.sqlite3',''),
               ('2','state-in-run.sqlite3','2026-12-08T00:59:15Z'),

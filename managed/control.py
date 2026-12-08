@@ -327,7 +327,7 @@ class Releases:
         return [line.split('\t') for line in raw.decode().splitlines() if line.strip()]
 
     def prune_snapshots(self,keep,protect=(),*,read_grace=True):
-        """Preserve the committed chain plus a bounded window for slow readers."""
+        """Preserve the committed chain plus at most six best-effort recent extras."""
         rel=self.release()
         if rel is None:return 0
         try:pointer=json.loads(rel.get('body') or '{}')
@@ -467,7 +467,10 @@ def snapshot_read_grace(rows,protected,now):
     """Newest extras only; missing/invalid provider timestamps earn no grace.
 
     This legacy policy mirrors outreach_core::snapshot_retention::read_grace.
-    It never promotes in-run uploads into committed rollback history.
+    It never promotes in-run uploads into committed rollback history. The
+    1200s value is an age ceiling, not a download lease: at 45s saves the six
+    extras span about 270s (less with forced saves). Operator reads use the
+    committed chain; exceptional live reads still use bounded missing retries.
     """
     recent=[]
     for row in rows:
@@ -496,24 +499,28 @@ def input_identity(asset):
 
 
 class Ledger:
-    def __init__(self,releases,folder,clock=time.monotonic):
+    def __init__(self,releases,folder,clock=time.monotonic,*,operator_read=False):
         from .run_log import coordinator_run_id
         self.releases=releases;self.folder=Path(folder)
         self.clock=clock;self.last_saved_at=None;self.saved_version=None
         self.run_id=coordinator_run_id();self.published_run=None;self.run_history=[]
-        self.connector_errors=[];self.snapshot=None
+        self.connector_errors=[];self.snapshot=None;self.operator_committed=False
         rel=releases.release();self.generation=0;self.current=None
         if rel:
             for attempt in range(SNAPSHOT_READ_ATTEMPTS):
                 pointer=json.loads(rel.get('body') or '{}')
                 require(pointer.get('schema_version')==1,'Unknown control ledger')
                 snap=pointer.get('snapshot')
+                if operator_read:
+                    from .operator_snapshot import plan
+                    selected=plan('select',pointer=pointer)
+                    snap=selected['snapshot'];self.operator_committed=selected['committed']
                 require(snap or attempt==0,'Control snapshot disappeared during restore')
                 if not snap:break
                 try:path=releases.download(snap['name'],self.folder)
                 except RuntimeError as exc:
-                    # Only a pruned/missing asset may follow a refreshed live
-                    # pointer. Other failures and digest mismatches fail closed.
+                    # Refresh and reselect the same source policy after a
+                    # missing asset. Other errors/digest mismatches fail closed.
                     if attempt+1>=SNAPSHOT_READ_ATTEMPTS or not re.search(
                             r'no assets match the file pattern|\bHTTP 404\b',str(exc),re.I):raise
                     (self.folder/snap['name']).unlink(missing_ok=True)
@@ -524,8 +531,9 @@ class Ledger:
                     require(hashlib.file_digest(stream,'sha256').hexdigest()==snap['sha256'],'Control snapshot mismatch')
                 path.rename(self.folder/'state.sqlite3')
                 self.generation=pointer['generation'];self.current=snap['name']
-                self.snapshot={**snap,'generation':self.generation,'run_id':pointer.get('run_id')}
                 self.published_run=pointer.get('run_id')
+                self.snapshot=({**snap} if self.operator_committed else
+                               {**snap,'generation':self.generation,'run_id':self.published_run})
                 self.run_history=pointer.get('run_history',[])[:SNAPSHOTS_KEPT-1]
                 break
         if recording.enabled():recording.pointer('start', json.loads(rel.get('body') or '{}') if rel else None)
@@ -860,15 +868,23 @@ def migrate_workflows(tasks):
 
 
 def review_dry_run(envelope, releases):
-    """Apply a signed verdict to a throwaway copy of the current ledger first.
+    """Apply a signed verdict to a throwaway operator snapshot first.
 
     The coordinator ingests staged verdicts later and a rejected one used to
     disappear silently (2026-11-13: owner-draft rebinds and a PASS on an
     agent-held result). Nothing here is saved or uploaded.
     """
     from .automation import mail_routing_override
+    from .operator_snapshot import read
+    def probe(tasks):
+        row=tasks.get(envelope['binding']['task_id'])
+        # Exact signed bindings can name a result first produced this tick.
+        previous=row['data'].get('review',{}).get('binding')
+        require(('rebind_workflow_hash' in envelope and previous==envelope['binding'])
+                or tasks.review_binding(row)==envelope['binding'],
+                'Review requires a newer snapshot')
     with tempfile.TemporaryDirectory() as temp:
-        ledger=Ledger(releases,temp)  # Read-only commands never replay journals.
+        ledger=read(releases,temp,probe)  # Read-only commands never replay journals.
         try:
             try:
                 report = {}
@@ -906,7 +922,7 @@ def sign_review(envelope, secret, kind=None):
 
 
 def submit_review(envelope, releases, folder):
-    """Use the same live-ledger preflight for single and batch reviews."""
+    """Use the same operator preflight for single and batch reviews."""
     preflight=review_dry_run(envelope, releases)
     return {**stage(envelope, 'review', releases, folder),**(preflight or {})}
 
@@ -4196,6 +4212,7 @@ def owner_question_health(tasks):
 
 def _main(argv=None):
     from .automation import submission_rounds
+    from .operator_snapshot import read as operator_ledger
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',type=Path)
     commands=parser.add_subparsers(dest='action',required=True)
@@ -4246,14 +4263,18 @@ def _main(argv=None):
     releases=Releases();result=None
     with tempfile.TemporaryDirectory() as folder:
         if args.action=='requeue-large':
-            ledger=Ledger(releases,folder)
-            row=ledger.tasks.get(args.task)
-            # The failed revision makes a later requeue of the same task a new event.
-            result=stage({'task_id':row['id'],'request_hash':row['request_hash'],
-                          'failed_revision':row['revision']},'prompt-requeue',releases,folder)
+            ledger=operator_ledger(releases,folder,lambda tasks:
+                require(tasks.get(args.task)['state']=='failed','Task is not failed'))
+            try:
+                row=ledger.tasks.get(args.task)
+                # The failed revision makes a later requeue of the same task a new event.
+                result=stage({'task_id':row['id'],'request_hash':row['request_hash'],
+                              'failed_revision':row['revision']},'prompt-requeue',releases,folder)
+            finally:ledger.tasks.close()
         elif args.action=='requeue-failed':
             require(args.reason.strip(),'Recovery request needs a reason')
-            ledger=Ledger(releases,folder)
+            ledger=operator_ledger(releases,folder,lambda tasks:
+                require(tasks.get(args.task)['state']=='failed','Task is not failed'))
             try:
                 row=ledger.tasks.get(args.task)
                 require(row['state']=='failed','Only failed tasks may be requeued')
@@ -4272,7 +4293,15 @@ def _main(argv=None):
             result=stage(envelope,'pool-adopt',releases,folder)
         elif args.action in {'pool-clear-check','task-clear-check','independent-review-reset'}:
             require(args.reason.strip(),'Cleanup acknowledgement needs a reason')
-            ledger=Ledger(releases,folder)
+            def probe(tasks):
+                if args.action=='pool-clear-check':
+                    cleanup_check_binding(tasks,sandbox_id=args.sandbox)
+                elif args.action=='task-clear-check':
+                    cleanup_check_binding(tasks,task_id=args.task)
+                else:
+                    from .independent_review import reset_binding
+                    reset_binding(tasks,args.task)
+            ledger=operator_ledger(releases,folder,probe)
             envelope={'schema_version':1,'reason':args.reason}
             try:
                 if args.action=='pool-clear-check':
@@ -4293,7 +4322,14 @@ def _main(argv=None):
             from .send_journal import entries, native
             from .scenario_contract import dump
             require(args.reason.strip(),'Journal resolution needs a reason')
-            ledger=Ledger(releases,folder)
+            def probe(tasks):
+                record=tasks.db.execute('SELECT payload FROM pipeline_state WHERE key=?',
+                                        (args.quarantine,)).fetchone()
+                require(record is not None,'No active journal quarantine')
+                if not args.all_mail_tasks:
+                    affected=native('resolution-scope',entry=json.loads(record[0]),tables=dump(tasks))
+                    require(sorted(set(args.task))==affected,'Journal resolution scope requires a newer snapshot')
+            ledger=operator_ledger(releases,folder,probe)
             try:
                 entry=dict(entries(ledger)).get(args.quarantine)
                 require(args.quarantine.startswith('send-journal-quarantine:') and entry is not None,
@@ -4316,7 +4352,7 @@ def _main(argv=None):
             if args.work:
                 snapshot=json.loads(args.work.read_text())
             else:
-                ledger=Ledger(releases,folder)
+                ledger=operator_ledger(releases,folder)
                 try:snapshot={'tasks':ledger.tasks.all(), 'send_journal_quarantines':[json.loads(r[0])
                     for r in ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key LIKE 'send-journal-quarantine:%' ORDER BY key")]}
                 finally:ledger.tasks.close()
@@ -4342,14 +4378,25 @@ def _main(argv=None):
             from .mathesis_acceptance import run
             result=run(config,folder)
         elif args.action=='stage-mathesis':
-            from .mathesis_delivery import select
+            from .mathesis_delivery import select, reviewed
             from .correspondence import delivery_problem_ids
-            ledger=Ledger(releases,folder)
+            decisions=json.loads(args.decisions.read_text());secret=review_key()
+            manifest=(args.directory/'handoff.json').read_bytes()
+            manifest_sha=hashlib.sha256(manifest).hexdigest()
+            def probe(tasks):
+                row=tasks.get(args.task)
+                require(row['state'] in {'approved','handoff-ready'},'Task is not ready')
+                result=reviewed(row)
+                require(any(a['name']=='handoff.json' and a['role']=='handoff'
+                            and a['bytes']==len(manifest) and a['sha256']==manifest_sha
+                            for a in result['artifacts']),
+                        'Selected handoff requires a newer snapshot')
+            ledger=operator_ledger(releases,folder,probe)
             try:
                 row=ledger.tasks.get(args.task)
                 note_revisions.gate(row, ledger.tasks)
                 note_closure.source_gate(row['request'],ledger.tasks,row['data'].get('result'))
-                value=select(row,args.directory,json.loads(args.decisions.read_text()),review_key())
+                value=select(row,args.directory,decisions,secret)
                 note_revisions.gate(row, ledger.tasks, delivery_problem_ids(value['metadata']))
                 result=stage(value,'mathesis',releases,folder)
             finally:ledger.tasks.close()
@@ -4357,7 +4404,7 @@ def _main(argv=None):
             from .automation import stage_submission
             result=stage_submission(args.paper,args.file,ROOT,releases,folder,submission_round=args.round)
         elif args.action=='request-submission-review':
-            ledger=Ledger(releases,folder)
+            ledger=operator_ledger(releases,folder,lambda tasks: tasks.submission_review_task(args.paper))
             try:
                 row=ledger.tasks.submission_review_task(args.paper)
                 envelope={'schema_version':1,'paper_id':args.paper,'task_id':row['id'],
@@ -4368,7 +4415,15 @@ def _main(argv=None):
             finally:ledger.tasks.close()
         elif args.action=='stage-draft-revision':
             from .queue import validate_packet
-            ledger=Ledger(releases,folder)
+            def probe(tasks):
+                row=tasks.get(args.task)
+                require(row['state']=='owner-draft','Task is not an owner draft')
+                packet=row['data'].get('packet_override') or row['data'].get('result',{}).get('packet')
+                receipt=row['data'].get('draft_receipt') or {}
+                require(isinstance(packet,dict) and receipt.get('remote_id')
+                        and receipt.get('content_hash')==digest(packet),
+                        'Owner draft receipt requires a newer snapshot')
+            ledger=operator_ledger(releases,folder,probe)
             try:
                 row=ledger.tasks.get(args.task)
                 require(row['state']=='owner-draft','Draft revision requires an owner-draft task')
@@ -4442,7 +4497,7 @@ def _main(argv=None):
                 require(os.environ.get('GITHUB_ACTIONS')=='true','The live writer is the serialized GitHub Actions coordinator')
             with tick.phase('restore') if tick else phase(None,'restore'):
                 if tick:releases.ensure()
-                ledger=Ledger(releases,folder)
+                ledger=Ledger(releases,folder) if tick else operator_ledger(releases,folder)
             try:
                 if tick:
                     tick.bind(ledger)

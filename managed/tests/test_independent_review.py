@@ -643,7 +643,7 @@ class HostedReviewTests(unittest.TestCase):
         staged = []
         with patch.object(control, 'load_config', return_value=self.config), \
              patch.object(control, 'Releases', return_value=self.ledger.releases), \
-             patch.object(control, 'Ledger', return_value=self.ledger), \
+             patch('managed.operator_snapshot.read', return_value=self.ledger), \
              patch.object(control, 'review_key', return_value='signing-key'), \
              patch.object(control, 'stage', side_effect=lambda value, prefix, *args:staged.append((prefix,value)) or {}), \
              patch.object(self.tasks, 'close'):

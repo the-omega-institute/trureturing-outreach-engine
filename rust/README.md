@@ -936,6 +936,35 @@ the immutable save port cannot mutate core's supplied tables to append Python's
 `pipeline_state.connector_errors` row. The later coordinator composition must
 consume that observation through its normal diagnostic-state update.
 
+Operator acquisitions use `outreach_core::operator_snapshot` through the existing
+`outreach-creation-recovery` binary. They select `pointer.run_history[0]` and
+verify its recorded SHA-256 before opening SQLite. All operators started during
+one coordinator run therefore select the same previous run checkpoint despite
+ordinary and forced live saves. A first run with no committed history reads the
+live pointer. A target admission probe reuses the operation's existing gates;
+only an unavailable target/state/binding in the committed copy requests a live
+read. Inventory commands (`status`, `work`, `reviews`, `exceptions`, local lists)
+show committed state. Local runs, review preflight, inbound staging, recovery,
+cleanup acknowledgements, journal resolution, submission-review requests, draft
+revisions and Mathesis selection probe their selected target. `stage-thread`,
+plain request/decision staging and `sign-review` do not acquire a ledger;
+their eventual inputs still pass the coordinator's ordinary ingest gates.
+The serialized coordinator restores the live pointer and retains its existing
+save, journal replay, ingest and pruning behavior. Operator preflight grants no
+ingest permission: every staged asset is checked against that current ledger.
+
+Both sources retain the existing three-attempt missing-asset recovery: discard
+partial bytes, refresh the pointer and reselect under the same read policy.
+Hash mismatches, permission failures and other download errors fail closed.
+Committed history supplies retention for ordinary operator downloads. The
+1200-second read grace is an age ceiling for **at most six** additional recent
+assets, not a 1200-second download lease. At the ordinary 45-second save cadence,
+six extras cover roughly 270 seconds; forced saves can shorten that further.
+Operators no longer depend on those extras for their normal acquisition.
+Exceptional live reads retain the bounded missing-asset retry but do not acquire
+a retention lease. No grace limits or coordinator retention rules are changed.
+At the measured 578 MB snapshot size the extra allowance remains about 3.47 GB.
+
 `SnapshotStore` is the small typed adapter boundary needed for immutable upload,
 readback and expected-pointer commit; the sealed core port itself is unchanged.
 `DirectoryStore` supplies a real local implementation with locked comparison,

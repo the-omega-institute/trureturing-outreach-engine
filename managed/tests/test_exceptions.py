@@ -298,7 +298,7 @@ class ExceptionsTests(unittest.TestCase):
                 (self.root / 'config.json').write_text('{}')
                 control.main(['exceptions', '--work', str(path), '--format', fmt])
                 ledger.assert_not_called(); self.assertTrue(out.getvalue())
-        with patch.object(control, 'ROOT', self.root), patch.object(control, 'Ledger') as ledger, \
+        with patch.object(control, 'ROOT', self.root), patch('managed.operator_snapshot.read') as ledger, \
                 patch('managed.exceptions.inventory', return_value={'counts': {}, 'items': []}), \
                 patch('sys.stdout', new_callable=io.StringIO):
             ledger.return_value.tasks.all.return_value = []

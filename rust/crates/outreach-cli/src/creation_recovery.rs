@@ -71,6 +71,86 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.len() > 128 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
+    if request["schema"] == "outreach.newversion-draft.v1" {
+        use outreach_core::creation_recovery::{NewversionDraft, newversion_draft};
+        let decision = newversion_draft(
+            &request["prior"],
+            request.get("draft"),
+            &request["versions"],
+            request["revision"].as_str().ok_or("Missing revision")?,
+            request["note_id"].as_str().ok_or("Missing note identity")?,
+        );
+        let (action, path, record_id) = match decision {
+            NewversionDraft::Read { path, record_id } => {
+                ("read", Value::from(path), Value::from(record_id))
+            }
+            NewversionDraft::Adopt => ("adopt", Value::Null, Value::Null),
+            NewversionDraft::NoDraft => ("newversion_no_draft", Value::Null, Value::Null),
+            NewversionDraft::Rejected => ("newversion_draft_rejected", Value::Null, Value::Null),
+            NewversionDraft::Malformed => ("malformed", Value::Null, Value::Null),
+        };
+        let response = object([
+            ("schema", Value::from("outreach.newversion-draft.v1")),
+            ("action", Value::from(action)),
+            ("path", path),
+            ("record_id", record_id),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.empty-creation.v1" {
+        use outreach_core::creation_recovery::{CreationInventory, EmptyCreation, empty_creation};
+        let inventory = &request["inventory"];
+        let decision = empty_creation(
+            &request["entry"],
+            request.get("prior"),
+            &CreationInventory {
+                complete: inventory["complete"]
+                    .as_bool()
+                    .ok_or("Missing completeness")?,
+                full: inventory["full"].as_bool().ok_or("Missing full coverage")?,
+                draft_candidates: inventory["draft_candidates"]
+                    .as_u64()
+                    .ok_or("Missing draft count")?,
+                published_candidates: inventory["published_candidates"]
+                    .as_u64()
+                    .ok_or("Missing publication count")?,
+                note_id: request["note_id"]
+                    .as_str()
+                    .ok_or("Missing note identity")?
+                    .into(),
+                unsubmitted_keywords: inventory["unsubmitted_keywords"]
+                    .as_array()
+                    .ok_or("Missing unsubmitted inventory evidence")?
+                    .iter()
+                    .map(|keyword| {
+                        keyword
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or("Invalid unsubmitted keyword")
+                    })
+                    .collect::<Result<_, _>>()?,
+            },
+            request["recovery_seconds"].as_u64(),
+            &request["observed_at"],
+        );
+        let action = match decision {
+            EmptyCreation::ObserveEmpty => "empty",
+            EmptyCreation::TooYoung => "too_young",
+            EmptyCreation::NeedFullInventory => "full_inventory",
+            EmptyCreation::Retry => "retry",
+            EmptyCreation::RetryConsumed => "retry_consumed",
+            EmptyCreation::Fenced => "incomplete",
+            EmptyCreation::NewversionDraftRejected => "newversion_draft_rejected",
+            EmptyCreation::Malformed => "malformed",
+        };
+        let response = object([
+            ("schema", Value::from("outreach.empty-creation.v1")),
+            ("action", Value::from(action)),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] != "outreach.creation-recovery.v1" {
         return Err("invalid schema".into());
     }
@@ -84,7 +164,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dumps(
             &object([
                 ("schema", Value::from("outreach.creation-recovery.v1")),
-                ("eligible", Value::Bool(eligible))
+                ("eligible", Value::Bool(eligible)),
+                (
+                    "pending",
+                    Value::Bool(outreach_core::creation_recovery::pending(&request["entry"]))
+                )
             ]),
             SerializeOptions::default()
         )?

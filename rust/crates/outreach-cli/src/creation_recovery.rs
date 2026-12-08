@@ -94,16 +94,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.receipt-state.v1" {
+        // A versioned envelope lets adapters reject stale scheduling-only
+        // binaries before writing their output as a durable receipt.
+        let body = String::from_utf8(outreach_core::creation_diagnostics::receipt_bytes(
+            &request["state"],
+        )?)?;
+        println!(
+            "{}",
+            dumps(
+                &object([
+                    ("schema", "outreach.receipt-state.v1".into()),
+                    ("body", body.into()),
+                ]),
+                SerializeOptions::default()
+            )?
+        );
+        return Ok(());
+    }
+    if request["schema"] == "outreach.newversion-inventory.v1" {
+        let ids = outreach_core::creation_recovery::inventory_drafts(
+            &request["parent"],
+            &request["rows"],
+            &request["original_record_id"],
+            &request["versions"],
+            request["revision"].as_str().ok_or("Missing revision")?,
+            request["note_id"].as_str().ok_or("Missing note identity")?,
+        );
+        println!(
+            "{}",
+            dumps(
+                &Value::Array(ids.into_iter().map(Value::from).collect()),
+                SerializeOptions::default()
+            )?
+        );
+        return Ok(());
+    }
     if raw.len() > 128 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
     if request["schema"] == "outreach.newversion-draft.v1" {
         use outreach_core::creation_recovery::{
-            NewversionDraft, newversion_draft, newversion_response,
+            NewversionDraft, newversion_candidate, newversion_draft, newversion_response,
         };
         let revision = request["revision"].as_str().ok_or("Missing revision")?;
         let note_id = request["note_id"].as_str().ok_or("Missing note identity")?;
-        let decision = if let Some(original_id) = request.get("original_record_id") {
+        let decision = if let Some(candidate) = request.get("candidate") {
+            newversion_candidate(
+                &request["prior"],
+                candidate,
+                &request["original_record_id"],
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        } else if let Some(original_id) = request.get("original_record_id") {
             newversion_response(
                 &request["prior"],
                 request.get("parent"),
@@ -220,8 +265,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 fn main() {
-    if run().is_err() {
-        eprintln!("Creation-recovery scheduling input invalid; no admission established");
+    if let Err(error) = run() {
+        // Only this fixed, content-free error is safe to surface from private
+        // receipt input. Keep other parse/policy failures generic.
+        let oversized = outreach_core::creation_diagnostics::RECEIPT_REQUIRED_FIELDS_TOO_LARGE;
+        if error.to_string() == oversized {
+            eprintln!("{oversized}");
+        } else {
+            eprintln!("Creation-recovery scheduling input invalid; no admission established");
+        }
         std::process::exit(1);
     }
 }

@@ -1268,6 +1268,51 @@ class ServiceTests(unittest.TestCase):
         self.assertIn('creation_retry_attempted_at', entry)
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 2)
 
+    @patch.object(w, 'now', lambda: '2026-02-01T02:00:00+00:00')
+    @patch.object(s, 'datetime', wraps=datetime)
+    def test_legacy_no_draft_prior_lookup_adopts_late_draft_before_retry(self, clock):
+        clock.now.return_value = datetime(2026, 2, 1, 2, tzinfo=timezone.utc)
+        self.catalog = catalog('alpha')
+        self.publish()
+        self.package('alpha', 2)
+        s.enqueue(self.catalog, request('alpha', 2), self.gh)
+        original = self.zenodo.request
+        def no_draft_500(method, path, data=None):
+            if method == 'POST' and path.endswith('/actions/newversion'):
+                self.zenodo.calls.append((method, path))
+                raise w.ZenodoHTTPError(method, 500)
+            return original(method, path, data)
+        with patch.object(self.zenodo, 'request', side_effect=no_draft_500):
+            self.assertEqual(self.ci()[0], 1)
+        state = self.state()
+        entry = state['versions']['2']
+        entry.update(phase='needs_attention', discovery_attempts=8,
+                     requested_at='2026-01-01T00:00:00+00:00',
+                     discovery_attempted_at='2026-02-01T00:59:59+00:00',
+                     discovery={'reason': 'prior_lookup', 'draft_candidates': 0,
+                                'published_candidates': 0, 'pages': 4,
+                                'skipped_submitted': 1, 'skipped_identity': 1})
+        self.gh.save_state(w.tag_for('alpha'), state)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        entry = self.state()['versions']['2']
+        self.assertEqual(entry['discovery']['reason'], 'newversion_no_draft')
+        self.assertEqual(entry['discovery_empty_at'], '2026-02-01T02:00:00+00:00')
+        self.assertNotIn('creation_retry_attempted_at', entry)
+        calls = list(self.zenodo.calls)
+        self.assertEqual(self.ci()[1]['processed'], 0)
+        self.assertEqual(self.zenodo.calls, calls)
+        # Even with an exhausted legacy read budget, a late RDM draft can be
+        # adopted when the empty-observation clock matures, before any retry.
+        draft = self.zenodo.record(2, self.zenodo.records[1]['metadata'])
+        draft['conceptrecid'] = self.zenodo.records[1]['conceptrecid']
+        clock.now.return_value = datetime(2026, 2, 1, 3, tzinfo=timezone.utc)
+        with patch.object(w, 'now', return_value='2026-02-01T03:00:00+00:00'):
+            self.assertEqual(self.ci()[1]['processed'], 1)
+        entry = self.state()['versions']['2']
+        self.assertEqual(entry['phase'], 'published')
+        self.assertNotIn('creation_retry_attempted_at', entry)
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/newversion')), 1)
+
     def test_newversion_waiting_inventory_survives_attempt_cap_until_reconciled(self):
         self.catalog = catalog('alpha')
         self.publish()

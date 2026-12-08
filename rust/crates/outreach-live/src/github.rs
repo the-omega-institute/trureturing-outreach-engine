@@ -334,12 +334,7 @@ impl<C: Credentials> ReleaseStore for Gh<C> {
             "ValueError",
             "Private release receipt identity mismatch",
         )?;
-        let raw = crate::encoded(state)?;
-        check(
-            raw.len() <= 50000,
-            "ValueError",
-            "Receipt exceeds the release description size budget",
-        )?;
+        let raw = outreach_core::creation_diagnostics::receipt_bytes(state)?;
         let scratch = Scratch::new(&self.temporary_root)?;
         let path = scratch
             .write("state.json", &raw)?

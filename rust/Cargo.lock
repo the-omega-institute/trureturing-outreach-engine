@@ -263,6 +263,8 @@ dependencies = [
  "outreach-canon",
  "outreach-model",
  "rusqlite",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

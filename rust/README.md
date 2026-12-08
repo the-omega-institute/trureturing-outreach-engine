@@ -49,6 +49,7 @@ python3.12 parity/validators.py
 python3.12 parity/signing_ingest.py
 python3.12 parity/shortnote_acceptance.py
 python3.12 parity/builders.py
+python3.12 parity/automation_order.py
 cargo run --locked -p outreach-cli -- --help
 ```
 
@@ -81,6 +82,24 @@ The `outreach-cli` unit test
 also invokes `python3.12` and imports `managed.tick` from the engine checkout to
 compare the production Python deadlines and deferred-budget state with Rust.
 Running the workspace tests requires that interpreter and the `managed/` sources.
+
+Automation candidate selection and priority/fairness ordering live in
+`outreach-core::automation`, exposed by the existing `outreach-creation-recovery`
+helper under `outreach.automation-order.v1`. `managed.automation_order` supplies
+only scheduling fields and persists the returned rotation and fairness turn;
+the existing Python reconciliation branches still own continuation effects.
+Revisions exceeding the configured review limit are excluded using effective
+thread inputs; malformed counters remain candidates for the original branch to
+validate. Unknown submission rounds also remain candidates so their original
+error occurs only when the row is reached. The adapter fails closed on helper
+errors and preserves stderr for diagnosis.
+Mail revisions precede guard continuations and other candidates. After an urgent
+attempt, a persisted fairness turn reserves the oldest deferred candidate's first
+slot; the remaining slots keep that priority order. Creation-budget exits retain
+the entire unvisited candidate tail in its original deferred rotation. The
+synthetic parity check compares every state/kind and raw/projected fields with
+the legacy branch predicates. Aggregate setup/loop timing is reproducible with
+`python3.12 managed/tests/benchmark_automation.py --repeats 5` from the engine root.
 
 The dependency audit allows MIT, Apache-2.0, BSD-3-Clause and Zlib licenses and denies
 advisories, yanked dependencies, duplicate dependency versions, wildcard versions,

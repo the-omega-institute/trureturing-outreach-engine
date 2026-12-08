@@ -26,6 +26,7 @@ pub mod sandbox_pool;
 pub mod send_journal;
 pub mod sent_events;
 pub mod shortnote_package;
+pub mod snapshot_retention;
 mod status;
 pub mod submission_budget;
 pub mod task_writes;

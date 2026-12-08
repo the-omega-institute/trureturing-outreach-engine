@@ -168,6 +168,9 @@ pub struct GitHubSnapshots<T, C, B> {
     pub transport: T,
     pub credential: C,
     pub backoff: B,
+    /// Unix wall time for provider created_at comparisons, independent of the
+    /// transport's monotonic deadline clock. Tests inject a fixed observation.
+    pub wall_clock: fn() -> Result<f64>,
     incoming_log: String,
     repo: String,
     tag: String,
@@ -179,10 +182,13 @@ pub struct GitHubSnapshots<T, C, B> {
     _scratch_lock: File,
 }
 impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
+    // Keep time an explicit port alongside transport, credentials and backoff.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         transport: T,
         credential: C,
         backoff: B,
+        wall_clock: fn() -> Result<f64>,
         incoming_log: String,
         repo: String,
         scratch: &Path,
@@ -211,6 +217,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
             transport,
             credential,
             backoff,
+            wall_clock,
             incoming_log,
             repo,
             tag: "outreach-control".into(),
@@ -390,10 +397,13 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
                 Err(e) if e.to_string() == "GitHub file_count limited" => {}
                 Err(e) => return Err(e),
             }
-            // managed/control.py:287-304: stop after first cleanup that frees space.
-            if self.prune_logs(true, None)? == 0
+            // At capacity, sacrifice read grace/obsolete snapshots first,
+            // then excess tick/run logs, the oldest diagnostic, covered inputs.
+            // Committed history and pending/explicit protection always survive.
+            // Stop after the first cleanup that frees space.
+            if self.prune_snapshots(&BTreeSet::from([name.to_owned()]), false)? == 0
+                && self.prune_logs(true, None)? == 0
                 && self.prune_logs(false, Some(&self.incoming_log.clone()))? == 0
-                && self.prune_snapshots(&BTreeSet::from([name.to_owned()]))? == 0
                 && self.evict_oldest_log(name)? == 0
             {
                 self.prune_ingested()?;
@@ -456,7 +466,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
             .ok_or("Missing saved snapshot")?;
         // Called only after Checkpoints independently verified both readbacks.
         self.pending_candidates.remove(name);
-        self.prune_snapshots(&BTreeSet::from([name.to_owned()]))?;
+        self.prune_snapshots(&BTreeSet::from([name.to_owned()]), true)?;
         Ok(())
     }
 }
@@ -517,7 +527,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         )?;
         Ok(())
     }
-    fn prune_snapshots(&mut self, protect: &BTreeSet<String>) -> Result<usize> {
+    fn prune_snapshots(&mut self, protect: &BTreeSet<String>, read_grace: bool) -> Result<usize> {
         let release = self.release()?;
         if release.is_null() {
             return Ok(0);
@@ -552,13 +562,22 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         }
         let rows = self.assets(
             &release,
-            ".[]|select(.name|startswith(\"state-\"))|[.id,.name]|@tsv",
+            ".[]|select(.name|startswith(\"state-\"))|[.id,.name,.created_at]|@tsv",
         )?;
+        if rows.iter().any(|row| !(2..=3).contains(&row.len())) {
+            return Err("Invalid asset listing".into());
+        }
+        if read_grace {
+            let grace = outreach_core::snapshot_retention::read_grace(
+                rows.iter()
+                    .map(|row| (row[1].as_str(), row.get(2).map(String::as_str))),
+                &protected,
+                (self.wall_clock)()?,
+            );
+            protected.extend(grace);
+        }
         let mut count = 0;
         for row in rows {
-            if row.len() != 2 {
-                return Err("Invalid asset listing".into());
-            }
             if !protected.contains(&row[1]) {
                 self.delete_asset(&row[0])?;
                 count += 1;
@@ -812,6 +831,7 @@ mod tests {
             },
             Credentials,
             Delay::default(),
+            || Ok(0.0),
             "run-log-synthetic.log".into(),
             "example/private-data".into(),
             &root,
@@ -1157,6 +1177,7 @@ mod tests {
                 },
                 Credentials,
                 Delay::default(),
+                || Ok(0.0),
                 "run-log-incoming.log".into(),
                 "example/private-data".into(),
                 &root.join("adapter"),
@@ -1205,6 +1226,61 @@ mod tests {
     }
 
     #[test]
+    fn read_grace_uses_paginated_dates_and_capacity_sacrifices_it_before_logs() {
+        let body = r#"{"schema_version":1,"snapshot":{"name":"state-current.sqlite3"},"run_history":[{"name":"state-previous.sqlite3"},{"name":"state-oldest.sqlite3"}]}"#;
+        let release = canonical(&outreach_core::object([
+            ("id", 1.into()),
+            ("body", body.into()),
+            ("assets", Value::Array(vec![])),
+        ]))
+        .unwrap();
+        let retained = "1\tstate-current.sqlite3\t\n2\tstate-previous.sqlite3\t\n3\tstate-oldest.sqlite3\t\n4\tstate-in-run.sqlite3\t2026-12-08T00:59:15Z\n";
+        let mut gh = fixture(
+            "read-grace",
+            vec![
+                ok(&release),
+                ok(&format!(
+                    "{retained}5\tstate-expired.sqlite3\t2026-12-08T00:39:59Z\n6\tstate-missing.sqlite3\n"
+                )),
+                ok(""),
+                ok(""),
+            ],
+        );
+        gh.wall_clock = || Ok(outreach_core::gates::stamp(&"2026-12-08T01:00:00Z".into()).unwrap());
+        assert_eq!(gh.prune_snapshots(&BTreeSet::new(), true).unwrap(), 2);
+        assert!(
+            gh.transport.calls[1]
+                .last()
+                .unwrap()
+                .contains(".created_at")
+        );
+        assert_eq!(gh.transport.calls[1][1], "--paginate");
+        assert!(gh.transport.calls[2].last().unwrap().ends_with("/5"));
+        assert!(gh.transport.calls[3].last().unwrap().ends_with("/6"));
+        gh.transport.outputs = vec![
+            ok(&release),
+            fail("file_count limited"),
+            ok(&release),
+            ok(retained),
+            ok(""),
+            ok(&release),
+            ok(""),
+        ]
+        .into();
+        let start = gh.transport.calls.len();
+        let bytes = b"new synthetic checkpoint";
+        gh.upload_retained(&format!("state-{}.sqlite3", sha256(bytes)), bytes)
+            .unwrap();
+        let calls = &gh.transport.calls[start..];
+        assert_eq!(calls.len(), 7);
+        assert!(calls[3].last().unwrap().contains("state-"));
+        assert!(calls[4].last().unwrap().ends_with("/4"));
+        assert_eq!(calls[6][..2], ["release", "upload"]);
+        assert!(gh.transport.outputs.is_empty());
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+
+    #[test]
     fn prune_preserves_current_and_two_prior_run_finals() {
         let body = r#"{"schema_version":1,"snapshot":{"name":"state-current.sqlite3"},"run_history":[{"name":"state-previous.sqlite3"},{"name":"state-oldest.sqlite3"}]}"#;
         let release = canonical(&outreach_core::object([
@@ -1223,7 +1299,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            gh.prune_snapshots(&BTreeSet::from(["state-next.sqlite3".into()]))
+            gh.prune_snapshots(&BTreeSet::from(["state-next.sqlite3".into()]), true)
                 .unwrap(),
             1
         );

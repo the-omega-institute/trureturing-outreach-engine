@@ -29,7 +29,7 @@ class Remote(Releases):
     upload_retained=control.Releases.upload_retained
     def __init__(self):super().__init__();self.files={};self.downloaded=[]
     def ensure(self):pass
-    def prune_snapshots(self,*args):pass
+    def prune_snapshots(self,*args,**kwargs):pass
     def prune_logs(self,*args,**kwargs):pass
     def evict_oldest_log(self,*args):return 0
     def prune_ingested(self,receipts=None):pass
@@ -618,7 +618,7 @@ class TickBudgetTests(unittest.TestCase):
                 limited=False
                 raise RuntimeError('file_count limited')
             return upload(path)
-        def prune(*args):
+        def prune(*args,**kwargs):
             self.assertIsNone(getattr(self.remote,'tick',None), 'Required checkpoint pruning cannot be deferred')
             pruned.append(args)
         self.remote.upload=upload_at_limit;self.remote.prune_snapshots=prune

@@ -507,35 +507,61 @@ stops without creating or publishing. With zero drafts, recovery inventories
 checksum checks before its publication receipt is recorded, without a create or
 publish call. Ambiguous or mismatched published records need attention.
 
-An empty observation from two complete narrowed status listings using a form
-validated against a published canary, or from a complete full traversal, saves
-`discovery_empty_at` and records `needs_attention` without a Zenodo write. Only
-a second empty observation in a later run, at least one threshold after that
-saved observation, can allow one replacement create. This creation-authorising
-observation must include a complete full traversal: the published canary does
-not prove that the same query matches drafts. When narrowed listings are empty,
-the extra full traversal runs once both clocks permit creation. Any candidates
-it finds still fence creation. The later creation attempt must also be at least
-one threshold old. Manual per-note dispatch and
-`retry_failed` enforce both clocks immediately before creation; they can adopt
-and verify an existing candidate immediately. Incomplete, inconsistent or
-ambiguous inventories discard the earlier empty observation. Before the POST,
-the private receipt durably records `creation_retry_attempted_at`, consuming that
-single retry. A crash after creation but before the ID is saved can discover the
-result on the next attempt. If inventory still shows nothing, the marker prevents
-another create and records `needs_attention`. A crash after the marker but before
-the POST also leaves the fence in place. Read failures keep the creation fenced.
-For a lost `newversion` response, recovery reads the previous record's concept
-`latest_draft` directly, without relying on indexing. An unsubmitted draft with
-the note keyword, a different ID from the previous published record and the same
-concept handle is adopted under the explicit-recovery checks, even if its
-metadata still names the older revision. It then follows the usual upload and
-verification path. An invalid direct draft stops for attention. If no draft or
-verified publication can be recovered for that concept, recovery never issues
-another `newversion`.
+For either creation path, an empty observation from two complete narrowed
+status listings using a form validated against a published canary, or from a
+complete full traversal, saves `discovery_empty_at` and records `needs_attention`.
+A second empty observation in a later run, at least one threshold after both the
+creation intent and that observation, can allow one replacement create. The
+creation-authorizing observation requires a complete full traversal. Before its
+POST the receipt durably records `creation_retry_attempted_at`, consuming that
+single retry even if the process crashes before the POST or identity save.
+Manual dispatch and `retry_failed` enforce the same clocks and marker.
 
-Rows whose `submitted` state differs from the listed status are skipped and
-counted unless they carry this note's identity. Identity-matching rows are
+New-version discovery reads the retained published parent and reconciles both
+inventory statuses before considering that single guarded retry. A draft can
+retain the older title/version or have no version at all. The shared Rust gate
+requires a fresh parent GET with the retained ID, `submitted=true` and the note
+keyword; an unsubmitted draft with a different ID and the same note keyword;
+a matching nonempty `conceptrecid` or `conceptdoi`, with no conflicting explicit
+identifier; and no ownership by another revision. The parent's `latest_draft`
+must be absent, name that draft, or name the parent itself (Zenodo-RDM).
+A link naming a third ID rejects adoption. Multiple qualifying inventory drafts
+record `ambiguous` and adopt none. The selected draft and parent are read again
+before the ID is saved. Explicit `recover_record` and draft reuse apply the
+same gate; reuse verifies ownership as the selected source revision before its
+atomic supersession and ID transfer.
+
+A distinct new-version POST response uses a fresh read of the retained parent
+as its concept anchor. Diagnostic projection and release writes do not precede
+the save that persists the validated draft ID. Read or policy-process failures
+record `read_error`; diagnostic projection itself is best effort. A successful
+POST with no adoptable draft records `newversion_no_draft`, or `retry_consumed`
+when a retry marker exists. Later discovery can adopt an existing draft even
+after the retry is consumed. If no draft exists, the same two observations,
+grace clocks, complete full inventory and durable marker permit at most one
+retry of the original new-version POST. The retry response passes through the
+same shared parent/draft gate, including when RDM returns an existing draft.
+Unresolved inventory rows carrying the note keyword still fence creation even
+when their mutable identity or concept cannot be verified.
+
+Private evidence is limited to four skipped-row summaries and three response
+summaries. Link key lists and values are omitted. Omitted counters are conservative
+high-water lower bounds, so observing the same evidence twice does not add it
+twice. The Rust release serializer clears this evidence when a record ID or
+publication is retained, and drops evidence first if the encoded state would
+exceed 50,000 bytes. Identity, recovery clocks, reasons and delivery receipts
+(including Mathesis receipts) are never removed to meet that budget. A state
+whose required fields alone exceed the budget fails explicitly with
+`Short-note state required fields alone exceed the 50,000-byte release description limit`,
+without a release edit. The Python adapter validates the native receipt response
+protocol before using its exact serialized bytes. A missing, stale or failed
+`outreach-creation-recovery` helper stops the save with its rebuild command.
+The coordinator and both delivery jobs build or restore that exact executable;
+their binary cache keys include the Rust source, lockfile and toolchain identity.
+
+Rows whose `submitted` state differs from the listed status contribute skip
+counts unless they carry this note's full identity. All valid inventory rows
+remain available to the new-version parent/draft gate. Identity-matching rows are
 classified by their actual state and deduplicated across both listings; a
 matching published record is fully verified before adoption, and a matching
 published record together with a matching draft stops as `ambiguous`. Adoption
@@ -561,6 +587,17 @@ traversal must first save one and wait another threshold. Identity-matching
 conflicts remain incomplete and cannot supply an empty observation. Successful
 empty/too-young observations also remain eligible beyond old read budgets once
 their clocks mature.
+Legacy `prior_lookup` receipts with zero draft and publication candidates, at
+least two pages, a submitted-row skip and no retry marker can also resume reads
+after the existing grace clocks, even when their old read budget is exhausted.
+This covers the old no-draft recovery signature; the legacy receipt supplies no
+empty observation or POST authority. Fresh direct reads and complete inventories
+can establish an existing draft for adoption or the first empty observation.
+Only a later observation satisfying the retry guards can authorize a POST.
+Interrupted inventories retain this read admission through their `running` marker. A saved
+legacy `newversion_no_draft` receipt with an empty-observation timestamp retains
+the scheduling clock exception of `empty` and `too_young`; all retry guards
+still apply at the final creation decision.
 Discovery page and skip counts describe the selected inventory; validation probe
 reads are not added to those counters unless a probe is reused as the target's
 published listing. Public drain output stays count-only; it
@@ -569,7 +606,9 @@ includes no keyword, note ID or query-form index.
 Two spaced inventories reduce the chance of missing delayed indexing or a row
 skipped by changing offset pagination. They cannot prove absence: a committed
 draft may remain unindexed across both observations, or both traversals may skip
-it. A replacement create in that situation can still duplicate the deposit.
+it. A first-version replacement create in that situation can still duplicate
+the deposit. New-version calls are idempotent while a draft exists: the legacy
+API documents repeated calls as having no effect, and RDM returns that draft.
 When that risk is suspected, inspect the original handle and use explicit
 recovery rather than authorizing replacement from the index. Never clear the
 receipt, empty-inventory timestamp or retry marker, restage changed bytes as the
@@ -578,7 +617,8 @@ same revision, or change its producer or Mathesis collection receipt.
 To request recovery now, dispatch `action=notes`, `note_action=publish`, `note_id`
 and `note_revision`, leaving `recover_record` empty. Adoption and verification
 can run immediately; an empty listing records attention and retains the creation
-and second-inventory grace periods for the selected immutable request. For example:
+grace period for the selected immutable request. Both creation paths use the
+second-inventory grace period before their single guarded retry. For example:
 
 ```sh
 gh workflow run outreach-control.yml \

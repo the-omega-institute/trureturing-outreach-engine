@@ -46,7 +46,7 @@ MAX_DISCOVERY_ATTEMPTS = 6
 MAX_DISCOVERY_BACKOFF_SECONDS = 24 * 3600
 RETRYABLE_DISCOVERY_REASONS = {'page_cap', 'duplicate', 'duplicate_conflict', 'read_error', 'malformed',
                              'empty', 'too_young', 'retry_consumed',
-                             'newversion_waiting_inventory'}
+                             'newversion_no_draft', 'newversion_waiting_inventory'}
 MIN_CREATION_RECOVERY_SECONDS = 1800
 DEFAULT_CREATION_RECOVERY_SECONDS = 3600
 INITIAL_NOTES = 'Versioned short-note artifacts and publication receipts.'
@@ -62,30 +62,16 @@ def validate_recovery_seconds(value):
     return value
 
 
-def creation_observed_at(entry):
-    """The later durable creation attempt; reject missing/naive timestamps."""
-    stamps = [datetime.fromisoformat(entry[key].replace('Z', '+00:00')) for key in
-              ('requested_at', 'creation_retry_attempted_at') if key in entry]
-    if 'requested_at' not in entry or any(stamp.tzinfo is None for stamp in stamps):
-        raise ValueError('Creation intent needs timezone-aware timestamps')
-    return max(stamps)
-
-
 def pending_creation_discovery(entry):
-    """Recognize retryable discovery, including #40's reasonless private state."""
-    discovery = entry.get('discovery')
-    if entry.get('phase') != 'needs_attention' or not isinstance(discovery, dict):
-        return False
-    reason = discovery.get('reason')
-    if reason == 'running':
-        # A durable running marker means that the process died after the
-        # attempt was counted. Its prior reason decides whether a scheduled
-        # drain may resume it. Legacy running rows with the pending marker are
-        # still retryable; an unmarked row remains terminal.
-        if 'previous_reason' not in discovery:
-            return bool(entry.get('discovery_pending'))
-        return discovery.get('previous_reason') in RETRYABLE_DISCOVERY_REASONS
-    return 'reason' not in discovery or reason in RETRYABLE_DISCOVERY_REASONS
+    """Retain the Rust scheduler's retryability across an interrupted inventory."""
+    request = {'schema': 'outreach.creation-recovery.v1', 'entry': entry}
+    result = subprocess.run(
+        [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+    response = json.loads(result.stdout)
+    if response.get('schema') != request['schema'] or type(response.get('pending')) is not bool:
+        raise ValueError('Native creation-recovery result invalid')
+    return response['pending']
 
 
 def encode(value):
@@ -388,9 +374,28 @@ class GitHub:
         # state.json asset would delete the only receipt before uploading it.
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'state.json'
-            path.write_bytes(encode(state))
-            if path.stat().st_size > 50000:
-                raise ValueError('Receipt exceeds the release description size budget')
+            helper_error = ('Native short-note receipt helper is missing, stale, or failed; '
+                            'rebuild with: cd rust && cargo build --locked --release --bin outreach-creation-recovery')
+            oversized = 'Short-note state required fields alone exceed the 50,000-byte release description limit'
+            try:
+                result = subprocess.run(
+                    [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+                    input=json.dumps({'schema': 'outreach.receipt-state.v1', 'state': state}),
+                    text=True, capture_output=True, timeout=30, check=True)
+            except subprocess.CalledProcessError as error:
+                if error.stderr and error.stderr.strip() == oversized:
+                    raise ValueError(oversized) from error
+                raise RuntimeError(helper_error) from error
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(helper_error) from error
+            try:
+                response = json.loads(result.stdout)
+            except (ValueError, TypeError) as error:
+                raise RuntimeError(helper_error) from error
+            if (not isinstance(response, dict) or response.get('schema') != 'outreach.receipt-state.v1'
+                    or not isinstance(response.get('body'), str)):
+                raise RuntimeError(helper_error)
+            path.write_bytes(response['body'].encode())
             self.run('release', 'edit', tag, '--repo', self.repo, '--notes-file', str(path))
 
     def delete_asset(self, tag, name):
@@ -511,7 +516,9 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
     an unindexed deposit does not exist. A page cap never establishes absence.
     """
     records, seen = [], {}
-    diagnostic = {'pages': 0, 'skipped_submitted': 0, 'skipped_identity': 0, 'reason': None}
+    diagnostic = {'pages': 0, 'skipped_submitted': 0, 'skipped_identity': 0, 'reason': None,
+                  'unsubmitted_keywords': set()}
+    evidence = {}
     for page in range(1, page_budget + 1):
         parameters = {'size': DEPOSITION_PAGE_SIZE, 'page': page,
                       'all_versions': 'true', 'sort': 'mostrecent'}
@@ -536,13 +543,24 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
             reduced = subprocess.run(
                 [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
                 input=json.dumps({'schema': 'outreach.deposition-page.v1', 'rows': rows, 'seen': seen,
-                                  'identity_matches': identity_matches}),
+                                  'identity_matches': identity_matches, 'diagnostics': evidence,
+                                  'note_id': note['id'], 'revision': str(note['revision'])}),
                 text=True, capture_output=True, timeout=30, check=True)
             reduced = json.loads(reduced.stdout)
             seen = reduced['seen']
+            evidence = reduced['diagnostics']
+            diagnostic['evidence'] = evidence
         except Exception:
             diagnostic['reason'] = 'read_error'
             return records, diagnostic
+        # Preserve keyword evidence before revision matching and deduplication:
+        # a changed row can inherit older metadata and still fence a retry.
+        diagnostic['unsubmitted_keywords'].update(
+            keyword for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and row.get('submitted') is False
+            and isinstance(row.get('metadata'), dict)
+            and isinstance(row['metadata'].get('keywords'), list)
+            for keyword in row['metadata']['keywords'] if isinstance(keyword, str))
         for counter in ('duplicate_rows', 'changed_unrelated_rows'):
             if reduced[counter]:
                 diagnostic[counter] = diagnostic.get(counter, 0) + reduced[counter]
@@ -661,6 +679,79 @@ def remote_note_identity(actual, note):
                     for found, expected in zip(creators, note['creators'])))
 
 
+def creation_diagnostics(discovery, addition=None, *, source=None, response=None):
+    """Best-effort evidence; projection failures must never interrupt recovery."""
+    request = {'schema': 'outreach.creation-diagnostics.v1', 'discovery': discovery,
+               'addition': addition}
+    if source is not None:
+        request.update(source=source, response=response)
+    try:
+        result = subprocess.run(
+            [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+            input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+        response = json.loads(result.stdout)
+        return response if isinstance(response, dict) else {}
+    except Exception:
+        return {}
+
+
+def newversion_draft_recovery(prior, state, note, draft=None, *, original_record_id=None, parent=None,
+                              candidate=None):
+    """Adapt direct Zenodo reads to the Rust new-version recovery policy."""
+    request = {'schema': 'outreach.newversion-draft.v1', 'prior': prior,
+               'versions': state['versions'], 'revision': str(note['revision']), 'note_id': note['id']}
+    if draft is not None:
+        request['draft'] = draft
+    if original_record_id is not None:
+        request['original_record_id'] = original_record_id
+    if parent is not None:
+        request['parent'] = parent
+    if candidate is not None:
+        request['candidate'] = candidate
+    result = subprocess.run(
+        [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+    response = json.loads(result.stdout)
+    if (response.get('schema') != request['schema']
+            or response.get('action') not in {'read', 'read_parent', 'adopt', 'newversion_no_draft',
+                                              'newversion_draft_rejected', 'malformed'}):
+        raise ValueError('Native new-version recovery result invalid')
+    return response
+
+
+def newversion_inventory_recovery(parent, rows, state, note, original_record_id):
+    """Transport the inventory to Rust's shared parent/draft adoption gate."""
+    result = subprocess.run(
+        [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+        input=json.dumps({'schema': 'outreach.newversion-inventory.v1', 'parent': parent,
+                          'rows': rows, 'versions': state['versions'], 'note_id': note['id'],
+                          'revision': str(note['revision']), 'original_record_id': original_record_id}),
+        text=True, capture_output=True, timeout=30, check=True)
+    return json.loads(result.stdout)
+
+
+def empty_creation_recovery(entry, prior, counts, full, recovery_seconds, stamp, note_id,
+                            unsubmitted_keywords):
+    """Supply completed inventory evidence to the shared Rust retry policy."""
+    request = {'schema': 'outreach.empty-creation.v1', 'entry': entry,
+               'note_id': note_id,
+               'inventory': {**counts, 'complete': True, 'full': full,
+                             'unsubmitted_keywords': sorted(unsubmitted_keywords)},
+               'recovery_seconds': recovery_seconds, 'observed_at': stamp}
+    if prior is not None:
+        request['prior'] = prior
+    result = subprocess.run(
+        [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+    response = json.loads(result.stdout)
+    if (response.get('schema') != request['schema']
+            or response.get('action') not in {'empty', 'too_young', 'full_inventory', 'retry',
+                                              'retry_consumed', 'incomplete',
+                                              'newversion_draft_rejected', 'newversion_no_draft', 'malformed'}):
+        raise ValueError('Native empty-creation recovery result invalid')
+    return response['action']
+
+
 def check_remote_metadata(record, note):
     actual = record['metadata']
     if (not remote_note_identity(actual, note)
@@ -675,11 +766,14 @@ def check_remote_metadata(record, note):
 def discover_creation(note, package, directory, state, entry, previous, save, zenodo,
                       recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, *, retained_states=None,
                       discovery_max_pages=None):
-    """Reconcile a lost create by inventory; authorize at most one recovery POST."""
+    """Reconcile uncertain creation and durably fence its single retry."""
     counts = {'draft_candidates': 0, 'published_candidates': 0, 'pages': 0, 'skipped_submitted': 0}
-    private = {}
+    private = creation_diagnostics(entry.get('discovery'))
+    full = False
     page_budget = validate_discovery_max_pages(discovery_max_pages)
     candidates = {'draft': {}, 'published': {}}
+    observed_rows = []
+    unsubmitted_keywords = set()
 
     validate_recovery_seconds(recovery_seconds)
 
@@ -695,9 +789,12 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         raise RuntimeError('Zenodo recovery needs_attention: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
 
     def observe(rows, diagnostic, *, count_pages=True):
+        nonlocal private
         # Public discovery counts describe the selected inventory. Canary
         # probes are validation reads and stay private; their matching rows are
         # still retained so an unusual index response can fence creation.
+        unsubmitted_keywords.update(diagnostic.get('unsubmitted_keywords', []))
+        private = {**private, **creation_diagnostics(private, diagnostic.get('evidence'))}
         if count_pages:
             counts['pages'] += diagnostic['pages']
             counts['skipped_submitted'] += diagnostic['skipped_submitted']
@@ -707,6 +804,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         if count_pages and diagnostic['skipped_identity']:
             counts['skipped_identity'] = counts.get('skipped_identity', 0) + diagnostic['skipped_identity']
         for row in rows:
+            observed_rows.append(row)
             if remote_note_identity(row['metadata'], note):
                 actual_status = 'published' if row['submitted'] else 'draft'
                 candidates[actual_status][str(row['id'])] = row
@@ -739,17 +837,22 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             and canary[1] in row['metadata']['keywords'] for row in rows)
 
     def full_inventory():
+        nonlocal full
         rows = inventory('draft')
         # Published records with pending edits can appear among drafts even
         # when filtering works. Only the verified canary establishes coverage.
         if not contains_canary(rows):
             inventory('published')
+        full = True
 
-    def read_record(path, expected_id=None):
+    def read_record(path, expected_id=None, *, source=None):
+        nonlocal private
         try:
             record = zenodo.request('GET', path)
         except Exception:
             attention('read_error')
+        if source is not None:
+            private = {**private, **creation_diagnostics(private, source=source, response=record)}
         if (not isinstance(record, dict) or not isinstance(record.get('metadata'), dict)
                 or not re.fullmatch(r'[1-9][0-9]*', str(record.get('id', '')))
                 or type(record.get('submitted')) is not bool):
@@ -757,6 +860,12 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         if expected_id is not None and str(record['id']) != str(expected_id):
             attention('identity_mismatch')
         return record
+
+    def draft_decision(*args, **kwargs):
+        try:
+            return newversion_draft_recovery(*args, **kwargs)
+        except Exception:
+            attention('read_error')
 
     attempts = entry.get('discovery_attempts', 0)
     if type(attempts) is not int or attempts < 0:
@@ -773,7 +882,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         elif 'reason' in old_discovery:
             previous_reason = old_discovery.get('reason')
             have_previous_reason = previous_reason is not None
-    running_discovery = {**counts, 'reason': 'running'}
+    running_discovery = {**counts, **private, 'reason': 'running'}
     if have_previous_reason:
         running_discovery['previous_reason'] = previous_reason
     entry.update(discovery_attempts=attempts + 1, discovery_attempted_at=now(),
@@ -784,6 +893,8 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         entry['discovery_pending'] = True
     elif have_previous_reason and previous_reason in RETRYABLE_DISCOVERY_REASONS:
         entry['discovery_pending'] = True
+    elif old_pending:
+        entry['discovery_pending'] = True
     else:
         entry.pop('discovery_pending', None)
     # Count even an interrupted traversal against the scheduled read budget.
@@ -791,33 +902,28 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
 
     # A lost newversion response has a stronger handle than the search index.
     # The concept's direct latest_draft may still inherit the previous revision's
-    # metadata. Apply explicit recovery's keyword/concept checks before any write.
+    # metadata. Its status and concept handle, rather than mutable metadata,
+    # decide whether it is safe to adopt.
     prior = direct_draft = None
     if previous:
-        prior = read_record(f"/deposit/depositions/{previous['record_id']}", previous['record_id'])
+        prior = read_record(f"/deposit/depositions/{previous['record_id']}", previous['record_id'], source='prior_get')
         keywords = prior['metadata'].get('keywords')
         if (not prior['submitted'] or not isinstance(keywords, list)
                 or 'trureturing-note:' + note['id'] not in keywords):
             attention('identity_mismatch')
-        try:
-            latest_path = prior['links']['latest_draft']
-            if not isinstance(latest_path, str):
-                raise ValueError('Expected a latest draft handle')
-        except (ValueError, KeyError, TypeError):
+        decision = draft_decision(prior, state, note)
+        if decision['action'] == 'read':
+            record = read_record(decision['path'], decision['record_id'], source='draft_get')
+            decision = draft_decision(prior, state, note, record)
+            if decision['action'] == 'adopt':
+                # Keep this stronger handle even with inherited metadata, but
+                # check both listings for a publication before adopting it.
+                direct_draft = record
+                candidates['draft'][str(record['id'])] = record
+        if decision['action'] == 'malformed':
             attention('malformed')
-        record = read_record(latest_path)
-        keywords = record['metadata'].get('keywords')
-        if not record['submitted']:
-            valid = (str(record['id']) != str(previous['record_id'])
-                     and isinstance(keywords, list) and 'trureturing-note:' + note['id'] in keywords)
-            if not valid:
-                attention('identity_mismatch')
-            # Keep this stronger handle even with inherited metadata, but check
-            # both listings for a publication before adopting the direct draft.
-            direct_draft = record
-            candidates['draft'][str(record['id'])] = record
 
-    # Query syntax is undocumented for the legacy API. Validate the same form
+    # Legacy search field names vary across backends. Validate the same form
     # against a known publication on every attempt before trusting an empty
     # narrowed inventory. Probes also retain target identities: even a failed
     # probe can reveal an existing deposit and must fence another creation.
@@ -843,28 +949,38 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
     else:
         full_inventory()
 
-    clocks = None
-    if not any(candidates.values()) and prior is None and not entry.get('creation_retry_attempted_at'):
-        stamp = now()
-        try:
-            current = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-            attempted = creation_observed_at(entry)
-            empty_at = entry.get('discovery_empty_at')
-            empty = datetime.fromisoformat(empty_at.replace('Z', '+00:00')) if empty_at is not None else None
-            if empty is not None and empty.tzinfo is None:
-                raise ValueError('Discovery observation needs a timezone')
-        except (ValueError, TypeError, AttributeError):
-            attention('malformed')
-        clocks = stamp, current, attempted, empty_at, empty
-        if (query is not None and empty is not None
-                and (current - attempted).total_seconds() >= recovery_seconds
-                and (current - empty).total_seconds() >= recovery_seconds):
-            # Do this once, at the creation-authorising observation. Draft
-            # indexing may differ from the published canary's query behavior.
+    def reconcile_inventory_drafts():
+        nonlocal prior
+        if previous:
+            prior = read_record(f"/deposit/depositions/{previous['record_id']}",
+                                previous['record_id'], source='prior_get')
+            try:
+                ids = newversion_inventory_recovery(prior, observed_rows, state, note, previous['record_id'])
+            except Exception:
+                attention('read_error')
+            for record_id in ids:
+                candidates['draft'][record_id] = next(row for row in observed_rows if str(row['id']) == record_id)
+            counts['draft_candidates'] = len(candidates['draft'])
+            if sum(len(matches) for matches in candidates.values()) > 1:
+                attention('ambiguous')
+
+    reconcile_inventory_drafts()
+
+    retry_decision = None
+    stamp = now()
+    if not any(candidates.values()):
+        retry_decision = empty_creation_recovery(
+            entry, prior, counts, full, recovery_seconds, stamp, note['id'], unsubmitted_keywords)
+        if retry_decision == 'full_inventory':
+            # Draft indexing may differ from the published canary. A full
+            # traversal can find inherited drafts and fences first creation.
             full_inventory()
+            reconcile_inventory_drafts()
+            retry_decision = empty_creation_recovery(
+                entry, prior, counts, full, recovery_seconds, stamp, note['id'], unsubmitted_keywords)
     if candidates['published']:
         candidate = next(iter(candidates['published'].values()))
-        record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'])
+        record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'], source='draft_get')
         if not record['submitted'] or not record.get('doi'):
             attention('verification')
         if prior and not any(prior.get(key) and str(prior[key]) == str(record.get(key))
@@ -879,32 +995,28 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             attention('verification')
     elif candidates['draft']:
         candidate = next(iter(candidates['draft'].values()))
-        record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'])
-        if direct_draft:
-            # The direct concept handle may still carry the prior revision.
-            keywords = record['metadata'].get('keywords')
-            if (record['submitted'] or not isinstance(keywords, list)
-                    or 'trureturing-note:' + note['id'] not in keywords):
-                attention('identity_mismatch')
+        record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'], source='draft_get')
+        if prior:
+            # Reread both retained handles immediately before adoption. The
+            # listing and the POST response never supply their own anchor.
+            prior = read_record(f"/deposit/depositions/{previous['record_id']}",
+                                previous['record_id'], source='prior_get')
+            decision = draft_decision(prior, state, note, candidate=record,
+                                      original_record_id=previous['record_id'])
+            if decision['action'] != 'adopt':
+                attention(decision['action'])
         elif not remote_note_identity(record['metadata'], note) or record['submitted']:
             attention('identity_mismatch')
-        if prior and not direct_draft:
-            # The direct concept lookup above did not identify this draft.
-            attention('prior_lookup')
     else:
-        if prior:
-            attention('prior_lookup')
-        if entry.get('creation_retry_attempted_at'):
-            attention('retry_consumed')
-        stamp, current, attempted, empty_at, empty = clocks
-        if empty_at is None:
+        if retry_decision == 'empty':
             entry['discovery_empty_at'] = stamp
-            attention('empty', keep_empty=True)
+            attention('newversion_no_draft' if prior else 'empty', keep_empty=True)
         # Enforce both clocks at the final creation decision, including
         # manual dispatch and retry_failed. Adoption above needs no delay.
-        if ((current - attempted).total_seconds() < recovery_seconds
-                or (current - empty).total_seconds() < recovery_seconds):
+        if retry_decision == 'too_young':
             attention('too_young', keep_empty=True)
+        if retry_decision != 'retry':
+            attention(retry_decision)
         entry.pop('discovery_pending', None)
         entry.update(phase='creating', discovery={**counts, **private}, creation_retry_attempted_at=stamp,
                      discovery_attempts=0)
@@ -915,12 +1027,13 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         return None
     entry.pop('discovery_pending', None)
     entry.pop('discovery_empty_at', None)
-    entry.update(record_id=record['id'], phase='uploading', discovery={**counts, **private})
+    entry.update(record_id=record['id'], phase='uploading',
+                 discovery={**counts, **{key: value for key, value in private.items() if key == 'query_form_index'}})
     save(state)
     return record
 
 
-def create_deposition(metadata, state, entry, previous, save, zenodo):
+def create_deposition(metadata, state, entry, previous, save, zenodo, note):
     try:
         response = (zenodo.request('POST', f"/deposit/depositions/{previous['record_id']}/actions/newversion")
                     if previous else zenodo.request('POST', '/deposit/depositions', {'metadata': metadata}))
@@ -933,8 +1046,54 @@ def create_deposition(metadata, state, entry, previous, save, zenodo):
                 entry['discovery_pending'] = True
             save(state)
         raise
-    record = zenodo.request('GET', response['links']['latest_draft']) if previous else response
+    if previous:
+        # Keep raw observations in memory until the identity decision. Successful
+        # adoption has no diagnostic subprocess or intermediate release write.
+        observations = [('newversion_post', response)]
+        record = prior = response
+        reason = None
+        try:
+            decision = newversion_draft_recovery(prior, state, note, original_record_id=previous['record_id'])
+            if decision['action'] == 'read_parent':
+                parent = zenodo.request('GET', decision['path'])
+                observations.append(('prior_get', parent))
+                decision = newversion_draft_recovery(
+                    prior, state, note, original_record_id=previous['record_id'], parent=parent)
+            if decision['action'] in {'newversion_no_draft', 'malformed'}:
+                prior = zenodo.request('GET', f"/deposit/depositions/{previous['record_id']}")
+                observations.append(('prior_get', prior))
+                decision = newversion_draft_recovery(prior, state, note, original_record_id=previous['record_id'])
+            if decision['action'] == 'read':
+                record = zenodo.request('GET', decision['path'])
+                observations.append(('draft_get', record))
+                parent = zenodo.request('GET', f"/deposit/depositions/{previous['record_id']}")
+                observations.append(('prior_get', parent))
+                decision = newversion_draft_recovery(parent, state, note, candidate=record,
+                                                   original_record_id=previous['record_id'])
+            if decision['action'] != 'adopt':
+                # A malformed parent GET can request another parent read. It
+                # never becomes an unknown, non-retryable discovery reason.
+                reason = ('malformed' if decision['action'] in {'read', 'read_parent'} else decision['action'])
+                if reason == 'newversion_no_draft' and 'creation_retry_attempted_at' in entry:
+                    reason = 'retry_consumed'
+        except Exception:
+            reason = 'read_error'
+        if reason is not None:
+            evidence = entry.get('discovery', {})
+            for source, observed in observations:
+                evidence = {**evidence, **creation_diagnostics(evidence, source=source, response=observed)}
+            entry.update(phase='needs_attention', discovery={**evidence, 'reason': reason})
+            if reason in RETRYABLE_DISCOVERY_REASONS:
+                entry['discovery_pending'] = True
+            else:
+                entry.pop('discovery_pending', None)
+            save(state)
+            raise RuntimeError('Zenodo new-version recovery needs_attention')
+    else:
+        record = response
     entry.update(record_id=record['id'], phase='uploading')
+    # Evidence is no longer needed once the recovery handle is durable.
+    entry.pop('discovery', None)
     save(state)
 
 
@@ -992,8 +1151,12 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
                 raise ValueError('Draft reuse must retain the same note identity')
             if previous:
                 prior = zenodo.request('GET', f"/deposit/depositions/{previous['record_id']}")
-                draft = zenodo.request('GET', prior['links']['latest_draft'])
-                if str(draft['id']) != str(record['id']):
+                # Verify ownership as the explicitly selected source revision;
+                # the ID transfer below supersedes that revision atomically.
+                decision = newversion_draft_recovery(
+                    prior, state, {**note, 'revision': reuse_draft_from}, candidate=record,
+                    original_record_id=previous['record_id'])
+                if decision['action'] != 'adopt':
                     raise ValueError('Draft reuse must retain the existing Zenodo concept')
             elif not old.get('record_id') and record['metadata'].get('version') != str(reuse_draft_from):
                 raise ValueError('Recovered draft is not the requested original revision')
@@ -1002,13 +1165,13 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
         state['versions'][revision] = entry
         save(state)
         if not entry.get('record_id'):
-            create_deposition(metadata, state, entry, previous, save, zenodo)
+            create_deposition(metadata, state, entry, previous, save, zenodo, note)
     elif not entry.get('record_id'):
         if discover and recover_record is None and reuse_draft_from is None:
             record = discover_creation(note, package, directory, state, entry, previous, save, zenodo, recovery_seconds,
                                        retained_states=retained_states, discovery_max_pages=discovery_max_pages)
             if record is None:
-                create_deposition(metadata, state, entry, previous, save, zenodo)
+                create_deposition(metadata, state, entry, previous, save, zenodo, note)
         elif recover_record is None:
             raise RuntimeError('Uncertain Zenodo creation: inspect the account and rerun with --recover-record ID; no second deposit was created')
         else:
@@ -1021,10 +1184,12 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
                 raise ValueError('Recovery must name the new draft, not the old published version')
             if previous:
                 prior_record = zenodo.request('GET', f"/deposit/depositions/{previous['record_id']}")
-                draft = zenodo.request('GET', prior_record['links']['latest_draft'])
-                if str(draft['id']) != str(record['id']):
+                decision = newversion_draft_recovery(
+                    prior_record, state, note, candidate=record, original_record_id=previous['record_id'])
+                if decision['action'] != 'adopt':
                     raise ValueError('Recovery must use the existing concept\'s latest draft')
             entry['record_id'], entry['phase'] = record['id'], 'uploading'
+            entry.pop('discovery', None)
             save(state)
     record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
     if not record.get('submitted'):

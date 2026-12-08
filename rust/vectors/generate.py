@@ -477,6 +477,32 @@ def workflow_vectors():
             'vectors': vectors}
 
 
+def snapshot_retention_vectors():
+    now = datetime(2026, 12, 8, 1, tzinfo=timezone.utc).timestamp()
+    rows = [[str(i), f'state-{i:02}.sqlite3',
+             datetime.fromtimestamp(now + delta, timezone.utc).isoformat().replace('+00:00', 'Z')]
+            for i, delta in enumerate([-1201, -1200, -1199.5, -100, -45, -2, -1, 0, 1])]
+    rows += [['missing', 'state-missing.sqlite3'],
+             ['empty', 'state-empty.sqlite3', ''],
+             ['invalid', 'state-invalid.sqlite3', 'invalid'],
+             ['naive', 'state-naive.sqlite3', '2026-12-08T00:59:00'],
+             ['offset', 'state-offset.sqlite3', '2026-12-08T08:59:00+08:00']]
+    vectors = []
+    for at in (now, now + 1200, now + 1201):
+        for protected in ([], ['state-07.sqlite3'], ['state-07.sqlite3', 'state-06.sqlite3',
+                                                   'state-05.sqlite3', 'state-04.sqlite3']):
+            vectors.append({'now': at, 'rows': rows, 'protected': protected,
+                            'grace': sorted(control.snapshot_read_grace(rows, set(protected), at))})
+    # Timestamp ties and API order must not change which six extras survive.
+    tied = [[str(i), f'state-{i:02}.sqlite3', '2026-12-08T00:59:00Z'] for i in range(12)]
+    rng = random.Random(SEED)
+    for _ in range(4):
+        rng.shuffle(tied)
+        vectors.append({'now': now, 'rows': copy.deepcopy(tied), 'protected': ['state-11.sqlite3'],
+                        'grace': sorted(control.snapshot_read_grace(tied, {'state-11.sqlite3'}, now))})
+    return vectors
+
+
 def generate():
     from unicode_vectors import vectors as unicode_vectors
     envelopes, verification = envelope_vectors()
@@ -496,6 +522,7 @@ def generate():
                 'identities': identity_vectors(), 'rejections': [{'input': raw} for raw in rejected],
                 'events': event_vectors(), 'serialization': serialization_vectors(),
                 'ordered': ordered_vectors(), 'equality': equality_vectors(),
+                'snapshot_retention': snapshot_retention_vectors(),
                 # Python accepts this input; the explicit Rust resource bound
                 # is a deliberate divergence, not a Python rejection oracle.
                 'depth_limits': [{'input': '[' * 513 + '0' + ']' * 513,

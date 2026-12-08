@@ -1,5 +1,310 @@
-//! Admission to a read/reconcile pass, never authorization to create a deposit.
+//! Creation reconciliation with one guarded retry for either creation path.
 use crate::{Value, gates::instant_micros};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewversionDraft {
+    Read { path: String, record_id: String },
+    ReadParent { path: String, record_id: String },
+    Adopt,
+    NoDraft,
+    Rejected,
+    Malformed,
+}
+
+fn deposition_id(value: &Value) -> Option<String> {
+    let id = match value {
+        Value::String(id) => id.clone(),
+        Value::Number(id) => id.to_string(),
+        _ => return None,
+    };
+    (!id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+fn same_concept(prior: &Value, draft: &Value) -> bool {
+    let mut matched = false;
+    for key in ["conceptrecid", "conceptdoi"] {
+        let identity = |record: &Value| match &record[key] {
+            Value::String(value) if !value.is_empty() => Some(value.clone()),
+            Value::Number(value) => Some(value.to_string()),
+            _ => None,
+        };
+        if let (Some(prior), Some(draft)) = (identity(prior), identity(draft)) {
+            // A matching identifier cannot override another explicit conflict.
+            if prior != draft {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn adoptable_draft(
+    prior: &Value,
+    draft: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> bool {
+    let Some(id) = deposition_id(&draft["id"]) else {
+        return false;
+    };
+    let Some(versions) = versions.as_object() else {
+        return false;
+    };
+    draft["submitted"] == false
+        && deposition_id(&prior["id"]) != Some(id.clone())
+        && same_concept(prior, draft)
+        && has_note_keyword(draft, note_id)
+        && !versions.iter().any(|(number, entry)| {
+            number != revision && deposition_id(&entry["record_id"]) == Some(id.clone())
+        })
+}
+
+fn has_note_keyword(record: &Value, note_id: &str) -> bool {
+    record["metadata"]["keywords"]
+        .as_array()
+        .is_some_and(|keywords| {
+            keywords.contains(&Value::from(format!("trureturing-note:{note_id}")))
+        })
+}
+
+fn latest_draft_id(prior: &Value) -> Result<Option<String>, ()> {
+    let links = &prior["links"];
+    if !links.is_null() && !links.is_object() {
+        return Err(());
+    }
+    let latest = &links["latest_draft"];
+    if latest.is_null() {
+        return Ok(None);
+    }
+    let path = latest.as_str().ok_or(())?;
+    let (_, id) = path
+        .trim_end_matches('/')
+        .rsplit_once("/deposit/depositions/")
+        .ok_or(())?;
+    deposition_id(&id.into()).map(Some).ok_or(())
+}
+
+/// The same gate applies to POST bodies, inventory rows and explicit recovery.
+/// The parent always comes from a fresh GET of the retained published ID.
+pub fn newversion_candidate(
+    parent: &Value,
+    draft: &Value,
+    original_id: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> NewversionDraft {
+    let Some(original_id) = deposition_id(original_id) else {
+        return NewversionDraft::Malformed;
+    };
+    let latest = match latest_draft_id(parent) {
+        Ok(latest) => latest,
+        Err(()) => return NewversionDraft::Malformed,
+    };
+    if deposition_id(&parent["id"]) != Some(original_id.clone())
+        || parent["submitted"] != true
+        || !has_note_keyword(parent, note_id)
+        || latest.is_some_and(|id| id != original_id && Some(id) != deposition_id(&draft["id"]))
+        || !adoptable_draft(parent, draft, versions, revision, note_id)
+    {
+        return NewversionDraft::Rejected;
+    }
+    NewversionDraft::Adopt
+}
+
+/// Return every distinct qualifying ID. The caller must reject ambiguity and
+/// reread the selected draft and parent before persisting an adoption.
+pub fn inventory_drafts(
+    parent: &Value,
+    rows: &Value,
+    original_id: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for row in rows.as_array().into_iter().flatten() {
+        if newversion_candidate(parent, row, original_id, versions, revision, note_id)
+            == NewversionDraft::Adopt
+        {
+            let id = deposition_id(&row["id"]).unwrap();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Legacy docs describe a parent response, but Zenodo-RDM returns the draft
+/// itself (including a latest_draft link to itself). A distinct POST response
+/// needs a fresh read of the retained published handle before concept matching;
+/// it must never supply its own concept anchor.
+pub fn newversion_response(
+    response: &Value,
+    parent: Option<&Value>,
+    original_id: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> NewversionDraft {
+    let (Some(original_id), Some(response_id)) =
+        (deposition_id(original_id), deposition_id(&response["id"]))
+    else {
+        return NewversionDraft::Malformed;
+    };
+    if response_id == original_id {
+        return newversion_draft(response, None, versions, revision, note_id);
+    }
+    if response["submitted"] != false {
+        return NewversionDraft::Rejected;
+    }
+    let Some(parent) = parent else {
+        return NewversionDraft::ReadParent {
+            path: format!("/deposit/depositions/{original_id}"),
+            record_id: original_id,
+        };
+    };
+    newversion_candidate(
+        parent,
+        response,
+        &original_id.into(),
+        versions,
+        revision,
+        note_id,
+    )
+}
+
+/// Reconcile the original deposition's documented latest_draft handle. Mutable
+/// title/version metadata can still describe the prior revision after newversion.
+/// NoDraft requests inventory reconciliation; it never authorizes a POST.
+/// Read failures belong to the port and never establish absence.
+pub fn newversion_draft(
+    prior: &Value,
+    draft: Option<&Value>,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> NewversionDraft {
+    let Some(prior_id) = deposition_id(&prior["id"]) else {
+        return NewversionDraft::Malformed;
+    };
+    let latest_id = match latest_draft_id(prior) {
+        Ok(Some(id)) => id,
+        Ok(None) => return NewversionDraft::NoDraft,
+        Err(()) => return NewversionDraft::Malformed,
+    };
+    if latest_id == prior_id {
+        return NewversionDraft::NoDraft;
+    }
+    let path = prior["links"]["latest_draft"].as_str().unwrap();
+    let Some(draft) = draft else {
+        return NewversionDraft::Read {
+            path: path.into(),
+            record_id: latest_id,
+        };
+    };
+    if !versions.is_object() {
+        return NewversionDraft::Malformed;
+    }
+    if deposition_id(&draft["id"]) != Some(latest_id) {
+        return NewversionDraft::Rejected;
+    }
+    newversion_candidate(prior, draft, &prior_id.into(), versions, revision, note_id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmptyCreation {
+    ObserveEmpty,
+    TooYoung,
+    NeedFullInventory,
+    Retry,
+    RetryConsumed,
+    Fenced,
+    NewversionDraftRejected,
+    Malformed,
+}
+
+/// Coverage is supplied by the inventory port only after all selected listings
+/// have completed. A narrowed published-canary query alone cannot permit a POST.
+pub struct CreationInventory {
+    pub complete: bool,
+    pub full: bool,
+    pub draft_candidates: u64,
+    pub published_candidates: u64,
+    pub note_id: String,
+    /// Unique keywords from every unsubmitted row, before revision matching or
+    /// page deduplication. An orphan can still carry the prior revision's title.
+    pub unsubmitted_keywords: Vec<String>,
+}
+
+/// Both first-version and new-version retries use the same revision-local
+/// clocks and marker. Retry obliges the caller to save that marker durably
+/// before invoking the original creation port; it does not perform a write.
+pub fn empty_creation(
+    entry: &Value,
+    prior: Option<&Value>,
+    inventory: &CreationInventory,
+    recovery_seconds: Option<u64>,
+    observed_at: &Value,
+) -> EmptyCreation {
+    if !entry["record_id"].is_null()
+        || !inventory.complete
+        || inventory.draft_candidates != 0
+        || inventory.published_candidates != 0
+    {
+        return EmptyCreation::Fenced;
+    }
+    if let Some(prior) = prior {
+        if prior["submitted"] != true
+            || inventory
+                .unsubmitted_keywords
+                .contains(&format!("trureturing-note:{}", inventory.note_id))
+            || entry["discovery"]["reason"] == "newversion_draft_rejected"
+            || entry["discovery"]["previous_reason"] == "newversion_draft_rejected"
+        {
+            return EmptyCreation::NewversionDraftRejected;
+        }
+        // With no draft body, this policy only resolves the handle. A distinct
+        // handle requires reading and adoption/rejection, never a retry POST.
+        match newversion_draft(prior, None, &Value::Null, "", "") {
+            NewversionDraft::NoDraft => {}
+            NewversionDraft::Malformed => return EmptyCreation::Malformed,
+            _ => return EmptyCreation::NewversionDraftRejected,
+        }
+    }
+    // Presence, even of an invalid/null marker, consumes the retry. Fail closed.
+    if entry.get("creation_retry_attempted_at").is_some() {
+        return EmptyCreation::RetryConsumed;
+    }
+    let Some(delay) = recovery_seconds.filter(|n| *n >= 1800) else {
+        return EmptyCreation::Malformed;
+    };
+    let (Some(now), Some(requested)) = (
+        instant_micros(observed_at),
+        instant_micros(&entry["requested_at"]),
+    ) else {
+        return EmptyCreation::Malformed;
+    };
+    let Some(empty) = entry.get("discovery_empty_at") else {
+        return EmptyCreation::ObserveEmpty;
+    };
+    let Some(empty) = instant_micros(empty) else {
+        return EmptyCreation::Malformed;
+    };
+    if [requested, empty]
+        .iter()
+        .any(|stamp| i128::from(now) - i128::from(*stamp) < i128::from(delay) * 1_000_000)
+    {
+        return EmptyCreation::TooYoung;
+    }
+    if !inventory.full {
+        return EmptyCreation::NeedFullInventory;
+    }
+    EmptyCreation::Retry
+}
 
 const RETRYABLE: &[&str] = &[
     "page_cap",
@@ -10,8 +315,41 @@ const RETRYABLE: &[&str] = &[
     "empty",
     "too_young",
     "retry_consumed",
+    "newversion_no_draft",
     "newversion_waiting_inventory",
 ];
+
+/// Legacy prior_lookup can resume reads only for the old no-draft signature.
+/// This supplies neither an empty observation nor permission for a POST.
+pub fn pending(entry: &Value) -> bool {
+    let discovery = &entry["discovery"];
+    let reason = discovery["reason"].as_str();
+    if entry["phase"] == "needs_attention" && discovery.is_object() {
+        if reason == Some("running") {
+            if discovery.get("previous_reason").is_some() {
+                let reason = discovery["previous_reason"].as_str();
+                reason.is_some_and(|r| RETRYABLE.contains(&r))
+                    || (reason == Some("prior_lookup")
+                        && entry["discovery_pending"] == true
+                        && entry.get("creation_retry_attempted_at").is_none())
+            } else {
+                entry["discovery_pending"] == true
+            }
+        } else if reason == Some("prior_lookup") {
+            discovery["draft_candidates"].as_u64() == Some(0)
+                && discovery["published_candidates"].as_u64() == Some(0)
+                && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
+                && discovery["skipped_submitted"]
+                    .as_u64()
+                    .is_some_and(|n| n >= 1)
+                && entry.get("creation_retry_attempted_at").is_none()
+        } else {
+            discovery.get("reason").is_none() || reason.is_some_and(|r| RETRYABLE.contains(&r))
+        }
+    } else {
+        false
+    }
+}
 
 pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) -> bool {
     let Some(delay) = recovery_seconds.filter(|n| *n >= 1800) else {
@@ -21,21 +359,12 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         return false;
     };
     let discovery = &entry["discovery"];
-    let mut reason = discovery["reason"].as_str();
-    let pending = if entry["phase"] == "needs_attention" && discovery.is_object() {
-        if reason == Some("running") {
-            if discovery.get("previous_reason").is_some() {
-                reason = discovery["previous_reason"].as_str();
-                reason.is_some_and(|r| RETRYABLE.contains(&r))
-            } else {
-                entry["discovery_pending"] == true
-            }
-        } else {
-            discovery.get("reason").is_none() || reason.is_some_and(|r| RETRYABLE.contains(&r))
-        }
+    let reason = if discovery["reason"] == "running" {
+        discovery["previous_reason"].as_str()
     } else {
-        false
+        discovery["reason"].as_str()
     };
+    let pending = pending(entry);
     if (entry["phase"] != "creating" && !pending) || !entry["record_id"].is_null() {
         return false;
     }
@@ -67,7 +396,7 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
     // failures cannot permanently strand this later, successful observation.
     // The existing reconciler must still repeat the inventories and enforce its
     // single durable replacement-creation marker before any POST.
-    let waiting_on_clock = matches!(reason, Some("empty" | "too_young"))
+    let waiting_on_clock = matches!(reason, Some("empty" | "too_young" | "newversion_no_draft"))
         && pending
         && matches!(empty, Some(Some(_)))
         && discovery["draft_candidates"].as_u64() == Some(0)
@@ -85,10 +414,12 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         && discovery["published_candidates"].as_u64() == Some(0)
         && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
         && entry.get("creation_retry_attempted_at").is_none();
+    let legacy_prior = reason == Some("prior_lookup") && pending;
     if attempts >= 6
         && reason != Some("newversion_waiting_inventory")
         && !waiting_on_clock
         && !repaired_overlap
+        && !legacy_prior
     {
         return false;
     }
@@ -100,7 +431,7 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
             return false;
         }
         if !waiting_on_clock {
-            let backoff = if repaired_overlap {
+            let backoff = if repaired_overlap || legacy_prior {
                 delay
             } else {
                 delay
@@ -118,7 +449,651 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object;
     use outreach_canon::CanonValue;
+
+    fn parse(raw: &str) -> Value {
+        CanonValue::parse(raw).unwrap().into_value()
+    }
+
+    #[test]
+    fn newversion_uses_the_original_handle_and_accepts_inherited_metadata() {
+        let prior = parse(
+            r#"{"id":1,"submitted":true,"metadata":{"keywords":["trureturing-note:example-note"]},"conceptrecid":"100","links":{"latest_draft":"https://zenodo.org/api/deposit/depositions/2"}}"#,
+        );
+        let draft = parse(
+            r#"{"id":"2","conceptrecid":100,"submitted":false,"metadata":{"keywords":["trureturing-note:example-note"],"version":"1","title":"Prior example"}}"#,
+        );
+        let versions = parse(r#"{"1":{"record_id":1},"2":{"phase":"creating"}}"#);
+        assert_eq!(
+            newversion_draft(&prior, None, &versions, "2", "example-note"),
+            NewversionDraft::Read {
+                path: "https://zenodo.org/api/deposit/depositions/2".into(),
+                record_id: "2".into(),
+            }
+        );
+        assert_eq!(
+            newversion_draft(&prior, Some(&draft), &versions, "2", "example-note"),
+            NewversionDraft::Adopt
+        );
+    }
+
+    #[test]
+    fn rdm_post_returns_the_new_draft_with_a_self_latest_draft_link() {
+        let parent = parse(
+            r#"{"id":2,"conceptrecid":"100","submitted":true,"metadata":{"keywords":["trureturing-note:example-note"]},"links":{"latest_draft":"/deposit/depositions/2"}}"#,
+        );
+        let response = parse(
+            r#"{"id":8,"conceptrecid":100,"submitted":false,"state":"unsubmitted","metadata":{"title":"Prior example","keywords":["trureturing-note:example-note"]},"links":{"latest_draft":"https://zenodo.org/api/deposit/depositions/8"}}"#,
+        );
+        let versions = parse(
+            r#"{"2":{"record_id":2,"publication":{}},"7":{"phase":"creating","creation_retry_attempted_at":"2026-12-08T12:00:00Z"}}"#,
+        );
+        // The old parent-only interpretation loses the successful POST.
+        assert_eq!(
+            newversion_draft(&response, None, &versions, "7", "example-note"),
+            NewversionDraft::NoDraft
+        );
+        assert_eq!(
+            newversion_response(&response, None, &2.into(), &versions, "7", "example-note"),
+            NewversionDraft::ReadParent {
+                path: "/deposit/depositions/2".into(),
+                record_id: "2".into(),
+            }
+        );
+        for links in [Value::Null, parse("{}"), response["links"].clone()] {
+            let mut response = response.clone();
+            response["links"] = links;
+            assert_eq!(
+                newversion_response(
+                    &response,
+                    Some(&parent),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Adopt
+            );
+        }
+        for (key, value) in [
+            ("id", 2.into()),
+            ("conceptrecid", "999".into()),
+            ("conceptrecid", Value::Null),
+            ("submitted", true.into()),
+            (
+                "metadata",
+                parse(r#"{"keywords":["trureturing-note:other"]}"#),
+            ),
+        ] {
+            let mut changed = response.clone();
+            changed[key] = value;
+            assert_ne!(
+                newversion_response(
+                    &changed,
+                    Some(&parent),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Adopt
+            );
+        }
+        let assigned = parse(r#"{"3":{"record_id":8},"7":{}}"#);
+        assert_eq!(
+            newversion_response(
+                &response,
+                Some(&parent),
+                &2.into(),
+                &assigned,
+                "7",
+                "example-note"
+            ),
+            NewversionDraft::Rejected
+        );
+        for (key, value) in [
+            ("id", 999.into()),
+            ("submitted", false.into()),
+            ("metadata", parse("{}")),
+        ] {
+            let mut changed = parent.clone();
+            changed[key] = value;
+            assert_eq!(
+                newversion_response(
+                    &response,
+                    Some(&changed),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Rejected
+            );
+        }
+    }
+
+    fn concept_decision(prior_identity: &str, draft_identity: &str) -> NewversionDraft {
+        let mut prior = parse(
+            r#"{"id":1,"submitted":true,"metadata":{"keywords":["trureturing-note:example-note"]},"links":{"latest_draft":"/deposit/depositions/2"}}"#,
+        );
+        let mut draft = parse(
+            r#"{"id":2,"submitted":false,"metadata":{"keywords":["trureturing-note:example-note"],"version":"1"}}"#,
+        );
+        prior
+            .as_object_mut()
+            .unwrap()
+            .extend(parse(prior_identity).as_object().unwrap().clone());
+        draft
+            .as_object_mut()
+            .unwrap()
+            .extend(parse(draft_identity).as_object().unwrap().clone());
+        newversion_draft(
+            &prior,
+            Some(&draft),
+            &parse(r#"{"2":{}}"#),
+            "2",
+            "example-note",
+        )
+    }
+
+    #[test]
+    fn post_and_inventory_share_the_strict_parent_gate() {
+        let parent = parse(
+            r#"{"id":2,"submitted":true,"conceptrecid":100,"conceptdoi":"10.5281/zenodo.100","metadata":{"keywords":["trureturing-note:example-note"]}}"#,
+        );
+        let draft = parse(
+            r#"{"id":8,"submitted":false,"conceptrecid":"100","conceptdoi":"10.5281/zenodo.100","metadata":{"keywords":["trureturing-note:example-note"],"version":"2"}}"#,
+        );
+        let versions = parse(
+            r#"{"2":{"record_id":2},"7":{"phase":"needs_attention","discovery_pending":true}}"#,
+        );
+        for (links, expected) in [
+            ("null", NewversionDraft::Adopt),
+            ("{}", NewversionDraft::Adopt),
+            (r#"{"latest_draft":null}"#, NewversionDraft::Adopt),
+            (
+                r#"{"latest_draft":"/deposit/depositions/2"}"#,
+                NewversionDraft::Adopt,
+            ),
+            (
+                r#"{"latest_draft":"/deposit/depositions/8"}"#,
+                NewversionDraft::Adopt,
+            ),
+            (
+                r#"{"latest_draft":"/deposit/depositions/77"}"#,
+                NewversionDraft::Rejected,
+            ),
+            (r#"{"latest_draft":77}"#, NewversionDraft::Malformed),
+            (
+                r#"{"latest_draft":"/records/8/draft"}"#,
+                NewversionDraft::Malformed,
+            ),
+        ] {
+            let mut parent = parent.clone();
+            parent["links"] = parse(links);
+            assert_eq!(
+                newversion_response(
+                    &draft,
+                    Some(&parent),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                expected
+            );
+            let ids = inventory_drafts(
+                &parent,
+                &Value::Array(vec![draft.clone(), draft.clone()]),
+                &2.into(),
+                &versions,
+                "7",
+                "example-note",
+            );
+            assert_eq!(
+                ids,
+                if expected == NewversionDraft::Adopt {
+                    vec!["8"]
+                } else {
+                    vec![]
+                }
+            );
+        }
+        let mut second = draft.clone();
+        second["id"] = 9.into();
+        assert_eq!(
+            inventory_drafts(
+                &parent,
+                &Value::Array(vec![draft.clone(), second]),
+                &2.into(),
+                &versions,
+                "7",
+                "example-note"
+            ),
+            ["8", "9"]
+        );
+        for (key, value) in [
+            ("submitted", true.into()),
+            ("submitted", Value::Null),
+            ("conceptrecid", 999.into()),
+            ("conceptdoi", "10.5281/zenodo.999".into()),
+            ("metadata", object([])),
+        ] {
+            let mut changed = draft.clone();
+            changed[key] = value;
+            assert_eq!(
+                newversion_candidate(&parent, &changed, &2.into(), &versions, "7", "example-note"),
+                NewversionDraft::Rejected
+            );
+        }
+        for (key, value) in [
+            ("id", 77.into()),
+            ("submitted", false.into()),
+            ("metadata", object([])),
+        ] {
+            let mut changed = parent.clone();
+            changed[key] = value;
+            assert_eq!(
+                newversion_candidate(&changed, &draft, &2.into(), &versions, "7", "example-note"),
+                NewversionDraft::Rejected
+            );
+        }
+        let mut assigned = versions;
+        assigned["3"] = object([("record_id", "8".into()), ("phase", "superseded".into())]);
+        assert_eq!(
+            newversion_candidate(&parent, &draft, &2.into(), &assigned, "7", "example-note"),
+            NewversionDraft::Rejected
+        );
+    }
+
+    #[test]
+    fn newversion_accepts_conceptrecid_only() {
+        assert_eq!(
+            concept_decision(r#"{"conceptrecid":"100"}"#, r#"{"conceptrecid":100}"#),
+            NewversionDraft::Adopt
+        );
+    }
+
+    #[test]
+    fn newversion_accepts_conceptdoi_only() {
+        assert_eq!(
+            concept_decision(
+                r#"{"conceptdoi":"10.5281/zenodo.100"}"#,
+                r#"{"conceptdoi":"10.5281/zenodo.100"}"#
+            ),
+            NewversionDraft::Adopt
+        );
+    }
+
+    #[test]
+    fn newversion_rejects_conflicting_conceptdoi_even_when_conceptrecid_matches() {
+        assert_eq!(
+            concept_decision(
+                r#"{"conceptrecid":"100","conceptdoi":"10.5281/zenodo.100"}"#,
+                r#"{"conceptrecid":"100","conceptdoi":"10.5281/zenodo.200"}"#,
+            ),
+            NewversionDraft::Rejected
+        );
+    }
+
+    #[test]
+    fn newversion_requires_a_nonempty_matching_concept_pair() {
+        for (prior, draft) in [
+            ("{}", "{}"),
+            (
+                r#"{"conceptrecid":"","conceptdoi":""}"#,
+                r#"{"conceptrecid":"","conceptdoi":""}"#,
+            ),
+            (
+                r#"{"conceptrecid":"100"}"#,
+                r#"{"conceptdoi":"10.5281/zenodo.100"}"#,
+            ),
+        ] {
+            assert_eq!(concept_decision(prior, draft), NewversionDraft::Rejected);
+        }
+        assert_eq!(
+            concept_decision(
+                r#"{"conceptrecid":"100","conceptdoi":"10.5281/zenodo.100"}"#,
+                r#"{"conceptrecid":100,"conceptdoi":"10.5281/zenodo.100"}"#,
+            ),
+            NewversionDraft::Adopt
+        );
+    }
+
+    #[test]
+    fn newversion_rejects_submitted_cross_concept_or_already_assigned_drafts() {
+        let prior = parse(
+            r#"{"id":1,"submitted":true,"metadata":{"keywords":["trureturing-note:example-note"]},"conceptrecid":"100","links":{"latest_draft":"/deposit/depositions/2"}}"#,
+        );
+        let draft = parse(
+            r#"{"id":2,"conceptrecid":"100","submitted":false,"metadata":{"keywords":["trureturing-note:example-note"]}}"#,
+        );
+        let versions = parse(r#"{"1":{"record_id":1},"3":{"phase":"creating"}}"#);
+        for (key, value) in [
+            ("id", Value::from(3)),
+            ("submitted", Value::from(true)),
+            ("submitted", Value::Null),
+            ("conceptrecid", Value::from("200")),
+            ("conceptrecid", Value::Null),
+        ] {
+            let mut changed = draft.clone();
+            changed[key] = value;
+            assert_eq!(
+                newversion_draft(&prior, Some(&changed), &versions, "3", "example-note"),
+                NewversionDraft::Rejected
+            );
+        }
+        let assigned = parse(
+            r#"{"1":{"record_id":1},"2":{"record_id":"2","phase":"superseded"},"3":{"phase":"creating"}}"#,
+        );
+        assert_eq!(
+            newversion_draft(&prior, Some(&draft), &assigned, "3", "example-note"),
+            NewversionDraft::Rejected
+        );
+        let mut no_concept = prior.clone();
+        no_concept["conceptrecid"] = Value::Null;
+        assert_eq!(
+            newversion_draft(&no_concept, Some(&draft), &versions, "3", "example-note"),
+            NewversionDraft::Rejected
+        );
+    }
+
+    #[test]
+    fn newversion_distinguishes_no_draft_from_malformed_handles() {
+        for links in [
+            "null",
+            "{}",
+            r#"{"latest_draft":null}"#,
+            r#"{"latest_draft":"/deposit/depositions/1"}"#,
+            r#"{"latest_draft":"https://zenodo.org/api/deposit/depositions/1"}"#,
+        ] {
+            let mut prior = parse(r#"{"id":1}"#);
+            prior["links"] = parse(links);
+            assert_eq!(
+                newversion_draft(&prior, None, &Value::Null, "2", "example-note"),
+                NewversionDraft::NoDraft
+            );
+        }
+        for links in [r#"[]"#, r#"{"latest_draft":42}"#, r#"{"latest_draft":""}"#] {
+            let mut prior = parse(r#"{"id":1}"#);
+            prior["links"] = parse(links);
+            assert_eq!(
+                newversion_draft(&prior, None, &Value::Null, "2", "example-note"),
+                NewversionDraft::Malformed
+            );
+        }
+    }
+
+    fn complete_empty() -> CreationInventory {
+        CreationInventory {
+            complete: true,
+            full: true,
+            draft_candidates: 0,
+            published_candidates: 0,
+            note_id: "example-note".into(),
+            unsubmitted_keywords: vec![],
+        }
+    }
+
+    #[test]
+    fn both_creation_paths_require_two_spaced_observations_and_full_coverage() {
+        let prior =
+            parse(r#"{"id":1,"submitted":true,"links":{"latest_draft":"/deposit/depositions/1"}}"#);
+        for prior in [None, Some(&prior)] {
+            let mut entry = parse(r#"{"requested_at":"2026-01-01T00:00:00Z"}"#);
+            let decide = |entry: &Value, inventory: &CreationInventory, now: &str| {
+                empty_creation(entry, prior, inventory, Some(3600), &now.into())
+            };
+            assert_eq!(
+                decide(&entry, &complete_empty(), "2026-02-01T00:00:00Z"),
+                EmptyCreation::ObserveEmpty
+            );
+            entry["discovery_empty_at"] = "2026-02-01T00:00:00Z".into();
+            assert_eq!(
+                decide(&entry, &complete_empty(), "2026-02-01T00:59:59.999999Z"),
+                EmptyCreation::TooYoung
+            );
+            let mut narrowed = complete_empty();
+            narrowed.full = false;
+            assert_eq!(
+                decide(&entry, &narrowed, "2026-02-01T01:00:00Z"),
+                EmptyCreation::NeedFullInventory
+            );
+            assert_eq!(
+                decide(&entry, &complete_empty(), "2026-02-01T01:00:00Z"),
+                EmptyCreation::Retry
+            );
+            entry["requested_at"] = "2026-02-01T00:30:00Z".into();
+            assert_eq!(
+                decide(&entry, &complete_empty(), "2026-02-01T01:00:00Z"),
+                EmptyCreation::TooYoung
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_inventory_and_candidates_never_establish_absence() {
+        let entry = waiting();
+        for inventory in [
+            CreationInventory {
+                complete: false,
+                ..complete_empty()
+            },
+            CreationInventory {
+                draft_candidates: 1,
+                ..complete_empty()
+            },
+            CreationInventory {
+                published_candidates: 1,
+                ..complete_empty()
+            },
+        ] {
+            assert_eq!(
+                empty_creation(
+                    &entry,
+                    None,
+                    &inventory,
+                    Some(3600),
+                    &"2026-12-01T00:00:00Z".into()
+                ),
+                EmptyCreation::Fenced
+            );
+        }
+        let mut known = entry.clone();
+        known["record_id"] = 2.into();
+        assert_eq!(
+            empty_creation(
+                &known,
+                None,
+                &complete_empty(),
+                Some(3600),
+                &"2026-12-01T00:00:00Z".into()
+            ),
+            EmptyCreation::Fenced
+        );
+    }
+
+    #[test]
+    fn inventory_note_keyword_fences_newversion_retry_without_revision_identity() {
+        let prior = parse(r#"{"id":1,"submitted":true}"#);
+        let mut inventory = complete_empty();
+        inventory.unsubmitted_keywords = vec!["trureturing-note:other-note".into()];
+        let entry = waiting();
+        let decide = |entry: &Value, prior: Option<&Value>, inventory: &CreationInventory| {
+            empty_creation(
+                entry,
+                prior,
+                inventory,
+                Some(3600),
+                &"2026-12-01T00:00:00Z".into(),
+            )
+        };
+        assert_eq!(
+            decide(&entry, Some(&prior), &inventory),
+            EmptyCreation::Retry
+        );
+        inventory
+            .unsubmitted_keywords
+            .push("trureturing-note:example-note".into());
+        assert_eq!(
+            decide(&entry, Some(&prior), &inventory),
+            EmptyCreation::NewversionDraftRejected
+        );
+        // This evidence has no candidate for the current revision and may
+        // belong to another concept. Both first and later observations park.
+        let mut first = entry.clone();
+        first
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("discovery_empty_at");
+        assert_eq!(
+            decide(&first, Some(&prior), &inventory),
+            EmptyCreation::NewversionDraftRejected
+        );
+        assert_eq!(decide(&entry, None, &inventory), EmptyCreation::Retry);
+        let mut parked = entry;
+        parked["discovery"]["reason"] = "newversion_draft_rejected".into();
+        assert!(!pending(&parked));
+    }
+
+    #[test]
+    fn retry_requires_a_published_prior_and_absent_or_back_pointing_handle() {
+        let entry = waiting();
+        for (prior, expected) in [
+            (r#"{"id":1,"submitted":true}"#, EmptyCreation::Retry),
+            (
+                r#"{"id":1,"submitted":true,"links":{"latest_draft":"/deposit/depositions/1"}}"#,
+                EmptyCreation::Retry,
+            ),
+            (
+                r#"{"id":1,"submitted":true,"links":{"latest_draft":"/deposit/depositions/2"}}"#,
+                EmptyCreation::NewversionDraftRejected,
+            ),
+            (
+                r#"{"id":1,"submitted":false}"#,
+                EmptyCreation::NewversionDraftRejected,
+            ),
+            (r#"{"id":1}"#, EmptyCreation::NewversionDraftRejected),
+            (
+                r#"{"id":1,"submitted":true,"links":{"latest_draft":42}}"#,
+                EmptyCreation::Malformed,
+            ),
+        ] {
+            assert_eq!(
+                empty_creation(
+                    &entry,
+                    Some(&parse(prior)),
+                    &complete_empty(),
+                    Some(3600),
+                    &"2026-12-01T00:00:00Z".into()
+                ),
+                expected
+            );
+        }
+        let prior = parse(r#"{"id":1,"submitted":true}"#);
+        for discovery in [
+            r#"{"reason":"newversion_draft_rejected"}"#,
+            r#"{"reason":"running","previous_reason":"newversion_draft_rejected"}"#,
+        ] {
+            let mut rejected = entry.clone();
+            rejected["discovery"] = parse(discovery);
+            assert_eq!(
+                empty_creation(
+                    &rejected,
+                    Some(&prior),
+                    &complete_empty(),
+                    Some(3600),
+                    &"2026-12-01T00:00:00Z".into()
+                ),
+                EmptyCreation::NewversionDraftRejected
+            );
+        }
+    }
+
+    #[test]
+    fn any_durable_retry_marker_fences_a_second_post_and_invalid_clocks_fail_closed() {
+        let original = waiting();
+        let prior = parse(r#"{"id":1,"submitted":true}"#);
+        for prior in [None, Some(&prior)] {
+            let decide = |entry: &Value| {
+                empty_creation(
+                    entry,
+                    prior,
+                    &complete_empty(),
+                    Some(3600),
+                    &"2026-12-01T00:00:00Z".into(),
+                )
+            };
+            for marker in [
+                Value::Null,
+                true.into(),
+                "invalid".into(),
+                "2026-11-30T00:00:00Z".into(),
+            ] {
+                let mut entry = original.clone();
+                entry["creation_retry_attempted_at"] = marker;
+                assert_eq!(decide(&entry), EmptyCreation::RetryConsumed);
+            }
+            for key in ["requested_at", "discovery_empty_at"] {
+                for stamp in [Value::Null, "invalid".into(), "2026-11-30T00:00:00".into()] {
+                    let mut entry = original.clone();
+                    entry[key] = stamp;
+                    assert_eq!(decide(&entry), EmptyCreation::Malformed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_no_draft_prior_lookup_can_resume_reads_without_supplying_an_empty_observation() {
+        let mut entry = waiting();
+        entry
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("discovery_empty_at");
+        entry
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("discovery_pending");
+        entry["discovery"]["reason"] = "prior_lookup".into();
+        entry["discovery"]["skipped_submitted"] = 1.into();
+        assert!(pending(&entry));
+        assert!(!due(&entry, Some(3600), &"2026-11-30T22:14:59Z".into()));
+        assert!(due(&entry, Some(3600), &"2026-11-30T22:15:00Z".into()));
+        assert_eq!(
+            empty_creation(
+                &entry,
+                None,
+                &complete_empty(),
+                Some(3600),
+                &"2026-12-01T00:00:00Z".into()
+            ),
+            EmptyCreation::ObserveEmpty
+        );
+        for (key, value) in [
+            ("draft_candidates", 1),
+            ("published_candidates", 1),
+            ("pages", 1),
+            ("skipped_submitted", 0),
+        ] {
+            let mut changed = entry.clone();
+            changed["discovery"][key] = value.into();
+            assert!(!pending(&changed));
+            assert!(!due(&changed, Some(3600), &"2026-12-01T00:00:00Z".into()));
+        }
+        entry["discovery_pending"] = true.into();
+        entry["discovery"] = parse(r#"{"reason":"running","previous_reason":"prior_lookup"}"#);
+        assert!(due(&entry, Some(3600), &"2026-12-01T00:00:00Z".into()));
+    }
+
+    #[test]
+    fn no_draft_empty_observation_uses_the_existing_scheduler_clock_exception() {
+        let mut entry = waiting();
+        entry["discovery"]["reason"] = "newversion_no_draft".into();
+        assert!(!due(&entry, Some(3600), &"2026-11-30T21:29:59Z".into()));
+        assert!(due(&entry, Some(3600), &"2026-11-30T21:30:00Z".into()));
+    }
 
     fn waiting() -> Value {
         CanonValue::parse(r#"{"phase":"needs_attention","requested_at":"2026-11-05T00:00:00Z",

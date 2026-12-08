@@ -511,8 +511,9 @@ An empty observation from two complete narrowed status listings using a form
 validated against a published canary, or from a complete full traversal, saves
 `discovery_empty_at` and records `needs_attention` without a Zenodo write. Only
 a second empty observation in a later run, at least one threshold after that
-saved observation, can allow one replacement create. This creation-authorising
-observation must include a complete full traversal: the published canary does
+saved observation, can allow one replacement create or new-version retry. The
+Rust recovery policy applies the same clocks and marker to both paths. This
+creation-authorising observation must include a complete full traversal: the published canary does
 not prove that the same query matches drafts. When narrowed listings are empty,
 the extra full traversal runs once both clocks permit creation. Any candidates
 it finds still fence creation. The later creation attempt must also be at least
@@ -526,13 +527,47 @@ result on the next attempt. If inventory still shows nothing, the marker prevent
 another create and records `needs_attention`. A crash after the marker but before
 the POST also leaves the fence in place. Read failures keep the creation fenced.
 For a lost `newversion` response, recovery reads the previous record's concept
-`latest_draft` directly, without relying on indexing. An unsubmitted draft with
-the note keyword, a different ID from the previous published record and the same
-concept handle is adopted under the explicit-recovery checks, even if its
-metadata still names the older revision. It then follows the usual upload and
-verification path. An invalid direct draft stops for attention. If no draft or
-verified publication can be recovered for that concept, recovery never issues
-another `newversion`.
+`latest_draft` directly, without relying on indexing. An unsubmitted deposition
+with the note keyword, a different ID from the previous published record, the
+same non-empty `conceptrecid` or `conceptdoi`, and no record ID already assigned
+to another revision is adopted under the Rust recovery checks, even if its
+metadata still names the older revision. When both records supply an identifier,
+conflicting values reject the draft even if the other identifier matches.
+It then follows the usual upload and verification path. During discovery, a
+missing `latest_draft` or a link back to the previous publication records
+`newversion_no_draft` only after complete inventories find no identity-matching
+draft or publication for this revision. The first such observation saves this
+revision's `discovery_empty_at` and remains retryable. A second complete empty
+observation, at least one threshold after both the creation intent and the
+saved empty observation, permits exactly one `newversion` POST on the prior
+published deposition. The authorising observation requires the same full
+traversal used for a first-version replacement create. Before that POST, the
+existing save durably records `creation_retry_attempted_at` on this revision.
+Any unsubmitted inventory row carrying this note's keyword blocks the retry,
+including an orphan with inherited prior title/version metadata or a different
+concept. Python passes unique keywords from all unsubmitted rows before revision
+matching and page deduplication; Rust parks the revision as
+`newversion_draft_rejected`, clears scheduled retry admission, and requires
+operator inspection. This evidence also includes rows returned under the opposite
+status filter.
+The existing creation helper reads `latest_draft` from the response or re-reads
+the original deposition, applies the same Rust adoption policy, and continues
+through metadata replacement, inherited-file replacement, verification and
+publication. Zenodo permits at most one unpublished draft per concept; the
+durable marker additionally fences every subsequent retry, including a crash
+after the marker is saved and before the POST or before the new ID is saved.
+If the marker exists and complete inventories still find no draft or publication,
+recovery records `retry_consumed` and never POSTs `newversion` again. A later
+visible draft can still be adopted. An early second observation records
+`too_young` and preserves the first empty clock. A submitted, cross-concept, or
+already-assigned draft records `newversion_draft_rejected` and cannot authorise
+a retry. A successful `newversion` POST with no adoptable draft after reading the
+original deposition records `newversion_no_draft` when no retry marker exists;
+it still needs two successful spaced inventory observations before the one retry.
+The same response after the marker exists records `retry_consumed` and cannot
+cause a third POST. Direct read errors remain retryable under `read_error`;
+incomplete, page-capped or failed inventories discard the empty observation and
+never consume the retry.
 
 Rows whose `submitted` state differs from the listed status are skipped and
 counted unless they carry this note's identity. Identity-matching rows are
@@ -561,6 +596,15 @@ traversal must first save one and wait another threshold. Identity-matching
 conflicts remain incomplete and cannot supply an empty observation. Successful
 empty/too-young observations also remain eligible beyond old read budgets once
 their clocks mature.
+Legacy `prior_lookup` receipts with zero draft and publication candidates, at
+least two pages, a submitted-row skip and no retry marker can also resume reads
+after the existing grace clocks, even when their old read budget is exhausted.
+This covers the old no-draft recovery signature; the legacy receipt supplies no
+empty observation or POST authority. Fresh direct reads and two new complete,
+spaced empty observations must establish the guarded new-version retry. Interrupted
+inventories retain this read admission through their `running` marker. A saved
+`newversion_no_draft` empty observation uses the same scheduling clock exception
+as `empty` and `too_young`.
 Discovery page and skip counts describe the selected inventory; validation probe
 reads are not added to those counters unless a probe is reused as the target's
 published listing. Public drain output stays count-only; it

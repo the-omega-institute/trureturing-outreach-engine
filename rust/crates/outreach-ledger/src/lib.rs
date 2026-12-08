@@ -1,5 +1,6 @@
 //! Immutable snapshot reader and an explicitly opened, exclusively locked writer.
 pub mod checkpoint;
+pub mod incremental;
 pub mod writer;
 use outreach_canon::{CanonValue, Value};
 use outreach_model::*;

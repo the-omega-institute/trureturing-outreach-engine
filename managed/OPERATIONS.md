@@ -777,11 +777,118 @@ Pages feed projection and delivery publish the result.
 
 Discovery uses the bounded incoming-mail listing and its `uniqueBody`, without
 reopening whole conversations or inspecting drafts. Every public arXiv link in
-a message is considered. Duplicate identities share one public lookup per pass,
-using the highest requested version. An unavailable or unverified public record
+a message is considered. Duplicate identities within a message share a public lookup using the highest
+requested version; already verified board versions are skipped during replay. An unavailable or unverified public record
 is reported as deferred while other verified papers continue to the catalog.
-The next scheduled pass retries deferred identities from the same incoming-mail
-window; no discovery cursor advances past an unverified paper.
+Later scheduled passes retry deferred identities through the explicit retry queue
+and periodic full-sweep policy described below.
+
+### Incremental submission receipt state
+
+The Rust writer stores its cursor separately in **`tables/submission-sync.json`**,
+as pretty-printed JSON. The operator-edited `tables/submissions.json` and its
+reading view change only when board content changes. A typical completed cursor is:
+
+```json
+{
+  "last_full_sweep": "2026-11-12T00:00:00Z",
+  "watermark": "2026-11-12T00:00:00Z"
+}
+```
+
+Rust validates RFC 3339 timestamps, scan boundaries and completed IDs. View and
+maintenance paths perform a pure read-only shape check of historical embedded
+state, without requiring a native binary. This includes Coverage, foundation,
+local registry validation and rendering. The writer migrates a historical offset
+scan by starting a fresh full sweep; it never resumes its saved offset.
+Maintenance accepts the optional cursor file in the table inventory.
+
+Every run advances the incremental `scan` first. Normal incremental scans start
+at `max(live_since, watermark - 48 hours)`. A separate `sweep` starts from
+`live_since` when 24 hours have passed since the last full sweep's cutoff, and
+advances only with the remaining message/time allowance. An unfinished daily
+sweep keeps its own fixed cutoff across runs and never postpones incremental
+mail. Bootstrap from `live_since` also establishes the first full-sweep cutoff.
+
+Both cursors query Inbox with `receivedDateTime ge <cursor>` and
+`receivedDateTime le <fixed until>`, ordered by `receivedDateTime asc`. Each
+unfinished cursor contains `since`, `until`, `completed` (the message IDs
+completed at exactly `since`), and `full`. No Graph nextLink is persisted.
+Removing an earlier message cannot shift the next run past an unseen receipt.
+For timestamp ties, the transport uses ephemeral Graph links within a run to
+pass completed IDs, checking the Rust budget between reads. The completed-ID
+set can exceed 100 when many messages share a timestamp.
+
+Each run handles at most **100 messages/retry entries**, shared between the
+incremental scan, deferred lookups and daily sweep, with a **25-second**
+cooperative listing/verification allowance. Provider reads have at most
+**10 seconds** and no in-call Graph retry; Rust admits a lookup only when its
+full allowance fits. When the budget expires within a message, its verified
+updates and catalog additions are retained. The cursor's `partial` object
+stores that message's ID, receipt timestamp and completed arXiv identifier/version
+keys. The next run resumes the remaining identifiers. Budget exhaustion creates
+no provider failure. Ordinary mail also advances the cursor. A crash loses only
+the unpublished batch. An exceptionally large timestamp tie still requires
+rereading the completed prefix; health counters expose a prefix that consumes
+the entire run allowance.
+
+Failed lookups are held in a separate `pending` queue. Runs advance the
+incremental scan, then the due daily sweep, then at most **four retry lookups**
+using the remaining count/time allowance. Retry failures cannot consume the
+daily sweep's allowance before it progresses. A queued identifier is left to
+this retry lane when an incremental scan or full sweep sees it again; a newer
+version can still receive its first lookup. Within the queue, the earliest due
+identifiers go first. Each identifier waits **15 minutes** after its first
+failure, then **30 minutes, 1 hour, 2 hours**, doubling up to **one day** after
+successive failed runs. The schedule is derived from recorded failure count and
+latest failure time, so waiting runs do not rewrite retry records. Expired
+unrelated entries are excluded before lookup and removed at the end of the run.
+Retries never hold back the incremental watermark. The
+queue records the identifier/version, receipt timestamp, ownership evidence,
+reason, first/latest failed-lookup times, number of distinct failed runs and
+last run identity. Multiple observations in one run count once. Only identifiers
+on the submission board or uniquely matched to our submission receipts can
+enter **arXiv receipts needing attention**, and only after actual failed lookups
+in distinct runs span at least **14 days**. Receipt age alone and elapsed time
+without another failure do not qualify. The board states the recorded failure
+count and first/latest times. Unrelated public references never enter attention;
+their retry records expire 14 days after the first recorded failure. A verified
+record clears its retry and attention entry. Old receipt-age fences are not
+accepted as failure history.
+Pure watermark advances are saved no more than hourly; cursor/partial progress,
+retry-history changes, full-sweep completion and board/catalog changes are saved
+immediately.
+
+Before staging, the Rust Git adapter fetches the configured data branch and
+builds an immutable commit on that remote tip through an isolated index. It
+preserves independent catalog registrations using a three-way JSON merge and
+refuses conflicting edits. Board or cursor changes made by another writer
+require a fresh reconciliation. A non-fast-forward push gets one fetch/rebuild/
+push retry; other rejections do not retry. Only a successful push activates the
+published tree. Activation preserves unrelated working changes. No force push
+is used. The Python subprocess starts its own process group and kills the group
+on timeout or interruption, including Git and credential helpers. The remote
+commit remains the recovery handle if publication succeeds before interruption.
+
+Receipt run logs have a `-submissions.log` suffix within the existing private
+workflow/run retention scheme. Rust lists Release assets through the paginated
+assets API, reads the latest receipt summary and emits
+`receipts-health` with `consecutive_failed`, `consecutive_no_progress` and
+`history_available`. Failures and unfinished scans with no completed messages
+or identifiers are visible even when no cursor can be pushed. Idle completed sweeps reset the
+counts; unavailable history is explicitly reported. Public lines contain only
+aggregate timings and health counts; mailbox IDs and cursor details stay private.
+
+The receipt step remains capped at **60 seconds**: batch 25 + publication 15 +
+previous-log read 5 + retained-log I/O 5 + startup allowance 3 + margin 2 =
+**55 seconds**, leaving another **5 seconds** inside the cap.
+Retained-log I/O uses the existing artifact deadline. The subprocess publication
+limit includes fetch, staging, both possible push attempts and activation.
+Coordinator sizing in seconds remains setup 50 + build 86 + slowest measured tick
+622 + helper cap 60 + receipt cap 60 + feed cap 120 + post-job allowance 20 =
+**1018 of 1080**, leaving **62 seconds**. These measured inputs and allowances
+are sizing evidence; cooperative provider timeouts and the workflow cap provide
+the outer bounds.
 
 ## Mail HTML and quoted replies
 

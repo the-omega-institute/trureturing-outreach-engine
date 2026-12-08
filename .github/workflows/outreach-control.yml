@@ -79,6 +79,8 @@ jobs:
         run: cargo build --locked --release --bin outreach-creation-recovery
       - name: Build direct-note helper when enabled
         continue-on-error: true
+        # Keep an optional helper from consuming the coordinator's 18-minute budget.
+        timeout-minutes: 1
         run: python3 -m managed.note_chain build-if-enabled
       - name: ${{ (inputs.action || 'tick') == 'tick' && 'Run coordinator tick' || 'Run coordinator diagnostic' }}
         env:
@@ -90,10 +92,22 @@ jobs:
       - name: Reconcile receipts
         if: ${{ (inputs.action || 'tick') == 'tick' }}
         continue-on-error: true
+        # Measured setup=50s, native build=86s, tick=593-622s; reserve the
+        # slowest tick. Caps: helper=60s (measured 0-1s), receipts=60s,
+        # feed=120s (measured 45/45/45/51s). Reserve 20s for post-job work:
+        # 50+86+622+60+60+120+20 = 1018s; 18*60=1080s leaves 62s margin.
+        # Receipt allowances: batch=25s, publication=15s, health-history=5s,
+        # retained-log I/O=5s, startup=3s, margin=2s (55s inside the 60s cap).
+        # Rust admits a lookup only when its full 10s fits. Full scans measured
+        # 35/181/>351s: use batches.
+        timeout-minutes: 1
         run: python3 -m managed.hosted submissions
       - name: Synchronize feed
         if: ${{ (inputs.action || 'tick') == 'tick' }}
         continue-on-error: true
+        # Two minutes admits measured feed runs (45-51s) with room for variance;
+        # the complete coordinator budget, including setup/build, is above.
+        timeout-minutes: 2
         env:
           PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
         run: python3 -m managed.hosted pages

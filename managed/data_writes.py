@@ -32,6 +32,14 @@ def push(root=DATA_ROOT, *, check=True):
     return git(root, 'push', 'origin', f'HEAD:refs/heads/{DATA_BRANCH}', check=check)
 
 
+def publish_submission_files(files, root=DATA_ROOT):
+    """Publish an isolated Rust transaction on the configured private branch."""
+    from .submissions import sync_native
+    limits = sync_native('limits')
+    return sync_native('persist', root=str(Path(root).resolve()), branch=DATA_BRANCH,
+                       files=files, timeout=limits['publication_seconds'])
+
+
 def fetch(root=DATA_ROOT):
     git(root, 'fetch', 'origin', f'refs/heads/{DATA_BRANCH}')
     return 'FETCH_HEAD'

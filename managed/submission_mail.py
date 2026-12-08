@@ -12,6 +12,7 @@ from copy import deepcopy
 from datetime import date
 from html import unescape
 import re
+from time import perf_counter
 from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -66,7 +67,7 @@ def parse_receipts(message):
     if body_field is None:
         body_field = message.get("body")
     body_value = body_field.get("content") if isinstance(body_field, dict) else body_field
-    body = _text(body_value)
+    body = unescape(str(body_value or '')).replace('\r', '\n')
     combined = subject + "\n" + body
     system = is_system_message({**message, "body": {"content": body}})
     matches = list(ARXIV_URL.finditer(combined))
@@ -119,11 +120,11 @@ def parse_api_response(raw):
     return result
 
 
-def verify_public(receipt, fetch=None):
+def verify_public(receipt, fetch=None, *, timeout=20):
     """Verify a receipt against the public arXiv API; return metadata or ``None``."""
     if not receipt.get("arxiv_id"):
         return None
-    fetch = fetch or (lambda url: urlopen(Request(url, headers={"User-Agent": "trureturing-outreach/1.0"}), timeout=20).read())
+    fetch = fetch or (lambda url: urlopen(Request(url, headers={"User-Agent": "trureturing-outreach/1.0"}), timeout=timeout).read())
     raw = fetch("https://export.arxiv.org/api/query?id_list=" + receipt["arxiv_id"])
     record = parse_api_response(raw)
     if record["arxiv_id"] != receipt["arxiv_id"]:
@@ -157,37 +158,46 @@ def match(receipt, papers):
     return scored[0][1]
 
 
-def reconcile(papers, messages, verify=None):
+def reconcile(papers, messages, verify=None, timing=None, *, parsed=None):
     """Build deterministic updates from arXiv messages without mutating input."""
     updates, ambiguous, ignored, publications, deferred = [], [], [], [], []
+    verification_started = perf_counter()
     receipts = {}
-    for message in messages:
-        for receipt in parse_receipts(message):
-            if not receipt.get('arxiv_id'):
-                ignored.append({"submit_id": receipt["submit_id"], "reason": "submission request is not public"})
-                continue
-            previous = receipts.get(receipt['arxiv_id'])
-            if previous is None or int((receipt['arxiv_version'] or 'v0')[1:]) > int((previous[0]['arxiv_version'] or 'v0')[1:]):
-                receipts[receipt['arxiv_id']] = receipt, message.get('internetMessageId')
+    sources = parsed if parsed is not None else [(receipt, message.get('internetMessageId'))
+        for message in messages for receipt in parse_receipts(message)]
+    for receipt, message_ref in sources:
+        if not receipt.get('arxiv_id'):
+            ignored.append({"submit_id": receipt["submit_id"], "reason": "submission request is not public"})
+            continue
+        previous = receipts.get(receipt['arxiv_id'])
+        if previous is None or int((receipt['arxiv_version'] or 'v0')[1:]) > int((previous[0]['arxiv_version'] or 'v0')[1:]):
+            receipts[receipt['arxiv_id']] = receipt, message_ref
     for receipt, message_ref in receipts.values():
+        failure_context = {'arxiv_version': receipt.get('arxiv_version'),
+                           'owned': bool(receipt.get('_owned') or isinstance(match(receipt, papers), dict))}
         known = next((row for row in papers if row.get("arxiv_id") == receipt["arxiv_id"]), None)
         if known and known.get("arxiv_status") == "public":
             if not receipt.get("arxiv_version") or int(known.get("arxiv_version", "v0")[1:]) >= int(receipt["arxiv_version"][1:]):
                 continue
         try:
             record = (verify or verify_public)(receipt)
+            if not isinstance(record, dict):
+                raise ValueError('Public record is not available yet')
         except HTTPError as error:
             deferred.append({'arxiv_id': receipt['arxiv_id'], 'reason': 'arxiv-unavailable',
-                             'error': 'HTTPError ' + str(error.code)})
+                             'error': 'HTTPError ' + str(error.code),
+                             'received_at': receipt.get('received_at'), **failure_context})
             error.close()
             continue
         except (URLError, TimeoutError, OSError) as error:
             deferred.append({'arxiv_id': receipt['arxiv_id'], 'reason': 'arxiv-unavailable',
-                             'error': type(error).__name__})
+                             'error': type(error).__name__,
+                             'received_at': receipt.get('received_at'), **failure_context})
             continue
         except (ET.ParseError, ValueError) as error:
-            deferred.append({'arxiv_id': receipt['arxiv_id'], 'reason': 'public-record-unverified',
-                             'error': type(error).__name__})
+            deferred.append({'arxiv_id': receipt['arxiv_id'], 'reason': 'verification-pending',
+                             'error': type(error).__name__,
+                             'received_at': receipt.get('received_at'), **failure_context})
             continue
         # A public coauthored paper is independently identifiable even when no
         # private submission-board row exists. Never infer a journal, workspace
@@ -202,6 +212,8 @@ def reconcile(papers, messages, verify=None):
             updates.append({"paper_id": candidate["id"], "record": record, "message_ref": message_ref})
         else:
             ignored.append({"arxiv_id": receipt["arxiv_id"], "reason": "no unique board match"})
+    if timing is not None:
+        timing['verification_seconds'] = round(perf_counter() - verification_started, 3)
     return {"updates": updates, "ambiguous": ambiguous, "ignored": ignored,
             "publications": publications, "deferred": deferred}
 

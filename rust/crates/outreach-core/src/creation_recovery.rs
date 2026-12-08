@@ -4,6 +4,7 @@ use crate::{Value, gates::instant_micros};
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewversionDraft {
     Read { path: String, record_id: String },
+    ReadParent { path: String, record_id: String },
     Adopt,
     NoDraft,
     Rejected,
@@ -36,6 +37,75 @@ fn same_concept(prior: &Value, draft: &Value) -> bool {
         }
     }
     matched
+}
+
+fn adoptable_draft(
+    prior: &Value,
+    draft: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> bool {
+    let Some(id) = deposition_id(&draft["id"]) else {
+        return false;
+    };
+    let Some(versions) = versions.as_object() else {
+        return false;
+    };
+    draft["submitted"] == false
+        && deposition_id(&prior["id"]) != Some(id.clone())
+        && same_concept(prior, draft)
+        && has_note_keyword(draft, note_id)
+        && !versions.iter().any(|(number, entry)| {
+            number != revision && deposition_id(&entry["record_id"]) == Some(id.clone())
+        })
+}
+
+fn has_note_keyword(record: &Value, note_id: &str) -> bool {
+    record["metadata"]["keywords"]
+        .as_array()
+        .is_some_and(|keywords| {
+            keywords.contains(&Value::from(format!("trureturing-note:{note_id}")))
+        })
+}
+
+/// Legacy docs describe a parent response, but Zenodo-RDM returns the draft
+/// itself (including a latest_draft link to itself). A distinct POST response
+/// needs a fresh read of the retained published handle before concept matching;
+/// it must never supply its own concept anchor. No search hit enters this path.
+pub fn newversion_response(
+    response: &Value,
+    parent: Option<&Value>,
+    original_id: &Value,
+    versions: &Value,
+    revision: &str,
+    note_id: &str,
+) -> NewversionDraft {
+    let (Some(original_id), Some(response_id)) =
+        (deposition_id(original_id), deposition_id(&response["id"]))
+    else {
+        return NewversionDraft::Malformed;
+    };
+    if response_id == original_id {
+        return newversion_draft(response, None, versions, revision, note_id);
+    }
+    if response["submitted"] != false {
+        return NewversionDraft::Rejected;
+    }
+    let Some(parent) = parent else {
+        return NewversionDraft::ReadParent {
+            path: format!("/deposit/depositions/{original_id}"),
+            record_id: original_id,
+        };
+    };
+    if deposition_id(&parent["id"]) != Some(original_id)
+        || parent["submitted"] != true
+        || !has_note_keyword(parent, note_id)
+        || !adoptable_draft(parent, response, versions, revision, note_id)
+    {
+        return NewversionDraft::Rejected;
+    }
+    NewversionDraft::Adopt
 }
 
 /// Reconcile the original deposition's documented latest_draft handle. Mutable
@@ -81,19 +151,11 @@ pub fn newversion_draft(
             record_id: latest_id,
         };
     };
-    let Some(versions) = versions.as_object() else {
+    if !versions.is_object() {
         return NewversionDraft::Malformed;
-    };
-    let keyword = Value::from(format!("trureturing-note:{note_id}"));
+    }
     if deposition_id(&draft["id"]) != Some(latest_id.clone())
-        || draft["submitted"] != false
-        || !same_concept(prior, draft)
-        || !draft["metadata"]["keywords"]
-            .as_array()
-            .is_some_and(|keywords| keywords.contains(&keyword))
-        || versions.iter().any(|(number, entry)| {
-            number != revision && deposition_id(&entry["record_id"]) == Some(latest_id.clone())
-        })
+        || !adoptable_draft(prior, draft, versions, revision, note_id)
     {
         return NewversionDraft::Rejected;
     }
@@ -360,6 +422,101 @@ mod tests {
             newversion_draft(&prior, Some(&draft), &versions, "2", "example-note"),
             NewversionDraft::Adopt
         );
+    }
+
+    #[test]
+    fn rdm_post_returns_the_new_draft_with_a_self_latest_draft_link() {
+        let parent = parse(
+            r#"{"id":2,"conceptrecid":"100","submitted":true,"metadata":{"keywords":["trureturing-note:example-note"]},"links":{"latest_draft":"/deposit/depositions/2"}}"#,
+        );
+        let response = parse(
+            r#"{"id":8,"conceptrecid":100,"submitted":false,"state":"unsubmitted","metadata":{"title":"Prior example","keywords":["trureturing-note:example-note"]},"links":{"latest_draft":"https://zenodo.org/api/deposit/depositions/8"}}"#,
+        );
+        let versions = parse(
+            r#"{"2":{"record_id":2,"publication":{}},"7":{"phase":"creating","creation_retry_attempted_at":"2026-12-08T12:00:00Z"}}"#,
+        );
+        // The old parent-only interpretation loses the successful POST.
+        assert_eq!(
+            newversion_draft(&response, None, &versions, "7", "example-note"),
+            NewversionDraft::NoDraft
+        );
+        assert_eq!(
+            newversion_response(&response, None, &2.into(), &versions, "7", "example-note"),
+            NewversionDraft::ReadParent {
+                path: "/deposit/depositions/2".into(),
+                record_id: "2".into(),
+            }
+        );
+        for links in [Value::Null, parse("{}"), response["links"].clone()] {
+            let mut response = response.clone();
+            response["links"] = links;
+            assert_eq!(
+                newversion_response(
+                    &response,
+                    Some(&parent),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Adopt
+            );
+        }
+        for (key, value) in [
+            ("id", 2.into()),
+            ("conceptrecid", "999".into()),
+            ("conceptrecid", Value::Null),
+            ("submitted", true.into()),
+            (
+                "metadata",
+                parse(r#"{"keywords":["trureturing-note:other"]}"#),
+            ),
+        ] {
+            let mut changed = response.clone();
+            changed[key] = value;
+            assert_ne!(
+                newversion_response(
+                    &changed,
+                    Some(&parent),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Adopt
+            );
+        }
+        let assigned = parse(r#"{"3":{"record_id":8},"7":{}}"#);
+        assert_eq!(
+            newversion_response(
+                &response,
+                Some(&parent),
+                &2.into(),
+                &assigned,
+                "7",
+                "example-note"
+            ),
+            NewversionDraft::Rejected
+        );
+        for (key, value) in [
+            ("id", 999.into()),
+            ("submitted", false.into()),
+            ("metadata", parse("{}")),
+        ] {
+            let mut changed = parent.clone();
+            changed[key] = value;
+            assert_eq!(
+                newversion_response(
+                    &response,
+                    Some(&changed),
+                    &2.into(),
+                    &versions,
+                    "7",
+                    "example-note"
+                ),
+                NewversionDraft::Rejected
+            );
+        }
     }
 
     fn concept_decision(prior_identity: &str, draft_identity: &str) -> NewversionDraft {

@@ -60,11 +60,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == "outreach.deposition-page.v1" {
-        let response = outreach_core::deposition_inventory::page(
+        let mut response = outreach_core::deposition_inventory::page(
             &request["rows"],
             &request["seen"],
             &request["identity_matches"],
         )?;
+        response["diagnostics"] = outreach_core::creation_diagnostics::merge(
+            &request["diagnostics"],
+            &outreach_core::creation_diagnostics::inventory(
+                &request["rows"],
+                &request["identity_matches"],
+                request["note_id"].as_str().ok_or("Missing note identity")?,
+                request["revision"].as_str().ok_or("Missing revision")?,
+            ),
+        );
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.creation-diagnostics.v1" {
+        let mut addition = request["addition"].clone();
+        if let Some(record) = request.get("response") {
+            addition = outreach_core::object([(
+                "responses",
+                Value::Array(vec![outreach_core::creation_diagnostics::response(
+                    request["source"]
+                        .as_str()
+                        .ok_or("Missing response source")?,
+                    record,
+                )]),
+            )]);
+        }
+        let response = outreach_core::creation_diagnostics::merge(&request["discovery"], &addition);
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
@@ -72,17 +98,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     if request["schema"] == "outreach.newversion-draft.v1" {
-        use outreach_core::creation_recovery::{NewversionDraft, newversion_draft};
-        let decision = newversion_draft(
-            &request["prior"],
-            request.get("draft"),
-            &request["versions"],
-            request["revision"].as_str().ok_or("Missing revision")?,
-            request["note_id"].as_str().ok_or("Missing note identity")?,
-        );
+        use outreach_core::creation_recovery::{
+            NewversionDraft, newversion_draft, newversion_response,
+        };
+        let revision = request["revision"].as_str().ok_or("Missing revision")?;
+        let note_id = request["note_id"].as_str().ok_or("Missing note identity")?;
+        let decision = if let Some(original_id) = request.get("original_record_id") {
+            newversion_response(
+                &request["prior"],
+                request.get("parent"),
+                original_id,
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        } else {
+            newversion_draft(
+                &request["prior"],
+                request.get("draft"),
+                &request["versions"],
+                revision,
+                note_id,
+            )
+        };
         let (action, path, record_id) = match decision {
             NewversionDraft::Read { path, record_id } => {
                 ("read", Value::from(path), Value::from(record_id))
+            }
+            NewversionDraft::ReadParent { path, record_id } => {
+                ("read_parent", Value::from(path), Value::from(record_id))
             }
             NewversionDraft::Adopt => ("adopt", Value::Null, Value::Null),
             NewversionDraft::NoDraft => ("newversion_no_draft", Value::Null, Value::Null),

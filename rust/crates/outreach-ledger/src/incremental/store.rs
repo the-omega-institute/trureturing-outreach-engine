@@ -16,7 +16,8 @@ pub struct Asset {
     pub bytes: u64,
     pub digest: Option<String>,
     pub complete: bool,
-    /// Conservative age origin in epoch seconds: no earlier than creation or
+    /// Conservative age origin on the provider clock (real ports: epoch seconds;
+    /// the mock: explicit synthetic seconds): no earlier than creation or
     /// last reuse. Remote ports use provider creation time plus a durable reuse
     /// timestamp; the directory port refreshes the file mtime under its lease.
     pub created: u64,
@@ -27,7 +28,17 @@ pub struct Asset {
 /// times. GC's `now` must be a lower bound on actual provider time; clock skew
 /// must delay deletion. Reuse must durably refresh the conservative age origin
 /// before returning, including reuse by create-if-absent and reconciliation.
+/// Listing digests must be provider-computed from the stored bytes, never
+/// inferred from asset names or client-supplied intended hashes. Replacement
+/// must change the advertised digest to match the replacement bytes. Caching
+/// under the lease cannot hide a provider-observed replacement.
 pub trait Storage {
+    /// Admission is called after complete local validation and before pending.
+    /// Any capacity sweep must protect all staged names as well as retained and
+    /// pending closures, including the pending parent index needed for provenance
+    /// after a same-run CAS. Rejection must precede uploads or pointer effects.
+    fn admit(&mut self, staged: &[Reference]) -> Result<()>;
+    fn max_writer_lifetime(&self) -> u64;
     fn pointer(&mut self) -> Result<Option<Vec<u8>>>;
     fn read(&mut self, name: &str) -> Result<Vec<u8>>;
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<()>;
@@ -47,7 +58,8 @@ pub struct DirectoryStore {
     _lease: File,
     // Advertised checksums, like provider metadata. Closure acceptance and
     // pending repair still verify actual bytes on read. Existing assets are
-    // hashed once per open; create records its already-validated digest.
+    // hashed lazily on first listing; create records the stored bytes' digest
+    // and delete invalidates it. Out-of-band disk corruption is caught by audits.
     digests: BTreeMap<String, String>,
 }
 impl DirectoryStore {
@@ -114,6 +126,15 @@ impl DirectoryStore {
     }
 }
 impl Storage for DirectoryStore {
+    // Local disk capacity is enforced by the filesystem; a lifetime-long OS
+    // lease serializes this port, so it has no expired concurrent writer.
+    fn admit(&mut self, _staged: &[Reference]) -> Result<()> {
+        Ok(())
+    }
+    fn max_writer_lifetime(&self) -> u64 {
+        0
+    }
+
     fn pointer(&mut self) -> Result<Option<Vec<u8>>> {
         self.optional("pointer.json")
     }
@@ -269,6 +290,13 @@ macro_rules! fault {
     }};
 }
 impl<S: Storage> Storage for FaultStore<S> {
+    fn admit(&mut self, staged: &[Reference]) -> Result<()> {
+        fault!(self, "admit", self.inner.admit(staged))
+    }
+    fn max_writer_lifetime(&self) -> u64 {
+        self.inner.max_writer_lifetime()
+    }
+
     fn pointer(&mut self) -> Result<Option<Vec<u8>>> {
         fault!(self, "pointer", self.inner.pointer())
     }

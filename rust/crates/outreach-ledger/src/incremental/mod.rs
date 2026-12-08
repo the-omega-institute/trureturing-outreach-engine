@@ -1,21 +1,23 @@
 //! Experimental local segmented checkpoints. No live composition or permit
 //! minting: production remains on the existing checkpoint adapter until cutover.
+mod codec;
 pub mod format;
+mod material;
+pub mod mock_transport;
 pub mod restore;
+pub mod routing;
 pub mod scan;
+pub mod spool;
 pub mod store;
 
 use crate::{Result, writer::ensure};
-use format::{
-    Index, Pointer, REBASE_INDEX_BYTES, REBASE_LAYERS, REBASE_SEGMENTS, Reference, Root,
-    decode_json, encode_diff, object,
-};
+use format::{Index, Pointer, Reference, Root, decode_json, object};
 use outreach_canon::{Value, canonical, sha256};
-use scan::{Manifest, diff};
+use scan::Manifest;
+use spool::{Capture, Options};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 use store::Storage;
@@ -30,8 +32,9 @@ pub fn load_index(store: &mut impl Storage, root: &Root) -> Result<Index> {
     )?;
     Ok(index)
 }
-/// Fresh complete listing (paginated in future remote adapters), checked against
-/// every exact reference, followed by byte verification. No index-only commit.
+/// Fresh complete listing checked against the byte-verified index. Reused
+/// immutable segments rely on recorded digest/length metadata between audits;
+/// new staged uploads are always read back in full by reconcile.
 pub fn verify_pointer(store: &mut impl Storage, pointer: &Pointer) -> Result<()> {
     let index = load_index(store, &pointer.current)?;
     let assets = store.list()?;
@@ -43,7 +46,6 @@ pub fn verify_pointer(store: &mut impl Storage, pointer: &Pointer) -> Result<()>
             a.complete && a.bytes == r.bytes && a.digest.as_ref() == Some(&r.sha256),
             "Incomplete/mismatched closure material",
         )?;
-        r.verify(&store.read(&r.name)?)?;
     }
     Ok(())
 }
@@ -52,11 +54,13 @@ struct Pending {
     parent: Option<Vec<u8>>,
     candidate: Pointer,
     staged: Vec<Reference>,
+    options: Options,
 }
 impl Pending {
     fn value(&self) -> Result<Value> {
         Ok(object([
-            ("format", "outreach-ledger-pending-v1".into()),
+            ("format", "outreach-ledger-pending-v2".into()),
+            ("admission", self.options.admission().value()),
             (
                 "parent",
                 self.parent
@@ -75,11 +79,11 @@ impl Pending {
     fn parse(v: &Value) -> Result<Self> {
         let o = v.as_object().ok_or("Invalid pending")?;
         ensure(
-            o.len() == 4
-                && ["format", "parent", "candidate", "staged"]
+            o.len() == 5
+                && ["format", "parent", "candidate", "staged", "admission"]
                     .iter()
                     .all(|k| o.contains_key(*k))
-                && v["format"] == "outreach-ledger-pending-v1",
+                && v["format"] == "outreach-ledger-pending-v2",
             "Unknown pending format",
         )?;
         let parent = if v["parent"].is_null() {
@@ -112,32 +116,58 @@ impl Pending {
             parent_gen.checked_add(1) == Some(candidate.current.generation),
             "Invalid pending generation",
         )?;
+        let options = format::Admission::parse(&v["admission"])?.options();
         Ok(Self {
             parent,
             candidate,
             staged,
+            options,
         })
     }
 }
-fn spool(directory: &Path, r: &Reference, b: &[u8]) -> Result<()> {
-    r.verify(b)?;
-    let path = directory.join(&r.name);
-    if path.exists() {
-        return r.verify(&fs::read(path)?);
+fn load_pending_index(store: &mut impl Storage, p: &Pending, directory: &Path) -> Result<Index> {
+    let root = &p.candidate.current;
+    let bytes =
+        if let Some(b) = material::local_read(&directory.join(&root.index.name), &root.index)? {
+            b
+        } else {
+            store.read(&root.index.name)?
+        };
+    root.index.verify(&bytes)?;
+    let index = Index::parse(&bytes)?;
+    ensure(
+        index.run == root.run && index.generation == root.generation,
+        "Index/root identity mismatch",
+    )?;
+    Ok(index)
+}
+fn retained_material(store: &mut impl Storage, pointer: &Pointer) -> Result<Vec<Reference>> {
+    let mut refs = Vec::new();
+    for root in std::iter::once(&pointer.current).chain(&pointer.history) {
+        let index = load_index(store, root)?;
+        refs.extend(index.closure().cloned());
+        refs.push(root.index.clone());
     }
-    let next = directory.join("spool.next");
-    if next.exists() {
-        fs::remove_file(&next)?;
+    refs.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in refs.windows(2) {
+        ensure(
+            pair[0].name != pair[1].name || pair[0] == pair[1],
+            "Inconsistent retained reference",
+        )?;
     }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&next)?;
-    f.write_all(b)?;
-    f.sync_all()?;
-    fs::rename(next, path)?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
+    refs.dedup();
+    Ok(refs)
+}
+fn audit_pointer(
+    store: &mut impl Storage,
+    pointer: &Pointer,
+    directory: &Path,
+    verified: &BTreeSet<String>,
+) -> Result<()> {
+    let mut refs = retained_material(store, pointer)?;
+    // Index bytes are read on every verification, independently of the audit.
+    refs.retain(|r| r.name.starts_with("ledger-segment-"));
+    material::audit(store, &refs, directory, verified)
 }
 /// Reconcile original handle. This never invents a new generation. Spool files
 /// are local immutable material persisted before the durable pending record.
@@ -152,9 +182,32 @@ pub fn reconcile(store: &mut impl Storage, directory: &Path) -> Result<Option<Po
         observed.as_deref() == Some(candidate.as_slice()) || observed == p.parent,
         "Fenced pending candidate",
     )?;
+    // Reused references must come verbatim from the byte-verified parent index.
+    let index = load_pending_index(store, &p, directory)?;
+    ensure(
+        index.admission == p.options.admission(),
+        "Pending/index admission mismatch",
+    )?;
+    let parent_index = p
+        .parent
+        .as_deref()
+        .map(Pointer::parse)
+        .transpose()?
+        .map(|parent| load_index(store, &parent.current))
+        .transpose()?;
+    for r in index.closure().filter(|r| !p.staged.contains(r)) {
+        ensure(
+            parent_index
+                .as_ref()
+                .is_some_and(|i| i.closure().any(|old| old == r)),
+            "Unproven reused reference",
+        )?;
+    }
     if observed.as_deref() != Some(candidate.as_slice()) {
+        // Pin one complete inventory for this immutable upload batch. Readback
+        // verifies every upload; a separate fresh inventory fences the commit.
+        let assets = store.list()?;
         for r in &p.staged {
-            let assets = store.list()?;
             let found: Vec<_> = assets.iter().filter(|a| a.name == r.name).collect();
             ensure(found.len() <= 1, "Duplicate asset name")?;
             let valid = found.first().is_some_and(|a| {
@@ -169,13 +222,19 @@ pub fn reconcile(store: &mut impl Storage, directory: &Path) -> Result<Option<Po
                     store.delete(&r.name)?;
                 }
                 store.create(&r.name, &b)?;
+                r.verify(&store.read(&r.name)?)?;
             }
-            r.verify(&store.read(&r.name)?)?;
             store.reuse(&r.name)?;
         }
         // Validate reconstruction before editing any visible pointer.
         let validation = load_index(store, &p.candidate.current)?;
-        restore::restore(store, &validation, &directory.join("validation"))?;
+        restore::restore_cached(
+            store,
+            &validation,
+            &directory.join("validation"),
+            &directory.join("cache"),
+            &p.options,
+        )?;
         verify_pointer(store, &p.candidate)?;
         // Parent digest is bound into the immutable index as well as CAS.
         let index = load_index(store, &p.candidate.current)?;
@@ -183,7 +242,15 @@ pub fn reconcile(store: &mut impl Storage, directory: &Path) -> Result<Option<Po
             index.parent == sha256(p.parent.as_deref().unwrap_or_default()),
             "Candidate parent mismatch",
         )?;
+        store.boundary("save:before-cas")?;
         store.cas(p.parent.as_deref(), &candidate)?;
+        store.boundary("save:after-cas")?;
+    } else {
+        // A restart after an uncertain CAS must still check the new material
+        // in full, even if a valid local validation cache survived the crash.
+        for r in &p.staged {
+            r.verify(&store.read(&r.name)?)?;
+        }
     }
     ensure(
         store.pointer()?.as_deref() == Some(candidate.as_slice()),
@@ -202,20 +269,39 @@ pub struct Checkpoints<S> {
     pointer: Option<Pointer>,
     index: Option<Index>,
     manifest: Option<Manifest>,
+    options: Options,
+    utilisation: Option<spool::Utilisation>,
+    verified: BTreeSet<String>,
 }
 impl<S: Storage> Checkpoints<S> {
-    pub fn open(mut store: S, directory: &Path) -> Result<Self> {
+    pub fn open(store: S, directory: &Path) -> Result<Self> {
+        Self::open_with_options(store, directory, Options::default())
+    }
+    pub fn open_with_options(mut store: S, directory: &Path, options: Options) -> Result<Self> {
         fs::create_dir_all(directory)?;
-        reconcile(&mut store, directory)?;
+        let mut verified = BTreeSet::new();
+        reconcile(
+            &mut material::TrackingStore {
+                inner: &mut store,
+                verified: &mut verified,
+            },
+            directory,
+        )?;
         let mut c = Self {
             store,
             directory: directory.canonicalize()?,
             pointer: None,
             index: None,
             manifest: None,
+            options,
+            utilisation: None,
+            verified,
         };
         c.refresh()?;
         Ok(c)
+    }
+    pub fn utilisation(&self) -> Option<&spool::Utilisation> {
+        self.utilisation.as_ref()
     }
     pub fn manifest(&self) -> Option<&Manifest> {
         self.manifest.as_ref()
@@ -223,15 +309,61 @@ impl<S: Storage> Checkpoints<S> {
     pub fn pointer(&self) -> Option<&Pointer> {
         self.pointer.as_ref()
     }
+    /// Delete at most 256 obsolete material files per save, across all three
+    /// local material directories. Root and pending references are always pinned.
+    fn prune_workspace(&mut self) -> Result<()> {
+        let mut keep = BTreeSet::new();
+        if let Some(p) = &self.pointer {
+            keep.extend(
+                retained_material(&mut self.store, p)?
+                    .into_iter()
+                    .map(|r| r.name),
+            );
+        }
+        if let Some(v) = self.store.pending()? {
+            keep.extend(Pending::parse(&v)?.staged.into_iter().map(|r| r.name));
+        }
+        let mut removed = 0;
+        for directory in [
+            self.directory.clone(),
+            self.directory.join("cache"),
+            self.directory.join("validation/cache"),
+        ] {
+            if !directory.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if removed < 256
+                    && (name.starts_with("ledger-segment-") || name.starts_with("ledger-index-"))
+                    && !keep.contains(&name)
+                    && entry.file_type()?.is_file()
+                {
+                    fs::remove_file(entry.path())?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
     fn refresh(&mut self) -> Result<()> {
         let raw = self.store.pointer()?;
         let pointer = raw.as_deref().map(Pointer::parse).transpose()?;
-        if pointer == self.pointer {
+        if pointer == self.pointer && (pointer.is_none() || self.manifest.is_some()) {
             return Ok(());
         }
         if let Some(p) = &pointer {
             let index = load_index(&mut self.store, &p.current)?;
-            let manifest = restore::restore(&mut self.store, &index, &self.directory)?;
+            let manifest = restore::restore_with_options(
+                &mut material::TrackingStore {
+                    inner: &mut self.store,
+                    verified: &mut self.verified,
+                },
+                &index,
+                &self.directory,
+                &self.options,
+            )?;
             self.manifest = Some(manifest);
             self.index = Some(index);
         } else {
@@ -254,14 +386,34 @@ impl<S: Storage> Checkpoints<S> {
                 "Source database aliases the checkpoint workspace",
             )?;
         }
-        reconcile(&mut self.store, &self.directory)?;
+        reconcile(
+            &mut material::TrackingStore {
+                inner: &mut self.store,
+                verified: &mut self.verified,
+            },
+            &self.directory,
+        )?;
         self.refresh()?;
-        let mut d = diff(db, self.manifest.as_ref())?;
+        if let Some(p) = &self.pointer {
+            // Audit the entire retained parent set before there is a durable
+            // retry obligation. A failed audit cannot wedge open/reconcile.
+            audit_pointer(&mut self.store, p, &self.directory, &self.verified)?;
+            self.verified.clear();
+            verify_pointer(&mut self.store, p)?;
+        }
+        self.prune_workspace()?;
+        let mut capture = Capture::new(db, &self.directory, &self.options)?;
+        self.utilisation = Some(capture.utilisation.clone());
         if let Some(p) = &self.pointer
             && p.current.run == run
-            && self.manifest.as_ref() == Some(&d.manifest)
+            && self.manifest.as_ref() == Some(&capture.manifest)
         {
-            verify_pointer(&mut self.store, p)?;
+            if let Some(index) = &self.index {
+                self.utilisation
+                    .as_mut()
+                    .ok_or("Missing utilisation")?
+                    .record_index(index)?;
+            }
             return Ok(p.clone());
         }
         let parent = self.store.pointer()?;
@@ -269,46 +421,41 @@ impl<S: Storage> Checkpoints<S> {
             parent.as_deref().map(Pointer::parse).transpose()? == self.pointer,
             "Stale checkpoint parent",
         )?;
-        let before = if d.reset {
-            None
-        } else {
-            self.manifest.as_ref().map(|m| m.root.clone())
-        };
-        let (layer, mut assets) = encode_diff(&d, before)?;
-        let mut layers = self
-            .index
-            .as_ref()
-            .filter(|_| !d.reset)
-            .map(|i| i.layers.clone())
-            .unwrap_or_default();
-        layers.push(layer);
         let generation = self
             .pointer
             .as_ref()
             .map_or(0, |p| p.current.generation)
             .checked_add(1)
             .ok_or("Generation overflow")?;
+        let (partitions, mut assets) = capture.build(
+            &mut self.store,
+            self.index.as_ref(),
+            &self.directory,
+            &self.options.extra_tables,
+        )?;
         let mut index = Index {
             generation,
             run: run.into(),
             parent: sha256(parent.as_deref().unwrap_or_default()),
-            layers,
+            schema: capture.manifest.schema.clone(),
+            logical_root: capture.manifest.root.clone(),
+            extra_tables: self.options.extra_tables.clone(),
+            admission: self.options.admission(),
+            partitions,
         };
-        if !d.reset
-            && (index.layers.len() >= REBASE_LAYERS
-                || index.closure().count() >= REBASE_SEGMENTS
-                || index.encoded()?.len() >= REBASE_INDEX_BYTES)
-        {
-            // Freeze a fresh complete snapshot. It may include newer source
-            // writes than the first scan; all candidate fields use this scan.
-            d = diff(db, None)?;
-            let (base, full) = encode_diff(&d, None)?;
-            index.layers = vec![base];
-            assets = full;
-        }
+        assets.extend(capture.rebase_to_fit(&mut index, &self.directory, &mut self.store)?);
+        capture.utilisation.record_index(&index)?;
+        self.utilisation = Some(capture.utilisation.clone());
+        let reachable: BTreeSet<_> = index.closure().map(|r| &r.name).collect();
+        assets.retain(|r| reachable.contains(&r.name));
+        assets.sort_by(|a, b| a.name.cmp(&b.name));
+        assets.dedup_by(|a, b| a.name == b.name);
         let bytes = index.bytes()?;
         let reference = Reference::new(&bytes, true);
-        assets.push((reference.clone(), bytes));
+        self.store.boundary("save:index-before-write")?;
+        material::replace(&self.directory, &reference.name, &bytes)?;
+        self.store.boundary("save:index-written")?;
+        assets.push(reference.clone());
         let history = self
             .pointer
             .as_ref()
@@ -323,36 +470,50 @@ impl<S: Storage> Checkpoints<S> {
             history,
         };
         candidate.bytes()?;
-        // Persist frozen material first, then exact handle + complete staged set,
-        // then any remote upload. Crashes leave the parent authoritative.
-        for (r, b) in &assets {
-            spool(&self.directory, r, b)?;
-            self.store.boundary("save:spool-synced")?;
-        }
-        let staged = assets.iter().map(|(r, _)| r.name.clone()).collect();
+        // Every segment/index write above is individually fsynced before its
+        // post-write hook. Frozen material precedes pending and any upload.
+        let staged = assets.iter().map(|r| r.name.clone()).collect();
+        // The frozen capture supersedes the acknowledged scan for validation;
+        // release it before creating a second independent candidate manifest.
+        self.manifest = None;
         let accepted = restore::validate_staged(
             &mut self.store,
             &index,
             &self.directory.join("validation"),
             &self.directory,
             &staged,
+            &self.options,
         )?;
-        ensure(accepted == d.manifest, "Candidate manifest mismatch")?;
+        ensure(accepted == capture.manifest, "Candidate manifest mismatch")?;
+        drop(accepted);
         self.store.boundary("save:candidate-validated")?;
         let pending = Pending {
             parent,
             candidate,
-            staged: assets.iter().map(|(r, _)| r.clone()).collect(),
+            staged: assets,
+            options: self.options.clone(),
         };
+        self.store.admit(&pending.staged)?;
         self.store.set_pending(Some(&pending.value()?))?;
-        let committed =
-            reconcile(&mut self.store, &self.directory)?.ok_or("Missing pending commit")?;
-        // Use an independent reconstruction as acceptance, as on fresh open.
+        let committed = reconcile(
+            &mut material::TrackingStore {
+                inner: &mut self.store,
+                verified: &mut self.verified,
+            },
+            &self.directory,
+        )?
+        .ok_or("Missing pending commit")?;
+        // Release the acknowledged manifest before independent reconstruction.
+        self.manifest = None;
         self.refresh()?;
         ensure(
-            self.manifest.as_ref() == Some(&d.manifest),
+            self.manifest.as_ref() == Some(&capture.manifest),
             "Committed manifest mismatch",
         )?;
+        self.prune_workspace()?;
+        let mut refs = retained_material(&mut self.store, &committed)?;
+        refs.retain(|r| r.name.starts_with("ledger-segment-"));
+        material::retain(&refs, &self.directory)?;
         Ok(committed)
     }
 }
@@ -369,6 +530,10 @@ pub fn gc(
     now: u64,
     timeout_plus_margin: u64,
 ) -> Result<usize> {
+    ensure(
+        timeout_plus_margin >= store.max_writer_lifetime(),
+        "GC grace shorter than writer lifetime",
+    )?;
     let original = store.pointer()?;
     let mut marks = staged.clone();
     if let Some(raw) = &original {
@@ -385,6 +550,14 @@ pub fn gc(
     let pending = store.pending()?;
     if let Some(v) = &pending {
         let p = Pending::parse(v)?;
+        if let Some(raw) = &p.parent {
+            let parent = Pointer::parse(raw)?;
+            // Provenance checks need this index even after a same-run CAS has
+            // replaced its pointer entry. Reused bytes are pinned by the current
+            // closure; only the original parent index needs an additional pin.
+            load_index(store, &parent.current)?;
+            marks.insert(parent.current.index.name);
+        }
         for r in &p.staged {
             marks.insert(r.name.clone());
         }

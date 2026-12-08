@@ -4,6 +4,22 @@ use outreach_canon::{Value, canonical, sha256};
 use rusqlite::{Connection, types::ValueRef};
 use std::collections::BTreeMap;
 
+/// The same conservative admission charge applies before copying source cells
+/// and before allocating decoded cells. This is not a whole-save RSS estimate.
+pub fn row_charge(image_bytes: usize, cells: usize) -> Result<usize> {
+    cells
+        .checked_mul(std::mem::size_of::<Cell>())
+        .and_then(|n| n.checked_add(image_bytes))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(|| "Memory accounting overflow".into())
+}
+pub fn row_limit(ceiling: usize) -> usize {
+    ceiling / 4
+}
+pub fn metadata_charge(name: &str) -> usize {
+    512 + name.len() * 4
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schema {
     /// Ordered sqlite_schema entries: type, name, table, SQL (including NULL).
@@ -166,11 +182,21 @@ impl Row {
         b
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
+        Self::decode_bounded(b, usize::MAX)
+    }
+    pub(crate) fn decode_bounded(b: &[u8], ceiling: usize) -> Result<Self> {
         let mut d = Decoder(b);
         let table = d.string()?;
         let rowid = d.u64()? as i64;
         let n = d.u64()?;
         ensure(n <= d.0.len() as u64, "Invalid cell count")?;
+        ensure(
+            row_charge(
+                b.len(),
+                usize::try_from(n).map_err(|_| "Invalid cell count")?,
+            )? <= row_limit(ceiling),
+            "Decoded row exceeds memory ceiling",
+        )?;
         let mut values = Vec::new();
         for _ in 0..n {
             values.push(match d.byte()? {
@@ -220,10 +246,12 @@ pub(crate) fn quote(s: &str) -> String {
 
 /// One transaction covers schema, every row and sequence high-water marks.
 /// No connection-local dirty flag, trigger, timestamp or core JSON digest is used.
-fn walk(
+pub(crate) fn walk(
     db: &mut Connection,
     checked: bool,
-    mut visit: impl FnMut(&str, Row, &str),
+    ceiling: usize,
+    manifest_limit: usize,
+    mut visit: impl FnMut(&Schema, Row, &str) -> Result<()>,
 ) -> Result<Manifest> {
     let tx = db.transaction()?;
     if checked {
@@ -274,6 +302,7 @@ fn walk(
             .insert(name.clone(), columns.into_iter().map(|(n, _)| n).collect());
     }
     let schema_digest = schema.digest()?;
+    let mut metadata = 0usize;
     for name in schema.columns.keys() {
         let quoted = quote(name);
         let mut roots = Vec::new();
@@ -281,6 +310,29 @@ fn walk(
         let mut statement = tx.prepare(&format!("SELECT rowid,* FROM {quoted} ORDER BY rowid"))?;
         let mut query = statement.query([])?;
         while let Some(row) = query.next()? {
+            // Bound retained row images before copying SQLite's borrowed cells.
+            // Manifest bookkeeping is charged conservatively as well.
+            metadata = metadata
+                .checked_add(metadata_charge(name))
+                .ok_or("Memory accounting overflow")?;
+            ensure(
+                metadata <= manifest_limit,
+                "Capture metadata exceeds manifest limit",
+            )?;
+            let mut image_bytes = 24 + name.len();
+            for i in 1..=schema.columns[name].len() {
+                image_bytes = image_bytes
+                    .checked_add(match row.get_ref(i)? {
+                        ValueRef::Text(v) | ValueRef::Blob(v) => v.len() + 9,
+                        ValueRef::Null => 1,
+                        _ => 9,
+                    })
+                    .ok_or("Memory accounting overflow")?;
+            }
+            ensure(
+                row_charge(image_bytes, schema.columns[name].len())? <= row_limit(ceiling),
+                "Capture row exceeds memory ceiling",
+            )?;
             let mut values = Vec::new();
             for i in 1..=schema.columns[name].len() {
                 values.push(match row.get_ref(i)? {
@@ -300,7 +352,7 @@ fn walk(
             roots.extend(r.rowid.to_be_bytes());
             put_bytes(&mut roots, digest.as_bytes());
             rows.insert((name.clone(), r.rowid), digest.clone());
-            visit(&schema_digest, r, &digest);
+            visit(&schema, r, &digest)?;
         }
         table_roots.insert(name.clone(), sha256(&roots));
     }
@@ -320,7 +372,7 @@ fn walk(
     })
 }
 pub fn scan(db: &mut Connection) -> Result<Manifest> {
-    walk(db, false, |_, _, _| {})
+    walk(db, false, usize::MAX, usize::MAX, |_, _, _| Ok(()))
 }
 /// Admission checks run in the same read transaction as the source snapshot.
 pub(crate) fn sqlite_checks(db: &Connection) -> Result<()> {
@@ -334,17 +386,19 @@ pub(crate) fn sqlite_checks(db: &Connection) -> Result<()> {
     })?;
     ensure(foreign == 0, "SQLite foreign_key_check failed")
 }
+/// In-memory diagnostic diff for synthetic scan tests. Persistence uses the
+/// disk-backed Capture and its explicit admission budget instead.
 pub fn diff(db: &mut Connection, base: Option<&Manifest>) -> Result<Diff> {
-    // Keep final images from the same scan as the manifest. A later scan could
-    // race another writer. Streaming spool replaces this in the transport slice.
+    // Final images and the manifest must come from the same source transaction.
     let mut images = Vec::new();
-    let manifest = walk(db, true, |schema, r, digest| {
+    let manifest = walk(db, true, usize::MAX, usize::MAX, |schema, r, digest| {
         if base.is_none_or(|b| {
-            b.schema_digest != schema
+            b.schema != *schema
                 || b.rows.get(&(r.table.clone(), r.rowid)).map(String::as_str) != Some(digest)
         }) {
             images.push(r);
         }
+        Ok(())
     })?;
     let reset = base.is_none_or(|b| b.schema_digest != manifest.schema_digest);
     let mut changes = Vec::new();

@@ -1,10 +1,9 @@
 use super::{
-    format::{Index, MAX_ROW, Record, parse_segment},
-    scan::{Cell, Change, Manifest, Schema, quote, scan, sqlite_checks},
+    format::Index,
+    scan::{Cell, Change, Manifest, Schema, quote, sqlite_checks},
     store::Storage,
 };
 use crate::{Result, writer::ensure};
-use outreach_canon::sha256;
 use rusqlite::{
     Connection, params_from_iter,
     types::{ToSqlOutput, ValueRef},
@@ -111,31 +110,43 @@ fn apply(db: &Connection, schema: &Schema, change: Change) -> Result<()> {
 /// Rebuild a fresh DB. A stable local lock excludes concurrent restores; the
 /// visible target is touched only after independent root/SQLite validation.
 pub fn restore(store: &mut impl Storage, index: &Index, directory: &Path) -> Result<Manifest> {
-    rebuild(store, index, directory, None)
+    restore_with_options(store, index, directory, &index.admission.options())
 }
-/// Validate frozen new material without publishing it. Reused content must be
-/// read from the store; a stale local copy cannot mask corruption there.
+pub fn restore_with_options(
+    store: &mut impl Storage,
+    index: &Index,
+    directory: &Path,
+    options: &super::spool::Options,
+) -> Result<Manifest> {
+    restore_cached(store, index, directory, &directory.join("cache"), options)
+}
+pub(crate) fn restore_cached(
+    store: &mut impl Storage,
+    index: &Index,
+    directory: &Path,
+    cache: &Path,
+    options: &super::spool::Options,
+) -> Result<Manifest> {
+    rebuild(store, index, directory, cache, None, options)
+}
+/// New material is byte-verified from the spool; reused bytes use the verified
+/// cache after the caller checks the index chain and fresh listing metadata.
 pub(crate) fn validate_staged(
     store: &mut impl Storage,
     index: &Index,
     directory: &Path,
     spool: &Path,
     staged: &BTreeSet<String>,
+    options: &super::spool::Options,
 ) -> Result<Manifest> {
-    rebuild(store, index, directory, Some((spool, staged)))
-}
-fn material(
-    store: &mut impl Storage,
-    name: &str,
-    staged: Option<(&Path, &BTreeSet<String>)>,
-) -> Result<Vec<u8>> {
-    if let Some((spool, names)) = staged
-        && names.contains(name)
-    {
-        Ok(fs::read(spool.join(name))?)
-    } else {
-        store.read(name)
-    }
+    rebuild(
+        store,
+        index,
+        directory,
+        &spool.join("cache"),
+        Some((spool, staged)),
+        options,
+    )
 }
 fn no_sidecars(directory: &Path) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
@@ -151,7 +162,9 @@ fn rebuild(
     store: &mut impl Storage,
     index: &Index,
     directory: &Path,
+    cache: &Path,
     staged: Option<(&Path, &BTreeSet<String>)>,
+    options: &super::spool::Options,
 ) -> Result<Manifest> {
     // Public typed callers receive the same validation as wire decoders.
     Index::parse(&index.bytes()?)?;
@@ -185,132 +198,90 @@ fn rebuild(
     db.execute_batch(
         "PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF;",
     )?;
-    // A schema reset contains every final row. Verify the complete advertised
-    // closure, then start from the last reset so removed system tables cannot
-    // survive a schema replacement in SQLite's reserved namespace.
-    for r in index.closure() {
-        r.verify(&material(store, &r.name, staged)?)?;
-    }
-    let start = index
-        .layers
-        .iter()
-        .rposition(|l| l.reset)
-        .ok_or("Missing base reset")?;
-    let mut final_schema = None;
+    let schema = &index.schema;
+    // Set the main database encoding before even temporary schema DDL: SQLite
+    // otherwise fixes a new database's encoding at UTF-8.
+    reset(&db, schema)?;
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-256; CREATE TEMP TABLE replay(id INTEGER PRIMARY KEY,image BLOB);")?;
     let mut sequence_rows = BTreeMap::new();
-    for layer in &index.layers[start..] {
-        let tx = db.transaction()?;
-        let mut schema = None;
-        let mut fragment = Vec::new();
-        let mut total = 0;
-        let mut fragment_digest = None;
-        let mut fragment_number = 0;
-        let mut seen = BTreeSet::new();
-        if layer.reset {
-            sequence_rows.clear();
+    let mut seen = BTreeSet::new();
+    for partition in &index.partitions {
+        if partition.base.is_empty() && partition.delta.is_empty() {
+            continue;
         }
-        for reference in &layer.segments {
-            let b = material(store, &reference.name, staged)?;
-            reference.verify(&b)?;
-            store.boundary("restore:segment-verified")?;
-            for record in parse_segment(&b)? {
-                let record = if let Record::Fragment {
-                    digest,
-                    number,
-                    total: t,
-                    offset,
-                    bytes,
-                } = record
-                {
-                    ensure(
-                        offset == fragment.len()
-                            && number == fragment_number
-                            && (offset == 0
-                                || (total == t && fragment_digest.as_ref() == Some(&digest))),
-                        "Unordered row fragments",
-                    )?;
-                    total = t;
-                    fragment_digest = Some(digest);
-                    fragment_number += 1;
-                    ensure(total <= MAX_ROW, "Row too large")?;
-                    fragment.extend(bytes);
-                    if fragment.len() < total {
-                        continue;
-                    }
-                    ensure(
-                        fragment_digest.as_ref() == Some(&sha256(&fragment)),
-                        "Row fragment digest mismatch",
-                    )?;
-                    // Oversized rows are decoded directly after their framing;
-                    // every fragment has already passed its own segment digest.
-                    let mut d = super::format::Decoder(&fragment);
-                    ensure(d.byte()? == 1, "Only rows may be fragmented")?;
-                    let row = super::scan::Row::decode(d.bytes()?)?;
-                    ensure(d.0.is_empty(), "Trailing fragment data")?;
-                    fragment.clear();
-                    total = 0;
-                    fragment_digest = None;
-                    fragment_number = 0;
-                    Record::Change(Change::Upsert(row))
-                } else {
-                    ensure(fragment.is_empty(), "Interrupted row fragments")?;
-                    record
-                };
-                match record {
-                    Record::Schema(s) => {
-                        ensure(schema.is_none() && seen.is_empty(), "Repeated/late schema")?;
-                        ensure(s.digest()? == layer.schema_digest, "Schema digest mismatch")?;
-                        if layer.reset {
-                            reset(&tx, &s)?;
-                        } else {
+        db.execute("DELETE FROM replay", [])?;
+        for (base, refs) in [(true, &partition.base), (false, &partition.delta)] {
+            if refs.is_empty() {
+                continue;
+            }
+            let tx = db.transaction()?;
+            let mut operations = BTreeSet::new();
+            super::codec::visit(
+                store,
+                refs,
+                schema,
+                cache,
+                staged,
+                options.memory_ceiling,
+                |c| {
+                    let (table, id) = match &c {
+                        Change::Upsert(r) => (&r.table, r.rowid),
+                        Change::Tombstone(t, id) => (t, *id),
+                    };
+                    ensure(table == &partition.table, "Cross-table partition row")?;
+                    ensure(operations.insert(id), "Duplicate row operation")?;
+                    match c {
+                        Change::Upsert(r) => {
                             ensure(
-                                final_schema.as_ref() == Some(&s),
-                                "Schema change without reset",
+                                super::routing::bucket(&r, schema, &index.extra_tables)?
+                                    == partition.bucket,
+                                "Misrouted partition row",
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO replay VALUES(?,?)",
+                                rusqlite::params![id, r.encode()],
                             )?;
                         }
-                        schema = Some(s);
-                    }
-                    Record::Change(c) => {
-                        let s = schema.as_ref().ok_or("Missing layer schema")?;
-                        let key = match &c {
-                            Change::Upsert(r) => (r.table.clone(), r.rowid),
-                            Change::Tombstone(t, id) => (t.clone(), *id),
-                        };
-                        ensure(seen.insert(key.clone()), "Duplicate row operation")?;
-                        if key.0 == "sqlite_sequence" {
-                            match c {
-                                Change::Upsert(r) => {
-                                    sequence_rows.insert(r.rowid, r);
-                                }
-                                Change::Tombstone(_, id) => {
-                                    sequence_rows.remove(&id);
-                                }
-                            }
-                        } else {
-                            apply(&tx, s, c)?;
+                        Change::Tombstone(_, id) => {
+                            ensure(!base, "Base contains tombstone")?;
+                            ensure(
+                                tx.execute("DELETE FROM replay WHERE id=?", [id])? == 1,
+                                "Tombstone absent from base",
+                            )?;
                         }
                     }
-                    Record::Fragment { .. } => unreachable!(),
+                    Ok(())
+                },
+            )?;
+            tx.commit()?;
+            store.boundary("restore:layer-applied")?;
+        }
+        let tx = db.transaction()?;
+        {
+            let mut statement = tx.prepare("SELECT image FROM replay ORDER BY id")?;
+            let mut query = statement.query([])?;
+            while let Some(row) = query.next()? {
+                let b: Vec<u8> = row.get(0)?;
+                let r = super::scan::Row::decode_bounded(&b, options.memory_ceiling)?;
+                ensure(
+                    seen.insert((r.table.clone(), r.rowid)),
+                    "Duplicate effective partition row",
+                )?;
+                if r.table == "sqlite_sequence" {
+                    sequence_rows.insert(r.rowid, r);
+                } else {
+                    apply(&tx, schema, Change::Upsert(r))?;
                 }
             }
         }
-        ensure(fragment.is_empty(), "Incomplete row fragments")?;
-        let s = schema.ok_or("Missing schema")?;
-        // AUTOINCREMENT inserts can advance sequence values. Restore the exact
-        // final system rows after user rows, including deleted sequence entries.
-        if s.columns.contains_key("sqlite_sequence") {
-            tx.execute("DELETE FROM sqlite_sequence", [])?;
-            for row in sequence_rows.values() {
-                apply(&tx, &s, Change::Upsert(row.clone()))?;
-            }
-        }
         tx.commit()?;
-        // Explicit indexes/views/triggers are deferred until final replay. The
-        // independent root below checks their exact definitions as well.
-        final_schema = Some(s);
-        store.boundary("restore:layer-applied")?;
     }
-    let schema = final_schema.ok_or("Missing base schema")?;
+    if schema.columns.contains_key("sqlite_sequence") {
+        db.execute("DELETE FROM sqlite_sequence", [])?;
+        for row in sequence_rows.into_values() {
+            apply(&db, schema, Change::Upsert(row))?;
+        }
+    }
     // SQLite permits forward references between views. All views must exist
     // before INSTEAD OF triggers are created on them.
     for kind in ["index", "view", "trigger"] {
@@ -323,7 +294,13 @@ fn rebuild(
     store.boundary("restore:schema-applied")?;
     sqlite_checks(&db)?;
     store.boundary("restore:sqlite-checked")?;
-    let manifest = scan(&mut db)?;
+    let manifest = super::scan::walk(
+        &mut db,
+        false,
+        options.memory_ceiling,
+        options.manifest_limit,
+        |_, _, _| Ok(()),
+    )?;
     ensure(
         manifest.root == index.root(),
         "Reconstructed logical root mismatch",

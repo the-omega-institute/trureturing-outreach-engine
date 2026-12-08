@@ -17,9 +17,12 @@ def read(name):return json.loads((ROOT/'tables'/name).with_suffix('.json').read_
 
 
 def check():
-    if {p.stem for p in (ROOT/'tables').glob('*.json')}!=TABLES:
+    if {p.stem for p in (ROOT/'tables').glob('*.json')} - {'submission-sync'} != TABLES:
         raise ValueError('Core table inventory differs')
     for name in TABLES:read(name)
+    if (ROOT/'tables/submission-sync.json').exists():
+        from .submissions import reconciliation_shape
+        reconciliation_shape(read('submission-sync'))
     for name,key,identity in [('contacts','contacts','email'),('threads','lines','id'),
                               ('results','results','id'),('projects','projects','id'),
                               ('workspaces','workspaces','id')]:

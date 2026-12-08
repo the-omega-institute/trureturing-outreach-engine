@@ -1,5 +1,5 @@
 """Keep hosted command output in the private control Release."""
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
@@ -37,7 +37,7 @@ def coordinator_run_id():
     return _LOCAL_RUN
 
 
-LOG_NAME = re.compile(r'(?:run|tick)-log-\d{8}T\d{12}Z-(?:workflow-([a-f0-9]{24})-)?run-([a-f0-9]{24})-[a-f0-9]{12}\.log')
+LOG_NAME = re.compile(r'(?:run|tick)-log-\d{8}T\d{12}Z-(?:workflow-([a-f0-9]{24})-)?run-([a-f0-9]{24})-[a-f0-9]{12}(?:-submissions)?\.log')
 
 
 def log_run_id(name):
@@ -78,6 +78,7 @@ def phase_timing(name, seconds, count):
         'approved', 'advance', 'firstcontact-history', 'automation', 'delivery',
         'sent-events', 'mathesis', 'mathesis-delivery', 'formalization-requests', 'prior-work-issues',
         'maintenance', 'owner-drafts', 'final-save', 'independent-review', 'note-chain',
+        'receipts-listing', 'receipts-verification', 'receipts-push',
     }:
         emit(f'tick-phase {name} {seconds:.3f}s units={count:d}')
 
@@ -138,8 +139,10 @@ def public_run(entry, action, *, tick=False, persist=True):
         return entry()
     started = time.monotonic()
     name = log_name(tick=tick)
+    if action == 'submissions':
+        name = name.removesuffix('.log') + '-submissions.log'
     stamp = name.split('-')[2]
-    incident = name.rsplit('-',1)[1][:-4]
+    incident = name.removesuffix('-submissions.log').removesuffix('.log').rsplit('-', 1)[1]
     diagnostic = None
     result = 0
     with tempfile.TemporaryDirectory() as directory:
@@ -188,7 +191,11 @@ def public_run(entry, action, *, tick=False, persist=True):
             path.write_bytes(header + _excerpt(raw,PRIVATE_LOG_BYTES-len(header),secrets))
             if persist:
                 try:
-                    _upload(path, tick)
+                    from .tick import artifact_io_budget
+                    # The receipt step reserves five seconds for retained-log I/O.
+                    with (artifact_io_budget(time.monotonic, time.monotonic() + 5)
+                          if action == 'submissions' else nullcontext()):
+                        _upload(path, tick)
                 except Exception:
                     emit(f'log-upload failed incident-{incident}')
                     result = result or 1

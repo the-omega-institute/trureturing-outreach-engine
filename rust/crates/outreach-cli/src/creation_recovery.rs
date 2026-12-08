@@ -1,6 +1,7 @@
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
 use outreach_core::object;
 use std::io::Read;
+mod submission_sync;
 
 // The command host supplies OS time to adapters; reducers receive explicit time.
 #[allow(clippy::disallowed_methods)]
@@ -43,6 +44,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
+    }
+    if request["schema"] == "outreach.submission-sync.v1" {
+        let response = submission_sync::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
     }
     if request["schema"] == "outreach.note-chain-status.v1" {
         let response = outreach_core::note_chain::refusal_counts(&request)?;

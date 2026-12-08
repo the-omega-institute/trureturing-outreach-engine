@@ -105,7 +105,7 @@ class Graph:
         require(bool(token), 'A live Graph access token is not configured')
         self.token = token
 
-    def request(self, path, method='GET', body=None, *, raw_response=False, html_body=False):
+    def request(self, path, method='GET', body=None, *, raw_response=False, html_body=False, timeout=None):
         require(path.startswith('/') and not path.startswith('//') and '..' not in path,
                 'Use a Graph path on the configured origin')
         headers = {'Authorization':'Bearer '+self.token, 'User-Agent':'trureturing-outreach/managed',
@@ -119,11 +119,11 @@ class Graph:
             raw = json.dumps(body,ensure_ascii=False).encode()
         # Graph $search over Sent Items/Drafts intermittently stalls past 30 s
         # (2026-11-13). Reads are idempotent: retry them; never repeat a write.
-        attempts = 3 if method == 'GET' else 1
+        attempts = 3 if method == 'GET' and timeout is None else 1
         for attempt in range(attempts):
             try:
                 with recording.open('mailbox', build_opener(NoRedirect()), Request(self.BASE+path,data=raw,headers=headers,method=method),
-                                                     timeout=60) as response:
+                                                     timeout=60 if timeout is None else timeout) as response:
                     data = response.read()
                     if raw_response:
                         return data
@@ -513,6 +513,18 @@ class GraphMailbox:
         if before_next is not None:
             return self.graph.pages(path, before_next=before_next)
         return self.graph.pages(path)
+
+    def submission_page(self, since, until, page, *, batch_messages, timeout):
+        """Execute one Inbox read; page links are ephemeral within this run."""
+        if page is not None:
+            path = page[len(Graph.BASE):]  # The native planner validates the ephemeral handle.
+        else:
+            query = {'$select': self.HISTORY_FIELDS + ',uniqueBody',
+                     '$filter': 'receivedDateTime ge ' + since + ' and receivedDateTime le ' + until,
+                     '$orderby': 'receivedDateTime asc', '$top': str(batch_messages)}
+            path = '/me/mailFolders/inbox/messages?' + urlencode(query)
+        result = self.graph.request(path, timeout=timeout)
+        return result['value'], result.get('@odata.nextLink')
 
     def sent_items(self, since=None):
         """Sent Items with headers and the sender's own body in the same request.

@@ -225,6 +225,7 @@ dependencies = [
  "outreach-live",
  "outreach-mail",
  "outreach-model",
+ "tempfile",
 ]
 
 [[package]]

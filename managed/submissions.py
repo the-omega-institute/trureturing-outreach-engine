@@ -1,13 +1,16 @@
 """Validate and render the compact independent-submission board."""
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 import json
 from pathlib import Path, PurePosixPath
 import re
+import os
+import signal
+import subprocess
 
 from .queue import require
 
-from .location import DATA_ROOT as ROOT, settings
+from .location import DATA_ROOT as ROOT, ENGINE_ROOT, settings
 STAGES = {
     'verification_needed': '待核验',
     'needs_work': '有阻塞',
@@ -26,6 +29,86 @@ ARXIV_ID = re.compile(r'\d{4}\.\d{4,5}')
 ARXIV_VERSION = re.compile(r'v[1-9]\d*')
 
 
+def sync_native(operation, *, timeout=30, **inputs):
+    """Delegate cursor validation, planning and publication to the Rust core."""
+    from .queue import canonical
+    with subprocess.Popen([str(ENGINE_ROOT / 'rust/target/release/outreach-creation-recovery')],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True) as process:
+        try:
+            stdout, _ = process.communicate(canonical({'schema': 'outreach.submission-sync.v1',
+                'operation': operation, **inputs}), timeout=timeout)
+        except BaseException:
+            # Git/credential helpers inherit this group. Killing only the adapter
+            # leaves an uncertain push running after the receipt step has stopped.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        require(process.returncode == 0, 'Invalid submission reconciliation state, boundary or publication')
+    return json.loads(stdout)
+
+
+def reconciliation_shape(state):
+    """Read-only compatibility check; writer decisions are validated in Rust."""
+    def stamp(value):
+        require(isinstance(value, str) and re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})', value),
+            'Invalid submission reconciliation timestamp')
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            require(False, 'Invalid submission reconciliation timestamp')
+    require(isinstance(state, dict) and 'watermark' in state and
+            set(state) <= {'watermark', 'last_full_sweep', 'scan', 'sweep', 'pending'}, 'Invalid reconciliation shape')
+    watermark = stamp(state['watermark'])
+    if 'last_full_sweep' in state:
+        stamp(state['last_full_sweep'])
+    for lane in ('scan', 'sweep'):
+        if lane not in state:
+            continue
+        scan = state[lane]
+        # Historical boards may still carry a legacy offset scan. Views accept
+        # its shape; the writer starts a fresh full sweep during migration.
+        modern = {'since', 'until', 'completed', 'fence', 'full', 'pending'}
+        legacy = {'since', 'until', 'completed', 'fence', 'page'}
+        current = {'since', 'until', 'completed', 'full'}
+        require(isinstance(scan, dict) and (set(scan) in (modern, legacy, current) or
+                set(scan) == current | {'partial'}), 'Invalid scan shape')
+        start, end = stamp(scan['since']), stamp(scan['until'])
+        require(start <= end and (lane == 'sweep' or watermark <= end), 'Invalid scan boundary')
+        require(isinstance(scan['completed'], list) and all(isinstance(v, str) and 0 < len(v) <= 4096
+                for v in scan['completed']) and len(set(scan['completed'])) == len(scan['completed']), 'Invalid completed IDs')
+        if 'full' in scan:
+            require(type(scan['full']) is bool, 'Invalid full sweep shape')
+            require(isinstance(scan.get('pending', []), list), 'Invalid pending receipts')
+            for item in scan.get('pending', []):
+                require(isinstance(item, dict) and set(item) == {'arxiv_id', 'received_at', 'reason'},
+                        'Invalid pending receipt shape')
+                stamp(item['received_at'])
+        else:
+            require(scan['page'] is None or isinstance(scan['page'], str), 'Invalid legacy page shape')
+        if scan.get('fence') is not None:
+            require(stamp(scan['fence']) <= end, 'Invalid deferred fence')
+        if 'partial' in scan:
+            partial = scan['partial']
+            require(isinstance(partial, dict) and set(partial) == {'message_id', 'received_at', 'completed'} and
+                    isinstance(partial['message_id'], str) and bool(partial['message_id']) and
+                    isinstance(partial['completed'], list) and all(isinstance(v, str) for v in partial['completed']),
+                    'Invalid partial message')
+            require(stamp(partial['received_at']) == start, 'Invalid partial message cursor')
+    require(isinstance(state.get('pending', []), list), 'Invalid pending receipts')
+    for item in state.get('pending', []):
+        require(isinstance(item, dict) and isinstance(item.get('arxiv_id'), str) and
+                ARXIV_ID.fullmatch(item['arxiv_id']) and type(item.get('owned')) is bool and
+                type(item.get('failure_runs')) is int and item['failure_runs'] >= 1 and
+                isinstance(item.get('last_run'), str) and bool(item['last_run']), 'Invalid receipt failure history')
+        stamp(item['received_at'])
+        require(stamp(item['first_failed_at']) <= stamp(item['last_failed_at']), 'Invalid receipt failure dates')
+
+
 def local_path(value):
     """Accept portable pointers into the local mail root."""
     if not (isinstance(value, str) and value.startswith('../mail/')
@@ -40,6 +123,24 @@ def validate_data(data):
     require(data.get('schema_version') == 1, 'Unknown submissions schema')
     date.fromisoformat(data['updated_on'])
     require(data.get('scope') == settings('identity')['submission_scope'], 'Independent submission scope required')
+    if 'reconciliation' in data:
+        reconciliation_shape(data['reconciliation'])
+    attention = data.get('receipt_attention', [])
+    require(isinstance(attention, list), 'Invalid receipt attention list')
+    for item in attention:
+        facts = {'first_failed_at', 'last_failed_at', 'failure_runs'}
+        require(isinstance(item, dict) and set(item) in ({'arxiv_id', 'received_at', 'reason'},
+                {'arxiv_id', 'received_at', 'reason'} | facts) and
+                isinstance(item['arxiv_id'], str) and ARXIV_ID.fullmatch(item['arxiv_id']) and
+                item['reason'] in {'verification-pending', 'arxiv-unavailable'}, 'Invalid receipt attention')
+        reconciliation_shape({'watermark': item['received_at']})
+        if facts <= set(item):
+            for key in ('first_failed_at', 'last_failed_at'):
+                reconciliation_shape({'watermark': item[key]})
+            require(type(item['failure_runs']) is int and item['failure_runs'] >= 2 and
+                    (datetime.fromisoformat(item['last_failed_at'].replace('Z', '+00:00')) -
+                     datetime.fromisoformat(item['first_failed_at'].replace('Z', '+00:00'))).days >= 14,
+                    'Invalid receipt attention history')
     rows = data.get('papers')
     require(isinstance(rows, list), 'Submissions must be a list')
     require(len({r.get('id') for r in rows}) == len(rows), 'Duplicate submission ID')
@@ -177,6 +278,15 @@ def view(data):
             escape(row['next_step_owner']),
             f'`{escape(row["workspace"])}`',
         ]) + ' |')
+    if data.get('receipt_attention'):
+        lines += ['', '## arXiv receipts needing attention', '',
+                  'Review the recorded lookup failures for these submission receipts.']
+        for item in data['receipt_attention']:
+            lines.append('- ' + escape(item['arxiv_id']) + ' · ' + escape(item['received_at']) +
+                         ' · ' + escape(item['reason']))
+            if 'failure_runs' in item:
+                lines[-1] += (' · lookup failed in ' + str(item['failure_runs']) + ' distinct runs, first ' +
+                              escape(item['first_failed_at']) + ', latest ' + escape(item['last_failed_at']))
     return '\n'.join(lines) + '\n'
 
 

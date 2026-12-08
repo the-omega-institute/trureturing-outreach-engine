@@ -19,6 +19,13 @@ class Mailbox:
         self.options = kwargs
         return [{k: v for k, v in self.message.items() if k != 'body'}]
 
+    def submission_page(self, since, until, page, **kwargs):
+        rows = self.messages('inbox', {'$filter': 'receivedDateTime ge ' + since +
+                                      ' and receivedDateTime le ' + until}, include_unique_body=True)
+        for row in rows:
+            row.setdefault('id', 'synthetic-receipt')
+        return rows, None
+
     def thread(self, conversation):
         return [self.message]
 
@@ -54,7 +61,8 @@ class SubmissionSyncTests(unittest.TestCase):
             report, updated = submission_sync.reconcile(root, Mailbox(message), verify=lambda receipt: record)
             self.assertEqual(report['status'], 'updated')
             self.assertEqual(report['updates'], [])
-            self.assertEqual(updated, json.loads((root/'tables/submissions.json').read_text()))
+            self.assertEqual(updated['papers'], json.loads((root/'tables/submissions.json').read_text())['papers'])
+            self.assertNotIn('reconciliation', json.loads((root/'tables/submissions.json').read_text()))
             projected, added = submission_sync.publication_catalog(root, report['publications'] * 2)
             self.assertEqual(len(added), 1)
             self.assertEqual(added[0]['authors'], ', '.join(record['authors']))
@@ -93,6 +101,7 @@ class SubmissionSyncTests(unittest.TestCase):
                 'publications': [], 'collaborations': [], 'notes': []}))
             message = {'from': {'emailAddress': {'address': 'coauthor@example.edu'}},
                        'subject': 'Two public papers', 'internetMessageId': '<private-receipt>',
+                       'receivedDateTime': '2026-11-01T02:00:00Z',
                        'uniqueBody': {'content': 'https://arxiv.org/abs/2611.99101v1\n'
                                                  'https://arxiv.org/abs/2611.99102v1'}}
             mailbox = Mailbox(message)
@@ -105,14 +114,15 @@ class SubmissionSyncTests(unittest.TestCase):
                 if receipt['arxiv_id']=='2611.99101':
                     raise HTTPError('https://export.arxiv.org/api/query', 429, 'Rate limit', {}, None)
                 return record(receipt)
-            report, updated = submission_sync.reconcile(root, mailbox, verify=partial)
+            report, updated = submission_sync.reconcile(root, mailbox, until='2026-11-12T00:00:00Z', verify=partial)
             self.assertEqual(report['status'], 'updated')
             self.assertEqual([p['url'] for p in report['new_publications']], ['https://arxiv.org/abs/2611.99102'])
             self.assertEqual([p['arxiv_id'] for p in report['deferred']], ['2611.99101'])
-            self.assertEqual(updated, json.loads((root/'tables/submissions.json').read_text()))
+            self.assertEqual(updated['papers'], json.loads((root/'tables/submissions.json').read_text())['papers'])
+            self.assertEqual(report['reconciliation']['watermark'], '2026-11-12T00:00:00Z')
             catalog, _ = submission_sync.publication_catalog(root, report['publications'])
             path.write_text(json.dumps(catalog))
-            retry, _ = submission_sync.reconcile(root, mailbox, verify=record)
+            retry, _ = submission_sync.reconcile(root, mailbox, until='2026-11-12T00:00:00Z', verify=record)
             self.assertEqual([p['url'] for p in retry['new_publications']], ['https://arxiv.org/abs/2611.99101'])
             self.assertEqual(retry['deferred'], [])
             catalog, _ = submission_sync.publication_catalog(root, retry['publications'])
@@ -160,10 +170,12 @@ class SubmissionSyncTests(unittest.TestCase):
             }
             error = HTTPError('https://export.arxiv.org/api/query', 429, 'Too Many Requests', {}, None)
             report, updated = submission_sync.reconcile(
-                root, Mailbox(message), verify=lambda receipt: (_ for _ in ()).throw(error))
+                root, Mailbox(message), until='2026-11-12T00:00:00Z', verify=lambda receipt: (_ for _ in ()).throw(error))
             self.assertEqual(report['status'], 'arxiv-unavailable')
             self.assertIn('429', report['error'])
-            self.assertEqual(updated, json.loads((root / 'tables/submissions.json').read_text()))
+            self.assertEqual(updated['papers'], json.loads((root / 'tables/submissions.json').read_text())['papers'])
+            self.assertEqual(report['reconciliation']['watermark'], '2026-11-12T00:00:00Z')
+            self.assertNotIn('reconciliation', json.loads((root / 'tables/submissions.json').read_text()))
 
 
 if __name__ == '__main__':

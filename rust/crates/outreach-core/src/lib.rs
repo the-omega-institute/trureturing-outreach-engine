@@ -30,6 +30,7 @@ pub mod shortnote_package;
 pub mod snapshot_retention;
 mod status;
 pub mod submission_budget;
+pub mod submission_sync;
 pub mod task_writes;
 mod text;
 pub mod transitions;

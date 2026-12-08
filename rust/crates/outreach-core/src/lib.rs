@@ -15,6 +15,7 @@ pub mod gates;
 pub mod ingest;
 mod lanes;
 pub mod mathesis_delivery;
+pub mod operator_snapshot;
 pub mod persistence;
 pub mod publication;
 mod registry;

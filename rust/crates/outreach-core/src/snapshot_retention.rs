@@ -8,6 +8,8 @@ pub const SNAPSHOT_READ_GRACE_MAX_EXTRA: usize = 6;
 /// Provider timestamps and wall time are observations supplied by the adapter.
 /// Missing/unparseable dates (and future dates) receive no grace. Protected
 /// snapshots do not consume the extra allowance; ties use descending names.
+/// The age ceiling is not a lease: six 45-second saves span about 270 seconds.
+/// Ordinary operator downloads use the committed chain instead of these extras.
 pub fn read_grace<'a>(
     rows: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     protected: &BTreeSet<String>,

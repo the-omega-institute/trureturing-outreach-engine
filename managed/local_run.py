@@ -446,6 +446,7 @@ def execute(row, releases, directory, config, capacity, takeover=False):
 
 
 def main(argv=None):
+    from .operator_snapshot import read
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
     listing = commands.add_parser('list')
@@ -466,7 +467,11 @@ def main(argv=None):
     releases = control.Releases()
     failed = False
     with tempfile.TemporaryDirectory(prefix='outreach-local-') as folder:
-        ledger = control.Ledger(releases, folder)
+        def probe(tasks):
+            rows = tasks.all()
+            for task_id in args.task:
+                target(rows, task_id, args.takeover)
+        ledger = read(releases, folder, probe if args.action == 'run' else None)
         try:
             rows = ledger.tasks.all()
             created = dict(ledger.tasks.db.execute('SELECT id, MIN(at) FROM task_events GROUP BY id'))

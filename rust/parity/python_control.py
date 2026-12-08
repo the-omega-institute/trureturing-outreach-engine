@@ -51,7 +51,7 @@ def main():
         if args.engine_root:
             stack.enter_context(patch.object(control, 'workflow_text', side_effect=workflow_text))
         stack.enter_context(patch.object(control, 'Releases', return_value=object()))
-        stack.enter_context(patch.object(control, 'Ledger', side_effect=ledger))
+        stack.enter_context(patch('managed.operator_snapshot.read', side_effect=ledger))
         stack.enter_context(patch.object(control, 'load_config', return_value=config))
         control._main(args.command)
 

@@ -62,7 +62,7 @@ def run(snapshot, root, folder, envelopes, review, key, now):
     copied = folder / 'dry-run.sqlite3'; shutil.copyfile(snapshot, copied)
     tasks = Tasks(copied, clock=lambda: now)
     try:
-        with patch.object(control, 'Ledger', return_value=SimpleNamespace(tasks=tasks)), patch.object(control, 'review_key', return_value=key):
+        with patch('managed.operator_snapshot.read', return_value=SimpleNamespace(tasks=tasks)), patch.object(control, 'review_key', return_value=key):
             try:
                 control.review_dry_run(review, object())
             except ValueError as exc:

@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
-      # Restore the shared seed saved by a complete default-branch Rust parity run.
+      # Restore the shared seed saved by Rust parity after successful workspace tests.
       # Cargo checks current sources/lockfile; this job never uploads another copy.
       - name: Cache Rust workspace
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

@@ -17,7 +17,9 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # PR #100: 1,198 s measured through the interrupted cargo-deny install.
+    # Budget ~20.5 min cold + ~14.5 min for cache I/O, audit and runner variance.
+    timeout-minutes: 35
     env:
       CARGO_DENY_VERSION: '0.20.2'
     defaults:
@@ -42,10 +44,11 @@ jobs:
               command += ['--component', component]
           subprocess.run(command, check=True)
           PY
-      # One shared seed per platform/toolchain, not one large entry per source/job.
-      # Only a complete default-branch parity run saves it; PRs only restore it.
+      # One shared seed per platform/toolchain and GitHub cache scope.
+      # PRs may seed their own ref on a miss; the key stays stable across revisions.
+      # Save after all compilation/tests succeed, before tool installation/audit.
       # Cargo checks current sources/lockfile and every validation still runs.
-      - name: Cache Rust workspace
+      - name: Restore Rust workspace seed
         id: rust-workspace-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -57,6 +60,13 @@ jobs:
             ~/.cargo/git/checkouts
             rust/target
           key: rust-workspace-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml') }}
+      - name: Restore cargo-deny
+        id: cargo-deny-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          # Executables require an exact match; never restore another version/toolchain.
+          key: cargo-deny-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
       - name: Check formatting
         run: cargo fmt --check
       - name: Build native creation-recovery admission used by the legacy adapter
@@ -92,22 +102,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
-      - name: Cache cargo-deny
-        id: cargo-deny-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cargo/bin/cargo-deny
-          # Executables require an exact match; never restore another version/toolchain.
-          key: cargo-deny-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
-      - name: Install cargo-deny
-        if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
-      - name: Verify cargo-deny version
-        run: test "$(cargo deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
-      - name: Audit dependencies
-        run: cargo deny --locked check
+      # Test is the last workspace-compiling step. Persist its successful state
+      # now so a later cargo-deny failure or timeout cannot discard the seed.
       - name: Save shared Rust workspace seed
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rust-workspace-cache.outputs.cache-hit != 'true'
+        if: steps.rust-workspace-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -118,3 +116,16 @@ jobs:
             ~/.cargo/git/checkouts
             rust/target
           key: ${{ steps.rust-workspace-cache.outputs.cache-primary-key }}
+      - name: Install cargo-deny
+        if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+      - name: Save cargo-deny
+        if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ steps.cargo-deny-cache.outputs.cache-primary-key }}
+      - name: Verify cargo-deny version
+        run: test "$(cargo deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
+      - name: Audit dependencies
+        run: cargo deny --locked check

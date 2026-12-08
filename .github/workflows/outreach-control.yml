@@ -149,9 +149,9 @@ jobs:
         run: python3 -m managed.hosted checkout
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
       # Sorted binary names complete the exact executable identity; no fallback.
-      - name: Cache delivery binaries
+      - name: Restore delivery binaries
         id: delivery-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             rust/target/release/outreach-creation-recovery
@@ -170,6 +170,15 @@ jobs:
           trap 'rm -f "$receipt"' EXIT
           printf '%s\n' '{"status":"idle","failed":[],"needs_attention":[]}' > "$receipt"
           env -u GITHUB_EVENT_PATH rust/target/release/outreach-delivery-outcome --result "$receipt" > /dev/null
+      # Delivery can fail after a successful build; persist verified binaries now.
+      - name: Save delivery binaries
+        if: steps.delivery-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            rust/target/release/outreach-creation-recovery
+            rust/target/release/outreach-delivery-outcome
+          key: ${{ steps.delivery-cache.outputs.cache-primary-key }}
       - name: Process delivery queue
         env:
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}

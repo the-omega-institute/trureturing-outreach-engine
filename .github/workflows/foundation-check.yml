@@ -23,6 +23,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
         with:
           components: rustfmt, clippy
+      # Restore the shared seed saved by a complete default-branch Rust parity run.
+      # Cargo checks current sources/lockfile; this job never uploads another copy.
+      - name: Cache Rust workspace
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            rust/target
+          key: rust-workspace-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml') }}
       - name: Build native creation-recovery admission
         working-directory: rust
         run: cargo build --locked --release --bin outreach-creation-recovery --bin outreach-note-chain

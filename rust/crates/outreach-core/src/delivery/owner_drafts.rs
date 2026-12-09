@@ -336,7 +336,7 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
             let mut peers = array(&q["peers"]).to_vec();
             if !truth(&q["config"]["paused"]) && truth(&q["config"]["kinds"]["reply"]) {
                 for row in array(&q["rows"]) {
-                    if conflict(row, &peers) || array(&q["restaged_tasks"]).contains(&row["id"]) {
+                    if conflict(row, &peers) {
                         continue;
                     }
                     match recover(row, array(&q["attempts"]), &q["workflows"][s(&row["kind"])]) {

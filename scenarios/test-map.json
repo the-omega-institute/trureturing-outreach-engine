@@ -4347,9 +4347,9 @@
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_mathesis_draft_blocker_retries_after_paragraph_removed-2",
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_mathesis_draft_blocker_retries_after_paragraph_removed-3"
   ],
-  "test_owner_draft_round2.OwnerDraftRound2Tests.test_recorded_restage_decision_excludes_recovery_without_child": [
-    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recorded_restage_decision_excludes_recovery_without_child-1",
-    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recorded_restage_decision_excludes_recovery_without_child-2"
+  "test_owner_draft_round2.OwnerDraftRound2Tests.test_recorded_restage_continuation_is_eligible_without_later_reply": [
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recorded_restage_continuation_is_eligible_without_later_reply-1",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recorded_restage_continuation_is_eligible_without_later_reply-2"
   ],
   "test_owner_draft_round2.OwnerDraftRound2Tests.test_recovery_inventory_reports_pause_disabled_and_quarantines": [
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recovery_inventory_reports_pause_disabled_and_quarantines-1"

@@ -448,17 +448,42 @@ class OwnerDraftRound2Tests(unittest.TestCase):
             box.preflight(row['data']['result']['packet'], delivery._mailbox_request(row, self.ledger.tasks))
         self.assertEqual(box.message.call_count, owner_drafts.RECEIPT_READ_LIMIT)
 
-    def test_recorded_restage_decision_excludes_recovery_without_child(self):
-        held, _, box = self.held()
-        self.make_due(held)
+    def test_recorded_restage_continuation_is_eligible_without_later_reply(self):
+        parent, _, box = self.held()
+        continuation = self.add('restaged-continuation')
+        request = copy.deepcopy(continuation['request'])
+        request['inputs'].update(thread_id='thread-1', holding_entry_id='synthetic-entry',
+            automation_parent={'task_id': 'triage-task', 'purpose': 'holding-restage'})
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                    (canonical(request), continuation['id']))
+        continuation = self.ledger.tasks.get(continuation['id'])
+        reviewed = self.review(continuation, self.result(continuation, route='owner'))
+        continuation = self.ledger.tasks.update(reviewed['id'], reviewed['revision'], 'held',
+            {**reviewed['data'], 'hold_kind': parent['data']['hold_kind'],
+             'hold_reason': parent['data']['hold_reason']})
+        self.make_due(continuation)
         self.history.append(self.covering_draft())
+        # Production records the new continuation, not the held parent.
         self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
             ('reply_holding_action:synthetic-entry', canonical({
-                'action': 'restage', 'task_id': held['id'], 'triage_task_id': 'triage-task',
+                'action': 'restage', 'task_id': continuation['id'], 'triage_task_id': 'triage-task',
                 'conversation': 'thread-1'})))
+        inventory = owner_drafts.recovery_listing(self.ledger.tasks, self.cfg)
+        self.assertEqual({row['task_id']: row['eligible'] for row in inventory['rows']},
+                         {parent['id']: False, continuation['id']: True})
         box.preflight = Mock(return_value={})
-        self.assertEqual(self.deliver(held, box), held)
-        box.preflight.assert_not_called()
+        recovered = self.deliver(continuation, box)
+        self.assertEqual(recovered['state'], 'owner-draft')
+        self.assertEqual(recovered['data']['result'], reviewed['data']['result'])
+        self.assertEqual(recovered['data']['review'], reviewed['data']['review'])
+        self.assertNotIn('hold_kind', recovered['data'])
+        self.assertNotIn('hold_reason', recovered['data'])
+        # The later reply excludes the parent even though the decision names
+        # only the continuation and its automation_parent names the triage task.
+        self.assertEqual(self.ledger.tasks.get(parent['id']), parent)
+        box.preflight.assert_called_once()
+        box.save_draft.assert_not_called()
+        box.submit.assert_not_called()
 
     def test_held_recheck_grows_to_one_day_and_cleans_up_after_exit(self):
         held, _, box = self.held()

@@ -196,9 +196,11 @@ another review when its PASS still binds the exact result and current workflow.
 This recovery requires no saved draft, draft intent, revision, stale-draft
 conflict, send receipt or automatic attempt. A held row is excluded if another
 non-terminal reply targets the same conversation, any later-created reply targets
-it in any state, any task names it as its `automation_parent`, or a recorded
-holding-restage decision names it. Production restaged replies name the triage
-task as their parent; terminal continuations still exclude the older letter.
+it in any state, or any task names it as its `automation_parent`. Production
+restaged replies name the triage task as their parent, and the recorded restage
+decision names the new continuation. The later reply excludes the older letter;
+a held continuation with no later reply remains eligible under the other
+recovery gates.
 Read-only preflight must succeed
 before releasing the hold; uncovered or uncertain evidence retains it unchanged.
 The full current delivery gates and fresh preflight still precede saving.

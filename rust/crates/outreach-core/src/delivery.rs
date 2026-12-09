@@ -973,18 +973,6 @@ fn recover_held_owner_drafts(
         ("config", r.environment.config.clone()),
         ("peers", peers.into()),
         ("attempts", r.rows("attempts").to_vec().into()),
-        (
-            "restaged_tasks",
-            r.rows("pipeline_state")
-                .iter()
-                .filter(|s_| {
-                    s(&s_["key"]).starts_with("reply_holding_action:")
-                        && s_["payload"]["action"] == "restage"
-                })
-                .map(|s_| s_["payload"]["task_id"].clone())
-                .collect::<Vec<_>>()
-                .into(),
-        ),
         ("workflows", object([("reply", workflow)])),
     ]))?;
     for fault in array(&selected["faults"]) {

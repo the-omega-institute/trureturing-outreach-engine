@@ -98,9 +98,7 @@ def select(tasks, config, rows):
     attempts = ([dict(a) for a in tasks.db.execute('SELECT item FROM attempts') if a['item'] in ids]
                 if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone() else [])
     result=native('recover', rows=rows, config=config, workflows={'reply': workflow('reply')},
-                  attempts=attempts, peers=peers(tasks), restaged_tasks=[r[0] for r in tasks.db.execute(
-                      "SELECT json_extract(payload,'$.task_id') FROM pipeline_state "
-                      "WHERE key GLOB 'reply_holding_action:*' AND json_extract(payload,'$.action')='restage'")])
+                  attempts=attempts, peers=peers(tasks))
     require(isinstance(result,dict) and isinstance(result.get('edits'),list)
             and isinstance(result.get('faults'),list),'Invalid owner-draft recovery selection')
     return result

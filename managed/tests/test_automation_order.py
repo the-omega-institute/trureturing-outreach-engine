@@ -74,11 +74,13 @@ class AutomationOrderingTests(unittest.TestCase):
         automation.reconcile(ledger, self.cfg, self.root, revision='b' * 40)
 
     def test_prefilter_matches_every_original_branch_for_every_state_and_kind(self):
-        rows = list(matrix_rows())
+        rows = [automation_order.project(item) for item in matrix_rows()]
         self.assertEqual({r['kind'] for r in rows}, KINDS)
         self.assertEqual({r['state'] for r in rows}, STATES)
-        expected = {r['id'] for r in rows if old_branch(r)}
-        self.assertEqual({old_branch(r) for r in rows} - {None}, {
+        # Compute the oracle from raw fixtures so a projection omission cannot
+        # change both the native input and the expected candidate set.
+        expected = {r['id'] for r in matrix_rows() if old_branch(r)}
+        self.assertEqual({old_branch(r) for r in matrix_rows()} - {None}, {
             'submission', 'note-retry', 'guard', 'revision', 'independent-submission'})
         schedule = automation_order.plan(self.ledger('predicates'), rows, automation.submission_rounds(), 3)
         self.assertEqual(set(schedule['order']), expected)
@@ -261,13 +263,12 @@ class AutomationOrderingTests(unittest.TestCase):
                                                 if not item['data']['continuation_id']})
 
     def test_full_and_filtered_ledgers_produce_identical_actions(self):
-        rows = list(matrix_rows())
         results = []
         for name, unfiltered in [('old', True), ('filtered', False)]:
             ledger = self.ledger(name)
-            seed(ledger.tasks, rows)
+            seed(ledger.tasks, matrix_rows())
             ledger.tasks.db.executemany('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)',
-                                        [(r['id'], 'synthetic-identity', '{}', 0, r['id']) for r in rows])
+                                        ((r['id'], 'synthetic-identity', '{}', 0, r['id']) for r in matrix_rows()))
             actions = []
             add, update = ledger.tasks._add, ledger.tasks._update
 
@@ -279,9 +280,11 @@ class AutomationOrderingTests(unittest.TestCase):
                 actions.append(('update', task_id, revision, state, copy.deepcopy(data)))
                 return update(task_id, revision, state, data)
 
-            selection = patch.object(automation_order, 'plan', side_effect=full_plan) if unfiltered else nullcontext()
-            with selection, patch.object(ledger.tasks, '_add', side_effect=capture_add), \
-                    patch.object(ledger.tasks, '_update', side_effect=capture_update):
+            # Plain replacements avoid Mock call histories retaining every full
+            # ledger snapshot. The explicit action records remain the oracle.
+            selection = patch.object(automation_order, 'plan', new=full_plan) if unfiltered else nullcontext()
+            with selection, patch.object(ledger.tasks, '_add', new=capture_add), \
+                    patch.object(ledger.tasks, '_update', new=capture_update):
                 for _ in range(100):
                     before = ledger.tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0]
                     self.reconcile(ledger)
@@ -298,18 +301,23 @@ class AutomationOrderingTests(unittest.TestCase):
             updated = Counter(canonical(a) for a in actions if a[0] == 'update')
             sources = [tuple(r) for r in ledger.tasks.db.execute('SELECT * FROM pipeline_sources ORDER BY result_id')]
             results.append((writes, added, updated, sources))
+            actions.clear()
+            ledger.tasks.close()
         self.assertEqual(results[0], results[1])
 
     def test_bounced_reply_last_after_10000_noops_continues_in_first_small_slice(self):
-        rows = [row(f'non-actionable-{i}', 'research', 'verified') for i in range(10_000)]
-        rows.append(row('last-bounced-reply', state='bounced', data=completed('last-bounced-reply')))
+        def rows():
+            for i in range(10_000):
+                yield row(f'non-actionable-{i}', 'research', 'verified')
+            yield row('last-bounced-reply', state='bounced', data=completed('last-bounced-reply'))
+
         self.cfg['automation']['max_new_tasks_per_tick'] = 1
         for name, unfiltered in [('old-small-slice', True), ('new-small-slice', False)]:
             with self.subTest(unfiltered=unfiltered):
                 ledger = self.ledger(name)
-                seed(ledger.tasks, rows)
+                seed(ledger.tasks, rows())
                 ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('tick_deferred', canonical({
-                    'units': {'automation': [r['id'] for r in rows]}, 'resume': 'automation'})))
+                    'units': {'automation': [r['id'] for r in rows()]}, 'resume': 'automation'})))
                 now = [100.]
                 tick = Tick(.01, clock=lambda: now[0]); tick.bind(ledger)
                 original = automation.guard_continuable
@@ -318,8 +326,8 @@ class AutomationOrderingTests(unittest.TestCase):
                     now[0] += .004
                     return original(item)
 
-                selection = patch.object(automation_order, 'plan', side_effect=full_plan) if unfiltered else nullcontext()
-                with selection, patch.object(automation, 'guard_continuable', side_effect=per_row_cost), \
+                selection = patch.object(automation_order, 'plan', new=full_plan) if unfiltered else nullcontext()
+                with selection, patch.object(automation, 'guard_continuable', new=per_row_cost), \
                         redirect_stderr(io.StringIO()):
                     self.reconcile(ledger)
                     tick.finish()
@@ -333,6 +341,7 @@ class AutomationOrderingTests(unittest.TestCase):
                 else:
                     self.assertIn(parent['id'], tick.pending['automation'])
                     self.assertEqual(tick.count, 3)
+                ledger.tasks.close()
 
     def test_mail_then_guard_then_stable_deferred_rotation(self):
         ledger = self.ledger('order')

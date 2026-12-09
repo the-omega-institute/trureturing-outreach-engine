@@ -80,13 +80,24 @@ def coverage():
 
 
 def foundation(action):
+    from .run_log import OUTPUT
+    from .unittest_summary import public_lines
+
     env = {**os.environ, 'OUTREACH_PUBLIC_LOG': '0', 'GIT_ALLOW_PROTOCOL': 'file'}
     if action == 'foundation':
         recording.run([sys.executable, '-m', 'managed.maintenance', 'check-engine'], env=env, check=True)
         directory = 'managed/tests'
     else:
         directory = 'scripts/short_notes'
-    return recording.run([sys.executable, '-m', 'unittest', 'discover', '-s', directory], env=env).returncode
+    with TemporaryDirectory() as temporary:
+        summary = Path(temporary) / 'unittest-summary.json'
+        result = recording.run([sys.executable, '-m', 'managed.unittest_summary', str(summary),
+                                'discover', '-s', directory], env=env)
+        emit = OUTPUT.get()
+        if emit is not None:
+            for line in public_lines(summary):
+                emit(line)
+        return result.returncode
 
 
 def command(action):

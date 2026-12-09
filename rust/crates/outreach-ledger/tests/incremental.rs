@@ -1,7 +1,7 @@
 use outreach_canon::{canonical, parse};
 use outreach_ledger::incremental::{
     Checkpoints,
-    format::{CHUNK, Index, Pointer, Reference, SEGMENT, encode_diff, parse_segment},
+    format::{CHUNK, Index, Pointer, Reference, SEGMENT, parse_segment},
     gc, load_index, reconcile,
     restore::restore,
     scan::{Cell, Change, diff, scan},
@@ -15,6 +15,21 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
+fn open_test<S: Storage>(
+    store: S,
+    directory: &std::path::Path,
+) -> outreach_ledger::Result<Checkpoints<S>> {
+    let options = outreach_ledger::incremental::spool::Options {
+        extra_tables: [
+            "extra", "heap", "parent", "child", "p", "z", "payloads", "checked",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..Default::default()
+    };
+    Checkpoints::open_with_options(store, directory, options)
+}
 
 fn database() -> (TempDir, Connection) {
     let t = TempDir::new().unwrap();
@@ -84,7 +99,7 @@ fn age_gc<S: Storage>(s: &mut S, staged: &BTreeSet<String>) -> usize {
 fn all_writer_cases_round_trip_with_real_schema() {
     let (t, mut db) = database();
     let store = DirectoryStore::open(&t.path().join("store")).unwrap();
-    let mut c = Checkpoints::open(store, &t.path().join("working")).unwrap();
+    let mut c = open_test(store, &t.path().join("working")).unwrap();
     let first = c.save(&mut db, "run-a").unwrap();
     assert_eq!(scan(&mut db).unwrap(), *c.manifest().unwrap());
     let baseline = c.manifest().unwrap().clone();
@@ -172,13 +187,13 @@ fn vacuum_rowid_changes_and_lazy_queue_schema_are_captured() {
             .iter()
             .any(|c| matches!(c,Change::Tombstone(t,19) if t=="heap"))
     );
-    let (layer, assets) = encode_diff(&diff(&mut db, None).unwrap(), None).unwrap();
-    assert!(layer.reset && !assets.is_empty());
+    let full = diff(&mut db, None).unwrap();
+    assert!(full.reset && !full.changes.is_empty());
     db.execute_batch(include_str!("../src/queue_schema.sql"))
         .unwrap();
     assert!(diff(&mut db, Some(&d.manifest)).unwrap().reset);
     let store = DirectoryStore::open(&t.path().join("store")).unwrap();
-    let mut c = Checkpoints::open(store, &t.path().join("work")).unwrap();
+    let mut c = open_test(store, &t.path().join("work")).unwrap();
     c.save(&mut db, "a").unwrap();
     db.execute_batch("DROP TABLE task_events; DROP TABLE events;")
         .unwrap();
@@ -191,22 +206,22 @@ fn oversized_row_fragments_and_corruption_preserve_visible_state() {
     let huge = vec![b'x'; CHUNK + 12345];
     db.execute("UPDATE tasks SET data=CAST(? AS TEXT)", [&huge])
         .unwrap();
-    let d = diff(&mut db, None).unwrap();
-    let (_, assets) = encode_diff(&d, None).unwrap();
-    assert!(assets.iter().all(|(_, b)| b.len() <= CHUNK));
-    assert!(assets.len() >= 3);
-    for (_, b) in &assets {
-        parse_segment(b).unwrap();
-    }
     let store = DirectoryStore::open(&t.path().join("store")).unwrap();
-    let mut c = Checkpoints::open(store, &t.path().join("work")).unwrap();
+    let mut c = open_test(store, &t.path().join("work")).unwrap();
     let p = c.save(&mut db, "a").unwrap();
     assert_eq!(scan(&mut db).unwrap(), *c.manifest().unwrap());
     let index = load_index(&mut c.store, &p.current).unwrap();
+    assert!(index.closure().count() >= 3);
+    for r in index.closure() {
+        let b = c.store.read(&r.name).unwrap();
+        assert!(b.len() <= CHUNK);
+        parse_segment(&b).unwrap();
+    }
     let visible = t.path().join("work/state.sqlite3");
     let before = fs::read(&visible).unwrap();
     let r = index.closure().last().unwrap();
     fs::write(t.path().join("store").join(&r.name), b"corrupt").unwrap();
+    let _ = fs::remove_dir_all(t.path().join("work/cache"));
     assert!(restore(&mut c.store, &index, &t.path().join("work")).is_err());
     assert_eq!(before, fs::read(visible).unwrap());
 }
@@ -220,7 +235,7 @@ fn strict_formats_and_references() {
     assert!(parse_segment(&unknown).is_err());
     assert!(parse_segment(SEGMENT).is_err());
     let (t, mut db) = database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
@@ -234,7 +249,7 @@ fn strict_formats_and_references() {
         "https://invalid/asset",
         "ledger-segment-X.bin",
     ] {
-        v["layers"][0]["segments"][0]["name"] = name.into();
+        v["partitions"][0]["base"][0]["name"] = name.into();
         assert!(Index::parse(canonical(&v).unwrap().as_bytes()).is_err());
     }
     let mut v = parse(std::str::from_utf8(&index.bytes().unwrap()).unwrap()).unwrap();
@@ -244,8 +259,8 @@ fn strict_formats_and_references() {
     v["extra"] = true.into();
     assert!(Index::parse(canonical(&v).unwrap().as_bytes()).is_err());
     let mut v = parse(std::str::from_utf8(&index.bytes().unwrap()).unwrap()).unwrap();
-    let duplicate = v["layers"][0]["segments"][0].clone();
-    v["layers"][0]["segments"]
+    let duplicate = v["partitions"][0]["base"][0].clone();
+    v["partitions"][0]["base"]
         .as_array_mut()
         .unwrap()
         .push(duplicate);
@@ -298,7 +313,7 @@ fn crash_at_every_boundary_restarts_original_candidate() {
         // clearing pending. Compare exact pointer bytes, not just generation/root.
         let (t, mut db) = database();
         let store = FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None);
-        let mut c = Checkpoints::open(store, &t.path().join("work")).unwrap();
+        let mut c = open_test(store, &t.path().join("work")).unwrap();
         if delta {
             c.save(&mut db, "run").unwrap();
             db.execute("UPDATE tasks SET revision=2", []).unwrap();
@@ -311,7 +326,7 @@ fn crash_at_every_boundary_restarts_original_candidate() {
             let (t, mut db) = database();
             let store =
                 FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None);
-            let mut c = Checkpoints::open(store, &t.path().join("work")).unwrap();
+            let mut c = open_test(store, &t.path().join("work")).unwrap();
             if delta {
                 c.save(&mut db, "run").unwrap();
                 db.execute("UPDATE tasks SET revision=2", []).unwrap();
@@ -321,7 +336,7 @@ fn crash_at_every_boundary_restarts_original_candidate() {
             assert!(c.save(&mut db, "run").is_err(), "{boundary} {label}");
             drop(c); // Simulate process death; only durable files survive.
             let store = DirectoryStore::open(&t.path().join("store")).unwrap();
-            let mut reopened = Checkpoints::open(store, &t.path().join("work")).unwrap();
+            let mut reopened = open_test(store, &t.path().join("work")).unwrap();
             let p = reopened.save(&mut db, "run").unwrap();
             assert_eq!(
                 p.bytes().unwrap(),
@@ -341,7 +356,7 @@ fn crash_at_every_boundary_restarts_original_candidate() {
 #[test]
 fn restore_crashes_never_expose_unchecked_rows() {
     let (t, mut db) = database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
@@ -371,14 +386,14 @@ fn restore_crashes_never_expose_unchecked_rows() {
 #[test]
 fn gc_three_roots_share_base_and_protect_all_staging() {
     let (t, mut db) = database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
     .unwrap();
     let p1 = c.save(&mut db, "a").unwrap();
-    let base = load_index(&mut c.store, &p1.current).unwrap().layers[0]
-        .segments
+    let base = load_index(&mut c.store, &p1.current).unwrap().partitions[0]
+        .base
         .clone();
     for run in ["b", "c"] {
         db.execute("UPDATE pipeline_state SET payload=?", [run])
@@ -409,8 +424,7 @@ fn gc_three_roots_share_base_and_protect_all_staging() {
     // Persist a pending staged set before uploading any index; GC must mark it.
     db.execute("UPDATE pipeline_state SET payload='pending'", [])
         .unwrap();
-    let mut checkpoint =
-        Checkpoints::open(FaultStore::new(c.store, None), &t.path().join("work")).unwrap();
+    let mut checkpoint = open_test(FaultStore::new(c.store, None), &t.path().join("work")).unwrap();
     checkpoint.store.fail_on = Some("create:after".into());
     assert!(checkpoint.save(&mut db, "d").is_err());
     let pending = checkpoint.store.pending().unwrap().unwrap();
@@ -457,15 +471,16 @@ fn gc_three_roots_share_base_and_protect_all_staging() {
 #[test]
 fn independent_root_and_foreign_key_validation_precede_publication() {
     let (t, mut db) = database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
     .unwrap();
     let p = c.save(&mut db, "a").unwrap();
     let mut index = load_index(&mut c.store, &p.current).unwrap();
-    index.layers.last_mut().unwrap().root = "0".repeat(64);
+    index.logical_root = "0".repeat(64);
     let visible = fs::read(t.path().join("work/state.sqlite3")).unwrap();
+    let _ = fs::remove_dir_all(t.path().join("work/cache"));
     assert!(restore(&mut c.store, &index, &t.path().join("work")).is_err());
     assert_eq!(
         visible,
@@ -485,7 +500,7 @@ fn independent_root_and_foreign_key_validation_precede_publication() {
         fs::read(t.path().join("work/state.sqlite3")).unwrap()
     );
     drop(c);
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
@@ -527,7 +542,7 @@ fn rollback_and_cascades_are_observed_without_connection_hooks() {
 #[test]
 fn lost_pointer_response_reconciles_then_saves_later_writes() {
     let (t, mut db) = database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None),
         &t.path().join("work"),
     )
@@ -542,7 +557,7 @@ fn lost_pointer_response_reconciles_then_saves_later_writes() {
     assert!(c.store.pending().unwrap().is_some());
     db.execute("UPDATE tasks SET revision=2", []).unwrap();
     drop(c);
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
@@ -558,7 +573,7 @@ fn lost_pointer_response_reconciles_then_saves_later_writes() {
 fn live_source_cannot_alias_the_checkpoint_workspace() {
     let (t, mut source) = database();
     let directory = t.path().join("work");
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &directory,
     )
@@ -597,17 +612,16 @@ fn row_at_segment_header_boundary_round_trips() {
     let payload = vec![b'x'; CHUNK - 1 - overhead];
     db.execute("UPDATE tasks SET data=CAST(? AS TEXT)", [payload])
         .unwrap();
-    let d = diff(&mut db, None).unwrap();
-    let (_, assets) = encode_diff(&d, None).unwrap();
-    for (_, bytes) in &assets {
-        parse_segment(bytes).unwrap();
-    }
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
     .unwrap();
-    c.save(&mut db, "a").unwrap();
+    let p = c.save(&mut db, "a").unwrap();
+    let index = load_index(&mut c.store, &p.current).unwrap();
+    for r in index.closure() {
+        parse_segment(&c.store.read(&r.name).unwrap()).unwrap();
+    }
     assert_eq!(c.manifest().unwrap(), &scan(&mut db).unwrap());
 }
 
@@ -619,7 +633,7 @@ fn simple_database() -> (TempDir, Connection) {
     (t, db)
 }
 fn checkpoints(t: &TempDir) -> Checkpoints<DirectoryStore> {
-    Checkpoints::open(
+    open_test(
         DirectoryStore::open(&t.path().join("store")).unwrap(),
         &t.path().join("work"),
     )
@@ -652,8 +666,8 @@ fn review_many_saves_rebase_reset_and_collect_superseded_layers() {
     let (t, mut db) = simple_database();
     let mut c = checkpoints(&t);
     let first = c.save(&mut db, "a").unwrap();
-    let original = load_index(&mut c.store, &first.current).unwrap().layers[0]
-        .segments
+    let original = load_index(&mut c.store, &first.current).unwrap().partitions[0]
+        .base
         .clone();
     // Well beyond the reproduced 147-save failure, on both sides of a reset.
     for phase in 0..2 {
@@ -680,8 +694,10 @@ fn review_many_saves_rebase_reset_and_collect_superseded_layers() {
         .unwrap();
         let p = c.save(&mut db, "a").unwrap();
         let i = load_index(&mut c.store, &p.current).unwrap();
-        assert_eq!(i.layers.len(), 1, "reset must discard older layers");
-        assert!(i.layers[0].before.is_none());
+        assert!(
+            i.partitions.iter().all(|p| p.delta.is_empty()),
+            "reset must discard cumulative deltas"
+        );
         assert_eq!(c.manifest().unwrap(), &scan(&mut db).unwrap());
         for r in &superseded {
             c.store.read(&r.name).unwrap();
@@ -749,7 +765,7 @@ fn review_source_integrity_and_full_candidate_validation_precede_pending() {
     let (t, mut db) = simple_database();
     db.execute_batch("CREATE TABLE checked(x INTEGER CHECK(x>0))")
         .unwrap();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None),
         &t.path().join("work"),
     )
@@ -781,8 +797,8 @@ fn review_gc_retains_superseded_base_until_last_historical_root_expires() {
     let (t, mut db) = simple_database();
     let mut c = checkpoints(&t);
     let a = c.save(&mut db, "a").unwrap();
-    let base = load_index(&mut c.store, &a.current).unwrap().layers[0]
-        .segments
+    let base = load_index(&mut c.store, &a.current).unwrap().partitions[0]
+        .base
         .clone();
     for (n, run) in ["b", "c", "d"].into_iter().enumerate() {
         // Every metadata change resets the schema/base, so these roots have no
@@ -835,7 +851,7 @@ fn review_database_header_metadata_round_trips_and_changes_root() {
 fn review_repair_preserves_occupant_when_spool_is_invalid() {
     for missing in [false, true] {
         let (t, mut db) = simple_database();
-        let mut c = Checkpoints::open(
+        let mut c = open_test(
             FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None),
             &t.path().join("work"),
         )
@@ -901,7 +917,7 @@ fn review_recorded_listing_digest_cannot_hide_reachable_corruption() {
     let mut c = checkpoints(&t);
     let committed = c.save(&mut db, "a").unwrap();
     let i = load_index(&mut c.store, &committed.current).unwrap();
-    let segment = &i.layers[0].segments[0];
+    let segment = &i.partitions[0].base[0];
     let mut corrupt = c.store.read(&segment.name).unwrap();
     corrupt[0] ^= 1;
     fs::write(t.path().join("store").join(&segment.name), corrupt).unwrap();
@@ -909,17 +925,28 @@ fn review_recorded_listing_digest_cannot_hide_reachable_corruption() {
     let asset = listed.iter().find(|a| a.name == segment.name).unwrap();
     assert_eq!(asset.bytes, segment.bytes);
     assert_eq!(asset.digest.as_ref(), Some(&segment.sha256));
+    // Without a verified local recovery copy this audit must fail closed.
+    for directory in ["work", "work/cache", "work/validation/cache"] {
+        let path = t.path().join(directory).join(&segment.name);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
     assert_eq!(
         c.save(&mut db, "a").unwrap_err().to_string(),
-        "Material digest/length mismatch"
+        "Retained material corrupt; no verified local repair copy"
     );
     assert_eq!(
         c.store.pointer().unwrap().unwrap(),
         committed.bytes().unwrap()
     );
     drop(c);
+    // A verified warm local cache can still restore. Cold acquisition must
+    // detect the corrupt store. This small closure is fully covered by one
+    // periodic writer audit; larger closures rotate through bounded batches.
+    fs::remove_dir_all(t.path().join("work/cache")).unwrap();
     assert!(
-        Checkpoints::open(
+        open_test(
             DirectoryStore::open(&t.path().join("store")).unwrap(),
             &t.path().join("work"),
         )
@@ -945,7 +972,7 @@ fn review_temporary_hot_journals_recover_pending_and_refresh() {
         std::process::exit(86);
     }
     let (t, mut db) = simple_database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None),
         &t.path().join("work"),
     )
@@ -1025,7 +1052,7 @@ fn review_reusing_old_material_refreshes_gc_age() {
     drop(s);
 
     let (t, mut db) = simple_database();
-    let mut c = Checkpoints::open(
+    let mut c = open_test(
         FaultStore::new(DirectoryStore::open(&t.path().join("store")).unwrap(), None),
         &t.path().join("work"),
     )

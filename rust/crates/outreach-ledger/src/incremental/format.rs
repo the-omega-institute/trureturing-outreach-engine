@@ -1,19 +1,14 @@
-use super::scan::{Change, Diff, Row, Schema};
+use super::scan::{Change, Row, Schema};
 use crate::{Result, writer::ensure};
 use outreach_canon::{Value, canonical, parse_unique, sha256};
 use std::collections::BTreeSet;
 
 pub const SEGMENT: &[u8] = b"outreach-ledger-segment-v1\0";
-pub const INDEX: &str = "outreach-ledger-index-v1";
-pub const POINTER: &str = "outreach-ledger-segments-v1";
+pub const INDEX: &str = "outreach-ledger-index-v2";
+pub const POINTER: &str = "outreach-ledger-partitions-v2";
 pub const CHUNK: usize = 8 * 1024 * 1024;
 pub const MAX_INDEX: usize = 64 * 1024;
 pub const MAX_CLOSURE_SEGMENTS: usize = 160;
-// Admission rebuilds a full base before these soft bounds are reached. A base
-// itself may exceed a soft bound, but must fit every hard wire-format limit.
-pub const REBASE_INDEX_BYTES: usize = 48 * 1024;
-pub const REBASE_LAYERS: usize = 64;
-pub const REBASE_SEGMENTS: usize = 128;
 pub const MAX_ROW: usize = 256 * 1024 * 1024;
 pub(crate) fn put_u64(b: &mut Vec<u8>, n: u64) {
     b.extend(n.to_be_bytes());
@@ -138,58 +133,80 @@ impl Reference {
         )
     }
 }
+/// Exactly one immutable base and one cumulative delta per table/bucket.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layer {
-    pub reset: bool,
-    pub before: Option<String>,
-    pub root: String,
-    pub schema_digest: String,
-    pub segments: Vec<Reference>,
+pub struct Partition {
+    pub table: String,
+    pub bucket: u64,
+    pub base: Vec<Reference>,
+    pub delta: Vec<Reference>,
 }
-impl Layer {
+impl Partition {
     fn value(&self) -> Value {
         object([
-            ("reset", self.reset.into()),
+            ("table", self.table.as_str().into()),
+            ("bucket", self.bucket.into()),
             (
-                "before",
-                self.before
-                    .as_deref()
-                    .map(Value::from)
-                    .unwrap_or(Value::Null),
+                "base",
+                Value::Array(self.base.iter().map(Reference::value).collect()),
             ),
-            ("root", self.root.as_str().into()),
-            ("schema_digest", self.schema_digest.as_str().into()),
             (
-                "segments",
-                Value::Array(self.segments.iter().map(Reference::value).collect()),
+                "delta",
+                Value::Array(self.delta.iter().map(Reference::value).collect()),
             ),
         ])
     }
     fn parse(v: &Value) -> Result<Self> {
-        fields(v, &["reset", "before", "root", "schema_digest", "segments"])?;
-        let segments = v["segments"]
-            .as_array()
-            .ok_or("Invalid segments")?
-            .iter()
-            .map(|v| Reference::parse(v, false))
-            .collect::<Result<Vec<_>>>()?;
-        ensure(!segments.is_empty(), "Empty layer")?;
-        let unique: BTreeSet<_> = segments.iter().map(|r| &r.name).collect();
-        ensure(
-            unique.len() == segments.len(),
-            "Duplicate segment reference",
-        )?;
+        fields(v, &["table", "bucket", "base", "delta"])?;
+        let refs = |v: &Value| -> Result<Vec<Reference>> {
+            v.as_array()
+                .ok_or("Invalid references")?
+                .iter()
+                .map(|r| Reference::parse(r, false))
+                .collect()
+        };
         Ok(Self {
-            reset: v["reset"].as_bool().ok_or("Invalid reset")?,
-            before: if v["before"].is_null() {
-                None
-            } else {
-                Some(hash(&v["before"])?)
-            },
-            root: hash(&v["root"])?,
-            schema_digest: hash(&v["schema_digest"])?,
-            segments,
+            table: text(&v["table"])?,
+            bucket: number(&v["bucket"])?,
+            base: refs(&v["base"])?,
+            delta: refs(&v["delta"])?,
         })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Writer admission limits travel with the immutable index, so a default reader
+/// can reconstruct a checkpoint admitted with nondefault limits.
+pub struct Admission {
+    pub memory_ceiling: usize,
+    pub manifest_limit: usize,
+}
+impl Admission {
+    pub(crate) fn value(&self) -> Value {
+        object([
+            ("ceiling", (self.memory_ceiling as u64).into()),
+            ("manifest_limit", (self.manifest_limit as u64).into()),
+        ])
+    }
+    pub(crate) fn parse(v: &Value) -> Result<Self> {
+        fields(v, &["ceiling", "manifest_limit"])?;
+        let admission = Self {
+            memory_ceiling: usize::try_from(number(&v["ceiling"])?)
+                .map_err(|_| "Invalid ceiling")?,
+            manifest_limit: usize::try_from(number(&v["manifest_limit"])?)
+                .map_err(|_| "Invalid manifest limit")?,
+        };
+        ensure(
+            admission.memory_ceiling >= 65536 && admission.manifest_limit > 0,
+            "Invalid admission limits",
+        )?;
+        Ok(admission)
+    }
+    pub(crate) fn options(&self) -> super::spool::Options {
+        super::spool::Options {
+            memory_ceiling: self.memory_ceiling,
+            manifest_limit: self.manifest_limit,
+            ..Default::default()
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,18 +214,37 @@ pub struct Index {
     pub generation: u64,
     pub run: String,
     pub parent: String,
-    pub layers: Vec<Layer>,
+    pub schema: Schema,
+    pub logical_root: String,
+    /// Explicit supplemental single-stream tables for synthetic schema tests.
+    /// Default capture rejects any table outside the measured registry.
+    pub extra_tables: BTreeSet<String>,
+    pub admission: Admission,
+    pub partitions: Vec<Partition>,
 }
 impl Index {
     pub(crate) fn encoded(&self) -> Result<Vec<u8>> {
         Ok(canonical(&object([
             ("format", INDEX.into()),
+            ("routing", super::routing::ROUTING.into()),
             ("generation", self.generation.into()),
             ("run", self.run.as_str().into()),
             ("parent", self.parent.as_str().into()),
+            ("schema", self.schema.value()),
+            ("root", self.logical_root.as_str().into()),
+            ("admission", self.admission.value()),
             (
-                "layers",
-                Value::Array(self.layers.iter().map(Layer::value).collect()),
+                "extra_tables",
+                Value::Array(
+                    self.extra_tables
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "partitions",
+                Value::Array(self.partitions.iter().map(Partition::value).collect()),
             ),
         ]))?
         .into_bytes())
@@ -221,43 +257,81 @@ impl Index {
     pub fn parse(b: &[u8]) -> Result<Self> {
         ensure(b.len() <= MAX_INDEX, "Index exceeds 64 KiB")?;
         let v = decode_json(b)?;
-        fields(&v, &["format", "generation", "run", "parent", "layers"])?;
-        ensure(v["format"] == INDEX, "Unknown index format")?;
-        let layers = v["layers"]
-            .as_array()
-            .ok_or("Invalid layers")?
-            .iter()
-            .map(Layer::parse)
-            .collect::<Result<Vec<_>>>()?;
-        ensure(
-            !layers.is_empty() && layers[0].reset && layers[0].before.is_none(),
-            "Missing base",
+        fields(
+            &v,
+            &[
+                "format",
+                "routing",
+                "generation",
+                "run",
+                "parent",
+                "schema",
+                "root",
+                "admission",
+                "extra_tables",
+                "partitions",
+            ],
         )?;
         ensure(
-            layers.iter().map(|l| l.segments.len()).sum::<usize>() <= MAX_CLOSURE_SEGMENTS,
+            v["format"] == INDEX && v["routing"] == super::routing::ROUTING,
+            "Unknown index/routing format",
+        )?;
+        let extra = v["extra_tables"].as_array().ok_or("Invalid extra tables")?;
+        let extra_tables: BTreeSet<_> = extra.iter().map(text).collect::<Result<_>>()?;
+        ensure(extra_tables.len() == extra.len(), "Duplicate extra table")?;
+        let index = Self {
+            generation: number(&v["generation"])?,
+            run: text(&v["run"])?,
+            parent: hash(&v["parent"])?,
+            schema: Schema::parse(&v["schema"])?,
+            logical_root: hash(&v["root"])?,
+            admission: Admission::parse(&v["admission"])?,
+            extra_tables,
+            partitions: v["partitions"]
+                .as_array()
+                .ok_or("Invalid partitions")?
+                .iter()
+                .map(Partition::parse)
+                .collect::<Result<_>>()?,
+        };
+        ensure(
+            index.generation > 0 && !index.run.is_empty(),
+            "Invalid index identity",
+        )?;
+        let expected = super::routing::partitions(&index.schema, &index.extra_tables)?;
+        ensure(
+            index
+                .partitions
+                .iter()
+                .map(|p| (p.table.clone(), p.bucket))
+                .collect::<Vec<_>>()
+                == expected,
+            "Invalid partition registry/order",
+        )?;
+        let mut unique = BTreeSet::new();
+        ensure(
+            index.closure().count() <= MAX_CLOSURE_SEGMENTS,
             "Closure exceeds segment limit",
         )?;
-        for pair in layers.windows(2) {
-            ensure(
-                pair[1].before.as_ref() == Some(&pair[0].root),
-                "Broken layer root chain",
-            )?;
+        for p in &index.partitions {
+            for stream in [&p.base, &p.delta] {
+                unique.clear();
+                for r in stream {
+                    ensure(unique.insert(&r.name), "Duplicate segment reference")?;
+                }
+            }
         }
-        let generation = number(&v["generation"])?;
-        let run = text(&v["run"])?;
-        ensure(generation > 0 && !run.is_empty(), "Invalid index identity")?;
-        Ok(Self {
-            generation,
-            run,
-            parent: hash(&v["parent"])?,
-            layers,
-        })
+        Ok(index)
     }
     pub fn root(&self) -> &str {
-        &self.layers.last().expect("validated index").root
+        &self.logical_root
     }
     pub fn closure(&self) -> impl Iterator<Item = &Reference> {
-        self.layers.iter().flat_map(|l| &l.segments)
+        let mut seen = BTreeSet::new();
+        self.partitions
+            .iter()
+            .flat_map(|p| p.base.iter().chain(&p.delta))
+            .filter(move |r| seen.insert(&r.name))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,24 +433,37 @@ pub enum Record {
         bytes: Vec<u8>,
     },
 }
-fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut b = vec![tag];
     put_bytes(&mut b, body);
     b
 }
 pub fn parse_segment(b: &[u8]) -> Result<Vec<Record>> {
+    let mut records = Vec::new();
+    visit_segment(b, usize::MAX, |r| {
+        records.push(r);
+        Ok(())
+    })?;
+    Ok(records)
+}
+pub(crate) fn visit_segment(
+    b: &[u8],
+    ceiling: usize,
+    mut visit: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
     ensure(
         b.len() <= CHUNK && b.starts_with(SEGMENT),
         "Unknown/oversized segment format",
     )?;
     let mut d = Decoder(&b[SEGMENT.len()..]);
-    let mut records = Vec::new();
+    let mut count = 0;
     while !d.0.is_empty() {
         let tag = d.byte()?;
         let payload = d.bytes()?;
-        records.push(match tag {
+        count += 1;
+        visit(match tag {
             0 => Record::Schema(Schema::parse(&decode_json(payload)?)?),
-            1 => Record::Change(Change::Upsert(Row::decode(payload)?)),
+            1 => Record::Change(Change::Upsert(Row::decode_bounded(payload, ceiling)?)),
             2 => {
                 let mut p = Decoder(payload);
                 let table = p.string()?;
@@ -409,72 +496,7 @@ pub fn parse_segment(b: &[u8]) -> Result<Vec<Record>> {
                 }
             }
             _ => return Err("Unknown record format".into()),
-        });
+        })?;
     }
-    ensure(!records.is_empty(), "Empty segment")?;
-    Ok(records)
-}
-pub type EncodedAssets = Vec<(Reference, Vec<u8>)>;
-
-pub fn encode_diff(diff: &Diff, before: Option<String>) -> Result<(Layer, EncodedAssets)> {
-    let mut frames = vec![frame(
-        0,
-        canonical(&diff.manifest.schema.value())?.as_bytes(),
-    )];
-    for c in &diff.changes {
-        frames.push(match c {
-            Change::Upsert(r) => frame(1, &r.encode()),
-            Change::Tombstone(t, id) => {
-                let mut b = Vec::new();
-                put_bytes(&mut b, t.as_bytes());
-                b.extend(id.to_be_bytes());
-                frame(2, &b)
-            }
-        });
-    }
-    let mut chunks = Vec::new();
-    let mut current = SEGMENT.to_vec();
-    for f in frames {
-        if f.len() + SEGMENT.len() > CHUNK {
-            ensure(f[0] == 1 && f.len() <= MAX_ROW, "Oversized non-row record")?;
-            if current.len() > SEGMENT.len() {
-                chunks.push(current);
-                current = SEGMENT.to_vec();
-            }
-            let digest = sha256(&f);
-            let max = CHUNK - SEGMENT.len() - 9 - 64 - 8 - 16;
-            for (i, part) in f.chunks(max).enumerate() {
-                let mut body = Vec::new();
-                body.extend(digest.as_bytes());
-                put_u64(&mut body, i as u64);
-                put_u64(&mut body, f.len() as u64);
-                put_u64(&mut body, (i * max) as u64);
-                body.extend(part);
-                let mut b = SEGMENT.to_vec();
-                b.extend(frame(3, &body));
-                chunks.push(b);
-            }
-        } else {
-            if current.len() + f.len() > CHUNK {
-                chunks.push(current);
-                current = SEGMENT.to_vec();
-            }
-            current.extend(f);
-        }
-    }
-    if current.len() > SEGMENT.len() {
-        chunks.push(current);
-    }
-    let assets: Vec<_> = chunks
-        .into_iter()
-        .map(|b| (Reference::new(&b, false), b))
-        .collect();
-    let layer = Layer {
-        reset: diff.reset,
-        before,
-        root: diff.manifest.root.clone(),
-        schema_digest: diff.manifest.schema_digest.clone(),
-        segments: assets.iter().map(|(r, _)| r.clone()).collect(),
-    };
-    Ok((layer, assets))
+    ensure(count > 0, "Empty segment")
 }

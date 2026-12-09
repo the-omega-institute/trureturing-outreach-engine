@@ -10,7 +10,7 @@ import unittest
 from managed import unittest_summary as summary
 
 
-SECRET = 'ghp_SYNTHETIC_private_diagnostic_123456789'
+PRIVATE_TEXT_MARKER = 'synthetic-private-text-marker-4b93d8e17c25'
 DRIVER = '''
 import json
 import subprocess
@@ -51,10 +51,10 @@ import unittest
 
 class Synthetic(unittest.TestCase):
     def setUp(self):
-        print('stdout {SECRET}', flush=True)
-        print('stderr {SECRET}', file=sys.stderr, flush=True)
-        os.write(1, b'native stdout {SECRET}\\n')
-        os.write(2, b'native stderr {SECRET}\\n')
+        print('stdout {PRIVATE_TEXT_MARKER}', flush=True)
+        print('stderr {PRIVATE_TEXT_MARKER}', file=sys.stderr, flush=True)
+        os.write(1, b'native stdout {PRIVATE_TEXT_MARKER}\\n')
+        os.write(2, b'native stderr {PRIVATE_TEXT_MARKER}\\n')
 '''
 
 
@@ -68,7 +68,7 @@ class HostedUnittestSummaryTests(unittest.TestCase):
                 env={**os.environ, 'OUTREACH_PUBLIC_LOG': '1', 'GITHUB_ACTIONS': 'false'},
                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.stdout, '')
-        self.assertNotIn(SECRET, result.stderr)
+        self.assertNotIn(PRIVATE_TEXT_MARKER, result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn('AssertionError', result.stderr)
         lines = result.stderr.splitlines()
@@ -78,17 +78,17 @@ class HostedUnittestSummaryTests(unittest.TestCase):
     def test_failures_errors_and_all_counts_are_public_but_diagnostics_stay_private(self):
         source = NOISE + f'''
     def test_failure(self):
-        self.fail('assertion message {SECRET}')
+        self.fail('assertion message {PRIVATE_TEXT_MARKER}')
     def test_error(self):
-        raise RuntimeError('error message {SECRET}')
+        raise RuntimeError('error message {PRIVATE_TEXT_MARKER}')
     def test_pass(self):
         pass
-    @unittest.skip('skip reason {SECRET}')
+    @unittest.skip('skip reason {PRIVATE_TEXT_MARKER}')
     def test_skip(self):
         pass
     @unittest.expectedFailure
     def test_expected_failure(self):
-        self.fail('expected failure {SECRET}')
+        self.fail('expected failure {PRIVATE_TEXT_MARKER}')
     @unittest.expectedFailure
     def test_unexpected_success(self):
         pass
@@ -96,9 +96,9 @@ class HostedUnittestSummaryTests(unittest.TestCase):
         for action in ('foundation', 'delivery-tests'):
             with self.subTest(action=action):
                 code, lines = self.run_public(source, action, private=(
-                    'assertion message ' + SECRET, 'error message ' + SECRET,
-                    'stdout ' + SECRET, 'stderr ' + SECRET,
-                    'native stdout ' + SECRET, 'native stderr ' + SECRET, 'Traceback'))
+                    'assertion message ' + PRIVATE_TEXT_MARKER, 'error message ' + PRIVATE_TEXT_MARKER,
+                    'stdout ' + PRIVATE_TEXT_MARKER, 'stderr ' + PRIVATE_TEXT_MARKER,
+                    'native stdout ' + PRIVATE_TEXT_MARKER, 'native stderr ' + PRIVATE_TEXT_MARKER, 'Traceback'))
                 self.assertEqual(code, 1)
                 self.assertEqual(lines, [
                     'unittest ran=6 failures=1 errors=1 skipped=1 expected_failures=1 unexpected_successes=1',
@@ -109,15 +109,15 @@ class HostedUnittestSummaryTests(unittest.TestCase):
         for action in ('foundation', 'delivery-tests'):
             with self.subTest(action=action):
                 code, lines = self.run_public(NOISE + '\n    def test_pass(self): pass\n', action,
-                                             private=('stdout ' + SECRET, 'stderr ' + SECRET))
+                                             private=('stdout ' + PRIVATE_TEXT_MARKER, 'stderr ' + PRIVATE_TEXT_MARKER))
                 self.assertEqual(code, 0)
                 self.assertEqual(lines, [
                     'unittest ran=1 failures=0 errors=0 skipped=0 expected_failures=0 unexpected_successes=0'])
 
     def test_failure_and_error_ids_share_one_fifty_line_limit(self):
         source = NOISE + f'''
-def failure(self): self.fail('{SECRET}')
-def error(self): raise RuntimeError('{SECRET}')
+def failure(self): self.fail('{PRIVATE_TEXT_MARKER}')
+def error(self): raise RuntimeError('{PRIVATE_TEXT_MARKER}')
 for n in range(30):
     setattr(Synthetic, 'test_fail_%02d' % n, failure)
     setattr(Synthetic, 'test_error_%02d' % n, error)
@@ -133,12 +133,12 @@ for n in range(30):
     def test_invalid_ids_and_subtest_parameters_never_reach_public_output(self):
         source = NOISE + f'''
     def id(self):
-        return 'invalid\\n::error::{SECRET}'
-    def test_failure(self): self.fail('{SECRET}')
-    def test_error(self): raise RuntimeError('{SECRET}')
+        return 'invalid\\n::error::{PRIVATE_TEXT_MARKER}'
+    def test_failure(self): self.fail('{PRIVATE_TEXT_MARKER}')
+    def test_error(self): raise RuntimeError('{PRIVATE_TEXT_MARKER}')
     def test_subtest(self):
-        with self.subTest(private='{SECRET}'):
-            self.fail('{SECRET}')
+        with self.subTest(private='{PRIVATE_TEXT_MARKER}'):
+            self.fail('{PRIVATE_TEXT_MARKER}')
 '''
         code, lines = self.run_public(source)
         self.assertEqual(code, 1)
@@ -159,8 +159,8 @@ for n in range(30):
                 self.assertEqual(lines, ['unittest ' + counts])
 
     def test_import_failure_has_an_error_id_without_import_diagnostics(self):
-        code, lines = self.run_public(f'raise RuntimeError("{SECRET}")\n',
-                                      private=('RuntimeError: ' + SECRET,))
+        code, lines = self.run_public(f'raise RuntimeError("{PRIVATE_TEXT_MARKER}")\n',
+                                      private=('RuntimeError: ' + PRIVATE_TEXT_MARKER,))
         self.assertEqual(code, 1)
         self.assertEqual(lines, [
             'unittest ran=1 failures=0 errors=1 skipped=0 expected_failures=0 unexpected_successes=0',
@@ -171,15 +171,15 @@ for n in range(30):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'summary.json'
             self.assertEqual(summary.public_lines(path), [])
-            for identifier in ('bad\n' + SECRET, 'é.Class.method', 'a' * 202, None, 7, {}):
+            for identifier in ('bad\n' + PRIVATE_TEXT_MARKER, 'é.Class.method', 'a' * 202, None, 7, {}):
                 with self.subTest(identifier=identifier):
                     path.write_text(json.dumps({**valid, 'outcomes': [['FAIL', identifier]]}))
                     self.assertEqual(summary.public_lines(path)[-1], 'FAIL: <invalid-id>')
             for invalid in ([], {**valid, 'ran': True}, {**valid, 'errors': -1},
-                            {**valid, 'ran': SECRET}, {**valid, 'outcomes': [['FAIL', 'a']] * 51},
-                            {**valid, 'outcomes': [['FAIL\n' + SECRET, 'a']]},
+                            {**valid, 'ran': PRIVATE_TEXT_MARKER}, {**valid, 'outcomes': [['FAIL', 'a']] * 51},
+                            {**valid, 'outcomes': [['FAIL\n' + PRIVATE_TEXT_MARKER, 'a']]},
                             {**valid, 'outcomes': [None]},
-                            {**valid, 'private': SECRET * summary.MAX_SUMMARY_BYTES}):
+                            {**valid, 'private': PRIVATE_TEXT_MARKER * summary.MAX_SUMMARY_BYTES}):
                 path.write_text(json.dumps(invalid))
                 self.assertEqual(summary.public_lines(path), [])
             path.write_bytes(b'not-json\xff')

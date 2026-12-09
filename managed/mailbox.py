@@ -825,12 +825,48 @@ class GraphMailbox:
                 'internetMessageId resolves to ambiguous conversations')
         return conversations.pop()
 
-    def _require_no_newer_elsewhere(self, packet, latest, account):
+    def _owner_receipt_messages(self, context, account, recipient, conversation=None, exclude=None):
+        from .owner_drafts import native, RECEIPT_READ_LIMIT
+        live=[]
+        cache=getattr(self,'_owner_receipt_cache',{})
+        for receipt in native('receipts',context=context,account=account,recipient=recipient,
+                              conversation=conversation) if context is not None else []:
+            identity=receipt['remote_id']
+            if identity==exclude:continue
+            if identity not in cache:
+                require(len(cache)<RECEIPT_READ_LIMIT,'Owner-draft receipt read bound exceeded')
+                cache[identity]=None
+                try:message=self.message(identity)
+                except HTTPError as exc:
+                    if exc.code!=404:raise
+                    continue
+                if (message.get('id')==identity and message.get('isDraft') is True
+                        and message.get('parentFolderId')==self.drafts_folder_id()):
+                    cache[identity]={**message,'folder':'drafts'}
+            message=cache[identity]
+            if (message and message.get('conversationId')==receipt['conversationId']
+                    and address(message.get('from',{}))==account
+                    and recipient in {address(a) for a in message.get('toRecipients',[])+message.get('ccRecipients',[])}):
+                live.append(message)
+        return live
+
+    def _owner_coverage_rows(self, context, rows, incoming, account, recipient):
+        from .owner_drafts import native
+        candidates=native('coverage-receipts',context=context,rows=rows,incoming=incoming,
+                          account=account,recipient=recipient)
+        # Header-only search hits share receipt readbacks and their bound.
+        # `covered` still checks ownership against the original context and
+        # live headers, so a removed header cannot become a trusted receipt.
+        return self._owner_receipt_messages({'saved_replies':candidates},account,recipient,
+                                            incoming.get('conversationId'))
+
+    def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None):
         """Block a reply when a recipient wrote again in another conversation.
 
         Exchange may file a Gmail reply as a new conversation. A draft written
-        against the older thread would then ignore the newest message. Only unanswered messages count: a later Sent to
-        the same address means that message was already handled.
+        against the older thread would then ignore the newest message. A later
+        Sent handles that message. While saving an owner draft, a saved owner
+        reply in that separate conversation also covers it.
         """
         if self.settings.get('cross_conversation_guard') is not True:
             return
@@ -866,18 +902,21 @@ class GraphMailbox:
                         or not row.get('receivedDateTime')):
                     continue
                 at = instant(row['receivedDateTime'])
-                require(at <= since or any(sent > at for sent in replied),
+                from .owner_drafts import native
+                require(at <= since or any(sent > at for sent in replied)
+                        or (owner_draft is not None and native('covered', context=owner_draft,
+                            rows=self._owner_coverage_rows(owner_draft,rows,row,account,recipient),
+                            incoming=row, account=account, recipient=recipient)),
                         'A newer incoming message from ' + recipient +
                         ' in another conversation requires a new reply/review')
 
-    def _require_mathesis_not_introduced(self, packet, rows, account):
+    def _require_mathesis_not_introduced(self, packet, rows, account, context=None, exclude=None):
         """Refuse a reply that would introduce Mathesis to someone a second time."""
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
-        prior = mathesis_introduced(rows, account)
         recipients = sorted({a.casefold() for a in packet['to']} - team - {account})
+        prior = mathesis_introduced(rows, account)
         for recipient in recipients:
-            if prior:
-                break
+            if prior:break
             for row in self.recipient_history(recipient):
                 if (row.get('folder') != 'sentitems' or row.get('isDraft')
                         or row.get('conversationId') == packet['thread_id'] or not row.get('id')):
@@ -888,6 +927,18 @@ class GraphMailbox:
         require(not prior, 'Mathesis was already introduced to this correspondent in '
                 + (prior or {}).get('message_id', '') + ' at ' + (prior or {}).get('sent_at', '')
                 + '; revise the letter without the Mathesis paragraph')
+        saved=[]
+        if context is not None:
+            context={'saved_replies':[*context.get('saved_replies',[]),
+                                     *context.get('introduction_drafts',[])]}
+        for recipient in recipients if context is not None else []:
+            for draft in self._owner_receipt_messages(context,account,recipient,exclude=exclude):
+                saved.append({**draft,'isDraft':False, 'sentDateTime':draft.get('createdDateTime'),
+                              'internetMessageId':draft['id']})
+        pending = mathesis_introduced(saved, account)
+        require(not pending, 'Another saved owner draft contains the Mathesis paragraph in '
+                + (pending or {}).get('message_id','')
+                + '; retry after that paragraph is removed or the draft is resolved')
 
     def _check_attachment_limit(self, total):
         limit = self.settings.get('max_total_attachment_bytes', DEFAULT_TOTAL_ATTACHMENT_BYTES)
@@ -896,6 +947,7 @@ class GraphMailbox:
 
     def preflight(self, packet, request, allow_draft_id=None):
         started = self.clock()
+        self._owner_receipt_cache = {}
         if any(started - at > 30 for folder, at in self._history_observed.items() if folder != 'drafts'):
             self._history_folders = {}
             self._history_observed = {}
@@ -925,7 +977,7 @@ class GraphMailbox:
             require(incoming, 'Actual reply thread has no incoming message')
             latest=max(incoming,key=lambda m:instant(m['receivedDateTime']))
             require(latest['internetMessageId'] == packet['latest_inbound_message_id'], 'A newer incoming message requires a new reply/review')
-            self._require_no_newer_elsewhere(packet, latest, account)
+            self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'))
             exception = reply_recipient_exception(packet, latest, account, rows,
                                                   self.settings.get('team_addresses', ()))
             from .registry import mail_thread_contacts
@@ -938,7 +990,7 @@ class GraphMailbox:
             require((latest_sent or {}).get('internetMessageId') == expected_sent,
                     'Actual Sent changed or its source identity was not captured')
             if MATHESIS_MARKER in own_text(packet['body']).casefold():
-                self._require_mathesis_not_introduced(packet, rows, account)
+                self._require_mathesis_not_introduced(packet, rows, account, request.get('owner_draft'), allow_draft_id)
         now=self.clock()
         # Shared reads may precede this preflight. Expire at the oldest read,
         # never extend a snapshot's authority by starting another send.

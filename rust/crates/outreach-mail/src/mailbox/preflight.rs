@@ -7,6 +7,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         allow: Option<&str>,
     ) -> StageResult<Value> {
         self.preflight_started = self.graph.runtime.now();
+        self.owner_receipt_cache.clear();
         if self
             .history_observed
             .iter()
@@ -66,7 +67,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 latest["internetMessageId"] == p["latest_inbound_message_id"],
                 "A newer incoming message requires a new reply/review",
             )?;
-            self.no_newer(p, latest, &account)?;
+            self.no_newer(p, latest, &account, &request["owner_draft"])?;
             if let Some(exception) =
                 recipient_exception(p, latest, &account, &rows, &self.settings["team_addresses"])?
             {
@@ -93,6 +94,33 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     &account,
                     &self.settings["team_addresses"].clone(),
                 )?;
+                let mut drafts = vec![];
+                let recipients: BTreeSet<_> = array(&p["to"])
+                    .iter()
+                    .map(|a| folded(s(a)))
+                    .filter(|a| {
+                        a != &account
+                            && !array(&self.settings["team_addresses"])
+                                .iter()
+                                .any(|t| folded(s(t)) == *a)
+                    })
+                    .collect();
+                let mut context = request["owner_draft"].clone();
+                if context.is_object() {
+                    let mut saved = array(&context["saved_replies"]).to_vec();
+                    saved.extend(array(&context["introduction_drafts"]).iter().cloned());
+                    context["saved_replies"] = saved.into();
+                }
+                for recipient in recipients {
+                    drafts.extend(self.owner_receipt_messages(
+                        &context,
+                        &account,
+                        &recipient,
+                        &Value::Null,
+                        allow,
+                    )?);
+                }
+                delivery::mathesis::require_unsent_once(&drafts, &account)?;
             }
         }
         let now = self.graph.runtime.now();
@@ -112,7 +140,59 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         }
         Ok(evidence)
     }
-    fn no_newer(&mut self, p: &Value, latest: &Value, account: &str) -> StageResult<()> {
+    fn owner_receipt_messages(
+        &mut self,
+        context: &Value,
+        account: &str,
+        recipient: &str,
+        conversation: &Value,
+        exclude: Option<&str>,
+    ) -> StageResult<Vec<Value>> {
+        let mut live = vec![];
+        for receipt in delivery::owner_drafts::receipts(context, account, recipient, conversation) {
+            let id = s(&receipt["remote_id"]);
+            if exclude == Some(id) {
+                continue;
+            }
+            if !self.owner_receipt_cache.contains_key(id) {
+                check(
+                    self.owner_receipt_cache.len() < delivery::owner_drafts::RECEIPT_READ_LIMIT,
+                    "Owner-draft receipt read bound exceeded",
+                )?;
+                self.owner_receipt_cache.insert(id.into(), Value::Null);
+                let mut message = match self.message(id) {
+                    Err(e) if e.summary["http_status"] == 404 => continue,
+                    result => result?,
+                };
+                if message["id"] == id
+                    && message["isDraft"] == true
+                    && message["parentFolderId"] == self.folder("drafts")?
+                {
+                    message["folder"] = "drafts".into();
+                    self.owner_receipt_cache.insert(id.into(), message);
+                }
+            }
+            let message = &self.owner_receipt_cache[id];
+            if message.is_object()
+                && message["conversationId"] == receipt["conversationId"]
+                && address(&message["from"]) == account
+                && array(&message["toRecipients"])
+                    .iter()
+                    .chain(array(&message["ccRecipients"]))
+                    .any(|a| address(a) == recipient)
+            {
+                live.push(message.clone());
+            }
+        }
+        Ok(live)
+    }
+    fn no_newer(
+        &mut self,
+        p: &Value,
+        latest: &Value,
+        account: &str,
+        owner_draft: &Value,
+    ) -> StageResult<()> {
         if self.settings["cross_conversation_guard"] != true {
             return Ok(());
         }
@@ -181,8 +261,36 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     && !s(&r["receivedDateTime"]).is_empty()
                 {
                     let at = checked_instant(&r["receivedDateTime"])?;
+                    let covered = if at > since
+                        && !replied.iter().any(|sent| *sent > at)
+                        && owner_draft.is_object()
+                    {
+                        let candidates = delivery::owner_drafts::coverage_receipts(
+                            owner_draft,
+                            rows,
+                            r,
+                            account,
+                            &recipient,
+                        );
+                        let evidence = self.owner_receipt_messages(
+                            &object([("saved_replies", candidates.into())]),
+                            account,
+                            &recipient,
+                            &r["conversationId"],
+                            None,
+                        )?;
+                        delivery::owner_drafts::covered(
+                            owner_draft,
+                            &evidence,
+                            r,
+                            account,
+                            &recipient,
+                        )
+                    } else {
+                        false
+                    };
                     check(
-                        at <= since || replied.iter().any(|sent| *sent > at),
+                        at <= since || replied.iter().any(|sent| *sent > at) || covered,
                         &format!(
                             "A newer incoming message from {recipient} in another conversation requires a new reply/review"
                         ),

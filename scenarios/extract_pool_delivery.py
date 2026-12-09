@@ -149,7 +149,8 @@ def main():
         if not selected and json.loads(path.read_text())['stage'] in {'pool', 'delivery'}: path.unlink()
     modules = ['test_sandbox_pool', 'test_sandbox_groups', 'test_pool_adopt', 'test_cleanup_recovery',
                'test_automation', 'test_owner_sent', 'test_draft_revision', 'test_stale_owner_draft',
-               'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit']
+               'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit',
+               'test_owner_draft_round2']
     total = 0
     for module_name in modules:
         mod = importlib.import_module(module_name)
@@ -163,9 +164,14 @@ def main():
             identity = test.id()
             if not identity.startswith(module_name + '.'): continue
             if selected and not any(name in identity for name in selected):continue
+            preserved=[]
             for case_id in mapping.get(identity, []):
-                (out / (case_id + '.json')).unlink(missing_ok=True)
-            mapping[identity] = []
+                path=out / (case_id + '.json')
+                if path.exists() and json.loads(path.read_text())['stage'] not in {'pool','delivery'}:
+                    preserved.append(case_id)
+                else:path.unlink(missing_ok=True)
+            mapping[identity] = preserved
+            if test._testMethodName in getattr(mod, 'SCENARIO_NATIVE_ONLY', set()):continue
             depth = 0
             def capture_operation(stage, operation, function, pool, ledger, cfg, root, args, kwargs):
                 nonlocal total, depth

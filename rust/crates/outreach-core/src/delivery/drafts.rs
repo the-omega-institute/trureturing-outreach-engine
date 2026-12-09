@@ -739,9 +739,9 @@ fn preflight(
     p: &Value,
     tables: &mut Value,
     old: &str,
+    rows: &[Value],
 ) -> StageResult<Value> {
-    let mut request = row["request"].clone();
-    request["inputs"] = results::effective_inputs(row);
+    let request = super::preflight_request(row, rows)?;
     let policy = match box_.observe(MailboxRead::Preflight {
         packet: p.clone(),
         request: request.clone(),
@@ -857,7 +857,15 @@ pub(super) fn revision(
                 );
             }
         };
-        let policy = preflight(box_, registry, row, &new_packet, tables, &old_id)?;
+        let policy = preflight(
+            box_,
+            registry,
+            row,
+            &new_packet,
+            tables,
+            &old_id,
+            r.rows("tasks"),
+        )?;
         let mut identity = event.clone();
         remove(&mut identity, "event_id");
         let event_id = if truth(&event["event_id"]) {
@@ -929,7 +937,15 @@ pub(super) fn revision(
         if verify(box_, &old, &current_packet, &old_receipt, false).is_err() {
             return revision_error(r, ports, id, "Owner edited the draft; revision not applied");
         }
-        preflight(box_, registry, row, &new_packet, tables, &old_id)?;
+        preflight(
+            box_,
+            registry,
+            row,
+            &new_packet,
+            tables,
+            &old_id,
+            r.rows("tasks"),
+        )?;
         check(
             box_.supports(MailboxFeature::CreateDraft),
             "Mailbox adapter cannot create a replacement draft",
@@ -1191,7 +1207,15 @@ pub(super) fn retire_stale(
     if !draft.is_null() {
         evidence["unchanged"] =
             verify_or_conflict(r, box_, ports, &draft, (&old, row), p, &evidence)?;
-        preflight(box_, registry, row, p, tables, s(&evidence["remote_id"]))?;
+        preflight(
+            box_,
+            registry,
+            row,
+            p,
+            tables,
+            s(&evidence["remote_id"]),
+            r.rows("tasks"),
+        )?;
         check(
             box_.supports(MailboxFeature::MoveDraft),
             "Mailbox adapter cannot move the stale draft to Deleted Items",

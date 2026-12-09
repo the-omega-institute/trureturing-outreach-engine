@@ -96,3 +96,25 @@ pub fn require_once(
         ),
     )
 }
+
+/// Unsent introduction text is a retryable blocker, distinct from Sent evidence.
+pub fn require_unsent_once(drafts: &[Value], account: &str) -> StageResult<()> {
+    let messages: Vec<_> = drafts
+        .iter()
+        .cloned()
+        .map(|mut draft| {
+            draft["isDraft"] = false.into();
+            draft["sentDateTime"] = draft["createdDateTime"].clone();
+            draft["internetMessageId"] = draft["id"].clone();
+            draft
+        })
+        .collect();
+    let pending = introduced(&messages.into(), account);
+    check(
+        !truth(&pending),
+        &format!(
+            "Another saved owner draft contains the Mathesis paragraph in {}; retry after that paragraph is removed or the draft is resolved",
+            s(&pending["message_id"])
+        ),
+    )
+}

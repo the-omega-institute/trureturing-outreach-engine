@@ -3,6 +3,7 @@
 //! once-per-correspondent Mathesis check); core owns routing and durable intent.
 mod drafts;
 pub mod mathesis;
+pub mod owner_drafts;
 mod queue;
 use crate::sandbox_pool::{error_text, remove};
 use crate::{
@@ -334,6 +335,9 @@ fn failed(
         d["delivery_blocker"] = object([("reason", string(&text)), ("binding", b.clone())]);
         r.update(&row, s(&row["state"]), d)?;
         defer(r, "delivery-blocker", id, &b, 21600.)?;
+    }
+    if owner_drafts::held_candidate(&row) {
+        defer_held_owner(r, &row)?;
     }
     ports.save(&r.tables)
 }
@@ -713,6 +717,31 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     }
     Ok(())
 }
+fn preflight_request(row: &Value, rows: &[Value]) -> outreach_canon::Result<Value> {
+    let mut request = row["request"].clone();
+    request["inputs"] = results::effective_inputs(row);
+    remove(&mut request, "owner_draft");
+    if row["state"] == "owner-draft" {
+        let projected = rows
+            .iter()
+            .map(owner_drafts::project)
+            .collect::<outreach_canon::Result<Vec<_>>>()?;
+        request["owner_draft"] =
+            owner_drafts::context(&projected.into_iter().flatten().collect::<Vec<_>>())?;
+        let introductions = rows
+            .iter()
+            .map(owner_drafts::project_introduction)
+            .collect::<outreach_canon::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if !introductions.is_empty() {
+            request["owner_draft"]["introduction_drafts"] =
+                owner_drafts::context(&introductions)?["saved_replies"].clone();
+        }
+    }
+    Ok(request)
+}
 fn expected_cost(row: &Value, r: &Replay<'_>) -> (bool, bool, usize) {
     let inputs = results::effective_inputs(row);
     let history = &row["data"]["mailbox_history"];
@@ -893,6 +922,122 @@ fn observe_blocked(
     }
     Ok(())
 }
+fn defer_held_owner(r: &mut Replay<'_>, row: &Value) -> StageResult<()> {
+    let key = format!("recheck:held-owner-draft:{}", s(&row["id"]));
+    r.set_state(&key, owner_drafts::deferred(row, &r.state(&key), r.now)?)?;
+    Ok(())
+}
+fn recover_held_owner_drafts(
+    r: &mut Replay<'_>,
+    box_: &mut impl Mailbox,
+    ports: &mut impl DeliveryPorts,
+    barrier: &Value,
+    quarantined: &BTreeSet<String>,
+) -> StageResult<()> {
+    if truth(&barrier["block_all"])
+        || truth(&r.environment.config["paused"])
+        || !truth(&r.environment.config["kinds"]["reply"])
+    {
+        return Ok(());
+    }
+    let mut rows = vec![];
+    for row in r.rows("tasks") {
+        if !owner_drafts::held_candidate(row)
+            || quarantined.contains(s(&row["id"]))
+            || !due(
+                r,
+                "held-owner-draft",
+                &row["id"],
+                &owner_drafts::recovery_binding(row),
+            )?
+        {
+            continue;
+        }
+        rows.push(row.clone());
+        if rows.len() == owner_drafts::RECOVERY_LIMIT {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for row in &rows {
+        defer_held_owner(r, row)?;
+    }
+    ports.save(&r.tables)?;
+    let peers: Vec<_> = r.rows("tasks").iter().map(owner_drafts::peer).collect();
+    let workflow = (r.environment.workflow)("reply")?;
+    let selected = owner_drafts::request(&object([
+        ("operation", string("recover")),
+        ("rows", rows.clone().into()),
+        ("config", r.environment.config.clone()),
+        ("peers", peers.into()),
+        ("attempts", r.rows("attempts").to_vec().into()),
+        (
+            "restaged_tasks",
+            r.rows("pipeline_state")
+                .iter()
+                .filter(|s_| {
+                    s(&s_["key"]).starts_with("reply_holding_action:")
+                        && s_["payload"]["action"] == "restage"
+                })
+                .map(|s_| s_["payload"]["task_id"].clone())
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        ("workflows", object([("reply", workflow)])),
+    ]))?;
+    for fault in array(&selected["faults"]) {
+        recovery_fault(&fault["id"], s(&fault["type"]));
+    }
+    for edit in array(&selected["edits"]) {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == edit["id"])
+            .unwrap()
+            .clone();
+        let data = edit["data"].clone();
+        let observed: StageResult<bool> = (|| {
+            let current = r.task(&row["id"])?;
+            check(current["revision"] == row["revision"], "Stale task writer")?;
+            let mut candidate = current;
+            candidate["state"] = string("owner-draft");
+            candidate["data"] = data.clone();
+            deterministic_gates(&candidate, r.environment)?;
+            if !ports.allow("delivery", s(&row["id"])) {
+                return Ok(false);
+            }
+            box_.observe(MailboxRead::Preflight {
+                packet: packet(&candidate),
+                request: preflight_request(&candidate, r.rows("tasks"))?,
+                allow_draft: None,
+            })?;
+            r.update(&row, "owner-draft", data)?;
+            r.clear_state(&format!("recheck:held-owner-draft:{}", s(&row["id"])))?;
+            Ok(true)
+        })();
+        match observed {
+            Ok(true) => ports.save(&r.tables)?,
+            Ok(false) => (),
+            Err(e) => {
+                if terminal_error(&e) {
+                    return Err(e);
+                }
+                if e.summary["type"] != "GateError" {
+                    recovery_fault(&row["id"], s(&e.summary["type"]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn recovery_fault(id: &Value, kind: &str) {
+    eprintln!(
+        "Owner-draft recovery {} {}",
+        outreach_canon::canonical(id).unwrap_or_default(),
+        kind
+    );
+}
 fn advance_inner(
     r: &mut Replay<'_>,
     box_: &mut impl Mailbox,
@@ -902,6 +1047,17 @@ fn advance_inner(
 ) -> StageResult<()> {
     if options.absent {
         return Ok(());
+    }
+    for state in r.rows("pipeline_state").to_vec() {
+        if let Some(id) = s(&state["key"]).strip_prefix("recheck:held-owner-draft:") {
+            if !r
+                .rows("tasks")
+                .iter()
+                .any(|row| row["id"] == id && row["state"] == "held")
+            {
+                r.clear_state(s(&state["key"]))?;
+            }
+        }
     }
     queue::initialize(r);
     queue::fold_journal(r, &options.journal_receipts)?;
@@ -1305,8 +1461,7 @@ fn advance_inner(
                 )?;
                 data = row["data"].clone();
             }
-            let mut request = row["request"].clone();
-            request["inputs"] = results::effective_inputs(&row);
+            let request = preflight_request(&row, r.rows("tasks"))?;
             checking = true;
             let mut refreshed = false;
             let read = || MailboxRead::Preflight {
@@ -1528,6 +1683,7 @@ fn advance_inner(
         &gated,
         &quarantined,
     )?;
+    recover_held_owner_drafts(r, box_, ports, &barrier, &quarantined)?;
     Ok(())
 }
 fn terminal_error(e: &StageError) -> bool {

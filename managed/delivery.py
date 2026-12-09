@@ -144,6 +144,19 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
     return False
 
 
+def _mailbox_request(row, tasks):
+    from .thread_staging import effective_inputs
+    from .owner_drafts import native, context_rows
+    request={**row['request'],'inputs':effective_inputs(row)}
+    request.pop('owner_draft',None)
+    if row['state']=='owner-draft':
+        request['owner_draft']=native('context',rows=context_rows(tasks))
+        introductions=context_rows(tasks,kind='firstcontact')
+        if introductions:
+            request['owner_draft']['introduction_drafts']=native('context',rows=introductions)['saved_replies']
+    return request
+
+
 def _send_conflicts(tasks, mailbox, row, packet, queue):
     """Return recipient conflicts without retaining message bodies."""
     addresses = _packet_addresses(packet)
@@ -786,10 +799,9 @@ def _register_reply_evidence(policy, root):
         render(root)
 
 
-def _revision_preflight(mailbox, row, packet, config, root, old_remote_id):
+def _revision_preflight(mailbox, row, packet, config, root, old_remote_id, tasks):
     """Repeat the exact registry and mailbox checks used by the first save."""
-    from .thread_staging import effective_inputs
-    request={**row['request'], 'inputs': effective_inputs(row)}
+    request=_mailbox_request(row, tasks)
     try:
         policy=mailbox.preflight(packet, request, allow_draft_id=old_remote_id)
     except TypeError as exc:
@@ -863,7 +875,7 @@ def _retire_stale_owner_draft(ledger, mailbox, row, packet, config, root):
                 ledger.save()
                 require(False, 'Stale user draft must be merged with '+row['id']+'; preserve '+old['id'])
         evidence={**evidence, 'unchanged':verify()}
-        _revision_preflight(mailbox, row, packet, config, root, evidence['remote_id'])
+        _revision_preflight(mailbox, row, packet, config, root, evidence['remote_id'], ledger.tasks)
         mover=getattr(mailbox, 'move_draft_to_deleted', None)
         require(callable(mover), 'Mailbox adapter cannot move the stale draft to Deleted Items')
         row=ledger.tasks.update(row['id'], row['revision'], row['state'],
@@ -934,7 +946,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
         except Exception:
             _revision_error(ledger, row, 'Owner edited the draft; revision not applied')
             return ledger.tasks.get(row['id'])
-        policy=_revision_preflight(mailbox, row, new_packet, config, root, old_remote_id)
+        policy=_revision_preflight(mailbox, row, new_packet, config, root, old_remote_id, ledger.tasks)
         event_id=event.get('event_id') or digest({k:v for k,v in event.items() if k != 'event_id'})
         intent={**event, 'event_id':event_id, 'old_remote_id':old_remote_id,
                 'old_attempt_key':old_key, 'new_key':digest(['owner-draft-revision',row['id'],event_id]),
@@ -969,7 +981,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
         except Exception:
             _revision_error(ledger, row, 'Owner edited the draft; revision not applied')
             return ledger.tasks.get(row['id'])
-        _revision_preflight(mailbox, row, new_packet, config, root, old_remote_id)
+        _revision_preflight(mailbox, row, new_packet, config, root, old_remote_id, ledger.tasks)
         observed=_create_replacement(mailbox, new_packet, new_key, old_remote_id)
         new_remote_id=observed.get('id') if isinstance(observed, dict) else None
         require(new_remote_id, 'Replacement draft has no remote ID')
@@ -1046,6 +1058,48 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
     return ledger.tasks.get(row['id'])
 
 
+def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantined):
+    from . import owner_drafts
+    if policy['block_all'] or config.get('paused') or not config.get('kinds',{}).get('reply'):
+        return
+    tasks=ledger.tasks
+    rows=[]
+    for row in owner_drafts.held_rows(tasks):
+        if row['id'] in quarantined or not recheck.due(tasks,owner_drafts.RECOVERY_LANE,
+                row['id'],owner_drafts.recovery_binding(row)):
+            continue
+        rows.append(row)
+        if len(rows)==owner_drafts.RECOVERY_LIMIT:break
+    if not rows:return
+    # Scheduling evidence is durable even when native selection or Graph fails.
+    for row in rows:owner_drafts.defer_held(tasks,row)
+    ledger.save()
+    try:
+        selected=owner_drafts.select(tasks,config,rows)
+    except Exception as exc:
+        owner_drafts.fault(rows[0]['id'],type(exc).__name__)
+        return
+    for error in selected['faults']:owner_drafts.fault(error['id'],error['type'])
+    for edit in selected['edits']:
+        try:
+            current=tasks.get(edit['id'])
+            require(current['revision']==edit['revision'],'Stale task writer')
+            candidate={**current,'state':edit['state'],'data':edit['data']}
+            _deterministic_gates(candidate,root)
+            with unit(ledger,'delivery',edit['id'],'held-owner-draft') as ready:
+                if not ready:continue
+                packet=edit['data'].get('packet_override') or edit['data']['result']['packet']
+                mailbox.preflight(packet,_mailbox_request(candidate,tasks))
+            tasks.update(edit['id'],edit['revision'],edit['state'],edit['data'])
+            recheck.clear(tasks,owner_drafts.RECOVERY_LANE,edit['id'])
+        except GateError:
+            continue
+        except Exception as exc:
+            owner_drafts.fault(edit['id'],type(exc).__name__)
+        else:
+            ledger.save()
+
+
 @recording.stage_frame('delivery')
 def advance(ledger, config, root, mailbox=None):
     from . import send_journal
@@ -1073,6 +1127,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
     from .automation import approved_route, parent_gate, paper_gate, owner_gate
     tasks=ledger.tasks
     from . import send_journal as send_journal_policy
+    from .owner_drafts import clear_departed
+    clear_departed(tasks)
     policy=send_journal_policy.native('barrier', entries=[entry for _,entry in send_journal_policy.entries(ledger)]) if journal else {
         'block_all':False, 'allow_not_sent':True, 'blocked_tasks':[]}
     quarantined_tasks=set(policy['blocked_tasks'])
@@ -1105,6 +1161,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                           and _delivery_terminal(exc,row,mailbox,None,queue))
                 if terminal:data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
                 tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
+                from .owner_drafts import defer_held
+                defer_held(tasks,tasks.get(row['id']))
                 _defer_unsaved_owner_draft_failure(tasks,tasks.get(row['id']))
                 if not terminal:_defer_delivery_blocker(tasks,tasks.get(row['id']),exc,current_hash,root)
                 ledger.save();gated.add(row['id'])
@@ -1345,7 +1403,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     refreshed=False
                     def read_preflight():
                         with stage_timing('delivery-preflight-mailbox'):
-                            return mailbox.preflight(packet,{**row['request'],'inputs':effective_inputs(row)})
+                            return mailbox.preflight(packet,_mailbox_request(row,tasks))
                     try:policy=read_preflight()
                     except GateError as exc:
                         if str(exc) != 'Mailbox preflight expired; repeat fresh checks' or not allowed(ledger,'delivery',row['id']):raise
@@ -1453,10 +1511,14 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     if terminal:
                         data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
                     tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
+                    from .owner_drafts import defer_held
+                    defer_held(tasks,tasks.get(row['id']))
                     _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))
                     if not terminal:
                         _defer_delivery_blocker(tasks, tasks.get(row['id']), exc, workflow(row['kind']), root)
                     ledger.save()
         if not batch_done:batch_readback()
         observe_blocked()
+        _recover_held_owner_drafts(ledger,config,root,mailbox,
+                                 {'block_all':queue.journal_block_all},quarantined_tasks)
     finally:queue.close()

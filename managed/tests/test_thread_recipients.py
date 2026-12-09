@@ -331,3 +331,216 @@ class NewerElsewhereTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Actual Sent to author@example.invalid'):
             self.run_preflight([sent])
         self.assertTrue(self.run_preflight([{**sent, 'sentDateTime': '2026-11-01T08:00:00Z'}])['complete'])
+
+
+class OwnerDraftCrossConversationTests(unittest.TestCase):
+    setUp = DeliveryThreadRecipientTests.setUp
+    tearDown = DeliveryThreadRecipientTests.tearDown
+    tables = DeliveryThreadRecipientTests.tables
+    add = DeliveryThreadRecipientTests.add
+    result = DeliveryThreadRecipientTests.result
+    review = DeliveryThreadRecipientTests.review
+    route = DeliveryThreadRecipientTests.route
+
+    def prepare(self, route='owner'):
+        row = self.add()
+        reviewed = self.review(row, self.result(row, route=route))
+        self.route()
+        graph = Mock()
+        graph.request.return_value = {'mail': 'sender@example.invalid'}
+        graph.pages.return_value = [incoming('Synthetic original request.')]
+        box = mailbox.GraphMailbox(graph, {'account': 'sender@example.invalid', 'reconciled': True,
+                                          'cross_conversation_guard': True})
+        self.newer = {**incoming('Synthetic separate request.'), 'id': 'other-incoming',
+                      'internetMessageId': '<other-incoming>', 'conversationId': 'thread-2',
+                      'receivedDateTime': '2026-11-03T01:00:00Z', 'folder': 'inbox'}
+        self.history = [self.newer]
+        box.recipient_history = Mock(side_effect=lambda recipient: self.history)
+        box.message = Mock(side_effect=lambda identity: next(
+            ({**m, 'parentFolderId': 'drafts-folder'} for m in self.history if m.get('id') == identity), {}))
+        box.drafts_folder_id = Mock(return_value='drafts-folder')
+        box.save_draft = Mock(return_value={'remote_id': 'saved-original',
+            'content_hash': digest(reviewed['data']['result']['packet']), 'conversationId': 'thread-1',
+            'saved_at': '2026-11-03T03:00:00Z'})
+        box.submit = Mock(return_value=Submission('accepted'))
+        box.submit_tracked = None
+        box.drafts_for = Mock(return_value=[])
+        return row, reviewed, box
+
+    def covering_draft(self):
+        return {'id': 'saved-other', 'conversationId': 'thread-2', 'isDraft': True,
+                'folder': 'drafts', 'createdDateTime': '2026-11-03T02:00:00Z',
+                'internetMessageHeaders': [{'name': 'X-Outreach-Attempt', 'value': 'synthetic-attempt'}],
+                'from': participant('sender@example.invalid'),
+                'toRecipients': [participant('author@example.invalid')], 'ccRecipients': []}
+
+    def deliver(self, row, box):
+        delivery.advance(self.ledger, self.cfg, self.root, box)
+        return self.ledger.tasks.get(row['id'])
+
+    def assert_held(self, row, box):
+        self.assertEqual(row['state'], 'held')
+        self.assertEqual(row['data']['hold_kind'], 'delivery-terminal')
+        self.assertIn('in another conversation', row['data']['hold_reason'])
+        self.assertNotIn('draft_intent', row['data'])
+        self.assertNotIn('draft_receipt', row['data'])
+        self.assertIsNone(self.ledger.tasks.db.execute('SELECT 1 FROM attempts').fetchone())
+        box.save_draft.assert_not_called()
+        box.submit.assert_not_called()
+
+    def assert_saved(self, row, reviewed, box):
+        self.assertEqual(row['state'], 'owner-draft')
+        self.assertEqual(row['data']['draft_receipt']['remote_id'], 'saved-original')
+        self.assertEqual(row['data']['result'], reviewed['data']['result'])
+        self.assertEqual(row['data']['review'], reviewed['data']['review'])
+        self.assertNotIn('hold_kind', row['data'])
+        self.assertNotIn('hold_reason', row['data'])
+        self.assertNotIn('last_error', row['data'])
+        box.save_draft.assert_called_once()
+        box.submit.assert_not_called()
+
+    def test_owner_cross_conversation_without_coverage_stays_held_on_next_pass(self):
+        row, _, box = self.prepare()
+        held = self.deliver(row, box)
+        self.assert_held(held, box)
+        reads = (box.graph.request.call_count, box.graph.pages.call_count, box.recipient_history.call_count)
+        again = self.deliver(row, box)
+        self.assert_held(again, box)
+        self.assertEqual(again, held)
+        self.assertEqual(reads, (box.graph.request.call_count, box.graph.pages.call_count,
+                                box.recipient_history.call_count))
+
+    def test_owner_cross_conversation_saved_draft_covers_newer_message(self):
+        row, reviewed, box = self.prepare()
+        self.history.append(self.covering_draft())
+        self.assert_saved(self.deliver(row, box), reviewed, box)
+
+    def test_owner_cross_conversation_saved_receipt_covers_without_drafts_listing(self):
+        row, reviewed, box = self.prepare()
+        other = self.add('other-reply')
+        result = self.result(other, route='owner')
+        result['packet'].update(thread_id='thread-2', latest_inbound_message_id='<other-incoming>')
+        self.review(other, result)
+        self.route()
+        other = self.ledger.tasks.get(other['id'])
+        self.ledger.tasks.update(other['id'], other['revision'], 'owner-draft',
+            {**other['data'], 'draft_receipt': {'remote_id': 'saved-other', 'conversationId': 'thread-2',
+                'content_hash': digest(result['packet']), 'saved_at': '2026-11-03T02:00:00Z'}})
+        box.message = Mock(return_value={**self.covering_draft(), 'parentFolderId': 'drafts-folder',
+                                         'internetMessageHeaders': []})
+        box.drafts_folder_id = Mock(return_value='drafts-folder')
+        # Keep this saved row on its independent owner-observation schedule.
+        self.assert_saved(self.deliver(row, box), reviewed, box)
+        # One coverage read plus the independent saved-owner observation.
+        self.assertEqual(box.message.call_count, 2)
+        box.message.assert_called_with('saved-other')
+
+    def test_owner_cross_conversation_automatic_send_ignores_saved_draft(self):
+        row, _, box = self.prepare(route='auto')
+        self.history.append(self.covering_draft())
+        self.assert_held(self.deliver(row, box), box)
+        reads = box.recipient_history.call_count
+        self.assert_held(self.deliver(row, box), box)
+        self.assertEqual(box.recipient_history.call_count, reads)
+
+    def test_owner_cross_conversation_held_draft_retries_once_covered(self):
+        row, reviewed, box = self.prepare()
+        held = self.deliver(row, box)
+        self.assert_held(held, box)
+        self.history.append(self.covering_draft())
+        self.ledger.tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        recovered = self.deliver(row, box)
+        self.assertEqual(recovered['state'], 'owner-draft')
+        box.save_draft.assert_not_called()
+        self.assert_saved(self.deliver(row, box), reviewed, box)
+
+    def test_owner_cross_conversation_recovery_read_failure_preserves_hold(self):
+        row, _, box = self.prepare()
+        held = self.deliver(row, box)
+        self.ledger.tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        self.history.append(self.covering_draft())
+        box.recipient_history.side_effect = TimeoutError('Synthetic unavailable history')
+        self.assertEqual(self.deliver(row, box), held)
+        box.save_draft.assert_not_called()
+
+    def test_owner_cross_conversation_invalid_draft_evidence_does_not_cover(self):
+        row, _, box = self.prepare()
+        for change in ({'createdDateTime': '2026-11-03T00:59:00Z'},
+                       {'createdDateTime': self.newer['receivedDateTime']},
+                       {'createdDateTime': None}, {'conversationId': 'unrelated-thread'},
+                       {'from': participant('other@example.invalid')},
+                       {'toRecipients': [participant('other@example.invalid')]},
+                       {'isDraft': False}, {'id': None}):
+            with self.subTest(change=change):
+                current = self.ledger.tasks.get(row['id'])
+                self.ledger.tasks.update(current['id'], current['revision'], 'owner-draft',
+                    {k: v for k, v in current['data'].items()
+                     if k not in {'hold_kind', 'hold_reason', 'last_error'}})
+                self.history[:] = [self.newer, {**self.covering_draft(), **change}]
+                self.assert_held(self.deliver(row, box), box)
+
+    def test_owner_cross_conversation_changed_pass_does_not_release_hold(self):
+        row, _, box = self.prepare()
+        held = self.deliver(row, box)
+        data = copy.deepcopy(held['data'])
+        data['result']['packet']['body'] += '\nSynthetic change after review.'
+        self.ledger.tasks.update(held['id'], held['revision'], 'held', data)
+        self.history.append(self.covering_draft())
+        self.assert_held(self.deliver(row, box), box)
+
+    def test_owner_cross_conversation_other_terminal_holds_do_not_retry(self):
+        row, _, box = self.prepare()
+        held = self.deliver(row, box)
+        self.history.append(self.covering_draft())
+        reads = box.recipient_history.call_count
+        for reason in ('A newer incoming message requires a new reply/review',
+                       'Reply-all recipients differ from the latest incoming message',
+                       'Current conversation has an active table-3 refusal: synthetic-boundary'):
+            current = self.ledger.tasks.get(held['id'])
+            self.ledger.tasks.update(current['id'], current['revision'], 'held',
+                                     {**current['data'], 'hold_reason': reason})
+            self.assertEqual(self.deliver(row, box)['state'], 'held')
+        self.assertEqual(box.recipient_history.call_count, reads)
+        box.save_draft.assert_not_called()
+
+    def test_owner_cross_conversation_existing_effects_and_pause_prevent_recovery(self):
+        row, _, box = self.prepare()
+        held = self.deliver(row, box)
+        self.history.append(self.covering_draft())
+        reads = box.recipient_history.call_count
+        for key in ('draft_receipt', 'draft_intent', 'draft_revision_intent',
+                    'stale_draft_conflict', 'sent_receipt'):
+            with self.subTest(key=key):
+                current = self.ledger.tasks.get(held['id'])
+                self.ledger.tasks.update(current['id'], current['revision'], 'held',
+                                         {**held['data'], key: {'synthetic': True}})
+                self.assertEqual(self.deliver(row, box)['state'], 'held')
+        current = self.ledger.tasks.get(held['id'])
+        self.ledger.tasks.update(current['id'], current['revision'], 'held', held['data'])
+        self.cfg['paused'] = True
+        self.assertEqual(self.deliver(row, box)['state'], 'held')
+        self.cfg['paused'] = False
+        self.cfg['kinds']['reply'] = False
+        self.assertEqual(self.deliver(row, box)['state'], 'held')
+        self.assertEqual(box.recipient_history.call_count, reads)
+        box.save_draft.assert_not_called()
+
+    def test_owner_cross_conversation_coverage_keeps_same_thread_and_reply_all_checks(self):
+        row, _, box = self.prepare()
+        self.history.append(self.covering_draft())
+        source = incoming('Synthetic updated request.')
+        for latest, reason in (({**source, 'internetMessageId': '<changed-in-thread>'},
+                                'A newer incoming message requires a new reply/review'),
+                               ({**source, 'ccRecipients': [participant('cc@example.invalid')]},
+                                'Reply-all recipients differ from the latest incoming message')):
+            with self.subTest(reason=reason):
+                current = self.ledger.tasks.get(row['id'])
+                self.ledger.tasks.update(current['id'], current['revision'], 'owner-draft',
+                                         {k: v for k, v in current['data'].items()
+                                          if k not in {'hold_kind', 'hold_reason', 'last_error'}})
+                box.graph.pages.return_value = [latest]
+                held = self.deliver(row, box)
+                self.assertEqual(held['state'], 'held')
+                self.assertEqual(held['data']['hold_reason'], reason)
+        box.save_draft.assert_not_called()
+        box.submit.assert_not_called()

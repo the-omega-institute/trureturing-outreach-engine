@@ -38,6 +38,31 @@ Read-only recovery and permanent refusal fixtures can be refreshed with
 --test blocked_saved_owner --test cleared_refusal --test saved_owner_inventory_rebind
 --test terminal_delivery_blockers`.
 
+Owner-draft cross-conversation cases cover unsaved/old/mismatched drafts,
+later saved Drafts metadata and ledger receipts, automatic-send exclusion,
+unchanged holds on unavailable evidence, exact-PASS recovery, and unchanged
+same-thread/refusal/reply-all gates. Refresh this family with
+`python3.12 scenarios/extract_pool_delivery.py --test owner_cross_conversation
+--test terminal_delivery_blockers --test test_owner_draft_round2`. Recovery runs
+after ordinary delivery and blocked observations, inspects at most four due
+held rows and backs off unchanged holds from 30 minutes, doubling up to 24 hours.
+Schedules are removed after a row leaves held. It reads preflight
+before releasing the durable hold; a later ordinary pass checks preflight again
+before saving. Round-two cases cover no reads before due (including ledger
+restore), the row cap and isolated read faults, continuation conflicts, manual
+draft exclusion, deleted receipt drafts and receipt-backed Mathesis checks.
+Native-only tests retain local subprocess/writer injection and the synthetic
+10,000-row serialization bound. Graph parity tests check the message-id readback,
+creation times and eight-receipt read limit in both adapters. The extractor
+preserves fixtures for other phases that share a source test.
+
+Round-three cases use the production triage-parent structure, including terminal
+continuations and recorded restage decisions. They cover live confirmation of
+header-only drafts, the shared eight-message read bound, retryable unsent
+Mathesis introductions (edit/delete/send transitions), growing held rechecks,
+schedule cleanup, explicit pause/disabled/quarantine inventory, and propagation
+of save failures out of recovery in both implementations.
+
 The committed cases contain synthetic data and language-independent observations.
 `schema.json` describes fixtures (version 1) and bounded recording frames (version
 2). `test-map.json` maps original test IDs to every extracted invocation; an empty

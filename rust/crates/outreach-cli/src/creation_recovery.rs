@@ -18,6 +18,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == "outreach.owner-drafts.v1" {
+        let response = outreach_core::delivery::owner_drafts::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.send-journal-io.v1" {
         let mut store = outreach_live::github::Gh {
             repository: request["repository"]

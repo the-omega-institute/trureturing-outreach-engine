@@ -4220,6 +4220,7 @@ def _main(argv=None):
     p=commands.add_parser('status');p.add_argument('--compact',action='store_true',
                                                 help='Aggregate status without loading task payloads')
     commands.add_parser('reviews');commands.add_parser('work');commands.add_parser('tick')
+    commands.add_parser('owner-draft-recovery', help='Read-only eligible held owner replies; no Graph reads or writes')
     p=commands.add_parser('review-digest',
                           description='Review inventory. A PASS on an awaiting reply or first contact may include a signed edited_body.')
     p.add_argument('--work',type=Path,required=True);p.add_argument('--format',choices=['text','json'],default='text')
@@ -4506,6 +4507,10 @@ def _main(argv=None):
                     ingest_errors,connector_errors=run_tick(ledger,config,folder,tick)
                 if args.action=='reviews':
                     result=ledger.tasks.reviews()
+                elif args.action=='owner-draft-recovery':
+                    from .owner_drafts import recovery_listing
+                    result={'read_only':True,'coverage_checked':False,
+                            **recovery_listing(ledger.tasks,config)}
                 elif args.action=='work':
                     from .automation import work
                     result={'paused':config['paused'],'mailbox_adapter':config.get('mailbox_adapter'),

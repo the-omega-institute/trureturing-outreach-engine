@@ -244,13 +244,25 @@ fn parity_with_kwargs(
     responses: Vec<Value>,
     run: impl FnOnce(&mut GraphMailbox<Fake, Credential, Time>) -> StageResult<Value>,
 ) {
+    parity_with_settings(op, args, kwargs, responses, box_with(vec![]).settings, run);
+}
+fn parity_with_settings(
+    op: &str,
+    args: Vec<Value>,
+    kwargs: Value,
+    responses: Vec<Value>,
+    settings: Value,
+    run: impl FnOnce(&mut GraphMailbox<Fake, Credential, Time>) -> StageResult<Value>,
+) {
     let expected = oracle(object([
         ("op", op.into()),
         ("args", args.into()),
         ("kwargs", kwargs),
         ("responses", responses.clone().into()),
+        ("settings", settings.clone()),
     ]));
     let mut b = box_with(responses);
+    b.settings = settings;
     let result = run(&mut b);
     let (transport, _, time) = b.into_graph().into_parts();
     let mut actual = object([
@@ -1388,6 +1400,138 @@ fn cross_conversation_guard_holds_task_through_core() {
 }
 
 #[test]
+fn cross_conversation_saved_owner_coverage_matches_python() {
+    for owner in [false, true] {
+        for evidence in [
+            "none",
+            "draft",
+            "manual",
+            "equal-time",
+            "wrong-conversation",
+            "receipt",
+            "receipt-deleted",
+            "receipt-sent",
+            "receipt-moved",
+            "observation-only",
+            "header-deleted",
+            "header-sent",
+            "header-moved",
+            "header-stripped",
+            "header-wrong-id",
+        ] {
+            let p = reply_packet();
+            let source = inbound(&p);
+            let mut newer = source.clone();
+            newer["id"] = "newer".into();
+            newer["conversationId"] = "another-thread".into();
+            newer["receivedDateTime"] = "2033-05-18T03:31:00Z".into();
+            let mut draft = message(&p);
+            draft["parentFolderId"] = "drafts-folder".into();
+            draft["conversationId"] = if evidence == "wrong-conversation" {
+                "unrelated-thread".into()
+            } else {
+                newer["conversationId"].clone()
+            };
+            if evidence == "equal-time" {
+                draft["createdDateTime"] = newer["receivedDateTime"].clone();
+            }
+            if evidence == "manual" {
+                draft["internetMessageHeaders"] = Value::Array(vec![]);
+            }
+            let drafts = if ["draft", "manual", "equal-time", "wrong-conversation"]
+                .contains(&evidence)
+                || evidence.starts_with("header-")
+            {
+                vec![draft.clone()]
+            } else {
+                vec![]
+            };
+            let receipt = evidence.starts_with("receipt") || evidence == "observation-only";
+            let mut request = object([("inputs", object([]))]);
+            if owner {
+                request["owner_draft"] = object([(
+                    "saved_replies",
+                    if receipt {
+                        vec![object([
+                            ("remote_id", draft["id"].clone()),
+                            ("conversationId", newer["conversationId"].clone()),
+                            ("sender", p["sender"].clone()),
+                            ("recipients", p["to"].clone()),
+                            ("saved_at", 2_000_000_000.into()),
+                        ])]
+                        .into()
+                    } else {
+                        Value::Array(vec![])
+                    },
+                )]);
+            }
+            let mut responses = vec![
+                response(object([("mail", p["sender"].clone())])),
+                page(vec![source]),
+                page(vec![newer]),
+                page(vec![]),
+                page(drafts),
+            ];
+            if owner
+                && (receipt
+                    || ["draft", "equal-time"].contains(&evidence)
+                    || evidence.starts_with("header-"))
+            {
+                match evidence {
+                    "receipt-deleted" | "header-deleted" => {
+                        responses.push(object([("status", 404.into())]))
+                    }
+                    _ => {
+                        if ["receipt-sent", "header-sent"].contains(&evidence) {
+                            draft["isDraft"] = false.into();
+                        }
+                        if ["receipt-moved", "header-moved"].contains(&evidence) {
+                            draft["parentFolderId"] = "deleted-folder".into();
+                        }
+                        if evidence == "header-stripped" {
+                            draft["internetMessageHeaders"] = Value::Array(vec![]);
+                        }
+                        if evidence == "header-wrong-id" {
+                            draft["id"] = "different-id".into();
+                        }
+                        if evidence == "observation-only" {
+                            draft["createdDateTime"] = Value::Null;
+                            request["owner_draft"]["saved_replies"][0]
+                                .as_object_mut()
+                                .unwrap()
+                                .shift_remove("saved_at");
+                            request["owner_draft"]["saved_replies"][0]["at"] = 2_000_000_000.into();
+                        }
+                        responses.push(response(draft));
+                        if !["receipt-sent", "header-sent", "header-wrong-id"].contains(&evidence) {
+                            responses.push(response(object([("id", "drafts-folder".into())])));
+                        }
+                    }
+                }
+            }
+            let mut settings = box_with(vec![]).settings;
+            settings["cross_conversation_guard"] = true.into();
+            parity_with_settings(
+                "preflight",
+                vec![p.clone(), request.clone()],
+                object([]),
+                responses,
+                settings,
+                |b| {
+                    let result = b.preflight(&p, &request, None);
+                    assert_eq!(
+                        result.is_ok(),
+                        owner && ["draft", "receipt"].contains(&evidence),
+                        "owner={owner}, evidence={evidence}"
+                    );
+                    result
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn cross_conversation_sent_failure_includes_recipient_exactly() {
     let p = reply_packet();
     let source = inbound(&p);
@@ -1780,6 +1924,140 @@ fn python_parity_new_recipient_suppresses_source_in_both_alternatives() {
                 crate::presentation::HTML_LETTER
             );
             Ok(result)
+        },
+    );
+}
+
+#[test]
+fn saved_owner_mathesis_and_receipt_read_bound_match_python() {
+    for (bound, introduction_only) in [(false, false), (true, false), (false, true)] {
+        let mut p = reply_packet();
+        if !bound {
+            p["body"] = format!("{}\nmathesis-omega-research", s(&p["body"])).into();
+        }
+        let mut newer = inbound(&p);
+        newer["id"] = "newer".into();
+        newer["conversationId"] = "another-thread".into();
+        newer["receivedDateTime"] = if introduction_only {
+            inbound(&p)["receivedDateTime"].clone()
+        } else {
+            "2033-05-18T03:31:00Z".into()
+        };
+        let count = if bound {
+            delivery::owner_drafts::RECEIPT_READ_LIMIT + 1
+        } else {
+            1
+        };
+        let receipts: Vec<_> = (0..count)
+            .map(|i| {
+                object([
+                    ("remote_id", format!("saved-{i}").into()),
+                    ("conversationId", newer["conversationId"].clone()),
+                    ("sender", p["sender"].clone()),
+                    ("recipients", p["to"].clone()),
+                ])
+            })
+            .collect();
+        let mut request = object([
+            ("inputs", object([])),
+            ("owner_draft", object([("saved_replies", receipts.into())])),
+        ]);
+        if introduction_only {
+            request["owner_draft"]["introduction_drafts"] =
+                request["owner_draft"]["saved_replies"].clone();
+            request["owner_draft"]["saved_replies"] = Value::Array(vec![]);
+        }
+        let mut responses = vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![inbound(&p)]),
+            page(vec![newer.clone()]),
+            page(vec![]),
+            page(vec![]),
+        ];
+        if introduction_only {
+            responses.extend([page(vec![newer.clone()]), page(vec![]), page(vec![])]);
+        }
+        for i in 0..count.min(delivery::owner_drafts::RECEIPT_READ_LIMIT) {
+            let mut draft = message(&p);
+            draft["id"] = format!("saved-{i}").into();
+            draft["conversationId"] = "another-thread".into();
+            draft["parentFolderId"] = "drafts-folder".into();
+            if bound {
+                draft["createdDateTime"] = "2033-05-18T03:30:00Z".into();
+            }
+            responses.push(response(draft));
+            if i == 0 {
+                responses.push(response(object([("id", "drafts-folder".into())])));
+            }
+        }
+        if !bound && !introduction_only {
+            responses.extend([page(vec![newer]), page(vec![]), page(vec![])]);
+        }
+        let mut settings = box_with(vec![]).settings;
+        settings["cross_conversation_guard"] = true.into();
+        parity_with_settings(
+            "preflight",
+            vec![p.clone(), request.clone()],
+            object([]),
+            responses,
+            settings,
+            |b| {
+                let result = b.preflight(&p, &request, None);
+                assert!(result.is_err());
+                assert!(
+                    format!("{:?}", result.as_ref().unwrap_err().summary).contains(if bound {
+                        "receipt read bound"
+                    } else {
+                        "Another saved owner draft contains the Mathesis paragraph"
+                    })
+                );
+                result
+            },
+        );
+    }
+}
+
+#[test]
+fn sent_mathesis_evidence_takes_priority_over_unsent_drafts() {
+    let mut p = reply_packet();
+    p["body"] = format!("{}\nmathesis-omega-research", s(&p["body"])).into();
+    let mut sent = message(&p);
+    sent["isDraft"] = false.into();
+    sent["internetMessageId"] = "<sent-introduction>".into();
+    let request = object([
+        (
+            "inputs",
+            object([("latest_sent_message_id", sent["internetMessageId"].clone())]),
+        ),
+        (
+            "owner_draft",
+            object([(
+                "saved_replies",
+                vec![object([
+                    ("remote_id", "unsent-introduction".into()),
+                    ("conversationId", "another-thread".into()),
+                    ("sender", p["sender"].clone()),
+                    ("recipients", p["to"].clone()),
+                ])]
+                .into(),
+            )]),
+        ),
+    ]);
+    parity(
+        "preflight",
+        vec![p.clone(), request.clone()],
+        vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![inbound(&p), sent]),
+        ],
+        |b| {
+            let result = b.preflight(&p, &request, None);
+            assert!(
+                format!("{:?}", result.as_ref().unwrap_err().summary).contains(
+                    "Mathesis was already introduced to this correspondent in <sent-introduction>"
+                )
+            );
+            result
         },
     );
 }

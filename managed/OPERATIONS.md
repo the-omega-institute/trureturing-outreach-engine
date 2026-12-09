@@ -173,6 +173,83 @@ stale-draft conflict observations retain their separate read-only recovery path:
 those observations are required before a reviewer can rebind the workflow. They
 never authorize mail; the current gates still precede any subsequent write.
 
+The cross-conversation newer-incoming blocker has one owner-draft exception.
+When saving an unsaved owner reply, a newer message in another conversation is
+covered by our saved reply draft in that conversation, created strictly after
+the message and addressed to that recipient. Drafts metadata qualifies only
+when the draft matches a ledger draft-receipt id or carries our
+`X-Outreach-Attempt` header. A draft written by hand does not qualify. Ledger
+receipt evidence must match the saved packet hash and conversation. For both
+receipt and header evidence, delivery reads that message id from Graph and confirms `isDraft: true` and the
+actual Drafts folder id. Deleted, sent or moved drafts do not cover anything.
+Creation time comes from Graph, or the receipt's own creation/sent time when
+Graph omits it. Receipt observation time (`at`) and intent time never establish
+coverage. An unsaved intent, a different conversation or an older/equal creation
+time does not count. Existing later Sent coverage still applies. Automatic sends retain
+the existing check; same-conversation freshness, refusal and reply-all checks
+still apply to every letter.
+
+On an enabled, unpaused delivery pass, an owner reply held with
+`hold_kind: delivery-terminal` solely for `A newer incoming message from … in
+another conversation requires a new reply/review` can re-enter delivery without
+another review when its PASS still binds the exact result and current workflow.
+This recovery requires no saved draft, draft intent, revision, stale-draft
+conflict, send receipt or automatic attempt. A held row is excluded if another
+non-terminal reply targets the same conversation, any later-created reply targets
+it in any state, or any task names it as its `automation_parent`. Production
+restaged replies name the triage task as their parent, and the recorded restage
+decision names the new continuation. The later reply excludes the older letter;
+a held continuation with no later reply remains eligible under the other
+recovery gates.
+Read-only preflight must succeed
+before releasing the hold; uncovered or uncertain evidence retains it unchanged.
+The full current delivery gates and fresh preflight still precede saving.
+This applies to historical held rows as well as newly held letters. Recovery
+runs after ordinary send/save work and blocked-row observations. At most four
+due rows are inspected per tick, with a durable recheck interval keyed
+by task id, revision and hold reason. New holds install a 30-minute delay immediately;
+unchanged holds double that interval on each check up to 24 hours. A changed
+binding starts again at 30 minutes. The schedule is removed when the row leaves `held`;
+unchanged rows that are not due cause no recovery Graph reads. A successful
+check releases the hold; a later ordinary delivery pass repeats all gates and
+saves the original reviewed letter to Drafts for the owner.
+Other terminal holds and automatic letters retain their existing recovery rules.
+
+Each due recovery row costs at most one ordinary read-only preflight: owner
+verification (cached), the current conversation, and per-recipient Inbox/Sent/
+Drafts history. These listings retain their existing pagination and fallback
+costs, so four rows is a preflight bound, not a bound of four HTTP requests.
+Receipt and header coverage add one message-id read per candidate, shared with the
+Mathesis check within that preflight, with a maximum of eight distinct message
+reads per preflight (32 across the four recovery rows), plus a cached Drafts
+folder-id lookup. Reaching that receipt bound leaves the hold in place.
+The Mathesis introduction check also reads receipt-backed saved owner drafts
+to the recipient, including first-contact drafts, so two saved drafts cannot
+both introduce Mathesis. An unsent draft containing the paragraph blocks saving
+with `Another saved owner draft contains the Mathesis paragraph …` and the ordinary
+owner-draft backoff; editing or deleting that paragraph permits a later retry.
+Sent introduction evidence keeps the existing terminal hold and takes priority
+over unsent draft evidence. First-contact receipts are carried as introduction
+evidence only; cross-conversation reply coverage still requires a reply. Receipt
+context is selected in SQLite and projected to identities, recipients, hashes
+and creation times before native serialization; unrelated ledger data is absent.
+
+Before deployment, list historical rows that pass the recovery policy with the
+read-only inspection command:
+
+```sh
+python3.12 -m managed.control owner-draft-recovery
+```
+
+The output reports `paused` and `reply_enabled`, and contains task ids, revisions,
+policy eligibility, quarantine flags, due flags and next-check times, including
+candidates while paused or disabled. `recoverable_now` requires enabled, unpaused,
+eligible, due, non-quarantined evidence; live mailbox coverage is still unchecked. It
+does not alter tasks, recheck schedules or the remote ledger, and performs no
+Graph reads or mailbox writes. `coverage_checked: false` explicitly identifies
+the remaining fresh mailbox gate. Show this candidate inventory to the user
+before deployment; listing a row does not release its hold or approve a send.
+
 Eligible owner drafts still save first. Within each delivery group, new first
 contacts precede replies and original-attempt readbacks; saved thread/history
 size orders otherwise comparable rows, followed by deferred-first rotation.

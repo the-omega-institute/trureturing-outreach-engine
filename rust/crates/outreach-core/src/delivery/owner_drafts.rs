@@ -1,0 +1,617 @@
+//! Saved engine replies cover separate exchanges only while preparing an owner
+//! draft. Receipt evidence always needs a fresh live Drafts observation.
+use super::*;
+use std::collections::BTreeMap;
+
+pub const RECOVERY_LIMIT: usize = 4;
+pub const RECHECK_SECONDS: f64 = 1800.;
+pub const MAX_RECHECK_SECONDS: f64 = 86400.;
+pub const RECEIPT_READ_LIMIT: usize = 8;
+
+pub fn newer_elsewhere(reason: &str) -> bool {
+    reason.starts_with("A newer incoming message from ")
+        && reason.ends_with(" in another conversation requires a new reply/review")
+}
+pub fn held_candidate(row: &Value) -> bool {
+    row["kind"] == "reply"
+        && row["state"] == "held"
+        && row["data"]["hold_kind"] == "delivery-terminal"
+        && newer_elsewhere(s(&row["data"]["hold_reason"]))
+}
+pub fn recovery_binding(row: &Value) -> Value {
+    object([
+        ("revision", row["revision"].clone()),
+        ("hold_reason", row["data"]["hold_reason"].clone()),
+    ])
+}
+pub fn deferred(row: &Value, saved: &Value, now: f64) -> outreach_canon::Result<Value> {
+    let binding = digest(&recovery_binding(row))?;
+    let interval = if saved["binding"] == binding {
+        ((num(&saved["next_at"]) - num(&saved["checked_at"])) * 2.)
+            .clamp(RECHECK_SECONDS, MAX_RECHECK_SECONDS)
+    } else {
+        RECHECK_SECONDS
+    };
+    Ok(object([
+        ("binding", string(binding)),
+        ("checked_at", outreach_canon::float(now)?),
+        ("next_at", outreach_canon::float(now + interval)?),
+    ]))
+}
+/// Small relationship evidence includes children of every kind and state.
+pub fn peer(row: &Value) -> Value {
+    let inputs = results::effective_inputs(row);
+    object([
+        ("id", row["id"].clone()),
+        ("kind", row["kind"].clone()),
+        ("state", row["state"].clone()),
+        (
+            "thread_id",
+            fallback(&[&inputs["thread_id"], &packet(row)["thread_id"]]).clone(),
+        ),
+        (
+            "automation_parent",
+            inputs["automation_parent"]["task_id"].clone(),
+        ),
+    ])
+}
+pub fn conflict(row: &Value, peers: &[Value]) -> bool {
+    let target = peer(row);
+    let parents: BTreeMap<_, _> = peers
+        .iter()
+        .map(|p| (s(&p["id"]), s(&p["automation_parent"])))
+        .collect();
+    let continued: BTreeSet<_> = parents
+        .values()
+        .copied()
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut ancestors = BTreeSet::new();
+    let mut parent = s(&target["automation_parent"]);
+    // A continuation carries its ancestors' work. Bound malformed cycles too.
+    while !parent.is_empty() && ancestors.insert(parent) {
+        parent = parents.get(parent).copied().unwrap_or("");
+    }
+    // Both adapters supply physical insertion order, independent of inherited
+    // dispatch priority. Completed restages still supersede the older letter.
+    let arrival = peers.iter().position(|p| p["id"] == row["id"]);
+    peers.iter().enumerate().any(|(index, p)| {
+        let inactive = [
+            "held",
+            "failed",
+            "verified",
+            "no-reply",
+            "answered-by-mail",
+            "question-closed",
+            "owner-discarded",
+            "superseded",
+            "round-complete",
+            "submission-ready",
+        ]
+        .contains(&s(&p["state"]))
+            // Revising parents persist after their children finish;
+            // evaluate the children themselves as active replies.
+            || (p["state"] == "revising" && continued.contains(s(&p["id"])));
+        !ancestors.contains(s(&p["id"]))
+            && (p["automation_parent"] == row["id"]
+                || (p["id"] != row["id"]
+                    && p["kind"] == "reply"
+                    && (arrival.is_some_and(|at| index > at) || !inactive)
+                    && !s(&target["thread_id"]).is_empty()
+                    && p["thread_id"] == target["thread_id"]))
+    })
+}
+/// Select only untouched owner letters with the original exact PASS.
+pub fn recover(
+    row: &Value,
+    attempts: &[Value],
+    workflow: &Value,
+) -> outreach_canon::Result<Option<Value>> {
+    let d = &row["data"];
+    if !held_candidate(row)
+        || route(row) != "owner-draft"
+        || [
+            "draft_receipt",
+            "draft_intent",
+            "draft_intent_expired",
+            "draft_revision_intent",
+            "draft_revision_requests",
+            "stale_draft_conflict",
+            "sent_receipt",
+            "send_journal_quarantine",
+            "send_journal_retired",
+        ]
+        .iter()
+        .any(|key| truth(&d[*key]))
+        || attempts.iter().any(|a| a["item"] == row["id"])
+        || d["review"]["verdict"] != "PASS"
+        || !crate::reviews::matches_workflow(row, workflow)
+        || !crate::transitions::review_current(row, workflow)?
+    {
+        return Ok(None);
+    }
+    let mut data = d.clone();
+    for key in ["hold_kind", "hold_reason", "last_error", "delivery_blocker"] {
+        remove(&mut data, key);
+    }
+    Ok(Some(data))
+}
+/// Match the SQL/Python adapter projection; no bodies or other task inputs cross
+/// the native context boundary. Packet hashes are computed before projection.
+pub fn project(row: &Value) -> outreach_canon::Result<Option<Value>> {
+    project_kind(row, "reply")
+}
+pub fn project_introduction(row: &Value) -> outreach_canon::Result<Option<Value>> {
+    project_kind(row, "firstcontact")
+}
+fn project_kind(row: &Value, kind: &str) -> outreach_canon::Result<Option<Value>> {
+    let d = &row["data"];
+    let receipt = &d["draft_receipt"];
+    if row["kind"] != kind
+        || row["state"] != "owner-draft"
+        || truth(&d["sent_receipt"])
+        || truth(&d["stale_draft_conflict"])
+        || s(&receipt["remote_id"]).is_empty()
+        || s(&receipt["conversationId"]).is_empty()
+    {
+        return Ok(None);
+    }
+    let p = packet(row);
+    if !p.is_object() {
+        return Ok(None);
+    }
+    let fields = [
+        "remote_id",
+        "conversationId",
+        "content_hash",
+        "saved_at",
+        "createdDateTime",
+        "sentDateTime",
+    ];
+    let receipt = Value::Object(
+        fields
+            .into_iter()
+            .filter_map(|key| receipt.get(key).map(|v| (key.to_owned(), v.clone())))
+            .collect(),
+    );
+    Ok(Some(object([
+        ("receipt", receipt),
+        ("packet_hash", string(digest(&p)?)),
+        ("sender", p["sender"].clone()),
+        (
+            "recipients",
+            addresses(&p)
+                .into_iter()
+                .map(string)
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+    ])))
+}
+pub fn context(rows: &[Value]) -> outreach_canon::Result<Value> {
+    let mut saved = vec![];
+    for row in rows {
+        let receipt = &row["receipt"];
+        if s(&receipt["remote_id"]).is_empty()
+            || s(&receipt["conversationId"]).is_empty()
+            || s(&row["sender"]).is_empty()
+            || !row["packet_hash"].is_string()
+            || receipt["content_hash"] != row["packet_hash"]
+        {
+            continue;
+        }
+        let mut entry = object([
+            ("remote_id", receipt["remote_id"].clone()),
+            ("conversationId", receipt["conversationId"].clone()),
+            ("sender", row["sender"].clone()),
+            ("recipients", row["recipients"].clone()),
+        ]);
+        // Observation time and intent time never prove draft creation.
+        let created = fallback(&[
+            &receipt["saved_at"],
+            &receipt["createdDateTime"],
+            &receipt["sentDateTime"],
+        ]);
+        if let Some(at) = created
+            .as_f64()
+            .or_else(|| gates::stamp(created))
+            .filter(|t| t.is_finite())
+        {
+            entry["saved_at"] = outreach_canon::float(at)?;
+        }
+        saved.push(entry);
+    }
+    Ok(object([("saved_replies", saved.into())]))
+}
+fn address(value: &Value) -> String {
+    casefold(s(&value["emailAddress"]["address"]).trim())
+}
+pub fn receipts(
+    context: &Value,
+    account: &str,
+    recipient: &str,
+    conversation: &Value,
+) -> Vec<Value> {
+    array(&context["saved_replies"])
+        .iter()
+        .filter(|r| {
+            !s(&r["remote_id"]).is_empty()
+                && casefold(s(&r["sender"])) == casefold(account)
+                && array(&r["recipients"])
+                    .iter()
+                    .any(|a| casefold(s(a)) == casefold(recipient))
+                && (conversation.is_null() || r["conversationId"] == *conversation)
+        })
+        .cloned()
+        .collect()
+}
+/// Search metadata only identifies candidates. Adapters must replace every
+/// candidate with a bounded live point read before asking `covered`.
+pub fn coverage_receipts(
+    context: &Value,
+    rows: &[Value],
+    incoming: &Value,
+    account: &str,
+    recipient: &str,
+) -> Vec<Value> {
+    let mut candidates = receipts(context, account, recipient, &incoming["conversationId"]);
+    let mut ids: BTreeSet<String> = candidates
+        .iter()
+        .map(|r| s(&r["remote_id"]).into())
+        .collect();
+    for draft in rows {
+        if draft["folder"] == "drafts"
+            && draft["isDraft"] == true
+            && draft["conversationId"] == incoming["conversationId"]
+            && !s(&draft["id"]).is_empty()
+            && array(&draft["internetMessageHeaders"]).iter().any(|h| {
+                casefold(s(&h["name"])) == "x-outreach-attempt" && !s(&h["value"]).is_empty()
+            })
+            && ids.insert(s(&draft["id"]).into())
+        {
+            candidates.push(object([
+                ("remote_id", draft["id"].clone()),
+                ("conversationId", incoming["conversationId"].clone()),
+                ("sender", string(account)),
+                ("recipients", vec![string(recipient)].into()),
+            ]));
+        }
+    }
+    candidates
+}
+/// Only engine-owned drafts in fresh Drafts evidence can cover an incoming row.
+/// Ledger receipts alone are never coverage; adapters confirm them by message id.
+pub fn covered(
+    context: &Value,
+    rows: &[Value],
+    incoming: &Value,
+    account: &str,
+    recipient: &str,
+) -> bool {
+    if !context.is_object() || s(&incoming["conversationId"]).is_empty() {
+        return false;
+    }
+    let Some(at) = gates::instant_micros(&incoming["receivedDateTime"]) else {
+        return false;
+    };
+    let account = casefold(account);
+    let recipient = casefold(recipient);
+    rows.iter().any(|draft| {
+        let receipt = array(&context["saved_replies"])
+            .iter()
+            .find(|r| r["remote_id"] == draft["id"]);
+        let ours = receipt.is_some()
+            || array(&draft["internetMessageHeaders"]).iter().any(|h| {
+                casefold(s(&h["name"])) == "x-outreach-attempt" && !s(&h["value"]).is_empty()
+            });
+        let created = if draft["createdDateTime"].is_null() || draft["createdDateTime"] == "" {
+            receipt
+                .and_then(|r| r["saved_at"].as_f64())
+                .map(|t| t * 1_000_000.)
+        } else {
+            gates::instant_micros(&draft["createdDateTime"]).map(|t| t as f64)
+        };
+        ours && draft["folder"] == "drafts"
+            && draft["isDraft"] == true
+            && !s(&draft["id"]).is_empty()
+            && draft["conversationId"] == incoming["conversationId"]
+            && address(&draft["from"]) == account
+            && array(&draft["toRecipients"])
+                .iter()
+                .chain(array(&draft["ccRecipients"]))
+                .any(|a| address(a) == recipient)
+            && created.is_some_and(|created| created > at as f64)
+    })
+}
+pub fn request(q: &Value) -> outreach_canon::Result<Value> {
+    match s(&q["operation"]) {
+        "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
+        "context" => context(array(&q["rows"])),
+        "coverage-receipts" => Ok(coverage_receipts(
+            &q["context"],
+            array(&q["rows"]),
+            &q["incoming"],
+            s(&q["account"]),
+            s(&q["recipient"]),
+        )
+        .into()),
+        "receipts" => Ok(receipts(
+            &q["context"],
+            s(&q["account"]),
+            s(&q["recipient"]),
+            &q["conversation"],
+        )
+        .into()),
+        "covered" => Ok(covered(
+            &q["context"],
+            array(&q["rows"]),
+            &q["incoming"],
+            s(&q["account"]),
+            s(&q["recipient"]),
+        )
+        .into()),
+        "recover" => {
+            let mut edits = vec![];
+            let mut faults = vec![];
+            let mut peers = array(&q["peers"]).to_vec();
+            if !truth(&q["config"]["paused"]) && truth(&q["config"]["kinds"]["reply"]) {
+                for row in array(&q["rows"]) {
+                    if conflict(row, &peers) {
+                        continue;
+                    }
+                    match recover(row, array(&q["attempts"]), &q["workflows"][s(&row["kind"])]) {
+                        Ok(Some(data)) => {
+                            let mut reserved = peer(row);
+                            reserved["state"] = string("owner-draft");
+                            if let Some(p) = peers.iter_mut().find(|p| p["id"] == row["id"]) {
+                                *p = reserved;
+                            } else {
+                                peers.push(reserved);
+                            }
+                            edits.push(object([
+                                ("id", row["id"].clone()),
+                                ("revision", row["revision"].clone()),
+                                ("state", string("owner-draft")),
+                                ("data", data),
+                            ]));
+                        }
+                        Ok(None) => (),
+                        Err(_) => faults.push(object([
+                            ("id", row["id"].clone()),
+                            ("type", string("ValueError")),
+                        ])),
+                    }
+                }
+            }
+            Ok(object([("edits", edits.into()), ("faults", faults.into())]))
+        }
+        _ => Err(outreach_canon::Error::new("Unknown owner-draft operation")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Value, Value, Value) {
+        let p = object([
+            ("sender", string("sender@example.invalid")),
+            ("to", vec![string("author@example.invalid")].into()),
+        ]);
+        let row = object([
+            ("kind", string("reply")),
+            ("state", string("owner-draft")),
+            (
+                "data",
+                object([
+                    ("result", object([("packet", p.clone())])),
+                    (
+                        "draft_receipt",
+                        object([
+                            ("remote_id", string("ours")),
+                            ("conversationId", string("other")),
+                            ("content_hash", string(digest(&p).unwrap())),
+                            ("at", string("2026-11-03T02:00:00Z")),
+                        ]),
+                    ),
+                    (
+                        "draft_intent",
+                        object([("at", string("2026-11-03T02:00:00Z"))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let incoming = object([
+            ("conversationId", string("other")),
+            ("receivedDateTime", string("2026-11-03T01:00:00Z")),
+        ]);
+        let address = |a| object([("emailAddress", object([("address", string(a))]))]);
+        let draft = object([
+            ("id", string("ours")),
+            ("conversationId", string("other")),
+            ("isDraft", true.into()),
+            ("folder", string("drafts")),
+            ("from", address("sender@example.invalid")),
+            (
+                "toRecipients",
+                vec![address("author@example.invalid")].into(),
+            ),
+        ]);
+        (row, incoming, draft)
+    }
+    fn ctx(row: &Value) -> Value {
+        context(&[project(row).unwrap().unwrap()]).unwrap()
+    }
+    fn covers(context: &Value, draft: Value, incoming: &Value) -> bool {
+        covered(
+            context,
+            &[draft],
+            incoming,
+            "sender@example.invalid",
+            "author@example.invalid",
+        )
+    }
+    #[test]
+    fn observation_and_intent_never_prove_creation() {
+        let (mut row, incoming, mut draft) = fixture();
+        assert!(!covers(&ctx(&row), draft.clone(), &incoming));
+        for created in ["2026-11-03T00:59:00Z", "2026-11-03T01:00:00Z"] {
+            row["data"]["draft_receipt"]["saved_at"] = string(created);
+            assert!(!covers(&ctx(&row), draft.clone(), &incoming));
+        }
+        row["data"]["draft_receipt"]["saved_at"] = string("2026-11-03T02:00:00Z");
+        assert!(covers(&ctx(&row), draft.clone(), &incoming));
+        draft["createdDateTime"] = string("2026-11-03T00:59:00Z");
+        assert!(!covers(&ctx(&row), draft, &incoming));
+    }
+    #[test]
+    fn receipt_needs_live_draft_and_manual_metadata_does_not_cover() {
+        let (row, incoming, mut draft) = fixture();
+        draft["createdDateTime"] = string("2026-11-03T02:00:00Z");
+        let context = ctx(&row);
+        assert!(!covered(
+            &context,
+            &[],
+            &incoming,
+            "sender@example.invalid",
+            "author@example.invalid"
+        ));
+        assert!(covers(&context, draft.clone(), &incoming));
+        let empty = object([("saved_replies", Value::Array(vec![]))]);
+        assert!(!covers(&empty, draft.clone(), &incoming));
+        draft["internetMessageHeaders"] = vec![object([
+            ("name", string("x-OUTREACH-attempt")),
+            ("value", string("synthetic")),
+        ])]
+        .into();
+        assert!(covers(&empty, draft.clone(), &incoming));
+        draft["folder"] = string("deleteditems");
+        assert!(!covers(&context, draft, &incoming));
+    }
+    #[test]
+    fn context_checks_packet_hash_and_projects_only_receipt_identity() {
+        let (mut row, _, _) = fixture();
+        row["kind"] = string("firstcontact");
+        assert!(project(&row).unwrap().is_none());
+        assert!(project_introduction(&row).unwrap().is_some());
+        row["kind"] = string("reply");
+        let projected = project(&row).unwrap().unwrap();
+        assert_eq!(
+            array(&context(&[projected]).unwrap()["saved_replies"]).len(),
+            1
+        );
+        row["data"]["draft_receipt"]["content_hash"] = string("wrong");
+        assert!(array(&ctx(&row)["saved_replies"]).is_empty());
+    }
+    #[test]
+    fn continuation_conflicts_even_when_child_is_terminal_or_not_a_reply() {
+        let (mut row, _, _) = fixture();
+        row["id"] = string("held-parent");
+        row["data"]["result"]["packet"]["thread_id"] = string("thread");
+        let mut other = object([
+            ("id", string("continuation")),
+            ("kind", string("reply")),
+            ("state", string("queued")),
+            ("thread_id", string("thread")),
+        ]);
+        assert!(conflict(&row, &[other.clone()]));
+        other["state"] = string("verified");
+        assert!(!conflict(&row, &[other.clone(), peer(&row)]));
+        other["automation_parent"] = string("triage-task");
+        for state in [
+            "no-reply",
+            "owner-discarded",
+            "question-closed",
+            "held",
+            "verified",
+        ] {
+            other["state"] = string(state);
+            assert!(conflict(&row, &[peer(&row), other.clone()]));
+        }
+        other["kind"] = string("research");
+        other["automation_parent"] = row["id"].clone();
+        assert!(conflict(&row, &[other]));
+    }
+    #[test]
+    fn own_ancestors_are_not_conflicts_even_when_active_or_later() {
+        let (mut row, _, _) = fixture();
+        row["id"] = string("held-continuation");
+        row["data"]["result"]["packet"]["thread_id"] = string("thread");
+        for purpose in ["revision", "guard-continuation"] {
+            row["request"] = object([(
+                "inputs",
+                object([(
+                    "automation_parent",
+                    object([("task_id", string("parent")), ("purpose", string(purpose))]),
+                )]),
+            )]);
+            let parent = object([
+                ("id", string("parent")),
+                ("kind", string("reply")),
+                ("state", string("revising")),
+                ("thread_id", string("thread")),
+                ("automation_parent", string("ancestor")),
+            ]);
+            let mut ancestor = object([
+                ("id", string("ancestor")),
+                ("kind", string("reply")),
+                ("state", string("awaiting-review")),
+                ("thread_id", string("thread")),
+                ("automation_parent", string("missing-ancestor")),
+            ]);
+            assert!(!conflict(
+                &row,
+                &[parent.clone(), peer(&row), ancestor.clone()]
+            ));
+            // Malformed cycles must also terminate the ancestry walk.
+            ancestor["automation_parent"] = string("parent");
+            assert!(!conflict(&row, &[parent, peer(&row), ancestor]));
+        }
+    }
+    #[test]
+    fn revising_peers_defer_to_children_but_keep_later_reply_exclusion() {
+        let (mut row, _, _) = fixture();
+        row["id"] = string("held");
+        row["data"]["result"]["packet"]["thread_id"] = string("thread");
+        let parent = object([
+            ("id", string("other-parent")),
+            ("kind", string("reply")),
+            ("state", string("revising")),
+            ("thread_id", string("thread")),
+        ]);
+        assert!(conflict(&row, &[parent.clone(), peer(&row)]));
+        let mut child = object([
+            ("id", string("other-continuation")),
+            ("kind", string("reply")),
+            ("state", string("verified")),
+            ("thread_id", string("thread")),
+            ("automation_parent", string("other-parent")),
+        ]);
+        assert!(!conflict(
+            &row,
+            &[parent.clone(), child.clone(), peer(&row)]
+        ));
+        child["state"] = string("awaiting-review");
+        assert!(conflict(&row, &[parent.clone(), child.clone(), peer(&row)]));
+        child["state"] = string("verified");
+        assert!(conflict(&row, &[parent.clone(), peer(&row), child.clone()]));
+        assert!(conflict(&row, &[child, peer(&row), parent]));
+    }
+    #[test]
+    fn held_backoff_doubles_caps_and_resets_for_changed_binding() {
+        let row = object([
+            ("revision", 4.into()),
+            ("data", object([("hold_reason", string("synthetic hold"))])),
+        ]);
+        let mut saved = Value::Null;
+        let mut now = 1000.;
+        for interval in [1800., 3600., 7200., 14400., 28800., 57600., 86400., 86400.] {
+            saved = deferred(&row, &saved, now).unwrap();
+            assert_eq!(num(&saved["next_at"]) - num(&saved["checked_at"]), interval);
+            now = num(&saved["next_at"]);
+        }
+        let mut changed = row;
+        changed["revision"] = 5.into();
+        let reset = deferred(&changed, &saved, now).unwrap();
+        assert_eq!(num(&reset["next_at"]) - now, RECHECK_SECONDS);
+    }
+}

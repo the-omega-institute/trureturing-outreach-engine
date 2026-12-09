@@ -201,6 +201,9 @@ def execute(case, *, capture=False):
                 if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.send-journal.v1'
                         and request.get('operation') in {'pending', 'submission-budget'}):
                     return native_run(args, *a, **kw)
+                if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.owner-drafts.v1'
+                        and request.get('operation') in {'context', 'covered', 'recover', 'defer'}):
+                    return native_run(args, *a, **kw)
             raise AssertionError('process forbidden')
         stack.enter_context(patch('subprocess.run', side_effect=allowed_process))
         stack.enter_context(patch('subprocess.check_output', side_effect=AssertionError('process forbidden')))

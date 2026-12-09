@@ -20,7 +20,7 @@ from .mail_domains import home_domains, home_recipient_override
 from .tasks import (ACTIVE, matches_workflow, owner_draft_rebindable, parked,
                     review_current, submission_ready_unreviewed, validate_request)
 from .thread_staging import answer_continuation, effective_inputs, inbound_tasks
-from . import note_closure, note_revisions
+from . import automation_order, note_closure, note_revisions
 
 MAIL = {'firstcontact', 'reply'}
 HOME_RECIPIENT_MIGRATION_LIMIT = 32
@@ -426,166 +426,167 @@ def reconcile(ledger, config, root, revision=None):
         budget = note_revisions.stage(ledger, revisions, revision, budget)
     close_user_questions(ledger, config, root)
     note_revisions.hold_stale(ledger, revisions)
-    for row in units(ledger,'automation',tasks.all()):
-        if not budget:
-            break
-        if (row['kind'] == 'submission' and row['data'].get('result', {}).get('outcome') == 'completed'
-                and ((row['state'] == 'awaiting-review' and not row['data'].get('submission_review_requested'))
-                     or (row['state'] in REVIEWED and row['data'].get('review', {}).get('verdict') == 'PASS'
-                         and next_submission_round(effective_inputs(row)) is not None))):
-            # Accepted results already passed validation and artifact readback.
-            # Codex + Oracle continue preparation; Claude reviews only on request.
-            result = row['data']['result']
-            parent_inputs = effective_inputs(row)
-            next_round = next_submission_round(parent_inputs)
-            if next_round is None:
-                tasks.update(row['id'], row['revision'], 'submission-ready',
-                             {**row['data'], 'awaiting_operator_review':True})
+    with automation_order.ordered(ledger, tasks.all(), submission_rounds(), limit) as candidates:
+        for row in candidates:
+            if not budget:
+                break
+            if (row['kind'] == 'submission' and row['data'].get('result', {}).get('outcome') == 'completed'
+                    and ((row['state'] == 'awaiting-review' and not row['data'].get('submission_review_requested'))
+                         or (row['state'] in REVIEWED and row['data'].get('review', {}).get('verdict') == 'PASS'
+                             and next_submission_round(effective_inputs(row)) is not None))):
+                # Accepted results already passed validation and artifact readback.
+                # Codex + Oracle continue preparation; Claude reviews only on request.
+                result = row['data']['result']
+                parent_inputs = effective_inputs(row)
+                next_round = next_submission_round(parent_inputs)
+                if next_round is None:
+                    tasks.update(row['id'], row['revision'], 'submission-ready',
+                                 {**row['data'], 'awaiting_operator_review':True})
+                    ledger.save()
+                    continue
+                link = {'task_id':row['id'], 'result_hash':digest(result), 'purpose':'submission-round'}
+                inputs = {key:copy.deepcopy(parent_inputs[key]) for key in
+                          ('automation_contract', 'paper', 'submission_source', 'owner_ids') if key in parent_inputs}
+                paper = inputs.get('paper') or {}
+                if 'submission_source' in inputs and {'id', 'authors', 'workspace'} <= set(paper):
+                    inputs['submission_source'] = {'paper_id':inputs['submission_source']['paper_id'],
+                                                   'identity':paper_identity(paper)}
+                inputs.update(automation_parent=link, submission_round=next_round,
+                              previous_result=result, review_feedback=None, auto_advanced=True,
+                              selected_inputs=[a for a in result['artifacts'] if a['role'] in
+                                               {'manuscript-pdf', 'manuscript-tex', 'source-archive', 'evidence'}],
+                              revision_number=0, review_revisions=0,
+                              instructions='Execute the '+next_round+' round with the exact previous manuscript and evidence. '
+                              'Use Codex + Oracle to choose and check the direction without waiting for operator review. '
+                              'Stop at its deliverable and propose the compact board update. Never submit to a journal.')
+                new = request('submission', link, row['owner'], inputs, revision)
+                with tasks.tx():
+                    # Older reviewed successors and workflow re-pins retain this ID;
+                    # keep their immutable inputs and never derive a second child.
+                    if not tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (new['id'],)).fetchone():
+                        tasks._add(new); budget -= 1
+                    if row['state'] != 'round-complete' or not row['data'].get('auto_advanced'):
+                        tasks._update(row['id'], row['revision'], 'round-complete', {**row['data'], 'auto_advanced':True})
                 ledger.save()
                 continue
-            link = {'task_id':row['id'], 'result_hash':digest(result), 'purpose':'submission-round'}
-            inputs = {key:copy.deepcopy(parent_inputs[key]) for key in
-                      ('automation_contract', 'paper', 'submission_source', 'owner_ids') if key in parent_inputs}
-            paper = inputs.get('paper') or {}
-            if 'submission_source' in inputs and {'id', 'authors', 'workspace'} <= set(paper):
-                inputs['submission_source'] = {'paper_id':inputs['submission_source']['paper_id'],
-                                               'identity':paper_identity(paper)}
-            inputs.update(automation_parent=link, submission_round=next_round,
-                          previous_result=result, review_feedback=None, auto_advanced=True,
-                          selected_inputs=[a for a in result['artifacts'] if a['role'] in
-                                           {'manuscript-pdf', 'manuscript-tex', 'source-archive', 'evidence'}],
-                          revision_number=0, review_revisions=0,
-                          instructions='Execute the '+next_round+' round with the exact previous manuscript and evidence. '
-                          'Use Codex + Oracle to choose and check the direction without waiting for operator review. '
-                          'Stop at its deliverable and propose the compact board update. Never submit to a journal.')
-            new = request('submission', link, row['owner'], inputs, revision)
-            with tasks.tx():
-                # Older reviewed successors and workflow re-pins retain this ID;
-                # keep their immutable inputs and never derive a second child.
-                if not tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (new['id'],)).fetchone():
-                    tasks._add(new); budget -= 1
-                if row['state'] != 'round-complete' or not row['data'].get('auto_advanced'):
-                    tasks._update(row['id'], row['revision'], 'round-complete', {**row['data'], 'auto_advanced':True})
-            ledger.save()
-            continue
-        if reason := note_closure.retry_reason(row):
-            inputs = copy.deepcopy(effective_inputs(row))
-            count = inputs.get('note_value_uplifts', 0)
-            if reason == 'trivial' and (count >= uplift_limit or note_revisions.Revisions.is_merge(row)):
-                tasks.update(row['id'], row['revision'], 'held', {
-                    **row['data'], 'hold_kind': 'archive-only', 'reason': note_closure.ARCHIVE_REASON})
+            if reason := note_closure.retry_reason(row):
+                inputs = copy.deepcopy(effective_inputs(row))
+                count = inputs.get('note_value_uplifts', 0)
+                if reason == 'trivial' and (count >= uplift_limit or note_revisions.Revisions.is_merge(row)):
+                    tasks.update(row['id'], row['revision'], 'held', {
+                        **row['data'], 'hold_kind': 'archive-only', 'reason': note_closure.ARCHIVE_REASON})
+                    ledger.save()
+                    continue
+                if not config.get('kinds', {}).get('shortnote', True):
+                    continue
+                purpose, instructions = {
+                    'draft': ('shortnote-uplift', 'Execute the initial uplift with the exact draft and its saved artifacts.'),
+                    'missing-closure': ('shortnote-closure', 'Complete closure for the exact previous note. Reuse its prior-work evidence.'),
+                    'trivial': ('shortnote-value-uplift', 'Make the contribution non-trivial. Prove a stronger statement, '
+                                'general case, sharp bound or structural explanation. If that is impossible, explain '
+                                'the obstruction in the value assessment and return the complete preserved note as trivial.'),
+                }[reason]
+                if note_revisions.Revisions.is_merge(row):
+                    instructions += ' ' + note_revisions.INSTRUCTIONS
+                link = {'task_id': row['id'], 'result_hash': digest(row['data']['result']),
+                        'purpose': purpose}
+                existing = next((candidate for candidate in tasks.all()
+                                 if candidate['request']['inputs'].get('automation_parent') == link), None)
+                inputs.update(note_round='uplift', automation_parent=link,
+                              previous_result=row['data']['result'],
+                              note_value_uplifts=count + int(reason == 'trivial'),
+                              revision_number=0, review_revisions=0, instructions=instructions)
+                new = request('shortnote', {'parent': link, 'note_round': 'uplift'}, row['owner'], inputs, revision)
+                validate_request(new)
+                with tasks.tx():
+                    if existing is None:
+                        tasks._add(new)
+                        budget -= 1
+                    target = existing['id'] if existing else new['id']
+                    tasks._update(row['id'], row['revision'], 'round-complete',
+                                  {**row['data'], 'continuation_id': target})
+                    tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
+                                     (target, row['id']))
                 ledger.save()
                 continue
-            if not config.get('kinds', {}).get('shortnote', True):
-                continue
-            purpose, instructions = {
-                'draft': ('shortnote-uplift', 'Execute the initial uplift with the exact draft and its saved artifacts.'),
-                'missing-closure': ('shortnote-closure', 'Complete closure for the exact previous note. Reuse its prior-work evidence.'),
-                'trivial': ('shortnote-value-uplift', 'Make the contribution non-trivial. Prove a stronger statement, '
-                            'general case, sharp bound or structural explanation. If that is impossible, explain '
-                            'the obstruction in the value assessment and return the complete preserved note as trivial.'),
-            }[reason]
-            if note_revisions.Revisions.is_merge(row):
-                instructions += ' ' + note_revisions.INSTRUCTIONS
-            link = {'task_id': row['id'], 'result_hash': digest(row['data']['result']),
-                    'purpose': purpose}
-            existing = next((candidate for candidate in tasks.all()
-                             if candidate['request']['inputs'].get('automation_parent') == link), None)
-            inputs.update(note_round='uplift', automation_parent=link,
-                          previous_result=row['data']['result'],
-                          note_value_uplifts=count + int(reason == 'trivial'),
-                          revision_number=0, review_revisions=0, instructions=instructions)
-            new = request('shortnote', {'parent': link, 'note_round': 'uplift'}, row['owner'], inputs, revision)
-            validate_request(new)
-            with tasks.tx():
-                if existing is None:
-                    tasks._add(new)
-                    budget -= 1
-                target = existing['id'] if existing else new['id']
-                tasks._update(row['id'], row['revision'], 'round-complete',
-                              {**row['data'], 'continuation_id': target})
-                tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
-                                 (target, row['id']))
-            ledger.save()
-            continue
-        data = row['data']
-        if guard_continuable(row):
-            inputs = copy.deepcopy(effective_inputs(row))
-            checkpoint_artifacts = data['result']['artifacts']
-            if checkpoint_artifacts:
-                resume = ('Restore inputs.checkpoint_artifacts into this worktree. Use the selected '
-                          'api-github-pat connection and the GitHub Releases API to download each asset '
-                          'by release_tag and name. Verify its exact bytes and SHA-256 before using it. '
-                          'Reuse the verified files and finish the remaining work described in previous_result. '
-                          'Rebuild any missing or unverifiable files from the primary source.')
-            else:
-                resume = ('The parent has no preserved checkpoint artifacts. Redo the missing work '
-                          'from the primary source in this worktree. Use previous_result as context. '
-                          'Missing files from the parent are not a reason to return hold.')
-            inputs.update(revision_number=inputs.get('revision_number', 0) + 1,
-                          guard_continuations=inputs.get('guard_continuations', 0) + 1,
-                          checkpoint_artifacts=checkpoint_artifacts,
-                          previous_result=data['result'],
-                          review_feedback={
-                              'verdict':'CONTINUE', 'reviewer':'runtime-guard',
-                              'reason':f'The runtime guard stopped the previous turn. {resume} Return the final task JSON.'})
-            if (inputs.get('user_decision_ever') or
-                    (data['result'].get('packet') or {}).get('user_decision_ever') or
-                    data['result'].get('routing', {}).get('mail') == 'owner'):
-                inputs['user_decision_ever'] = True
-            link = {'task_id':row['id'], 'result_hash':digest(data['result']),
-                    'purpose':'guard-continuation'}
-            inputs['automation_parent'] = link
-            new = request(row['kind'], {'parent':link, 'guard':True}, row['owner'], inputs, revision)
-            tasks.add(new)
-            tasks.update(row['id'], row['revision'], 'revising', {**data, 'continuation_id':new['id']})
-            tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?', (new['id'], row['id']))
-            ledger.save(); budget -= 1
-        elif row['state'] in {'bounced', 'decision-recorded'} and not row['data'].get('continuation_id'):
-            inputs = copy.deepcopy(effective_inputs(row))
-            attempt = inputs.get('revision_number', 0) + 1
-            bounces = inputs.get('review_revisions',0) + int(row['state']=='bounced')
-            if bounces > limit:
-                continue  # Exposed in work(), with the full review reason.
             data = row['data']
-            inputs.update(revision_number=attempt, review_revisions=bounces, previous_result=data['result'],
-                          review_feedback=data.get('review'))
-            if (inputs.get('user_decision_ever') or
-                    (data['result'].get('packet') or {}).get('user_decision_ever') or
-                    data['result'].get('routing',{}).get('mail')=='owner'):
-                inputs['user_decision_ever']=True
-            if row['state'] == 'decision-recorded':
-                inputs.update(user_decision_ever=True,
-                              user_answers=[*inputs.get('user_answers', []), data['user_decision']])
-            purpose = 'user-answer' if row['state'] == 'decision-recorded' else 'revision'
-            link = {'task_id':row['id'], 'result_hash':digest(data['result']), 'purpose':purpose}
-            inputs['automation_parent'] = link
-            new = request(row['kind'], {'parent':link, 'review':data.get('review'),
-                                       'decision':data.get('user_decision')}, row['owner'], inputs, revision)
-            # Register the parent and the child atomically. A replay cannot
-            # create a second continuation if a snapshot write was interrupted.
-            tasks.add(new)
-            tasks.update(row['id'], row['revision'], 'revising', {**data, 'continuation_id':new['id']})
-            tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?', (new['id'], row['id']))
-            ledger.save(); budget -= 1
-        elif (row['state'] in REVIEWED and row['data'].get('review', {}).get('verdict') == 'PASS'
-              and (row['kind'] != 'shortnote' or reviewed_shortnote(row))):
-            result = row['data']['result']
-            if row['kind'] == 'submission':
-                continue
-            paper = result.get('routing', {}).get('independent_submission')
-            if not paper:
-                continue
-            link = {'task_id':row['id'], 'result_hash':digest(result), 'purpose':'independent-submission'}
-            artifacts = [a for a in result['artifacts'] if a['name'] in paper['artifact_names']]
-            inputs = {'automation_contract':1, 'automation_parent':link, 'paper':paper, 'submission_round':'improve',
-                      'selected_inputs':artifacts, 'owner_ids':row['request']['inputs'].get('owner_ids', []),
-                      'instructions':'Execute the improve round for the confirmed independent submission: audit existing manuscript/reviews first, '
-                      'complete literature/proof and Oracle journal-editor review, fix and re-review, '
-                      'deliver final source/PDF/package. Propose the compact board update. Never submit to a journal.'}
-            new = request('submission', link, row['owner'], inputs, revision)
-            if not tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (new['id'],)).fetchone():
-                tasks.add(new); ledger.save(); budget -= 1
+            if guard_continuable(row):
+                inputs = copy.deepcopy(effective_inputs(row))
+                checkpoint_artifacts = data['result']['artifacts']
+                if checkpoint_artifacts:
+                    resume = ('Restore inputs.checkpoint_artifacts into this worktree. Use the selected '
+                              'api-github-pat connection and the GitHub Releases API to download each asset '
+                              'by release_tag and name. Verify its exact bytes and SHA-256 before using it. '
+                              'Reuse the verified files and finish the remaining work described in previous_result. '
+                              'Rebuild any missing or unverifiable files from the primary source.')
+                else:
+                    resume = ('The parent has no preserved checkpoint artifacts. Redo the missing work '
+                              'from the primary source in this worktree. Use previous_result as context. '
+                              'Missing files from the parent are not a reason to return hold.')
+                inputs.update(revision_number=inputs.get('revision_number', 0) + 1,
+                              guard_continuations=inputs.get('guard_continuations', 0) + 1,
+                              checkpoint_artifacts=checkpoint_artifacts,
+                              previous_result=data['result'],
+                              review_feedback={
+                                  'verdict':'CONTINUE', 'reviewer':'runtime-guard',
+                                  'reason':f'The runtime guard stopped the previous turn. {resume} Return the final task JSON.'})
+                if (inputs.get('user_decision_ever') or
+                        (data['result'].get('packet') or {}).get('user_decision_ever') or
+                        data['result'].get('routing', {}).get('mail') == 'owner'):
+                    inputs['user_decision_ever'] = True
+                link = {'task_id':row['id'], 'result_hash':digest(data['result']),
+                        'purpose':'guard-continuation'}
+                inputs['automation_parent'] = link
+                new = request(row['kind'], {'parent':link, 'guard':True}, row['owner'], inputs, revision)
+                tasks.add(new)
+                tasks.update(row['id'], row['revision'], 'revising', {**data, 'continuation_id':new['id']})
+                tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?', (new['id'], row['id']))
+                ledger.save(); budget -= 1
+            elif row['state'] in {'bounced', 'decision-recorded'} and not row['data'].get('continuation_id'):
+                inputs = copy.deepcopy(effective_inputs(row))
+                attempt = inputs.get('revision_number', 0) + 1
+                bounces = inputs.get('review_revisions',0) + int(row['state']=='bounced')
+                if bounces > limit:
+                    continue  # Exposed in work(), with the full review reason.
+                data = row['data']
+                inputs.update(revision_number=attempt, review_revisions=bounces, previous_result=data['result'],
+                              review_feedback=data.get('review'))
+                if (inputs.get('user_decision_ever') or
+                        (data['result'].get('packet') or {}).get('user_decision_ever') or
+                        data['result'].get('routing',{}).get('mail')=='owner'):
+                    inputs['user_decision_ever']=True
+                if row['state'] == 'decision-recorded':
+                    inputs.update(user_decision_ever=True,
+                                  user_answers=[*inputs.get('user_answers', []), data['user_decision']])
+                purpose = 'user-answer' if row['state'] == 'decision-recorded' else 'revision'
+                link = {'task_id':row['id'], 'result_hash':digest(data['result']), 'purpose':purpose}
+                inputs['automation_parent'] = link
+                new = request(row['kind'], {'parent':link, 'review':data.get('review'),
+                                           'decision':data.get('user_decision')}, row['owner'], inputs, revision)
+                # Register the parent and the child atomically. A replay cannot
+                # create a second continuation if a snapshot write was interrupted.
+                tasks.add(new)
+                tasks.update(row['id'], row['revision'], 'revising', {**data, 'continuation_id':new['id']})
+                tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?', (new['id'], row['id']))
+                ledger.save(); budget -= 1
+            elif (row['state'] in REVIEWED and row['data'].get('review', {}).get('verdict') == 'PASS'
+                  and (row['kind'] != 'shortnote' or reviewed_shortnote(row))):
+                result = row['data']['result']
+                if row['kind'] == 'submission':
+                    continue
+                paper = result.get('routing', {}).get('independent_submission')
+                if not paper:
+                    continue
+                link = {'task_id':row['id'], 'result_hash':digest(result), 'purpose':'independent-submission'}
+                artifacts = [a for a in result['artifacts'] if a['name'] in paper['artifact_names']]
+                inputs = {'automation_contract':1, 'automation_parent':link, 'paper':paper, 'submission_round':'improve',
+                          'selected_inputs':artifacts, 'owner_ids':row['request']['inputs'].get('owner_ids', []),
+                          'instructions':'Execute the improve round for the confirmed independent submission: audit existing manuscript/reviews first, '
+                          'complete literature/proof and Oracle journal-editor review, fix and re-review, '
+                          'deliver final source/PDF/package. Propose the compact board update. Never submit to a journal.'}
+                new = request('submission', link, row['owner'], inputs, revision)
+                if not tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (new['id'],)).fetchone():
+                    tasks.add(new); ledger.save(); budget -= 1
 
 
 QUESTION_CLOSE_LIMIT = 32

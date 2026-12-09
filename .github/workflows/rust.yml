@@ -89,6 +89,8 @@ jobs:
         run: python3 parity/shortnote_acceptance.py
       - name: Offline stage builder parity
         run: python3 parity/builders.py
+      - name: Automation candidate ordering parity
+        run: python3 parity/automation_order.py
       - name: Python scenarios and recording boundaries
         working-directory: .
         run: |

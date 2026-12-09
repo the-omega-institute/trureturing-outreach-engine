@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,9 @@ from managed import control, pipeline
 from managed.queue import canonical
 from managed.tasks import Tasks
 from test_tasks import Releases, request
+
+
+LINUX_WITHOUT_PROC = sys.platform.startswith('linux') and not Path('/proc/self/status').is_file()
 
 
 class CompactStatusTests(unittest.TestCase):
@@ -71,7 +75,25 @@ class CompactStatusTests(unittest.TestCase):
             else:
                 self.assertEqual(result['tasks'],self.ledger.tasks.all())
 
+    @unittest.skipIf(LINUX_WITHOUT_PROC, 'Linux child RSS measurement requires /proc/self/status (VmHWM)')
     def test_large_ledger_restore_and_summary_use_bounded_memory(self):
+        self.assert_bounded_restore_memory()
+
+    @unittest.skipIf(LINUX_WITHOUT_PROC, 'Linux child RSS measurement requires /proc/self/status (VmHWM)')
+    def test_child_peak_rss_excludes_large_parent(self):
+        # Touch every page and keep it allocated while spawning the same restore
+        # child. Linux ru_maxrss includes this pre-exec address space's peak.
+        parent = bytearray(b'x') * (256 * 1024 * 1024)
+        try:
+            parent_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if sys.platform != 'darwin':
+                parent_peak *= 1024
+            self.assertGreaterEqual(parent_peak, len(parent))
+            self.assert_bounded_restore_memory()
+        finally:
+            del parent
+
+    def assert_bounded_restore_memory(self):
         # 6,400 synthetic task payloads occupy about 424 MiB. A child process
         # measures the complete restore/hash/summary path with a fresh RSS peak.
         path=self.root/'large.sqlite3';tasks=Tasks(path)
@@ -105,8 +127,16 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path,'read_bytes',sid
             result=control.status_summary(ledger.tasks,{'paused':True,'kinds':{'research':True},'max_active':4,'kind_quota':'equal'})
         assert result['counts']=={'queued':6400}
         assert result['lanes']['research']['queued']==6400
+        if sys.platform.startswith('linux'):
+            # ru_maxrss retains the old mm's peak across execve. VmHWM belongs
+            # to this child's new mm, so it excludes the parent's RSS history.
+            with open('/proc/self/status') as status:
+                rss=1024*int(next(line.split()[1] for line in status if line.startswith('VmHWM:')))
+        else:
+            rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if sys.platform!='darwin':rss*=1024
         print(json.dumps({'python_peak':tracemalloc.get_traced_memory()[1],
-                          'rss':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                          'rss_bytes':rss,
                           'output_bytes':len(json.dumps(result))}))
     finally:ledger.tasks.close()
 '''
@@ -115,8 +145,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path,'read_bytes',sid
         measured=json.loads(run.stdout)
         print('compact-status measurement '+json.dumps({'ledger_bytes':path.stat().st_size,**measured}),file=sys.stderr)
         self.assertLess(measured['python_peak'],48*1024*1024,measured)
-        rss=measured['rss'] if sys.platform=='darwin' else measured['rss']*1024
-        self.assertLess(rss,128*1024*1024,measured)
+        self.assertLess(measured['rss_bytes'],128*1024*1024,measured)
         self.assertLess(measured['output_bytes'],4096,measured)
 
 

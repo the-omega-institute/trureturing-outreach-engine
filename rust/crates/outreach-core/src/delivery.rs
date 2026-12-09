@@ -1037,14 +1037,13 @@ fn advance_inner(
         return Ok(());
     }
     for state in r.rows("pipeline_state").to_vec() {
-        if let Some(id) = s(&state["key"]).strip_prefix("recheck:held-owner-draft:") {
-            if !r
+        if let Some(id) = s(&state["key"]).strip_prefix("recheck:held-owner-draft:")
+            && !r
                 .rows("tasks")
                 .iter()
                 .any(|row| row["id"] == id && row["state"] == "held")
-            {
-                r.clear_state(s(&state["key"]))?;
-            }
+        {
+            r.clear_state(s(&state["key"]))?;
         }
     }
     queue::initialize(r);

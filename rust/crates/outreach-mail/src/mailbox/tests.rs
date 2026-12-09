@@ -1499,7 +1499,7 @@ fn cross_conversation_saved_owner_coverage_matches_python() {
                             request["owner_draft"]["saved_replies"][0]
                                 .as_object_mut()
                                 .unwrap()
-                                .remove("saved_at");
+                                .shift_remove("saved_at");
                             request["owner_draft"]["saved_replies"][0]["at"] = 2_000_000_000.into();
                         }
                         responses.push(response(draft));

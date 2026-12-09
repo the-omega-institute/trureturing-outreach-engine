@@ -1,6 +1,7 @@
 //! Saved engine replies cover separate exchanges only while preparing an owner
 //! draft. Receipt evidence always needs a fresh live Drafts observation.
 use super::*;
+use std::collections::BTreeMap;
 
 pub const RECOVERY_LIMIT: usize = 4;
 pub const RECHECK_SECONDS: f64 = 1800.;
@@ -56,29 +57,48 @@ pub fn peer(row: &Value) -> Value {
 }
 pub fn conflict(row: &Value, peers: &[Value]) -> bool {
     let target = peer(row);
+    let parents: BTreeMap<_, _> = peers
+        .iter()
+        .map(|p| (s(&p["id"]), s(&p["automation_parent"])))
+        .collect();
+    let continued: BTreeSet<_> = parents
+        .values()
+        .copied()
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut ancestors = BTreeSet::new();
+    let mut parent = s(&target["automation_parent"]);
+    // A continuation carries its ancestors' work. Bound malformed cycles too.
+    while !parent.is_empty() && ancestors.insert(parent) {
+        parent = parents.get(parent).copied().unwrap_or("");
+    }
     // Both adapters supply physical insertion order, independent of inherited
     // dispatch priority. Completed restages still supersede the older letter.
     let arrival = peers.iter().position(|p| p["id"] == row["id"]);
     peers.iter().enumerate().any(|(index, p)| {
-        p["automation_parent"] == row["id"]
-            || (p["id"] != row["id"]
-                && p["kind"] == "reply"
-                && (arrival.is_some_and(|at| index > at)
-                    || ![
-                        "held",
-                        "failed",
-                        "verified",
-                        "no-reply",
-                        "answered-by-mail",
-                        "question-closed",
-                        "owner-discarded",
-                        "superseded",
-                        "round-complete",
-                        "submission-ready",
-                    ]
-                    .contains(&s(&p["state"])))
-                && !s(&target["thread_id"]).is_empty()
-                && p["thread_id"] == target["thread_id"])
+        let inactive = [
+            "held",
+            "failed",
+            "verified",
+            "no-reply",
+            "answered-by-mail",
+            "question-closed",
+            "owner-discarded",
+            "superseded",
+            "round-complete",
+            "submission-ready",
+        ]
+        .contains(&s(&p["state"]))
+            // Revising parents persist after their children finish;
+            // evaluate the children themselves as active replies.
+            || (p["state"] == "revising" && continued.contains(s(&p["id"])));
+        !ancestors.contains(s(&p["id"]))
+            && (p["automation_parent"] == row["id"]
+                || (p["id"] != row["id"]
+                    && p["kind"] == "reply"
+                    && (arrival.is_some_and(|at| index > at) || !inactive)
+                    && !s(&target["thread_id"]).is_empty()
+                    && p["thread_id"] == target["thread_id"]))
     })
 }
 /// Select only untouched owner letters with the original exact PASS.
@@ -510,6 +530,71 @@ mod tests {
         other["kind"] = string("research");
         other["automation_parent"] = row["id"].clone();
         assert!(conflict(&row, &[other]));
+    }
+    #[test]
+    fn own_ancestors_are_not_conflicts_even_when_active_or_later() {
+        let (mut row, _, _) = fixture();
+        row["id"] = string("held-continuation");
+        row["data"]["result"]["packet"]["thread_id"] = string("thread");
+        for purpose in ["revision", "guard-continuation"] {
+            row["request"] = object([(
+                "inputs",
+                object([(
+                    "automation_parent",
+                    object([("task_id", string("parent")), ("purpose", string(purpose))]),
+                )]),
+            )]);
+            let parent = object([
+                ("id", string("parent")),
+                ("kind", string("reply")),
+                ("state", string("revising")),
+                ("thread_id", string("thread")),
+                ("automation_parent", string("ancestor")),
+            ]);
+            let mut ancestor = object([
+                ("id", string("ancestor")),
+                ("kind", string("reply")),
+                ("state", string("awaiting-review")),
+                ("thread_id", string("thread")),
+                ("automation_parent", string("missing-ancestor")),
+            ]);
+            assert!(!conflict(
+                &row,
+                &[parent.clone(), peer(&row), ancestor.clone()]
+            ));
+            // Malformed cycles must also terminate the ancestry walk.
+            ancestor["automation_parent"] = string("parent");
+            assert!(!conflict(&row, &[parent, peer(&row), ancestor]));
+        }
+    }
+    #[test]
+    fn revising_peers_defer_to_children_but_keep_later_reply_exclusion() {
+        let (mut row, _, _) = fixture();
+        row["id"] = string("held");
+        row["data"]["result"]["packet"]["thread_id"] = string("thread");
+        let parent = object([
+            ("id", string("other-parent")),
+            ("kind", string("reply")),
+            ("state", string("revising")),
+            ("thread_id", string("thread")),
+        ]);
+        assert!(conflict(&row, &[parent.clone(), peer(&row)]));
+        let mut child = object([
+            ("id", string("other-continuation")),
+            ("kind", string("reply")),
+            ("state", string("verified")),
+            ("thread_id", string("thread")),
+            ("automation_parent", string("other-parent")),
+        ]);
+        assert!(!conflict(
+            &row,
+            &[parent.clone(), child.clone(), peer(&row)]
+        ));
+        child["state"] = string("awaiting-review");
+        assert!(conflict(&row, &[parent.clone(), child.clone(), peer(&row)]));
+        child["state"] = string("verified");
+        assert!(conflict(&row, &[parent.clone(), peer(&row), child.clone()]));
+        assert!(conflict(&row, &[child, peer(&row), parent]));
     }
     #[test]
     fn held_backoff_doubles_caps_and_resets_for_changed_binding() {

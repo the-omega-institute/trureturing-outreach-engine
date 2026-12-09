@@ -4357,5 +4357,23 @@
   "test_owner_draft_round2.OwnerDraftRound2Tests.test_recovery_save_failure_propagates": [
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recovery_save_failure_propagates-1",
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_recovery_save_failure_propagates-2"
+  ],
+  "test_owner_draft_round2.OwnerDraftRound2Tests.test_earlier_active_continuation_still_excludes_recovery": [
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_earlier_active_continuation_still_excludes_recovery-1",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_earlier_active_continuation_still_excludes_recovery-2"
+  ],
+  "test_owner_draft_round2.OwnerDraftRound2Tests.test_guard_continuation_recovers_past_revising_parent": [
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_guard_continuation_recovers_past_revising_parent-1",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_guard_continuation_recovers_past_revising_parent-2",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_guard_continuation_recovers_past_revising_parent-3"
+  ],
+  "test_owner_draft_round2.OwnerDraftRound2Tests.test_later_terminal_continuation_still_excludes_recovery": [
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_later_terminal_continuation_still_excludes_recovery-1",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_later_terminal_continuation_still_excludes_recovery-2"
+  ],
+  "test_owner_draft_round2.OwnerDraftRound2Tests.test_revision_continuation_recovers_past_revising_parent": [
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-1",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-2",
+    "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-3"
   ]
 }

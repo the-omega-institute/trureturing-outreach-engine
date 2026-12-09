@@ -45,6 +45,85 @@ class OwnerDraftRound2Tests(unittest.TestCase):
     def make_due(self, row):
         self.ledger.tasks.clock = lambda: row['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
 
+    def held_continuation(self, purpose, earlier_state=None):
+        parent, reviewed_parent, box = self.prepare()
+        link = {'task_id': parent['id'], 'purpose': purpose,
+                'result_hash': digest(reviewed_parent['data']['result'])}
+        if earlier_state:
+            earlier = self.add('earlier-continuation')
+            request = copy.deepcopy(earlier['request'])
+            request['inputs'].update(thread_id='thread-1', automation_parent=link)
+            self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                        (canonical(request), earlier['id']))
+            self.ledger.tasks.update(earlier['id'], earlier['revision'], earlier_state,
+                                    {'result': self.result(earlier, route='owner')})
+        continuation = self.add('held-continuation')
+        request = copy.deepcopy(continuation['request'])
+        request['inputs'].update(thread_id='thread-1', automation_parent=link)
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                    (canonical(request), continuation['id']))
+        continuation = self.ledger.tasks.get(continuation['id'])
+        reviewed = self.review(continuation, self.result(continuation, route='owner'))
+        parent = self.ledger.tasks.get(parent['id'])
+        parent = self.ledger.tasks.update(parent['id'], parent['revision'], 'revising',
+                                         {**parent['data'], 'continuation_id': continuation['id']})
+        self.route()
+        held = self.deliver(continuation, box)
+        self.assert_held(held, box)
+        self.make_due(held)
+        self.history.append(self.covering_draft())
+        return parent, held, reviewed, box
+
+    def assert_continuation_recovers(self, purpose):
+        parent, held, reviewed, box = self.held_continuation(purpose)
+        inventory = owner_drafts.recovery_listing(self.ledger.tasks, self.cfg)
+        self.assertEqual([(r['task_id'], r['eligible']) for r in inventory['rows']],
+                         [(held['id'], True)])
+        recovered = self.deliver(held, box)
+        self.assertEqual(recovered['state'], 'owner-draft')
+        self.assertEqual(recovered['data']['result'], reviewed['data']['result'])
+        self.assertEqual(recovered['data']['review'], reviewed['data']['review'])
+        self.assertNotIn('hold_kind', recovered['data'])
+        self.assertNotIn('hold_reason', recovered['data'])
+        box.save_draft.assert_not_called()
+        self.assert_saved(self.deliver(recovered, box), reviewed, box)
+        self.assertEqual(self.ledger.tasks.get(parent['id']), parent)
+
+    def test_revision_continuation_recovers_past_revising_parent(self):
+        self.assert_continuation_recovers('revision')
+
+    def test_guard_continuation_recovers_past_revising_parent(self):
+        self.assert_continuation_recovers('guard-continuation')
+
+    def test_earlier_active_continuation_still_excludes_recovery(self):
+        parent, held, _, box = self.held_continuation('revision', 'awaiting-review')
+        reads = box.recipient_history.call_count
+        inventory = owner_drafts.recovery_listing(self.ledger.tasks, self.cfg)
+        self.assertFalse(inventory['rows'][0]['eligible'])
+        self.assertEqual(self.deliver(held, box), held)
+        self.assertEqual(box.recipient_history.call_count, reads)
+        self.assert_held(held, box)
+        self.assertEqual(self.ledger.tasks.get(parent['id']), parent)
+
+    def test_later_terminal_continuation_still_excludes_recovery(self):
+        parent, held, _, box = self.held_continuation('guard-continuation')
+        later = self.add('later-reply')
+        request = copy.deepcopy(later['request'])
+        request['inputs'].update(thread_id='thread-1', automation_parent={
+            'task_id': parent['id'], 'purpose': 'guard-continuation',
+            'result_hash': digest(parent['data']['result'])})
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                    (canonical(request), later['id']))
+        self.ledger.tasks.update(later['id'], later['revision'], 'verified',
+                                {'result': self.result(later, route='owner')})
+        reads = box.recipient_history.call_count
+        inventory = owner_drafts.recovery_listing(self.ledger.tasks, self.cfg)
+        self.assertFalse(inventory['rows'][0]['eligible'])
+        self.assertEqual(self.deliver(held, box), held)
+        self.assertEqual(box.recipient_history.call_count, reads)
+        self.assert_held(held, box)
+        self.assertEqual(self.ledger.tasks.get(parent['id']), parent)
+
     def test_projection_bound_with_ten_thousand_large_unrelated_rows(self):
         row, _, _ = self.prepare()
         saved = copy.deepcopy(self.ledger.tasks.get(row['id']))

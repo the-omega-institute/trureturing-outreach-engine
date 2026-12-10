@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use transport::{Request, Response, Transport};
 
+const RETRY_DELAYS: [u64; 2] = [2, 5];
+
 pub use releases::{Asset, ByteRange, CoordinatorReleases, Releases};
 
 /// Deliberately no Debug or Display: credentials and request bodies must never
@@ -190,8 +192,7 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
             headers.remove("Content-Type");
             headers.insert("Accept".into(), "application/octet-stream".into());
         }
-        let delays = [2, 5];
-        for attempt in 0..=delays.len() {
+        for delay in RETRY_DELAYS.into_iter().map(Some).chain([None]) {
             let default = self.proxy.as_ref().map(|_| Duration::from_secs(30));
             let timeout = self.runtime.timeout(default)?;
             let result = self.transport.execute(&Request {
@@ -215,11 +216,11 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
                 (Err(failure), Retry::ProxyRead) => failure.retryable_network(),
                 _ => false,
             };
-            if again && attempt < delays.len() {
+            if again && let Some(delay) = delay {
                 let delay = self
                     .runtime
-                    .timeout(Some(Duration::from_secs(delays[attempt])))?
-                    .unwrap_or(Duration::from_secs(delays[attempt]));
+                    .timeout(Some(Duration::from_secs(delay)))?
+                    .unwrap_or(Duration::from_secs(delay));
                 self.runtime.sleep(delay)?;
                 continue;
             }

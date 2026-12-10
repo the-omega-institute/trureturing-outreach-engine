@@ -878,22 +878,56 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
         let release = self.releases.tag(&self.tag)?;
         let id = identifier(&release["id"])?;
         let body = canonical(pointer)?;
-        let receipt = self.releases.api(
-            "PATCH",
-            &format!("releases/{id}"),
-            Some(&object([("body", string(&body))])),
-            false,
-        )?;
-        if identifier(&receipt["id"])? != id || receipt["body"] != body {
-            return Err(error("ValueError", "Control pointer PATCH receipt differs"));
+        let path = format!("releases/{id}");
+        let payload = object([("body", string(&body))]);
+        let mut original = None;
+        for delay in RETRY_DELAYS.into_iter().map(Some).chain([None]) {
+            let receipt = match self.releases.api("PATCH", &path, Some(&payload), false) {
+                Ok(receipt) => receipt,
+                Err(failure) => {
+                    // These are the same HTTP/network classes used for reads;
+                    // decode, deadline and client failures remain single-attempt.
+                    let transient = failure.summary["status"]
+                        .as_u64()
+                        .is_some_and(|status| (500..600).contains(&status))
+                        || failure.summary["reason"] == transport::Failure::Network.reason();
+                    if !transient {
+                        return Err(failure);
+                    }
+                    original.get_or_insert(failure);
+                    let readback = match self.releases.api("GET", &path, None, false) {
+                        Ok(value) if identifier(&value["id"]).is_ok_and(|v| v == id) => value,
+                        _ => return Err(original.expect("failed pointer PATCH")),
+                    };
+                    if readback["body"] == body {
+                        return Ok(());
+                    }
+                    if readback["body"] != release["body"] {
+                        return Err(original.expect("failed pointer PATCH"));
+                    }
+                    let Some(delay) = delay else {
+                        return Err(original.expect("failed pointer PATCH"));
+                    };
+                    let delay = self
+                        .releases
+                        .github
+                        .runtime
+                        .timeout(Some(Duration::from_secs(delay)))?
+                        .unwrap_or(Duration::from_secs(delay));
+                    self.releases.github.runtime.sleep(delay)?;
+                    continue;
+                }
+            };
+            if identifier(&receipt["id"])? != id || receipt["body"] != body {
+                return Err(error("ValueError", "Control pointer PATCH receipt differs"));
+            }
+            let readback = self.releases.api("GET", &path, None, false)?;
+            if identifier(&readback["id"])? != id || readback["body"] != body {
+                return Err(error("ValueError", "Control pointer readback differs"));
+            }
+            return Ok(());
         }
-        let readback = self
-            .releases
-            .api("GET", &format!("releases/{id}"), None, false)?;
-        if identifier(&readback["id"])? != id || readback["body"] != body {
-            return Err(error("ValueError", "Control pointer readback differs"));
-        }
-        Ok(())
+        unreachable!("bounded pointer attempts always return")
     }
     /// Existing Pages dispatch: scripts/short_notes/workflow.py:1144-1146.
     /// Acceptance has no workflow-run receipt. Reconcile uncertain responses

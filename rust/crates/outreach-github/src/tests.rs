@@ -1596,6 +1596,189 @@ fn pointer_compares_patch_receipt_before_exact_release_id_readback() {
     }
 }
 #[test]
+fn pointer_uncertain_patch_reads_back_before_any_retry() {
+    let previous = empty_pointer();
+    let intended = value(r#"{"schema_version":1,"generation":1,"snapshot":null}"#);
+    for failure in [
+        response(500, "synthetic"),
+        response(599, "synthetic"),
+        Err(Failure::Network),
+    ] {
+        for applied in [false, true] {
+            let mut responses = vec![
+                private_repo(),
+                control_tag(&previous),
+                match &failure {
+                    Ok(r) => response(r.status, "synthetic"),
+                    Err(f) => Err(*f),
+                },
+                control_tag(if applied { &intended } else { &previous }),
+            ];
+            if !applied {
+                responses.extend([control_tag(&intended), control_tag(&intended)]);
+            }
+            let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+            client.pointer(&intended).unwrap();
+            let (fake, _, clock) = client.into_parts();
+            assert_eq!(fake.requests.len(), if applied { 4 } else { 6 });
+            assert_eq!(clock.sleeps, if applied { vec![] } else { vec![2] });
+            assert_eq!(fake.requests[2].method, "PATCH");
+            assert_eq!(fake.requests[3].method, "GET");
+            if !applied {
+                assert_eq!(fake.requests[4].method, "PATCH");
+                assert_eq!(fake.requests[2].body, fake.requests[4].body);
+            }
+            assert!(
+                fake.requests[2..]
+                    .iter()
+                    .all(|r| r.url.ends_with("/releases/12"))
+            );
+            assert!(fake.responses.is_empty());
+        }
+    }
+}
+#[test]
+fn pointer_patch_conflicts_preserve_original_error_and_stop_writing() {
+    let previous = empty_pointer();
+    let intended = value(r#"{"schema_version":1,"generation":1,"snapshot":null}"#);
+    let correct = object([
+        ("id", 12.into()),
+        ("body", string(canonical(&previous).unwrap())),
+    ]);
+    for field in ["body", "id", "format"] {
+        let mut changed = correct.clone();
+        if field == "format" {
+            changed["body"] = string(format!("{}\n", canonical(&previous).unwrap()));
+        } else {
+            changed[field] = if field == "id" {
+                13.into()
+            } else {
+                string("third body")
+            };
+        }
+        for retry in [false, true] {
+            let mut responses = vec![
+                private_repo(),
+                control_tag(&previous),
+                response(500, "first"),
+            ];
+            if retry {
+                responses.extend([control_tag(&previous), response(502, "second")]);
+            }
+            responses.push(json_response(&changed));
+            let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+            let failure = client.pointer(&intended).unwrap_err();
+            assert_eq!(failure.summary["status"], 500);
+            let (fake, _, clock) = client.into_parts();
+            assert_eq!(fake.requests.len(), if retry { 6 } else { 4 });
+            assert_eq!(clock.sleeps, if retry { vec![2] } else { vec![] });
+            assert!(fake.responses.is_empty());
+        }
+    }
+}
+#[test]
+fn pointer_patch_rechecks_the_last_failure_and_never_exceeds_two_retries() {
+    let previous = empty_pointer();
+    let intended = value(r#"{"schema_version":1,"generation":1,"snapshot":null}"#);
+    for applied in [false, true] {
+        let mut client = CoordinatorReleases::new(
+            fixture(vec![
+                private_repo(),
+                control_tag(&previous),
+                response(500, "first"),
+                control_tag(&previous),
+                response(502, "second"),
+                control_tag(&previous),
+                response(503, "third"),
+                control_tag(if applied { &intended } else { &previous }),
+            ]),
+            "outreach-control",
+        );
+        let result = client.pointer(&intended);
+        assert_eq!(result.is_ok(), applied);
+        if let Err(failure) = result {
+            assert_eq!(failure.summary["status"], 500);
+        }
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(fake.requests.len(), 8);
+        assert_eq!(clock.sleeps, [2, 5]);
+        for i in [2, 4, 6] {
+            assert_eq!(fake.requests[i].method, "PATCH");
+            assert_eq!(fake.requests[i].body, fake.requests[2].body);
+        }
+        assert!(fake.responses.is_empty());
+    }
+}
+#[test]
+fn pointer_permanent_patch_errors_never_trigger_readback_or_retry() {
+    for failure in [
+        response(403, "forbidden"),
+        response(404, "missing"),
+        response(429, "limited"),
+        Err(Failure::Timeout),
+        Err(Failure::InvalidResponse),
+    ] {
+        let mut client = CoordinatorReleases::new(
+            fixture(vec![private_repo(), control_tag(&empty_pointer()), failure]),
+            "outreach-control",
+        );
+        assert!(client.pointer(&empty_pointer()).is_err());
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(fake.requests.len(), 3);
+        assert!(clock.sleeps.is_empty());
+        assert!(fake.responses.is_empty());
+    }
+}
+#[test]
+fn pointer_patch_readback_keeps_existing_read_retries_and_fails_closed() {
+    let previous = empty_pointer();
+    let intended = value(r#"{"schema_version":1,"generation":1,"snapshot":null}"#);
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            private_repo(),
+            response(503, "lookup"),
+            control_tag(&previous),
+            response(500, "edit"),
+            Err(Failure::Network),
+            control_tag(&previous),
+            control_tag(&intended),
+            control_tag(&intended),
+        ]),
+        "outreach-control",
+    );
+    client.pointer(&intended).unwrap();
+    let (fake, _, clock) = client.into_parts();
+    assert_eq!(fake.requests.len(), 8);
+    assert_eq!(clock.sleeps, [2, 2, 2]);
+    assert_eq!(fake.requests[3].body, fake.requests[6].body);
+    assert!(fake.responses.is_empty());
+    for malformed in [false, true] {
+        let mut responses = vec![
+            private_repo(),
+            control_tag(&previous),
+            response(500, "edit"),
+        ];
+        if malformed {
+            responses.push(response(200, "invalid JSON"));
+        } else {
+            responses.extend([
+                response(502, "read"),
+                response(502, "read"),
+                response(502, "read"),
+            ]);
+        }
+        let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+        assert_eq!(
+            client.pointer(&intended).unwrap_err().summary["status"],
+            500
+        );
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(fake.requests.len(), if malformed { 4 } else { 6 });
+        assert_eq!(clock.sleeps, if malformed { vec![] } else { vec![2, 5] });
+        assert!(fake.responses.is_empty());
+    }
+}
+#[test]
 fn release_creation_matches_publication_and_private_task_flags() {
     for private in [false, true] {
         let mut client = fixture(vec![response(201, r#"{"id":12,"tag_name":"a/b"}"#)]);

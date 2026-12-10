@@ -116,7 +116,9 @@ def overdue(row, table, today):
 
 
 def cell(value):
-    text = '' if value is None else value if isinstance(value, str) else '; '.join(cell(v) for v in value)
+    if value is not None and not isinstance(value, str):
+        return '; '.join(cell(v) for v in value)
+    text = '' if value is None else value
     return (text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
             .replace('|', '&#124;').replace('\n', '<br>').replace('\r', '<br>'))
 

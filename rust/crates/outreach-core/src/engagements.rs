@@ -441,7 +441,7 @@ fn cell(value: &Value) -> String {
     } else if let Some(v) = value.as_str() {
         v.to_owned()
     } else {
-        array(value).iter().map(cell).collect::<Vec<_>>().join("; ")
+        return array(value).iter().map(cell).collect::<Vec<_>>().join("; ");
     };
     text.replace('&', "&amp;")
         .replace('<', "&lt;")

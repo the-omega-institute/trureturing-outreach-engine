@@ -212,6 +212,52 @@ fn views_escape_cells_and_put_due_rows_first() {
 }
 
 #[test]
+fn views_escape_scalars_and_list_items_once_in_both_registers() {
+    let text = "A & B | <synthetic>\nnext\rline\r\nend &lt;";
+    let escaped = "A &amp; B &#124; &lt;synthetic&gt;<br>next<br>line<br><br>end &amp;lt;";
+    let evidence = Value::Array(vec![
+        string("<abc@example.org>"),
+        string("<def@example.org>"),
+        string(text),
+    ]);
+    let escaped_evidence = format!("&lt;abc@example.org&gt;; &lt;def@example.org&gt;; {escaped}");
+    let mut cite = citation();
+    cite["citing_work"] = string(text);
+    cite["evidence"] = evidence.clone();
+    let mut collab = collaboration();
+    collab["title"] = string(text);
+    collab["evidence"] = evidence;
+    let mut t = tables(cite);
+    t["collaborations"] = object([
+        ("schema_version", 1.into()),
+        ("collaborations", Value::Array(vec![collab])),
+    ]);
+    validate(&t).unwrap();
+    let rendered = views(&t);
+    for (path, identity) in [
+        ("tables/CITATIONS.md", "cit-a"),
+        ("tables/COLLABORATIONS.md", "collab-a"),
+    ] {
+        let rows: Vec<_> = s(&rendered[path])
+            .lines()
+            .filter(|line| line.starts_with('|'))
+            .collect();
+        assert_eq!(rows.len(), 3, "{path}");
+        assert!(rows[2].starts_with(&format!("| {identity} |")), "{path}");
+        assert!(rows[2].contains(&format!(" | {escaped} | ")), "{path}");
+        assert!(
+            rows[2].contains(&format!(" | {escaped_evidence} | ")),
+            "{path}"
+        );
+        assert_eq!(
+            rows[2].matches('|').count(),
+            rows[0].matches('|').count(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn upserts_are_idempotent_and_reject_stale_or_erased_provenance() {
     let t = tables(citation());
     let changes = object([("citations", Value::Array(vec![citation()]))]);

@@ -13,7 +13,7 @@ from test_engagements import citation, collaboration, NOW
 
 
 def run():
-    base = {'contacts': {'contacts': [{'id': 'contact-a', 'name': 'Synthetic A', 'email': 'a@example.invalid'}]},
+    base = {'contacts': {'contacts': [{'id': 'contact-a', 'name': 'Synthetic A', 'email': 'a@example.org'}]},
             'citations': {'schema_version': 1, 'citations': [citation()]},
             'collaborations': {'schema_version': 1, 'collaborations': [collaboration()]}}
     cases = [{}, base, {'citations': {'schema_version': 1, 'citations': []}}]
@@ -47,16 +47,25 @@ def run():
         assert expected == actual, 'Synthetic register validator parity differs'
         rejected += expected is None
     renders = 0
+    text = 'A & B | <synthetic>\nnext\rline\r\nend &lt;'
+    evidence_vectors = (['<abc@example.org>'], ['<abc@example.org>', '<def@example.org>'],
+                        ['<abc@example.org>', '<def@example.org>', text])
     for updated in ('2026-12-08', '2026-12-10T00:30:00+02:00', '2026-12-10T23:59:59.999999Z',
                     '2026-12-10T12:00:00-09:30', '0001-01-01', '9999-12-31T23:59:59.999999Z'):
         for ball in ('us', 'them', 'none'):
-            tables = copy.deepcopy(base)
-            tables['citations']['citations'] = [citation(updated_at=updated, ball=ball,
-                citing_work='A | B\n<synthetic> & C', deadline='2026-12-18', deadline_evidence='synthetic:deadline')]
-            for now in (0, NOW.timestamp(), NOW.timestamp() + 30 * 86400):
-                assert engagement_views.views(tables) == engagements.native('views', tables=tables, now=now), \
-                    'Synthetic register renderer parity differs'
-                renders += 1
+            for evidence in evidence_vectors:
+                tables = copy.deepcopy(base)
+                for table, make, field in (('citations', citation, 'citing_work'),
+                                           ('collaborations', collaboration, 'title')):
+                    tables[table][table] = [make(updated_at=updated, ball=ball, evidence=evidence,
+                        deadline='2026-12-18', deadline_evidence='synthetic:deadline', **{field: text})]
+                for now in (0, NOW.timestamp(), NOW.timestamp() + 30 * 86400):
+                    expected = engagement_views.views(tables)
+                    actual = engagements.native('views', tables=tables, now=now)
+                    assert {path: value.encode('utf-8') for path, value in expected.items()} == \
+                        {path: value.encode('utf-8') for path, value in actual.items()}, \
+                        'Synthetic register renderer byte parity differs'
+                    renders += 1
     healths = 0
     for now in (NOW.timestamp(), NOW.timestamp() + 86400, NOW.timestamp() + 30 * 86400):
         today = int(now // 86400) + 719163

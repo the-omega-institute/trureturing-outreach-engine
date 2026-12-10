@@ -192,10 +192,13 @@ def refresh_oracle_capacity(ledger,fetcher=None,now=None):
 
 class Releases:
     def __init__(self,repo=REPO,tag=TAG,clock=time.time):self.repo=repo;self.tag=tag;self.clock=clock
-    # Retry only reads, including the API lookups needed before checkout.
+    # Generic retries are read-only. pointer() reconciles its idempotent edit.
     # Fields and input imply a request body even with an explicit GET method.
     READ_ONLY=(('release','download'),('release','view'))
     RETRY_DELAYS=(2,5)
+    TRANSIENT_FAILURE=re.compile(
+        rb'HTTP 5\d\d|No server is currently available|connection reset|'
+        rb'connection aborted|unexpected EOF|TLS handshake timeout|i/o timeout', re.IGNORECASE)
 
     @classmethod
     def _read_only(cls,args):
@@ -221,10 +224,7 @@ class Releases:
     def run(self,*args,missing=False):
         done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
         for delay in (self.RETRY_DELAYS if self._read_only(args) else ()):
-            if not done.returncode or not re.search(
-                    rb'HTTP 5\d\d|No server is currently available|connection reset|'
-                    rb'connection aborted|unexpected EOF|TLS handshake timeout|i/o timeout',
-                    done.stderr,re.IGNORECASE):break
+            if not done.returncode or not self.TRANSIENT_FAILURE.search(done.stderr):break
             time.sleep(artifact_io_timeout(delay))
             done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
         if done.returncode:
@@ -232,6 +232,7 @@ class Releases:
             stderr = done.stderr.decode(errors='replace')
             error = RuntimeError('GitHub release operation failed: ' + stderr[-500:])
             error.github_diagnostic = github_failure(stderr, args)
+            error.github_transient = bool(self.TRANSIENT_FAILURE.search(done.stderr))
             raise error
         return done.stdout
     def release(self):
@@ -473,8 +474,27 @@ class Releases:
             return
         self.run('release','upload',tag,str(path),'--repo',self.repo)
     def pointer(self,pointer,folder):
-        path=Path(folder)/'pointer.json';path.write_text(canonical(pointer))
-        self.run('release','edit',self.tag,'--repo',self.repo,'--notes-file',str(path))
+        body=canonical(pointer)
+        path=Path(folder)/'pointer.json';path.write_text(body)
+        def read_body():
+            return json.loads(self.run('release','view',self.tag,'--repo',self.repo,'--json','body'))['body']
+        try:previous=read_body()
+        except Exception:previous=None
+        original=None
+        for attempt in range(len(self.RETRY_DELAYS)+1):
+            try:
+                self.run('release','edit',self.tag,'--repo',self.repo,'--notes-file',str(path))
+                return
+            except RuntimeError as exc:
+                if not getattr(exc,'github_transient',False):raise
+                if original is None:original=exc
+            # A failed response can hide a successful write. Only the exact
+            # known previous body permits another edit under the coordinator fence.
+            try:observed=read_body()
+            except Exception as exc:raise original from exc
+            if observed==body:return
+            if previous is None or observed!=previous or attempt==len(self.RETRY_DELAYS):raise original
+            time.sleep(artifact_io_timeout(self.RETRY_DELAYS[attempt]))
 
 
 SNAPSHOTS_KEPT=3

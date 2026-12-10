@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+const RETRY_DELAYS: [u32; 2] = [2, 5];
+
 /// managed.run_log.coordinator_run_id: all steps in the same Actions attempt
 /// share this run identity. Local callers supply their own explicit run ID.
 pub fn coordinator_run_id(run: &str, attempt: &str) -> String {
@@ -268,15 +270,15 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         }
         Ok(())
     }
-    fn call(&mut self, args: Vec<String>, missing: bool) -> Result<Option<Vec<u8>>> {
-        // Match managed.control.Releases: API reads may retry, never bodies or writes.
-        let retry = read_only(&args);
+    fn output(&mut self, args: &[String]) -> Result<GhOutput> {
+        // Generic retries remain read-only; commit reconciles pointer edits.
+        let retry = read_only(args);
         let token = self.credential.token()?;
         let mut out = self
             .transport
-            .run(&args, &token, self.backoff.timeout(None)?)?;
-        for delay in if retry { &[2, 5][..] } else { &[] } {
-            if out.success || !transient_read_failure(&out.stderr) {
+            .run(args, &token, self.backoff.timeout(None)?)?;
+        for delay in if retry { &RETRY_DELAYS[..] } else { &[] } {
+            if out.success || !transient_failure(&out.stderr) {
                 break;
             }
             let delay = self
@@ -286,8 +288,15 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
             self.backoff.wait(delay)?;
             out = self
                 .transport
-                .run(&args, &token, self.backoff.timeout(None)?)?;
+                .run(args, &token, self.backoff.timeout(None)?)?;
         }
+        Ok(out)
+    }
+    fn call(&mut self, args: Vec<String>, missing: bool) -> Result<Option<Vec<u8>>> {
+        let out = self.output(&args)?;
+        Self::check_output(out, missing)
+    }
+    fn check_output(out: GhOutput, missing: bool) -> Result<Option<Vec<u8>>> {
         if out.success {
             return Ok(Some(out.stdout));
         }
@@ -299,6 +308,40 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
             return Err("GitHub file_count limited".into());
         }
         Err("GitHub release operation failed".into())
+    }
+    fn edit_pointer(&mut self, args: &[String], previous: &Value, body: &str) -> Result<()> {
+        let mut original = None;
+        for delay in RETRY_DELAYS.into_iter().map(Some).chain([None]) {
+            let out = self.output(args)?;
+            let transient = transient_failure(&out.stderr);
+            let failure = match Self::check_output(out, false) {
+                Ok(_) => return Ok(()),
+                Err(failure) if transient => failure,
+                Err(failure) => return Err(failure),
+            };
+            original.get_or_insert(failure);
+            // Never repeat an uncertain edit unless the exact previous body
+            // is still present. Read failures also stop all further writes.
+            let readback = match self.release() {
+                Ok(value) if value["id"] == previous["id"] => value,
+                _ => return Err(original.expect("failed edit")),
+            };
+            if readback["body"] == body {
+                return Ok(());
+            }
+            if readback["body"] != previous["body"] {
+                return Err(original.expect("failed edit"));
+            }
+            let Some(delay) = delay else {
+                return Err(original.expect("failed edit"));
+            };
+            let delay = self
+                .backoff
+                .timeout(Some(f64::from(delay)))?
+                .ok_or("Missing retry delay")?;
+            self.backoff.wait(delay)?;
+        }
+        unreachable!("bounded pointer attempts always return")
     }
     fn release(&mut self) -> Result<Value> {
         let raw = self.call(
@@ -440,10 +483,11 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
             return Err("Control snapshot mismatch".into());
         }
         let path = self.scratch.join("pointer.json");
-        fs::write(&path, canonical(candidate.value())?)?;
+        let body = canonical(candidate.value())?;
+        fs::write(&path, &body)?;
         self.pending_candidates.insert(name.to_owned());
-        let result = self.call(
-            vec![
+        let result = self.edit_pointer(
+            &[
                 "release".into(),
                 "edit".into(),
                 self.tag.clone(),
@@ -452,7 +496,8 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
                 "--notes-file".into(),
                 path.to_string_lossy().into(),
             ],
-            false,
+            &release,
+            &body,
         );
         let _ = fs::remove_file(path);
         result?;
@@ -526,7 +571,7 @@ fn read_only(args: &[String]) -> bool {
     }
     true
 }
-fn transient_read_failure(raw: &[u8]) -> bool {
+fn transient_failure(raw: &[u8]) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower
         .windows(8)
@@ -1162,7 +1207,7 @@ mod tests {
         fs::remove_dir_all(gh.scratch).unwrap();
     }
     #[test]
-    fn stale_generation_is_checked_before_the_single_pointer_edit() {
+    fn stale_generation_is_checked_before_pointer_edit_and_permanent_errors_do_not_retry() {
         let expected = Pointer::empty();
         let candidate = Pointer::parse(outreach_core::object([
             ("schema_version", 1.into()),
@@ -1195,7 +1240,7 @@ mod tests {
             ),
         ]))
         .unwrap();
-        gh.transport.outputs = vec![ok(&release), fail("HTTP 500")].into();
+        gh.transport.outputs = vec![ok(&release), fail("HTTP 403")].into();
         assert!(gh.commit(&expected, &candidate).is_err());
         assert_eq!(gh.transport.calls.len(), 3);
         assert!(gh.backoff.0.is_empty());
@@ -1209,6 +1254,195 @@ mod tests {
                 "example/private-data"
             ]
         );
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    fn pointer_candidate() -> Pointer {
+        Pointer::parse(outreach_core::object([
+            ("schema_version", 1.into()),
+            ("generation", 1.into()),
+            (
+                "snapshot",
+                outreach_core::object([
+                    ("name", "state-fixture.sqlite3".into()),
+                    ("sha256", "0".repeat(64).into()),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    }
+    fn pointer_release(body: &str) -> String {
+        canonical(&outreach_core::object([
+            ("id", 12.into()),
+            ("body", body.into()),
+            (
+                "assets",
+                Value::Array(vec![outreach_core::object([
+                    ("name", "state-fixture.sqlite3".into()),
+                    ("digest", format!("sha256:{}", "0".repeat(64)).into()),
+                ])]),
+            ),
+        ]))
+        .unwrap()
+    }
+    #[test]
+    fn pointer_transient_failures_reconcile_before_retrying_the_exact_edit() {
+        let candidate = pointer_candidate();
+        let previous = pointer_release(&format!(
+            "{}\n",
+            canonical(Pointer::empty().value()).unwrap()
+        ));
+        let intended = pointer_release(&canonical(candidate.value()).unwrap());
+        let mut gh = fixture("pointer-retry", vec![]);
+        for message in [
+            "HTTP 500",
+            "HTTP 599",
+            "No server is currently available",
+            "CONNECTION RESET",
+            "connection aborted",
+            "unexpected EOF",
+            "TLS handshake timeout",
+            "i/o timeout",
+        ] {
+            for applied in [false, true] {
+                gh.transport.calls.clear();
+                gh.backoff.0.clear();
+                gh.transport.outputs = vec![
+                    ok(&previous),
+                    fail(message),
+                    ok(if applied { &intended } else { &previous }),
+                ]
+                .into();
+                if !applied {
+                    gh.transport.outputs.push_back(ok(""));
+                }
+                gh.commit(&Pointer::empty(), &candidate).unwrap();
+                assert_eq!(gh.transport.calls.len(), if applied { 3 } else { 4 });
+                assert_eq!(gh.backoff.0, if applied { vec![] } else { vec![2.0] });
+                if !applied {
+                    assert_eq!(gh.transport.calls[1], gh.transport.calls[3]);
+                }
+                assert!(gh.transport.outputs.is_empty());
+                assert!(!gh.scratch.join("pointer.json").exists());
+            }
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn pointer_conflicts_stop_writes_even_after_an_unchanged_readback() {
+        let candidate = pointer_candidate();
+        let previous_body = canonical(Pointer::empty().value()).unwrap();
+        let previous = pointer_release(&format!("{previous_body}\n"));
+        let mut gh = fixture("pointer-conflict", vec![]);
+        for changed in [
+            pointer_release(&previous_body),
+            pointer_release(r#"{"generation":2}"#),
+            "null".into(),
+        ] {
+            for retry in [false, true] {
+                gh.transport.calls.clear();
+                gh.backoff.0.clear();
+                gh.transport.outputs = vec![ok(&previous), fail("HTTP 500")].into();
+                if retry {
+                    gh.transport
+                        .outputs
+                        .extend([ok(&previous), fail("HTTP 502")]);
+                }
+                gh.transport.outputs.push_back(ok(&changed));
+                assert_eq!(
+                    gh.commit(&Pointer::empty(), &candidate)
+                        .unwrap_err()
+                        .to_string(),
+                    "GitHub release operation failed"
+                );
+                assert_eq!(gh.transport.calls.len(), if retry { 5 } else { 3 });
+                assert_eq!(gh.backoff.0, if retry { vec![2.0] } else { vec![] });
+                assert!(gh.transport.outputs.is_empty());
+            }
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn pointer_retries_are_bounded_but_final_failure_can_confirm_success() {
+        let candidate = pointer_candidate();
+        let previous = pointer_release(&canonical(Pointer::empty().value()).unwrap());
+        let intended = pointer_release(&canonical(candidate.value()).unwrap());
+        let mut gh = fixture("pointer-exhaustion", vec![]);
+        for applied in [false, true] {
+            gh.transport.calls.clear();
+            gh.backoff.0.clear();
+            gh.transport.outputs = vec![
+                ok(&previous),
+                fail("HTTP 500"),
+                ok(&previous),
+                fail("HTTP 502"),
+                ok(&previous),
+                fail("HTTP 503"),
+                ok(if applied { &intended } else { &previous }),
+            ]
+            .into();
+            assert_eq!(gh.commit(&Pointer::empty(), &candidate).is_ok(), applied);
+            assert_eq!(gh.transport.calls.len(), 7);
+            assert_eq!(gh.transport.calls[1], gh.transport.calls[3]);
+            assert_eq!(gh.transport.calls[1], gh.transport.calls[5]);
+            assert_eq!(gh.backoff.0, [2.0, 5.0]);
+            assert!(gh.transport.outputs.is_empty());
+            assert!(gh.pending_candidates.contains("state-fixture.sqlite3"));
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn pointer_permanent_failures_do_not_read_back() {
+        let previous = pointer_release(&canonical(Pointer::empty().value()).unwrap());
+        let mut gh = fixture("pointer-permanent", vec![]);
+        for message in ["HTTP 403", "HTTP 404", "HTTP 429", "invalid notes"] {
+            gh.transport.calls.clear();
+            gh.transport.outputs = vec![ok(&previous), fail(message)].into();
+            assert!(gh.commit(&Pointer::empty(), &pointer_candidate()).is_err());
+            assert_eq!(gh.transport.calls.len(), 2);
+            assert!(gh.backoff.0.is_empty());
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn pointer_readbacks_keep_read_retries_and_fail_closed_if_unavailable() {
+        let previous = pointer_release(&canonical(Pointer::empty().value()).unwrap());
+        let mut gh = fixture("pointer-readback", vec![]);
+        gh.transport.outputs = vec![
+            fail("HTTP 503"),
+            ok(&previous),
+            fail("HTTP 500"),
+            fail("HTTP 502"),
+            ok(&previous),
+            ok(""),
+        ]
+        .into();
+        gh.commit(&Pointer::empty(), &pointer_candidate()).unwrap();
+        assert_eq!(gh.transport.calls.len(), 6);
+        assert_eq!(gh.backoff.0, [2.0, 2.0, 2.0]);
+        for malformed in [false, true] {
+            gh.transport.calls.clear();
+            gh.backoff.0.clear();
+            gh.transport.outputs = vec![ok(&previous), fail("HTTP 500")].into();
+            if malformed {
+                gh.transport.outputs.push_back(ok("invalid JSON"));
+            } else {
+                gh.transport
+                    .outputs
+                    .extend([fail("HTTP 502"), fail("HTTP 502"), fail("HTTP 502")]);
+            }
+            assert_eq!(
+                gh.commit(&Pointer::empty(), &pointer_candidate())
+                    .unwrap_err()
+                    .to_string(),
+                "GitHub release operation failed"
+            );
+            assert_eq!(gh.transport.calls.len(), if malformed { 3 } else { 5 });
+            assert_eq!(
+                gh.backoff.0,
+                if malformed { vec![] } else { vec![2.0, 5.0] }
+            );
+            assert!(!gh.scratch.join("pointer.json").exists());
+        }
         fs::remove_dir_all(gh.scratch).unwrap();
     }
     #[test]

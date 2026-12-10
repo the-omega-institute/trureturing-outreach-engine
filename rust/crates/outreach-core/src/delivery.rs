@@ -649,6 +649,7 @@ pub fn advance(
     ports: &mut impl DeliveryPorts,
     options: &Options,
 ) -> StageResult<()> {
+    crate::engagements::validate(&r.environment.tables)?;
     ports.mail_tick(true);
     let result = advance_inner(r, box_, registry, ports, options);
     ports.mail_tick(false);
@@ -941,7 +942,11 @@ fn recover_held_owner_drafts(
         return Ok(());
     }
     let mut rows = vec![];
-    for row in r.rows("tasks") {
+    let mut candidates: Vec<_> = r.rows("tasks").iter().collect();
+    candidates.sort_by_cached_key(|row| {
+        crate::engagements::task_urgency(row, &r.environment.tables, r.now)
+    });
+    for row in candidates {
         if !owner_drafts::held_candidate(row)
             || quarantined.contains(s(&row["id"]))
             || !due(
@@ -1145,6 +1150,7 @@ fn advance_inner(
     rows.sort_by_key(|row| {
         (
             group(row),
+            crate::engagements::task_urgency(row, &r.environment.tables, r.now),
             expected_cost(row, r),
             options
                 .previous

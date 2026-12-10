@@ -75,6 +75,14 @@ def generate(folder):
     fixtures = []
     root = folder / 'empty'; base(root)
     fixtures.append(('empty', root, *build(root, [])))
+    from test_engagements import citation, collaboration
+    root = folder / 'engagements'; base(root)
+    write(root / 'tables/contacts.json', {'contacts': [
+        {'id': 'contact-a', 'email': 'a@example.invalid', 'name': 'Synthetic correspondent'}]})
+    write(root / 'tables/citations.json', {'schema_version': 1, 'citations': [citation()]})
+    write(root / 'tables/collaborations.json', {'schema_version': 1,
+          'collaborations': [collaboration(waiting_since='2026-12-06')]})
+    fixtures.append(('engagements', root, *build(root, [])))
     # Status reuses native refusal validation even when the chain is disabled.
     # Exercise canonical reason order, every binding, ignored records, and the
     # distinction between no selected caches ({}) and stale caches (all zeros).

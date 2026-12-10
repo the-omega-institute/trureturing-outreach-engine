@@ -225,6 +225,12 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     ] {
         tables[name] = optional_json(&root.join("tables").join(format!("{name}.json")))?;
     }
+    for name in outreach_core::engagements::TABLES {
+        let path = root.join("tables").join(format!("{name}.json"));
+        if path.exists() {
+            tables[name] = json(&path)?;
+        }
+    }
     for (name, path) in [
         ("firstcontact_workflow", "firstcontact/workflow.json"),
         ("submission_workflow", "submission/workflow.json"),

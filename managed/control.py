@@ -1492,9 +1492,9 @@ def validate_result(result,row,*,allow_packet_artifact=True):
                     'Invalid self_audit entry')
     if 'registry_patch' in result:
         patch = result['registry_patch']
-        require(isinstance(patch, dict) and set(patch) in (
-                {'incoming_summary','praise','refusal','new_contact'},
-                {'incoming_summary','praise','refusal','new_contact','alias_of'}),
+        require(isinstance(patch, dict) and
+                {'incoming_summary','praise','refusal','new_contact'} <= set(patch) and
+                set(patch) <= {'incoming_summary','praise','refusal','new_contact','alias_of','engagements'},
                 'Invalid registry_patch shape')
         summary = patch['incoming_summary']
         require(isinstance(summary, str) and summary.strip() and '\n' not in summary and
@@ -1536,6 +1536,9 @@ def validate_result(result,row,*,allow_packet_artifact=True):
                 from .registry import people
                 require(not any(sender.casefold() in p['emails'] for p in people(ROOT)),
                         'registry_patch new_contact is only for an unregistered sender')
+        if 'engagements' in patch:
+            from .engagements import native as engagement_native
+            engagement_native('patch', tables={}, patch=patch['engagements'], now=0)
     from .automation import validate_routing
     validate_routing(result,row)
     if triage:
@@ -2685,7 +2688,8 @@ def dispatch_order(rows, config=None, correspondence=(), deferred=None):
     elif deferred:
         ordered.sort(key=lambda r:(r['state']=='queued',
                      deferred.get(r['id'],len(deferred)) if r['state']=='queued' else 0))
-    return downstream_order(ordered, config, correspondence)
+    from .engagements import reorder_queued
+    return reorder_queued(downstream_order(ordered, config, correspondence))
 
 
 def queued_gates(row,tasks,revisions=None):
@@ -2973,7 +2977,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # cleanup can still run, budget permitting. Do not retry routing errors.
         tick=getattr(ledger,'tick',None)
         priority={key:i for i,key in enumerate(tick.previous.get('advance',[]))} if tick else {}
-        ordered=dispatch_order([tasks.get(r['id']) if r['state']=='approved' else r for r in rows],
+        from .engagements import annotate, reorder_queued
+        ordered=dispatch_order(annotate([tasks.get(r['id']) if r['state']=='approved' else r for r in rows], ROOT, tasks.clock()),
                                config, correspondence, priority)
         ordered=[r for r in ordered if r['state']!='approved' and advance_needed(r)]
         deferred=set()
@@ -2990,6 +2995,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             deferred={new['id'] for old,new in zip(work,reordered) if old['id'] in deferred}
             work=reordered
             ordered=[r for r in work if 'history_task' not in r]
+        work = reorder_queued(work)
+        ordered = reorder_queued(ordered)
         # 1) observe live CMA work/recover failures, 2) admit queued work,
         # 3) collect completed results and retry newly available capacity,
         # 4) cleanup-only rows. Slot-releasing stops still precede admissions;
@@ -4178,6 +4185,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     from .pipeline import status as pipeline_status
     from .reply_holding import counts as holding_counts
     from .note_chain import refusal_counts as note_chain_refusals
+    from .engagements import health as engagement_health
     rows=tasks.lane_rows()
     counts=tasks.counts()
     stored=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
@@ -4188,6 +4196,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
         task_checks.append({'task_id':record['id'],'check':json.loads(record['operator_check'])})
     rejected=ingest_rejections(tasks)
     return {'schema_version':1,'paused':config['paused'],
+            'overdue_engagements':engagement_health(ROOT,tasks.clock()),
             'reply_holding':holding_counts(tasks),
             'note_chain_refusals':note_chain_refusals(tasks),
             'counts':counts,'counts_by_kind':tasks.counts('kind'),

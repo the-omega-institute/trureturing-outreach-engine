@@ -20,7 +20,7 @@ INPUT_KEYS = ('note_round', 'submission_round', 'guard_continuations', 'review_r
 # This describes fields, not eligibility. Preserve nullable container shapes:
 # branches often short-circuit before inspecting historical/absent payloads.
 _FIELDS = {
-    'id': None, 'kind': None, 'state': None,
+    'id': None, 'kind': None, 'state': None, 'engagement_urgency': None,
     'request': {'inputs': dict.fromkeys(INPUT_KEYS)},
     'data': {
         **dict.fromkeys(('submission_review_requested', 'continuation_id', 'response_id', 'agent_id')),

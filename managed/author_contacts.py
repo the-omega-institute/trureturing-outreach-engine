@@ -263,7 +263,8 @@ def advance(ledger, config, root, secret):
                   and r['data'].get('author_contacts_reconciled', {}).get('next_retry_at', 0)
                       <= ledger.tasks.clock()]
     paths = ['tables/contacts.json', 'README.md', 'tables/CONTACTS.md', 'tables/POSITIVE.md',
-             'tables/REFUSALS.md', 'tables/ACTIONS.md', 'tables/SUBMISSIONS.md']
+             'tables/REFUSALS.md', 'tables/ACTIONS.md', 'tables/SUBMISSIONS.md',
+             'tables/CITATIONS.md', 'tables/COLLABORATIONS.md']
     for original in units(ledger, 'independent-review', candidates[:2], key=lambda r:r['id']):
         row = ledger.tasks.get(original['id'])
         try:

@@ -4,6 +4,7 @@ pub struct StatusDetails {
     pub pipeline_state: Vec<outreach_model::PipelineEntry>,
 }
 pub struct StatusInput {
+    pub now: f64,
     pub rows: Vec<Value>,
     pub counts: Value,
     pub counts_by_kind: Value,
@@ -21,6 +22,7 @@ pub struct StatusInput {
     pub details: Option<StatusDetails>,
 }
 pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
+    crate::engagements::validate(&env.tables)?;
     if env.config.get("paused").is_none() {
         return Err(Error::new("Missing paused"));
     }
@@ -204,6 +206,10 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
     Ok(object([
         ("schema_version", 1.into()),
         ("paused", env.config["paused"].clone()),
+        (
+            "overdue_engagements",
+            crate::engagements::health(&env.tables, input.now),
+        ),
         (
             "reply_holding",
             object(

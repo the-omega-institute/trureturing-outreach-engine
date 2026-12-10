@@ -9,7 +9,7 @@ from .queue import digest
 from .tasks import matches_workflow
 
 from .location import DATA_ROOT as ROOT
-CHECKS = ('send-registry', 'delivery', 'owner-draft', 'publication', 'submissions', 'affairs', 'failed')
+CHECKS = ('send-registry', 'delivery', 'owner-draft', 'publication', 'submissions', 'affairs', 'failed', 'engagements')
 SECTIONS = ('tasks', 'affairs_tasks', 'follow_up', 'reviews', 'user_questions',
             'owner_drafts', 'short_note_deliveries', 'mathesis_deliveries_needed',
             'registry_updates', 'parked_holds')
@@ -101,7 +101,7 @@ class SnapshotTasks:
         return self.rows[identity]
 
 
-def inventory(work, root=ROOT):
+def inventory(work, root=ROOT, now=None):
     """Use supplied work/status JSON and current tables; perform no external I/O."""
     from .control import workflow
     root = Path(root)
@@ -260,7 +260,11 @@ def inventory(work, root=ROOT):
             add('failed', row['id'], 'Failed task has no requeue/recovery exit; last_error=' +
                 error_type(data.get('last_error') or data.get('reason')), 'data.reason/last_error/continuation_id')
 
-    items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset'), i['reason']))
+    from .engagements import health
+    for row in health(root, now)['items']:
+        add('engagements', row['id'], 'Overdue or deadline within 7 days',
+            'tables/' + row['table'] + '.json', key='row_id')
+    items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset') or i.get('row_id'), i['reason']))
     counts = Counter(i['check'] for i in items)
     return {'counts': {check: counts[check] for check in CHECKS}, 'items': items}
 
@@ -269,6 +273,6 @@ def render(result, format='json'):
     if format == 'json':
         return json.dumps(result, ensure_ascii=False, separators=(',', ':')) + '\n'
     lines = ['counts: ' + ' '.join(f'{k}={v}' for k, v in result['counts'].items())]
-    lines += [f"{i['check']} {i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset')}: "
+    lines += [f"{i['check']} {i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset') or i.get('row_id')}: "
               f"{i['reason']} [{i['evidence']}]" for i in result['items']]
     return '\n'.join(lines) + '\n'

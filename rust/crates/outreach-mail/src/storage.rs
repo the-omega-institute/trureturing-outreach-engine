@@ -765,6 +765,14 @@ mod tests {
     #[test]
     fn contact_views_and_registration_match_python_bytes() {
         let mut tables = fixture();
+        tables["citations"] = parse(
+            r#"{"schema_version":1,"citations":[{
+            "id":"cite-synthetic","kind":"request","contact_ids":["contact-a"],
+            "citing_party":"Synthetic correspondent","citing_work":"Synthetic work","cited_item":"result-synthetic",
+            "status":"requested","ball":"us","waiting_since":"2026-12-07","deadline":null,
+            "deadline_evidence":null,"evidence":["synthetic:inbound"],"next_action":"Provide address",
+            "updated_at":"2026-12-10T00:00:00Z"}]}"#,
+        );
         let positive = parse(
             r#"{"id":"positive-a","kind":"praise","date":"2026-11-03","contact_ids":["contact-a"],"quote":"Helpful | result","context":"Test <context>","story":"Concrete story","evidence":{"rowid":17}}"#,
         );

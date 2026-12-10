@@ -472,7 +472,7 @@ pub fn validate_collection(
             keys(
                 p,
                 &["incoming_summary", "praise", "refusal", "new_contact"],
-                &["alias_of"],
+                &["alias_of", "engagements"],
             ),
             "Invalid registry_patch shape",
         )?;
@@ -556,6 +556,9 @@ pub fn validate_collection(
                 env,
                 "registry_patch new_contact is only for an unregistered sender",
             )?;
+        }
+        if let Some(changes) = p.get("engagements") {
+            crate::engagements::patch(&object([]), changes)?;
         }
     }
     routing(result, row, env)?;

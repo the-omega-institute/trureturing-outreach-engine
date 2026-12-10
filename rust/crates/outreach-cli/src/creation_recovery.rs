@@ -55,6 +55,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::engagements::SCHEMA {
+        let response = outreach_core::engagements::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.operator-snapshot.v1" {
         let response = outreach_core::operator_snapshot::request(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

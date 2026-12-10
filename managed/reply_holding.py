@@ -494,6 +494,8 @@ def _pool(ledger, state, config, root, now, sent=(), *, failed=None):
             incomplete = True
             _error(ledger, exc)
     entries.sort(key=lambda entry: (-entry['age_hours'], entry['entry_id']))
+    from .engagements import holding_order
+    entries = holding_order(entries, root, now)
     state['counts'] = {**counts(tasks), 'stalled_conversations': stalled,
                       'uncovered_messages': uncovered, 'uncovered_gated_messages': gated, 'phase_incomplete': int(incomplete)}
     return entries
@@ -767,7 +769,11 @@ def _apply(ledger, entries, config, root, revision, now, *, failed=()):
                     if decision and key in current: current[key]['decision'] = decision
             ledger.save()
             continue
-        for action in result['triage_actions']:
+        from .engagements import holding_order
+        action_by_id = {action['entry_id']: action for action in result['triage_actions']}
+        action_order = holding_order([frozen[action['entry_id']] for action in result['triage_actions']], root, now)
+        for source_entry in action_order:
+            action = action_by_id[source_entry['entry_id']]
             row = tasks.get(task_id)
             key = action['entry_id']
             if row['data'].get('triage_items', {}).get(key, {}).get('state') in {'applied', 'skipped', 'held'}:

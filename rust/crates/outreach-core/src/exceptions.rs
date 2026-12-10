@@ -5,7 +5,7 @@ use affairs::affairs;
 use board::submissions;
 use outreach_canon::{SerializeOptions, canonical, digest, dumps};
 use std::collections::{BTreeMap, BTreeSet};
-const CHECKS: [&str; 7] = [
+const CHECKS: [&str; 8] = [
     "send-registry",
     "delivery",
     "owner-draft",
@@ -13,6 +13,7 @@ const CHECKS: [&str; 7] = [
     "submissions",
     "affairs",
     "failed",
+    "engagements",
 ];
 const RECOVERY: [&str; 6] = [
     "requeue",
@@ -331,6 +332,9 @@ fn reviewed(row: &Value) -> Result<bool> {
         && review["binding"]["workflow_hash"] == row["request"]["workflow_hash"])
 }
 pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
+    let now = work["now"].as_f64().unwrap_or(0.);
+    crate::engagements::validate(&env.tables)?;
+    let engagement_health = crate::engagements::health(&env.tables, now);
     let quarantines = array(&work["send_journal_quarantines"]).to_vec();
     let rows = snapshot(work)?;
     for row in &rows {
@@ -706,6 +710,16 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
             );
         }
     }
+    for row in array(&engagement_health["items"]) {
+        add(
+            &mut items,
+            "engagements",
+            "row_id",
+            &row["id"],
+            "Overdue or deadline within 7 days",
+            format!("tables/{}.json", s(&row["table"])),
+        );
+    }
     items.sort_by_key(|i| {
         (
             CHECKS.iter().position(|c| i["check"] == *c).unwrap(),
@@ -714,6 +728,7 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
                 &i["paper_id"],
                 &i["affair_id"],
                 &i["asset"],
+                &i["row_id"],
             ])),
             py_str(&i["reason"]),
         )
@@ -758,7 +773,8 @@ pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
                 &i["task_id"],
                 &i["paper_id"],
                 &i["affair_id"],
-                &i["asset"]
+                &i["asset"],
+                &i["row_id"]
             ])),
             py_str(&i["reason"]),
             py_str(&i["evidence"])

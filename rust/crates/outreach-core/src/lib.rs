@@ -10,6 +10,7 @@ pub mod delivery;
 pub mod delivery_outcome;
 pub mod deposition_inventory;
 mod digest;
+pub mod engagements;
 pub mod envelopes;
 mod exceptions;
 pub mod gates;

@@ -157,7 +157,7 @@ pub fn dispatch_order(
             )
         });
     }
-    downstream_order(&ordered, config, correspondence)
+    crate::engagements::queued_order(&downstream_order(&ordered, config, correspondence))
 }
 
 /// Repair one admitted candidate in place. No per-pass repin allowance applies.
@@ -239,6 +239,7 @@ pub fn admit(
     ignore: &BTreeSet<String>,
     deferred: &BTreeMap<String, usize>,
 ) -> Result<Vec<Value>> {
+    crate::engagements::validate(&replay.environment.tables)?;
     let config = replay.environment.config.clone();
     if truth(&config["paused"]) {
         return Ok(vec![]);
@@ -253,6 +254,9 @@ pub fn admit(
     let mut rows = replay.rows("tasks").to_vec();
     for row in &mut rows {
         row["queue_order"] = replay.queue_order(row)?;
+        row["engagement_urgency"] = crate::engagements::key_value(
+            crate::engagements::task_urgency(row, &replay.environment.tables, replay.now),
+        );
     }
     let ordered = dispatch_order(&rows, &config, &correspondence, deferred, &quota_lanes);
     let owners = |r: &Value| -> BTreeSet<String> {

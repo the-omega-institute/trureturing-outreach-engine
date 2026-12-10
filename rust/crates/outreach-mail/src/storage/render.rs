@@ -664,16 +664,6 @@ fn template_values(template: &str, values: &BTreeMap<String, String>) -> StageRe
     Ok(out)
 }
 
-// Filesystem adapter supplies UTC time to the pure register renderer, matching
-// the operator's Python render command. No clock is read inside the core.
-#[allow(clippy::disallowed_methods)]
-fn view_clock() -> StageResult<f64> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64())
-        .map_err(|_| error("OSError", "Register view clock unavailable"))
-}
-
 pub(super) fn render_all(
     root: &Path,
     tables: &Value,
@@ -684,13 +674,22 @@ pub(super) fn render_all(
     for name in outreach_core::engagements::TABLES {
         let path = root.join("tables").join(format!("{name}.json"));
         if path.exists() {
-            registers[name] = read_json(&path)?;
+            registers[name] = read_json(&path).unwrap_or(Value::Null);
         }
     }
-    outreach_core::engagements::validate(&registers)?;
-    let register_views = outreach_core::engagements::views(&registers, view_clock()?);
+    let register_views = if outreach_core::engagements::validate(&registers).is_ok() {
+        outreach_core::engagements::views(&registers)
+    } else {
+        object([])
+    };
     render(root, tables, repo, labels)?;
     for (path, text) in register_views.as_object().expect("register views") {
+        if !root
+            .join(path.to_lowercase().replace(".md", ".json"))
+            .exists()
+        {
+            continue;
+        }
         fs::write(root.join(path), s(text))
             .map_err(|_| error("OSError", "Register view write failed"))?;
     }
@@ -731,9 +730,19 @@ pub(super) fn render_all(
     actions.extend([
         "- [用户归属、暂缓与决策记录](decisions.json)".into(),
         "".into(),
-        "- [表 4 · 引用与可引用地址](CITATIONS.md)".into(),
-        "- [表 5 · 合作项目](COLLABORATIONS.md)".into(),
-        "".into(),
+    ]);
+    for (name, link) in [
+        ("citations", "- [表 4 · 引用与可引用地址](CITATIONS.md)"),
+        ("collaborations", "- [表 5 · 合作项目](COLLABORATIONS.md)"),
+    ] {
+        if registers.get(name).is_some() {
+            actions.push(link.into());
+        }
+    }
+    if outreach_core::engagements::present(&registers) {
+        actions.push("".into());
+    }
+    actions.extend([
         "| 联系人 | 当前记录的下一步 | 归属／状态 |".into(),
         "| --- | --- | --- |".into(),
     ]);

@@ -2689,7 +2689,7 @@ def dispatch_order(rows, config=None, correspondence=(), deferred=None):
         ordered.sort(key=lambda r:(r['state']=='queued',
                      deferred.get(r['id'],len(deferred)) if r['state']=='queued' else 0))
     from .engagements import reorder_queued
-    return reorder_queued(downstream_order(ordered, config, correspondence))
+    return reorder_queued(downstream_order(ordered, config, correspondence), deferred)
 
 
 def queued_gates(row,tasks,revisions=None):
@@ -2995,8 +2995,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             deferred={new['id'] for old,new in zip(work,reordered) if old['id'] in deferred}
             work=reordered
             ordered=[r for r in work if 'history_task' not in r]
-        work = reorder_queued(work)
-        ordered = reorder_queued(ordered)
+        work = reorder_queued(work, priority)
+        ordered = reorder_queued(ordered, priority)
         # 1) observe live CMA work/recover failures, 2) admit queued work,
         # 3) collect completed results and retry newly available capacity,
         # 4) cleanup-only rows. Slot-releasing stops still precede admissions;
@@ -4185,7 +4185,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     from .pipeline import status as pipeline_status
     from .reply_holding import counts as holding_counts
     from .note_chain import refusal_counts as note_chain_refusals
-    from .engagements import health as engagement_health
+    from .engagements import health_fields as engagement_health
     rows=tasks.lane_rows()
     counts=tasks.counts()
     stored=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
@@ -4196,7 +4196,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
         task_checks.append({'task_id':record['id'],'check':json.loads(record['operator_check'])})
     rejected=ingest_rejections(tasks)
     return {'schema_version':1,'paused':config['paused'],
-            'overdue_engagements':engagement_health(ROOT,tasks.clock()),
+            **engagement_health(ROOT,tasks.clock()),
             'reply_holding':holding_counts(tasks),
             'note_chain_refusals':note_chain_refusals(tasks),
             'counts':counts,'counts_by_kind':tasks.counts('kind'),

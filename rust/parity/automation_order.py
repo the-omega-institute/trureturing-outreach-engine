@@ -53,6 +53,8 @@ def run():
     print(f'Automation ordering parity: {len(rows)} synthetic state/kind/boundary rows, '
           f'candidate counts by review limit {candidates}, five branches; '
           f'{comparisons} raw/projected/rotation/turn comparisons, all equal')
+    from engagements import run as register_parity
+    register_parity()
 
 
 if __name__ == '__main__':

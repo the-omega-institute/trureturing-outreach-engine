@@ -104,6 +104,12 @@ class SentEventsFixture(unittest.TestCase):
 
 
 class SentEventsTests(SentEventsFixture):
+    def test_bad_optional_register_cannot_abort_sent_reconciliation(self):
+        (self.root / 'tables/citations.json').write_text('{invalid')
+        self.assertEqual(self.tick()['events'], 1)
+        self.assertEqual(len(self.events()), 1)
+        self.commit.assert_called_once()
+
     def test_owner_draft_sent_uses_exact_sent_receipt_and_reviewed_headline(self):
         self.task()
         self.assertEqual(self.tick()['events'], 1)

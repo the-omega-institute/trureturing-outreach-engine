@@ -182,7 +182,7 @@ fn run() -> Result<()> {
         for name in outreach_core::engagements::TABLES {
             let path = root.join("tables").join(format!("{name}.json"));
             if path.exists() {
-                environment.tables[name] = json(&path)?;
+                environment.tables[name] = json(&path).unwrap_or(Value::Null);
             }
         }
     }

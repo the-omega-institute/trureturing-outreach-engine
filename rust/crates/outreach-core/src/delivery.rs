@@ -649,7 +649,6 @@ pub fn advance(
     ports: &mut impl DeliveryPorts,
     options: &Options,
 ) -> StageResult<()> {
-    crate::engagements::validate(&r.environment.tables)?;
     ports.mail_tick(true);
     let result = advance_inner(r, box_, registry, ports, options);
     ports.mail_tick(false);
@@ -943,8 +942,12 @@ fn recover_held_owner_drafts(
     }
     let mut rows = vec![];
     let mut candidates: Vec<_> = r.rows("tasks").iter().collect();
+    let urgency = crate::engagements::task_keys(r.rows("tasks"), &r.environment.tables, r.now);
     candidates.sort_by_cached_key(|row| {
-        crate::engagements::task_urgency(row, &r.environment.tables, r.now)
+        urgency
+            .get(s(&row["id"]))
+            .copied()
+            .unwrap_or(crate::engagements::NEUTRAL)
     });
     for row in candidates {
         if !owner_drafts::held_candidate(row)
@@ -1147,10 +1150,14 @@ fn advance_inner(
         })
         .cloned()
         .collect();
+    let urgency = crate::engagements::task_keys(&rows, &r.environment.tables, r.now);
     rows.sort_by_key(|row| {
         (
             group(row),
-            crate::engagements::task_urgency(row, &r.environment.tables, r.now),
+            urgency
+                .get(s(&row["id"]))
+                .copied()
+                .unwrap_or(crate::engagements::NEUTRAL),
             expected_cost(row, r),
             options
                 .previous

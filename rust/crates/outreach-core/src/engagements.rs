@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const SCHEMA: &str = "outreach.engagements.v1";
 pub const TABLES: [&str; 2] = ["citations", "collaborations"];
+pub const ERROR: &str = "Engagement registers unavailable";
 const MISSING: i64 = i64::MAX;
 pub type Urgency = (u8, u8, i64, i64);
 pub const NEUTRAL: Urgency = (2, 0, MISSING, MISSING);
@@ -57,8 +58,9 @@ pub fn validate(tables: &Value) -> Result<()> {
         let mut ids = BTreeSet::new();
         for row in array(&table[name]) {
             require(
-                row.is_object() && nonempty(&row["id"]),
-                "Missing engagement row id",
+                row.is_object()
+                    && crate::regex(r"^(cit|collab)-[a-z0-9-]{1,80}$")?.is_match(s(&row["id"])),
+                "Invalid engagement row id",
             )?;
             require(ids.insert(s(&row["id"])), "Duplicate engagement row id")?;
             for key in [
@@ -228,10 +230,70 @@ pub fn overdue(row: &Value, table: &str, now: f64) -> bool {
 
 /// Match the owning identity, then every scope carried by the register row.
 /// Never match only a co-recipient or let a different conversation raise urgency.
+fn identities(tables: &Value) -> Result<BTreeMap<String, String>> {
+    validate(tables)?;
+    // Registry owners are merged person ids. Resolve every historical record id
+    // through the same explicit aliases/refusal evidence as registry.people().
+    let mut identities = BTreeMap::new();
+    if tables.get("contacts").is_some() {
+        let mut source = tables.clone();
+        if source.get("refusals").is_none() {
+            source["refusals"] = object([("refusals", Value::Array(vec![]))]);
+        }
+        let persons = crate::registry::people(&source)?;
+        for person in &persons {
+            for record in array(&person["records"]) {
+                identities.insert(s(&record["id"]).to_owned(), s(&person["id"]).to_owned());
+            }
+        }
+    }
+    Ok(identities)
+}
+
+/// Validate and merge identities once per scheduling batch. A register fault
+/// removes every hint, rather than stopping a coordinator phase.
+pub fn task_keys(tasks: &[Value], tables: &Value, now: f64) -> BTreeMap<String, Urgency> {
+    if !present(tables) {
+        return BTreeMap::new();
+    }
+    let Ok(identities) = identities(tables) else {
+        return BTreeMap::new();
+    };
+    tasks
+        .iter()
+        .map(|task| {
+            (
+                s(&task["id"]).to_owned(),
+                scoped_urgency(task, tables, &identities, now),
+            )
+        })
+        .collect()
+}
+
 pub fn task_urgency(task: &Value, tables: &Value, now: f64) -> Urgency {
+    task_keys(std::slice::from_ref(task), tables, now)
+        .get(s(&task["id"]))
+        .copied()
+        .unwrap_or(NEUTRAL)
+}
+
+fn scoped_urgency(
+    task: &Value,
+    tables: &Value,
+    identities: &BTreeMap<String, String>,
+    now: f64,
+) -> Urgency {
     if task["kind"] != "reply" {
         return NEUTRAL;
     }
+    let person = |id: &Value| {
+        identities
+            .get(s(id))
+            .map(String::as_str)
+            .unwrap_or(s(id))
+            .to_owned()
+    };
+    let owner = person(&task["owner"]);
     let inputs = crate::results::effective_inputs(task);
     let thread = [
         &inputs["thread_id"],
@@ -258,7 +320,7 @@ pub fn task_urgency(task: &Value, tables: &Value, now: f64) -> Urgency {
         .filter(|row| {
             array(&row["contact_ids"])
                 .iter()
-                .any(|id| id == &task["owner"])
+                .any(|id| person(id) == owner)
                 && row.get("thread_id").is_none_or(|id| s(id) == thread)
                 && row
                     .get("conversation_id")
@@ -291,6 +353,10 @@ pub fn projected_key(task: &Value) -> Urgency {
 /// Exchange only queued reply positions. Other lanes, active collection and
 /// owner/capacity gates retain their existing positions and authority.
 pub fn queued_order(rows: &[Value]) -> Vec<Value> {
+    queued_order_deferred(rows, &BTreeMap::new())
+}
+
+pub fn queued_order_deferred(rows: &[Value], deferred: &BTreeMap<String, usize>) -> Vec<Value> {
     let eligible = |row: &&Value| row["kind"] == "reply" && row["state"] == "queued";
     let class = |row: &Value| {
         (
@@ -303,7 +369,15 @@ pub fn queued_order(rows: &[Value]) -> Vec<Value> {
         groups.entry(class(row)).or_default().push_back(row.clone());
     }
     for replies in groups.values_mut() {
-        replies.make_contiguous().sort_by_key(projected_key);
+        replies.make_contiguous().sort_by_key(|row| {
+            (
+                deferred
+                    .get(s(&row["id"]))
+                    .copied()
+                    .unwrap_or(deferred.len()),
+                projected_key(row),
+            )
+        });
     }
     rows.iter()
         .map(|row| {
@@ -320,8 +394,24 @@ pub fn queued_order(rows: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Public-safe health: stable row ids, table identifiers and counts only.
+pub fn present(tables: &Value) -> bool {
+    TABLES.iter().any(|name| tables.get(name).is_some())
+}
+
+pub fn public_id(id: &Value) -> String {
+    format!("row-{}", &outreach_canon::sha256(s(id).as_bytes())[..12])
+}
+
+/// Public-safe health: hashed row ids, table identifiers and counts only.
 pub fn health(tables: &Value, now: f64) -> Value {
+    if validate(tables).is_err() {
+        return object([
+            ("counts", object(TABLES.map(|name| (name, 0.into())))),
+            ("items", Value::Array(vec![])),
+            ("error", string(ERROR)),
+            ("error_count", 1.into()),
+        ]);
+    }
     let mut items = Vec::new();
     for table in TABLES {
         let mut rows: Vec<_> = array(&tables[table][table])
@@ -329,10 +419,12 @@ pub fn health(tables: &Value, now: f64) -> Value {
             .filter(|row| overdue(row, table, now))
             .collect();
         rows.sort_by_key(|row| (urgency(row, now), s(&row["id"])));
-        items.extend(
-            rows.into_iter()
-                .map(|row| object([("table", string(table)), ("id", row["id"].clone())])),
-        );
+        items.extend(rows.into_iter().map(|row| {
+            object([
+                ("table", string(table)),
+                ("id", string(public_id(&row["id"]))),
+            ])
+        }));
     }
     object([
         (
@@ -363,9 +455,19 @@ fn cell(value: &Value) -> String {
         .replace(['\n', '\r'], "<br>")
 }
 
-pub fn views(tables: &Value, now: f64) -> Value {
+pub fn views(tables: &Value) -> Value {
     let mut outputs = object([]);
     for table in TABLES {
+        // Checked views describe the register snapshot, never the wall clock.
+        let snapshot_micros = array(&tables[table][table])
+            .iter()
+            .filter_map(|row| {
+                gates::instant_micros(&row["updated_at"])
+                    .or_else(|| day(&row["updated_at"]).map(|d| (d - 719_163) * 86_400_000_000))
+            })
+            .max()
+            .unwrap_or(0);
+        let now = snapshot_micros.div_euclid(86_400_000_000) as f64 * 86400.;
         let (title, headings, fields): (&str, &str, &[&str]) = if table == "citations" {
             (
                 "4 · 引用与可引用地址",
@@ -391,7 +493,7 @@ pub fn views(tables: &Value, now: f64) -> Value {
         let mut lines = vec![
             format!("# {title}"),
             String::new(),
-            "逾期与临近截止事项优先；署名决定仍由所有者作出。登记不授予发送或发表权限。".into(),
+            "提醒与排序截至本表最近更新的 UTC 日期；当前逾期状态见健康输出。署名决定仍由所有者作出。登记不授予发送或发表权限。".into(),
             String::new(),
             format!(
                 "| {headings} | 联系人编号 | 状态 | 下一步归属 | 我方等待起日 | 对方截止日 | 截止依据 | 证据 | 下一步 | 更新时间 | 提醒 |"
@@ -524,24 +626,32 @@ pub fn request(input: &Value) -> Result<Value> {
         "validate" => object(TABLES.map(|name| (name, array(&tables[name][name]).len().into()))),
         "urgency" => key_value(urgency(&input["row"], now)),
         "keys" => Value::Object(
-            array(&input["tasks"])
-                .iter()
-                .map(|task| {
-                    (
-                        s(&task["id"]).to_owned(),
-                        key_value(task_urgency(task, tables, now)),
-                    )
-                })
+            task_keys(array(&input["tasks"]), tables, now)
+                .into_iter()
+                .map(|(id, key)| (id, key_value(key)))
                 .collect(),
         ),
         "queued-order" => Value::Array(
-            queued_order(array(&input["tasks"]))
-                .into_iter()
-                .map(|row| row["id"].clone())
-                .collect(),
+            queued_order_deferred(
+                array(&input["tasks"]),
+                &input["deferred"]
+                    .as_object()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|(id, value)| {
+                                value.as_u64().map(|n| (id.clone(), n as usize))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )
+            .into_iter()
+            .map(|row| row["id"].clone())
+            .collect(),
         ),
         "health" => health(tables, now),
-        "views" => views(tables, now),
+        "views" => views(tables),
         "patch" => {
             if let Some(source_refs) = input.get("source_refs") {
                 sourced_patch(tables, &input["patch"], source_refs)?

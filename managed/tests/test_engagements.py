@@ -1,9 +1,11 @@
 """Synthetic register, native-policy and coordinator integration acceptance."""
 import copy
+import hashlib
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,7 +19,7 @@ from test_tasks import use_fixture_workflow_revisions
 NOW = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
 
 
-def citation(identity='cite-a', **fields):
+def citation(identity='cit-a', **fields):
     return {'id': identity, 'kind': 'request', 'contact_ids': ['contact-a'],
             'citing_party': 'Synthetic correspondent', 'citing_work': 'Synthetic work',
             'cited_item': 'result-synthetic', 'status': 'requested', 'ball': 'us',
@@ -71,7 +73,7 @@ class EngagementTests(unittest.TestCase):
         self.assertEqual(set((self.root / 'tables').iterdir()), before)
 
     def test_valid_tables_and_published_citation_without_contacts(self):
-        self.table('citations', [citation(), citation('cite-public', kind='published', contact_ids=[], ball='none')])
+        self.table('citations', [citation(), citation('cit-public', kind='published', contact_ids=[], ball='none')])
         self.table('collaborations', [collaboration()])
         self.assertEqual(e.validate(self.root), {'citations': 2, 'collaborations': 1})
 
@@ -102,11 +104,11 @@ class EngagementTests(unittest.TestCase):
             with self.assertRaises(GateError): e.validate(self.root)
 
     def test_urgency_tiers_dates_kind_and_waiting_tiebreaks(self):
-        rows = [collaboration(), citation('fresh', waiting_since='2026-12-09'),
-                citation('older'), citation('near', deadline='2026-12-17'),
-                collaboration('late', deadline='2026-12-09'), citation('theirs', ball='them')]
+        rows = [collaboration(), citation('cit-fresh', waiting_since='2026-12-09'),
+                citation('cit-older'), citation('cit-near', deadline='2026-12-17'),
+                collaboration('collab-late', deadline='2026-12-09'), citation('cit-theirs', ball='them')]
         order = sorted(rows, key=lambda r: e.urgency(r, NOW))
-        self.assertEqual([r['id'] for r in order], ['late', 'near', 'older', 'fresh', 'collab-a', 'theirs'])
+        self.assertEqual([r['id'] for r in order], ['collab-late', 'cit-near', 'cit-older', 'cit-fresh', 'collab-a', 'cit-theirs'])
         self.assertEqual(e.urgency(citation(deadline='2026-12-18'), NOW)[0], 1)
 
     def test_owner_and_thread_scope_and_effective_inputs(self):
@@ -200,7 +202,7 @@ class EngagementTests(unittest.TestCase):
         with patch.object(control, 'ROOT', self.root), patch('managed.pipeline.status', return_value={}):
             result = control.status_summary(tasks, {'paused': False})
         self.assertEqual(result['overdue_engagements']['counts']['citations'], 1)
-        self.assertEqual(result['overdue_engagements']['items'], [{'table': 'citations', 'id': 'cite-a'}])
+        self.assertEqual(result['overdue_engagements']['items'], [{'table': 'citations', 'id': public_id('cit-a')}])
 
     def test_render_integrates_views_and_checks_staleness(self):
         self.table('citations', [citation(citing_work='A | B\n<synthetic>')])
@@ -216,8 +218,6 @@ class EngagementTests(unittest.TestCase):
 
     def test_legacy_views_remain_valid_before_optional_tables_arrive(self):
         registry.render(self.root)
-        for name in ('CITATIONS', 'COLLABORATIONS'):
-            (self.root / 'tables' / (name + '.md')).unlink()
         actions = self.root / 'tables/ACTIONS.md'
         actions.write_text(actions.read_text().replace('- [表 4 · 引用与可引用地址](CITATIONS.md)\n'
             '- [表 5 · 合作项目](COLLABORATIONS.md)\n\n', ''))
@@ -227,16 +227,16 @@ class EngagementTests(unittest.TestCase):
             self.assertEqual(e.health(self.root, NOW)['items'], [])
 
     def test_health_boundaries_ids_only_and_exception_lines(self):
-        self.table('citations', [citation(), citation('fresh', waiting_since='2026-12-08'),
-                                citation('near', waiting_since='2026-12-10', deadline='2026-12-17', deadline_evidence='synthetic:deadline')])
-        self.table('collaborations', [collaboration(waiting_since='2026-12-06'), collaboration('fresh-joint')])
+        self.table('citations', [citation(), citation('cit-fresh', waiting_since='2026-12-08'),
+                                citation('cit-near', waiting_since='2026-12-10', deadline='2026-12-17', deadline_evidence='synthetic:deadline')])
+        self.table('collaborations', [collaboration(waiting_since='2026-12-06'), collaboration('collab-fresh-joint')])
         health = e.health(self.root, NOW)
         self.assertEqual(health['counts'], {'citations': 2, 'collaborations': 1})
         self.assertNotIn('Synthetic', json.dumps(health))
         inventory = exceptions.inventory({}, self.root, now=NOW)
         text = exceptions.render(inventory, 'text')
-        self.assertIn('engagements cite-a:', text)
-        self.assertIn('engagements collab-a:', text)
+        self.assertIn('engagements ' + public_id('cit-a') + ':', text)
+        self.assertIn('engagements ' + public_id('collab-a') + ':', text)
         self.assertNotIn('Synthetic', text)
 
     def test_evidence_patch_add_update_replay_and_failure_before_writes(self):
@@ -285,8 +285,173 @@ class EngagementTests(unittest.TestCase):
         with patch.object(maintenance, 'ROOT', self.root), patch.object(maintenance, 'load_config', return_value={'paused': False}), \
              patch.object(maintenance, 'check_config'), patch.object(registry, 'validate', return_value={}), \
              patch('managed.submissions.counts', return_value={}):
-            self.assertEqual(maintenance.check()['citations'], 0)
+            self.assertNotIn('citations', maintenance.check())
             self.table('citations', [citation()])
             self.assertEqual(maintenance.check()['citations'], 1)
             self.write('unknown', {})
             with self.assertRaisesRegex(ValueError, 'inventory'): maintenance.check()
+
+    def maintenance_setup(self):
+        for name in maintenance.TABLES:
+            if not (self.root / 'tables' / (name + '.json')).exists():
+                self.write(name, {})
+        self.write('results', {'source_commit': 'a' * 40, 'results': []})
+        self.write('projects', {'projects': []})
+        self.write('workspaces', {'workspaces': []})
+        self.enterContext(patch.object(maintenance, 'ROOT', self.root))
+        self.enterContext(patch.object(maintenance, 'load_config', return_value={'paused': False}))
+        self.enterContext(patch.object(maintenance, 'check_config'))
+
+    def test_python_only_coverage_and_registry_checks_with_present_registers(self):
+        self.maintenance_setup()
+        self.table('citations', [citation()])
+        self.table('collaborations', [collaboration()])
+        with patch.object(e, 'call_native', side_effect=FileNotFoundError('Synthetic missing helper')):
+            registry.render(self.root)
+            registry.validate(self.root)
+            self.assertEqual(maintenance.check()['citations'], 1)
+            self.table('citations', [citation(deadline='2026-12-11')])
+            with self.assertRaises(GateError): maintenance.check()
+            with self.assertRaises(GateError): registry.render(self.root, check=True)
+
+    def test_ordinary_render_absent_registers_changes_no_files(self):
+        registry.render(self.root)
+        before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
+        registry.render(self.root)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
+        for name in e.TABLES:
+            self.assertFalse((self.root / 'tables' / (name.upper() + '.md')).exists())
+        self.assertNotIn('CITATIONS', (self.root / 'tables/ACTIONS.md').read_text())
+
+    def test_each_register_view_and_action_link_requires_its_json(self):
+        for table, row in (('citations', citation()), ('collaborations', collaboration())):
+            self.table(table, [row])
+            registry.render(self.root)
+            self.assertTrue((self.root / 'tables' / (table.upper() + '.md')).exists())
+            other = next(name for name in e.TABLES if name != table)
+            self.assertNotIn(other.upper() + '.md', (self.root / 'tables/ACTIONS.md').read_text())
+            (self.root / 'tables' / (table + '.json')).unlink()
+            (self.root / 'tables' / (table.upper() + '.md')).unlink()
+
+    def test_checked_views_are_independent_of_wall_clock_and_explicit_now(self):
+        self.table('citations', [citation(waiting_since='2026-12-09', deadline='2026-12-18',
+                                         deadline_evidence='synthetic:deadline')])
+        registry.render(self.root)
+        before = e.views(self.root, NOW)
+        with patch.object(e.time, 'time', return_value=NOW.timestamp() + 30 * 86400):
+            registry.render(self.root, check=True)
+            self.assertEqual(e.views(self.root), before)
+            self.assertEqual(e.views(self.root, NOW.timestamp() + 30 * 86400), before)
+        self.assertEqual(e.health(self.root, NOW)['items'], [])
+        self.assertEqual(e.health(self.root, NOW.timestamp() + 30 * 86400)['counts']['citations'], 1)
+
+    def test_all_hint_entry_points_fall_back_on_register_and_helper_errors(self):
+        rows = [self.task('ordinary'), self.task('due', 'contact-b')]
+        entries = [{'entry_id': row['id'], 'owner': row['owner'], 'conversation': 'synthetic-thread'} for row in rows]
+        self.table('citations', [citation(contact_ids=['contact-b'])])
+        tasks = Tasks(self.root / 'status.sqlite3', clock=lambda: NOW.timestamp())
+        self.addCleanup(tasks.close)
+        errors = [FileNotFoundError('PRIVATE'), subprocess.TimeoutExpired('PRIVATE', 30),
+                  subprocess.CalledProcessError(1, 'PRIVATE', stderr=b'PRIVATE'),
+                  json.JSONDecodeError('PRIVATE', 'PRIVATE', 0), GateError('PRIVATE')]
+        for error in errors:
+            with self.subTest(error=type(error).__name__), patch.object(e, 'call_native', side_effect=error):
+                self.assertEqual(e.keys(rows, self.root, NOW), {})
+                self.assertEqual(e.annotate(rows, self.root, NOW), rows)
+                self.assertEqual(e.ordered(rows, self.root, NOW), rows)
+                self.assertEqual(e.holding_order(entries, self.root, NOW), entries)
+                annotated = [{**rows[0], 'engagement_urgency': (2, 0, 0, 0)},
+                             {**rows[1], 'engagement_urgency': (0, 0, 0, 0)}]
+                self.assertEqual(e.reorder_queued(annotated), annotated)
+                self.assertEqual(e.health(self.root, NOW), {
+                    'counts': {'citations': 0, 'collaborations': 0}, 'items': [],
+                    'error': e.ERROR, 'error_count': 1})
+                text = exceptions.render(exceptions.inventory({}, self.root, now=NOW), 'text')
+                self.assertIn(e.ERROR, text)
+                self.assertIn('engagements=1', text)
+                self.assertNotIn('PRIVATE', text)
+                with patch.object(control, 'ROOT', self.root), patch('managed.pipeline.status', return_value={}):
+                    status = control.status_summary(tasks, {'paused': False})
+                    self.assertEqual(status['overdue_engagements']['error_count'], 1)
+                self.assertEqual(automation.work(tasks, self.root)['overdue_engagements']['error'], e.ERROR)
+        for value in ({'schema_version': 1, 'citations': [citation(deadline='2026-12-11')]},
+                      {'schema_version': 1, 'citations': [citation(contact_ids=['renamed'])]}, None):
+            self.write('citations', value)
+            self.assertEqual(e.keys(rows, self.root, NOW), {})
+            self.assertEqual(e.health(self.root, NOW)['error_count'], 1)
+            registry.render(self.root)  # Sent/ordinary view refresh cannot abort.
+            with self.assertRaises(GateError): registry.render(self.root, check=True)
+        (self.root / 'tables/citations.json').write_text('{invalid')
+        self.assertEqual(e.keys(rows, self.root, NOW), {})
+        self.assertEqual(e.health(self.root, NOW)['error_count'], 1)
+        registry.render(self.root)
+
+    def test_native_normalizes_helper_failures_to_gate_errors(self):
+        for error in (FileNotFoundError('PRIVATE'), subprocess.TimeoutExpired('PRIVATE', 30),
+                      subprocess.CalledProcessError(1, 'PRIVATE', stderr=b'PRIVATE'),
+                      json.JSONDecodeError('PRIVATE', 'PRIVATE', 0)):
+            with self.subTest(error=type(error).__name__), patch.object(e, 'call_native', side_effect=error):
+                with self.assertRaises(GateError) as caught:
+                    e.native('validate')
+                self.assertNotIn('PRIVATE', str(caught.exception))
+
+    def test_deferral_rotation_precedes_urgency_in_both_admission_modes(self):
+        self.table('citations', [citation(contact_ids=['contact-b'])])
+        rows = e.annotate([self.task('ordinary'), self.task('due', 'contact-b')], self.root, NOW)
+        priority = {'ordinary': 0}
+        for enabled in (False, True):
+            config = {'sandbox_pool': {'prioritize_correspondence_notes': enabled}}
+            ordered = control.dispatch_order(rows, config, deferred=priority)
+            self.assertEqual([r['id'] for r in ordered], ['ordinary', 'due'])
+            self.assertEqual([r['id'] for r in e.reorder_queued(ordered, priority)], ['ordinary', 'due'])
+            self.assertEqual([r['id'] for r in control.dispatch_order(rows, config)], ['due', 'ordinary'])
+
+    def test_alias_record_and_later_merge_keep_association_and_scope(self):
+        self.table('citations', [citation(contact_ids=['contact-b'], conversation_id='thread-b')])
+        contacts = registry.read(self.root, 'contacts')
+        for merge in ('aliases', 'alias_of', 'canonical_email', 'salutation', 'refusal'):
+            merged = copy.deepcopy(contacts)
+            if merge == 'salutation':
+                merged['contacts'][1]['salutation'] = {'verified': True, 'emails': ['a@example.invalid']}
+            elif merge == 'refusal':
+                self.write('refusals', {'refusals': [{'emails': ['a@example.invalid', 'b@example.invalid']}]})
+            else:
+                merged['contacts'][1]['relationship'] = {merge: ['a@example.invalid'] if merge == 'aliases' else 'a@example.invalid'}
+            self.write('contacts', merged)
+            person, = registry.people(self.root)
+            self.assertEqual(person['id'], 'contact-a')
+            matching = self.task('matching', person['id'], thread_id='thread-b')
+            self.assertEqual(e.keys([matching], self.root, NOW)['matching'][0], 1)
+            matching['request']['inputs']['thread_id'] = 'thread-a'
+            self.assertEqual(e.keys([matching], self.root, NOW)['matching'][0], 2)
+        self.write('refusals', {'refusals': []})
+
+    def test_absent_registers_preserve_legacy_status_inventory_and_maintenance_keys(self):
+        self.maintenance_setup()
+        registry.render(self.root)
+        self.assertNotIn('citations', maintenance.check())
+        self.assertNotIn('collaborations', maintenance.check())
+        self.assertNotIn('engagements', exceptions.inventory({}, self.root, now=NOW)['counts'])
+        tasks = Tasks(self.root / 'status.sqlite3', clock=lambda: NOW.timestamp())
+        self.addCleanup(tasks.close)
+        with patch.object(control, 'ROOT', self.root), patch('managed.pipeline.status', return_value={}):
+            self.assertNotIn('overdue_engagements', control.status_summary(tasks, {'paused': False}))
+        self.assertNotIn('overdue_engagements', automation.work(tasks, self.root))
+
+    def test_row_id_validation_and_public_outputs_never_expose_plain_ids(self):
+        for identity in ('cit-', 'cite-a', 'collab-A', 'cit-name_topic', 'cit-' + 'a' * 81, 'cit-a\n'):
+            self.table('citations', [citation(identity)])
+            with self.subTest(identity=identity), self.assertRaises(GateError): e.validate(self.root)
+            with self.assertRaises(GateError): e.native('validate', tables=e.load(self.root), now=0)
+        identity = 'cit-synthetic-private-topic'
+        self.table('citations', [citation(identity)])
+        health = e.health(self.root, NOW)
+        self.assertEqual(health['items'][0]['id'], public_id(identity))
+        self.assertNotIn(identity, json.dumps(health))
+        self.assertNotIn(identity, exceptions.render(exceptions.inventory({}, self.root, now=NOW)))
+        registry.render(self.root)
+        self.assertIn(identity, (self.root / 'tables/CITATIONS.md').read_text())
+
+
+def public_id(identity):
+    return 'row-' + hashlib.sha256(identity.encode()).hexdigest()[:12]

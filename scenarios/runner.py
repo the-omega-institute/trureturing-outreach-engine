@@ -194,6 +194,10 @@ def execute(case, *, capture=False):
                 # Delivery selects original readback handles through the pure
                 # Rust journal reducer, including on the legacy non-journal path.
                 request = json.loads(kw.get('input', '{}'))
+                if (case['stage'] in {'delivery', 'collection'}
+                        and request.get('schema') == 'outreach.engagements.v1'
+                        and request.get('operation') in {'keys', 'queued-order', 'health'}):
+                    return native_run(args, *a, **kw)
                 if (case['stage'] == 'pool' and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
                         and request.get('operation') in {'validate', 'observe', 'replacement',
                             'create-due', 'quota', 'quota-waiting', 'clear'}):

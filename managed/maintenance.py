@@ -44,7 +44,7 @@ def check():
     submissions=submission_counts(read('submissions'))
     return {'schema_version':1,'contacts':len(read('contacts')['contacts']),
         'contact_map':registry,
-        **engagements,
+        **{name: count for name, count in engagements.items() if name in inventory},
         'submissions':submissions,
         'threads':len(read('threads')['lines']),'results':len(read('results')['results']),
         'notes':dict(Counter(r['note_status'] for r in read('results')['results'])),

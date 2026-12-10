@@ -260,13 +260,17 @@ def inventory(work, root=ROOT, now=None):
             add('failed', row['id'], 'Failed task has no requeue/recovery exit; last_error=' +
                 error_type(data.get('last_error') or data.get('reason')), 'data.reason/last_error/continuation_id')
 
-    from .engagements import health
-    for row in health(root, now)['items']:
+    from .engagements import health_fields
+    report = health_fields(root, now).get('overdue_engagements')
+    checks = CHECKS if report is not None else CHECKS[:-1]
+    if report and report.get('error'):
+        add('engagements', 'registers', report['error'], 'tables/citations.json; tables/collaborations.json', key='row_id')
+    for row in (report or {}).get('items', []):
         add('engagements', row['id'], 'Overdue or deadline within 7 days',
             'tables/' + row['table'] + '.json', key='row_id')
     items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset') or i.get('row_id'), i['reason']))
     counts = Counter(i['check'] for i in items)
-    return {'counts': {check: counts[check] for check in CHECKS}, 'items': items}
+    return {'counts': {check: counts[check] for check in checks}, 'items': items}
 
 
 def render(result, format='json'):

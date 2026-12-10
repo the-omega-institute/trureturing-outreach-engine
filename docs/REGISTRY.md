@@ -15,7 +15,8 @@ data roots also pass view checking before these optional tables/views arrive.
 Present JSON and existing views are always checked, including malformed files.
 The core inventory continues to reject unknown JSON tables.
 
-Every row has a unique nonempty `id`, `contact_ids`, `status`, `ball` (`us`,
+Every row has a unique `id` matching `^(cit|collab)-[a-z0-9-]{1,80}$`,
+`contact_ids`, `status`, `ball` (`us`,
 `them`, `none`), `waiting_since`, `deadline`, `deadline_evidence`, `evidence`,
 `next_action`, and `updated_at`. Contact IDs identify records in `contacts.json`.
 `waiting_since` and `deadline` are `YYYY-MM-DD` dates or null; our next step
@@ -37,24 +38,45 @@ times may be null or use the date/timestamp format above. Status is one of
 `proposed`, `active`, `drafting`, `submitted`, `published`, `paused`, or `closed`.
 Authorship records the stated agreement; it never grants owner authorization.
 
-The Rust `engagements` module owns validation, urgency, health, view rendering,
-and full-row upserts. Python passes files and projected scheduling fields through
-the existing `outreach-creation-recovery` helper. Urgency uses UTC calendar days:
+The Rust `engagements` module owns urgency, health and full-row upserts, and
+provides the reference validator and renderer. A read-only Python compatibility
+validator/renderer supports coverage and registry commands without the native
+binary; synthetic parity tests check it against Rust. Python passes projected
+scheduling fields through the existing `outreach-creation-recovery` helper.
+Contact record ids resolve through the registry's explicit person/alias merge,
+so recorded aliases and later merges retain their scheduling association.
+Urgency uses UTC calendar days:
 our deadline on or before today + 7 is tier 0, our other next steps are tier 1,
 and other rows are tier 2. Tier 1 puts citation requests before collaborations;
 deadlines and then waiting dates sort ascending, with null dates last. Stable
-existing queue order breaks ties. Automation keeps its existing priority classes
+existing queue order breaks ties. Saved advance deferrals precede urgency within
+each reply admission class. Automation keeps its existing priority classes
 and reserved fairness turn. Queued replies exchange positions within their
 existing continuation/owner admission classes, and
 delivery retains its existing groups. Every ordinary review, owner route,
 mailbox gate, creation cap and capacity check remains authoritative.
 
-Tick status, work inventories and exception output expose overdue register IDs
+Tick status, work inventories and exception output expose hashed overdue register IDs
 and counts. Citation requests waiting more than two UTC calendar days and
 collaborations waiting more than three are overdue when the ball is with us.
 Our deadlines within seven days, including past deadlines, also appear. Public
-health contains only table identifiers, row IDs and counts. Reading views have
-Chinese headings, retain source evidence, and put these rows first.
+health contains only table identifiers, `row-` followed by the first 12 lowercase
+hexadecimal characters of SHA-256 of the UTF-8 row id, and counts. Plain ids stay
+in private data-branch views and operator patch commands; never put them in CI,
+coverage or tick diagnostics. Validation errors use fixed messages, without row
+values. A register error (including unavailable/timed-out native helpers) removes
+all engagement ordering hints and reports `Engagement registers unavailable`
+with `error_count: 1` in health; it cannot stop a tick. Explicit maintenance and
+registry checks still reject invalid data. When both JSON files are absent,
+status, exception and maintenance output retains its original keys, ordinary
+renders create neither optional view and add no optional ACTIONS links. Each
+view/link is introduced only for its corresponding JSON table.
+
+Reading views have Chinese headings and retain source evidence and plain ids.
+They put overdue rows first as of the latest `updated_at` UTC calendar day in
+that table (1970-01-01 for an empty table). This snapshot date is derived solely
+from table bytes, so checked views do not become stale at midnight. Current
+overdue status is computed from the explicit current time in health output.
 
 An operator can audit a complete-row patch with:
 

@@ -22,7 +22,6 @@ pub struct StatusInput {
     pub details: Option<StatusDetails>,
 }
 pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
-    crate::engagements::validate(&env.tables)?;
     if env.config.get("paused").is_none() {
         return Err(Error::new("Missing paused"));
     }
@@ -203,13 +202,9 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             }
         }
     }
-    Ok(object([
+    let mut output = object([
         ("schema_version", 1.into()),
         ("paused", env.config["paused"].clone()),
-        (
-            "overdue_engagements",
-            crate::engagements::health(&env.tables, input.now),
-        ),
         (
             "reply_holding",
             object(
@@ -279,5 +274,14 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             "task_cleanup_operator_checks",
             Value::Array(input.task_cleanup_checks),
         ),
-    ]))
+    ]);
+    if crate::engagements::present(&env.tables) {
+        // Insert in the same position as Python's compact status.
+        output.as_object_mut().expect("status object").shift_insert(
+            2,
+            "overdue_engagements".into(),
+            crate::engagements::health(&env.tables, input.now),
+        );
+    }
+    Ok(output)
 }

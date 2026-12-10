@@ -747,7 +747,7 @@ def work(tasks, root, config=None):
     """The user-started Claude loop consumes one complete actionable inventory."""
     from .daily_local import status as daily_status
     from .reply_holding import counts as holding_counts, owner_escalations
-    from .engagements import health as engagement_health
+    from .engagements import health_fields as engagement_health
     view_now = getattr(tasks, 'clock', lambda: None)()
     from .author_contacts import pending as pending_authors
     from .sandbox_pool import summary as pool_summary
@@ -991,7 +991,7 @@ def work(tasks, root, config=None):
         })
     return {'lanes': lane_summary(rows, config, correspondence),
             'reply_holding':holding_counts(tasks),
-            'overdue_engagements':engagement_health(root,view_now),
+            **engagement_health(root,view_now),
             'holding_escalations':owner_escalations(tasks),
             'mailbox_account': mailbox.get('account') or config.get('mailbox', {}).get('account'),
             'correspondence_note_queue': queued_notes,

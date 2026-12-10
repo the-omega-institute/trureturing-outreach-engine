@@ -333,7 +333,6 @@ fn reviewed(row: &Value) -> Result<bool> {
 }
 pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
     let now = work["now"].as_f64().unwrap_or(0.);
-    crate::engagements::validate(&env.tables)?;
     let engagement_health = crate::engagements::health(&env.tables, now);
     let quarantines = array(&work["send_journal_quarantines"]).to_vec();
     let rows = snapshot(work)?;
@@ -710,6 +709,16 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
             );
         }
     }
+    if engagement_health.get("error").is_some() {
+        add(
+            &mut items,
+            "engagements",
+            "row_id",
+            &string("registers"),
+            crate::engagements::ERROR,
+            "tables/citations.json; tables/collaborations.json".to_owned(),
+        );
+    }
     for row in array(&engagement_health["items"]) {
         add(
             &mut items,
@@ -736,6 +745,7 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
     let counts = Value::Object(
         CHECKS
             .into_iter()
+            .filter(|c| *c != "engagements" || crate::engagements::present(&env.tables))
             .map(|c| {
                 (
                     c.into(),

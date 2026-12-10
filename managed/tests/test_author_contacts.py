@@ -90,6 +90,11 @@ class AuthorContactsTests(unittest.TestCase):
             authors.advance(ledger, config, self.root, 'secret')
         self.assertEqual(len(registry.people(self.root)), 1)
         self.assertEqual(commit.call_count, 1)
+        paths = commit.call_args.args[0]
+        self.assertNotIn('tables/CITATIONS.md', paths)
+        self.assertNotIn('tables/COLLABORATIONS.md', paths)
+        self.assertFalse((self.root / 'tables/CITATIONS.md').exists())
+        self.assertFalse((self.root / 'tables/COLLABORATIONS.md').exists())
         self.assertEqual(push.call_count, 1)
         self.assertEqual(self.tasks.get(self.row['id'])['data']['author_contacts_reconciled']['phase'], 'reconciled')
 
@@ -103,6 +108,17 @@ class AuthorContactsTests(unittest.TestCase):
         self.assertEqual(registry.people(self.root), [])
         row = self.tasks.get(self.row['id'])
         self.assertTrue(row['data']['author_contacts_reconciled']['skipped'])
+
+    def test_invalid_optional_register_does_not_stage_a_missing_view(self):
+        from types import SimpleNamespace
+        self.reviewed()
+        (self.root / 'tables/citations.json').write_text('{invalid')
+        ledger = SimpleNamespace(tasks=self.tasks, save=lambda **kwargs: None)
+        config = {'paused': False, 'independent_review': {'enabled': True, 'register_author_contacts': True}}
+        with patch('managed.data_writes.commit_paths') as commit, patch('managed.data_writes.push'):
+            authors.advance(ledger, config, self.root, 'secret')
+        self.assertNotIn('tables/CITATIONS.md', commit.call_args.args[0])
+        self.assertEqual(self.tasks.get(self.row['id'])['data']['author_contacts_reconciled']['phase'], 'reconciled')
 
     def test_production_rejects_a_forged_pass_before_registry_writes(self):
         from types import SimpleNamespace

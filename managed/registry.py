@@ -1119,8 +1119,19 @@ def registry_handoff(root):
 
 def render(root=ROOT, check=False, paths=None):
     root = Path(root); persons = people(root); refusals = read(root, 'refusals')['refusals']; positive_data = read(root, 'positive'); positives = positive_data['entries']
-    registers = not check or any((root / 'tables' / name).exists() for name in
-        ('citations.json', 'collaborations.json', 'CITATIONS.md', 'COLLABORATIONS.md'))
+    from .engagements import TABLES as register_tables, views as engagement_views
+    registers = [name for name in register_tables if (root / 'tables' / (name + '.json')).exists()]
+    register_views = {}
+    if registers or check and any((root / 'tables' / (name.upper() + '.md')).exists() for name in register_tables):
+        try:
+            register_views = {name: text for name, text in engagement_views(root).items()
+                              if name.split('/')[-1].split('.')[0].lower() in registers
+                              or check and (root / name).exists()}
+        except Exception:
+            # Register corruption must fail explicit checks, but cannot stop Sent
+            # reconciliation or other ordinary coordinator view refreshes.
+            if check:
+                raise
     rows = [(p, activity(p), boundaries(p, refusals)) for p in persons]
     counts = Counter(status(p, a, b) for p, a, b in rows)
     sent = sum(bool(a['last_out']) for _, a, _ in rows)
@@ -1161,8 +1172,9 @@ def render(root=ROOT, check=False, paths=None):
         '这是联络表和决策记录的阅读视图，不新增一套手工状态。新任务先查表 3；已有联系人继续更新表 1；好评进入表 2。', '',
         *registry_handoff(root),
         '- [用户归属、暂缓与决策记录](decisions.json)', '',
-        *(['- [表 4 · 引用与可引用地址](CITATIONS.md)',
-           '- [表 5 · 合作项目](COLLABORATIONS.md)', ''] if registers else []),
+        *(['- [表 4 · 引用与可引用地址](CITATIONS.md)'] if 'citations' in registers else []),
+        *(['- [表 5 · 合作项目](COLLABORATIONS.md)'] if 'collaborations' in registers else []),
+        *([''] if registers else []),
         '| 联系人 | 当前记录的下一步 | 归属／状态 |', '| --- | --- | --- |']
     for person, detail, blocked in rows:
         if blocked: continue
@@ -1180,11 +1192,7 @@ def render(root=ROOT, check=False, paths=None):
     outputs = {'README.md': homepage, 'tables/CONTACTS.md': '\n'.join(contacts) + '\n',
                'tables/POSITIVE.md': '\n'.join(positive) + '\n', 'tables/REFUSALS.md': '\n'.join(refusal_view) + '\n',
                'tables/ACTIONS.md': '\n'.join(actions) + '\n'}
-    from .engagements import views as engagement_views
-    if registers:
-        outputs.update({name: text for name, text in engagement_views(root).items()
-                        if not check or (root / name).exists()
-                        or (root / name.lower().replace('.md', '.json')).exists()})
+    outputs.update(register_views)
     stale = []
     for name, text in outputs.items():
         if paths is not None and name not in paths: continue

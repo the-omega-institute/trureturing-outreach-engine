@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import re
+from pathlib import Path
 import shlex
 
 from .queue import canonical, digest, require
@@ -263,8 +264,7 @@ def advance(ledger, config, root, secret):
                   and r['data'].get('author_contacts_reconciled', {}).get('next_retry_at', 0)
                       <= ledger.tasks.clock()]
     paths = ['tables/contacts.json', 'README.md', 'tables/CONTACTS.md', 'tables/POSITIVE.md',
-             'tables/REFUSALS.md', 'tables/ACTIONS.md', 'tables/SUBMISSIONS.md',
-             'tables/CITATIONS.md', 'tables/COLLABORATIONS.md']
+             'tables/REFUSALS.md', 'tables/ACTIONS.md', 'tables/SUBMISSIONS.md']
     for original in units(ledger, 'independent-review', candidates[:2], key=lambda r:r['id']):
         row = ledger.tasks.get(original['id'])
         try:
@@ -272,7 +272,10 @@ def advance(ledger, config, root, secret):
             # The existing adapter verifies the signature and current refusals,
             # aliases and contact history before registering any address.
             result = apply(value, root, secret)
-            data_writes.commit_paths(paths, 'Reconcile independently reviewed source authors', root)
+            views = ['tables/' + name.upper() + '.md' for name in ('citations', 'collaborations')
+                     if (Path(root) / 'tables' / (name + '.json')).exists()
+                     and (Path(root) / 'tables' / (name.upper() + '.md')).exists()]
+            data_writes.commit_paths(paths + views, 'Reconcile independently reviewed source authors', root)
             data_writes.push(root)
             receipt = {'result_hash':digest(value['result']), 'phase':'reconciled', **result}
         except Exception as error:

@@ -178,6 +178,14 @@ fn run() -> Result<()> {
         workflow: &workflow_source,
     };
     let read_table = |name: &str| json(&root.join("tables").join(format!("{name}.json")));
+    if ["status", "exceptions"].contains(&command) {
+        for name in outreach_core::engagements::TABLES {
+            let path = root.join("tables").join(format!("{name}.json"));
+            if path.exists() {
+                environment.tables[name] = json(&path).unwrap_or(Value::Null);
+            }
+        }
+    }
     match command {
         "exceptions" => {
             for name in [
@@ -238,6 +246,7 @@ fn run() -> Result<()> {
             };
             outreach_core::status(
                 StatusInput {
+                    now,
                     rows,
                     counts: ledger.counts(false)?,
                     counts_by_kind: ledger.counts(true)?,
@@ -291,7 +300,7 @@ fn run() -> Result<()> {
             outreach_core::review_digest(&json(work.as_ref().unwrap())?, &environment)?
         }
         "exceptions" => {
-            let work = match work {
+            let mut work = match work {
                 Some(path) => json(&path)?,
                 None => object([(
                     "tasks",
@@ -306,6 +315,7 @@ fn run() -> Result<()> {
                     ),
                 )]),
             };
+            work["now"] = outreach_canon::float(now.unwrap_or(wall_clock()?))?;
             outreach_core::exceptions(work, &environment)?
         }
         _ => unreachable!(),

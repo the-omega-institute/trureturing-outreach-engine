@@ -75,6 +75,23 @@ def generate(folder):
     fixtures = []
     root = folder / 'empty'; base(root)
     fixtures.append(('empty', root, *build(root, [])))
+    from test_engagements import citation, collaboration
+    root = folder / 'engagements'; base(root)
+    write(root / 'tables/contacts.json', {'contacts': [
+        {'id': 'contact-a', 'email': 'a@example.invalid', 'name': 'Synthetic correspondent'}]})
+    write(root / 'tables/citations.json', {'schema_version': 1, 'citations': [citation()]})
+    write(root / 'tables/collaborations.json', {'schema_version': 1,
+          'collaborations': [collaboration(waiting_since='2026-12-06')]})
+    fixtures.append(('engagements', root, *build(root, [])))
+    for variant in ('deadline-evidence', 'renamed-contact', 'malformed-json'):
+        root = folder / ('engagements-' + variant); base(root)
+        write(root / 'tables/contacts.json', {'contacts': [
+            {'id': 'contact-a', 'email': 'a@example.invalid', 'name': 'Synthetic correspondent'}]})
+        row = citation(deadline='2026-12-11') if variant == 'deadline-evidence' else citation(contact_ids=['renamed'])
+        write(root / 'tables/citations.json', {'schema_version': 1, 'citations': [row]})
+        if variant == 'malformed-json':
+            (root / 'tables/citations.json').write_text('{invalid')
+        fixtures.append(('engagements-' + variant, root, *build(root, [])))
     # Status reuses native refusal validation even when the chain is disabled.
     # Exercise canonical reason order, every binding, ignored records, and the
     # distinction between no selected caches ({}) and stale caches (all zeros).

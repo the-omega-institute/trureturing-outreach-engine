@@ -4375,5 +4375,11 @@
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-1",
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-2",
     "delivery-test_owner_draft_round2-OwnerDraftRound2Tests-test_revision_continuation_recovers_past_revising_parent-3"
+  ],
+  "test_automation.AutomationTests.test_delivery_unsaved_owner_group_precedes_urgent_sendable": [
+    "delivery-test_automation-AutomationTests-test_delivery_unsaved_owner_group_precedes_urgent_sendable-1"
+  ],
+  "test_automation.AutomationTests.test_delivery_urgency_precedes_deferred_rotation_within_group": [
+    "delivery-test_automation-AutomationTests-test_delivery_urgency_precedes_deferred_rotation_within_group-1"
   ]
 }

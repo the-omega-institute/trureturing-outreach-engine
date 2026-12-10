@@ -157,7 +157,10 @@ pub fn dispatch_order(
             )
         });
     }
-    downstream_order(&ordered, config, correspondence)
+    crate::engagements::queued_order_deferred(
+        &downstream_order(&ordered, config, correspondence),
+        deferred,
+    )
 }
 
 /// Repair one admitted candidate in place. No per-pass repin allowance applies.
@@ -251,8 +254,15 @@ pub fn admit(
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     let mut rows = replay.rows("tasks").to_vec();
+    let urgency = crate::engagements::task_keys(&rows, &replay.environment.tables, replay.now);
     for row in &mut rows {
         row["queue_order"] = replay.queue_order(row)?;
+        row["engagement_urgency"] = crate::engagements::key_value(
+            urgency
+                .get(s(&row["id"]))
+                .copied()
+                .unwrap_or(crate::engagements::NEUTRAL),
+        );
     }
     let ordered = dispatch_order(&rows, &config, &correspondence, deferred, &quota_lanes);
     let owners = |r: &Value| -> BTreeSet<String> {

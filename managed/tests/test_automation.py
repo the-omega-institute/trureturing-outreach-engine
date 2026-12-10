@@ -573,6 +573,51 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(order, ['second@example.invalid', 'author@example.invalid'])
         self.assertEqual((len(sending.calls), len(sending.saved)), (1, 1))
 
+    def test_delivery_urgency_precedes_deferred_rotation_within_group(self):
+        from test_engagements import citation, NOW
+        self.ledger.tasks.clock = lambda: NOW.timestamp()
+        self.register_recipient('second@example.invalid')
+        ordinary = self.add('ordinary-mail')
+        self.review(ordinary, self.result(ordinary))
+        urgent = self.add('urgent-mail')
+        urgent_request = {**urgent['request'], 'owner': 'contact-second@example.invalid'}
+        self.ledger.tasks.db.execute('UPDATE tasks SET owner=?,request=? WHERE id=?',
+            (urgent_request['owner'], canonical(urgent_request), urgent['id']))
+        urgent = self.ledger.tasks.get(urgent['id'])
+        result = self.result(urgent); result['packet']['to'] = ['second@example.invalid']
+        self.review(urgent, result); self.route()
+        self.tables('citations', {'schema_version': 1, 'citations': [citation(
+            contact_ids=['contact-second@example.invalid'], deadline='2026-12-11',
+            deadline_evidence='synthetic:deadline')]})
+        self.ledger.tick = Tick(100); self.ledger.tick.bind(self.ledger)
+        self.ledger.tick.previous = {'delivery': [ordinary['id']]}
+        sending = Mailbox()
+        delivery.advance(self.ledger, self.cfg, self.root, sending)
+        self.assertTrue(sending.calls)
+        self.assertEqual(sending.calls[0][0]['to'], ['second@example.invalid'])
+
+    def test_delivery_unsaved_owner_group_precedes_urgent_sendable(self):
+        from test_engagements import citation, NOW
+        owner = self.add('urgent-owner')
+        self.review(owner, self.result(owner, route='owner')); self.route()
+        self.register_recipient('second@example.invalid')
+        ready = self.add('sendable-first')
+        ready_request = {**ready['request'], 'owner': 'contact-second@example.invalid'}
+        self.ledger.tasks.db.execute('UPDATE tasks SET owner=?,request=? WHERE id=?',
+            (ready_request['owner'], canonical(ready_request), ready['id']))
+        ready = self.ledger.tasks.get(ready['id'])
+        result = self.result(ready); result['packet']['to'] = ['second@example.invalid']
+        self.review(ready, result); self.route()
+        self.tables('citations', {'schema_version': 1, 'citations': [citation(
+            contact_ids=['contact-second@example.invalid'],
+            deadline='2026-12-11', deadline_evidence='synthetic:deadline')]})
+        self.ledger.tasks.clock = lambda: NOW.timestamp()
+        sending = Mailbox(); order = []
+        preflight = sending.preflight
+        sending.preflight = lambda packet, request: (order.append(request['id']), preflight(packet, request))[1]
+        delivery.advance(self.ledger, self.cfg, self.root, sending)
+        self.assertEqual(order, ['urgent-owner', 'sendable-first'])
+
     def test_two_sends_share_complete_history_but_have_separate_preflights(self):
         from test_firstcontact_history import HistoryGraph
         from urllib.parse import parse_qs, urlsplit

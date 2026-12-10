@@ -670,7 +670,29 @@ pub(super) fn render_all(
     repo: &str,
     labels: &[String],
 ) -> StageResult<()> {
+    let mut registers = object([("contacts", tables["contacts"].clone())]);
+    for name in outreach_core::engagements::TABLES {
+        let path = root.join("tables").join(format!("{name}.json"));
+        if path.exists() {
+            registers[name] = read_json(&path).unwrap_or(Value::Null);
+        }
+    }
+    let register_views = if outreach_core::engagements::validate(&registers).is_ok() {
+        outreach_core::engagements::views(&registers)
+    } else {
+        object([])
+    };
     render(root, tables, repo, labels)?;
+    for (path, text) in register_views.as_object().expect("register views") {
+        if !root
+            .join(path.to_lowercase().replace(".md", ".json"))
+            .exists()
+        {
+            continue;
+        }
+        fs::write(root.join(path), s(text))
+            .map_err(|_| error("OSError", "Register view write failed"))?;
+    }
     let persons = outreach_core::registry_people(tables)?;
     let mut refusals = array(&tables["refusals"]["refusals"]).to_vec();
     refusals.sort_by_key(|r| folded(s(&r["name"])));
@@ -708,6 +730,19 @@ pub(super) fn render_all(
     actions.extend([
         "- [用户归属、暂缓与决策记录](decisions.json)".into(),
         "".into(),
+    ]);
+    for (name, link) in [
+        ("citations", "- [表 4 · 引用与可引用地址](CITATIONS.md)"),
+        ("collaborations", "- [表 5 · 合作项目](COLLABORATIONS.md)"),
+    ] {
+        if registers.get(name).is_some() {
+            actions.push(link.into());
+        }
+    }
+    if outreach_core::engagements::present(&registers) {
+        actions.push("".into());
+    }
+    actions.extend([
         "| 联系人 | 当前记录的下一步 | 归属／状态 |".into(),
         "| --- | --- | --- |".into(),
     ]);

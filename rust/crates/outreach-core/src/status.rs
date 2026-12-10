@@ -4,6 +4,7 @@ pub struct StatusDetails {
     pub pipeline_state: Vec<outreach_model::PipelineEntry>,
 }
 pub struct StatusInput {
+    pub now: f64,
     pub rows: Vec<Value>,
     pub counts: Value,
     pub counts_by_kind: Value,
@@ -201,7 +202,7 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             }
         }
     }
-    Ok(object([
+    let mut output = object([
         ("schema_version", 1.into()),
         ("paused", env.config["paused"].clone()),
         (
@@ -273,5 +274,14 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             "task_cleanup_operator_checks",
             Value::Array(input.task_cleanup_checks),
         ),
-    ]))
+    ]);
+    if crate::engagements::present(&env.tables) {
+        // Insert in the same position as Python's compact status.
+        output.as_object_mut().expect("status object").shift_insert(
+            2,
+            "overdue_engagements".into(),
+            crate::engagements::health(&env.tables, input.now),
+        );
+    }
+    Ok(output)
 }

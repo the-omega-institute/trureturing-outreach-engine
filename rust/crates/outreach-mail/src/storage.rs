@@ -765,6 +765,14 @@ mod tests {
     #[test]
     fn contact_views_and_registration_match_python_bytes() {
         let mut tables = fixture();
+        tables["citations"] = parse(
+            r#"{"schema_version":1,"citations":[{
+            "id":"cit-synthetic","kind":"request","contact_ids":["contact-a"],
+            "citing_party":"Synthetic correspondent","citing_work":"Synthetic work","cited_item":"result-synthetic",
+            "status":"requested","ball":"us","waiting_since":"2026-12-07","deadline":null,
+            "deadline_evidence":null,"evidence":["synthetic:inbound"],"next_action":"Provide address",
+            "updated_at":"2026-12-10T00:00:00Z"}]}"#,
+        );
         let positive = parse(
             r#"{"id":"positive-a","kind":"praise","date":"2026-11-03","contact_ids":["contact-a"],"quote":"Helpful | result","context":"Test <context>","story":"Concrete story","evidence":{"rowid":17}}"#,
         );
@@ -772,46 +780,64 @@ mod tests {
         let evidence = parse(
             r#"[{"email":"new@example.invalid","name":"New Person","evidence":{"message_id":"inbound","internet_message_id":"<inbound>","thread_id":"thread","field":"ccRecipients"}}]"#,
         );
-        for registration in [false, true] {
-            let temp = PrivateDir::new().expect("temp");
-            fs::create_dir(temp.path.join("tables")).expect("tables");
-            for (k, v) in tables.as_object().expect("tables") {
-                write_json(&temp.path.join(format!("tables/{k}.json")), v).expect("table");
+        for mode in ["absent", "present", "invalid"] {
+            let mut tables = tables.clone();
+            if mode == "absent" {
+                tables.as_object_mut().unwrap().shift_remove("citations");
+            } else if mode == "invalid" {
+                tables["citations"]["citations"][0]["deadline"] = "2026-12-11".into();
             }
-            let homepage = "# Synthetic registry\n$people people; ${sent} contacted; $$ literal\n";
-            fs::write(temp.path.join("registry-homepage.md"), homepage).expect("template");
-            let mut store = ContactStore::new(
-                temp.path.clone(),
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                "main".into(),
-                "owner/private-data".into(),
-                vec!["Owner".into()],
-                Fake::default(),
-                false,
-            )
-            .expect("store");
-            if registration {
-                assert!(store.register(&evidence).expect("register").is_some());
-            } else {
-                store.render(&tables["contacts"]).expect("render");
-                render::render_all(&temp.path, &tables, "owner/private-data", &["Owner".into()])
+            for registration in [false, true] {
+                let temp = PrivateDir::new().expect("temp");
+                fs::create_dir(temp.path.join("tables")).expect("tables");
+                for (k, v) in tables.as_object().expect("tables") {
+                    write_json(&temp.path.join(format!("tables/{k}.json")), v).expect("table");
+                }
+                let homepage =
+                    "# Synthetic registry\n$people people; ${sent} contacted; $$ literal\n";
+                fs::write(temp.path.join("registry-homepage.md"), homepage).expect("template");
+                let mut store = ContactStore::new(
+                    temp.path.clone(),
+                    Path::new(env!("CARGO_MANIFEST_DIR")),
+                    "main".into(),
+                    "owner/private-data".into(),
+                    vec!["Owner".into()],
+                    Fake::default(),
+                    false,
+                )
+                .expect("store");
+                if registration {
+                    assert!(store.register(&evidence).expect("register").is_some());
+                } else {
+                    store.render(&tables["contacts"]).expect("render");
+                    render::render_all(
+                        &temp.path,
+                        &tables,
+                        "owner/private-data",
+                        &["Owner".into()],
+                    )
                     .expect("render all");
-            }
-            let mut case = object([
-                ("registry_render", true.into()),
-                ("tables", tables.clone()),
-                ("homepage", homepage.into()),
-            ]);
-            if registration {
-                case["evidence"] = evidence.clone();
-            }
-            let expected = oracle(&case);
-            for (name, content) in expected.as_object().expect("files") {
-                assert_eq!(
-                    fs::read_to_string(temp.path.join(name)).expect("rendered file"),
-                    s(content),
-                    "byte parity: {name} registration={registration}"
-                );
+                }
+                let mut case = object([
+                    ("registry_render", true.into()),
+                    ("tables", tables.clone()),
+                    ("homepage", homepage.into()),
+                ]);
+                if registration {
+                    case["evidence"] = evidence.clone();
+                }
+                let expected = oracle(&case);
+                assert!(!temp.path.join("tables/COLLABORATIONS.md").exists());
+                if mode != "present" {
+                    assert!(!temp.path.join("tables/CITATIONS.md").exists());
+                }
+                for (name, content) in expected.as_object().expect("files") {
+                    assert_eq!(
+                        fs::read_to_string(temp.path.join(name)).expect("rendered file"),
+                        s(content),
+                        "byte parity: {name} registration={registration}"
+                    );
+                }
             }
         }
     }

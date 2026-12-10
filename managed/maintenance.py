@@ -11,13 +11,15 @@ import sys
 
 from .location import DATA_ROOT as ROOT, ENGINE_ROOT, load_config, source_head
 TABLES={'contacts','positive','refusals','threads','projects','results','publications','decisions','workspaces','operations','submissions'}
+OPTIONAL_TABLES={'citations','collaborations'}
 
 
 def read(name):return json.loads((ROOT/'tables'/name).with_suffix('.json').read_text())
 
 
 def check():
-    if {p.stem for p in (ROOT/'tables').glob('*.json')} - {'submission-sync'} != TABLES:
+    inventory = {p.stem for p in (ROOT/'tables').glob('*.json')} - {'submission-sync'}
+    if inventory - OPTIONAL_TABLES != TABLES:
         raise ValueError('Core table inventory differs')
     for name in TABLES:read(name)
     if (ROOT/'tables/submission-sync.json').exists():
@@ -36,10 +38,13 @@ def check():
     check_config(config)
     from .registry import validate
     registry=validate(ROOT)
+    from .engagements import validate as validate_engagements
+    engagements=validate_engagements(ROOT)
     from .submissions import counts as submission_counts
     submissions=submission_counts(read('submissions'))
     return {'schema_version':1,'contacts':len(read('contacts')['contacts']),
         'contact_map':registry,
+        **{name: count for name, count in engagements.items() if name in inventory},
         'submissions':submissions,
         'threads':len(read('threads')['lines']),'results':len(read('results')['results']),
         'notes':dict(Counter(r['note_status'] for r in read('results')['results'])),

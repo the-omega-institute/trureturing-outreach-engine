@@ -5,6 +5,7 @@ import hmac
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -90,6 +91,11 @@ class AuthorContactsTests(unittest.TestCase):
             authors.advance(ledger, config, self.root, 'secret')
         self.assertEqual(len(registry.people(self.root)), 1)
         self.assertEqual(commit.call_count, 1)
+        paths = commit.call_args.args[0]
+        self.assertNotIn('tables/CITATIONS.md', paths)
+        self.assertNotIn('tables/COLLABORATIONS.md', paths)
+        self.assertFalse((self.root / 'tables/CITATIONS.md').exists())
+        self.assertFalse((self.root / 'tables/COLLABORATIONS.md').exists())
         self.assertEqual(push.call_count, 1)
         self.assertEqual(self.tasks.get(self.row['id'])['data']['author_contacts_reconciled']['phase'], 'reconciled')
 
@@ -103,6 +109,60 @@ class AuthorContactsTests(unittest.TestCase):
         self.assertEqual(registry.people(self.root), [])
         row = self.tasks.get(self.row['id'])
         self.assertTrue(row['data']['author_contacts_reconciled']['skipped'])
+
+    def test_invalid_optional_register_does_not_stage_a_missing_view(self):
+        from types import SimpleNamespace
+        self.reviewed()
+        (self.root / 'tables/citations.json').write_text('{invalid')
+        ledger = SimpleNamespace(tasks=self.tasks, save=lambda **kwargs: None)
+        config = {'paused': False, 'independent_review': {'enabled': True, 'register_author_contacts': True}}
+        with patch('managed.data_writes.commit_paths') as commit, patch('managed.data_writes.push'):
+            authors.advance(ledger, config, self.root, 'secret')
+        self.assertNotIn('tables/CITATIONS.md', commit.call_args.args[0])
+        self.assertEqual(self.tasks.get(self.row['id'])['data']['author_contacts_reconciled']['phase'], 'reconciled')
+
+    def persist_with_registers(self, names):
+        from types import SimpleNamespace
+        self.reviewed()
+        registry.render(self.root)
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.root, text=True, stderr=subprocess.PIPE)
+        git('init', '-b', 'main')
+        git('config', 'user.name', 'Fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        (self.root / 'unrelated.txt').write_text('before\n')
+        git('add', 'tables', 'README.md', 'unrelated.txt')
+        git('commit', '-m', 'Synthetic baseline')
+        for name in names:
+            registry.write(self.root, name, {'schema_version': 1, name: []})
+        (self.root / 'unrelated.txt').write_text('after\n')
+        git('add', 'unrelated.txt')
+        ledger = SimpleNamespace(tasks=self.tasks, save=lambda **kwargs: None)
+        config = {'paused': False, 'independent_review': {'enabled': True, 'register_author_contacts': True}}
+        with patch('managed.data_writes.push') as push:
+            authors.advance(ledger, config, self.root, 'secret')
+            push.assert_called_once_with(self.root)
+        self.assertEqual(self.tasks.get(self.row['id'])['data']['author_contacts_reconciled']['phase'], 'reconciled')
+        changed = set(git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines())
+        self.assertEqual(changed & {'tables/CITATIONS.md', 'tables/COLLABORATIONS.md'},
+                         {f'tables/{name.upper()}.md' for name in names})
+        # Author discovery owns contact updates and derived views, not registers.
+        self.assertFalse(changed & {'tables/citations.json', 'tables/collaborations.json'})
+        self.assertEqual(git('diff', '--cached', '--name-only').strip(), 'unrelated.txt')
+        for name in ('citations', 'collaborations'):
+            self.assertEqual((self.root / 'tables' / (name.upper() + '.md')).exists(), name in names)
+
+    def test_real_author_persistence_without_registers(self):
+        self.persist_with_registers(())
+
+    def test_real_author_persistence_with_citations(self):
+        self.persist_with_registers(('citations',))
+
+    def test_real_author_persistence_with_collaborations(self):
+        self.persist_with_registers(('collaborations',))
+
+    def test_real_author_persistence_with_both_registers(self):
+        self.persist_with_registers(('citations', 'collaborations'))
 
     def test_production_rejects_a_forged_pass_before_registry_writes(self):
         from types import SimpleNamespace

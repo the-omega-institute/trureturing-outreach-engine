@@ -516,9 +516,9 @@ def _validate_alias(patch):
 def _registry_patch(patch):
     """Validate the operator-facing patch portion of a CMA result."""
     from .author_contacts import url
-    require(isinstance(patch, dict) and set(patch) in (
-            {'incoming_summary', 'praise', 'refusal', 'new_contact'},
-            {'incoming_summary', 'praise', 'refusal', 'new_contact', 'alias_of'}),
+    require(isinstance(patch, dict) and
+            {'incoming_summary', 'praise', 'refusal', 'new_contact'} <= set(patch) and
+            set(patch) <= {'incoming_summary', 'praise', 'refusal', 'new_contact', 'alias_of', 'engagements'},
             'Invalid registry_patch shape')
     summary = patch['incoming_summary']
     require(isinstance(summary, str) and summary.strip() and '\n' not in summary and
@@ -543,6 +543,9 @@ def _registry_patch(patch):
                 contact['title'] in {'Professor', 'Dr.', 'none'},
                 'Invalid registry_patch new_contact')
         url(contact['title_evidence_url']); url(contact['evidence_url'])
+    if 'engagements' in patch:
+        from .engagements import native
+        native('patch', tables={}, patch=patch['engagements'], now=0)
     return patch
 
 
@@ -930,6 +933,22 @@ def reconcile(work, apply=False, apply_refusals=False, root=ROOT):
         except Exception as error:
             exception(task_id, address, str(error))
 
+    # Reconcile independent evidence-bearing registers even if the incoming
+    # event was recorded earlier. Full-row upserts make replay idempotent.
+    for item in updates:
+        changes = (item.get('registry_patch') or {}).get('engagements') if isinstance(item, dict) else None
+        if changes is None:
+            continue
+        try:
+            _registry_patch(item['registry_patch'])
+            incoming = item.get('incoming') or {}
+            refs = [incoming.get('message_id'), incoming.get('evidence_ref')]
+            from .engagements import patch as patch_engagements
+            result = patch_engagements(changes, root, apply=apply, source_refs=refs)
+            for name, count in result.items():
+                counts[name] = count
+        except Exception as error:
+            exception(item.get('task_id', ''), '', str(error))
     if apply:
         render(root)
     return {'dry_run': not apply, 'applied': counts, 'pending_outgoing': pending_outgoing,
@@ -1100,6 +1119,19 @@ def registry_handoff(root):
 
 def render(root=ROOT, check=False, paths=None):
     root = Path(root); persons = people(root); refusals = read(root, 'refusals')['refusals']; positive_data = read(root, 'positive'); positives = positive_data['entries']
+    from .engagements import TABLES as register_tables, views as engagement_views
+    registers = [name for name in register_tables if (root / 'tables' / (name + '.json')).exists()]
+    register_views = {}
+    if registers or check and any((root / 'tables' / (name.upper() + '.md')).exists() for name in register_tables):
+        try:
+            register_views = {name: text for name, text in engagement_views(root).items()
+                              if name.split('/')[-1].split('.')[0].lower() in registers
+                              or check and (root / name).exists()}
+        except Exception:
+            # Register corruption must fail explicit checks, but cannot stop Sent
+            # reconciliation or other ordinary coordinator view refreshes.
+            if check:
+                raise
     rows = [(p, activity(p), boundaries(p, refusals)) for p in persons]
     counts = Counter(status(p, a, b) for p, a, b in rows)
     sent = sum(bool(a['last_out']) for _, a, _ in rows)
@@ -1140,6 +1172,9 @@ def render(root=ROOT, check=False, paths=None):
         '这是联络表和决策记录的阅读视图，不新增一套手工状态。新任务先查表 3；已有联系人继续更新表 1；好评进入表 2。', '',
         *registry_handoff(root),
         '- [用户归属、暂缓与决策记录](decisions.json)', '',
+        *(['- [表 4 · 引用与可引用地址](CITATIONS.md)'] if 'citations' in registers else []),
+        *(['- [表 5 · 合作项目](COLLABORATIONS.md)'] if 'collaborations' in registers else []),
+        *([''] if registers else []),
         '| 联系人 | 当前记录的下一步 | 归属／状态 |', '| --- | --- | --- |']
     for person, detail, blocked in rows:
         if blocked: continue
@@ -1157,6 +1192,7 @@ def render(root=ROOT, check=False, paths=None):
     outputs = {'README.md': homepage, 'tables/CONTACTS.md': '\n'.join(contacts) + '\n',
                'tables/POSITIVE.md': '\n'.join(positive) + '\n', 'tables/REFUSALS.md': '\n'.join(refusal_view) + '\n',
                'tables/ACTIONS.md': '\n'.join(actions) + '\n'}
+    outputs.update(register_views)
     stale = []
     for name, text in outputs.items():
         if paths is not None and name not in paths: continue
@@ -1270,6 +1306,8 @@ def main(argv=None):
     p = commands.add_parser('reconcile'); p.add_argument('--work', required=True, type=Path)
     p.add_argument('--apply', action='store_true'); p.add_argument('--apply-refusals', action='store_true')
     p.add_argument('--push', action='store_true', help='Push reconciled views to the configured data branch')
+    p = commands.add_parser('patch-engagements'); p.add_argument('patch', type=Path)
+    p.add_argument('--apply', action='store_true')
     p = commands.add_parser('record-event'); p.add_argument('--email', required=True); p.add_argument('--kind', choices=['sent', 'reply', 'status'], required=True); p.add_argument('--at', required=True); p.add_argument('--summary', required=True); p.add_argument('--evidence', required=True)
     p = commands.add_parser('mark-undeliverable'); p.add_argument('--email', required=True); p.add_argument('--evidence', required=True)
     p = commands.add_parser('praise'); p.add_argument('--email', required=True); p.add_argument('--at', required=True); p.add_argument('--quote', required=True); p.add_argument('--context', required=True); p.add_argument('--story', required=True); p.add_argument('--evidence', required=True)
@@ -1277,6 +1315,10 @@ def main(argv=None):
     args = vars(parser.parse_args(argv)); action = args.pop('action')
     if action == 'render': result = render(ROOT, check=args['check'])
     elif action == 'check': result = validate(ROOT)
+    elif action == 'patch-engagements':
+        from .engagements import patch as patch_engagements
+        result = patch_engagements(json.loads(args['patch'].read_text()), ROOT, apply=args['apply'])
+        if args['apply']: render(ROOT)
     elif action == 'apply-author-contacts':
         from .author_contacts import apply as apply_authors
         from .control import review_key
@@ -1291,8 +1333,13 @@ def main(argv=None):
         if args['push']:
             from .data_writes import commit_paths, push
             paths = ('tables/contacts.json', 'tables/positive.json', 'tables/refusals.json',
+                     'tables/citations.json', 'tables/collaborations.json',
+                     'tables/CITATIONS.md', 'tables/COLLABORATIONS.md',
                      'tables/CONTACTS.md', 'tables/POSITIVE.md', 'tables/REFUSALS.md',
                      'tables/ACTIONS.md', 'README.md')
+            paths = tuple(path for path in paths if path not in
+                          ('tables/citations.json', 'tables/collaborations.json',
+                           'tables/CITATIONS.md', 'tables/COLLABORATIONS.md') or (ROOT / path).exists())
             if commit_paths(paths, 'Reconcile registry records and views', ROOT):
                 push(ROOT)
     else:

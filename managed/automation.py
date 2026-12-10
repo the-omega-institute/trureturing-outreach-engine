@@ -426,7 +426,8 @@ def reconcile(ledger, config, root, revision=None):
         budget = note_revisions.stage(ledger, revisions, revision, budget)
     close_user_questions(ledger, config, root)
     note_revisions.hold_stale(ledger, revisions)
-    with automation_order.ordered(ledger, tasks.all(), submission_rounds(), limit) as candidates:
+    from .engagements import annotate
+    with automation_order.ordered(ledger, annotate(tasks.all(), root, tasks.clock()), submission_rounds(), limit) as candidates:
         for row in candidates:
             if not budget:
                 break
@@ -746,6 +747,8 @@ def work(tasks, root, config=None):
     """The user-started Claude loop consumes one complete actionable inventory."""
     from .daily_local import status as daily_status
     from .reply_holding import counts as holding_counts, owner_escalations
+    from .engagements import health_fields as engagement_health
+    view_now = getattr(tasks, 'clock', lambda: None)()
     from .author_contacts import pending as pending_authors
     from .sandbox_pool import summary as pool_summary
     from .pipeline import note_coverage_overlap
@@ -794,7 +797,8 @@ def work(tasks, root, config=None):
         saved = tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='tick_deferred'").fetchone()
         deferred = json.loads(saved[0]).get('units', {}).get('advance', []) if saved else []
         reply_queue = [r for r in rows if r['state'] == 'queued' and lane(r, config, correspondence) in ('reply', 'correspondence')]
-        ordered = dispatch_order(reply_queue, config, correspondence, {key: i for i, key in enumerate(deferred)})
+        from .engagements import annotate
+        ordered = dispatch_order(annotate(reply_queue, root, view_now), config, correspondence, {key: i for i, key in enumerate(deferred)})
         queued_notes = [{'task_id': r['id'], 'kind': r['kind'], 'position': position,
                          'contacts': correspondence[r['id']]}
                         for position, r in enumerate(ordered, 1) if r['id'] in correspondence]
@@ -987,6 +991,7 @@ def work(tasks, root, config=None):
         })
     return {'lanes': lane_summary(rows, config, correspondence),
             'reply_holding':holding_counts(tasks),
+            **engagement_health(root,view_now),
             'holding_escalations':owner_escalations(tasks),
             'mailbox_account': mailbox.get('account') or config.get('mailbox', {}).get('account'),
             'correspondence_note_queue': queued_notes,

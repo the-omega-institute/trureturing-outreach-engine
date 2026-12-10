@@ -941,7 +941,15 @@ fn recover_held_owner_drafts(
         return Ok(());
     }
     let mut rows = vec![];
-    for row in r.rows("tasks") {
+    let mut candidates: Vec<_> = r.rows("tasks").iter().collect();
+    let urgency = crate::engagements::task_keys(r.rows("tasks"), &r.environment.tables, r.now);
+    candidates.sort_by_cached_key(|row| {
+        urgency
+            .get(s(&row["id"]))
+            .copied()
+            .unwrap_or(crate::engagements::NEUTRAL)
+    });
+    for row in candidates {
         if !owner_drafts::held_candidate(row)
             || quarantined.contains(s(&row["id"]))
             || !due(
@@ -1142,9 +1150,14 @@ fn advance_inner(
         })
         .cloned()
         .collect();
+    let urgency = crate::engagements::task_keys(&rows, &r.environment.tables, r.now);
     rows.sort_by_key(|row| {
         (
             group(row),
+            urgency
+                .get(s(&row["id"]))
+                .copied()
+                .unwrap_or(crate::engagements::NEUTRAL),
             expected_cost(row, r),
             options
                 .previous

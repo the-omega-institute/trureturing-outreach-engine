@@ -5,7 +5,7 @@ use affairs::affairs;
 use board::submissions;
 use outreach_canon::{SerializeOptions, canonical, digest, dumps};
 use std::collections::{BTreeMap, BTreeSet};
-const CHECKS: [&str; 7] = [
+const CHECKS: [&str; 8] = [
     "send-registry",
     "delivery",
     "owner-draft",
@@ -13,6 +13,7 @@ const CHECKS: [&str; 7] = [
     "submissions",
     "affairs",
     "failed",
+    "engagements",
 ];
 const RECOVERY: [&str; 6] = [
     "requeue",
@@ -331,6 +332,8 @@ fn reviewed(row: &Value) -> Result<bool> {
         && review["binding"]["workflow_hash"] == row["request"]["workflow_hash"])
 }
 pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
+    let now = work["now"].as_f64().unwrap_or(0.);
+    let engagement_health = crate::engagements::health(&env.tables, now);
     let quarantines = array(&work["send_journal_quarantines"]).to_vec();
     let rows = snapshot(work)?;
     for row in &rows {
@@ -714,6 +717,7 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
                 &i["paper_id"],
                 &i["affair_id"],
                 &i["asset"],
+                &i["row_id"],
             ])),
             py_str(&i["reason"]),
         )
@@ -721,15 +725,29 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
     let counts = Value::Object(
         CHECKS
             .into_iter()
+            .filter(|c| *c != "engagements" || crate::engagements::present(&env.tables))
             .map(|c| {
                 (
                     c.into(),
-                    Value::from(items.iter().filter(|i| i["check"] == c).count()),
+                    if c == "engagements" {
+                        (crate::engagements::TABLES
+                            .iter()
+                            .map(|name| engagement_health["counts"][*name].as_u64().unwrap_or(0))
+                            .sum::<u64>()
+                            + engagement_health["error_count"].as_u64().unwrap_or(0))
+                        .into()
+                    } else {
+                        Value::from(items.iter().filter(|i| i["check"] == c).count())
+                    },
                 )
             })
             .collect(),
     );
-    Ok(object([("counts", counts), ("items", Value::Array(items))]))
+    let mut output = object([("counts", counts), ("items", Value::Array(items))]);
+    if crate::engagements::present(&env.tables) {
+        output["overdue_engagements"] = engagement_health;
+    }
+    Ok(output)
 }
 pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
     if !text {
@@ -750,6 +768,21 @@ pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     let mut output = format!("counts: {counts}\n");
+    if let Some(report) = value.get("overdue_engagements") {
+        output += &format!(
+            "engagements: citations={} collaborations={} deadline_within_7_days={}\n",
+            py_str(&report["counts"]["citations"]),
+            py_str(&report["counts"]["collaborations"]),
+            py_str(&report["deadline_within_7_days"]),
+        );
+        if report.get("error").is_some() {
+            output += &format!(
+                "engagements: {} (error_count={})\n",
+                crate::engagements::ERROR,
+                py_str(&report["error_count"]),
+            );
+        }
+    }
     for i in array(&value["items"]) {
         output += &format!(
             "{} {}: {} [{}]\n",
@@ -758,7 +791,8 @@ pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
                 &i["task_id"],
                 &i["paper_id"],
                 &i["affair_id"],
-                &i["asset"]
+                &i["asset"],
+                &i["row_id"]
             ])),
             py_str(&i["reason"]),
             py_str(&i["evidence"])

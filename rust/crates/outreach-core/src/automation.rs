@@ -174,7 +174,11 @@ pub fn plan(
             )
         })
         .collect();
-    candidates.sort_by_key(|(id, priority)| (Some(*id) != reserved, *priority));
+    let urgency: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| (s(&row["id"]), crate::engagements::projected_key(row)))
+        .collect();
+    candidates.sort_by_key(|(id, priority)| (Some(*id) != reserved, *priority, urgency[id]));
     Ok(Plan {
         order: candidates.iter().map(|(id, _)| (*id).to_owned()).collect(),
         rotation,

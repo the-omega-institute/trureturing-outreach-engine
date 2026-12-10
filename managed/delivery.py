@@ -1064,7 +1064,8 @@ def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantine
         return
     tasks=ledger.tasks
     rows=[]
-    for row in owner_drafts.held_rows(tasks):
+    from .engagements import ordered
+    for row in ordered(owner_drafts.held_rows(tasks), root, tasks.clock()):
         if row['id'] in quarantined or not recheck.due(tasks,owner_drafts.RECOVERY_LANE,
                 row['id'],owner_drafts.recovery_binding(row)):
             continue
@@ -1247,7 +1248,10 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
             if r['state']=='awaiting-mailbox':return 1
             if r['data'].get('draft_receipt'):return 3
             return 2 if r['data'].get('delivery_blocker') else 0
-        rows.sort(key=lambda r:(group(r),_expected_cost(r,queue),previous.get(r['id'],len(previous))))
+        from .engagements import keys
+        urgency = keys(rows, root, tasks.clock())
+        neutral = (2, 0, 2**63-1, 2**63-1)
+        rows.sort(key=lambda r:(group(r),urgency.get(r['id'],neutral),_expected_cost(r,queue),previous.get(r['id'],len(previous))))
         # Recheck before admission to units(): a deferred row must not consume
         # a delivery budget unit merely to be skipped in the loop body.
         rows=[r for r in rows

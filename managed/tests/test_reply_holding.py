@@ -178,6 +178,30 @@ class HoldingTests(unittest.TestCase):
         self.tick(now=NOW + timedelta(days=2))
         self.assertEqual(len(self.ledger.tasks.all()), 3)
 
+    def test_holding_pool_and_reviewed_restage_follow_urgency(self):
+        from test_engagements import citation
+        old = self.add('ordinary-held')
+        message = incoming('urgent-inbound', conversation='urgent-thread', age=60,
+                           sender='other@example.invalid')
+        urgent = self.add('urgent-held', message=message, owner='contact-b')
+        self.write('citations', {'schema_version': 1, 'citations': [citation(
+            contact_ids=['contact-b'], waiting_since='2026-11-18',
+            deadline='2026-11-21', deadline_evidence='synthetic:deadline')]})
+        self.tick()
+        triage, = self.triages()
+        entries = triage['request']['inputs']['holding_entries']
+        self.assertEqual([entry['task_id'] for entry in entries], [urgent['id'], old['id']])
+        # Review the reverse order: execution still uses current urgency, while
+        # retaining every exact reviewed action and ordinary restage gate.
+        actions = [{'entry_id': entry['entry_id'], 'action': 'restage',
+                    'instructions': 'Answer using the checked result.', 'artifacts': entry['artifacts']}
+                   for entry in reversed(entries)]
+        self.finish(triage, actions)
+        self.tick()
+        children = [row for row in self.ledger.tasks.all() if row['kind'] == 'reply'
+                    and row['request']['inputs'].get('holding_entry_id')]
+        self.assertEqual([row['owner'] for row in children], ['contact-b', 'contact-a'])
+
     def test_application_reuses_inventory_without_decoding_all_tasks(self):
         self.add()
         self.tick()

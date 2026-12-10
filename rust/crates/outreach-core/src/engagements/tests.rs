@@ -8,6 +8,16 @@ fn citation() -> Value {
       "deadline_evidence":null,"evidence":["synthetic:inbound"],"next_action":"Provide address",
       "updated_at":"2026-12-10T00:00:00Z"}"#).unwrap()
 }
+fn collaboration() -> Value {
+    parse(
+        r#"{"id":"collab-a","contact_ids":["contact-a"],"title":"Synthetic joint note",
+      "our_part":"Check lemma","their_part":"Check examples","authorship":"Undecided",
+      "shared_location":"","status":"active","ball":"us","waiting_since":"2026-12-06",
+      "deadline":null,"deadline_evidence":null,"last_inbound_at":null,"last_outbound_at":null,
+      "evidence":["synthetic:inbound"],"next_action":"Check lemma","updated_at":"2026-12-10"}"#,
+    )
+    .unwrap()
+}
 fn tables(row: Value) -> Value {
     object([
         (
@@ -163,12 +173,14 @@ fn health_thresholds_and_output_do_not_include_content() {
     row["waiting_since"] = string("2026-12-06");
     assert!(overdue(&row, "collaborations", now()));
     let h = health(&tables(row), now());
-    assert_eq!(h["counts"]["citations"], 1);
     assert_eq!(
-        h["items"][0],
+        h,
         object([
-            ("table", string("citations")),
-            ("id", string(public_id(&string("cit-a"))))
+            (
+                "counts",
+                object([("citations", 1.into()), ("collaborations", 0.into())])
+            ),
+            ("deadline_within_7_days", 0.into()),
         ])
     );
     assert!(!outreach_canon::canonical(&h).unwrap().contains("Synthetic"));
@@ -239,7 +251,7 @@ fn reconciliation_binds_every_upsert_to_the_actual_incoming_reference() {
 }
 
 #[test]
-fn ids_are_bounded_and_public_health_uses_only_stable_hashes() {
+fn ids_are_bounded_and_public_health_is_independent_of_row_identity() {
     for id in [
         "cit-",
         "cite-a",
@@ -252,12 +264,55 @@ fn ids_are_bounded_and_public_health_uses_only_stable_hashes() {
         row["id"] = string(id);
         assert!(validate(&tables(row)).is_err());
     }
-    let row = citation();
-    let id = public_id(&row["id"]);
-    assert_eq!(id.len(), 16);
-    let h = health(&tables(row), now());
-    assert_eq!(s(&h["items"][0]["id"]), id);
-    assert!(!outreach_canon::canonical(&h).unwrap().contains("cit-a"));
+    let mut row = citation();
+    let h = health(&tables(row.clone()), now());
+    row["id"] = string("cit-synthetic-private-topic");
+    assert_eq!(h, health(&tables(row.clone()), now()));
+    let text = outreach_canon::canonical(&h).unwrap();
+    assert!(!text.contains(s(&row["id"])));
+    assert!(!text.contains(&outreach_canon::sha256(s(&row["id"]).as_bytes())[..12]));
+    assert!(h.get("items").is_none());
+}
+
+#[test]
+fn health_counts_overdue_rows_once_and_separately_counts_our_near_deadlines() {
+    let mut rows = vec![];
+    for (id, waiting, deadline, ball) in [
+        ("cit-old", "2026-12-07", None, "us"),
+        ("cit-both", "2026-12-01", Some("2026-12-09"), "us"),
+        ("cit-edge", "2026-12-10", Some("2026-12-17"), "us"),
+        ("cit-later", "2026-12-10", Some("2026-12-18"), "us"),
+        ("cit-theirs", "2026-12-01", Some("2026-12-11"), "them"),
+    ] {
+        let mut row = citation();
+        row["id"] = string(id);
+        row["waiting_since"] = string(waiting);
+        row["ball"] = string(ball);
+        if let Some(date) = deadline {
+            row["deadline"] = string(date);
+            row["deadline_evidence"] = string("synthetic:deadline");
+        }
+        rows.push(row);
+    }
+    let mut t = tables(rows[0].clone());
+    t["citations"]["citations"] = Value::Array(rows);
+    let mut joint = collaboration();
+    joint["deadline"] = string("2026-12-17");
+    joint["deadline_evidence"] = string("synthetic:deadline");
+    t["collaborations"] = object([
+        ("schema_version", 1.into()),
+        ("collaborations", Value::Array(vec![joint])),
+    ]);
+    assert_eq!(
+        health(&t, now()),
+        object([
+            (
+                "counts",
+                object([("citations", 3.into()), ("collaborations", 1.into())])
+            ),
+            ("deadline_within_7_days", 3.into()),
+        ])
+    );
 }
 
 #[test]
@@ -271,6 +326,8 @@ fn invalid_register_is_neutral_for_scheduling_and_a_fixed_health_error() {
     let h = health(&t, now());
     assert_eq!(h["error"], ERROR);
     assert_eq!(h["error_count"], 1);
+    assert!(h.get("items").is_none());
+    assert_eq!(h["deadline_within_7_days"], 0);
     assert!(array(&h["items"]).is_empty());
     assert!(!outreach_canon::canonical(&h).unwrap().contains("cit-a"));
 }

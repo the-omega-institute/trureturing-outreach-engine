@@ -56,14 +56,19 @@ existing continuation/owner admission classes, and
 delivery retains its existing groups. Every ordinary review, owner route,
 mailbox gate, creation cap and capacity check remains authoritative.
 
-Tick status, work inventories and exception output expose hashed overdue register IDs
-and counts. Citation requests waiting more than two UTC calendar days and
+Tick status, work inventories, exception output, CI logs and coverage expose
+aggregate register counts only. Citation requests waiting more than two UTC calendar days and
 collaborations waiting more than three are overdue when the ball is with us.
-Our deadlines within seven days, including past deadlines, also appear. Public
-health contains only table identifiers, `row-` followed by the first 12 lowercase
-hexadecimal characters of SHA-256 of the UTF-8 row id, and counts. Plain ids stay
-in private data-branch views and operator patch commands; never put them in CI,
-coverage or tick diagnostics. Validation errors use fixed messages, without row
+Our deadlines within seven days, including past deadlines, also count as overdue.
+Public health reports `counts.citations` and `counts.collaborations` (each affected
+row counted once) and `deadline_within_7_days` (across both registers, restricted
+to the ball being with us). Exception inventories include this same aggregate
+under `overdue_engagements`; `counts.engagements` totals affected rows and register
+errors. Text exceptions show one aggregate line, with no per-row entries.
+Never expose row identifiers, hashes of identifiers, names or source evidence in
+public register output: an unsalted hash of a descriptive identifier can be guessed.
+Plain ids stay in private data-branch views and operator patch commands. Validation
+errors use fixed messages, without row
 values. A register error (including unavailable/timed-out native helpers) removes
 all engagement ordering hints and reports `Engagement registers unavailable`
 with `error_count: 1` in health; it cannot stop a tick. Explicit maintenance and
@@ -95,5 +100,10 @@ its existing result proposal; every proposed row must cite that incoming
 message's ID or evidence reference. This reconciliation runs even when its
 incoming event was already recorded. Normal `registry reconcile --apply --push`
 uses branch-aware data persistence for both JSON tables and their views. The
+four optional register paths are each included only if that file exists; absent
+registers never cause Git pathspec failures. Author-contact reconciliation stages
+only existing views backed by a JSON register, while Sent Items persistence keeps
+its existing contact-only file scope. The generic persistence helper retains the
+caller's explicit scope and does not expand it to optional registers. The
 standalone patch command writes the selected private checkout and regenerates
 views; it grants no send, publication or automatic authorship action.

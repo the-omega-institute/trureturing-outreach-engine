@@ -1,7 +1,6 @@
 """Mechanical file/JSON adapter for Rust's citation and collaboration policy."""
 from datetime import date, datetime, timezone
 import json
-import re
 from pathlib import Path
 import subprocess
 import time
@@ -144,19 +143,18 @@ def reorder_queued(rows, deferred=None):
 
 
 def health(root=DATA_ROOT, now=None):
-    empty = {'counts': dict.fromkeys(TABLES, 0), 'items': []}
+    empty = {'counts': dict.fromkeys(TABLES, 0), 'deadline_within_7_days': 0}
     try:
         if not present(root):
             return empty
         result = native('health', tables=load(root), now=now)
-        require(isinstance(result, dict) and set(result) == {'counts', 'items'}
+        require(isinstance(result, dict) and set(result) == {'counts', 'deadline_within_7_days'}
                 and isinstance(result.get('counts'), dict)
                 and set(result['counts']) == set(TABLES)
                 and all(type(v) is int and v >= 0 for v in result['counts'].values())
-                and isinstance(result.get('items'), list)
-                and all(isinstance(row, dict) and set(row) == {'table', 'id'} and row.get('table') in TABLES
-                        and isinstance(row.get('id'), str) and re.fullmatch(r'row-[0-9a-f]{12}', row['id'])
-                        for row in result['items']), 'Invalid engagement health')
+                and type(result.get('deadline_within_7_days')) is int
+                and 0 <= result['deadline_within_7_days'] <= sum(result['counts'].values()),
+                'Invalid engagement health')
         return result
     except Exception:
         return {**empty, 'error': ERROR, 'error_count': 1}
@@ -170,7 +168,7 @@ def health_fields(root=DATA_ROOT, now=None):
     try:
         return {'overdue_engagements': result} if present(root) else {}
     except Exception:
-        return {'overdue_engagements': {'counts': dict.fromkeys(TABLES, 0), 'items': [],
+        return {'overdue_engagements': {'counts': dict.fromkeys(TABLES, 0), 'deadline_within_7_days': 0,
                                        'error': ERROR, 'error_count': 1}}
 
 

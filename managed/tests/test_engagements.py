@@ -67,7 +67,8 @@ class EngagementTests(unittest.TestCase):
     def test_absent_tables_are_empty_without_writes(self):
         before = set((self.root / 'tables').iterdir())
         self.assertEqual(e.validate(self.root), {'citations': 0, 'collaborations': 0})
-        self.assertEqual(e.health(self.root, NOW)['items'], [])
+        self.assertEqual(e.health(self.root, NOW), {'counts': {'citations': 0, 'collaborations': 0},
+                                                  'deadline_within_7_days': 0})
         self.assertEqual(e.ordered([self.task('old'), self.task('new')], self.root, NOW),
                          [self.task('old'), self.task('new')])
         self.assertEqual(set((self.root / 'tables').iterdir()), before)
@@ -195,14 +196,15 @@ class EngagementTests(unittest.TestCase):
         self.assertEqual(selected, ['due', 'ordinary-0', 'ordinary-1', 'ordinary-2'])
         self.assertEqual(len(selected), owner_drafts.RECOVERY_LIMIT)
 
-    def test_compact_tick_status_includes_overdue_counts_and_ids(self):
+    def test_compact_tick_status_includes_only_aggregate_register_counts(self):
         self.table('citations', [citation()])
         tasks = Tasks(self.root / 'status.sqlite3', clock=lambda: NOW.timestamp())
         self.addCleanup(tasks.close)
         with patch.object(control, 'ROOT', self.root), patch('managed.pipeline.status', return_value={}):
             result = control.status_summary(tasks, {'paused': False})
         self.assertEqual(result['overdue_engagements']['counts']['citations'], 1)
-        self.assertEqual(result['overdue_engagements']['items'], [{'table': 'citations', 'id': public_id('cit-a')}])
+        self.assertEqual(result['overdue_engagements'], {'counts': {'citations': 1, 'collaborations': 0},
+                                                       'deadline_within_7_days': 0})
 
     def test_render_integrates_views_and_checks_staleness(self):
         self.table('citations', [citation(citing_work='A | B\n<synthetic>')])
@@ -224,19 +226,23 @@ class EngagementTests(unittest.TestCase):
         with patch.object(e, 'call_native', side_effect=AssertionError('Legacy checks need no new binary')):
             registry.render(self.root, check=True)
             self.assertEqual(e.validate(self.root), {'citations': 0, 'collaborations': 0})
-            self.assertEqual(e.health(self.root, NOW)['items'], [])
+            self.assertEqual(e.health(self.root, NOW)['counts'], {'citations': 0, 'collaborations': 0})
 
-    def test_health_boundaries_ids_only_and_exception_lines(self):
+    def test_health_boundaries_counts_only_and_aggregate_exception_lines(self):
         self.table('citations', [citation(), citation('cit-fresh', waiting_since='2026-12-08'),
                                 citation('cit-near', waiting_since='2026-12-10', deadline='2026-12-17', deadline_evidence='synthetic:deadline')])
         self.table('collaborations', [collaboration(waiting_since='2026-12-06'), collaboration('collab-fresh-joint')])
         health = e.health(self.root, NOW)
         self.assertEqual(health['counts'], {'citations': 2, 'collaborations': 1})
+        self.assertEqual(health['deadline_within_7_days'], 1)
+        self.assertNotIn('items', health)
         self.assertNotIn('Synthetic', json.dumps(health))
         inventory = exceptions.inventory({}, self.root, now=NOW)
         text = exceptions.render(inventory, 'text')
-        self.assertIn('engagements ' + public_id('cit-a') + ':', text)
-        self.assertIn('engagements ' + public_id('collab-a') + ':', text)
+        self.assertEqual(inventory['counts']['engagements'], 3)
+        self.assertEqual(inventory['overdue_engagements'], health)
+        self.assertEqual(inventory['items'], [])
+        self.assertIn('engagements: citations=2 collaborations=1 deadline_within_7_days=1', text)
         self.assertNotIn('Synthetic', text)
 
     def test_evidence_patch_add_update_replay_and_failure_before_writes(self):
@@ -342,7 +348,7 @@ class EngagementTests(unittest.TestCase):
             registry.render(self.root, check=True)
             self.assertEqual(e.views(self.root), before)
             self.assertEqual(e.views(self.root, NOW.timestamp() + 30 * 86400), before)
-        self.assertEqual(e.health(self.root, NOW)['items'], [])
+        self.assertEqual(e.health(self.root, NOW)['counts']['citations'], 0)
         self.assertEqual(e.health(self.root, NOW.timestamp() + 30 * 86400)['counts']['citations'], 1)
 
     def test_all_hint_entry_points_fall_back_on_register_and_helper_errors(self):
@@ -364,7 +370,7 @@ class EngagementTests(unittest.TestCase):
                              {**rows[1], 'engagement_urgency': (0, 0, 0, 0)}]
                 self.assertEqual(e.reorder_queued(annotated), annotated)
                 self.assertEqual(e.health(self.root, NOW), {
-                    'counts': {'citations': 0, 'collaborations': 0}, 'items': [],
+                    'counts': {'citations': 0, 'collaborations': 0}, 'deadline_within_7_days': 0,
                     'error': e.ERROR, 'error_count': 1})
                 text = exceptions.render(exceptions.inventory({}, self.root, now=NOW), 'text')
                 self.assertIn(e.ERROR, text)
@@ -438,20 +444,55 @@ class EngagementTests(unittest.TestCase):
             self.assertNotIn('overdue_engagements', control.status_summary(tasks, {'paused': False}))
         self.assertNotIn('overdue_engagements', automation.work(tasks, self.root))
 
-    def test_row_id_validation_and_public_outputs_never_expose_plain_ids(self):
+    def test_row_id_validation_and_public_outputs_never_expose_ids_or_hashes(self):
         for identity in ('cit-', 'cite-a', 'collab-A', 'cit-name_topic', 'cit-' + 'a' * 81, 'cit-a\n'):
             self.table('citations', [citation(identity)])
             with self.subTest(identity=identity), self.assertRaises(GateError): e.validate(self.root)
             with self.assertRaises(GateError): e.native('validate', tables=e.load(self.root), now=0)
-        identity = 'cit-synthetic-private-topic'
-        self.table('citations', [citation(identity)])
-        health = e.health(self.root, NOW)
-        self.assertEqual(health['items'][0]['id'], public_id(identity))
-        self.assertNotIn(identity, json.dumps(health))
-        self.assertNotIn(identity, exceptions.render(exceptions.inventory({}, self.root, now=NOW)))
-        registry.render(self.root)
-        self.assertIn(identity, (self.root / 'tables/CITATIONS.md').read_text())
+        self.maintenance_setup()
+        tasks = Tasks(self.root / 'status.sqlite3', clock=lambda: NOW.timestamp())
+        self.addCleanup(tasks.close)
+        outputs = []
+        for identity in ('cit-synthetic-private-topic', 'cit-another-private-topic'):
+            self.table('citations', [citation(identity)])
+            registry.render(self.root)
+            with patch.object(control, 'ROOT', self.root), patch('managed.pipeline.status', return_value={}):
+                status = control.status_summary(tasks, {'paused': False})
+            inventory = exceptions.inventory({}, self.root, now=NOW)
+            output = [json.dumps(e.health(self.root, NOW)), json.dumps(status),
+                      json.dumps(automation.work(tasks, self.root)),
+                      exceptions.render(inventory), exceptions.render(inventory, 'text'),
+                      json.dumps(maintenance.check())]
+            for text in output:
+                self.assertNotIn(identity, text)
+                self.assertNotIn(hashlib.sha256(identity.encode()).hexdigest()[:12], text)
+                self.assertNotIn('row-', text)
+            outputs.append(output)
+            self.assertIn(identity, (self.root / 'tables/CITATIONS.md').read_text())
+        # No public projection, including exception grouping, depends on row identity.
+        self.assertEqual(outputs[0], outputs[1])
 
+    def test_health_rejects_identifier_bearing_or_malformed_native_responses(self):
+        self.table('citations', [citation()])
+        valid = {'counts': {'citations': 1, 'collaborations': 0}, 'deadline_within_7_days': 0}
+        for result in ({**valid, 'items': [{'id': 'PRIVATE'}]},
+                       {**valid, 'counts': {**valid['counts'], 'PRIVATE': 1}},
+                       {**valid, 'deadline_within_7_days': True},
+                       {**valid, 'deadline_within_7_days': -1},
+                       {**valid, 'deadline_within_7_days': 2},
+                       {**valid, 'counts': {'citations': 'PRIVATE', 'collaborations': 0}}):
+            with self.subTest(result=result), patch.object(e, 'native', return_value=result):
+                health = e.health(self.root, NOW)
+                self.assertEqual(health['error_count'], 1)
+                self.assertNotIn('PRIVATE', json.dumps(health))
+                self.assertNotIn('items', health)
 
-def public_id(identity):
-    return 'row-' + hashlib.sha256(identity.encode()).hexdigest()[:12]
+    def test_deadline_counts_include_past_and_seven_day_edge_but_not_their_deadlines(self):
+        self.table('citations', [citation(),
+            citation('cit-both', deadline='2026-12-09', deadline_evidence='synthetic:deadline'),
+            citation('cit-edge', waiting_since='2026-12-10', deadline='2026-12-17', deadline_evidence='synthetic:deadline'),
+            citation('cit-later', waiting_since='2026-12-10', deadline='2026-12-18', deadline_evidence='synthetic:deadline'),
+            citation('cit-theirs', ball='them', deadline='2026-12-11', deadline_evidence='synthetic:deadline')])
+        self.table('collaborations', [collaboration(deadline='2026-12-17', deadline_evidence='synthetic:deadline')])
+        self.assertEqual(e.health(self.root, NOW), {'counts': {'citations': 3, 'collaborations': 1},
+                                                  'deadline_within_7_days': 3})

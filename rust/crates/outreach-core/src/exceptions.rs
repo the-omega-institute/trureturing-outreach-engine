@@ -709,26 +709,6 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
             );
         }
     }
-    if engagement_health.get("error").is_some() {
-        add(
-            &mut items,
-            "engagements",
-            "row_id",
-            &string("registers"),
-            crate::engagements::ERROR,
-            "tables/citations.json; tables/collaborations.json".to_owned(),
-        );
-    }
-    for row in array(&engagement_health["items"]) {
-        add(
-            &mut items,
-            "engagements",
-            "row_id",
-            &row["id"],
-            "Overdue or deadline within 7 days",
-            format!("tables/{}.json", s(&row["table"])),
-        );
-    }
     items.sort_by_key(|i| {
         (
             CHECKS.iter().position(|c| i["check"] == *c).unwrap(),
@@ -749,12 +729,25 @@ pub fn exceptions(work: Value, env: &Environment) -> Result<Value> {
             .map(|c| {
                 (
                     c.into(),
-                    Value::from(items.iter().filter(|i| i["check"] == c).count()),
+                    if c == "engagements" {
+                        (crate::engagements::TABLES
+                            .iter()
+                            .map(|name| engagement_health["counts"][*name].as_u64().unwrap_or(0))
+                            .sum::<u64>()
+                            + engagement_health["error_count"].as_u64().unwrap_or(0))
+                        .into()
+                    } else {
+                        Value::from(items.iter().filter(|i| i["check"] == c).count())
+                    },
                 )
             })
             .collect(),
     );
-    Ok(object([("counts", counts), ("items", Value::Array(items))]))
+    let mut output = object([("counts", counts), ("items", Value::Array(items))]);
+    if crate::engagements::present(&env.tables) {
+        output["overdue_engagements"] = engagement_health;
+    }
+    Ok(output)
 }
 pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
     if !text {
@@ -775,6 +768,21 @@ pub fn render_exceptions(value: &Value, text: bool) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     let mut output = format!("counts: {counts}\n");
+    if let Some(report) = value.get("overdue_engagements") {
+        output += &format!(
+            "engagements: citations={} collaborations={} deadline_within_7_days={}\n",
+            py_str(&report["counts"]["citations"]),
+            py_str(&report["counts"]["collaborations"]),
+            py_str(&report["deadline_within_7_days"]),
+        );
+        if report.get("error").is_some() {
+            output += &format!(
+                "engagements: {} (error_count={})\n",
+                crate::engagements::ERROR,
+                py_str(&report["error_count"]),
+            );
+        }
+    }
     for i in array(&value["items"]) {
         output += &format!(
             "{} {}: {} [{}]\n",

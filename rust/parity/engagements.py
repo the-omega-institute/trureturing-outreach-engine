@@ -57,8 +57,30 @@ def run():
                 assert engagement_views.views(tables) == engagements.native('views', tables=tables, now=now), \
                     'Synthetic register renderer parity differs'
                 renders += 1
+    healths = 0
+    for now in (NOW.timestamp(), NOW.timestamp() + 86400, NOW.timestamp() + 30 * 86400):
+        today = int(now // 86400) + 719163
+        for ball in ('us', 'them', 'none'):
+            for deadline in (None, '2026-12-09', '2026-12-17', '2026-12-18'):
+                for waiting in ('2026-12-06', '2026-12-08'):
+                    tables = copy.deepcopy(base)
+                    for table, make in (('citations', citation), ('collaborations', collaboration)):
+                        tables[table][table] = [make(ball=ball, deadline=deadline,
+                            waiting_since=waiting, deadline_evidence='synthetic:deadline' if deadline else None)]
+                    expected = {'counts': {table: sum(engagement_views.overdue(row, table, today)
+                        for row in tables[table][table]) for table in engagements.TABLES},
+                        'deadline_within_7_days': sum(engagement_views.urgency(row, today)[0] == 0
+                            for table in engagements.TABLES for row in tables[table][table])}
+                    actual = engagements.native('health', tables=tables, now=now)
+                    assert actual == expected, 'Synthetic register aggregate health parity differs'
+                    # Identifiers must not affect public output, even as hashes.
+                    for table, prefix in (('citations', 'cit-'), ('collaborations', 'collab-')):
+                        tables[table][table][0]['id'] = prefix + 'another-private-topic'
+                    assert engagements.native('health', tables=tables, now=now) == actual, \
+                        'Synthetic register health reveals row identity'
+                    healths += 2
     print(f'Engagement parity: {len(cases)} validation cases ({rejected} rejections), '
-          f'{renders} snapshot render/time comparisons, all equal')
+          f'{renders} snapshot render/time comparisons, {healths} aggregate health comparisons, all equal')
 
 
 if __name__ == '__main__':

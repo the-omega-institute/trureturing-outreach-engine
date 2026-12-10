@@ -1,8 +1,11 @@
 """One-pass registry reconciliation contract."""
 import json
+import io
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from fixture_config import use_example_config
@@ -26,6 +29,46 @@ class RegistryReconcileTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_reconcile_push_persists_only_existing_optional_register_paths(self):
+        # Exercise real Git staging/commit in disposable repositories. A mock of
+        # commit_paths would miss an absent optional pathspec rejected by Git.
+        for names in ((), ('citations',), ('collaborations',), ('citations', 'collaborations')):
+            with self.subTest(registers=names), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / 'tables').mkdir()
+                for table in ('contacts', 'positive', 'refusals', 'submissions'):
+                    registry.write(root, table, registry.read(self.root, table))
+                registry.render(root)
+                def git(*args):
+                    return subprocess.check_output(['git', *args], cwd=root, text=True, stderr=subprocess.PIPE)
+                git('init', '-b', 'main')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'fixture@example.invalid')
+                (root / 'unrelated.txt').write_text('before\n')
+                git('add', 'tables', 'README.md', 'unrelated.txt')
+                git('commit', '-m', 'Synthetic baseline')
+                for name in names:
+                    registry.write(root, name, {'schema_version': 1, name: []})
+                work = Path(folder) / 'work.json'
+                work.write_text(json.dumps({'registry_updates': [self.update(self.patch_value())]}))
+                (root / 'unrelated.txt').write_text('after\n')
+                git('add', 'unrelated.txt')
+                with patch.object(registry, 'ROOT', root), patch('managed.data_writes.push') as push, \
+                        redirect_stdout(io.StringIO()):
+                    registry.main(['reconcile', '--work', str(work), '--apply', '--push'])
+                    push.assert_called_once_with(root)
+                    # Idempotent reconciliation has no commit or push to make.
+                    registry.main(['reconcile', '--work', str(work), '--apply', '--push'])
+                    push.assert_called_once_with(root)
+                changed = set(git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines())
+                expected = {f'tables/{name}{suffix}' for name in names for suffix in ('.json',)}
+                expected |= {f'tables/{name.upper()}.md' for name in names}
+                optional = {f'tables/{name}{suffix}' for name in ('citations', 'collaborations') for suffix in ('.json',)}
+                optional |= {'tables/CITATIONS.md', 'tables/COLLABORATIONS.md'}
+                self.assertEqual(changed & optional, expected)
+                self.assertEqual(git('diff', '--cached', '--name-only').strip(), 'unrelated.txt')
+                self.assertEqual(git('status', '--porcelain', '--', 'tables', 'README.md'), '')
 
     def update(self, patch=None, text='Excellent work.', address='author@example.invalid', task='reply-1'):
         incoming = {'email': address, 'at': '2026-11-02T10:00:00+08:00',

@@ -263,20 +263,25 @@ def inventory(work, root=ROOT, now=None):
     from .engagements import health_fields
     report = health_fields(root, now).get('overdue_engagements')
     checks = CHECKS if report is not None else CHECKS[:-1]
-    if report and report.get('error'):
-        add('engagements', 'registers', report['error'], 'tables/citations.json; tables/collaborations.json', key='row_id')
-    for row in (report or {}).get('items', []):
-        add('engagements', row['id'], 'Overdue or deadline within 7 days',
-            'tables/' + row['table'] + '.json', key='row_id')
     items.sort(key=lambda i: (CHECKS.index(i['check']), i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset') or i.get('row_id'), i['reason']))
     counts = Counter(i['check'] for i in items)
-    return {'counts': {check: counts[check] for check in checks}, 'items': items}
+    if report is not None:
+        counts['engagements'] = sum(report['counts'].values()) + report.get('error_count', 0)
+    return {'counts': {check: counts[check] for check in checks}, 'items': items,
+            **({'overdue_engagements': report} if report is not None else {})}
 
 
 def render(result, format='json'):
     if format == 'json':
         return json.dumps(result, ensure_ascii=False, separators=(',', ':')) + '\n'
     lines = ['counts: ' + ' '.join(f'{k}={v}' for k, v in result['counts'].items())]
+    report = result.get('overdue_engagements')
+    if report is not None:
+        lines.append(f"engagements: citations={report['counts']['citations']} "
+                     f"collaborations={report['counts']['collaborations']} "
+                     f"deadline_within_7_days={report['deadline_within_7_days']}")
+        if report.get('error'):
+            lines.append(f"engagements: {report['error']} (error_count={report['error_count']})")
     lines += [f"{i['check']} {i.get('task_id') or i.get('paper_id') or i.get('affair_id') or i.get('asset') or i.get('row_id')}: "
               f"{i['reason']} [{i['evidence']}]" for i in result['items']]
     return '\n'.join(lines) + '\n'

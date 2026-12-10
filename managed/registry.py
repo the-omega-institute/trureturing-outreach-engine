@@ -1338,7 +1338,8 @@ def main(argv=None):
                      'tables/CONTACTS.md', 'tables/POSITIVE.md', 'tables/REFUSALS.md',
                      'tables/ACTIONS.md', 'README.md')
             paths = tuple(path for path in paths if path not in
-                          ('tables/citations.json', 'tables/collaborations.json') or (ROOT / path).exists())
+                          ('tables/citations.json', 'tables/collaborations.json',
+                           'tables/CITATIONS.md', 'tables/COLLABORATIONS.md') or (ROOT / path).exists())
             if commit_paths(paths, 'Reconcile registry records and views', ROOT):
                 push(ROOT)
     else:

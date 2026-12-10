@@ -398,33 +398,16 @@ pub fn present(tables: &Value) -> bool {
     TABLES.iter().any(|name| tables.get(name).is_some())
 }
 
-pub fn public_id(id: &Value) -> String {
-    format!("row-{}", &outreach_canon::sha256(s(id).as_bytes())[..12])
-}
-
-/// Public-safe health: hashed row ids, table identifiers and counts only.
+/// Public health contains aggregates only. Descriptive row ids and even their
+/// unsalted hashes can reveal private correspondence through guessing.
 pub fn health(tables: &Value, now: f64) -> Value {
     if validate(tables).is_err() {
         return object([
             ("counts", object(TABLES.map(|name| (name, 0.into())))),
-            ("items", Value::Array(vec![])),
+            ("deadline_within_7_days", 0.into()),
             ("error", string(ERROR)),
             ("error_count", 1.into()),
         ]);
-    }
-    let mut items = Vec::new();
-    for table in TABLES {
-        let mut rows: Vec<_> = array(&tables[table][table])
-            .iter()
-            .filter(|row| overdue(row, table, now))
-            .collect();
-        rows.sort_by_key(|row| (urgency(row, now), s(&row["id"])));
-        items.extend(rows.into_iter().map(|row| {
-            object([
-                ("table", string(table)),
-                ("id", string(public_id(&row["id"]))),
-            ])
-        }));
     }
     object([
         (
@@ -432,11 +415,23 @@ pub fn health(tables: &Value, now: f64) -> Value {
             object(TABLES.map(|name| {
                 (
                     name,
-                    items.iter().filter(|r| r["table"] == name).count().into(),
+                    array(&tables[name][name])
+                        .iter()
+                        .filter(|row| overdue(row, name, now))
+                        .count()
+                        .into(),
                 )
             })),
         ),
-        ("items", Value::Array(items)),
+        (
+            "deadline_within_7_days",
+            TABLES
+                .iter()
+                .flat_map(|name| array(&tables[*name][*name]))
+                .filter(|row| urgency(row, now).0 == 0)
+                .count()
+                .into(),
+        ),
     ])
 }
 

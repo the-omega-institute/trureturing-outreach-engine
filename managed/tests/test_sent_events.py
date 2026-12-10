@@ -486,6 +486,37 @@ class SentEventsRecoveryTests(SentEventsFixture):
 
 
 class CommitTablesTests(unittest.TestCase):
+    def test_persistence_ignores_optional_registers_with_none_one_or_both_present(self):
+        for names in ((), ('citations',), ('collaborations',), ('citations', 'collaborations')):
+            with self.subTest(registers=names), tempfile.TemporaryDirectory() as folder, \
+                    patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+                root = Path(folder)
+                (root / 'tables').mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git', *args], cwd=root, text=True, stderr=subprocess.PIPE)
+                git('init', '-b', 'main')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'fixture@example.invalid')
+                for path in (*sent_events.FILES, 'unrelated.txt'):
+                    (root / path).write_text('before\n')
+                git('add', 'tables', 'README.md', 'unrelated.txt')
+                git('commit', '-m', 'Synthetic baseline')
+                for name in names:
+                    (root / 'tables' / (name + '.json')).write_text(json.dumps({'schema_version': 1, name: []}))
+                    (root / 'tables' / (name.upper() + '.md')).write_text('Synthetic private view\n')
+                for path in (*sent_events.FILES, 'unrelated.txt'):
+                    (root / path).write_text('after\n')
+                git('add', 'unrelated.txt')
+                with patch('managed.data_writes.push') as push:
+                    push.return_value.returncode = 0
+                    sent_events.commit_tables(root)
+                self.assertEqual(set(git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()),
+                                 set(sent_events.FILES))
+                self.assertEqual(git('diff', '--cached', '--name-only').strip(), 'unrelated.txt')
+                self.assertEqual(git('ls-files', '--others', '--exclude-standard').splitlines(),
+                                 sorted(path for name in names for path in
+                                        (f'tables/{name}.json', f'tables/{name.upper()}.md')))
+
     def test_tables_need_push_checks_scoped_status_and_unpushed_local_commits(self):
         from managed.location import DATA_BRANCH
         with tempfile.TemporaryDirectory() as folder:

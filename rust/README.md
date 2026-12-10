@@ -1001,9 +1001,11 @@ there is no engine/private-data path inference. `EnvironmentCredential` reads
 to the process environment. No credential or raw provider stderr is logged.
 The adapter verifies that the repository is private. `ensure_release` uses the
 same private release creation arguments; restore, upload and pointer replacement
-use the existing endpoints/CLI arguments. Only release download/view commands
-retry HTTP 5xx at 2 and 5 seconds; API calls, uploads and edits do not retry those
-errors. An explicit `file_count limited` rejection runs the same ordered cleanup
+use the existing endpoints/CLI arguments. Release download/view commands and
+API GETs without fields or input retry HTTP 5xx and transient connection failures
+at 2 and 5 seconds, including the private-repository guard and tag lookup.
+Explicit non-GET methods, fields/input, uploads and edits never gain an automatic
+retry. An explicit `file_count limited` rejection runs the same ordered cleanup
 chain and permits one upload retry. Before editing the pointer, the adapter
 checks both the expected pointer and the candidate's server-side `sha256:` asset
 digest in the same Release response. Unreconciled candidates remain protected
@@ -1321,8 +1323,9 @@ task deliverables. `download_batch` / `download_task_batch` resolve names in one
 inventory; `download_assets` / `download_task_assets` bind a batch to original
 handles in one inventory. All return bytes in request order. Single downloads
 delegate to these batch paths.
-Coordinator downloads retry tag lookup, inventory pages and binary reads after
-5xx responses with delays of 2 and 5 seconds. Deletion checks a fresh control
+Coordinator reads retry the private-repository guard, tag lookup, inventory
+pages and binary reads after 5xx responses or network connection failures, with
+delays of 2 and 5 seconds. Deletion checks a fresh control
 inventory, accepts only the log/snapshot/input classes from `managed/control.py`,
 and protects the pointer's current snapshot and every name in `run_history`.
 Input-class names must end in `.json`; a null snapshot prevents every `state-`
@@ -1352,8 +1355,10 @@ Parity sources (line numbers refer to the unchanged Python tree):
 
 - `managed/control.py:194-221,279-286,372-409`: tag lookup, private guard,
   immutable replay, private task release flags, pointer edit. Coordinator
-  downloads retry HTTP 5xx after 2/5 seconds, including tag and inventory reads
-  needed to download. Other API reads and writes do not retry.
+  reads retry HTTP 5xx and connection failures after 2/5 seconds, including the
+  private guard, tag lookup and inventories. Only GETs without request bodies
+  qualify; writes never acquire this retry policy. Public publication reads
+  retain their separate policy below.
   `managed/tick.py:28-33` supplies the artifact timeout contract.
 - `managed/control.py:232-235,299-301,359-360`: asset lists follow GitHub Link
   pagination exactly, including short pages with a next link. No synthetic page

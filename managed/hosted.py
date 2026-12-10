@@ -8,26 +8,39 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 from .location import DATA_BRANCH, DATA_REPO, DATA_ROOT, load_config
 from .run_log import public_run, register_secret
 
+CHECKOUT_FETCH_RETRY_DELAYS=(1,2)
+
 
 def data_checkout():
     from .control import KINDS, Releases, workflow
     Releases().require_private()
-    if not DATA_ROOT.is_dir():
-        DATA_ROOT.mkdir()
+    DATA_ROOT.mkdir(exist_ok=True)
     token = os.environ['GH_TOKEN']
     auth = base64.b64encode(('x-access-token:' + token).encode()).decode()
     register_secret(auth)
     url = f'https://github.com/{DATA_REPO}.git'
-    recording.run(['git', 'init', '--quiet', str(DATA_ROOT)], check=True)
-    recording.run(['git', 'remote', 'add', 'origin', url], cwd=DATA_ROOT, check=True)
-    recording.run(['git', '-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}',
-                    'fetch', '--quiet', '--no-tags', 'origin', f'refs/heads/{DATA_BRANCH}'],
-                   cwd=DATA_ROOT, check=True)
+    if not (DATA_ROOT / '.git').exists():
+        recording.run(['git', 'init', '--quiet', str(DATA_ROOT)], check=True)
+    origin=recording.run(['git', 'remote', 'get-url', 'origin'], cwd=DATA_ROOT, capture_output=True)
+    if origin.returncode:
+        recording.run(['git', 'remote', 'add', 'origin', url], cwd=DATA_ROOT, check=True)
+    elif origin.stdout.strip()!=url.encode():
+        recording.run(['git', 'remote', 'set-url', 'origin', url], cwd=DATA_ROOT, check=True)
+    for attempt in range(len(CHECKOUT_FETCH_RETRY_DELAYS)+1):
+        try:
+            recording.run(['git', '-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}',
+                            'fetch', '--quiet', '--no-tags', 'origin', f'refs/heads/{DATA_BRANCH}'],
+                           cwd=DATA_ROOT, check=True)
+            break
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            if attempt==len(CHECKOUT_FETCH_RETRY_DELAYS):raise
+            time.sleep(CHECKOUT_FETCH_RETRY_DELAYS[attempt])
     recording.run(['git', 'checkout', '--quiet', '--detach', 'FETCH_HEAD'],
                    cwd=DATA_ROOT, check=True)
     # Save scoped authentication inside the private checkout for subsequent git operations.

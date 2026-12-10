@@ -218,6 +218,24 @@ class EngagementTests(unittest.TestCase):
         (self.root / 'tables/CITATIONS.md').write_text('stale')
         with self.assertRaisesRegex(GateError, 'CITATIONS'): registry.render(self.root, check=True)
 
+    def test_register_views_escape_scalars_and_list_items_once(self):
+        text = 'A & B | <synthetic>\nnext\rline\r\nend &lt;'
+        escaped = 'A &amp; B &#124; &lt;synthetic&gt;<br>next<br>line<br><br>end &amp;lt;'
+        evidence = ['<abc@example.org>', '<def@example.org>', text]
+        escaped_evidence = '&lt;abc@example.org&gt;; &lt;def@example.org&gt;; ' + escaped
+        self.table('citations', [citation(citing_work=text, evidence=evidence)])
+        self.table('collaborations', [collaboration(title=text, evidence=evidence)])
+        registry.render(self.root)
+        for table, identity in (('CITATIONS', 'cit-a'), ('COLLABORATIONS', 'collab-a')):
+            with self.subTest(table=table):
+                view = (self.root / 'tables' / (table + '.md')).read_text()
+                rows = [line for line in view.splitlines() if line.startswith('|')]
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(rows[2].startswith('| ' + identity + ' |'))
+                self.assertIn(' | ' + escaped + ' | ', rows[2])
+                self.assertIn(' | ' + escaped_evidence + ' | ', rows[2])
+                self.assertEqual(rows[2].count('|'), rows[0].count('|'))
+
     def test_legacy_views_remain_valid_before_optional_tables_arrive(self):
         registry.render(self.root)
         actions = self.root / 'tables/ACTIONS.md'

@@ -280,7 +280,7 @@ fn malicious_and_repeated_pagination_fail_before_more_reads() {
     }
 }
 #[test]
-fn missing_tag_only_404_is_missing_and_api_reads_never_retry() {
+fn missing_tag_only_404_is_missing_and_public_api_reads_never_retry() {
     let mut client = fixture(vec![
         response(404, "missing"),
         response(403, "denied"),
@@ -296,6 +296,95 @@ fn missing_tag_only_404_is_missing_and_api_reads_never_retry() {
         500
     );
     assert!(client.into_parts().2.sleeps.is_empty());
+}
+#[test]
+fn coordinator_retries_private_guard_tag_and_inventory_reads() {
+    let mut client = CoordinatorReleases::new(
+        fixture(vec![
+            response(503, "unavailable"),
+            private_repo(),
+            Err(Failure::Network),
+            tag(),
+            response(502, "unavailable"),
+            listing(),
+        ]),
+        "outreach-control",
+    );
+    assert_eq!(client.release().unwrap()["assets"][0]["name"], "note.json");
+    let (fake, _, clock) = client.into_parts();
+    assert_eq!(clock.sleeps, [2, 2, 2]);
+    assert_eq!(fake.requests.len(), 6);
+    for pair in fake.requests.chunks_exact(2) {
+        assert_eq!(pair[0].url, pair[1].url);
+        assert!(pair.iter().all(|r| r.method == "GET" && r.body.is_empty()));
+    }
+}
+#[test]
+fn coordinator_api_reads_bound_attempts_and_skip_client_errors() {
+    for stage in 0..3 {
+        for status in [401, 403, 404, 429, 503] {
+            let mut responses = vec![];
+            if stage > 0 {
+                responses.push(private_repo());
+            }
+            if stage > 1 {
+                responses.push(tag());
+            }
+            responses.push(response(status, "failure"));
+            if status == 503 {
+                responses.extend([response(502, "failure"), response(500, "failure")]);
+            }
+            let expected = responses.len();
+            let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
+            let result = client.release();
+            if stage == 1 && status == 404 {
+                assert!(result.unwrap().is_null());
+            } else {
+                assert!(result.is_err());
+            }
+            let (fake, _, clock) = client.into_parts();
+            assert_eq!(fake.requests.len(), expected);
+            assert_eq!(
+                clock.sleeps,
+                if status == 503 { vec![2, 5] } else { vec![] }
+            );
+        }
+    }
+}
+#[test]
+fn coordinator_upload_never_retries_writes() {
+    for failure in [response(503, "unavailable"), Err(Failure::Network)] {
+        let mut client = CoordinatorReleases::new(
+            fixture(vec![private_repo(), tag(), response(200, "[]"), failure]),
+            "outreach-control",
+        );
+        assert!(client.upload(&file()).is_err());
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(fake.requests.len(), 4);
+        assert_eq!(fake.requests[3].method, "POST");
+        assert!(clock.sleeps.is_empty());
+    }
+}
+#[test]
+fn read_retry_policy_cannot_retry_methods_or_bodies_that_write() {
+    for method in ["POST", "PATCH", "PUT", "DELETE", "GET"] {
+        let mut github = fixture(vec![response(503, "unavailable")]).github;
+        assert!(
+            github
+                .json_retry(
+                    method,
+                    "repos/owner/private",
+                    Some(&object([])),
+                    false,
+                    "gh api",
+                    Retry::ReadOnly
+                )
+                .is_err()
+        );
+        let (fake, _, clock) = github.into_parts();
+        assert_eq!(fake.requests.len(), 1);
+        assert!(clock.sleeps.is_empty());
+    }
 }
 #[test]
 fn upload_reads_exact_handle_and_verifies_all_receipt_fields() {
@@ -410,7 +499,7 @@ fn coordinator_download_5xx_retries_two_five_then_verifies_digest() {
     ]);
     assert_eq!(
         client
-            .download_bytes(&Asset::parse(&asset()).unwrap(), None, Retry::Download)
+            .download_bytes(&Asset::parse(&asset()).unwrap(), None, Retry::ReadOnly)
             .unwrap(),
         b"abc"
     );
@@ -427,9 +516,9 @@ fn coordinator_download_5xx_retries_two_five_then_verifies_digest() {
 fn publications_download_has_no_retry_and_client_limits_are_not_retried() {
     for (retry, status) in [
         (Retry::Never, 500),
-        (Retry::Download, 401),
-        (Retry::Download, 403),
-        (Retry::Download, 429),
+        (Retry::ReadOnly, 401),
+        (Retry::ReadOnly, 403),
+        (Retry::ReadOnly, 429),
     ] {
         let mut client = fixture(vec![response(status, "failure")]);
         assert!(
@@ -459,7 +548,7 @@ fn ranges_require_206_exact_content_range_and_length() {
                 .download_bytes(
                     &selected,
                     Some(ByteRange { start: 1, end: 2 }),
-                    Retry::Download
+                    Retry::ReadOnly
                 )
                 .is_ok(),
             accepted
@@ -475,7 +564,7 @@ fn ranges_require_206_exact_content_range_and_length() {
             .download_bytes(
                 &selected,
                 Some(ByteRange { start: 2, end: 1 }),
-                Retry::Download
+                Retry::ReadOnly
             )
             .is_err()
     );
@@ -484,7 +573,7 @@ fn ranges_require_206_exact_content_range_and_length() {
             .download_bytes(
                 &selected,
                 Some(ByteRange { start: 0, end: 3 }),
-                Retry::Download
+                Retry::ReadOnly
             )
             .is_err()
     );
@@ -661,7 +750,7 @@ fn coordinator_download_retries_tag_and_each_inventory_page_before_bytes() {
     }
 }
 #[test]
-fn coordinator_download_metadata_retry_is_bounded_and_skips_client_or_transport_errors() {
+fn coordinator_download_metadata_retry_is_bounded_and_skips_client_errors_and_timeouts() {
     for page in [false, true] {
         for status in [401, 403, 404, 429, 500] {
             let mut responses = vec![private_repo()];
@@ -688,12 +777,22 @@ fn coordinator_download_metadata_retry_is_bounded_and_skips_client_or_transport_
                 responses.push(tag());
             }
             responses.push(Err(failure));
+            if matches!(failure, Failure::Network) {
+                responses.extend([Err(failure), Err(failure)]);
+            }
             let expected = responses.len();
             let mut client = CoordinatorReleases::new(fixture(responses), "outreach-control");
             assert!(client.download("note.json", None).is_err());
             let (fake, _, clock) = client.into_parts();
             assert_eq!(fake.requests.len(), expected);
-            assert!(clock.sleeps.is_empty());
+            assert_eq!(
+                clock.sleeps,
+                if matches!(failure, Failure::Network) {
+                    vec![2, 5]
+                } else {
+                    vec![]
+                }
+            );
         }
     }
 }

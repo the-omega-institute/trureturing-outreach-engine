@@ -102,6 +102,7 @@ pub struct Releases<T, C, R> {
     repo: String,
     branch: String,
     repository_id: Option<String>,
+    read_retry: Retry,
 }
 impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     /// One complete inventory per delivery pass. Receipt bytes are fetched by
@@ -184,7 +185,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         if &current != original {
             return Err(error("ValueError", "Original asset handle changed"));
         }
-        self.download_bytes(original, None, Retry::Download)
+        self.download_bytes(original, None, Retry::ReadOnly)
     }
     /// Task artifacts only. Control-Release writes belong to Checkpoints and
     /// GitHubSnapshots; this facade cannot publish its pointer or snapshots.
@@ -232,6 +233,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
             repo: repository(repo)?,
             branch: branch.into(),
             repository_id: None,
+            read_retry: Retry::Never,
         })
     }
     pub fn into_parts(self) -> (T, C, R) {
@@ -244,16 +246,21 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         body: Option<&Value>,
         missing: bool,
     ) -> StageResult<Value> {
-        self.github.json(
+        self.github.json_retry(
             method,
             &format!("{}/{suffix}", self.repo),
             body,
             missing,
             "gh api",
+            if method == "GET" && body.is_none() {
+                self.read_retry
+            } else {
+                Retry::Never
+            },
         )
     }
     fn tag(&mut self, tag: &str) -> StageResult<Value> {
-        self.tag_retry(tag, Retry::Never)
+        self.tag_retry(tag, self.read_retry)
     }
     fn tag_retry(&mut self, tag: &str, retry: Retry) -> StageResult<Value> {
         self.github.json_retry(
@@ -270,7 +277,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
     /// The coordinator must hold its exclusive writer lease while reading and
     /// consuming inventories; pages are not an atomic snapshot.
     pub fn assets(&mut self, release_id: &str) -> StageResult<Vec<Value>> {
-        self.assets_retry(release_id, Retry::Never)
+        self.assets_retry(release_id, self.read_retry)
     }
     fn assets_retry(&mut self, release_id: &str, retry: Retry) -> StageResult<Vec<Value>> {
         let id = identifier(&string(release_id))?;
@@ -323,7 +330,7 @@ impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
         }
     }
     fn full_release(&mut self, tag: &str) -> StageResult<Value> {
-        self.full_release_retry(tag, Retry::Never)
+        self.full_release_retry(tag, self.read_retry)
     }
     fn full_release_retry(&mut self, tag: &str, retry: Retry) -> StageResult<Value> {
         let mut release = self.tag_retry(tag, retry)?;
@@ -582,7 +589,8 @@ pub struct CoordinatorReleases<T, C, R> {
     private_checked: bool,
 }
 impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
-    pub fn new(releases: Releases<T, C, R>, tag: &str) -> Self {
+    pub fn new(mut releases: Releases<T, C, R>, tag: &str) -> Self {
+        releases.read_retry = Retry::ReadOnly;
         Self {
             releases,
             tag: tag.into(),
@@ -592,10 +600,14 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
     fn private(&mut self) -> StageResult<()> {
         if !self.private_checked {
             let repo = self.releases.repo.clone();
-            let value = self
-                .releases
-                .github
-                .json("GET", &repo, None, false, "gh api")?;
+            let value = self.releases.github.json_retry(
+                "GET",
+                &repo,
+                None,
+                false,
+                "gh api",
+                Retry::ReadOnly,
+            )?;
             if value["private"] != true {
                 return Err(error(
                     "ValueError",
@@ -702,7 +714,7 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
             return Ok(vec![]);
         }
         self.private()?;
-        let release = self.releases.full_release_retry(tag, Retry::Download)?;
+        let release = self.releases.full_release_retry(tag, Retry::ReadOnly)?;
         let assets = requests
             .iter()
             .map(|(name, range)| Ok((named_asset(&release, name)?, *range)))
@@ -743,7 +755,7 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
             return Ok(vec![]);
         }
         self.private()?;
-        let release = self.releases.full_release_retry(tag, Retry::Download)?;
+        let release = self.releases.full_release_retry(tag, Retry::ReadOnly)?;
         let mut assets = Vec::new();
         for (asset, range) in requests {
             let current = release["assets"]
@@ -770,7 +782,7 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
     ) -> StageResult<Vec<Vec<u8>>> {
         assets
             .iter()
-            .map(|(asset, range)| self.releases.download_bytes(asset, *range, Retry::Download))
+            .map(|(asset, range)| self.releases.download_bytes(asset, *range, Retry::ReadOnly))
             .collect()
     }
     /// Caller supplies a verified listing/receipt and its retention decision.

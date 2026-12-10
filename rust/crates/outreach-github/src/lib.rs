@@ -96,7 +96,7 @@ pub struct GitHub<T, C, R> {
 #[derive(Clone, Copy)]
 enum Retry {
     Never,
-    Download,
+    ReadOnly,
     ProxyRead,
 }
 impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
@@ -205,7 +205,12 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
                     && content_type == "application/octet-stream",
             });
             let again = match (&result, retry) {
-                (Ok(response), Retry::Download) => (500..600).contains(&response.status),
+                (Ok(response), Retry::ReadOnly) if method == "GET" && body.is_empty() => {
+                    (500..600).contains(&response.status)
+                }
+                (Err(failure), Retry::ReadOnly) if method == "GET" && body.is_empty() => {
+                    failure.retryable_network()
+                }
                 (Ok(response), Retry::ProxyRead) => [502, 503, 504].contains(&response.status),
                 (Err(failure), Retry::ProxyRead) => failure.retryable_network(),
                 _ => false,

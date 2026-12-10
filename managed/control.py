@@ -192,16 +192,39 @@ def refresh_oracle_capacity(ledger,fetcher=None,now=None):
 
 class Releases:
     def __init__(self,repo=REPO,tag=TAG,clock=time.time):self.repo=repo;self.tag=tag;self.clock=clock
-    # Read-only release calls are retried on transient GitHub 5xx errors: one
-    # asset download HTTP 500 aborted a whole tick on 2026-11-07. Writes are
-    # never retried here, so an upload can never be duplicated.
+    # Retry only reads, including the API lookups needed before checkout.
+    # Fields and input imply a request body even with an explicit GET method.
     READ_ONLY=(('release','download'),('release','view'))
     RETRY_DELAYS=(2,5)
 
+    @classmethod
+    def _read_only(cls,args):
+        if tuple(args[:2]) in cls.READ_ONLY:return True
+        if not args or args[0]!='api':return False
+        options=iter(args[1:])
+        for arg in options:
+            if (arg.startswith(('-f','-F')) or
+                    arg.split('=',1)[0] in {'--field','--raw-field','--input'}):return False
+            if arg in {'-X','--method'}:
+                if next(options,None)!='GET':return False
+            elif arg.startswith('--method='):
+                if arg.split('=',1)[1]!='GET':return False
+            elif arg.startswith('-X'):
+                if arg[2:].removeprefix('=')!='GET':return False
+            elif arg.startswith('-') and not arg.startswith('--'):
+                # Short clusters can hide writes (for example -iXPOST or -if).
+                if arg[1:2] in {'H','p','q','t'}:
+                    if len(arg)==2:next(options,None)
+                elif arg not in {'-i','-s'}:return False
+        return True
+
     def run(self,*args,missing=False):
         done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
-        for delay in (self.RETRY_DELAYS if tuple(args[:2]) in self.READ_ONLY else ()):
-            if not done.returncode or not re.search(rb'HTTP 5\d\d',done.stderr):break
+        for delay in (self.RETRY_DELAYS if self._read_only(args) else ()):
+            if not done.returncode or not re.search(
+                    rb'HTTP 5\d\d|No server is currently available|connection reset|'
+                    rb'connection aborted|unexpected EOF|TLS handshake timeout|i/o timeout',
+                    done.stderr,re.IGNORECASE):break
             time.sleep(artifact_io_timeout(delay))
             done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
         if done.returncode:

@@ -269,15 +269,14 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         Ok(())
     }
     fn call(&mut self, args: Vec<String>, missing: bool) -> Result<Option<Vec<u8>>> {
-        // managed/control.py:199-214: only release download/view retry HTTP 5xx.
-        let retry = args.first().is_some_and(|s| s == "release")
-            && args.get(1).is_some_and(|s| s == "download" || s == "view");
+        // Match managed.control.Releases: API reads may retry, never bodies or writes.
+        let retry = read_only(&args);
         let token = self.credential.token()?;
         let mut out = self
             .transport
             .run(&args, &token, self.backoff.timeout(None)?)?;
         for delay in if retry { &[2, 5][..] } else { &[] } {
-            if out.success || !http_5xx(&out.stderr) {
+            if out.success || !transient_read_failure(&out.stderr) {
                 break;
             }
             let delay = self
@@ -481,9 +480,71 @@ fn release_pointer(release: &Value) -> Result<Pointer> {
             .unwrap_or("{}"),
     )?)
 }
-fn http_5xx(raw: &[u8]) -> bool {
-    raw.windows(8)
-        .any(|s| &s[..6] == b"HTTP 5" && s[6].is_ascii_digit() && s[7].is_ascii_digit())
+fn read_only(args: &[String]) -> bool {
+    if args.first().is_some_and(|s| s == "release") {
+        return args.get(1).is_some_and(|s| s == "download" || s == "view");
+    }
+    if args.first().is_none_or(|s| s != "api") {
+        return false;
+    }
+    let mut options = args.iter().skip(1);
+    while let Some(arg) = options.next() {
+        if arg.starts_with("-f")
+            || arg.starts_with("-F")
+            || matches!(
+                arg.split('=').next(),
+                Some("--field" | "--raw-field" | "--input")
+            )
+        {
+            return false;
+        }
+        if matches!(arg.as_str(), "-X" | "--method") {
+            if options.next().map(String::as_str) != Some("GET") {
+                return false;
+            }
+        } else if let Some(method) = arg.strip_prefix("--method=") {
+            if method != "GET" {
+                return false;
+            }
+        } else if let Some(method) = arg.strip_prefix("-X")
+            && method.strip_prefix('=').unwrap_or(method) != "GET"
+        {
+            return false;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && !arg.starts_with("-X") {
+            // Do not let short clusters hide -XPOST or fields such as -if.
+            if ["-H", "-p", "-q", "-t"]
+                .iter()
+                .any(|flag| arg.starts_with(flag))
+            {
+                if arg.len() == 2 {
+                    options.next();
+                }
+            } else if !matches!(arg.as_str(), "-i" | "-s") {
+                return false;
+            }
+        }
+    }
+    true
+}
+fn transient_read_failure(raw: &[u8]) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower
+        .windows(8)
+        .any(|s| &s[..6] == b"http 5" && s[6].is_ascii_digit() && s[7].is_ascii_digit())
+        || [
+            "no server is currently available",
+            "connection reset",
+            "connection aborted",
+            "unexpected eof",
+            "tls handshake timeout",
+            "i/o timeout",
+        ]
+        .iter()
+        .any(|message| {
+            lower
+                .windows(message.len())
+                .any(|s| s == message.as_bytes())
+        })
 }
 
 impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
@@ -843,10 +904,19 @@ mod tests {
     }
     #[test]
     fn release_reads_and_writes_preserve_python_retry_classification() {
-        let mut gh = fixture("retry", vec![fail("HTTP 500 synthetic")]);
+        let mut gh = fixture(
+            "retry",
+            vec![
+                fail("HTTP 500 synthetic"),
+                fail("HTTP 502 synthetic"),
+                fail("HTTP 503 synthetic"),
+            ],
+        );
         assert!(gh.pointer().is_err());
-        assert_eq!(gh.transport.calls.len(), 1);
-        assert!(gh.backoff.0.is_empty());
+        assert_eq!(gh.transport.calls.len(), 3);
+        assert_eq!(gh.backoff.0, vec![2.0, 5.0]);
+        gh.transport.calls.clear();
+        gh.backoff.0.clear();
         gh.transport.outputs = vec![
             fail("HTTP 502 synthetic"),
             fail("HTTP 503 synthetic"),
@@ -858,7 +928,7 @@ mod tests {
         assert_eq!(gh.backoff.0, vec![2.0, 5.0]);
         let calls = &gh.transport.calls;
         assert_eq!(
-            calls[1][..7],
+            calls[0][..7],
             [
                 "release",
                 "download",
@@ -869,10 +939,191 @@ mod tests {
                 "legacy.sqlite3"
             ]
         );
+        assert_eq!(calls[0], calls[1]);
         assert_eq!(calls[1], calls[2]);
-        assert_eq!(calls[2], calls[3]);
         gh.transport.outputs = vec![fail("(HTTP 404)")].into();
         assert!(gh.pointer().unwrap().value()["snapshot"].is_null());
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn api_get_and_connection_failures_retry_original_arguments() {
+        let mut gh = fixture("read-errors", vec![]);
+        for message in [
+            "HTTP 503",
+            "No server is currently available",
+            "read tcp: connection reset by peer",
+            "CONNECTION RESET",
+            "connection aborted",
+            "unexpected EOF",
+            "TLS handshake timeout",
+            "i/o timeout",
+        ] {
+            for args in [
+                vec!["api", "repos/example/private-data", "--jq", ".private"],
+                vec!["release", "view", "outreach-control"],
+            ] {
+                gh.transport.calls.clear();
+                gh.backoff.0.clear();
+                gh.transport.outputs = vec![fail(message), ok("true")].into();
+                assert_eq!(
+                    gh.call(args.into_iter().map(str::to_owned).collect(), false)
+                        .unwrap(),
+                    Some(b"true".to_vec())
+                );
+                assert_eq!(gh.transport.calls.len(), 2);
+                assert_eq!(gh.transport.calls[0], gh.transport.calls[1]);
+                assert_eq!(gh.backoff.0, [2.0]);
+            }
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn api_methods_fields_and_release_writes_never_retry() {
+        let mut gh = fixture("write-classification", vec![]);
+        let mut writes = vec![];
+        for method in ["POST", "PATCH", "PUT", "DELETE", "HEAD"] {
+            writes.extend([
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    "-X".into(),
+                    method.into(),
+                ],
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    "--method".into(),
+                    method.into(),
+                ],
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    format!("--method={method}"),
+                ],
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    format!("-X{method}"),
+                ],
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    format!("-X={method}"),
+                ],
+                vec![
+                    "api".into(),
+                    "repos/example/private-data".into(),
+                    "-X".into(),
+                    method.into(),
+                    "--method=GET".into(),
+                ],
+            ]);
+        }
+        for flag in ["-f", "-F", "--field", "--raw-field", "--input"] {
+            writes.push(vec![
+                "api".into(),
+                "repos/example/private-data".into(),
+                "--method=GET".into(),
+                flag.into(),
+                "key=value".into(),
+            ]);
+            writes.push(vec![
+                "api".into(),
+                "repos/example/private-data".into(),
+                format!("{flag}=key=value"),
+            ]);
+        }
+        for flag in ["-fkey=value", "-Fkey=value"] {
+            writes.push(vec![
+                "api".into(),
+                "repos/example/private-data".into(),
+                flag.into(),
+            ]);
+        }
+        for options in [
+            vec!["-iXPOST"],
+            vec!["-iX", "PATCH"],
+            vec!["-sXDELETE"],
+            vec!["-if", "key=value"],
+            vec!["-iFkey=value"],
+            vec!["-sfkey=value"],
+        ] {
+            writes.push(
+                [vec!["api", "repos/example/private-data"], options]
+                    .concat()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        for operation in ["upload", "create", "edit", "delete"] {
+            writes.push(vec![
+                "release".into(),
+                operation.into(),
+                "outreach-control".into(),
+            ]);
+        }
+        for args in writes {
+            for message in ["HTTP 503", "connection reset"] {
+                gh.transport.calls.clear();
+                gh.transport.outputs = vec![fail(message)].into();
+                assert!(gh.call(args.clone(), false).is_err());
+                assert_eq!(gh.transport.calls.len(), 1);
+                assert!(gh.backoff.0.is_empty());
+            }
+        }
+        fs::remove_dir_all(gh.scratch).unwrap();
+    }
+    #[test]
+    fn api_get_classifier_accepts_explicit_get_options() {
+        for options in [
+            vec![],
+            vec!["-X", "GET"],
+            vec!["--method", "GET"],
+            vec!["--method=GET"],
+            vec!["-XGET"],
+            vec!["-X=GET"],
+            vec!["--method=GET", "-X", "GET"],
+            vec!["--paginate", "--jq", ".private"],
+        ] {
+            let args = [vec!["api", "repos/example/private-data"], options].concat();
+            assert!(read_only(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            ));
+        }
+        for options in [
+            vec!["-X"],
+            vec!["--method"],
+            vec!["--method="],
+            vec!["-X", "get"],
+        ] {
+            let args = [vec!["api", "repos/example/private-data"], options].concat();
+            assert!(!read_only(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            ));
+        }
+    }
+    #[test]
+    fn private_guard_retries_before_constructing_snapshot_adapter() {
+        let root =
+            std::env::temp_dir().join(format!("github-private-retry-{}", std::process::id()));
+        let gh = GitHubSnapshots::new(
+            Fake {
+                outputs: vec![fail("HTTP 503"), ok("true")].into(),
+                ..Fake::default()
+            },
+            Credentials,
+            Delay::default(),
+            || Ok(0.0),
+            "run-log-synthetic.log".into(),
+            "example/private-data".into(),
+            &root,
+            CoordinatorFence::synthetic(),
+        )
+        .unwrap();
+        assert_eq!(gh.transport.calls.len(), 2);
+        assert_eq!(gh.transport.calls[0], gh.transport.calls[1]);
+        assert_eq!(gh.backoff.0, [2.0]);
         fs::remove_dir_all(gh.scratch).unwrap();
     }
     #[test]

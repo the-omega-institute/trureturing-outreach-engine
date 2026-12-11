@@ -55,14 +55,23 @@ env:
   OUTREACH_DATA_BRANCH: ${{ vars.OUTREACH_DATA_BRANCH }}
   OUTREACH_ENGINE_REPO: ${{ github.repository }}
   OUTREACH_PUBLIC_LOG: '1'
-  GH_TOKEN: ${{ secrets.OUTREACH_DATA_TOKEN }}
 
 jobs:
   publish:
     environment: outreach-runtime
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      HAS_OUTREACH_APP: ${{ secrets.OUTREACH_APP_ID != '' && secrets.OUTREACH_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Create GitHub App token
+        id: app-token
+        if: env.HAS_OUTREACH_APP == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.OUTREACH_APP_ID }}
+          private-key: ${{ secrets.OUTREACH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Validate inputs
         env:
           PAPER_REPOSITORY: ${{ inputs.repository }}
@@ -107,14 +116,18 @@ jobs:
           python-version: '3.12'
       - name: Prepare data
         if: ${{ inputs.mode == 'live' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
         run: python3 -m managed.hosted checkout
       - name: Prepare credentials
         if: ${{ inputs.mode == 'live' }}
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
           OUTREACH_NYX_SESSION: ${{ secrets.OUTREACH_NYX_SESSION }}
         run: python3 -m managed.hosted credentials
       - name: Publish
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
           MODE: ${{ inputs.mode }}
           PAPER_COMMIT: ${{ inputs.commit }}
           PAPER_VERSION: ${{ inputs.version }}

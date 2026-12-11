@@ -26,6 +26,10 @@ on:
     secrets:
       OUTREACH_DATA_TOKEN:
         required: true
+      OUTREACH_APP_ID:
+        required: false
+      OUTREACH_APP_PRIVATE_KEY:
+        required: false
       OUTREACH_DATA_REPO:
         required: false
       OUTREACH_DATA_BRANCH:
@@ -51,14 +55,23 @@ env:
   OUTREACH_DATA_BRANCH: ${{ vars.OUTREACH_DATA_BRANCH }}
   OUTREACH_ENGINE_REPO: ${{ inputs.engine_repository || github.repository }}
   OUTREACH_PUBLIC_LOG: '1'
-  GH_TOKEN: ${{ secrets.OUTREACH_DATA_TOKEN }}
 
 jobs:
   deliver:
     if: ${{ contains(fromJSON('["schedule","workflow_dispatch","workflow_call"]'), github.event_name) && (!inputs.engine_repository || inputs.engine_repository == github.repository) }}
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      HAS_OUTREACH_APP: ${{ secrets.OUTREACH_APP_ID != '' && secrets.OUTREACH_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Create GitHub App token
+        id: app-token
+        if: env.HAS_OUTREACH_APP == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.OUTREACH_APP_ID }}
+          private-key: ${{ secrets.OUTREACH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.engine_repository || github.repository }}
@@ -67,6 +80,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare data
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
         run: python3 -m managed.hosted checkout
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
       # Sorted binary names complete the exact executable identity; no fallback.
@@ -102,6 +117,7 @@ jobs:
           key: ${{ steps.delivery-cache.outputs.cache-primary-key }}
       - name: Process queue
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
           PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
           OUTREACH_NOTE_REQUEST: ${{ secrets.OUTREACH_NOTE_REQUEST }}

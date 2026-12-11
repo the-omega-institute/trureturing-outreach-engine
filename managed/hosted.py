@@ -22,6 +22,7 @@ def data_checkout():
     Releases().require_private()
     DATA_ROOT.mkdir(exist_ok=True)
     token = os.environ['GH_TOKEN']
+    # GitHub accepts this username for both PATs and App installation tokens.
     auth = base64.b64encode(('x-access-token:' + token).encode()).decode()
     register_secret(auth)
     url = f'https://github.com/{DATA_REPO}.git'

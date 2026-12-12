@@ -561,7 +561,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_paper_hold_preserves_atomic_legacy_supersession_and_held_history(self):
         from managed.pipeline import request
-        vectors = json.loads((Path(__file__).resolve().parents[2] / 'rust/vectors/firstcontact_paper_gate.json').read_text())
+        vectors = json.loads((Path(__file__).resolve().parents[2] / 'rust/parity/firstcontact_paper_gate.json').read_text())
         self.contacts = copy.deepcopy(vectors['tables']['contacts']['contacts'])
         for contact in self.contacts:
             contact['problem_ids'] = ['new-result']

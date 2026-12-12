@@ -368,7 +368,7 @@ mod paper_contact_tests {
     #[test]
     fn malformed_queued_recipient_still_uses_the_existing_gate_hold() {
         let vectors = outreach_canon::parse(include_str!(
-            "../../../vectors/firstcontact_paper_gate.json"
+            "../../../parity/firstcontact_paper_gate.json"
         ))
         .unwrap();
         let workflow = |_: &str| Ok(string("b".repeat(64)));
@@ -415,7 +415,7 @@ mod paper_contact_tests {
     #[test]
     fn shared_paper_contact_vectors_hold_before_claim_and_survive_another_pass() {
         let vectors = outreach_canon::parse(include_str!(
-            "../../../vectors/firstcontact_paper_gate.json"
+            "../../../parity/firstcontact_paper_gate.json"
         ))
         .unwrap();
         let workflow = |_: &str| Ok(string("b".repeat(64)));

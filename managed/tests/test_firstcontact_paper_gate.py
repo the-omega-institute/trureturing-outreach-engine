@@ -13,7 +13,7 @@ from test_firstcontact_history import HistoryGraph, addr
 from test_tasks import CMA, Releases, request, use_fixture_workflow_revisions
 
 
-VECTORS = Path(__file__).resolve().parents[2] / 'rust/vectors/firstcontact_paper_gate.json'
+VECTORS = Path(__file__).resolve().parents[2] / 'rust/parity/firstcontact_paper_gate.json'
 
 
 class ReadOnlyGraph(HistoryGraph):

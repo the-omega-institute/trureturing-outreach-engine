@@ -308,6 +308,16 @@ pub fn admit(
         if correspondence.contains(s(&row["id"])) {
             correspondence.insert(s(&prepared["id"]).into());
         }
+        let hold = crate::results::paper_contact_hold(&prepared, &replay.environment.tables)
+            .unwrap_or_else(|error| Some(crate::object([("reason", string(error.to_string()))])));
+        if let Some(hold) = hold {
+            let mut data = prepared["data"].clone();
+            for (key, value) in hold.as_object().expect("paper hold") {
+                data[key] = value.clone();
+            }
+            replay.update(&prepared, "held", data)?;
+            continue;
+        }
         if let Err(error) = gates.queued(&prepared, replay.rows("tasks")) {
             let mut data = prepared["data"].clone();
             data["reason"] = string(error.to_string());
@@ -322,4 +332,209 @@ pub fn admit(
         admitted.push(claimed["request"].clone());
     }
     Ok(admitted)
+}
+
+#[cfg(test)]
+mod paper_contact_tests {
+    use super::*;
+    use crate::{Environment, object, results::paper_contact_hold};
+
+    struct Pins;
+    impl Workflows for Pins {
+        fn current(&mut self, _: &str) -> Result<String> {
+            Ok("b".repeat(64))
+        }
+        fn pinned(&mut self, _: &Value) -> Result<Option<String>> {
+            Ok(Some("b".repeat(64)))
+        }
+        fn legacy(&mut self, _: &str, _: &str) -> Result<Option<String>> {
+            unreachable!("current synthetic binding")
+        }
+        fn binding(&mut self, _: &str) -> Result<Binding> {
+            unreachable!("current synthetic binding")
+        }
+    }
+    struct Slots(usize);
+    impl Gates for Slots {
+        fn slot(&mut self, _: &Value, _: &[Value]) -> Result<bool> {
+            Ok(true)
+        }
+        fn queued(&mut self, _: &Value, _: &[Value]) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn malformed_queued_recipient_still_uses_the_existing_gate_hold() {
+        let vectors =
+            outreach_canon::parse(include_str!("../../../parity/firstcontact_paper_gate.json"))
+                .unwrap();
+        let workflow = |_: &str| Ok(string("b".repeat(64)));
+        let resource = |_: &Value| Ok(vec![]);
+        let env = Environment {
+            config: object([
+                ("max_active", 4.into()),
+                ("kinds", object([("firstcontact", true.into())])),
+            ]),
+            tables: vectors["tables"].clone(),
+            workflow: &workflow,
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &resource);
+        replay.restore().unwrap();
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("invented-malformed")),
+            ("kind", string("firstcontact")),
+            ("owner", string("invented-briar")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            (
+                "inputs",
+                object([("recipient_emails", vec![string("invalid-address")].into())]),
+            ),
+        ]);
+        replay.add_task(&request).unwrap();
+        assert!(
+            admit(
+                &mut replay,
+                &mut Pins,
+                &mut Slots(0),
+                &BTreeSet::new(),
+                &BTreeMap::new()
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let row = replay.task(&request["id"]).unwrap();
+        assert_eq!(row["state"], "held");
+        assert_eq!(row["data"]["reason"], "Use a bare email address");
+    }
+
+    #[test]
+    fn shared_paper_contact_vectors_hold_before_claim_and_survive_another_pass() {
+        let vectors =
+            outreach_canon::parse(include_str!("../../../parity/firstcontact_paper_gate.json"))
+                .unwrap();
+        let workflow = |_: &str| Ok(string("b".repeat(64)));
+        let resource = |_: &Value| Ok(vec![]);
+        let mut env = Environment {
+            config: object([
+                ("paused", false.into()),
+                ("max_active", 4.into()),
+                (
+                    "kinds",
+                    object([("firstcontact", true.into()), ("reply", true.into())]),
+                ),
+            ]),
+            tables: vectors["tables"].clone(),
+            workflow: &workflow,
+        };
+        for case in array(&vectors["cases"]) {
+            env.tables = case.get("tables").unwrap_or(&vectors["tables"]).clone();
+            assert_eq!(
+                paper_contact_hold(&case["row"], &env.tables).unwrap(),
+                (!case["expected"].is_null()).then(|| case["expected"].clone()),
+                "{}",
+                s(&case["name"])
+            );
+            if case["row"]["state"]
+                .as_str()
+                .is_some_and(|state| state != "queued")
+            {
+                continue;
+            }
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &resource);
+            replay.restore().unwrap();
+            let mut request = case["row"]["request"].clone();
+            for (key, value) in [
+                ("schema_version", 1.into()),
+                ("id", case["name"].clone()),
+                ("kind", case["row"]["kind"].clone()),
+                ("owner", string("invented-briar")),
+                ("source_revision", string("a".repeat(40))),
+                ("workflow_hash", string("b".repeat(64))),
+            ] {
+                request[key] = value;
+            }
+            replay.add_task(&request).unwrap();
+            let row = replay.task(&request["id"]).unwrap();
+            replay
+                .update(&row, "queued", case["row"]["data"].clone())
+                .unwrap();
+            let mut slots = Slots(0);
+            let admitted = admit(
+                &mut replay,
+                &mut Pins,
+                &mut slots,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let row = replay.task(&request["id"]).unwrap();
+            assert_eq!(
+                row["request"],
+                request,
+                "immutable request: {}",
+                s(&case["name"])
+            );
+            if case["expected"].is_null() {
+                assert_eq!(admitted, vec![request]);
+                assert_eq!(slots.0, 1);
+                assert_eq!(row["state"], "provisioning");
+            } else {
+                assert!(admitted.is_empty());
+                assert_eq!(slots.0, 0);
+                assert_eq!(row["state"], "held");
+                for (key, value) in case["expected"].as_object().unwrap() {
+                    assert_eq!(row["data"][key], *value);
+                }
+                let mut result = outreach_canon::parse(r#"{
+                    "schema_version":1,"task_id":"placeholder","outcome":"completed",
+                    "report":"Invented legacy coauthor letter","artifacts":[],
+                    "routing":{"mail":"auto","questions":[],"independent_submission":null},
+                    "packet":{"schema_version":1,"kind":"firstcontact","sender":"sender@example.org",
+                        "to":["briar@example.org"],"cc":["celyn@example.org"],"subject":"Invented paper",
+                        "body":"Invented argument","problem_ids":["invented-paper"],"attachments":[]}
+                }"#).unwrap();
+                result["task_id"] = row["id"].clone();
+                assert_eq!(
+                    crate::results::validate(&result, &row, &env)
+                        .unwrap_err()
+                        .to_string(),
+                    crate::results::PAPER_CONTACT_REASON
+                );
+                result["packet"] = object([("artifact", string("invented-letter.json"))]);
+                result["artifacts"] = vec![object([
+                    ("name", string("invented-letter.json")),
+                    ("role", string("mail-packet")),
+                    (
+                        "release_tag",
+                        string(format!("outreach-task-{}", s(&row["id"]))),
+                    ),
+                    ("bytes", 1.into()),
+                    ("sha256", string("c".repeat(64))),
+                ])]
+                .into();
+                assert_eq!(
+                    crate::results::validate_collection(&result, &row, &env, true)
+                        .unwrap_err()
+                        .to_string(),
+                    crate::results::PAPER_CONTACT_REASON
+                );
+                assert!(
+                    admit(
+                        &mut replay,
+                        &mut Pins,
+                        &mut slots,
+                        &BTreeSet::new(),
+                        &BTreeMap::new()
+                    )
+                    .unwrap()
+                    .is_empty()
+                );
+                assert_eq!(replay.task(&request["id"]).unwrap(), row);
+            }
+        }
+    }
 }

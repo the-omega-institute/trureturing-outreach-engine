@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from .location import source_head
 from .queue import canonical, digest, require
-from .registry import activity, email, people, preflight
+from .registry import active_thread_ids, email, people, preflight
 from .author_contacts import INSTRUCTIONS as AUTHOR_CONTACT_INSTRUCTIONS
 from .tasks import unstarted
 from . import note_chain, note_closure, note_revisions
@@ -157,24 +157,13 @@ def outreach_recipients(note, contacts, root):
     proposals = note['data']['result'].get('author_contacts') or []
     candidates = ([email(a['email']) for author in proposals for a in author['emails']]
                   if proposals else [email(p['email']) for p in contacts if rid in p.get('problem_ids', [])])
-    path = Path(root)/'tables/threads.json'
-    threads = read(root, 'threads')['lines'] if path.exists() else []
     selected, excluded, seen = [], [], set()
     for candidate in candidates:
         person = next((p for p in persons if candidate in p['emails']), None)
         if person is None or person['id'] not in linked or person['id'] in seen:
             continue
         check = preflight(candidate, person['name'], root)
-        active = []
-        for thread in [*threads, *activity(person)['threads']]:
-            participants = {email(p['email']) for p in [thread.get('correspondent', {}),
-                            *thread.get('co_correspondents', [])] if p.get('email')}
-            participants.update(email(a) for a in thread.get('mail_match', {}).get('emails', []))
-            if thread.get('correspondent_email'):
-                participants.add(email(thread['correspondent_email']))
-            if (participants & set(person['emails']) and
-                    thread.get('stage', '').lower() not in {'closed', 'declined', 'stopped', 'cancelled', 'done', 'superseded'}):
-                active.append(thread['id'])
+        active = active_thread_ids(person, root)
         if not check['allowed'] or active:
             excluded.append({'contact_id': person['id'], 'email': candidate,
                              'reason': ', '.join(check['reasons']) if not active else 'active thread; continue as a reply',

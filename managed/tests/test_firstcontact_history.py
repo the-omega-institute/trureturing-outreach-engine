@@ -351,7 +351,8 @@ class FirstcontactHistoryTests(unittest.TestCase):
         row = self.tick(add=True)
         second = self.ledger.tasks.get(second_id)
         for current, recipient in ((row, 'alias@example.invalid'), (second, 'b@example.invalid')):
-            self.assertEqual(current['state'], 'running')
+            self.assertEqual(current['state'], 'held')
+            self.assertEqual(current['data']['reason'], 'paper-author-already-contacted')
             history = current['data']['mailbox_history']
             self.assertTrue(history['complete'])
             self.assertEqual([m['addresses'] for m in history['messages']], [[recipient]])
@@ -377,7 +378,7 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.tick()
         for task_id in (self.req['id'], second_id):
             row = self.ledger.tasks.get(task_id)
-            self.assertEqual(row['state'], 'running')
+            self.assertEqual(row['state'], 'held' if task_id == self.req['id'] else 'running')
             self.assertTrue(row['data']['mailbox_history']['complete'])
         self.assertEqual(len(self.folder_requests('inbox')), 2)  # once in each tick
         self.assertEqual(len(self.folder_requests('inbox', search=True)), 2)
@@ -394,7 +395,7 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.assertEqual(history['messages'][0]['addresses'], ['b@example.invalid'])
         self.assertEqual(len(self.folder_requests('inbox')), 2)
 
-    def test_prior_mail_on_alias_routes_to_existing_thread_and_forbids_cold_packet(self):
+    def test_prior_mail_on_alias_holds_before_drafting_and_forbids_cold_packet(self):
         self.graph.rows['inbox'] = [self.message()]
         row = self.tick(add=True)
         inputs = effective_inputs(row)
@@ -407,17 +408,13 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.assertNotIn('PRIVATE FULL BODY', json.dumps(history))
         with patch.object(control, 'ROOT', self.root), self.assertRaises(GateError):
             control.validate_result(self.result(), row)
-        result = self.result(); result.update(outcome='hold', packet=None,
-            report='Continue as a reply on existing-thread; stage its complete conversation.')
-        result['routing']['mail'] = 'none'
-        self.cma.response = lambda _: {'status': 'completed', 'output': [{'type': 'message', 'content': [
-            {'type': 'output_text', 'text': json.dumps(result)}]}]}
-        row = self.tick()
         self.assertEqual(row['state'], 'held')
-        self.assertEqual(row['data']['result']['routing']['mail'], 'none')
-        self.assertIn('existing-thread', row['data']['result']['report'])
+        self.assertEqual(row['data']['reason'], 'paper-author-already-contacted')
+        self.assertEqual(row['data']['excluded_contact_ids'], ['contact-a'])
+        self.assertFalse(self.cma.creates)
+        self.assertEqual(self.tick(), row)
 
-    def test_prior_mail_excludes_one_author_and_recomputes_to_cc(self):
+    def test_prior_mail_exclusion_holds_even_when_coauthor_remains_eligible(self):
         self.req['inputs'].update(recipient_emails=['a@example.invalid', 'b@example.invalid'],
                                   cc=['b@example.invalid'], owner_ids=['contact-b'])
         self.graph.rows['drafts'] = [self.message('drafts')]
@@ -425,8 +422,12 @@ class FirstcontactHistoryTests(unittest.TestCase):
         inputs = effective_inputs(row)
         self.assertEqual(inputs['to'], ['b@example.invalid']); self.assertEqual(inputs['cc'], [])
         self.assertTrue(row['data']['mailbox_history']['messages'][0]['isDraft'])
+        self.assertEqual(row['state'], 'held')
+        self.assertEqual(row['data']['excluded_contact_ids'], ['contact-a'])
+        self.assertFalse(self.cma.creates)
         with patch.object(control, 'ROOT', self.root):
-            control.validate_result(self.result(['b@example.invalid']), row)
+            with self.assertRaisesRegex(GateError, 'paper-author-already-contacted'):
+                control.validate_result(self.result(['b@example.invalid']), row)
             with self.assertRaises(GateError):
                 control.validate_result(self.result(), row)
 

@@ -445,6 +445,8 @@ def _deterministic_gates(row, root, config=None):
     from .automation import owner_gate, approved_route
     from .control import workflow
     from .thread_staging import gate
+    from .firstcontact_history import paper_contact_hold, PAPER_CONTACT_REASON
+    require(paper_contact_hold(row, root) is None, PAPER_CONTACT_REASON)
     data = row['data']
     owner_gate(row['request'], root)
     require(data.get('review', {}).get('verdict') == 'PASS', 'Mail requires exact independent review')
@@ -1147,6 +1149,17 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
         gated=set()
         for row in tasks.all():
             if row['kind'] not in {'firstcontact','reply'} or row['state'] not in {'awaiting-mailbox','owner-draft'}:continue
+            from .firstcontact_history import paper_contact_hold
+            hold = paper_contact_hold(row, root)
+            if hold:
+                # Keep original effect handles available for read-only reconciliation.
+                effects = (row['data'].get('draft_receipt') or row['data'].get('draft_intent')
+                           or queue.db.execute('SELECT 1 FROM attempts WHERE item=?',(row['id'],)).fetchone())
+                state = row['state'] if effects else 'held'
+                if state != row['state'] or any(row['data'].get(k) != v for k,v in hold.items()):
+                    tasks.update(row['id'],row['revision'],state,{**row['data'],**hold})
+                    ledger.save()
+                gated.add(row['id']);continue
             # Conflict observation is required before the reviewer can rebind; it cannot authorize mail.
             if row['data'].get('stale_draft_conflict'):continue
             current_hash=workflow(row['kind'])

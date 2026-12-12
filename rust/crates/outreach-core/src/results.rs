@@ -3,6 +3,84 @@ use crate::{validation::*, *};
 use outreach_canon::{canonical, python_eq, sha256};
 use std::collections::BTreeSet;
 
+pub const PAPER_CONTACT_REASON: &str = "paper-author-already-contacted";
+
+/// One relationship excludes the whole cold letter. Consume the same exclusion
+/// evidence as recipient selection, including immutable legacy request records.
+/// This is read-only; admission persists the returned data in the existing hold.
+pub fn paper_contact_hold(row: &Value, tables: &Value) -> Result<Option<Value>> {
+    if row["kind"] != "firstcontact" {
+        return Ok(None);
+    }
+    if row["data"]["reason"] == PAPER_CONTACT_REASON {
+        return Ok(Some(object([
+            ("reason", string(PAPER_CONTACT_REASON)),
+            (
+                "excluded_contact_ids",
+                row["data"]["excluded_contact_ids"].clone(),
+            ),
+        ])));
+    }
+    let inputs = effective_inputs(row);
+    let excluded: Vec<_> = array(&inputs["excluded_recipients"])
+        .iter()
+        .filter(|entry| {
+            let reason = s(&entry["reason"]);
+            reason.split(", ").any(|r| r == "already-contacted-use-the-existing-thread")
+                || reason == "active thread; continue as a reply"
+                || reason == "Existing correspondence/draft or delivery attempt; use the existing thread, preserve owner drafts and reconcile uncertain sends"
+        })
+        .collect();
+    let recipients = &row["request"]["inputs"]["recipient_emails"];
+    let admission = row["state"] == "queued" && recipients.is_array() && truth(recipients);
+    if excluded.is_empty() && !admission {
+        return Ok(None);
+    }
+    let people = crate::registry::people(tables)?;
+    let mut ids = Vec::new();
+    for entry in &excluded {
+        let id = if truth(&entry["contact_id"]) {
+            Some(entry["contact_id"].clone())
+        } else if truth(&entry["email"]) {
+            let address = crate::registry::email(&entry["email"])?;
+            people
+                .iter()
+                .find(|p| array(&p["emails"]).iter().any(|a| a == &address))
+                .map(|p| p["id"].clone())
+        } else {
+            None
+        };
+        if let Some(id) = id
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    // Refresh registry relationships only before claim. A later original send
+    // may itself update this registry and must still reconcile by its handle.
+    if admission {
+        for recipient in array(recipients) {
+            let address = crate::registry::email(recipient)?;
+            if let Some(person) = people
+                .iter()
+                .find(|p| array(&p["emails"]).iter().any(|a| a == &address))
+                && (crate::registry::contacted(person)
+                    || crate::registry::active_thread(person, tables)?)
+                && !ids.contains(&person["id"])
+            {
+                ids.push(person["id"].clone());
+            }
+        }
+    }
+    if excluded.is_empty() && ids.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(object([
+        ("reason", string(PAPER_CONTACT_REASON)),
+        ("excluded_contact_ids", Value::Array(ids)),
+    ])))
+}
+
 pub fn firstcontact_gate(request: &Value, env: &Environment<'_>) -> Result<()> {
     if request["kind"] != "firstcontact" {
         return Ok(());
@@ -676,6 +754,15 @@ pub fn validate_collection(
         names.len() == array(&result["artifacts"]).len(),
         "Duplicate task artifact name",
     )?;
+    if kind == "firstcontact"
+        && result["outcome"] == "completed"
+        && result["routing"]["mail"] != "none"
+    {
+        require(
+            paper_contact_hold(row, &env.tables)?.is_none(),
+            PAPER_CONTACT_REASON,
+        )?;
+    }
     if result["packet"].is_object() && result["packet"].get("artifact").is_some() {
         require(
             keys(&result["packet"], &["artifact"], &[]) && result["packet"]["artifact"].is_string(),

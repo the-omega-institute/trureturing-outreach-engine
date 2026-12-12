@@ -17,6 +17,10 @@ pub fn execution(row: &Value, result: &Value, rows: &[Value], env: &Environment<
     parent(&row["request"], rows, env)?;
     paper(&row["request"], env)?;
     owner(&row["request"], env)?;
+    require(
+        crate::results::paper_contact_hold(row, &env.tables)?.is_none(),
+        crate::results::PAPER_CONTACT_REASON,
+    )?;
     crate::results::firstcontact_gate(&row["request"], env)?;
     thread(&row["request"], row["data"].get("thread_inputs"), env)
 }

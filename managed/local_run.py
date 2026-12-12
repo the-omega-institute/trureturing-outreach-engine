@@ -120,6 +120,8 @@ def gates(row, tasks, result=None):
     parent_gate(row['request'], tasks)
     paper_gate(row['request'], control.ROOT)
     owner_gate(row['request'], control.ROOT)
+    from .firstcontact_history import paper_contact_hold, PAPER_CONTACT_REASON
+    require(paper_contact_hold(row, control.ROOT) is None, PAPER_CONTACT_REASON)
     control.firstcontact_gate(row['request'], control.ROOT)
     gate(row['request'], control.ROOT, row['data'].get('thread_inputs'))
 

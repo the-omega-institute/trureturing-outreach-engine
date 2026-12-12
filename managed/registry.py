@@ -286,6 +286,23 @@ def preflight(address, name='', root=ROOT, new_outreach=True):
             'scope': 'registry-preflight-only; mailbox freshness, workflow review and sending authority remain separate'}
 
 
+def active_thread_ids(person, root=ROOT):
+    """The posing-author filter's existing active relationship check."""
+    path = Path(root) / 'tables/threads.json'
+    threads = read(root, 'threads')['lines'] if path.exists() else []
+    active = []
+    for thread in [*threads, *activity(person)['threads']]:
+        participants = {email(p['email']) for p in [thread.get('correspondent', {}),
+                        *thread.get('co_correspondents', [])] if p.get('email')}
+        participants.update(email(a) for a in thread.get('mail_match', {}).get('emails', []))
+        if thread.get('correspondent_email'):
+            participants.add(email(thread['correspondent_email']))
+        if (participants & set(person['emails']) and
+                thread.get('stage', '').lower() not in {'closed', 'declined', 'stopped', 'cancelled', 'done', 'superseded'}):
+            active.append(thread['id'])
+    return list(dict.fromkeys(active))
+
+
 def excluded_region(address, person, root=ROOT):
     """First contacts skip mainland-China universities and research institutes
     (tables/decisions.json firstcontact_excluded_regions). Existing threads are

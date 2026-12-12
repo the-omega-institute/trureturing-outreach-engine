@@ -131,6 +131,7 @@ class LaneSharesTests(unittest.TestCase):
         Tick(seconds=600).bind(self.ledger)
         # Mock external/policy gates only: exercise actual firstcontact admission.
         with patch.object(control,'queued_gates'), \
+                patch('managed.firstcontact_history.paper_contact_hold',return_value=None), \
                 patch('managed.firstcontact_history.resolve'), \
                 patch('managed.mailbox.configured',return_value=Mock()):
             self.tick()

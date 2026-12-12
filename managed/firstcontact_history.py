@@ -8,7 +8,7 @@ import re
 from .location import settings
 from .mailbox import address
 from .queue import require
-from .registry import email, people
+from .registry import active_thread_ids, activity, email, people
 
 
 MAX_REPLY_MESSAGES = 12
@@ -17,6 +17,7 @@ MAX_UNANSWERED_EXCERPTS = 4
 MAX_CLOSING_LINES = 6
 MAX_CLOSING_CHARS = 400
 MAX_DRAFT_EXCERPT = 200
+PAPER_CONTACT_REASON = 'paper-author-already-contacted'
 
 QUOTE_MARKER = re.compile(
     r'^>|^On .+ wrote:$|^-{5}\s*Original Message\s*-{5}$|^_{3,}$|^_{8,}\s*From:\s|^From:\s.+\sSent:\s|'
@@ -399,7 +400,7 @@ def resolve_reply(row, mailbox, ledger, root, history):
 
 
 def recipient_inputs(request, history):
-    """Keep one cold letter to clear authors; report existing relationships separately."""
+    """Describe eligible authors and relationship evidence for the admission gate."""
     require(history.get('complete') is True, 'Fresh first-contact mailbox history is incomplete')
     included, excluded = [], []
     for recipient in request['inputs']['recipient_emails']:
@@ -418,3 +419,42 @@ def recipient_inputs(request, history):
     primary = next((a for a in preferred if a in included), next(iter(included), None))
     return {'recipient_emails': included, 'to': [primary] if primary else [],
             'cc': [a for a in included if a != primary], 'excluded_recipients': excluded}
+
+
+def paper_contact_hold(row, root):
+    """Mirror the Rust paper gate, including exclusions saved by older requests."""
+    if row['kind'] != 'firstcontact':
+        return None
+    data = row.get('data', {})
+    if data.get('reason') == PAPER_CONTACT_REASON:
+        return {'reason': PAPER_CONTACT_REASON, 'excluded_contact_ids': data['excluded_contact_ids']}
+    from .thread_staging import effective_inputs
+    excluded = [entry for entry in effective_inputs(row).get('excluded_recipients', [])
+                if ('already-contacted-use-the-existing-thread' in entry.get('reason', '').split(', ')
+                    or entry.get('reason') in {
+                        'active thread; continue as a reply',
+                        'Existing correspondence/draft or delivery attempt; use the existing thread, preserve owner drafts and reconcile uncertain sends'})]
+    recipients = row['request']['inputs'].get('recipient_emails')
+    admission = row.get('state') == 'queued' and isinstance(recipients, list) and bool(recipients)
+    if not excluded and not admission:
+        return None
+    persons = people(root)
+    ids = []
+    for entry in excluded:
+        contact_id = entry.get('contact_id') or next(
+            (p['id'] for p in persons if entry.get('email') and email(entry['email']) in p['emails']), None)
+        if contact_id and contact_id not in ids:
+            ids.append(contact_id)
+    # A queued request can predate correspondence recorded in the registry.
+    # After admission, use the saved exclusions: an original delivery attempt
+    # may itself have updated the registry and must remain reconcilable.
+    if admission:
+        for recipient in recipients:
+            person = next((p for p in persons if email(recipient) in p['emails']), None)
+            if person:
+                history = activity(person)
+                if (history['last_out'] or history['last_in'] or active_thread_ids(person, root)) and person['id'] not in ids:
+                    ids.append(person['id'])
+    if not excluded and not ids:
+        return None
+    return {'reason': PAPER_CONTACT_REASON, 'excluded_contact_ids': ids}

@@ -415,6 +415,7 @@ class WorkflowPinTests(unittest.TestCase):
     def tick(self):
         # These fixtures exercise pin reads, not contact/mailbox evidence.
         with patch.object(control, 'queued_gates'), patch('managed.firstcontact_history.resolve'), \
+                patch('managed.firstcontact_history.paper_contact_hold', return_value=None), \
                 patch.object(control, 'prepare_task_prompt', return_value='Synthetic pin-test prompt'):
             advance(self.ledger, self.cma, self.config, self.folder, revision=self.main, mailbox=Mock())
 

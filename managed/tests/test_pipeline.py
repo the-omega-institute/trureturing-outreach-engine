@@ -559,6 +559,50 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get(old['id'])['state'], 'superseded')
         self.assertEqual(sum(r['kind']=='firstcontact' and r['state']=='queued' for r in self.ledger.tasks.all()), 1)
 
+    def test_paper_hold_preserves_atomic_legacy_supersession_and_held_history(self):
+        from managed.pipeline import request
+        vectors = json.loads((Path(__file__).resolve().parents[2] / 'rust/vectors/firstcontact_paper_gate.json').read_text())
+        self.contacts = copy.deepcopy(vectors['tables']['contacts']['contacts'])
+        for contact in self.contacts:
+            contact['problem_ids'] = ['new-result']
+        self.contacts[0]['relationship'].update(last_sent='2026-12-01', last_sent_message_id='invented-prior')
+        self.write_tables()
+        authors = [{'full_name':p['name'], 'title':'Professor', 'affiliation':'Invented University',
+                    'title_evidence_url':'https://example.org/author', 'source_url':'https://example.org/paper',
+                    'emails':[{'email':p['email'], 'evidence_url':'https://example.org/author'}],
+                    'problem_ids':['new-result'], 'in_refusals':False, 'refusals_checked_revision':'b'*40}
+                   for p in self.contacts]
+        note = self.review_note(self.new_note(), authors=authors)
+        self.config['kinds']['mathesis'] = False
+
+        def legacy(person):
+            link = {**note['request']['inputs']['pipeline'], 'scenario':2, 'note_task_id':note['id'],
+                    'note_result_hash':digest(note['data']['result']), 'contact_id':person['id']}
+            return self.ledger.tasks.add(request('firstcontact',link,person['id'],
+                {'pipeline':link, 'recipient_emails':[person['email']]},'b'*40))
+
+        old = legacy(self.contacts[1])
+        history = legacy(self.contacts[2])
+        history = self.ledger.tasks.update(history['id'], history['revision'], 'held', {'reason':'Invented prior hold'})
+        self.tick()
+        group = next(r for r in self.ledger.tasks.all() if r['kind']=='firstcontact'
+                     and r['request']['inputs']['pipeline'].get('recipient_group'))
+        self.assertEqual(self.ledger.tasks.get(old['id'])['data']['successor'], group['id'])
+        self.assertEqual(self.ledger.tasks.get(old['id'])['state'], 'superseded')
+        cma = CMA()
+        with patch.object(control, 'ROOT', self.root):
+            advance(self.ledger, cma, self.config, self.folder)
+        held = self.ledger.tasks.get(group['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertEqual(held['data']['reason'], 'paper-author-already-contacted')
+        self.assertEqual(held['data']['excluded_contact_ids'], ['invented-alden'])
+        self.assertFalse(cma.creates)
+        self.assertEqual(self.ledger.tasks.get(history['id']), history)
+        late = legacy(self.contacts[0])
+        self.tick(); self.tick()
+        self.assertEqual(self.ledger.tasks.get(late['id'])['state'], 'superseded')
+        self.assertEqual(self.ledger.tasks.get(group['id']), held)
+
     def test_group_workflow_repin_keeps_one_live_lineage_on_rerun(self):
         self.grouped_note(); self.tick()
         group = next(r for r in self.ledger.tasks.all() if r['kind']=='firstcontact')

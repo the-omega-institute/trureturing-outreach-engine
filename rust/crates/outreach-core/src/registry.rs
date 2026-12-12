@@ -186,7 +186,7 @@ pub fn people(tables: &Value) -> Result<Vec<Value>> {
     result.sort_by_key(|p| (name_key(s(&p["name"])), s(&p["email"]).to_owned()));
     Ok(result)
 }
-fn contacted(person: &Value) -> bool {
+pub(crate) fn contacted(person: &Value) -> bool {
     for row in array(&person["records"]) {
         let rel = &row["relationship"];
         if (truth(&rel["last_sent"])
@@ -238,6 +238,56 @@ fn contacted(person: &Value) -> bool {
         }
     }
     false
+}
+
+/// Same active-thread exclusion as the posing-author filter, including aliases.
+pub(crate) fn active_thread(person: &Value, tables: &Value) -> Result<bool> {
+    let aliases = array(&person["emails"]);
+    let mut hub = BTreeMap::new();
+    for record in array(&person["records"]) {
+        for thread in array(&record["hub"]["threads"]) {
+            if aliases.contains(
+                thread
+                    .get("correspondent_email")
+                    .unwrap_or(&record["email"]),
+            ) {
+                hub.insert(s(&thread["id"]), thread);
+            }
+        }
+    }
+    for thread in array(&tables["threads"]["lines"])
+        .iter()
+        .chain(hub.into_values())
+    {
+        if [
+            "closed",
+            "declined",
+            "stopped",
+            "cancelled",
+            "done",
+            "superseded",
+        ]
+        .contains(&lower(s(&thread["stage"])).as_str())
+        {
+            continue;
+        }
+        let mut participants = array(&thread["mail_match"]["emails"]).to_vec();
+        participants.extend([
+            thread["correspondent"]["email"].clone(),
+            thread["correspondent_email"].clone(),
+        ]);
+        participants.extend(
+            array(&thread["co_correspondents"])
+                .iter()
+                .map(|p| p["email"].clone()),
+        );
+        for participant in participants.iter().filter(|p| truth(p)) {
+            if aliases.contains(&string(email(participant)?)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 /// A refusal blocks replies in an existing conversation unless the operator
 /// recorded `allows_replies: true` after reviewing that the person only declined

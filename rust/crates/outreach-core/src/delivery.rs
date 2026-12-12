@@ -677,6 +677,10 @@ pub fn restore_journal(tables: Value, receipts: &[Value]) -> StageResult<Value> 
 }
 /// No provider observations. These checks precede batching and row admission.
 fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
+    check(
+        crate::results::paper_contact_hold(row, &env.tables)?.is_none(),
+        crate::results::PAPER_CONTACT_REASON,
+    )?;
     gates::owner(&row["request"], env)?;
     let hash = (env.workflow)(s(&row["kind"]))?;
     check(
@@ -1071,6 +1075,23 @@ fn advance_inner(
         if !["firstcontact", "reply"].contains(&s(&row["kind"]))
             || !["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
         {
+            continue;
+        }
+        if let Some(hold) = crate::results::paper_contact_hold(&row, &r.environment.tables)? {
+            // Preserve original effect handles for read-only reconciliation.
+            let effects = truth(&row["data"]["draft_receipt"])
+                || truth(&row["data"]["draft_intent"])
+                || r.rows("attempts").iter().any(|a| a["item"] == row["id"]);
+            let mut data = row["data"].clone();
+            for (key, value) in hold.as_object().expect("paper hold") {
+                data[key] = value.clone();
+            }
+            let state = if effects { s(&row["state"]) } else { "held" };
+            if state != s(&row["state"]) || data != row["data"] {
+                r.update(&row, state, data)?;
+                ports.save(&r.tables)?;
+            }
+            gated.insert(s(&row["id"]).to_owned());
             continue;
         }
         // Conflict observations unblock review rebinding; they grant no mail permit.

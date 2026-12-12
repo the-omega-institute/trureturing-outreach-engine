@@ -1647,6 +1647,8 @@ def validate_result(result,row,*,allow_packet_artifact=True):
                 {a['role'] for a in result['artifacts']},'Submission preparation needs source, PDF, archive and reviews')
     if (row['kind'] in {'firstcontact','reply','daily'} and result['outcome']=='completed'
             and result.get('routing',{}).get('mail')!='none'):
+        from .firstcontact_history import paper_contact_hold, PAPER_CONTACT_REASON
+        require(paper_contact_hold(row, ROOT) is None, PAPER_CONTACT_REASON)
         from .queue import validate_packet
         if reference is not None:return  # Validate the exact packet after verified readback.
         require(isinstance(result['packet'],dict) and result['packet'].get('kind')==row['kind'],'Missing exact outgoing packet')
@@ -3407,14 +3409,19 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 # Review migration aliases cannot authorize a new execution.
                 verify_request_workflow(row['request'])
                 require(row['request']['workflow_hash'] == workflow(row['kind']),WORKFLOW_CHANGED)
+            from .firstcontact_history import paper_contact_hold
             try:
                 # Repinning can restore a continuation's parent registration;
                 # validate the resulting request and lineage before claiming it.
-                queued_gates(row,tasks,revisions)
+                hold = paper_contact_hold(row, ROOT)
+                if not hold:queued_gates(row,tasks,revisions)
             except ValueError as exc:
                 skips['gate-held']+=1
                 recording.admission(row['id'],'gate-held',False)
                 tasks.update(row['id'],row['revision'],'held',{**data,'reason':str(exc)});ledger.save();continue
+            if hold:
+                tasks.update(row['id'],row['revision'],'held',{**data,**hold})
+                ledger.save();continue
             if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
             skips['passed-gates:'+row['kind']]+=1
             recording.admission(row['id'],'passed-gates',True)
@@ -3461,6 +3468,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                 state, retry_data = 'held', {**data, 'reason': label+' failed: '+diagnostic}
                         tasks.update(row['id'],row['revision'],state,retry_data)
                         ledger.save();continue
+                # History can exclude one author while leaving eligible coauthors.
+                # Persist the paper hold before claim or any drafting Agent call.
+                hold = paper_contact_hold(row, ROOT)
+                if hold:
+                    tasks.update(row['id'],row['revision'],'held',{**data,**hold})
+                    ledger.save();continue
             # Replies need the same fresh, coordinator-owned mailbox evidence as
             # first contacts, but their counterpart addresses come from every
             # hydrated current/prior conversation rather than recipient_emails.

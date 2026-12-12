@@ -1,0 +1,212 @@
+[
+  {
+    "name": "root-bare-)",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org)",
+    "expected": true
+  },
+  {
+    "name": "root-bare-.",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org.",
+    "expected": true
+  },
+  {
+    "name": "root-bare-,",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org,",
+    "expected": true
+  },
+  {
+    "name": "root-bare-end",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org",
+    "expected": true
+  },
+  {
+    "name": "root-slash-)",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/)",
+    "expected": true
+  },
+  {
+    "name": "root-slash-.",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/.",
+    "expected": true
+  },
+  {
+    "name": "root-slash-,",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/,",
+    "expected": true
+  },
+  {
+    "name": "root-slash-end",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/",
+    "expected": true
+  },
+  {
+    "name": "path-/papers/invented-note",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/papers/invented-note).",
+    "expected": false
+  },
+  {
+    "name": "path-/papers/invented-note?version=3",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/papers/invented-note?version=3).",
+    "expected": false
+  },
+  {
+    "name": "path-/notes/invented-note",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/notes/invented-note).",
+    "expected": false
+  },
+  {
+    "name": "path-/papers/",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/papers/).",
+    "expected": false
+  },
+  {
+    "name": "path-/papers/invented-note#proof",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/papers/invented-note#proof).",
+    "expected": false
+  },
+  {
+    "name": "path-/?next=/papers/invented-note",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org/?next=/papers/invented-note).",
+    "expected": true
+  },
+  {
+    "name": "path-#about",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See (https://mathesis.example.org#about).",
+    "expected": true
+  },
+  {
+    "name": "root-query-?view=public",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://mathesis.example.org?view=public",
+    "expected": true
+  },
+  {
+    "name": "root-query-#about",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://mathesis.example.org#about",
+    "expected": true
+  },
+  {
+    "name": "configured-without-slash",
+    "base_url": "https://mathesis.example.org",
+    "text": "https://mathesis.example.org/",
+    "expected": true
+  },
+  {
+    "name": "casefold-root",
+    "base_url": "https://mathesis.example.org/",
+    "text": "HTTPS://MATHESIS.EXAMPLE.ORG/",
+    "expected": true
+  },
+  {
+    "name": "sentence-without-link",
+    "base_url": "https://mathesis.example.org/",
+    "text": "You may submit a short note or a conjecture bothering you.",
+    "expected": true
+  },
+  {
+    "name": "casefold-sentence",
+    "base_url": "https://mathesis.example.org/",
+    "text": "YOU MAY SUBMIT A SHORT NOTE OR A CONJECTURE bothering you.",
+    "expected": true
+  },
+  {
+    "name": "citation-and-sentence",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://mathesis.example.org/papers/invented-note. You may submit a short note or a conjecture.",
+    "expected": true
+  },
+  {
+    "name": "citation-and-root",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://mathesis.example.org/papers/invented-note\nhttps://mathesis.example.org/",
+    "expected": true
+  },
+  {
+    "name": "quoted-root",
+    "base_url": "https://mathesis.example.org/",
+    "text": "A checked argument.\nFrom: Owner\nhttps://mathesis.example.org/",
+    "expected": false
+  },
+  {
+    "name": "quoted-sentence",
+    "base_url": "https://mathesis.example.org/",
+    "text": "A checked argument.\nOn Tuesday wrote:\nYou may submit a short note or a conjecture.",
+    "expected": false
+  },
+  {
+    "name": "marker-only",
+    "base_url": "https://mathesis.example.org/",
+    "text": "mathesis-omega-research",
+    "expected": false
+  },
+  {
+    "name": "host-only",
+    "base_url": "https://mathesis.example.org/",
+    "text": "mathesis.example.org",
+    "expected": false
+  },
+  {
+    "name": "host-suffix",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://mathesis.example.org.example.org/",
+    "expected": false
+  },
+  {
+    "name": "host-prefix",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://other-mathesis.example.org/",
+    "expected": false
+  },
+  {
+    "name": "url-in-path",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://other.example.org/https://mathesis.example.org/",
+    "expected": false
+  },
+  {
+    "name": "url-in-query",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://other.example.org/?next=https://mathesis.example.org/",
+    "expected": false
+  },
+  {
+    "name": "wrong-site",
+    "base_url": "https://mathesis.example.org/",
+    "text": "https://other.example.org/",
+    "expected": false
+  },
+  {
+    "name": "empty",
+    "base_url": "https://mathesis.example.org/",
+    "text": "",
+    "expected": false
+  },
+  {
+    "name": "paragraph-space",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/\u2029Then the proof.",
+    "expected": true
+  },
+  {
+    "name": "python-space",
+    "base_url": "https://mathesis.example.org/",
+    "text": "See https://mathesis.example.org/\u001cThen the proof.",
+    "expected": true
+  }
+]

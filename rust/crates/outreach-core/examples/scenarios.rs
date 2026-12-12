@@ -774,11 +774,13 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
                 &case["arguments"][1],
                 s(&case["arguments"][2]),
                 &case["adapter_attributes"]["mailbox"]["settings"]["team_addresses"],
+                s(&case["adapter_attributes"]["mailbox"]["settings"]["mathesis_base_url"]),
             )
         } else if case["operation"] == "mathesis-introduced" {
             let result = outreach_core::delivery::mathesis::introduced(
                 &case["arguments"][0],
                 s(&case["arguments"][1]),
+                case["arguments"][2].as_str().unwrap_or(""),
             );
             if result == case["expected_result"] {
                 Ok(())

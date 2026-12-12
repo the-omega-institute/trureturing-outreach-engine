@@ -516,7 +516,12 @@ fn recipient(tables: &Value, a: &str, automatic: bool, kind: &str) -> StageResul
 /// Revision recipient checks: mirror Python `_revision_recipient_preflight`
 /// (reviewed collaboration-only refusals never block a reply; invitations to a
 /// refuser are refused).
-fn revision_recipients(tables: &Value, packet: &Value, kind: &str) -> StageResult<()> {
+fn revision_recipients(
+    tables: &Value,
+    packet: &Value,
+    kind: &str,
+    base_url: &str,
+) -> StageResult<()> {
     let mut any_refused = false;
     for a in array(&packet["to"]).iter().chain(array(&packet["cc"])) {
         let (_, refused) = recipient(tables, s(a), true, kind)?;
@@ -524,7 +529,7 @@ fn revision_recipients(tables: &Value, packet: &Value, kind: &str) -> StageResul
     }
     if kind == "reply" && any_refused {
         check(
-            !casefold(mathesis::own_text(s(&packet["body"]))).contains("mathesis-omega-research"),
+            !mathesis::contains_invitation(s(&packet["body"]), base_url),
             REFUSAL_INVITATION_BLOCKER,
         )?;
     }
@@ -710,7 +715,7 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
         }
         if row["kind"] == "reply" && refused {
             check(
-                !casefold(mathesis::own_text(s(&p["body"]))).contains("mathesis-omega-research"),
+                !mathesis::contains_invitation(s(&p["body"]), mathesis::base_url(&env.config)),
                 REFUSAL_INVITATION_BLOCKER,
             )?;
         }
@@ -1511,8 +1516,10 @@ fn advance_inner(
             if row["kind"] == "reply" && any_refused {
                 // Someone who declined collaboration may be answered, never invited.
                 check(
-                    !casefold(mathesis::own_text(s(&p["body"])))
-                        .contains("mathesis-omega-research"),
+                    !mathesis::contains_invitation(
+                        s(&p["body"]),
+                        mathesis::base_url(&r.environment.config),
+                    ),
                     REFUSAL_INVITATION_BLOCKER,
                 )?;
             }
@@ -1697,6 +1704,33 @@ fn list(v: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod throughput_tests {
     use super::*;
+
+    #[test]
+    fn refusal_boundary_allows_note_citations_but_refuses_invitations() {
+        let tables = outreach_canon::parse(r#"{
+            "contacts":{"contacts":[{"id":"synthetic-contact","name":"Professor Example","email":"author@example.org"}]},
+            "refusals":{"refusals":[{"id":"synthetic-refusal","active":true,"name":"Professor Example","emails":["author@example.org"],"allows_replies":true}]}
+        }"#).unwrap();
+        let mut packet = object([
+            ("to", vec![string("author@example.org")].into()),
+            ("cc", Value::Array(vec![])),
+            (
+                "body",
+                string("See https://mathesis.example.org/papers/invented-note?version=3."),
+            ),
+        ]);
+        let base = "https://mathesis.example.org/";
+        assert!(revision_recipients(&tables, &packet, "reply", base).is_ok());
+        for body in [
+            base,
+            "https://mathesis.example.org",
+            "You may submit a short note or a conjecture bothering you.",
+        ] {
+            packet["body"] = body.into();
+            let error = revision_recipients(&tables, &packet, "reply", base).unwrap_err();
+            assert_eq!(error.summary["reason"], REFUSAL_INVITATION_BLOCKER);
+        }
+    }
 
     #[test]
     fn backlog_excludes_uncertain_disabled_and_deferred_rows_and_releases_owner_hold() {

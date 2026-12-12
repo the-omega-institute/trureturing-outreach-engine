@@ -1933,7 +1933,11 @@ fn saved_owner_mathesis_and_receipt_read_bound_match_python() {
     for (bound, introduction_only) in [(false, false), (true, false), (false, true)] {
         let mut p = reply_packet();
         if !bound {
-            p["body"] = format!("{}\nmathesis-omega-research", s(&p["body"])).into();
+            p["body"] = format!(
+                "{}\nYou may submit a short note or a conjecture",
+                s(&p["body"])
+            )
+            .into();
         }
         let mut newer = inbound(&p);
         newer["id"] = "newer".into();
@@ -2020,7 +2024,11 @@ fn saved_owner_mathesis_and_receipt_read_bound_match_python() {
 #[test]
 fn sent_mathesis_evidence_takes_priority_over_unsent_drafts() {
     let mut p = reply_packet();
-    p["body"] = format!("{}\nmathesis-omega-research", s(&p["body"])).into();
+    p["body"] = format!(
+        "{}\nYou may submit a short note or a conjecture",
+        s(&p["body"])
+    )
+    .into();
     let mut sent = message(&p);
     sent["isDraft"] = false.into();
     sent["internetMessageId"] = "<sent-introduction>".into();
@@ -2060,4 +2068,141 @@ fn sent_mathesis_evidence_takes_priority_over_unsent_drafts() {
             result
         },
     );
+}
+
+#[test]
+fn mathesis_citations_and_invitations_match_python_preflight() {
+    let root = "https://mathesis.example.org/";
+    let citation = "See https://mathesis.example.org/papers/invented-note?version=3.";
+    let invitation = "We recently launched Mathesis (https://mathesis.example.org/). You may submit a short note or a conjecture bothering you.";
+    for (earlier, outgoing, blocked) in [
+        (invitation, citation, false),
+        (invitation, root, true),
+        (invitation, "https://mathesis.example.org", true),
+        (
+            invitation,
+            "You may submit a short note or a conjecture bothering you.",
+            true,
+        ),
+        (citation, invitation, false),
+    ] {
+        let mut p = reply_packet();
+        p["sender"] = "owner@example.org".into();
+        p["to"] = vec![Value::from("author@example.org")].into();
+        p["cc"] = Value::Array(vec![]);
+        p["body"] = outgoing.into();
+        let mut sent = message(&p);
+        sent["isDraft"] = false.into();
+        sent["internetMessageId"] = "<earlier@example.org>".into();
+        sent["body"]["content"] = earlier.into();
+        let request = object([(
+            "inputs",
+            object([("latest_sent_message_id", sent["internetMessageId"].clone())]),
+        )]);
+        let mut responses = vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![inbound(&p), sent]),
+        ];
+        if earlier == citation {
+            responses.extend([page(vec![]), page(vec![]), page(vec![])]);
+        }
+        let settings = object([
+            ("account", p["sender"].clone()),
+            ("reconciled", true.into()),
+            ("mathesis_base_url", root.into()),
+        ]);
+        parity_with_settings(
+            "preflight",
+            vec![p.clone(), request.clone()],
+            object([]),
+            responses,
+            settings,
+            |b| {
+                let result = b.preflight(&p, &request, None);
+                assert_eq!(result.is_err(), blocked);
+                if blocked {
+                    assert_eq!(
+                        result.as_ref().unwrap_err().summary["reason"],
+                        "Mathesis was already introduced to this correspondent in <earlier@example.org> at 2033-05-18T03:33:21Z; revise the letter without the Mathesis paragraph"
+                    );
+                }
+                result
+            },
+        );
+    }
+}
+
+#[test]
+fn saved_mathesis_citations_and_invitations_match_python_preflight() {
+    let root = "https://mathesis.example.org/";
+    let citation = "See https://mathesis.example.org/papers/invented-note?version=3.";
+    let invitation = "You may submit a short note or a conjecture bothering you.";
+    for (saved, outgoing, blocked) in [
+        (citation, invitation, false),
+        (invitation, citation, false),
+        (invitation, invitation, true),
+    ] {
+        let mut p = reply_packet();
+        p["sender"] = "owner@example.org".into();
+        p["to"] = vec![Value::from("author@example.org")].into();
+        p["cc"] = Value::Array(vec![]);
+        p["body"] = outgoing.into();
+        let mut draft = message(&p);
+        draft["id"] = "saved-draft".into();
+        draft["conversationId"] = "other".into();
+        draft["parentFolderId"] = "drafts-folder".into();
+        draft["body"]["content"] = saved.into();
+        let request = object([
+            ("inputs", object([])),
+            (
+                "owner_draft",
+                object([(
+                    "introduction_drafts",
+                    vec![object([
+                        ("remote_id", draft["id"].clone()),
+                        ("conversationId", draft["conversationId"].clone()),
+                        ("sender", p["sender"].clone()),
+                        ("recipients", p["to"].clone()),
+                    ])]
+                    .into(),
+                )]),
+            ),
+        ]);
+        let mut responses = vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![inbound(&p)]),
+        ];
+        if outgoing == invitation {
+            responses.extend([
+                page(vec![]),
+                page(vec![]),
+                page(vec![]),
+                response(draft),
+                response(object([("id", "drafts-folder".into())])),
+            ]);
+        }
+        let settings = object([
+            ("account", p["sender"].clone()),
+            ("reconciled", true.into()),
+            ("mathesis_base_url", root.into()),
+        ]);
+        parity_with_settings(
+            "preflight",
+            vec![p.clone(), request.clone()],
+            object([]),
+            responses,
+            settings,
+            |b| {
+                let result = b.preflight(&p, &request, None);
+                assert_eq!(result.is_err(), blocked);
+                if blocked {
+                    assert_eq!(
+                        result.as_ref().unwrap_err().summary["reason"],
+                        "Another saved owner draft contains the Mathesis paragraph in saved-draft; retry after that paragraph is removed or the draft is resolved"
+                    );
+                }
+                result
+            },
+        );
+    }
 }

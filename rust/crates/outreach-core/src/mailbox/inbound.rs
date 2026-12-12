@@ -218,7 +218,11 @@ pub fn resolve(
     if let Some(sent) = latest_sent {
         resolved["latest_sent_message_id"] = sent["internetMessageId"].clone();
     }
-    let introduced = crate::delivery::mathesis::introduced(&Value::Array(all.clone()), &account);
+    let introduced = crate::delivery::mathesis::introduced(
+        &Value::Array(all.clone()),
+        &account,
+        s(&box_.settings()["mathesis_base_url"]),
+    );
     resolved["mathesis_introduced"] = if truth(&introduced) {
         introduced
     } else {

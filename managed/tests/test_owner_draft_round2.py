@@ -379,8 +379,8 @@ class OwnerDraftRound2Tests(unittest.TestCase):
         saved=self.saved_reply(box)
         row = self.ledger.tasks.get(row['id'])
         packet = {**row['data']['result']['packet'],
-                  'body':row['data']['result']['packet']['body']+'\nmathesis-omega-research'}
-        box.message.return_value['body'] = {'contentType':'text','content':'Our mathesis-omega-research introduction.'}
+                  'body':row['data']['result']['packet']['body']+'\nYou may submit a short note or a conjecture'}
+        box.message.return_value['body'] = {'contentType':'text','content':'Our You may submit a short note or a conjecture introduction.'}
         with self.assertRaisesRegex(GateError,'Another saved owner draft contains the Mathesis paragraph'):
             box.preflight(packet,delivery._mailbox_request(row,self.ledger.tasks))
         # Coverage and the Mathesis check share one point read within preflight.
@@ -434,7 +434,7 @@ class OwnerDraftRound2Tests(unittest.TestCase):
         row, _, box = self.prepare()
         row = self.ledger.tasks.get(row['id'])
         result = copy.deepcopy(row['data']['result'])
-        result['packet']['body'] += '\nmathesis-omega-research'
+        result['packet']['body'] += '\nYou may submit a short note or a conjecture'
         reviewed = self.review(row, result)
         self.route()
         box.save_draft.return_value['content_hash'] = digest(result['packet'])
@@ -444,7 +444,7 @@ class OwnerDraftRound2Tests(unittest.TestCase):
                       [saved['data']['draft_receipt'], saved['data']['result']['packet'], None, None],
                       seconds=86400)
         box.message.return_value['body'] = {
-            'contentType': 'text', 'content': 'Our mathesis-omega-research introduction.'}
+            'contentType': 'text', 'content': 'Our You may submit a short note or a conjecture introduction.'}
         blocked = self.deliver(row, box)
         self.assertEqual(blocked['state'], 'owner-draft')
         self.assertIn('Another saved owner draft contains the Mathesis paragraph in saved-other',

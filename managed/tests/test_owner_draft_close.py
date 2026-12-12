@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 
 from managed import automation, control, delivery, owner_drafts
 from managed.queue import Queue, canonical, digest
+from managed.tasks import Tasks
 from fixture_config import test_config
 from test_tasks import Releases, request
 
@@ -79,7 +80,8 @@ class OwnerDraftCloseTests(unittest.TestCase):
     def test_invalid_controls_never_read_mailbox(self):
         for value in [{**self.envelope(), 'reason': 'tampered'}, self.envelope(reason=' '),
                       self.envelope(request_hash='f'*64), self.envelope(revision=0),
-                      self.envelope(revision=True), self.envelope(superseded_by='')]:
+                      self.envelope(revision=True), self.envelope(superseded_by=''),
+                      self.envelope(observed={'receipt_at': 1})]:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 owner_drafts.close(self.tasks, value, KEY, self.box)
         for state, data in [('held', {}), ('owner-draft', {'owner_draft_status': 'present'}),
@@ -106,6 +108,49 @@ class OwnerDraftCloseTests(unittest.TestCase):
             owner_drafts.close(self.tasks, self.envelope(), KEY, self.box)
         self.assertEqual(self.tasks.get('draft'), self.row)
         self.assertFalse(self.tasks.db.execute('SELECT 1 FROM control_events').fetchone())
+
+    def test_ledger_receipt_times(self):
+        cases = json.loads((Path(__file__).resolve().parents[2] / 'rust/parity/owner_draft_close.json').read_text())
+        self.sent['sentDateTime'] = cases['sent']
+        for index, case in enumerate(cases['cases']):
+            with self.subTest(case=case['name']):
+                path = self.folder / f'legacy-{index}.sqlite3'
+                tasks = Tasks(path, clock=lambda: 1_767_225_000)
+                self.addCleanup(tasks.close)
+                task = 'legacy'
+                row = tasks.add(request(task, kind='reply'))
+                data = {**self.row['data'], 'draft_receipt': case['receipt']}
+                row = tasks.update(task, row['revision'], 'owner-draft',
+                                   {**data, 'draft_receipt': {'remote_id': 'replaced'}})
+                for at in case['revisions']:
+                    tasks.clock = lambda: at
+                    row = tasks.update(task, row['revision'], 'owner-draft', data)
+                if not case['revisions']:
+                    # A legacy compacted history can lack the current receipt ID entirely.
+                    tasks.db.execute('UPDATE tasks SET data=? WHERE id=?', (canonical(data), task))
+                    row = tasks.get(task)
+                if observations := case.get('observations'):
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('owner-draft-observations', canonical(observations)))
+                if event := case.get('event'):
+                    queue = Queue(path, {'reply': control.workflow('reply')}, clock=lambda: event['at'])
+                    self.addCleanup(queue.close)
+                    queue.db.execute("INSERT INTO items VALUES(?,'sending',1,'reply','')", (task,))
+                    queue.db.execute("""INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority)
+                                        VALUES(?,'original','graph','sending',1,1,'{}')""", (task,))
+                    queue._event(task, event['action'], event['data'])
+                tasks.clock = lambda: 2_000_000_000
+                value = self.envelope(task_id=task, revision=row['revision'], request_hash=row['request_hash'])
+                if case['closes']:
+                    owner_drafts.close(tasks, value, KEY, self.box)
+                    closed = tasks.get(task)
+                    self.assertEqual(closed['state'], 'superseded')
+                    self.assertEqual(closed['data']['draft_receipt'], case['receipt'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'later than the draft receipt'):
+                        owner_drafts.close(tasks, value, KEY, self.box)
+                    self.assertEqual(tasks.get(task), row)
+                    self.assertIsNone(tasks.db.execute('SELECT 1 FROM control_events').fetchone())
 
     def test_unreadable_mailbox_stays_retryable(self):
         control.stage(self.envelope(), 'owner-draft-close', self.remote, self.folder)

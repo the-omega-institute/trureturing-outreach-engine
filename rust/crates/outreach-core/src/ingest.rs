@@ -200,11 +200,14 @@ impl<'a> Replay<'a> {
         )
     }
     pub(crate) fn state(&self, key: &str) -> Value {
+        self.state_ref(key).clone()
+    }
+    fn state_ref(&self, key: &str) -> &Value {
         self.rows("pipeline_state")
             .iter()
             .find(|r| r["key"] == key)
-            .map(|r| r["payload"].clone())
-            .unwrap_or(Value::Null)
+            .map(|r| &r["payload"])
+            .unwrap_or(&Value::Null)
     }
     pub(crate) fn clear_state(&mut self, key: &str) -> Result<()> {
         self.rows_mut("pipeline_state")?.retain(|r| r["key"] != key);
@@ -282,7 +285,7 @@ impl<'a> Replay<'a> {
         if let Some(order) = current["data"].get("queue_order") {
             data["queue_order"] = order.clone();
         }
-        let summary = event_summary(&data);
+        let summary = update_summary(&data, &current["data"]["draft_receipt"]);
         let mut row = current;
         row["revision"] = increment(
             row["revision"]
@@ -398,7 +401,15 @@ impl<'a> Replay<'a> {
                     .close_observation
                     .and_then(|read| read(id, s(&v["superseded_by"])))
                     .ok_or_else(|| Error::new(CLOSE_UNAVAILABLE))?;
-                let edit = owner_drafts::close_edit(&row, v, &event, &observed, &self.clock_value)?;
+                let saved = owner_drafts::close_time(
+                    &row,
+                    &self.state_ref("owner-draft-observations")[s(&row["id"])],
+                    self.rows("attempts"),
+                    self.rows("events"),
+                    self.rows("task_events"),
+                );
+                let edit =
+                    owner_drafts::close_edit(&row, v, &event, &observed, saved, &self.clock_value)?;
                 let mut data = row["data"].clone();
                 for key in ["superseded_by", "owner_draft_close"] {
                     data[key] = edit[key].clone();
@@ -1434,12 +1445,22 @@ impl<'a> Replay<'a> {
     }
 }
 pub fn event_summary(data: &Value) -> Value {
+    update_summary(data, &Value::Null)
+}
+fn update_summary(data: &Value, previous_receipt: &Value) -> Value {
     if (keys(data, &["review"], &[]) && data["review"].is_string())
         || (keys(data, &["decision"], &[]) && data["decision"].is_string())
     {
         return data.clone();
     }
     let mut summary = object([]);
+    let remote = &data["draft_receipt"]["remote_id"];
+    if !s(remote).is_empty()
+        && *remote != previous_receipt["remote_id"]
+        && owner_drafts::receipt_time(&data["draft_receipt"]).is_null()
+    {
+        summary["draft_receipt"] = object([("remote_id", remote.clone())]);
+    }
     for k in [
         "reason",
         "last_error",
@@ -1685,6 +1706,95 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+    #[test]
+    fn owner_draft_close_ledger_times() -> Result<()> {
+        use outreach_canon::{parse, sign_envelope};
+        let cases = parse(include_str!("../../../parity/owner_draft_close.json"))?;
+        let environment = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut observed = parse(
+            r#"{"owner":"owner@example.invalid","absent":true,"sent":{
+            "from":"owner@example.invalid","isDraft":false,"conversationId":"thread",
+            "internetMessageId":"<later@example.invalid>"}}"#,
+        )?;
+        observed["sent"]["sentDateTime"] = cases["sent"].clone();
+        let read = |_: &str, _: &str| Some(observed.clone());
+        let key = b"synthetic-close-key";
+        for case in array(&cases["cases"]) {
+            let mut tables = parse(
+                r#"{"tasks":{"rows":[{"id":"legacy","state":"owner-draft","revision":2,
+                "data":{"owner_draft_status":"draft-missing-not-sent",
+                "packet_override":{"sender":"owner@example.invalid","thread_id":"thread"}}}]},
+                "task_events":{"rows":[{"id":"legacy","revision":2,"seq":1,"at":1767225000,
+                "data":{"draft_receipt":{"remote_id":"replaced"}}}]}}"#,
+            )?;
+            let row = &mut tables["tasks"]["rows"][0];
+            row["request_hash"] = string("a".repeat(64));
+            if array(&case["revisions"]).is_empty() {
+                row["data"]["draft_receipt"] = case["receipt"].clone();
+            } else {
+                row["data"]["draft_receipt"] = object([("remote_id", string("replaced"))]);
+            }
+            if let Some(event) = case.get("event") {
+                tables["attempts"] = parse(r#"{"rows":[{"item":"legacy","key":"original"}]}"#)?;
+                let mut event = event.clone();
+                event["item"] = string("legacy");
+                tables["events"] = object([("rows", vec![event].into())]);
+            }
+            let mut replay = Replay::new(tables, 0, 2_000_000_000., &environment, &|_| Ok(vec![]));
+            replay.restore()?;
+            if let Some(observations) = case.get("observations") {
+                replay.set_state("owner-draft-observations", observations.clone())?;
+            }
+            replay.close_observation = Some(&read);
+            for at in array(&case["revisions"]) {
+                let row = replay.rows("tasks")[0].clone();
+                let time = at.as_f64().unwrap();
+                replay.stage_update_times.push_back((time, time));
+                let mut data = row["data"].clone();
+                data["draft_receipt"] = case["receipt"].clone();
+                replay.update(&row, "owner-draft", data)?;
+            }
+            let row = &replay.rows("tasks")[0];
+            let envelope = sign_envelope(
+                &object([
+                    ("schema_version", 1.into()),
+                    ("task_id", row["id"].clone()),
+                    ("request_hash", row["request_hash"].clone()),
+                    ("revision", row["revision"].clone()),
+                    ("reason", string("Answered later")),
+                    (
+                        "superseded_by",
+                        observed["sent"]["internetMessageId"].clone(),
+                    ),
+                ]),
+                key,
+            )?;
+            let result = replay.apply("owner-draft-close-", &envelope, key);
+            if case["closes"] == true {
+                result?;
+                assert_eq!(
+                    replay.rows("tasks")[0]["state"],
+                    "superseded",
+                    "{}",
+                    case["name"]
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Sent message must be later than the draft receipt",
+                    "{}",
+                    case["name"]
+                );
+                assert!(replay.rows("control_events").is_empty());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_old_row_cannot_overwrite_an_intervening_update() {
         let workflow = |_: &str| Ok(Value::Null);

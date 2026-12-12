@@ -47,6 +47,35 @@ def _observe_close(mailbox, remote_id, internet_id):
         raise MailboxUnavailable('Owner-draft mailbox read failed: ' + type(exc).__name__) from exc
 
 
+def _close_history(tasks, task_id, remote_id, revision):
+    """Project only ledger identities and times for the native close policy."""
+    from .draft_status import inventory
+
+    history = {}
+    observations = inventory(tasks)
+    observation = observations.get(task_id) if isinstance(observations, dict) else None
+    if isinstance(observation, dict):
+        history['draft_observation'] = {k: observation.get(k) for k in ('remote_id', 'draft_saved_at')}
+    tables = {r[0] for r in tasks.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'attempts' in tables:
+        history['attempts'] = [dict(r) for r in tasks.db.execute(
+            'SELECT item,key FROM attempts WHERE item=?', (task_id,))]
+    if 'events' in tables:
+        history['events'] = [{**dict(r), 'data': json.loads(r['data'])} for r in tasks.db.execute("""
+            SELECT item,action,at,json_object('key',json_extract(data,'$.key'),
+                   'draft_id',json_extract(data,'$.draft_id')) AS data
+            FROM events WHERE item=? AND action IN ('send-call','send-aborted') AND json_valid(data)
+            ORDER BY seq
+        """, (task_id,))]
+    history['task_events'] = [{**dict(r), 'data': {'draft_receipt': {'remote_id': remote_id}}}
+                              for r in tasks.db.execute("""
+        SELECT id,revision,at FROM task_events
+        WHERE id=? AND revision<=? AND json_extract(data,'$.draft_receipt.remote_id')=?
+        ORDER BY revision,seq LIMIT 1
+    """, (task_id, revision, remote_id))]
+    return history
+
+
 def close(tasks, value, secret, mailbox):
     """Read only after authorization, then bind the observations to the same revision."""
     require(isinstance(value, dict) and isinstance(value.get('task_id'), str), 'Invalid owner-draft close request')
@@ -64,6 +93,8 @@ def close(tasks, value, secret, mailbox):
         return
     observed = _observe_close(mailbox, target['remote_id'], target['internet_id'])
     with tasks.tx():
+        if target['needs_history']:
+            observed.update(_close_history(tasks, value['task_id'], target['remote_id'], value['revision']))
         row, result = plan(observed=observed, now=tasks.clock())
         if result.get('replay'):
             return

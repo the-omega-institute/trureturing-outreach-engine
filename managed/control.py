@@ -501,7 +501,7 @@ SNAPSHOTS_KEPT=3
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -676,7 +676,7 @@ class Ledger:
             self.releases.preserve_task(path,artifact['release_tag'])
             verify_artifacts({'packet':{'artifact':artifact['name']},'artifacts':[artifact]},self.releases,temp)
 
-    def ingest(self,review_secret=None):
+    def ingest(self,review_secret=None,mailbox=None):
         with unit(self,'setup','ingest-list') as ready:
             if not ready:
                 self.save(force=True);return []
@@ -722,6 +722,15 @@ class Ledger:
                     requeue_large_task(self,value)
                 elif name.startswith('failed-requeue-'):
                     requeue_failed_task(self,value,review_secret)
+                elif name.startswith('owner-draft-close-'):
+                    from .owner_drafts import close, MailboxUnavailable
+                    try:close(self.tasks,value,review_secret,mailbox)
+                    except MailboxUnavailable as exc:
+                        # A provider failure must never consume the signed request.
+                        error={'asset':name,'error':str(exc)}
+                        self.connector_errors.append({'connector':'owner-draft-close',**error})
+                        errors.append(error)
+                        continue
                 elif name.startswith('pool-adopt-'):
                     adopt_pool_sandbox(self,value,review_secret)
                 elif name.startswith('pool-clear-check-'):
@@ -4118,8 +4127,13 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
         tick.reserve('automation',min(15,0.05*budget),dedicated=True)
     # Ingest keeps a floor: the stage reserves can exceed the whole budget.
     tick.reserve('ingest',ingest_reserve(budget),floor=True)
+    # Signed draft closures need the same read adapter as intake and delivery.
+    try:
+        mailbox=configured(config,ROOT)
+    except Exception as exc:
+        connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
     with phase(ledger,'ingest'),finished(tick,'ingest'):
-        ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'))
+        ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'),mailbox=mailbox)
         migrate_workflows(ledger.tasks)
         migrate_home_recipients(ledger.tasks,config)
         ledger.save(force=True)  # Compatibility must survive before dependent effects.
@@ -4131,13 +4145,6 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     setup_pending=tick.pending.get('setup',[])
     if 'mailbox' in setup_pending:setup_pending.remove('mailbox')
     with phase(ledger,'mailbox-intake'),finished(tick,'mailbox-intake'):
-        # Build the adapter outside the setup budget: delivery, owner drafts and
-        # Sent recording need it even when a long review ingest leaves no setup
-        # time for intake (2026-11-20: three ticks sent and saved nothing).
-        try:
-            mailbox=configured(config,ROOT)
-        except Exception as exc:
-            connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
         if mailbox is not None:
             with unit(ledger,'mailbox-intake','mailbox') as ready:
                 if ready:
@@ -4299,6 +4306,8 @@ def _main(argv=None):
     commands.add_parser('mathesis-test')
     p=commands.add_parser('requeue-large');p.add_argument('--task',required=True)
     p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
+    p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
+    p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('pool-adopt');p.add_argument('--sandbox',required=True);p.add_argument('--workspace',required=True)
     p.add_argument('--group',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('pool-clear-check');p.add_argument('--sandbox',required=True);p.add_argument('--reason',required=True)
@@ -4349,6 +4358,18 @@ def _main(argv=None):
                 secret=review_key()
                 envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
                 result=stage(envelope,'failed-requeue',releases,folder)
+            finally:ledger.tasks.close()
+        elif args.action=='owner-draft-close':
+            require(args.reason.strip(),'Owner-draft close needs a reason')
+            require(args.superseded_by.strip(),'Missing Sent Internet Message-ID')
+            ledger=operator_ledger(releases,folder,lambda tasks:
+                require(tasks.get(args.task)['state']=='owner-draft','Task is not an owner draft'))
+            try:
+                row=ledger.tasks.get(args.task)
+                require(row['state']=='owner-draft','Task is not an owner draft')
+                envelope={'schema_version':1,'task_id':row['id'],'request_hash':row['request_hash'],
+                          'revision':row['revision'],'superseded_by':args.superseded_by,'reason':args.reason}
+                result=stage(sign_review(envelope,review_key()),'owner-draft-close',releases,folder)
             finally:ledger.tasks.close()
         elif args.action=='pool-adopt':
             require(args.reason.strip(),'Pool adoption needs a reason')

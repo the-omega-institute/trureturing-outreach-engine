@@ -144,6 +144,7 @@ def python_replay(snapshot, directory, root, secret, *, passes=1, generation=0, 
             source.close()
             target.close()
         ledger = control.Ledger.__new__(control.Ledger)
+        ledger.connector_errors = []
         ledger.tasks = Tasks(path, clock=lambda: now)
         ledger.folder = Path(temp)
         ledger.releases = LocalReleases(directory)

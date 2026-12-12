@@ -1,6 +1,8 @@
 //! Saved engine replies cover separate exchanges only while preparing an owner
 //! draft. Receipt evidence always needs a fresh live Drafts observation.
 use super::*;
+use crate::validation::{nonempty, require};
+use outreach_canon::{EnvelopeKind, verify_typed_envelope};
 use std::collections::BTreeMap;
 
 pub const RECOVERY_LIMIT: usize = 4;
@@ -323,8 +325,139 @@ pub fn covered(
             && created.is_some_and(|created| created > at as f64)
     })
 }
+pub(crate) fn authorize_close(v: &Value, key: &[u8]) -> Result<String> {
+    require(
+        !key.is_empty(),
+        "Owner-draft verification key is not configured",
+    )?;
+    require(
+        verify_typed_envelope(v, key, EnvelopeKind::OwnerDraftClose)?,
+        "Invalid owner-draft close request or signature",
+    )?;
+    require(nonempty(&v["reason"]), "Owner-draft close needs a reason")?;
+    require(
+        nonempty(&v["superseded_by"]),
+        "Missing Sent Internet Message-ID",
+    )?;
+    digest(v)
+}
+
+/// Pin the original handles before asking the writer for fresh observations.
+pub(crate) fn close_target<'a>(row: &'a Value, v: &Value) -> Result<&'a str> {
+    let data = &row["data"];
+    require(
+        row["id"] == v["task_id"] && row["request_hash"] == v["request_hash"],
+        "Owner-draft request hash changed",
+    )?;
+    require(row["state"] == "owner-draft", "Task is not an owner draft")?;
+    require(
+        v["revision"].is_i64() && row["revision"] == v["revision"],
+        "Owner-draft revision changed",
+    )?;
+    require(
+        data["sent_receipt"].is_null(),
+        "Owner draft already has a sent receipt",
+    )?;
+    require(
+        matches!(
+            s(&data["owner_draft_status"]),
+            "draft-missing-not-sent" | "sent-ambiguous"
+        ),
+        "Owner draft is not missing or ambiguous",
+    )?;
+    let id = &data["draft_receipt"]["remote_id"];
+    require(nonempty(id), "Missing draft remote ID")?;
+    Ok(s(id))
+}
+
+/// The observations come only from the writer's mailbox, never the asset.
+pub(crate) fn close_edit(
+    row: &Value,
+    v: &Value,
+    event: &str,
+    observed: &Value,
+    now: &Value,
+) -> Result<Value> {
+    let sent = &observed["sent"];
+    require(observed["absent"] == true, "Saved draft is still present")?;
+    require(
+        sent["internetMessageId"] == v["superseded_by"] && sent["isDraft"] == false,
+        "No unique matching message in Sent Items",
+    )?;
+    let p = packet(row);
+    let sender = super::address(&p["sender"]);
+    require(
+        !sender.is_empty()
+            && super::address(&observed["owner"]) == sender
+            && super::address(&sent["from"]) == sender,
+        "Sent message sender is not the owner",
+    )?;
+    let receipt = &row["data"]["draft_receipt"];
+    let saved = fallback(&[
+        &receipt["at"],
+        &receipt["saved_at"],
+        &receipt["createdDateTime"],
+    ]);
+    let at = &sent["sentDateTime"];
+    require(
+        gates::stamp(at)
+            .zip(saved.as_f64().or_else(|| gates::stamp(saved)))
+            .is_some_and(|(sent, saved)| sent > saved),
+        "Sent message must be later than the draft receipt",
+    )?;
+    let thread = &sent["conversationId"];
+    let recipients = addresses(&p);
+    require(
+        (nonempty(thread) && (thread == &p["thread_id"] || thread == &receipt["conversationId"]))
+            || array(&sent["toRecipients"])
+                .iter()
+                .chain(array(&sent["ccRecipients"]))
+                .any(|a| recipients.contains(&super::address(a))),
+        "Sent message is unrelated to the owner draft",
+    )?;
+    Ok(object([
+        (
+            "superseded_by",
+            object([
+                (
+                    "evidence_ref",
+                    string(format!("graph:sent:{}", s(&v["superseded_by"]))),
+                ),
+                ("at", at.clone()),
+            ]),
+        ),
+        (
+            "owner_draft_close",
+            object([
+                ("reason", v["reason"].clone()),
+                ("event_id", string(event)),
+                ("observed_at", now.clone()),
+            ]),
+        ),
+    ]))
+}
+
+fn close(q: &Value) -> Result<Value> {
+    let v = &q["envelope"];
+    let event = authorize_close(v, s(&q["key"]).as_bytes())?;
+    if q["seen"] == true {
+        return Ok(object([("replay", true.into())]));
+    }
+    let row = &q["row"];
+    let id = close_target(row, v)?;
+    if let Some(observed) = q.get("observed") {
+        let edit = close_edit(row, v, &event, observed, &q["now"])?;
+        return Ok(object([("state", string("superseded")), ("edit", edit)]));
+    }
+    Ok(object([
+        ("remote_id", string(id)),
+        ("internet_id", v["superseded_by"].clone()),
+    ]))
+}
+
 pub fn request(q: &Value) -> outreach_canon::Result<Value> {
     match s(&q["operation"]) {
+        "close" => Ok(close(q).unwrap_or_else(|e| object([("error", string(e.to_string()))]))),
         "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
         "context" => context(array(&q["rows"])),
         "coverage-receipts" => Ok(coverage_receipts(

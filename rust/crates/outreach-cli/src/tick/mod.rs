@@ -613,6 +613,7 @@ pub fn run<T: ReadTransport + Send>(
         },
     };
     let mut settings = env.config["mailbox"].clone();
+    settings["mathesis_base_url"] = outreach_core::delivery::mathesis::base_url(&env.config).into();
     for (key, value) in outreach_mail::presentation::mail_settings(&env.config)?
         .as_object()
         .expect("mail settings")

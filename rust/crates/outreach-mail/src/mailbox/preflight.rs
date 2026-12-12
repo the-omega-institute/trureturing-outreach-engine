@@ -85,14 +85,15 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     == &request["inputs"]["latest_sent_message_id"],
                 "Actual Sent changed or its source identity was not captured",
             )?;
-            let own = own_text(s(&p["body"]));
-            if folded(own).contains("mathesis-omega-research") {
+            let base_url = s(&self.settings["mathesis_base_url"]).to_owned();
+            if delivery::mathesis::contains_invitation(s(&p["body"]), &base_url) {
                 delivery::mathesis::require_once(
                     self,
                     p,
                     &Value::Array(rows),
                     &account,
                     &self.settings["team_addresses"].clone(),
+                    &base_url,
                 )?;
                 let mut drafts = vec![];
                 let recipients: BTreeSet<_> = array(&p["to"])
@@ -120,7 +121,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                         allow,
                     )?);
                 }
-                delivery::mathesis::require_unsent_once(&drafts, &account)?;
+                delivery::mathesis::require_unsent_once(&drafts, &account, &base_url)?;
             }
         }
         let now = self.graph.runtime.now();
@@ -310,10 +311,6 @@ fn body_addresses(m: &Value) -> BTreeSet<String> {
         .find_iter(s(&m["body"]["content"]))
         .map(|m| folded(m.as_str().trim_end_matches('.')))
         .collect()
-}
-fn own_text(text: &str) -> &str {
-    let re=regex::Regex::new(r"(?m)^(?:From: |-----Original Message|_{20,}|On .{1,240} wrote:|Le .{1,240} a écrit|În .{1,240} a scris:|Am .{1,240} schrieb|El .{1,240} escribió)").expect("constant regex");
-    re.find(text).map_or(text, |m| &text[..m.start()])
 }
 fn recipient_exception(
     p: &Value,

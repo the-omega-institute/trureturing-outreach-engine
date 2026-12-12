@@ -1068,7 +1068,11 @@ pub fn advance(
         i["thread"] = thread;
         i["owner_ids"] = Value::Array(owners);
         i["user_decision_ever"] = false.into();
-        let introduced = crate::delivery::mathesis::introduced(&i["thread"], &account);
+        let introduced = crate::delivery::mathesis::introduced(
+            &i["thread"],
+            &account,
+            crate::delivery::mathesis::base_url(&r.environment.config),
+        );
         i["mathesis_introduced"] = if truth(&introduced) {
             introduced
         } else {

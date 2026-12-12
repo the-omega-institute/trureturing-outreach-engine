@@ -441,7 +441,7 @@ def _defer_delivery_blocker(tasks, row, exc, workflow_hash, root):
     recheck.defer(tasks, 'delivery-blocker', row['id'], binding, DELIVERY_BLOCKER_RECHECK_SECONDS)
 
 
-def _deterministic_gates(row, root):
+def _deterministic_gates(row, root, config=None):
     from .automation import owner_gate, approved_route
     from .control import workflow
     from .thread_staging import gate
@@ -457,7 +457,7 @@ def _deterministic_gates(row, root):
         packet = data.get('packet_override') or data.get('result', {}).get('packet') or {}
         checks = [preflight(a, root=root) for a in packet.get('to', []) + packet.get('cc', [])]
         require(not any(_recipient_refusals(c, row['kind']) for c in checks), 'Recipient has an active table-3 boundary')
-        _refusal_invitation_guard(packet, checks, row['kind'])
+        _refusal_invitation_guard(packet, checks, row['kind'], (config or {}).get('mathesis',{}).get('base_url'))
 
 
 def _expected_cost(row, queue):
@@ -776,21 +776,21 @@ def _recipient_refusals(check, kind):
     return check['reply_refusal_ids'] if kind=='reply' else check['refusal_ids']
 
 
-def _refusal_invitation_guard(packet, checks, kind):
+def _refusal_invitation_guard(packet, checks, kind, base_url=None):
     # Someone who declined collaboration may still be answered, but never invited.
-    from .mailbox import MATHESIS_MARKER, own_text
+    from .mailbox import contains_mathesis_invitation
     if kind=='reply' and any(c['refusal_ids'] for c in checks):
-        require(MATHESIS_MARKER not in own_text(packet.get('body') or '').casefold(), REFUSAL_INVITATION_BLOCKER)
+        require(not contains_mathesis_invitation(packet.get('body'), base_url), REFUSAL_INVITATION_BLOCKER)
 
 
-def _revision_recipient_preflight(packet, root, kind='firstcontact'):
+def _revision_recipient_preflight(packet, root, kind='firstcontact', base_url=None):
     checks=[]
     for recipient in packet['to']+packet['cc']:
         check=preflight(recipient, root=root)
         require(check['registered'], 'Mail recipient is not registered in table 1')
         require(not _recipient_refusals(check, kind), 'Recipient has an active table-3 boundary')
         checks.append(check)
-    _refusal_invitation_guard(packet, checks, kind)
+    _refusal_invitation_guard(packet, checks, kind, base_url)
 
 
 @recording.mail_registration
@@ -812,7 +812,7 @@ def _revision_preflight(mailbox, row, packet, config, root, old_remote_id, tasks
             raise
         policy=mailbox.preflight(packet, request)
     _register_reply_evidence(policy, root)
-    _revision_recipient_preflight(packet, root, row['kind'])
+    _revision_recipient_preflight(packet, root, row['kind'], config.get('mathesis',{}).get('base_url'))
     return policy
 
 
@@ -1007,7 +1007,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
         return ledger.tasks.get(row['id'])
     # A recovered replacement can predate today's contact/refusal tables.
     # Recheck immediately before the deletion checkpoint on every attempt.
-    _revision_recipient_preflight(new_packet, root, row['kind'])
+    _revision_recipient_preflight(new_packet, root, row['kind'], config.get('mathesis',{}).get('base_url'))
     current=ledger.tasks.get(row['id']);data=dict(current['data'])
     intent={**intent, 'new_remote_id':new_remote_id, 'phase':'delete-intent'}
     ledger.tasks.update(row['id'], current['revision'], current['state'],
@@ -1086,7 +1086,7 @@ def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantine
             current=tasks.get(edit['id'])
             require(current['revision']==edit['revision'],'Stale task writer')
             candidate={**current,'state':edit['state'],'data':edit['data']}
-            _deterministic_gates(candidate,root)
+            _deterministic_gates(candidate,root,config)
             with unit(ledger,'delivery',edit['id'],'held-owner-draft') as ready:
                 if not ready:continue
                 packet=edit['data'].get('packet_override') or edit['data']['result']['packet']
@@ -1153,7 +1153,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
             if row['data'].get('delivery_blocker') and not recheck.due(tasks,'delivery-blocker',row['id'],
                     _delivery_recheck_binding(row,current_hash,root)):
                 gated.add(row['id']);continue
-            try:_deterministic_gates(row,root)
+            try:_deterministic_gates(row,root,config)
             except Exception as exc:
                 data={**row['data'],'last_error':(str(exc) or type(exc).__name__)[:300]}
                 data.pop('delivery_blocker',None)
@@ -1429,7 +1429,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                             require(not _recipient_refusals(check,row['kind']),'Recipient has an active table-3 boundary')
                         if row['kind']=='firstcontact':
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
-                    _refusal_invitation_guard(packet,recipient_checks,row['kind'])
+                    _refusal_invitation_guard(packet,recipient_checks,row['kind'],config.get('mathesis',{}).get('base_url'))
                     data.pop('last_error',None)
                     data.pop('delivery_blocker',None)
                     recheck.clear(tasks, 'delivery-blocker', row['id'])
@@ -1481,7 +1481,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     if policy['expires_at'] - queue.clock() < 30 and not refreshed:
                         if not allowed(ledger,'delivery',row['id']):continue
                         refreshed=True
-                        _deterministic_gates(row,root)
+                        _deterministic_gates(row,root,config)
                         policy=read_preflight()
                         if not allowed(ledger,'delivery',row['id']):continue
                         _register_reply_evidence(policy,root)

@@ -411,9 +411,9 @@ class MailHTMLTests(unittest.TestCase):
         message = {'isDraft': False, 'from': {'emailAddress': {'address': self.packet['sender']}},
                    'body': {'contentType': 'html', 'content': render_body('Reviewed.')
                             + '<div id="divRplyFwdMsg" dir="ltr">Headers</div>'
-                            + '<p>mathesis-omega-research</p>'}}
+                            + '<p>You may submit a short note or a conjecture</p>'}}
         self.assertIsNone(mailbox.mathesis_introduced([message], self.packet['sender']))
-        message['body']['content'] = render_body('mathesis-omega-research') + message['body']['content']
+        message['body']['content'] = render_body('You may submit a short note or a conjecture') + message['body']['content']
         self.assertIsNotNone(mailbox.mathesis_introduced([message], self.packet['sender']))
 
 

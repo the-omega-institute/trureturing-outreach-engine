@@ -310,6 +310,9 @@ def body_text(value):
 
 
 MATHESIS_MARKER = 'mathesis-omega-research'
+DEFAULT_MATHESIS_BASE_URL = 'https://mathesis-omega-research.apps.chrono-ai.fun/'
+_MATHESIS_INVITATION_PREFIX = 'you may submit a short note or a conjecture'
+_INVITATION_URLS = re.compile(r'''https?://[^\s\x1c-\x1f<>"']+''')
 _QUOTED_HISTORY = re.compile(
     r'^(?:From: |-----Original Message|_{20,}|On .{1,240} wrote:|Le .{1,240} a écrit|'
     r'În .{1,240} a scris:|Am .{1,240} schrieb|El .{1,240} escribió)', re.M)
@@ -322,11 +325,30 @@ def own_text(text):
     return text[:match.start()] if match else text
 
 
-def mathesis_introduced(messages, account):
-    """Earliest Sent message whose own text already carries the Mathesis link.
+def contains_mathesis_invitation(text, base_url=None):
+    """Standing invitation or site root, excluding published note citations.
+
+    Mirrors outreach_core::delivery::mathesis::contains_invitation. This
+    boundary has no compose policy, so use the standing sentence prefix.
+    """
+    text = own_text(text).casefold()
+    if _MATHESIS_INVITATION_PREFIX in text:
+        return True
+    root = (base_url or DEFAULT_MATHESIS_BASE_URL).casefold().rstrip('/')
+    for match in _INVITATION_URLS.finditer(text):
+        url = match.group().rstrip('.,;:!?)]}')
+        path = re.split(r'[?#]', url, maxsplit=1)[0]
+        if path == root or path.removesuffix('/') == root:
+            return True
+    return False
+
+
+def mathesis_introduced(messages, account, base_url=None):
+    """Earliest Sent message whose own text carries the Mathesis invitation.
 
     Owner decision 2026-11-22: each correspondent is introduced to Mathesis
-    once; later letters must not append the standing paragraph again.
+    once; later letters must not append the standing paragraph again. Published
+    note citations do not count (owner decision 2026-12-12).
     """
     found = []
     for message in messages:
@@ -336,7 +358,7 @@ def mathesis_introduced(messages, account):
         content = body.get('content') or ''
         if body.get('contentType', '').lower() == 'html':
             content = re.sub(r'<[^>]+>', ' ', reviewed_html(content))
-        if MATHESIS_MARKER in own_text(content).casefold():
+        if contains_mathesis_invitation(content, base_url):
             found.append({'sent_at': message.get('sentDateTime') or '',
                           'message_id': message.get('internetMessageId') or ''})
     return min(found, key=lambda item: item['sent_at']) if found else None
@@ -912,16 +934,19 @@ class GraphMailbox:
 
     def _require_mathesis_not_introduced(self, packet, rows, account, context=None, exclude=None):
         """Refuse a reply that would introduce Mathesis to someone a second time."""
+        base_url = self.settings.get('mathesis_base_url')
+        if not contains_mathesis_invitation(packet.get('body'), base_url):
+            return
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
         recipients = sorted({a.casefold() for a in packet['to']} - team - {account})
-        prior = mathesis_introduced(rows, account)
+        prior = mathesis_introduced(rows, account, base_url)
         for recipient in recipients:
             if prior:break
             for row in self.recipient_history(recipient):
                 if (row.get('folder') != 'sentitems' or row.get('isDraft')
                         or row.get('conversationId') == packet['thread_id'] or not row.get('id')):
                     continue
-                prior = mathesis_introduced([self.message(row['id'])], account)
+                prior = mathesis_introduced([self.message(row['id'])], account, base_url)
                 if prior:
                     break
         require(not prior, 'Mathesis was already introduced to this correspondent in '
@@ -935,7 +960,7 @@ class GraphMailbox:
             for draft in self._owner_receipt_messages(context,account,recipient,exclude=exclude):
                 saved.append({**draft,'isDraft':False, 'sentDateTime':draft.get('createdDateTime'),
                               'internetMessageId':draft['id']})
-        pending = mathesis_introduced(saved, account)
+        pending = mathesis_introduced(saved, account, base_url)
         require(not pending, 'Another saved owner draft contains the Mathesis paragraph in '
                 + (pending or {}).get('message_id','')
                 + '; retry after that paragraph is removed or the draft is resolved')
@@ -989,7 +1014,7 @@ class GraphMailbox:
             expected_sent=request['inputs'].get('latest_sent_message_id')
             require((latest_sent or {}).get('internetMessageId') == expected_sent,
                     'Actual Sent changed or its source identity was not captured')
-            if MATHESIS_MARKER in own_text(packet['body']).casefold():
+            if contains_mathesis_invitation(packet['body'], self.settings.get('mathesis_base_url')):
                 self._require_mathesis_not_introduced(packet, rows, account, request.get('owner_draft'), allow_draft_id)
         now=self.clock()
         # Shared reads may precede this preflight. Expire at the oldest read,
@@ -1354,7 +1379,8 @@ def configured(config, root):
     ops=json.loads((Path(root)/'tables/operations.json').read_text())
     require(ops['processing_boundary'].get('mailbox_reconciled') is True,
             'Imported Inbox/Sent boundary has not been reconciled')
-    settings={**config.get('mailbox',{}),'reconciled':True, **mail_settings(config)}
+    settings={**config.get('mailbox',{}),'reconciled':True, **mail_settings(config),
+              'mathesis_base_url':config.get('mathesis',{}).get('base_url')}
     require(settings.get('account'), 'Configure and verify the mailbox owner')
     return GraphMailbox(Graph(os.environ.get('OUTREACH_GRAPH_ACCESS_TOKEN')),settings)
 
@@ -1978,7 +2004,7 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             link={'thread_id':conversation,'latest_inbound_message_id':latest['internetMessageId']}
             inputs={'automation_contract':1,**link,**({'latest_sent_message_id':latest_sent['internetMessageId']} if latest_sent else {}),
                     'thread':thread,'owner_ids':owners,'user_decision_ever':False,
-                    'mathesis_introduced':mathesis_introduced(thread,account) or False,
+                    'mathesis_introduced':mathesis_introduced(thread,account,config.get('mathesis',{}).get('base_url')) or False,
                     'mailbox_observation':{'email':sender,'at':latest['receivedDateTime'],
                                            'message_id':latest['internetMessageId'],'evidence_ref':'graph:inbox:'+latest['id']},
                     'instructions':'Read the complete current thread. Decide whether any reply is needed. '

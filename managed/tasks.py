@@ -25,18 +25,24 @@ POLICY_IDENTITY_MISMATCH='Policy identity mismatch'
 EVENT_COMPACTION='compact-task-events-v1'
 
 
-def event_summary(data):
+def event_summary(data, previous_receipt=None):
     """History is an audit trail, not another copy of the current task payload.
 
-    The only history reader, review_binding(), needs state/revision and the
-    exact standalone review marker. Never emit that marker for an ordinary
-    update carrying a review forward: a reviewer HOLD starts a new binding,
-    whereas cleanup does not. Full results/packets remain in tasks.data and
-    signed reviews/decisions remain in control_events.
+    review_binding() needs state/revision and the exact standalone review
+    marker. Never emit that marker for an ordinary update carrying a review
+    forward. A reviewer HOLD starts a new binding, whereas cleanup does not.
+    Full results/packets remain in tasks.data and signed reviews/decisions
+    remain in control_events.
     """
     if set(data) in ({'review'}, {'decision'}) and isinstance(next(iter(data.values())),str):
         return data
     summary={}
+    # Mark the first revision of an undated draft, never a later status update.
+    receipt = data.get('draft_receipt')
+    if (isinstance(receipt, dict) and isinstance(receipt.get('remote_id'), str) and receipt['remote_id']
+            and not any(receipt.get(k) for k in ('at', 'saved_at', 'createdDateTime'))
+            and (not isinstance(previous_receipt, dict) or previous_receipt.get('remote_id') != receipt['remote_id'])):
+        summary['draft_receipt'] = {'remote_id': receipt['remote_id']}
     for key in ('reason','last_error','operation_id','agent_id','response_id',
                 'create_key','command_key','successor','continuation_id'):
         if isinstance(data.get(key),str):summary[key]=data[key][:300]
@@ -621,8 +627,9 @@ class Tasks:
             data={**data,'queue_order':old['queue_order']}
         self.db.execute('UPDATE tasks SET state=?,revision=revision+1,data=?,updated=? WHERE id=?',
             (state,canonical(data),self.clock(),task_id))
+        summary = event_summary(data, old['data'].get('draft_receipt'))
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
-            (task_id,state,expected+1,self.clock(),canonical(event_summary(data))))
+            (task_id,state,expected+1,self.clock(),canonical(summary)))
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
         """Atomically replace a stale request, retaining identity and dispatch order."""
         with self.tx():

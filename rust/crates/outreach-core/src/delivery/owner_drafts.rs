@@ -370,12 +370,69 @@ pub(crate) fn close_target<'a>(row: &'a Value, v: &Value) -> Result<&'a str> {
     Ok(s(id))
 }
 
-/// The observations come only from the writer's mailbox, never the asset.
+pub(crate) fn receipt_time(receipt: &Value) -> &Value {
+    fallback(&[
+        &receipt["at"],
+        &receipt["saved_at"],
+        &receipt["createdDateTime"],
+    ])
+}
+
+/// Only the writer's ledger can supply a missing timestamp. The coordinator
+/// records the receipt in the same tick that saves the draft, after the save,
+/// so the first matching revision is a conservative upper bound on save time.
+pub(crate) fn close_time(
+    row: &Value,
+    attempts: &[Value],
+    events: &[Value],
+    task_events: &[Value],
+) -> Option<f64> {
+    let receipt = &row["data"]["draft_receipt"];
+    let saved = receipt_time(receipt);
+    if !saved.is_null() {
+        return saved.as_f64().or_else(|| gates::stamp(saved));
+    }
+    let id = &row["id"];
+    let remote = &receipt["remote_id"];
+    // Attempts carry identity, events carry time. A send-call follows draft
+    // creation, whereas a send-intent can precede it by an arbitrary interval.
+    let key = &receipt["attempt_key"];
+    let linked = nonempty(key)
+        && attempts
+            .iter()
+            .any(|a| a["item"] == *id && a["key"] == *key);
+    let attempt_time = events.iter().filter(|e| e["item"] == *id).find_map(|e| {
+        let data = &e["data"];
+        let by_key = linked && data["key"] == *key;
+        match s(&e["action"]) {
+            "send-call" if data["draft_id"].is_null() && by_key => e["at"].as_f64(),
+            // A send can also abort after creation. Require its actual draft ID.
+            "send-call" | "send-aborted"
+                if data["draft_id"] == *remote && (!nonempty(key) || by_key) =>
+            {
+                e["at"].as_f64()
+            }
+            _ => None,
+        }
+    });
+    attempt_time.or_else(|| {
+        let current = row["revision"].as_i64()?;
+        task_events
+            .iter()
+            .filter(|e| e["id"] == *id && e["data"]["draft_receipt"]["remote_id"] == *remote)
+            .filter(|e| e["revision"].as_i64().is_some_and(|rev| rev <= current))
+            .min_by_key(|e| e["revision"].as_i64())
+            .and_then(|e| e["at"].as_f64())
+    })
+}
+
+/// The observations come only from the writer's mailbox and ledger, never the asset.
 pub(crate) fn close_edit(
     row: &Value,
     v: &Value,
     event: &str,
     observed: &Value,
+    saved: Option<f64>,
     now: &Value,
 ) -> Result<Value> {
     let sent = &observed["sent"];
@@ -393,15 +450,10 @@ pub(crate) fn close_edit(
         "Sent message sender is not the owner",
     )?;
     let receipt = &row["data"]["draft_receipt"];
-    let saved = fallback(&[
-        &receipt["at"],
-        &receipt["saved_at"],
-        &receipt["createdDateTime"],
-    ]);
     let at = &sent["sentDateTime"];
     require(
         gates::stamp(at)
-            .zip(saved.as_f64().or_else(|| gates::stamp(saved)))
+            .zip(saved)
             .is_some_and(|(sent, saved)| sent > saved),
         "Sent message must be later than the draft receipt",
     )?;
@@ -446,12 +498,22 @@ fn close(q: &Value) -> Result<Value> {
     let row = &q["row"];
     let id = close_target(row, v)?;
     if let Some(observed) = q.get("observed") {
-        let edit = close_edit(row, v, &event, observed, &q["now"])?;
+        let saved = close_time(
+            row,
+            array(&observed["attempts"]),
+            array(&observed["events"]),
+            array(&observed["task_events"]),
+        );
+        let edit = close_edit(row, v, &event, observed, saved, &q["now"])?;
         return Ok(object([("state", string("superseded")), ("edit", edit)]));
     }
     Ok(object([
         ("remote_id", string(id)),
         ("internet_id", v["superseded_by"].clone()),
+        (
+            "needs_history",
+            receipt_time(&row["data"]["draft_receipt"]).is_null().into(),
+        ),
     ]))
 }
 

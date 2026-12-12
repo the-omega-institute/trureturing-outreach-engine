@@ -1,0 +1,85 @@
+{
+  "sent": "2026-01-01T00:00:00Z",
+  "cases": [
+    {
+      "name": "attempt key binds a send-call without a draft ID",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original"}},
+      "revisions": [],
+      "closes": true
+    },
+    {
+      "name": "Sent precedes attempt time",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-call", "at": 1767225601, "data": {"key": "original", "draft_id": "saved"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "conflicting remote ID despite matching key",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original", "draft_id": "replaced"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "matching attempt precedes first recorded receipt",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original", "draft_id": "saved"}},
+      "revisions": [1767225601],
+      "closes": true
+    },
+    {
+      "name": "remote ID binds a receipt without an attempt key",
+      "receipt": {"remote_id": "saved"},
+      "event": {"action": "send-call", "at": 1767225599.5, "data": {"key": "original", "draft_id": "saved"}},
+      "revisions": [],
+      "closes": true
+    },
+    {
+      "name": "first receipt revision survives later status changes",
+      "receipt": {"remote_id": "saved", "saved_at": null},
+      "revisions": [1767225599, 1767225601],
+      "closes": true
+    },
+    {
+      "name": "no retained time source",
+      "receipt": {"remote_id": "saved"},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "Sent precedes first receipt revision",
+      "receipt": {"remote_id": "saved"},
+      "revisions": [1767225601],
+      "closes": false
+    },
+    {
+      "name": "Sent equals attempt time",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-call", "at": 1767225600, "data": {"key": "original", "draft_id": "saved"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "previous draft on the same task",
+      "receipt": {"remote_id": "saved"},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original", "draft_id": "replaced"}},
+      "revisions": [1767225601],
+      "closes": false
+    },
+    {
+      "name": "intent predates the actual save",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "event": {"action": "send-intent", "at": 1767225599, "data": {"key": "original"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "receipt timestamp takes precedence",
+      "receipt": {"remote_id": "saved", "createdDateTime": "2026-01-01T00:00:01Z"},
+      "revisions": [1767225599],
+      "closes": false
+    }
+  ]
+}

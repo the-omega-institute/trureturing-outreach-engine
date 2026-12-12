@@ -2,6 +2,51 @@
   "sent": "2026-01-01T00:00:00Z",
   "cases": [
     {
+      "name": "only the mailbox observation retains the draft save time",
+      "receipt": {"remote_id": "saved"},
+      "observations": {"legacy": {"remote_id": "saved", "draft_saved_at": "2025-12-31T23:59:59+00:00",
+                                  "draft_status": "missing", "draft_checked_at": "2026-01-01T00:01:00Z"}},
+      "revisions": [],
+      "closes": true
+    },
+    {
+      "name": "observation belongs to a replaced draft",
+      "receipt": {"remote_id": "saved"},
+      "observations": {"legacy": {"remote_id": "replaced", "draft_saved_at": "2025-12-31T23:59:59Z"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "another task's observation cannot supply the time",
+      "receipt": {"remote_id": "saved"},
+      "observations": {"other": {"remote_id": "saved", "draft_saved_at": "2025-12-31T23:59:59Z"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "Sent equals observed save time despite an earlier attempt",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "observations": {"legacy": {"remote_id": "saved", "draft_saved_at": "2026-01-01T01:00:00+01:00"}},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original"}},
+      "revisions": [],
+      "closes": false
+    },
+    {
+      "name": "Sent precedes observed save time despite an earlier revision",
+      "receipt": {"remote_id": "saved"},
+      "observations": {"legacy": {"remote_id": "saved", "draft_saved_at": "2026-01-01T00:00:01Z"}},
+      "revisions": [1767225599],
+      "closes": false
+    },
+    {
+      "name": "unparseable observation falls back to the matching attempt",
+      "receipt": {"remote_id": "saved", "attempt_key": "original"},
+      "observations": {"legacy": {"remote_id": "saved", "draft_saved_at": "invalid"}},
+      "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original"}},
+      "revisions": [],
+      "closes": true
+    },
+    {
       "name": "attempt key binds a send-call without a draft ID",
       "receipt": {"remote_id": "saved", "attempt_key": "original"},
       "event": {"action": "send-call", "at": 1767225599, "data": {"key": "original"}},
@@ -78,6 +123,7 @@
     {
       "name": "receipt timestamp takes precedence",
       "receipt": {"remote_id": "saved", "createdDateTime": "2026-01-01T00:00:01Z"},
+      "observations": {"legacy": {"remote_id": "saved", "draft_saved_at": "2025-12-31T23:59:59Z"}},
       "revisions": [1767225599],
       "closes": false
     }

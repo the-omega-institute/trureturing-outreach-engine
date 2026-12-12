@@ -49,7 +49,13 @@ def _observe_close(mailbox, remote_id, internet_id):
 
 def _close_history(tasks, task_id, remote_id, revision):
     """Project only ledger identities and times for the native close policy."""
+    from .draft_status import inventory
+
     history = {}
+    observations = inventory(tasks)
+    observation = observations.get(task_id) if isinstance(observations, dict) else None
+    if isinstance(observation, dict):
+        history['draft_observation'] = {k: observation.get(k) for k in ('remote_id', 'draft_saved_at')}
     tables = {r[0] for r in tasks.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if 'attempts' in tables:
         history['attempts'] = [dict(r) for r in tasks.db.execute(

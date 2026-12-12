@@ -383,6 +383,7 @@ pub(crate) fn receipt_time(receipt: &Value) -> &Value {
 /// so the first matching revision is a conservative upper bound on save time.
 pub(crate) fn close_time(
     row: &Value,
+    draft_observation: &Value,
     attempts: &[Value],
     events: &[Value],
     task_events: &[Value],
@@ -394,6 +395,14 @@ pub(crate) fn close_time(
     }
     let id = &row["id"];
     let remote = &receipt["remote_id"];
+    // The serialized writer (draft_status.refresh) prefers createdDateTime from
+    // its own mailbox read while the draft existed and retains it for that ID.
+    // A replacement on the same task must never inherit the old save time.
+    if draft_observation["remote_id"] == *remote
+        && let Some(at) = gates::stamp(&draft_observation["draft_saved_at"])
+    {
+        return Some(at);
+    }
     // Attempts carry identity, events carry time. A send-call follows draft
     // creation, whereas a send-intent can precede it by an arbitrary interval.
     let key = &receipt["attempt_key"];
@@ -500,6 +509,7 @@ fn close(q: &Value) -> Result<Value> {
     if let Some(observed) = q.get("observed") {
         let saved = close_time(
             row,
+            &observed["draft_observation"],
             array(&observed["attempts"]),
             array(&observed["events"]),
             array(&observed["task_events"]),

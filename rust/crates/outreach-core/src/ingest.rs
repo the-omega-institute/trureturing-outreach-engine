@@ -200,11 +200,14 @@ impl<'a> Replay<'a> {
         )
     }
     pub(crate) fn state(&self, key: &str) -> Value {
+        self.state_ref(key).clone()
+    }
+    fn state_ref(&self, key: &str) -> &Value {
         self.rows("pipeline_state")
             .iter()
             .find(|r| r["key"] == key)
-            .map(|r| r["payload"].clone())
-            .unwrap_or(Value::Null)
+            .map(|r| &r["payload"])
+            .unwrap_or(&Value::Null)
     }
     pub(crate) fn clear_state(&mut self, key: &str) -> Result<()> {
         self.rows_mut("pipeline_state")?.retain(|r| r["key"] != key);
@@ -400,6 +403,7 @@ impl<'a> Replay<'a> {
                     .ok_or_else(|| Error::new(CLOSE_UNAVAILABLE))?;
                 let saved = owner_drafts::close_time(
                     &row,
+                    &self.state_ref("owner-draft-observations")[s(&row["id"])],
                     self.rows("attempts"),
                     self.rows("events"),
                     self.rows("task_events"),
@@ -1742,6 +1746,9 @@ mod revision_tests {
             }
             let mut replay = Replay::new(tables, 0, 2_000_000_000., &environment, &|_| Ok(vec![]));
             replay.restore()?;
+            if let Some(observations) = case.get("observations") {
+                replay.set_state("owner-draft-observations", observations.clone())?;
+            }
             replay.close_observation = Some(&read);
             for at in array(&case["revisions"]) {
                 let row = replay.rows("tasks")[0].clone();

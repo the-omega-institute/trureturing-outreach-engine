@@ -129,6 +129,9 @@ class OwnerDraftCloseTests(unittest.TestCase):
                     # A legacy compacted history can lack the current receipt ID entirely.
                     tasks.db.execute('UPDATE tasks SET data=? WHERE id=?', (canonical(data), task))
                     row = tasks.get(task)
+                if observations := case.get('observations'):
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('owner-draft-observations', canonical(observations)))
                 if event := case.get('event'):
                     queue = Queue(path, {'reply': control.workflow('reply')}, clock=lambda: event['at'])
                     self.addCleanup(queue.close)

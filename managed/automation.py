@@ -1039,6 +1039,7 @@ def work(tasks, root, config=None):
                  'answers': [*(r['request']['inputs'].get('user_answers') or []),
                              *r['data'].get('carried_user_answers', [])]}
                 for r in all_rows if r['state'] == 'superseded' and r['data'].get('superseded_by')
+                and not r['data'].get('owner_draft_close')
                 and (answer_continuation(r) or r['data'].get('carried_user_answers'))],
             'reviews':reviews,
             'artifact_collections_in_progress':artifact_collections,

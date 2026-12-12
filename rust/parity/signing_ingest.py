@@ -120,6 +120,12 @@ def fixture(root):
     prompt = {'task_id': row['id'], 'request_hash': row['request_hash']}
     row = add('failed', 'research', 'failed', {})
     failed = {'schema_version': 1, 'task_id': row['id'], 'request_hash': row['request_hash'], 'failed_revision': row['revision'], 'reason': 'Synthetic retry'}
+    row = add('missing-draft', 'reply', 'owner-draft', {'result': {'packet': packet},
+              'owner_draft_status': 'draft-missing-not-sent',
+              'draft_receipt': {'remote_id': 'synthetic-missing', 'saved_at': '2026-01-01T00:00:00Z'}})
+    draft_close = sign({'schema_version': 1, 'task_id': row['id'], 'request_hash': row['request_hash'],
+                        'revision': row['revision'], 'superseded_by': '<later@example.invalid>',
+                        'reason': 'Synthetic later reply'})
     group = config['sandbox_pool']['groups'][0]['name']
     pool = {'schema_version': 1, 'sandbox_id': 'sbx_synthetic', 'workspace_id': 'wks_synthetic', 'group': group, 'reason': 'Synthetic adoption'}
     # Revive-stalled cleanup entries: one CMA has not retired (readoptable), one it has.
@@ -171,6 +177,7 @@ def fixture(root):
     journal_resolution = sign({'schema_version':1,'key':journal_key,'entry_hash':digest(journal_entry),
         'task_id':'journal-retire','reason':'Synthetic operator retirement; evidence retained'})
     envelopes = {'request': req, 'review': sign(review), 'decision': sign(decision), 'draft-revision': sign(draft),
+                 'owner-draft-close': draft_close,
                  'submission-review': sign(sub), 'local-result': sign(local), 'prompt-requeue': prompt, 'failed-requeue': sign(failed),
                  'journal-resolution':journal_resolution, 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
     tasks.close()

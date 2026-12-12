@@ -1096,6 +1096,21 @@ presentation scenarios. The owner's real Outlook observations on 2026-12-03
 establish the target markup and draft behavior; these offline tests verify the
 implementation against those observations without accessing a live mailbox.
 
+## Close a superseded owner draft
+
+For an unsent `owner-draft` marked `draft-missing-not-sent` or `sent-ambiguous`,
+stage a signed request with the later letter's exact Internet Message-ID.
+
+```sh
+python3 -m managed.control owner-draft-close --task TASK_ID \
+  --superseded-by '<later@example.invalid>' --reason 'Answered in a later letter'
+```
+
+The writer checks the pinned revision, confirms the draft is absent from Drafts
+and verifies a later message from the owner in Sent Items with a shared
+conversation or recipient. It records `superseded` in the ledger only.
+Mailbox read failures leave the request pending for retry.
+
 ## Close an owner question
 
 To close reviewed reply or research questions without requesting another CMA

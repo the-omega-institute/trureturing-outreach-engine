@@ -1,6 +1,7 @@
 """Mechanical SQLite/evidence adapter to Rust's owner-draft policy."""
 import json
 import sys
+from urllib.error import HTTPError
 from .note_chain import call_native
 from .queue import canonical, digest, require
 from . import recheck
@@ -16,6 +17,60 @@ SUFFIX = ' in another conversation requires a new reply/review'
 def native(operation, **evidence):
     return call_native({'schema': 'outreach.owner-drafts.v1', 'operation': operation, **evidence},
                        program='outreach-creation-recovery', label='Owner-draft', input_bound=INPUT_BOUND)
+
+
+class MailboxUnavailable(RuntimeError):
+    pass
+
+
+def _observe_close(mailbox, remote_id, internet_id):
+    if mailbox is None:
+        raise MailboxUnavailable('Owner-draft mailbox read failed')
+    try:
+        owner = mailbox.verify_owner()
+        sent = mailbox.sent_message_by_internet_id(internet_id)
+        try:
+            draft = mailbox.message(remote_id)
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            absent = True
+        else:
+            folder = mailbox.drafts_folder_id()
+            require(folder and draft['parentFolderId'] and draft['id'] == remote_id,
+                    'Incomplete draft observation')
+            absent = draft['parentFolderId'] != folder
+        fields = ('internetMessageId','sentDateTime','isDraft','from','conversationId','toRecipients','ccRecipients')
+        return {'owner': owner, 'absent': absent,
+                'sent': {k: sent[k] for k in fields if k in sent} if sent is not None else None}
+    except Exception as exc:
+        raise MailboxUnavailable('Owner-draft mailbox read failed: ' + type(exc).__name__) from exc
+
+
+def close(tasks, value, secret, mailbox):
+    """Read only after authorization, then bind the observations to the same revision."""
+    require(isinstance(value, dict) and isinstance(value.get('task_id'), str), 'Invalid owner-draft close request')
+    event = digest(value)
+
+    def plan(**observations):
+        seen = tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (event,)).fetchone()
+        row = tasks.get(value['task_id'])
+        result = native('close', envelope=value, key=secret, row=row, seen=bool(seen), **observations)
+        require('error' not in result, result.get('error'))
+        return row, result
+
+    _, target = plan()
+    if target.get('replay'):
+        return
+    observed = _observe_close(mailbox, target['remote_id'], target['internet_id'])
+    with tasks.tx():
+        row, result = plan(observed=observed, now=tasks.clock())
+        if result.get('replay'):
+            return
+        require(result['state'] == 'superseded' and set(result['edit']) == {'superseded_by','owner_draft_close'},
+                'Invalid owner-draft close edit')
+        tasks._update(row['id'], row['revision'], result['state'], {**row['data'], **result['edit']})
+        tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event, canonical(value)))
 
 
 def context_rows(tasks, kind='reply'):

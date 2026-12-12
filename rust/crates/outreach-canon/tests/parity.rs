@@ -22,6 +22,7 @@ fn kind(name: &str) -> EnvelopeKind {
         "decision" => EnvelopeKind::Decision,
         "pool-adopt" => EnvelopeKind::PoolAdopt,
         "failed-requeue" => EnvelopeKind::FailedRequeue,
+        "owner-draft-close" => EnvelopeKind::OwnerDraftClose,
         "draft-revision" => EnvelopeKind::DraftRevision,
         "submission-review" => EnvelopeKind::SubmissionReview,
         "mathesis-delivery" => EnvelopeKind::MathesisDelivery,

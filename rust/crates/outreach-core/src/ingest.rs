@@ -1,5 +1,6 @@
 //! Offline ingestion replay. All mutations are to this owned in-memory model.
 use crate::{
+    delivery::owner_drafts,
     envelopes,
     transitions::{self, Change, Context},
     validation::*,
@@ -10,7 +11,7 @@ use outreach_canon::{
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 14] = [
+pub const INPUT_PREFIXES: [&str; 15] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -20,6 +21,7 @@ pub const INPUT_PREFIXES: [&str; 14] = [
     "mathesis-",
     "prompt-requeue-",
     "failed-requeue-",
+    "owner-draft-close-",
     "pool-adopt-",
     "independent-review-reset-",
     "journal-resolution-",
@@ -30,6 +32,8 @@ pub struct InputAsset {
     pub metadata: Value,
     pub raw: Vec<u8>,
 }
+const CLOSE_UNAVAILABLE: &str = "Owner-draft mailbox read failed";
+pub type CloseObservation<'a> = dyn Fn(&str, &str) -> Option<Value> + 'a;
 pub struct Replay<'a> {
     pub tables: Value,
     undo: Option<Vec<Undo>>,
@@ -43,6 +47,8 @@ pub struct Replay<'a> {
     pub environment: &'a Environment<'a>,
     /// Read-only artifact port. Implementations must use local recorded bytes.
     pub resource: &'a dyn Fn(&Value) -> Result<Vec<u8>>,
+    /// Recorded mailbox observations by saved draft ID and Sent Internet Message-ID.
+    pub close_observation: Option<&'a CloseObservation<'a>>,
 }
 enum Undo {
     Append(&'static str, usize),
@@ -64,6 +70,7 @@ impl<'a> Replay<'a> {
             saved_version: None,
             environment,
             resource,
+            close_observation: None,
             undo: None,
             stage_update_times: std::collections::VecDeque::new(),
             queue_event_times: std::collections::VecDeque::new(),
@@ -380,6 +387,25 @@ impl<'a> Replay<'a> {
             "submission-review-" => self.submission_review(v, secret),
             "prompt-requeue-" => self.prompt_requeue(v),
             "failed-requeue-" => self.failed_requeue(v, secret),
+            "owner-draft-close-" => {
+                let event = owner_drafts::authorize_close(v, secret)?;
+                if self.seen(&event) {
+                    return Ok(());
+                }
+                let row = self.task(&v["task_id"])?;
+                let id = owner_drafts::close_target(&row, v)?;
+                let observed = self
+                    .close_observation
+                    .and_then(|read| read(id, s(&v["superseded_by"])))
+                    .ok_or_else(|| Error::new(CLOSE_UNAVAILABLE))?;
+                let edit = owner_drafts::close_edit(&row, v, &event, &observed, &self.clock_value)?;
+                let mut data = row["data"].clone();
+                for key in ["superseded_by", "owner_draft_close"] {
+                    data[key] = edit[key].clone();
+                }
+                self.update(&row, "superseded", data)?;
+                self.control(v)
+            }
             "pool-adopt-" => self.pool_adopt(v, secret),
             "independent-review-reset-" => self.independent_review_reset(v, secret),
             "journal-resolution-" => self.journal_resolution(v, secret),
@@ -1340,6 +1366,7 @@ impl<'a> Replay<'a> {
                         "request-",
                         "prompt-requeue-",
                         "failed-requeue-",
+                        "owner-draft-close-",
                         "pool-adopt-",
                         "independent-review-reset-",
                         "journal-resolution-",
@@ -1357,7 +1384,9 @@ impl<'a> Replay<'a> {
                 Ok(false) => {}
                 Err(e) => {
                     let mut error = e.to_string().chars().take(300).collect::<String>();
-                    if truth(&a.metadata["digest"]) {
+                    if truth(&a.metadata["digest"])
+                        && !(family == "owner-draft-close-" && error == CLOSE_UNAVAILABLE)
+                    {
                         failed.insert(sha.to_owned());
                         let attempts = increment(rejected[sha]["attempts"].as_i64().unwrap_or(0))?;
                         rejected[sha] =

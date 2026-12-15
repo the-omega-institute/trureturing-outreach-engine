@@ -106,10 +106,10 @@ class CorrespondenceTests(PoolFixture, unittest.TestCase):
             self.tick()
         creates = [(body['name'], body['workspace_id']) for body in self.cma.creates.values()]
         self.assertEqual(creates, [
-            ('outreach-linked-note', mail['workspace_id']),
-            ('outreach-linked-mathesis', mail['workspace_id']),
             ('outreach-bulk', notes['workspace_id']),
+            ('outreach-linked-note', mail['workspace_id']),
             ('outreach-ordinary-mathesis', notes['workspace_id']),
+            ('outreach-linked-mathesis', mail['workspace_id']),
         ])
         self.assertEqual(self.ledger.tasks.get(legacy['id'])['data']['sandbox_id'], notes['sandbox_id'])
         self.assertEqual(lanes.lane(self.ledger.tasks.get(bulk['id']), self.cfg), 'followup')

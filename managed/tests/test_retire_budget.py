@@ -60,7 +60,7 @@ class RetireBudgetTests(PoolFixture, unittest.TestCase):
         self.cma.retire=retire
 
     def test_empty_group_due_replacement_admits_before_saved_retire_backlog(self):
-        self.cfg['sandbox_pool'].update(groups=[
+        self.cfg['sandbox_pool'].update(admission_reserve_seconds=50,groups=[
             {'name':'notes','kinds':['research'],'max_sandboxes':1},
             {'name':'other','kinds':['reply'],'max_sandboxes':3}])
         healthy=self.seed_pool(2)

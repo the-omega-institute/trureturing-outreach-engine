@@ -9,6 +9,20 @@ def row(i,parent=None,state='queued',owners=None,kind='shortnote'):
 
 
 class DispatchOrderTests(unittest.TestCase):
+    def test_pool_turns_preserve_each_legacy_subsequence(self):
+        rows = [row('new'), row('child', 'parent'), row('linked'), row('r1', kind='reply'),
+                row('r2', kind='reply'), row('contact', kind='firstcontact'),
+                row('live', state='admitting')]
+        def order(groups):
+            pool = dict(prioritize_correspondence_notes=True, **groups)
+            return dispatch_order(rows, {'sandbox_pool': pool}, {'linked'}, {'r2': 0})
+        mail = dict(name='mail', kinds=['reply'], max_sandboxes=1)
+        notes = dict(name='notes', kinds=['shortnote','firstcontact'], host='mail')
+        legacy = [rows[i] for i in (6,4,3,2,5,1,0)]
+        self.assertEqual(order({}), legacy)
+        self.assertEqual(order(dict(groups=[dict(mail, kinds=mail['kinds']+notes['kinds'])])), legacy)
+        self.assertEqual(order(dict(groups=[notes, mail])), [rows[i] for i in (6,4,5,3,1,2,0)])
+
     def test_continuations_first_then_arrival_order(self):
         rows=[row('a'),row('b'),row('rev-1','x'),row('c'),row('rev-2','y')]
         self.assertEqual([r['id'] for r in dispatch_order(rows)],['rev-1','rev-2','a','b','c'])

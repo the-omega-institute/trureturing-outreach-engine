@@ -1050,11 +1050,11 @@ def prompt_budget(config):
 def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
     """Project large inputs into verified private assets, never changing the request."""
     import copy
-    projected=copy.deepcopy(row)
     github=config.get('github')
     budget=prompt_budget(config)
     original=task_prompt(row,github,oracle_capacity)
     if len(original)<=budget:return original
+    projected=copy.deepcopy(row)
     candidates=[]
     for root in [('request','inputs'),('data',)]:
         obj=projected
@@ -2724,7 +2724,13 @@ def downstream_order(rows, config, correspondence=()):
 
 
 def dispatch_order(rows, config=None, correspondence=(), deferred=None):
-    """Order CMA work, giving the reply lane the first queued admission pass."""
+    """Apply pool turns after all within-group priorities have been resolved."""
+    from .sandbox_pool import rotate_groups
+    ordered = _priority_order(rows, config, correspondence, deferred)
+    return rotate_groups(ordered, config or {}, correspondence, deferred or {})
+
+
+def _priority_order(rows, config, correspondence, deferred):
     # Advance running/finished work first: collecting results and retiring their
     # Sandboxes frees CMA capacity before any queued task tries to start.
     ordered=sorted(rows,key=lambda r:(r['state']=='queued',
@@ -2867,7 +2873,7 @@ def queue_result_repair(ledger,row,config,ignore=frozenset()):
 
 def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=ORACLE_CAPACITY_UNSET):
     validate_lanes(config)
-    from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool
+    from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool, admission_reserve, rotate_groups
     from .pipeline import source_gate
     from .automation import approved_route, mail_routing_override, parent_gate, owner_gate
     from .automation import paper_gate
@@ -2907,6 +2913,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                      correspondence=correspondence,rows=initial_rows,
                      reserve_review_slots=int(bool(hosted_review_enabled(config)))) if config.get('sandbox_pool') else None
     grouped=bool(pool and config['sandbox_pool'].get('groups'))
+    multiple_groups=grouped and len(config['sandbox_pool']['groups'])>1
+    reserve_seconds=admission_reserve(config.get('sandbox_pool') or {})
     failure_pool=pool or SandboxPool(ledger,{'max_sandboxes':1,'agents_per_sandbox':1},rows=initial_rows)
     credit=CreditGate(ledger,config)
     def admission_groups():
@@ -3033,7 +3041,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         tick=getattr(ledger,'tick',None)
         priority={key:i for i,key in enumerate(tick.previous.get('advance',[]))} if tick else {}
         from .engagements import annotate, reorder_queued
-        ordered=dispatch_order(annotate([tasks.get(r['id']) if r['state']=='approved' else r for r in rows], ROOT, tasks.clock()),
+        ordered=_priority_order(annotate([tasks.get(r['id']) if r['state']=='approved' else r for r in rows], ROOT, tasks.clock()),
                                config, correspondence, priority)
         ordered=[r for r in ordered if r['state']!='approved' and advance_needed(r)]
         deferred=set()
@@ -3052,6 +3060,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             ordered=[r for r in work if 'history_task' not in r]
         work = reorder_queued(work, priority)
         ordered = reorder_queued(ordered, priority)
+        # Deferred queued rows take their turns in the same group rotation.
+        ordered = rotate_groups(ordered, config, correspondence, priority)
+        prioritize_queued = prioritize_queued or multiple_groups
         # 1) observe live CMA work/recover failures, 2) admit queued work,
         # 3) collect completed results and retry newly available capacity,
         # 4) cleanup-only rows. Slot-releasing stops still precede admissions;
@@ -3177,6 +3188,14 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         return ready
     from collections import Counter
     skips=Counter()  # content-free admission decisions, logged once per tick
+    def short_on_time(row):
+        if not tick or tick.limit()-tick.clock() >= reserve_seconds:
+            return False
+        skips['budget-reserve']+=1
+        recording.admission(row['id'],'budget-reserve',False)
+        pending=tick.pending.setdefault('advance',[])
+        if row['id'] not in pending:pending.append(row['id'])
+        return True
     def active_count():
         marks=','.join('?'*len(ACTIVE))
         return tasks.db.execute('SELECT COUNT(*) FROM tasks WHERE state IN ('+marks+')',tuple(ACTIVE)).fetchone()[0]
@@ -3362,6 +3381,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             # pool, free slots in existing Sandboxes still admit work (checked
             # after pool.slot below); 2026-11-08 one failed 4th-Sandbox create
             # per tick had idled five free slots for hours.
+            if short_on_time(row):continue
             if capacity_group in capacity_limited and not pool:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
             # Cheap global capacity check before gates and full-ledger scans.
             if active_count()>=config['max_active']:skips['max-active']+=1;recording.admission(row['id'],'max-active',False);continue
@@ -3511,6 +3531,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             data, 'Reply mailbox history', 'mailbox_history_retries', exc, tasks.clock())
                         tasks.update(row['id'],row['revision'],state,retry_data)
                         ledger.save();continue
+            # Pool revival, workflow checks and mailbox reads can consume the reserve.
+            if short_on_time(row):continue
             with unit(ledger,'advance',row['id'],'claim') as ready:
                 if not ready:continue
                 if grouped:credit.probe(row)
@@ -3599,8 +3621,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         if sandbox_lifecycle.quota_waiting(row):
                             data=sandbox_lifecycle.native('create-attempt',task=row,now=tasks.clock())
                             row=tasks.update(row['id'],row['revision'],row['state'],data)
-                        ledger.save(force=True)  # Original create body/key precede CMA creation.
-                        try:op=cma.create(data['create_body'],data['create_key'])
+                        with measure(ledger,'provision-checkpoint'):
+                            ledger.save(force=True)  # Original create body/key precede CMA creation.
+                        try:
+                            with measure(ledger,'provision-create'):
+                                op=cma.create(data['create_body'],data['create_key'])
                         except Exception as exc:
                             status=getattr(exc,'code',None)
                             if (pool and data.get('pool_create') and status==429 and
@@ -3612,7 +3637,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             raise
                         data['operation_id']=op['id']
                         row=tasks.update(row['id'],row['revision'],'provisioning',data);ledger.save()
-                    op=cma.operation(data['operation_id'])
+                    with measure(ledger,'provision-operation'):
+                        op=cma.operation(data['operation_id'])
                     if observation_recovered(data):
                         row=tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
                     if op.get('agent_id'):
@@ -3650,7 +3676,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             pool.clear_capacity_failure(row)
                         elif not data['create_body'].get('workspace_id') and not data['create_body'].get('sandbox_id'):
                             data['owned_sandbox_id']=cma.sandbox_of(data['agent_id'])
-                        prompt=prepare_task_prompt(row,ledger.releases,folder,config,oracle_capacity)
+                        with measure(ledger,'provision-prompt'):
+                            prompt=prepare_task_prompt(row,ledger.releases,folder,config,oracle_capacity)
                         if row['data'].get('prompt_offload'):data['prompt_offload']=row['data']['prompt_offload']
                         data.update(prompt=prompt,command_key='outreach-command-'+row['request_hash'])
                         if data.get('admission_rejections'):data['command_key']+='-admission'+str(data['admission_rejections'])
@@ -3671,8 +3698,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if data.get('admission_rejection_ticks',0)>=3:
                         admission_rejected(ledger,cma,row,None);continue
                     command=admission_command(data)
-                    ledger.save(force=True)  # Agent, pool entry and exact command precede admission.
-                    try:receipt=cma.admit(data['agent_id'],command['prompt'],command['command_key'])
+                    with measure(ledger,'admit-checkpoint'):
+                        ledger.save(force=True)  # Agent, pool entry and exact command precede admission.
+                    try:
+                        with measure(ledger,'admit-receipt'):
+                            receipt=cma.admit(data['agent_id'],command['prompt'],command['command_key'])
                     except Exception as exc:
                         status=getattr(exc,'code',None)
                         if (status==409 and command is not data and agent_retired(data)
@@ -4177,7 +4207,11 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
             if name=='advance':
                 try:advance(ledger,cma,config,folder,revision=revision,mailbox=mailbox,
                             oracle_capacity=oracle_capacity)
-                finally:tick.report('firstcontact-history')
+                finally:
+                    tick.report('firstcontact-history')
+                    for timing in ('provision-checkpoint','provision-create','provision-operation',
+                                   'provision-prompt','admit-checkpoint','admit-receipt'):
+                        if timing in tick.timings:tick.report(timing)
             elif name=='independent-review':
                 from .author_contacts import advance as register_reviewed_authors
                 for stage, action in (

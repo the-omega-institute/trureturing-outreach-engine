@@ -3664,6 +3664,7 @@
     "admission-successor-keeps-position",
     "admission-repeated-repins-and-recovery",
     "admission-unreached-queue-unchanged",
+    "admission-budget-reserve",
     "admission-credit-refusal-no-churn",
     "admission-dirty-current-pin-refused",
     "admission-unavailable-old-pin",

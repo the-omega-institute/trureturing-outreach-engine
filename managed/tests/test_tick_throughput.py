@@ -338,10 +338,10 @@ class ThroughputTests(unittest.TestCase):
         execute = type(self.ledger.tasks.db).execute
         def slow_capacity_check(db, sql, *args, **kwargs):
             if sql.startswith('SELECT COUNT(*) FROM tasks WHERE state IN ('):
-                self.clock.advance(6)
+                self.clock.advance(151)
             return execute(db, sql, *args, **kwargs)
         with patch.object(type(self.ledger.tasks.db), 'execute', new=slow_capacity_check):
-            self.advance(seconds=5)
+            self.advance(seconds=150)
             self.assertEqual(self.ledger.tasks.get('done')['state'], 'running')
             self.assertIn('completed_response', self.ledger.tasks.get('done')['data'])
             self.restore(); self.advance(seconds=5)

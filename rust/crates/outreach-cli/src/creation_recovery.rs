@@ -80,6 +80,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.admission-order.v1" {
+        let keys = outreach_core::array(&request["groups"]);
+        let order = outreach_core::admission::group_turns(
+            keys.iter()
+                .map(|key| (outreach_core::s(&key[0]), key[1].as_u64())),
+        );
+        println!("{}", dumps(&order.into(), SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.sandbox-lifecycle.v1" {
         let response = outreach_core::sandbox_lifecycle::request(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

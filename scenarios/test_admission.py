@@ -29,6 +29,7 @@ def candidates():
             ('successor-keeps-position', 3, 1, False),
             ('repeated-repins-and-recovery', 3, 1, False),
             ('unreached-queue-unchanged', 20, 0, False),
+            ('budget-reserve', 1, 1, False),
             ('credit-refusal-no-churn', 3, 1, False),
             ('dirty-current-pin-refused', 3, 1, False),
             ('unavailable-old-pin', 3, 2, False),
@@ -55,6 +56,7 @@ def candidates():
                               dict(op='update', id='$last', state='queued', data={})]
             case.update(workflow='c'*64, revision='c'*40)
             case['pin_workflows']['c'*40] = 'c'*64
+        if name == 'budget-reserve': case['tick_seconds'] = 149
         if name == 'credit-refusal-no-churn': case['slot_blocked'] = ['note-000']
         if name == 'dirty-current-pin-refused': case['pin_workflows']['b'*40] = 'c'*64
         if name == 'unavailable-old-pin': case['pin_workflows']['a'*40] = None
@@ -100,11 +102,11 @@ class AdmissionTests(unittest.TestCase):
                     elif name=='chain-blocked-downstream':
                         self.assertEqual(ids,['revision','new-note'])
                     else:
-                        self.assertEqual(ids[:3],['reply','triage','correspondence'])
+                        self.assertEqual(ids[:6:2],['reply','triage','correspondence'])
                         self.assertLess(ids.index('contact'),ids.index('revision'))
                         self.assertLess(ids.index('mathesis'),ids.index('new-note'))
                         if name=='chain-followup':
-                            self.assertEqual(ids[4:6],['followup-note','followup-mathesis'])
+                            self.assertEqual(ids[3:6:2],['followup-note','followup-mathesis'])
                 elif name.startswith('queue-300'):
                     self.assertEqual([r['owner'] for r in requests], [f'owner-{i:03d}' for i in range(12)])
                     self.assertEqual(len(rows), 312)
@@ -115,7 +117,7 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual([r['owner'] for r in requests], ['owner-000'])
                     successors = [r for r in rows if r['id'].startswith('shortnote-')]
                     self.assertTrue(all(r['data']['queue_order'] == 1 for r in successors))
-                elif name in {'unreached-queue-unchanged', 'dirty-current-pin-refused', 'unavailable-current-pin-refused'}:
+                elif name in {'budget-reserve', 'unreached-queue-unchanged', 'dirty-current-pin-refused', 'unavailable-current-pin-refused'}:
                     self.assertFalse(requests)
                     self.assertEqual(case['expected_final_rows'], runner.logical(case['initial_rows']))
                 elif name == 'credit-refusal-no-churn':

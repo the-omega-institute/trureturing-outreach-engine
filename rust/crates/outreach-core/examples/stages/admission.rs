@@ -37,6 +37,9 @@ impl Workflows for Pins<'_> {
 }
 struct Slots<'a>(&'a Value);
 impl Gates for Slots<'_> {
+    fn remaining_seconds(&mut self) -> Option<f64> {
+        self.0["tick_seconds"].as_f64()
+    }
     fn slot(&mut self, row: &Value, _: &[Value]) -> Result<bool> {
         Ok(!array(&self.0["slot_blocked"]).contains(&row["id"]))
     }

@@ -1248,7 +1248,7 @@ fn advance_order(
     admit_before_deferred: bool,
 ) -> Vec<Value> {
     let mut ordered =
-        crate::admission::dispatch_order(rows, config, correspondence, deferred, quota_lanes);
+        crate::admission::priority_order(rows, config, correspondence, deferred, quota_lanes);
     ordered.retain(|row| row["state"] != "approved" && row.get("history_task").is_none());
     let mut work = ordered.clone();
     work.extend(
@@ -1283,6 +1283,8 @@ fn advance_order(
             .cloned()
             .collect();
     }
+    let priority_queued = priority_queued || array(&config["sandbox_pool"]["groups"]).len() > 1;
+    crate::admission::rotate_groups(&mut ordered, config, correspondence, deferred);
     let stalled = |row: &Value| {
         row["state"] != "queued"
             && array(entries).iter().any(|e| {
@@ -1504,9 +1506,10 @@ pub fn advance(
                         ready.push(row);
                     } else if deferred.contains_key(s(&row["id"]))
                         && (row["state"] != "queued"
-                            || !truth(
-                                &r.environment.config["sandbox_pool"]["prioritize_correspondence_notes"],
-                            ))
+                            || (array(&r.environment.config["sandbox_pool"]["groups"]).len() < 2
+                                && !truth(
+                                    &r.environment.config["sandbox_pool"]["prioritize_correspondence_notes"],
+                                )))
                     {
                         saved.push(row);
                     } else if row["state"] == "queued" {
@@ -1672,6 +1675,18 @@ pub fn advance(
                                 .as_f64()
                                 .unwrap_or(0.))
                 {
+                    return Ok(());
+                }
+                if row["state"] == "queued"
+                    && runtime.tick()
+                    && !truth(&r.environment.config["paused"])
+                    && truth(&r.environment.config["kinds"][s(&row["kind"])])
+                    && runtime.limit() - runtime.now()
+                        < crate::sandbox_pool::admission_reserve(
+                            &r.environment.config["sandbox_pool"],
+                        )? as f64
+                {
+                    runtime.defer(s(&row["id"]));
                     return Ok(());
                 }
                 if options.repair_results && malformed(&row) && !truth(&r.state("credit_block")) {

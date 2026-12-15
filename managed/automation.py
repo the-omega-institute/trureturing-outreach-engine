@@ -1078,7 +1078,7 @@ def work(tasks, root, config=None):
             'publication_failures':publication_failures,
             'connector_errors':json.loads(errors[0]) if errors else [],
             'ingest_rejected_count':len(given_up_digests(ingest_rejections(tasks))),
-            'sandbox_pool':pool_summary(tasks,all_rows),
+            'sandbox_pool':pool_summary(tasks,all_rows,config),
             'failed_sandboxes':json.loads((tasks.db.execute(
                 "SELECT payload FROM pipeline_state WHERE key='sandbox_pool_cleanup'").fetchone() or ['[]'])[0]),
             'sandbox_pool_operator_checks':json.loads((tasks.db.execute(

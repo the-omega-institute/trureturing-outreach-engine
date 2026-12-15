@@ -15,6 +15,8 @@ pub struct StatusInput {
     pub rejected: Value,
     pub connector_errors: Value,
     pub pool_operator_checks: Value,
+    pub pool: Value,
+    pub pool_rows: Vec<Value>,
     pub task_cleanup_checks: Vec<Value>,
     pub old_questions: i64,
     pub reply_holding: Value,
@@ -175,6 +177,10 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
             ("pipeline", pipeline),
             ("mathesis_legacy_migration", migration),
             ("lanes", lanes::summary(&input.rows, env)?),
+            (
+                "sandbox_pool",
+                sandbox_pool::summary(array(&input.pool), &input.pool_rows, &env.config),
+            ),
             ("sandbox_pool_operator_checks", input.pool_operator_checks),
             (
                 "task_cleanup_operator_checks",
@@ -248,6 +254,10 @@ pub fn status(input: StatusInput, env: &Environment) -> Result<Value> {
         ("counts", input.counts.clone()),
         ("counts_by_kind", input.counts_by_kind),
         ("lanes", lanes::summary(&input.rows, env)?),
+        (
+            "sandbox_pool",
+            sandbox_pool::summary(array(&input.pool), &input.pool_rows, &env.config),
+        ),
         ("pipeline", pipeline),
         (
             "open_owner_questions_over_2_days",

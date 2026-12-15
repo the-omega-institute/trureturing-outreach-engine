@@ -438,28 +438,38 @@ impl Ledger {
         Ok(result)
     }
     pub fn lane_rows(&self) -> Result<Vec<Value>> {
-        let mut stmt = self.db.prepare(include_str!("lane_rows.sql"))?;
+        self.projected_rows(include_str!("lane_rows.sql"), true)
+    }
+    pub fn pool_rows(&self) -> Result<Vec<Value>> {
+        self.projected_rows(include_str!("pool_rows.sql"), false)
+    }
+    fn projected_rows(&self, sql: &str, owner: bool) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare(sql)?;
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();
         while let Some(r) = rows.next()? {
-            result.push(Value::Object(
+            let offset = usize::from(owner);
+            let mut value = Value::Object(
                 [
                     ("id".into(), Value::String(r.get(0)?)),
-                    ("owner".into(), Value::String(r.get(1)?)),
-                    ("kind".into(), Value::String(r.get(2)?)),
-                    ("state".into(), Value::String(r.get(3)?)),
+                    ("kind".into(), Value::String(r.get(1 + offset)?)),
+                    ("state".into(), Value::String(r.get(2 + offset)?)),
                     (
                         "request".into(),
-                        CanonValue::parse(&r.get::<_, String>(4)?)?.into_value(),
+                        CanonValue::parse(&r.get::<_, String>(3 + offset)?)?.into_value(),
                     ),
                     (
                         "data".into(),
-                        CanonValue::parse(&r.get::<_, String>(5)?)?.into_value(),
+                        CanonValue::parse(&r.get::<_, String>(4 + offset)?)?.into_value(),
                     ),
                 ]
                 .into_iter()
                 .collect(),
-            ));
+            );
+            if owner {
+                value["owner"] = Value::String(r.get(1)?);
+            }
+            result.push(value);
         }
         Ok(result)
     }

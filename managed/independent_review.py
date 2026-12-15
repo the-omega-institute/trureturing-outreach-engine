@@ -246,8 +246,12 @@ def advance(ledger, cma, config, folder, secret=None):
     entries = json.loads(pool[0]) if pool else []
     from .sandbox_memory import for_tick
     memory = for_tick(ledger, config.get('sandbox_pool', {}))
-    group_by_sandbox = {entry['sandbox_id']:entry.get('group') for entry in entries}
-    active_groups = Counter(run.get('group') or group_by_sandbox.get(run.get('sandbox_id'))
+    from .sandbox_pool import task_group
+    pool_config=config.get('sandbox_pool', {})
+    groups={g['name']:g for g in pool_config.get('groups',[])}
+    shared_groups=any('host' in g or 'agents_per_sandbox' in g for g in groups.values())
+    kind_groups={kind:g['name'] for g in groups.values() for kind in g['kinds']}
+    active_groups = Counter(task_group(row,kind_groups,())
                             for row in rows for run in runs(row) if live(run))
     occupied = {e['sandbox_id']: sum(live_reference(row, e) for row in rows) for e in entries}
     observed = {}
@@ -292,8 +296,9 @@ def advance(ledger, cma, config, folder, secret=None):
                     if row['data'].get('agent_id') and not (cleanup.get('stopped') or cleanup.get('deleted')
                             or cleanup.get('status') in {'stopped', 'deleted', 'deleting'}):
                         continue
-                    group = row['data'].get('pool_group') or next((g['name'] for g in
-                        config.get('sandbox_pool', {}).get('groups', []) if row['kind'] in g['kinds']), None)
+                    group = task_group(row,kind_groups,())
+                    host = groups.get(group,{}).get('host',group)
+                    group_cap = groups.get(group,{}).get('agents_per_sandbox')
                     if active_groups[group] >= per_group:
                         continue
                     if not allowed(ledger, 'independent-review', row['id']):
@@ -303,9 +308,16 @@ def advance(ledger, cma, config, folder, secret=None):
                     for candidate in entries:
                         sid = candidate['sandbox_id']
                         if (candidate.get('state') != 'active' or not candidate.get('workspace_id')
-                                or candidate.get('group') != group or candidate.get('intent')
+                                or candidate.get('group') != host or candidate.get('intent')
                                 or (memory is None and occupied[sid] >= limit)):
                             continue
+                        if shared_groups:
+                            from .sandbox_memory import live_agents
+                            current_rows = ledger.tasks.all()
+                            if (group_cap is not None and live_agents([r for r in current_rows
+                                    if task_group(r,kind_groups,())==group],candidate)>=group_cap):
+                                continue
+                            if live_agents(current_rows,candidate)>=limit and memory is None:continue
                         if sid not in observed:
                             observed[sid] = cma.request('/api/v1/sandboxes/' + sid)
                         if memory:

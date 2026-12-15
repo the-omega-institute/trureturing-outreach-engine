@@ -244,12 +244,22 @@ fn run() -> Result<()> {
                 Some(_) => return Err("--now must be finite".into()),
                 None => wall_clock()?,
             };
+            let pool = ledger
+                .state("sandbox_pool")?
+                .unwrap_or(Value::Array(vec![]));
+            let pool_rows = if array(&pool).is_empty() {
+                vec![]
+            } else {
+                ledger.pool_rows()?
+            };
             outreach_core::status(
                 StatusInput {
                     now,
                     rows,
                     counts: ledger.counts(false)?,
                     counts_by_kind: ledger.counts(true)?,
+                    pool,
+                    pool_rows,
                     reply_holding: ledger.state("reply_holding")?.unwrap_or(object([])),
                     note_chain_refusals: ledger.note_chain_refusals()?,
                     details: if args == ["status"] {

@@ -40,6 +40,7 @@ AGENT_SWEEP_VERSION=1
 
 
 def group_config(config, kinds):
+    """Return owning limits (zero for hosted groups) and task-kind membership."""
     priority = config.get('prioritize_correspondence_notes', False)
     require(type(priority) is bool, 'prioritize_correspondence_notes must be a boolean')
     if 'groups' not in config:
@@ -56,13 +57,29 @@ def group_config(config, kinds):
         members = group.get('kinds')
         require(isinstance(name, str) and name.strip() and name not in limits,
                 'Sandbox group names must be nonempty and unique')
-        require(type(limit) is int and limit > 0, 'Sandbox group max_sandboxes must be positive')
+        if 'host' in group:
+            require('max_sandboxes' not in group, 'Hosted Sandbox group must not set max_sandboxes: '+name)
+            require(isinstance(group['host'], str) and group['host'].strip(),
+                    'Sandbox group host must be a nonempty name: '+name)
+            limit = 0
+        else:
+            require(type(limit) is int and limit > 0, 'Sandbox group max_sandboxes must be positive')
+        if 'agents_per_sandbox' in group:
+            require(type(group['agents_per_sandbox']) is int and group['agents_per_sandbox'] >= 1,
+                    'Sandbox group agents_per_sandbox must be a positive integer: '+name)
         require(isinstance(members, list) and members, 'Sandbox group kinds must be a nonempty list')
         limits[name] = limit
         for kind in members:
             require(isinstance(kind, str) and kind in KINDS, 'Sandbox group kinds must be known')
             require(kind not in kind_groups, 'Task kind belongs to multiple Sandbox groups: '+kind)
             kind_groups[kind] = name
+    by_name = {g['name']: g for g in groups}
+    for group in groups:
+        if 'host' not in group:continue
+        name, host = group['name'], group['host']
+        require(host != name, 'Sandbox group must not host itself: '+name)
+        require(host in by_name, 'Unknown Sandbox group host: '+host)
+        require('host' not in by_name[host], 'Sandbox group host must not itself be hosted: '+host)
     missing = sorted(kind for kind, enabled in kinds.items() if enabled and kind not in kind_groups)
     require(not missing, 'Enabled task kinds missing from Sandbox groups: '+', '.join(missing))
     require(sum(limits.values()) <= config['max_sandboxes'],
@@ -201,13 +218,23 @@ def readoption_refusal(entry, rows):
     return None
 
 
-def summary(tasks, rows=None):
+def summary(tasks, rows=None, config=None):
     record=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='sandbox_pool'").fetchone()
-    rows=tasks.all() if rows is None else rows
     entries=json.loads(record[0]) if record else []
+    if not entries:return []
+    rows=tasks.pool_rows() if rows is None else rows
+    groups=(config or {}).get('sandbox_pool', {}).get('groups', [])
+    kind_groups={kind:g['name'] for g in groups for kind in g['kinds']}
+    from .sandbox_memory import live_agents
+    names=dict.fromkeys(g['name'] for g in groups)
+    names.update(dict.fromkeys(task_group(r,kind_groups,()) for r in rows
+                               if task_group(r,kind_groups,()) is not None))
+    names.update(dict.fromkeys(e['group'] for e in entries if e.get('group')))
     return [{'sandbox_id':e['sandbox_id'],'state':e.get('state','unknown'),
              **({'group':e['group']} if 'group' in e else {}),
-             'live_agents':sum(live_reference(r,e) for r in rows),'idle_since':e.get('idle_since')}
+             'live_agents':live_agents(rows,e),
+             **({'live_agents_by_group':{g:live_agents([r for r in rows if task_group(r,kind_groups,())==g],e)
+                                        for g in names}} if names else {}),'idle_since':e.get('idle_since')}
             for e in entries]
 
 
@@ -235,6 +262,10 @@ class SandboxPool:
                     'sandbox_pool.'+key+' must be a positive integer')
         # Enabled kinds only validate group coverage; retirement never reads them.
         self.group_limits, self.kind_groups = group_config(config, kinds or {})
+        hosts={g['name']:g['host'] for g in config.get('groups',[]) if 'host' in g}
+        caps={g['name']:g['agents_per_sandbox'] for g in config.get('groups',[]) if 'agents_per_sandbox' in g}
+        if hosts:self.group_hosts=hosts
+        if caps:self.group_caps=caps
         if 'revive_stall_seconds' in config:
             sandbox_lifecycle.native('validate', config=config)
             self.lifecycle_config={'revive_stall_seconds':config['revive_stall_seconds']}
@@ -278,23 +309,37 @@ class SandboxPool:
             return None
         return task_group(row, self.kind_groups, self.correspondence)
 
+    def host_group(self, group):
+        return getattr(self, 'group_hosts', {}).get(group, group)
+
+    def sandbox_group(self, row):
+        # Creation/recovery follows the owner; task data keeps self.group(row).
+        return self.host_group(self.group(row))
+
+    def group_room(self, group, entry, rows):
+        cap=getattr(self, 'group_caps', {}).get(group)
+        if cap is None:return True
+        from .sandbox_memory import live_agents
+        return live_agents([r for r in rows if self.group(r)==group],entry)<cap
+
     def migrate_groups(self, rows):
         untagged = sorted((e for e in self.entries if not e.get('group')),
                           key=lambda e: (e['agents_placed'], e['sandbox_id']))
         counts = {name: sum(e.get('group') == name for e in self.entries)
-                  for name in self.group_limits}
+                  for name,limit in self.group_limits.items() if limit}
         # Reserve one existing Sandbox per group before filling any extra room.
         destinations = [name for name, count in counts.items() if count == 0]
         for name, limit in self.group_limits.items():
+            if not limit:continue
             destinations.extend([name] * max(0, limit - max(1, counts[name])))
         for entry, name in zip(untagged, destinations):
             entry['group'] = name
         # Preserve surplus and cleanup-only entries, including any live Agents.
         creators = {row['id']: self.group(row) for row in rows}
-        default = next(iter(self.group_limits))
+        default = next(name for name,limit in self.group_limits.items() if limit)
         for entry in [*untagged[len(destinations):], *self.failed]:
             if not entry.get('group'):
-                entry['group'] = creators.get(entry.get('created_by_task')) or default
+                entry['group'] = self.host_group(creators.get(entry.get('created_by_task'))) or default
 
         capacity = self.read('sandbox_pool_capacity') or {}
         if 'capacity_blocked_at' in capacity:
@@ -307,7 +352,7 @@ class SandboxPool:
         blocked_at = self.ledger.tasks.clock()
         if not self.group_limits:
             self.write('sandbox_pool_capacity', {'capacity_blocked_at': blocked_at})
-        elif (group := self.group(row)) is not None:
+        elif (group := self.sandbox_group(row)) is not None:
             capacity = self.read('sandbox_pool_capacity') or {}
             capacity.setdefault('groups', {})[group] = blocked_at
             self.write('sandbox_pool_capacity', capacity)
@@ -316,7 +361,7 @@ class SandboxPool:
     def clear_capacity_failure(self, row=None):
         if not self.group_limits:
             self.write('sandbox_pool_capacity', {})
-        elif (group := self.group(row)) is not None:
+        elif (group := self.sandbox_group(row)) is not None:
             capacity = self.read('sandbox_pool_capacity') or {}
             if group in capacity.get('groups', {}):
                 del capacity['groups'][group]
@@ -324,14 +369,14 @@ class SandboxPool:
         replacements=self.read('sandbox_pool_replacements')
         if replacements:
             result=sandbox_lifecycle.native('clear', replacements=replacements,
-                checks=self.read('sandbox_pool_operator_checks'), group=self.group(row))
+                checks=self.read('sandbox_pool_operator_checks'), group=self.sandbox_group(row))
             self.write('sandbox_pool_replacements',result['replacements'])
             self.write('sandbox_pool_operator_checks',result['checks'])
 
     @recording.pool_operation
     def replacement_quota(self, row, status, reason):
         result=sandbox_lifecycle.native('quota', replacements=self.read('sandbox_pool_replacements'),
-            checks=self.read('sandbox_pool_operator_checks'), group=self.group(row),
+            checks=self.read('sandbox_pool_operator_checks'), group=self.sandbox_group(row),
             now=self.ledger.tasks.clock(), task=row, status=status, reason=reason)
         if not result['handled']:return False
         self.write('sandbox_pool_replacements',result['replacements'])
@@ -359,7 +404,7 @@ class SandboxPool:
                       else capacity.get('capacity_blocked_at'))
         return ((blocked_at is not None and
                  0<=self.ledger.tasks.clock()-blocked_at<CAPACITY_BLOCK_SECONDS) or
-                any(self.group(r) == group and (self.creation_stalled(r) or
+                any(self.sandbox_group(r) == group and (self.creation_stalled(r) or
                     (self.creation_waiting(r) and r['data'].get('capacity_retries',0)>0)) for r in rows))
 
     def drop(self, sandbox_id):
@@ -374,7 +419,7 @@ class SandboxPool:
                    {'sandbox_id':sandbox_id,'workspace_id':workspace_id})
         entry['state']='retiring' if rotated else 'failed'
         if self.group_limits and not entry.get('group'):
-            entry['group'] = group or next(iter(self.group_limits))
+            entry['group'] = self.host_group(group) or next(name for name,limit in self.group_limits.items() if limit)
         if rotated:entry['rotated']=rotated
         if corrupt:entry['corrupt']=corrupt
         if stalled:entry['stalled']=stalled
@@ -410,7 +455,7 @@ class SandboxPool:
         """
         if any(live_reference(r,entry) for r in rows):return False
         group = entry.get('group') if self.group_limits else None
-        if group is not None and group not in self.group_limits:
+        if group is not None and not self.group_limits.get(group):
             self.failed_entry(entry['sandbox_id'], entry.get('workspace_id'), rotated='group-removed')
             return True
         if self.last_healthy(entry):return False
@@ -457,7 +502,7 @@ class SandboxPool:
         the notes group's only Sandbox was rotated 'idle' beside 258 queued
         tasks and the account could not create a replacement.
         """
-        mine=[r for r in rows if self.group(r)==group]
+        mine=[r for r in rows if self.sandbox_group(r)==group]
         if any(r['state']=='queued' or r['state'] in ACTIVE for r in mine):return True
         from .control import workflow
         from .independent_review import effect_started, pending_effect
@@ -674,7 +719,7 @@ class SandboxPool:
         self.ledger.save()
 
     def load(self, entry, rows):
-        if self.memory:
+        if self.memory or getattr(self,'group_hosts',{}) or getattr(self,'group_caps',{}):
             from .sandbox_memory import live_agents
             return live_agents(rows, entry)
         return sum(live_reference(row, entry) for row in rows)
@@ -702,27 +747,30 @@ class SandboxPool:
         group = self.group(row)
         if self.group_limits and group not in self.group_limits:
             return False, None, None
-        entries = [e for e in self.entries if e.get('group') == group] if self.group_limits else self.entries
+        host = self.host_group(group)
+        entries = [e for e in self.entries if e.get('group') == host] if self.group_limits else self.entries
         # Every healthy Sandbox admits up to its limit, however many Agents it
         # has already hosted.
         candidates=[(self.load(entry,rows),index,entry)
                     for index,entry in enumerate(entries)
                     if entry['sandbox_id'] in self.available]
-        candidates=[candidate for candidate in candidates if candidate[0]<self.admission_limit(candidate[2],rows)]
+        candidates=[candidate for candidate in candidates if candidate[0]<self.admission_limit(candidate[2],rows)
+                    and self.group_room(group,candidate[2],rows)]
         if candidates:
             return True,min(candidates,key=lambda candidate:candidate[:2])[2],None
         # Only a pending first Workspace in this group serializes its creation.
         pending = [r for r in rows if self.creation_waiting(r)]
-        waiting = any(self.group(r) == group for r in pending)
-        can_create = (not waiting and len(entries) < self.group_limits.get(group, self.max_sandboxes)
+        waiting = any(self.sandbox_group(r) == host for r in pending)
+        can_create = (not waiting and len(entries) < self.group_limits.get(host, self.max_sandboxes)
                       and self.can_create_within_pool(entries, rows, pending))
         replacements=self.read('sandbox_pool_replacements')
         if can_create and replacements:
             can_create=sandbox_lifecycle.native('create-due', replacements=replacements,
-                                                group=group,now=self.ledger.tasks.clock())
+                                                group=host,now=self.ledger.tasks.clock())
         for entry in entries:
             if (entry['sandbox_id'] in self.observed and
                     self.load(entry,rows)<self.admission_limit(entry,rows) and
+                    self.group_room(group,entry,rows) and
                     entry.get('state') in {'paused','pausing','reviving'}):
                 return False,None,entry  # Sleeping/in-flight capacity reserves its place in the pool.
         return can_create, None, None
@@ -752,7 +800,7 @@ class SandboxPool:
         entry={'sandbox_id':sandbox_id,'workspace_id':workspace_id,'created_by_task':row['id'],
                'state':'active','idle_since':self.ledger.tasks.clock(),'agents_placed':1}
         if self.group_limits:
-            entry['group'] = self.group(row) or next(iter(self.group_limits))
+            entry['group'] = self.sandbox_group(row) or next(name for name,limit in self.group_limits.items() if limit)
         if not any(e['sandbox_id']==sandbox_id for e in self.entries):
             if self.memory:self.memory.assigned(entry)
             self.entries.append(entry)

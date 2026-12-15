@@ -1900,8 +1900,9 @@ def adopt_pool_sandbox(ledger,value,secret):
             'Pool adoption needs sandbox, workspace, group and reason')
     require(value['sandbox_id'].startswith('sbx_') and value['workspace_id'].startswith('wks_'),'Invalid CMA identifiers')
     from .location import settings
-    groups={g['name'] for g in (settings('sandbox_pool') or {}).get('groups',[])}
+    groups={g['name']:g for g in (settings('sandbox_pool') or {}).get('groups',[])}
     require(value['group'] in groups,'Unknown pool group '+value['group'])
+    require('host' not in groups[value['group']], 'Cannot adopt a Sandbox into hosted group '+value['group'])
     event=digest(value)
     with ledger.tasks.tx():
         db=ledger.tasks.db
@@ -3123,7 +3124,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             free_retirements=[r for r in ordered_live if holds_slot(r) and cleanup_only(r) and admission_first(r)]
             saved_retirements=[r for r in postponed if 'history_task' not in r and
                                holds_slot(r) and cleanup_only(r) and admission_first(r)]
-            retirement_groups.update(pool.group(r) for r in free_retirements+saved_retirements)
+            retirement_groups.update(pool.sandbox_group(r) for r in free_retirements+saved_retirements)
             yield from [r for r in admissions if admission_first(r)]
             for r in postponed:
                 if r['id'] in postponed_queued and admission_first(r):continue
@@ -3275,6 +3276,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         row=tasks.get(original['id']);data=dict(row['data'])
         if row['state']=='superseded' and data.get('reason') != WORKFLOW_PIN_MISMATCH:continue
         group=pool.group(row) if grouped else None
+        capacity_group=pool.sandbox_group(row) if grouped else None
         if (pool and row['state'] in ACTIVE and data.get('pool_create') and
                 not data.get('workspace_id') and 'pool_create_started_at' not in data):
             # Backfill once before observations update the row's timestamp.
@@ -3311,7 +3313,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 and answer_continuation(row) and not config['paused'] and config['kinds'].get(row['kind'])
                 and unstarted(row) and supersede_if_covered(row, answers_only=True)):
             continue
-        if (group not in capacity_limited and row['state']=='failed' and data.get('reason')=='CMA provisioning failed; retained original operation'
+        if (capacity_group not in capacity_limited and row['state']=='failed' and data.get('reason')=='CMA provisioning failed; retained original operation'
                 and data.get('operation_id') and not data.get('agent_id') and (not data.get('capacity_checked') or
                     (not data.get('runtime_checked') and data.get('runtime_retries',0)<RUNTIME_RETRIES))
                 and not config['paused'] and config['kinds'].get(row['kind'],False)):
@@ -3322,7 +3324,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             data.update(operation_error=op.get('error'),runtime_checked=True)
             at_capacity=capacity_failure(op)
             if at_capacity:
-                capacity_limited.add(group)
+                capacity_limited.add(capacity_group)
                 if pool and data.get('pool_create'):pool.record_capacity_failure(row)
             if at_capacity and data.get('capacity_retries',0)<CAPACITY_RETRIES:
                 tasks.update(row['id'],row['revision'],'queued',requeue(data));ledger.save()
@@ -3360,7 +3362,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             # pool, free slots in existing Sandboxes still admit work (checked
             # after pool.slot below); 2026-11-08 one failed 4th-Sandbox create
             # per tick had idled five free slots for hours.
-            if group in capacity_limited and not pool:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
+            if capacity_group in capacity_limited and not pool:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
             # Cheap global capacity check before gates and full-ledger scans.
             if active_count()>=config['max_active']:skips['max-active']+=1;recording.admission(row['id'],'max-active',False);continue
             current=current_rows();active=[r for r in current if r['state'] in ACTIVE]
@@ -3377,9 +3379,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 available,pool_entry=pool.slot(row,cma=cma,rows=current_rows())
                 # Cleanup in this group still has its turn. Its admission retry
                 # can create a Sandbox after trying the released slots.
-                if pool_entry is None and group in retirement_groups:available=False
+                if pool_entry is None and capacity_group in retirement_groups:available=False
                 if not available:skips['pool-slot']+=1;recording.admission(row['id'],'pool-slot',False);continue
-                if group in capacity_limited and pool_entry is None:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
+                if capacity_group in capacity_limited and pool_entry is None:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
             # Only work with an admission slot pays for pin validation/repair.
             # Dispatch this successor in place, without a per-tick repin cap.
             if unstarted(row):
@@ -3620,7 +3622,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if op['status']=='failed':
                         at_capacity=capacity_failure(op)
                         if at_capacity:
-                            capacity_limited.add(group)
+                            capacity_limited.add(capacity_group)
                             if pool and data.get('pool_create'):pool.record_capacity_failure(row)
                         if at_capacity and data.get('capacity_retries',0)<CAPACITY_RETRIES:
                             # No Agent was created; retry later under a new idempotency key.
@@ -4249,6 +4251,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
     from .reply_holding import counts as holding_counts
     from .note_chain import refusal_counts as note_chain_refusals
     from .engagements import health_fields as engagement_health
+    from .sandbox_pool import summary as pool_summary
     rows=tasks.lane_rows()
     counts=tasks.counts()
     stored=tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
@@ -4264,6 +4267,7 @@ def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
             'note_chain_refusals':note_chain_refusals(tasks),
             'counts':counts,'counts_by_kind':tasks.counts('kind'),
             'lanes':lane_summary(rows,config,linked_contacts(rows,ROOT,config)),
+            'sandbox_pool':pool_summary(tasks,config=config),
             'pipeline':pipeline_status(tasks,ROOT,config,compact=True),
             **owner_question_health(tasks),
             'errors':{'failed':counts.get('failed',0),'held':counts.get('held',0),
@@ -4625,6 +4629,8 @@ def _main(argv=None):
                         'pending':0, 'withdrawn':0, 'redelivered':0, 'skipped':0,
                         'skipped_reasons':{}})
                     result['lanes']=lane_summary(result['tasks'],config,linked_contacts(result['tasks'],ROOT,config))
+                    from .sandbox_pool import summary as pool_summary
+                    result['sandbox_pool']=pool_summary(ledger.tasks,rows,config)
                     checks=ledger.tasks.db.execute(
                         "SELECT payload FROM pipeline_state WHERE key='sandbox_pool_operator_checks'").fetchone()
                     result['sandbox_pool_operator_checks']=json.loads(checks[0]) if checks else []

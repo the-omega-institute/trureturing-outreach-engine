@@ -505,6 +505,26 @@ class Tasks:
         request=obj({'inputs':obj(inputs)})
         return [{**dict(row),'request':json.loads(row['request']),'data':json.loads(row['data'])}
                 for row in self.db.execute(f'SELECT id,owner,kind,state,{request} AS request,{data} AS data FROM tasks ORDER BY rowid')]
+
+    def pool_rows(self):
+        """Bounded live Agent references for status, without prompts or results."""
+        def fields(column):
+            names=('sandbox_id','pool_sandbox_id','owned_sandbox_id','workspace_id',
+                   'agent_id','create_key','phase','cleanup_complete','pool_group')
+            values={name:f"json_extract({column},'$.{name}')" for name in names}
+            cleanup=('stopped','deleted','status','agent_id','errors')
+            values['cleanup']='json_object('+','.join(
+                f"'{name}',json_extract({column},'$.cleanup.{name}')" for name in cleanup)+')'
+            return values
+        def obj(values):return 'json_object('+','.join(f"'{k}',{v}" for k,v in values.items())+')'
+        data=fields('data')
+        data['hosted_review']=obj(fields("json_extract(data,'$.hosted_review')"))
+        data['hosted_review_history']=("json((SELECT json_group_array("+obj(fields('value'))+
+                                       ") FROM json_each(data,'$.hosted_review_history'))) ")
+        request="json_object('inputs',json_object('kind_tag',json_extract(request,'$.inputs.kind_tag')))"
+        sql=f'SELECT id,kind,state,{request} AS request,{obj(data)} AS data FROM tasks ORDER BY rowid'
+        return [{**dict(row),'request':json.loads(row['request']),'data':json.loads(row['data'])}
+                for row in self.db.execute(sql)]
     def add(self,request):
         validate_request(request)
         with self.tx():

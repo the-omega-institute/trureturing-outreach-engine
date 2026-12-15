@@ -46,6 +46,7 @@ pub trait Transport: Sync {
 /// Wall/monotonic clocks belong to the composing coordinator. Remaining budget
 /// is sampled before every I/O and retry, including sequential file reads.
 pub trait TimePort: Sync {
+    fn monotonic(&self) -> f64;
     fn remaining(&self) -> Option<Duration>;
     /// Starting/retrying a file read may also be bounded by a stage slice.
     /// An already-started I/O uses only `remaining` (the unit deadline).
@@ -56,6 +57,14 @@ pub trait TimePort: Sync {
 }
 pub struct UnboundedTime;
 impl TimePort for UnboundedTime {
+    #[allow(clippy::disallowed_methods)]
+    fn monotonic(&self) -> f64 {
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
+    }
     fn remaining(&self) -> Option<Duration> {
         None
     }

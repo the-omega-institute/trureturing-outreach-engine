@@ -1,6 +1,29 @@
 use super::*;
 use outreach_core::sandbox_pool::{self as pool, CmaPool, SandboxPool};
 impl CmaPool for Fake {
+    fn poll_time(&mut self) -> StageResult<(f64, Option<f64>)> {
+        let value = self
+            .0
+            .borrow_mut()
+            .call("runtime", "pool_time", vec![], object([]))?["result"]
+            .clone();
+        Ok((
+            value[0].as_f64().expect("monotonic time"),
+            value[1].as_f64(),
+        ))
+    }
+    fn poll_sleep(&mut self, seconds: f64) -> StageResult<()> {
+        self.0.borrow_mut().call(
+            "runtime",
+            "sleep",
+            vec![(seconds as u64).into()],
+            object([]),
+        )?;
+        Ok(())
+    }
+    fn sandbox_with_timeout(&mut self, id: &str, _seconds: f64) -> StageResult<Value> {
+        self.sandbox(id)
+    }
     fn resources(&mut self, agent: &str) -> pool::AgentResources {
         match self.call(
             "request",

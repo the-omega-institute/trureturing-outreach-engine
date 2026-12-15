@@ -96,6 +96,18 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         key: Option<&str>,
         stream: bool,
     ) -> Result<Value> {
+        self.request_bounded(path, method, body, key, stream, None)
+    }
+    fn request_bounded(
+        &self,
+        path: &str,
+        method: &'static str,
+        body: Option<&Value>,
+        key: Option<&str>,
+        stream: bool,
+        cap: Option<std::time::Duration>,
+    ) -> Result<Value> {
+        let started = self.time.monotonic();
         if !path.starts_with("/api/") || path.contains("..") || path.contains(['\r', '\n', '#']) {
             return Err(Error::invalid("Use the documented CMA API path"));
         }
@@ -151,18 +163,29 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 key: key.map(str::to_owned),
                 body,
                 stream,
-                timeout: timeout(
-                    &self.time,
-                    if method == "GET" && path.ends_with("/resources") {
-                        2
-                    } else if stream {
-                        25
-                    } else if direct {
-                        30
-                    } else {
-                        35
-                    },
-                )?,
+                timeout: {
+                    let normal = timeout(
+                        &self.time,
+                        if method == "GET" && path.ends_with("/resources") {
+                            2
+                        } else if stream {
+                            25
+                        } else if direct {
+                            30
+                        } else {
+                            35
+                        },
+                    )?;
+                    let bounded = cap.map_or(normal, |cap| {
+                        normal.min(cap.saturating_sub(std::time::Duration::from_secs_f64(
+                            (self.time.monotonic() - started).max(0.),
+                        )))
+                    });
+                    if bounded.is_zero() {
+                        return Err(Error::deadline());
+                    }
+                    bounded
+                },
             })
             .map_err(|e| e.for_method(method).sanitized(token.as_deref()))?;
         if (300..400).contains(&response.status) {
@@ -271,6 +294,26 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
     }
 }
 impl<T: Transport, C: Credentials, P: TimePort> CmaPool for Cma<T, C, P> {
+    fn poll_time(&mut self) -> StageResult<(f64, Option<f64>)> {
+        Ok((
+            self.time.monotonic(),
+            self.time.remaining().map(|left| left.as_secs_f64()),
+        ))
+    }
+    fn poll_sleep(&mut self, seconds: f64) -> StageResult<()> {
+        self.time.sleep(std::time::Duration::from_secs_f64(seconds));
+        Ok(())
+    }
+    fn sandbox_with_timeout(&mut self, id_: &str, seconds: f64) -> StageResult<Value> {
+        Ok(self.request_bounded(
+            &format!("/api/v1/sandboxes/{}", id(id_)?),
+            "GET",
+            None,
+            None,
+            false,
+            Some(std::time::Duration::from_secs_f64(seconds)),
+        )?)
+    }
     fn sandbox(&mut self, id_: &str) -> StageResult<Value> {
         Ok(self.get(&format!("/api/v1/sandboxes/{}", id(id_)?))?)
     }

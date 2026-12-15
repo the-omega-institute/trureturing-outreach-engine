@@ -90,6 +90,9 @@ impl Credentials for Key {
     }
 }
 impl TimePort for Script {
+    fn monotonic(&self) -> f64 {
+        0. // File-read scenarios script remaining budgets and do not poll the pool.
+    }
     fn remaining(&self) -> Option<Duration> {
         self.2.or(self.1)
     }

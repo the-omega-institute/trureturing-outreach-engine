@@ -367,10 +367,11 @@ class TickBudgetTests(unittest.TestCase):
     def test_create_finishes_but_admission_waits_for_next_tick(self):
         self.seed(['a'],state='queued');original=self.cma.create
         def create(*args):
-            self.clock.advance(6)
+            # Even a provision started with the reserve can overrun.
+            self.clock.advance(601)
             return original(*args)
         self.cma.create=create
-        with patch('managed.sandbox_pool.SandboxPool',return_value=None):self.run_tick(5)
+        with patch('managed.sandbox_pool.SandboxPool',return_value=None):self.run_tick()
         row=self.rows()['a']
         self.assertEqual(len(self.cma.creates),1)
         self.assertEqual(row['state'],'admitting')

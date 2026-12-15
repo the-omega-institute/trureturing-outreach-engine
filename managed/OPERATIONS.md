@@ -764,7 +764,21 @@ For example, a host and hosted group can each cap Agents at 8 inside a total
 limit of 16. Status reports `live_agents_by_group` for every pool Sandbox.
 Adoption names an owning group. Removing `host` restores separate placement
 without changing existing Sandbox ownership or running tasks' recorded group
-and Sandbox references. Without either optional field, admission is unchanged.
+and Sandbox references.
+
+Queued work takes turns by task group, including groups sharing a host.
+The first queued group starts, and deferred groups resume in the order they
+ran out of time. Each group keeps its existing priorities, including reply
+and correspondence priority, automation parents, owners, queue position,
+deferrals and downstream chain order. A full group or refused slot does
+not block another group's turn. With zero or one group the order is unchanged.
+
+`sandbox_pool.admission_reserve_seconds` is a positive integer (default 150).
+The coordinator checks the remaining stage budget before queued admission
+and again before claim. Below the reserve it records `budget-reserve` in
+`admission-skips` and leaves the row queued. This allows time for both
+provision and admit. Slow operations can still overrun. Existing provisioning,
+`admitting` and `admission-unknown` work continues under the usual tick limit.
 
 A healthy pool Sandbox admits its group's work up to `agents_per_sandbox`,
 less the reserved review slot, however many Agents it has hosted.

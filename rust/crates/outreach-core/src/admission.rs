@@ -28,6 +28,11 @@ pub trait Workflows {
     fn binding(&mut self, kind: &str) -> Result<Binding>;
 }
 pub trait Gates {
+    /// Unbounded for offline callers without a tick clock.
+    fn remaining_seconds(&mut self) -> Option<f64> {
+        None
+    }
+    fn skipped(&mut self, _row: &Value, _reason: &str) {}
     /// Read-only capacity, owner, lane, credit and pool-slot admission checks.
     /// A refusal must precede every workflow read and every repin.
     fn slot(&mut self, row: &Value, rows: &[Value]) -> Result<bool>;
@@ -82,9 +87,96 @@ pub fn downstream_order(
         .collect()
 }
 
+/// Return positions only. Each group keeps the complete prior queue order.
+/// Resume groups in the order they ran out of time, including one-slot ticks.
+pub fn group_turns<'a>(groups: impl Iterator<Item = (&'a str, Option<u64>)>) -> Vec<usize> {
+    let mut queues: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+    let mut first = BTreeMap::new();
+    let mut order = Vec::with_capacity(groups.size_hint().0);
+    for (index, (name, saved)) in groups.enumerate() {
+        queues.entry(name).or_default().push_back(index);
+        let rank = (saved.unwrap_or(u64::MAX), index);
+        first
+            .entry(name)
+            .and_modify(|r| *r = rank.min(*r))
+            .or_insert(rank);
+    }
+    let mut turns: VecDeque<_> = queues.keys().copied().collect();
+    turns.make_contiguous().sort_by_key(|name| first[name]);
+    while let Some(name) = turns.pop_front() {
+        let queue = queues.get_mut(name).expect("group queue");
+        order.push(queue.pop_front().expect("queued position"));
+        if !queue.is_empty() {
+            turns.push_back(name);
+        }
+    }
+    order
+}
+
+pub(crate) fn rotate_groups(
+    rows: &mut [Value],
+    config: &Value,
+    correspondence: &BTreeSet<String>,
+    deferred: &BTreeMap<String, usize>,
+) {
+    let groups = array(&config["sandbox_pool"]["groups"]);
+    if groups.len() < 2 {
+        return;
+    }
+    let mut kinds = BTreeMap::new();
+    for group in groups {
+        for kind in array(&group["kinds"]) {
+            kinds.insert(s(kind), s(&group["name"]));
+        }
+    }
+    let mut positions = Vec::new();
+    let mut keys = Vec::new();
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["state"] == "queued")
+    {
+        let id = s(&row["id"]);
+        let kind = crate::sandbox_pool::queued_kind(row, correspondence.contains(id));
+        if let Some(&group) = kinds.get(kind) {
+            positions.push(index);
+            keys.push((group, deferred.get(id).map(|&index| index as u64)));
+        }
+    }
+    let mut queued: Vec<_> = positions.iter().map(|&i| rows[i].take()).collect();
+    for (index, source) in positions.into_iter().zip(group_turns(keys.into_iter())) {
+        rows[index] = queued[source].take();
+    }
+}
+
+#[test]
+fn saved_group_resumes_first_and_empty_groups_drop_out() {
+    let groups = [
+        ("mail", None),
+        ("mail", Some(1)),
+        ("mail", None),
+        ("notes", Some(0)),
+        ("notes", None),
+        ("other", None),
+    ];
+    assert_eq!(group_turns(groups.into_iter()), [3, 0, 5, 4, 1, 2]);
+}
+
 /// Preserve Python's stable priorities, kind interleaving and deferred lanes.
 /// Rows carry their SQLite arrival key (or their inherited repin key).
 pub fn dispatch_order(
+    rows: &[Value],
+    config: &Value,
+    correspondence: &BTreeSet<String>,
+    deferred: &BTreeMap<String, usize>,
+    quota_lanes: &BTreeSet<String>,
+) -> Vec<Value> {
+    let mut ordered = priority_order(rows, config, correspondence, deferred, quota_lanes);
+    rotate_groups(&mut ordered, config, correspondence, deferred);
+    ordered
+}
+
+pub(crate) fn priority_order(
     rows: &[Value],
     config: &Value,
     correspondence: &BTreeSet<String>,
@@ -247,6 +339,8 @@ pub fn admit(
         return Ok(vec![]);
     }
     let limit = config["max_active"].as_u64().unwrap_or(0) as usize;
+    let reserve = crate::sandbox_pool::admission_reserve(&config["sandbox_pool"])?;
+    let short = |remaining: Option<f64>| remaining.is_some_and(|seconds| seconds < reserve as f64);
     let mut correspondence = crate::lanes::linked(replay.rows("tasks"), replay.environment)?;
     let quotas = crate::lanes::summary(replay.rows("tasks"), replay.environment)?;
     let quota_lanes = quotas
@@ -287,6 +381,10 @@ pub fn admit(
         {
             continue;
         }
+        if short(gates.remaining_seconds()) {
+            gates.skipped(&row, "budget-reserve");
+            continue;
+        }
         let active: Vec<_> = replay
             .rows("tasks")
             .iter()
@@ -322,6 +420,10 @@ pub fn admit(
             let mut data = prepared["data"].clone();
             data["reason"] = string(error.to_string());
             replay.update(&prepared, "held", data)?;
+            continue;
+        }
+        if short(gates.remaining_seconds()) {
+            gates.skipped(&prepared, "budget-reserve");
             continue;
         }
         let claimed = replay.write_task(Edit::Claim {

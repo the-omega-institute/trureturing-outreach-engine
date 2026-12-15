@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from managed import maintenance
 from managed.queue import canonical
+from managed.tick import Tick
 from managed.sandbox_pool import SandboxPool, group_config, placements, summary, task_group
 from test_sandbox_groups import GroupFixture
 
@@ -86,6 +87,85 @@ class SharedSandboxTests(GroupFixture, unittest.TestCase):
         self.assertEqual(view['live_agents'], 16)
         self.assertEqual(self.state()[0]['agents_placed'], 17)
 
+    def backlog(self):
+        self.cfg['kinds']['reply'] = True
+        self.cfg['sandbox_pool']['prioritize_correspondence_notes'] = True
+        self.host()
+        for kind in ('reply', 'shortnote'):
+            for index in range(4):
+                self.queue(kind+'-'+str(index), kind)
+        def spend(*args):
+            self.poll_now += 100
+        self.cma.before_admit = spend
+
+    def limited(self, seconds, previous=None):
+        tick = Tick(seconds, clock=lambda: self.poll_now)
+        tick.bind(self.ledger)
+        if previous:
+            tick.previous = previous
+        self.tick()
+        return tick.pending
+
+    def created(self):
+        return [body['name'] for body in self.cma.creates.values()]
+
+    def test_two_turns_at_reserve_boundary(self):
+        self.backlog()
+        self.limited(250)
+        self.assertEqual(self.created(), ['outreach-reply-0', 'outreach-shortnote-0'])
+        self.assertEqual(len(self.cma.commands), 2)
+
+    def test_single_turn_resumes_next_group(self):
+        self.backlog()
+        pending = self.limited(150)
+        self.assertEqual(self.created(), ['outreach-reply-0'])
+        self.limited(150, pending)
+        self.assertEqual(self.created(), ['outreach-reply-0', 'outreach-shortnote-0'])
+
+    def test_full_mail_group_yields_all_turns(self):
+        self.backlog()
+        self.cfg['sandbox_pool']['groups'][0]['agents_per_sandbox'] = 1
+        self.running('busy', 'research', self.state()[0], response_id='resp_busy')
+        self.limited(250)
+        self.assertEqual(self.created(), ['outreach-shortnote-0', 'outreach-shortnote-1'])
+
+    def test_reserve_records_refusal_before_claim(self):
+        self.host()
+        self.queue('waiting')
+        with patch('managed.recording.admission') as record:
+            pending = self.limited(149)
+        record.assert_called_once_with('waiting', 'budget-reserve', False)
+        self.assertIn('waiting', pending['advance'])
+        self.assertFalse(self.cma.creates)
+        self.assertEqual(self.ledger.tasks.get('waiting')['state'], 'queued')
+
+    def test_reserve_rechecked_after_slow_gate(self):
+        self.host()
+        self.queue('waiting')
+        self.cfg['sandbox_pool']['admission_reserve_seconds'] = 20
+        def slow(*args):
+            self.poll_now += 1
+        with patch('managed.control.queued_gates', slow):
+            self.limited(20)
+        self.assertFalse(self.cma.creates)
+        self.assertEqual(self.ledger.tasks.get('waiting')['state'], 'queued')
+
+    def test_pending_command_keeps_original_key_with_one_second_left(self):
+        [entry] = self.host()
+        row = self.queue('pending')
+        self.ledger.tasks.update(row['id'], row['revision'], 'admitting', {
+            'pool_sandbox_id': entry['sandbox_id'], 'pool_group': 'mail',
+            'agent_id': 'agt_pending', 'command_key': 'original', 'prompt': 'synthetic'})
+        self.queue('waiting')
+        self.limited(1)
+        self.assertEqual(self.cma.admissions, [('agt_pending', 'synthetic', 'original')])
+        self.assertFalse(self.cma.creates)
+
+    def test_reserve_requires_positive_integer(self):
+        for bad in (0, -1, True, 1.5, '1', None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'admission_reserve_seconds'):
+                group_config(dict(self.cfg['sandbox_pool'], admission_reserve_seconds=bad), self.cfg['kinds'])
+
     def test_total_ten_obeys_flow_order_and_group_caps(self):
         self.cfg['sandbox_pool']['agents_per_sandbox'] = 10
         self.host()
@@ -94,7 +174,7 @@ class SharedSandboxTests(GroupFixture, unittest.TestCase):
         self.tick()
         running = [r for r in self.ledger.tasks.all() if r['state']=='running']
         self.assertEqual([r['id'] for r in running],
-                         ['mail-'+str(i) for i in range(8)]+['note-'+str(i) for i in range(2)])
+                         ['mail-'+str(i) for i in range(5)]+['note-'+str(i) for i in range(5)])
 
     def test_hosted_creation_serializes_with_host_pending_and_keeps_task_group(self):
         self.cma.create_status = 'queued'

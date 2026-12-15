@@ -432,9 +432,9 @@ class CollectionTests(unittest.TestCase):
                 self.assertLess(visits.index('contact'),visits.index('revision'))
                 self.assertLess(visits.index('mathesis'),visits.index('new-note'))
                 if case['id'].endswith(('priority-lanes','followup')):
-                    self.assertEqual(visits[:3],['reply','triage','correspondence'])
+                    self.assertEqual(visits[:6:2],['reply','triage','correspondence'])
                 if case['id'].endswith('followup'):
-                    self.assertEqual(visits[4:6],['followup-note','followup-mathesis'])
+                    self.assertEqual(visits[3:6:2],['followup-note','followup-mathesis'])
 
     def test_saved_bookkeeping_cannot_starve_free_group(self):
         for case in deferral_cases():
@@ -491,7 +491,7 @@ class CollectionTests(unittest.TestCase):
                 retired=[e for e in case['script'] if e['adapter']=='cma' and e['method']=='retire']
                 if name in {'budget','slow-error'}:
                     self.assertEqual(len(retired),2)
-                    self.assertEqual(case['tick_state'],{'pending':{},'exhausted':False,'resume':None})
+                    self.assertEqual(case['tick_state'],{'pending':{'advance':['queued']},'exhausted':False,'resume':None})
                     rows=case['expected_final_rows']['tasks']['rows']
                     for rr in rows:
                         if rr['id'].startswith('retire-'):self.assertNotIn('cleanup',rr['data'])
@@ -499,10 +499,10 @@ class CollectionTests(unittest.TestCase):
                     self.assertFalse(any(r['key'].startswith('recheck:retire:retire-') for r in states))
                 if name in {'legacy','no-queue'}:
                     self.assertEqual(len(retired),4)
-                    self.assertFalse(case['tick_state']['pending'])
+                    self.assertEqual(case['tick_state']['pending'], {'advance':['queued']} if name=='legacy' else {})
                 if name=='quarter':
                     self.assertEqual(len(retired),1)
-                    self.assertFalse(case['tick_state']['pending'])
+                    self.assertEqual(case['tick_state']['pending'], {'advance':['queued']})
                 if name=='credit-block':
                     self.assertEqual(len(retired),6)
                     self.assertFalse(case['tick_state']['pending'])
@@ -510,7 +510,7 @@ class CollectionTests(unittest.TestCase):
                     self.assertEqual(len(retired),2)
                     self.assertFalse(case['tick_state']['pending'])
                 if name=='two-ticks-1':
-                    self.assertFalse(case['tick_state']['pending'])
+                    self.assertEqual(case['tick_state']['pending'], {'advance':['queued']})
                     for rr in case['expected_final_rows']['tasks']['rows']:
                         if rr['id'] in {'retire-1','retire-2'}:self.assertNotIn('cleanup',rr['data'])
                 if name=='two-ticks-2':

@@ -61,10 +61,10 @@ def execute(case, ledger, root):
             def health(pool, *args, **kwargs):pool.available.update(case['pool_available'])
             stack.enter_context(patch.object(SandboxPool, 'health', health))
             stack.enter_context(patch.object(SandboxPool, 'idle', lambda *a, **kw: None))
-        if 'previous_units' in case:
+        if 'previous_units' in case or 'tick_seconds' in case:
             from managed.tick import Tick
-            tick=Tick(540,clock=lambda:0.0);tick.bind(ledger);tick.current='advance'
-            tick.previous=case['previous_units']
+            tick=Tick(case.get('tick_seconds',540),clock=lambda:0.0);tick.bind(ledger);tick.current='advance'
+            tick.previous=case.get('previous_units',{})
         control.advance(ledger, SimpleNamespace(), case['config'], root,
                         revision=case['revision'])
     return requests

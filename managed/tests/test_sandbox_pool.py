@@ -1479,6 +1479,7 @@ class PoolLifecycleTests(PoolFixture,unittest.TestCase):
 
     def test_revive_poll_respects_remaining_tick_budget(self):
         self.retained_revive('paused')
+        self.cfg['sandbox_pool']['admission_reserve_seconds']=1
         Tick(12,clock=lambda:self.poll_now).bind(self.ledger)
         self.tick()
         self.assertEqual(self.poll_sleeps,[5,5]);self.assertLess(self.poll_now,12)

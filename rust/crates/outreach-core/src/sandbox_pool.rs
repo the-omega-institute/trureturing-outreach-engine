@@ -15,6 +15,23 @@ pub const RETIRE_STALLED_SECONDS: f64 = 43200.;
 pub const CAPACITY_BLOCK_SECONDS: f64 = 7200.;
 pub const POOL_WAIT_SECONDS: f64 = 1800.;
 pub const AGENT_CLEANUP_PER_TICK: i64 = 8;
+
+pub fn admission_reserve(config: &Value) -> outreach_canon::Result<u64> {
+    let seconds = default(config, "admission_reserve_seconds", 150.into());
+    seconds.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+        outreach_canon::Error::new(
+            "sandbox_pool.admission_reserve_seconds must be a positive integer",
+        )
+    })
+}
+
+pub(crate) fn queued_kind(row: &Value, linked: bool) -> &str {
+    if linked || (row["kind"] == "research" && row["request"]["inputs"]["kind_tag"] == "triage") {
+        "reply"
+    } else {
+        s(&row["kind"])
+    }
+}
 pub struct PoolFailure {
     pub workspace: Value,
     pub corrupt: Value,
@@ -324,6 +341,7 @@ impl SandboxPool {
                 format!("sandbox_pool.{k} must be a positive integer"),
             )?;
         }
+        admission_reserve(config)?;
         let wait = default(config, "revive_wait_seconds", 60.into());
         require(
             wait.as_u64().is_some(),
@@ -467,23 +485,14 @@ impl SandboxPool {
             return Value::Null;
         }
         let triage = row["kind"] == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
-        if triage {
-            if row["state"] != "queued" && truth(&row["data"]["pool_group"]) {
-                row["data"]["pool_group"].clone()
-            } else {
-                self.runtime["kind_groups"]["reply"].clone()
-            }
-        } else if row["state"] == "queued" {
-            let kind = if array(&self.runtime["correspondence"]).contains(&row["id"])
-                || self.runtime["correspondence"].get(s(&row["id"])).is_some()
-            {
-                "reply"
-            } else {
-                s(&row["kind"])
-            };
-            self.runtime["kind_groups"][kind].clone()
+        if row["state"] == "queued" {
+            let linked = array(&self.runtime["correspondence"]).contains(&row["id"])
+                || self.runtime["correspondence"].get(s(&row["id"])).is_some();
+            self.runtime["kind_groups"][queued_kind(row, linked)].clone()
         } else if truth(&row["data"]["pool_group"]) {
             row["data"]["pool_group"].clone()
+        } else if triage {
+            self.runtime["kind_groups"]["reply"].clone()
         } else {
             self.runtime["kind_groups"][s(&row["kind"])].clone()
         }

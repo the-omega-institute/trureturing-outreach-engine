@@ -58,8 +58,16 @@ def revive_poll_sleep(seconds):
     return recording._capture('runtime','sleep',time.sleep,(seconds,),{})
 
 
+def admission_reserve(config):
+    value = config.get('admission_reserve_seconds', 150)
+    require(type(value) is int and value > 0,
+            'sandbox_pool.admission_reserve_seconds must be a positive integer')
+    return value
+
+
 def group_config(config, kinds):
     """Return owning limits (zero for hosted groups) and task-kind membership."""
+    admission_reserve(config)
     priority = config.get('prioritize_correspondence_notes', False)
     require(type(priority) is bool, 'prioritize_correspondence_notes must be a boolean')
     if 'groups' not in config:
@@ -114,6 +122,32 @@ def task_group(row, kind_groups, correspondence):
     if row['state'] == 'queued':
         return kind_groups.get('reply' if row['id'] in correspondence else row['kind'])
     return row['data'].get('pool_group') or kind_groups.get(row['kind'])
+
+
+def rotate_groups(rows, config, correspondence, deferred):
+    """Project queued positions into the Rust scheduler, leaving other tiers fixed."""
+    groups = (config.get('sandbox_pool') or {}).get('groups', [])
+    if len(groups) < 2:
+        return rows
+    kinds = {kind: g['name'] for g in groups for kind in g['kinds']}
+    positions, keys = [], []
+    for index, row in enumerate(rows):
+        if row['state'] != 'queued':
+            continue
+        group = task_group(row, kinds, correspondence)
+        if group is not None:
+            positions.append(index)
+            keys.append([group, deferred.get(row['id'])])
+    if len({key[0] for key in keys}) < 2:
+        return rows
+    from .note_chain import call_native
+    order = call_native({'schema': 'outreach.admission-order.v1', 'groups': keys},
+                        program='outreach-creation-recovery', label='Admission order')
+    require(sorted(order) == list(range(len(keys))), 'Invalid native admission order')
+    result = list(rows)
+    for index, source in zip(positions, order):
+        result[index] = rows[positions[source]]
+    return result
 
 
 def runtime_corrupt(agent):

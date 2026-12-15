@@ -26,6 +26,14 @@ class PoolAdoptTests(PoolFixture, unittest.TestCase):
         with patch('managed.location.settings', return_value=GROUPS):
             control.adopt_pool_sandbox(self.ledger, value, secret)
 
+    def test_adoption_into_hosted_group_is_refused_without_writes(self):
+        config = {'groups': [{'name':'mail','kinds':['reply'],'max_sandboxes':1},
+                             {'name':'notes','kinds':['shortnote'],'host':'mail'}]}
+        with patch('managed.location.settings',return_value=config):
+            with self.assertRaisesRegex(ValueError,'Cannot adopt a Sandbox into hosted group notes'):
+                control.adopt_pool_sandbox(self.ledger,self.envelope(group='notes'),SECRET)
+        self.assertEqual(self.state(), [])
+
     def test_signed_adoption_adds_an_idle_entry_to_the_named_group_once(self):
         value = self.envelope()
         self.adopt(value)

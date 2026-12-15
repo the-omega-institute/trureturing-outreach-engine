@@ -155,7 +155,7 @@ pub fn validate(config: &Value) -> Result<()> {
     if truth(pool) && !pool.is_object() {
         return Err(Error::new("sandbox_pool must be an object"));
     }
-    if pool.get("prioritize_correspondence_notes").is_some() {
+    if pool.get("groups").is_some() || pool.get("prioritize_correspondence_notes").is_some() {
         validate_groups(config)?;
     }
     if let Some(v) = config.get("kind_quota") {
@@ -189,75 +189,11 @@ pub fn validate_advance(config: &Value) -> Result<Option<f64>> {
     Ok(Some(fraction))
 }
 fn validate_groups(config: &Value) -> Result<()> {
-    let pool = &config["sandbox_pool"];
-    let priority = pool
-        .get("prioritize_correspondence_notes")
-        .unwrap_or(&Value::Bool(false));
-    if !priority.is_boolean() {
-        return Err(Error::new(
-            "prioritize_correspondence_notes must be a boolean",
-        ));
-    }
-    let Some(groups) = pool.get("groups") else {
-        return if truth(priority) {
-            Err(Error::new("Correspondence priority requires a reply group"))
-        } else {
-            Ok(())
-        };
-    };
-    let groups = groups
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| Error::new("Sandbox groups must be a nonempty list"))?;
-    let mut names = BTreeSet::new();
-    let mut members = BTreeSet::new();
-    let mut sum = 0_i64;
-    for group in groups {
-        let name = group["name"]
-            .as_str()
-            .filter(|s| !s.trim_matches(text::whitespace).is_empty())
-            .ok_or_else(|| Error::new("Invalid Sandbox group name"))?;
-        if !names.insert(name) {
-            return Err(Error::new("Duplicate Sandbox group name"));
-        }
-        let limit = group["max_sandboxes"]
-            .as_i64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::new("Invalid Sandbox group capacity"))?;
-        sum = sum
-            .checked_add(limit)
-            .ok_or_else(|| Error::new("Sandbox capacity overflow"))?;
-        for kind in group["kinds"]
-            .as_array()
-            .filter(|a| !a.is_empty())
-            .ok_or_else(|| Error::new("Sandbox group kinds must be a nonempty list"))?
-        {
-            let kind = kind
-                .as_str()
-                .ok_or_else(|| Error::new("Invalid group kind"))?;
-            kind.parse::<TaskKind>()?;
-            if !members.insert(kind) {
-                return Err(Error::new("Task kind belongs to multiple Sandbox groups"));
-            }
-        }
-    }
-    let kinds = config["kinds"]
-        .as_object()
-        .ok_or_else(|| Error::new("Missing kinds object"))?;
-    if kinds
-        .iter()
-        .any(|(k, v)| truth(v) && !members.contains(k.as_str()))
-    {
-        return Err(Error::new("Enabled task kinds missing from Sandbox groups"));
-    }
-    if pool["max_sandboxes"].as_i64().is_none_or(|n| sum > n) {
-        return Err(Error::new("Sandbox group limits exceed max_sandboxes"));
-    }
-    if truth(priority) && !members.contains("reply") {
-        return Err(Error::new("Correspondence priority requires a reply group"));
-    }
-    Ok(())
+    crate::sandbox_pool::group_config(&config["sandbox_pool"], &config["kinds"])
+        .map(|_| ())
+        .map_err(|error| Error::new(s(&error.summary["reason"])))
 }
+
 pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     let config = &env.config;
     let mut result = Value::Object(Default::default());
@@ -271,11 +207,26 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     let mut order = Vec::new();
     for group in array(&pool["groups"]) {
         let name = s(&group["name"]);
-        let limit = group["max_sandboxes"]
+        let host = group.get("host").map(s).unwrap_or(name);
+        let owner = array(&pool["groups"])
+            .iter()
+            .find(|g| s(&g["name"]) == host)
+            .ok_or_else(|| Error::new("Unknown Sandbox group host"))?;
+        let limit = owner["max_sandboxes"]
             .as_i64()
-            .filter(|n| *n > 0)
             .ok_or_else(|| Error::new("Invalid sandbox group capacity"))?;
-        if name.trim().is_empty() || limits.insert(name, limit).is_some() {
+        let fixed = pool["agents_per_sandbox"]
+            .as_i64()
+            .ok_or_else(|| Error::new("Missing agents_per_sandbox integer"))?;
+        let cap = group
+            .get("agents_per_sandbox")
+            .and_then(Value::as_i64)
+            .unwrap_or(fixed)
+            .min(fixed);
+        let capacity = limit
+            .checked_mul(cap)
+            .ok_or_else(|| Error::new("Sandbox capacity overflow"))?;
+        if name.trim().is_empty() || limits.insert(name, capacity).is_some() {
             return Err(Error::new("Invalid sandbox group name"));
         }
         for kind in array(&group["kinds"]) {
@@ -374,13 +325,7 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         let names = &lanes[&group];
         let capacity = match group {
             None => config["max_active"].as_i64().unwrap_or(0),
-            Some(g) => limits[g]
-                .checked_mul(
-                    pool["agents_per_sandbox"]
-                        .as_i64()
-                        .ok_or_else(|| Error::new("Missing agents_per_sandbox integer"))?,
-                )
-                .ok_or_else(|| Error::new("Sandbox capacity overflow"))?,
+            Some(g) => limits[g],
         };
         for (index, name) in names.iter().enumerate() {
             let quota = capacity / names.len() as i64

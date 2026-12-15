@@ -29,6 +29,7 @@ def live_sql():
     tasks.db = Capture()
     result = {}
     for method, args, name in [(tasks.lane_rows, (), 'lane_rows'),
+                               (tasks.pool_rows, (), 'pool_rows'),
                                (tasks.owner_questions, (), 'old_owner_questions'),
                                (tasks.counts, (), 'counts_state'),
                                (tasks.counts, ('kind',), 'counts_kind')]:
@@ -49,7 +50,7 @@ def main():
     for name, sql in live_sql().items():
         frozen = (folder / (name + '.sql')).read_text()
         assert ' '.join(sql.split()) == ' '.join(frozen.split()), name + ': live Python SQL changed'
-    print('Live Python SQL: lane_rows, pipeline_counts, pipeline_sources, old_owner_questions, counts (state/kind): passed')
+    print('Live Python SQL: lane_rows, pool_rows, pipeline_counts, pipeline_sources, old_owner_questions, counts (state/kind): passed')
 
 
 if __name__ == '__main__':

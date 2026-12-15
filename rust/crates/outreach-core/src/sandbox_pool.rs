@@ -152,6 +152,9 @@ fn live_data(row: &Value, entry: &Value) -> Vec<Value> {
     data
 }
 pub fn memory_live_agents(rows: &[Value], entry: &Value) -> u64 {
+    count_live_agents(rows, entry)
+}
+fn count_live_agents<'a>(rows: impl IntoIterator<Item = &'a Value>, entry: &Value) -> u64 {
     let mut identities = BTreeSet::new();
     for row in rows {
         for (index, data) in live_data(row, entry).iter().enumerate() {
@@ -164,6 +167,56 @@ pub fn memory_live_agents(rows: &[Value], entry: &Value) -> u64 {
         }
     }
     identities.len() as u64
+}
+pub fn summary(entries: &[Value], rows: &[Value], config: &Value) -> Value {
+    let mut kinds = object([]);
+    let mut names = Vec::new();
+    for group in array(&config["sandbox_pool"]["groups"]) {
+        names.push(group["name"].clone());
+        for kind in array(&group["kinds"]) {
+            kinds[s(kind)] = group["name"].clone();
+        }
+    }
+    let pool = SandboxPool::restored(object([
+        ("group_limits", object([("summary", 1.into())])),
+        ("kind_groups", kinds),
+    ]));
+    for name in rows
+        .iter()
+        .map(|row| pool.group(row))
+        .chain(entries.iter().map(|entry| entry["group"].clone()))
+    {
+        if truth(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Value::Array(
+        entries
+            .iter()
+            .map(|entry| {
+                let mut result = object([
+                    ("sandbox_id", entry["sandbox_id"].clone()),
+                    ("state", default(entry, "state", string("unknown"))),
+                ]);
+                if let Some(group) = entry.get("group") {
+                    result["group"] = group.clone();
+                }
+                result["live_agents"] = memory_live_agents(rows, entry).into();
+                if !names.is_empty() {
+                    result["live_agents_by_group"] = object([]);
+                }
+                for group in &names {
+                    result["live_agents_by_group"][s(group)] = count_live_agents(
+                        rows.iter().filter(|row| pool.group(row) == *group),
+                        entry,
+                    )
+                    .into();
+                }
+                result["idle_since"] = entry["idle_since"].clone();
+                result
+            })
+            .collect(),
+    )
 }
 pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
     for e in entries.as_array_mut().into_iter().flatten() {
@@ -294,6 +347,20 @@ impl SandboxPool {
                 ),
             ]),
         };
+        for (field, key) in [
+            ("group_hosts", "host"),
+            ("group_caps", "agents_per_sandbox"),
+        ] {
+            let mut values = object([]);
+            for group in array(&config["groups"]) {
+                if let Some(value) = group.get(key) {
+                    values[s(&group["name"])] = value.clone();
+                }
+            }
+            if truth(&values) {
+                pool.runtime[field] = values;
+            }
+        }
         if let Some(bound) = config.get("revive_stall_seconds") {
             pool.runtime["lifecycle_config"] = object([("revive_stall_seconds", bound.clone())]);
         }
@@ -408,12 +475,36 @@ impl SandboxPool {
             self.runtime["kind_groups"][s(&row["kind"])].clone()
         }
     }
+    fn host_group(&self, group: &Value) -> Value {
+        default(&self.runtime["group_hosts"], s(group), group.clone())
+    }
+    fn sandbox_group(&self, row: &Value) -> Value {
+        self.host_group(&self.group(row))
+    }
+    fn group_room(&self, group: &Value, entry: &Value, rows: &[Value]) -> bool {
+        let Some(cap) = self.runtime["group_caps"].get(s(group)) else {
+            return true;
+        };
+        (count_live_agents(rows.iter().filter(|row| self.group(row) == *group), entry) as i64)
+            < cap.as_i64().unwrap_or(i64::MAX)
+    }
+    fn load(&self, entry: &Value, rows: &[Value]) -> i64 {
+        if self.runtime.get("memory_config").is_some()
+            || truth(&self.runtime["group_hosts"])
+            || truth(&self.runtime["group_caps"])
+        {
+            memory_live_agents(rows, entry) as i64
+        } else {
+            rows.iter().filter(|row| live_reference(row, entry)).count() as i64
+        }
+    }
     fn migrate(&mut self, r: &mut Replay<'_>) -> StageResult<()> {
         let limits = self.runtime["group_limits"].clone();
         let names: Vec<_> = limits
             .as_object()
             .into_iter()
             .flatten()
+            .filter(|(_, v)| count(v) > 0)
             .map(|(k, _)| k.clone())
             .collect();
         let mut untagged: Vec<_> = self
@@ -455,7 +546,7 @@ impl SandboxPool {
                     .rows("tasks")
                     .iter()
                     .find(|row| row["id"] == e["created_by_task"])
-                    .map(|row| self.group(row))
+                    .map(|row| self.sandbox_group(row))
                     .filter(truth)
                     .unwrap_or_else(|| string(&names[0]));
                 e["group"] = group;
@@ -508,7 +599,7 @@ impl SandboxPool {
         let elapsed = r.now - num(at);
         (!at.is_null() && (0. ..CAPACITY_BLOCK_SECONDS).contains(&elapsed))
             || rows.iter().any(|row| {
-                self.group(row) == *group
+                self.sandbox_group(row) == *group
                     && (self.creation_stalled(row, r.now)
                         || (self.creation_waiting(row, r.now)
                             && count(&row["data"]["capacity_retries"]) > 0))
@@ -525,7 +616,7 @@ impl SandboxPool {
             let result = sandbox_lifecycle::clear(
                 &r.state("sandbox_pool_replacements"),
                 &r.state("sandbox_pool_operator_checks"),
-                &self.group(row),
+                &self.sandbox_group(row),
             );
             r.set_state("sandbox_pool_replacements", result["replacements"].clone())?;
             r.set_state("sandbox_pool_operator_checks", result["checks"].clone())?;
@@ -540,7 +631,7 @@ impl SandboxPool {
                 object([("capacity_blocked_at", r.clock_value.clone())])
             };
         } else {
-            let group = self.group(row);
+            let group = self.sandbox_group(row);
             if group.is_null() {
                 return Ok(());
             }
@@ -572,7 +663,7 @@ impl SandboxPool {
             ("task", row.clone()),
             ("status", status.clone()),
             ("reason", reason.clone()),
-            ("group", self.group(row)),
+            ("group", self.sandbox_group(row)),
             ("now", r.clock_value.clone()),
             ("replacements", r.state("sandbox_pool_replacements")),
             ("checks", r.state("sandbox_pool_operator_checks")),
@@ -630,15 +721,16 @@ impl SandboxPool {
         });
         if self.grouped() && !truth(&e["group"]) {
             e["group"] = if truth(&group) {
-                group
+                self.host_group(&group)
             } else {
                 string(
                     self.runtime["group_limits"]
                         .as_object()
                         .expect("group map")
-                        .keys()
-                        .next()
-                        .expect("group"),
+                        .iter()
+                        .find(|(_, limit)| count(limit) > 0)
+                        .map(|(name, _)| name)
+                        .expect("owning group"),
                 )
             };
         }
@@ -694,7 +786,7 @@ impl SandboxPool {
         true
     }
     fn busy(&self, r: &Replay<'_>, rows: &[Value], group: &Value) -> StageResult<bool> {
-        for row in rows.iter().filter(|row| self.group(row) == *group) {
+        for row in rows.iter().filter(|row| self.sandbox_group(row) == *group) {
             if row["state"] == "queued" || active(&row["state"]) {
                 return Ok(true);
             }
@@ -754,7 +846,7 @@ impl SandboxPool {
         } else {
             Value::Null
         };
-        if !group.is_null() && self.runtime["group_limits"].get(s(&group)).is_none() {
+        if !group.is_null() && !truth(&self.runtime["group_limits"][s(&group)]) {
             self.failed_entry(
                 r,
                 ports,
@@ -1374,10 +1466,10 @@ impl SandboxPool {
     pub fn has_free_slot(&self, row: &Value, rows: &[Value]) -> bool {
         let group = self.group(row);
         self.entries().iter().any(|entry| {
-            (!self.grouped() || entry["group"] == group)
+            (!self.grouped() || entry["group"] == self.host_group(&group))
                 && array(&self.runtime["available"]).contains(&entry["sandbox_id"])
-                && (rows.iter().filter(|r| live_reference(r, entry)).count() as i64)
-                    < self.admission_limit(entry, rows)
+                && self.load(entry, rows) < self.admission_limit(entry, rows)
+                && self.group_room(&group, entry, rows)
         })
     }
     pub fn slot(
@@ -1395,25 +1487,21 @@ impl SandboxPool {
         if self.grouped() && self.runtime["group_limits"].get(s(&group)).is_none() {
             return Ok(Value::Array(vec![false.into(), Value::Null]));
         }
+        let host = self.host_group(&group);
         let entries: Vec<_> = self
             .entries()
             .iter()
-            .filter(|e| !self.grouped() || e["group"] == group)
+            .filter(|e| !self.grouped() || e["group"] == host)
             .cloned()
             .collect();
-        let load = |e: &Value| {
-            if self.runtime.get("memory_config").is_some() {
-                memory_live_agents(rows, e) as i64
-            } else {
-                rows.iter().filter(|row| live_reference(row, e)).count() as i64
-            }
-        };
+        let load = |e: &Value| self.load(e, rows);
         let mut candidates: Vec<_> = entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
                 array(&self.runtime["available"]).contains(&e["sandbox_id"])
                     && load(e) < self.admission_limit(e, rows)
+                    && self.group_room(&group, e, rows)
             })
             .collect();
         candidates.sort_by_key(|(i, e)| (load(e), *i));
@@ -1424,7 +1512,7 @@ impl SandboxPool {
             .iter()
             .filter(|row| self.creation_waiting(row, r.now))
             .collect();
-        let waiting = pending.iter().any(|row| self.group(row) == group);
+        let waiting = pending.iter().any(|row| self.sandbox_group(row) == host);
         let unknown = entries.iter().any(|e| {
             self.runtime["observed"].get(s(&e["sandbox_id"])).is_none()
                 || (!HEALTHY.contains(&s(&e["state"]))
@@ -1463,17 +1551,18 @@ impl SandboxPool {
             && (entries.len() as i64)
                 < count(&default(
                     &self.runtime["group_limits"],
-                    s(&group),
+                    s(&host),
                     self.runtime["max_sandboxes"].clone(),
                 ))
             && !unknown
             && ((self.entries().len() + legacy.len() + creating) as i64)
                 < count(&self.runtime["max_sandboxes"])
-            && sandbox_lifecycle::create_due(&r.state("sandbox_pool_replacements"), &group, r.now);
+            && sandbox_lifecycle::create_due(&r.state("sandbox_pool_replacements"), &host, r.now);
         for e in entries {
             let id = s(&e["sandbox_id"]);
             if self.runtime["observed"].get(id).is_some()
                 && load(&e) < self.admission_limit(&e, rows)
+                && self.group_room(&group, &e, rows)
                 && ["paused", "pausing", "reviving"].contains(&s(&e["state"]))
             {
                 if let Some(cma) = cma
@@ -1515,7 +1604,7 @@ impl SandboxPool {
             ("agents_placed", 1.into()),
         ]);
         if self.grouped() {
-            let group = self.group(row);
+            let group = self.sandbox_group(row);
             entry["group"] = if truth(&group) {
                 group
             } else {
@@ -1523,9 +1612,10 @@ impl SandboxPool {
                     self.runtime["group_limits"]
                         .as_object()
                         .expect("groups")
-                        .keys()
-                        .next()
-                        .expect("group"),
+                        .iter()
+                        .find(|(_, limit)| count(limit) > 0)
+                        .map(|(name, _)| name)
+                        .expect("owning group"),
                 )
             };
         }
@@ -1580,15 +1670,34 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
             g["name"].is_string() && !name.trim().is_empty() && limits.get(name).is_none(),
             "Sandbox group names must be nonempty and unique",
         )?;
-        require(
-            count(&g["max_sandboxes"]) > 0,
-            "Sandbox group max_sandboxes must be positive",
-        )?;
+        let limit = if g.get("host").is_some() {
+            require(
+                g.get("max_sandboxes").is_none(),
+                format!("Hosted Sandbox group must not set max_sandboxes: {name}"),
+            )?;
+            require(
+                g["host"].is_string() && !s(&g["host"]).trim().is_empty(),
+                format!("Sandbox group host must be a nonempty name: {name}"),
+            )?;
+            0.into()
+        } else {
+            require(
+                count(&g["max_sandboxes"]) > 0,
+                "Sandbox group max_sandboxes must be positive",
+            )?;
+            g["max_sandboxes"].clone()
+        };
+        if let Some(cap) = g.get("agents_per_sandbox") {
+            require(
+                crate::validation::integer(cap) && !cap.to_string().starts_with('-') && *cap != 0,
+                format!("Sandbox group agents_per_sandbox must be a positive integer: {name}"),
+            )?;
+        }
         require(
             g["kinds"].is_array() && !array(&g["kinds"]).is_empty(),
             "Sandbox group kinds must be a nonempty list",
         )?;
-        limits[name] = g["max_sandboxes"].clone();
+        limits[name] = limit;
         for kind in array(&g["kinds"]) {
             let kind = s(kind);
             require(
@@ -1610,6 +1719,22 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
             )?;
             kg[kind] = string(name);
         }
+    }
+    for group in array(groups).iter().filter(|g| g.get("host").is_some()) {
+        let host = s(&group["host"]);
+        require(
+            host != s(&group["name"]),
+            format!("Sandbox group must not host itself: {host}"),
+        )?;
+        let target = array(groups).iter().find(|g| s(&g["name"]) == host);
+        require(
+            target.is_some(),
+            format!("Unknown Sandbox group host: {host}"),
+        )?;
+        require(
+            target.is_some_and(|g| g.get("host").is_none()),
+            format!("Sandbox group host must not itself be hosted: {host}"),
+        )?;
     }
     let mut missing: Vec<_> = kinds
         .as_object()
@@ -1646,6 +1771,96 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn json(source: &str) -> Value {
+        outreach_canon::CanonValue::parse(source)
+            .unwrap()
+            .into_value()
+    }
+
+    #[test]
+    fn shared_caps_preserve_task_groups_and_count_review_reservations() {
+        for total in [16, 10] {
+            let mut pool = SandboxPool::restored(json(
+                r#"{
+                "group_limits":{"mail":1,"notes":0},
+                "group_hosts":{"notes":"mail"},"group_caps":{"mail":8,"notes":8},
+                "kind_groups":{"reply":"mail","shortnote":"notes"},
+                "entries":[{"sandbox_id":"sbx_shared","group":"mail"}],
+                "available":["sbx_shared"]}"#,
+            ));
+            pool.runtime["agents_per_sandbox"] = total.into();
+            let mut admitted = Vec::new();
+            for kind in ["reply", "shortnote"] {
+                for i in 0..20 {
+                    let mut row = object([
+                        ("id", string(format!("{kind}-{i}"))),
+                        ("kind", string(kind)),
+                        ("state", string("queued")),
+                        ("data", object([])),
+                    ]);
+                    if pool.has_free_slot(&row, &admitted) {
+                        row["data"]["pool_group"] = pool.group(&row);
+                        row["state"] = string("provisioning");
+                        row["data"]["pool_sandbox_id"] = string("sbx_shared");
+                        admitted.push(row);
+                    }
+                }
+            }
+            assert_eq!(admitted.len(), total as usize);
+            assert_eq!(
+                admitted
+                    .iter()
+                    .filter(|r| r["data"]["pool_group"] == "mail")
+                    .count(),
+                8
+            );
+            admitted[0]["state"] = string("failed");
+            let mail = object([("kind", string("reply")), ("state", string("queued"))]);
+            assert!(pool.has_free_slot(&mail, &admitted));
+            admitted[8]["data"]["hosted_review"] = json(
+                r#"{
+                "create_key":"synthetic-review","phase":"creating","sandbox_id":"sbx_shared"}"#,
+            );
+            assert!(!pool.has_free_slot(&mail, &admitted));
+            if total == 16 {
+                let note = object([("kind", string("shortnote")), ("state", string("queued"))]);
+                assert!(!pool.group_room(&pool.group(&note), &pool.entries()[0], &admitted));
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_configuration_rejects_invalid_graphs_and_caps() {
+        let config = json(
+            r#"{"max_sandboxes":1,"groups":[
+            {"name":"mail","kinds":["reply"],"max_sandboxes":1,"agents_per_sandbox":8},
+            {"name":"notes","kinds":["shortnote"],"host":"mail","agents_per_sandbox":8}]}"#,
+        );
+        let kinds = json(r#"{"reply":true,"shortnote":true}"#);
+        assert_eq!(
+            group_config(&config, &kinds).unwrap().0,
+            json(r#"{"mail":1,"notes":0}"#)
+        );
+        for (key, value) in [
+            ("host", "unknown".into()),
+            ("host", "notes".into()),
+            ("host", Value::Null),
+            ("max_sandboxes", 1.into()),
+            ("agents_per_sandbox", true.into()),
+            ("agents_per_sandbox", 0.into()),
+        ] {
+            let mut bad = config.clone();
+            bad["groups"][1][key] = value;
+            assert!(group_config(&bad, &kinds).is_err());
+        }
+        let mut chain = config;
+        chain["groups"].as_array_mut().unwrap().push(json(
+            r#"{
+            "name":"extra","kinds":["daily"],"host":"notes"}"#,
+        ));
+        assert!(group_config(&chain, &kinds).is_err());
+    }
 
     #[test]
     fn uncertain_stop_keeps_slot_until_a_confirmed_stop_observation() {

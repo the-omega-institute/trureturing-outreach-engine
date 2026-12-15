@@ -340,6 +340,31 @@ class HostedReviewTests(unittest.TestCase):
         self.assertEqual(self.tasks.get('research-1')['data']['hosted_review']['phase'], 'reviewing')
 
 
+    def test_hosted_reviewer_uses_host_and_obeys_own_group_cap(self):
+        self.config['sandbox_pool'].update(max_sandboxes=1, agents_per_sandbox=3, groups=[
+            {'name':'mail','kinds':['reply'],'max_sandboxes':1,'agents_per_sandbox':2},
+            {'name':'notes','kinds':['research'],'host':'mail','agents_per_sandbox':1}])
+        row = self.row()
+        self.tasks.update(row['id'],row['revision'],'failed',row['data'])
+        req = request('note-review'); req['kind'] = 'research'
+        row = self.tasks.add(req)
+        self.tasks.update(row['id'],row['revision'],'awaiting-review', {
+            'pool_group':'notes','result':{**self.result,'task_id':row['id']},
+            'agent_id':'agt_note_author','cleanup':{'stopped':True}})
+        busy = self.tasks.add({**request('busy-note'),'kind':'research'})
+        self.tasks.update(busy['id'],busy['revision'],'running',{
+            'pool_group':'notes','pool_sandbox_id':'sbx_mail','create_key':'busy-reservation'})
+        self.cma.status = 'in_progress'
+        self.advance()
+        self.assertFalse(self.cma.creates)
+        busy = self.tasks.get(busy['id'])
+        self.tasks.update(busy['id'],busy['revision'],'failed',{})
+        self.advance()
+        self.assertEqual(len(self.cma.creates),1)
+        run = self.tasks.get('note-review')['data']['hosted_review']
+        self.assertEqual((run['group'],run['sandbox_id']),('notes','sbx_mail'))
+        self.assertEqual(next(iter(self.cma.creates.values()))['workspace_id'],'wks_mail')
+
     def test_last_reviewer_agent_never_retires_the_groups_only_sandbox(self):
         from managed.cma import CMA as Adapter
         self.advance()

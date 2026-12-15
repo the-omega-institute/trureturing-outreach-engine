@@ -283,6 +283,30 @@ pub(crate) fn run(
             ),
             ("group_limits", limits),
             ("kind_groups", kinds),
+            (
+                "group_hosts",
+                Value::Object(
+                    array(&config["groups"])
+                        .iter()
+                        .filter_map(|g| {
+                            g.get("host")
+                                .map(|host| (s(&g["name"]).to_owned(), host.clone()))
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "group_caps",
+                Value::Object(
+                    array(&config["groups"])
+                        .iter()
+                        .filter_map(|g| {
+                            g.get("agents_per_sandbox")
+                                .map(|cap| (s(&g["name"]).to_owned(), cap.clone()))
+                        })
+                        .collect(),
+                ),
+            ),
             ("correspondence", Value::Array(vec![])),
         ]))
     } else {

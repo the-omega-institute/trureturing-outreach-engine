@@ -746,6 +746,17 @@ through the scheduled queue independently.
 
 ## Sandbox pool retirement
 
+Groups may share Sandboxes: set `host` to another, non-hosted group's name and
+omit `max_sandboxes` on the hosted group. It uses the host's creation quota,
+replacement back-off and sleeping Sandboxes. Optional group `agents_per_sandbox`
+caps that group's live execution and independent-review Agents in each Sandbox;
+the existing total admission limit and reserved review slots still apply.
+For example, a host and hosted group can each cap Agents at 8 inside a total
+limit of 16. Status reports `live_agents_by_group` for every pool Sandbox.
+Adoption names an owning group. Removing `host` restores separate placement
+without changing existing Sandbox ownership or running tasks' recorded group
+and Sandbox references. Without either optional field, admission is unchanged.
+
 A healthy pool Sandbox admits its group's work up to `agents_per_sandbox`,
 less the reserved review slot, however many Agents it has hosted.
 The optional `sandbox_pool.memory_admission` block extends that count using

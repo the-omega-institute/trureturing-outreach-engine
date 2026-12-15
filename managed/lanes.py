@@ -27,7 +27,7 @@ def validate(config):
     if type(config.get('followup_lane',False)) is not bool:
         raise ValueError('followup_lane must be a boolean')
     pool = config.get('sandbox_pool') or {}
-    if 'prioritize_correspondence_notes' in pool:
+    if 'groups' in pool or 'prioritize_correspondence_notes' in pool:
         group_config(pool, config['kinds'])
     if 'kind_quota' not in config:return
     if config['kind_quota'] != 'equal':
@@ -54,8 +54,13 @@ def _group_quotas(config):
     if correspondence_priority(config) and any(config['kinds'].get(kind) for kind in NOTE_KINDS):
         group_lanes.setdefault(kind_groups['reply'], set()).add(CORRESPONDENCE)
     shares = {}
+    groups={g['name']:g for g in pool.get('groups',[])}
     for group, names in group_lanes.items():
-        capacity = config['max_active'] if group is None else limits[group] * pool['agents_per_sandbox']
+        settings=groups.get(group,{})
+        host=settings.get('host',group)
+        cap=min(settings.get('agents_per_sandbox',pool.get('agents_per_sandbox',0)),
+                pool.get('agents_per_sandbox',0))
+        capacity = config['max_active'] if group is None else limits[host] * cap
         base, remainder = divmod(capacity, len(names))
         shares[group] = {name: base + (index < remainder) for index, name in enumerate(sorted(names))}
     return shares, kind_groups

@@ -1021,6 +1021,15 @@ impl<'a> Replay<'a> {
                 .any(|g| g["name"] == v["group"]),
             format!("Unknown pool group {}", s(&v["group"])),
         )?;
+        require(
+            !array(&self.environment.config["sandbox_pool"]["groups"])
+                .iter()
+                .any(|g| g["name"] == v["group"] && g.get("host").is_some()),
+            format!(
+                "Cannot adopt a Sandbox into hosted group {}",
+                s(&v["group"])
+            ),
+        )?;
         let event = digest(v)?;
         if self.seen(&event) {
             return Ok(());

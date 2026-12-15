@@ -258,6 +258,35 @@ def generate(folder):
     finally: tasks.close()
     fixtures.append(('groups', root, path, work))
 
+    # Shared ownership and rollback status, including simultaneous review/execution.
+    for hosted in (True, False):
+        root = folder / ('hosted-groups' if hosted else 'separate-groups-again')
+        config = base(root)
+        config['sandbox_pool'] = {'max_sandboxes': 2, 'agents_per_sandbox': 16,
+            'groups': [{'name':'mail','kinds':['reply','research','daily','submission'],
+                        'max_sandboxes':1,'agents_per_sandbox':8},
+                       {'name':'notes','kinds':['shortnote','mathesis','firstcontact'],
+                        **({'host':'mail'} if hosted else {'max_sandboxes':1}),
+                        'agents_per_sandbox':8}]}
+        write(root / 'config.json', config)
+        rows = []
+        for i, kind in enumerate(('reply','shortnote')):
+            req = request('shared-'+str(i), kind=kind)
+            rows.append({'id':req['id'],'kind':kind,'request':req,'state':'running',
+                'data':{'pool_group':'mail' if kind=='reply' else 'notes',
+                        'pool_sandbox_id':'sbx_shared','agent_id':'agt_shared_'+str(i),
+                        'prompt':'Synthetic bulky field excluded from pool status',
+                        'hosted_review':{'create_key':'review-'+str(i),'sandbox_id':'sbx_shared','phase':'creating'}}})
+        path, work = build(root, rows)
+        tasks = Tasks(path)
+        try:
+            tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('sandbox_pool',canonical([
+                {'sandbox_id':'sbx_shared','workspace_id':'wks_shared','group':'mail',
+                 'state':'active','idle_since':NOW}])))
+        finally:tasks.close()
+        fixtures.append(('hosted-groups' if hosted else 'separate-groups-again',root,path,work))
+
+
     root = folder / 'holding-incomplete'; base(root)
     path, work = build(root, [])
     tasks = Tasks(path)

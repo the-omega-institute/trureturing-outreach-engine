@@ -3,6 +3,7 @@ import copy
 from datetime import datetime
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -90,6 +91,12 @@ class PoolCMA(CMA):
 class PoolFixture:
     def setUp(self):
         use_fixture_workflow_revisions(self)
+        self.poll_now=0
+        self.poll_sleeps=[]
+        def sleep(seconds):
+            self.poll_sleeps.append(seconds);self.poll_now+=seconds
+        clock=patch('managed.sandbox_pool.time',SimpleNamespace(monotonic=lambda:self.poll_now,sleep=sleep))
+        clock.start();self.addCleanup(clock.stop)
         self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
         self.remote=Releases();self.ledger=Ledger(self.remote,self.folder);self.cma=PoolCMA()
         self.now=1000;self.ledger.tasks.clock=lambda:self.now
@@ -1413,10 +1420,103 @@ class PoolLifecycleTests(PoolFixture,unittest.TestCase):
         entry=self.seed_pool()[0];self.occupy(entry,0);self.cma.statuses[entry['sandbox_id']]={'status':'paused'}
         self.cma.lifecycle_status['revive']='active'
         for i in range(3):self.queue('wake-'+str(i))
-        self.tick();self.assertFalse(self.cma.creates)
-        self.assertEqual(len(self.lifecycle_calls('revive')),1)
         self.tick();self.assertEqual(len(self.cma.creates),3)
+        self.assertEqual(len(self.lifecycle_calls('revive')),1)
+        post=next(i for i,c in enumerate(self.cma.calls) if c[0].endswith('/revive'))
+        self.assertEqual(self.cma.calls[post+1],('/api/v1/sandboxes/'+entry['sandbox_id'],'GET',None))
+        self.assertEqual(self.state()[0]['state'],'active');self.assertNotIn('intent',self.state()[0])
         self.assertTrue(all(b.get('workspace_id')==entry['workspace_id'] for b in self.cma.creates.values()))
+
+    def retained_revive(self,status):
+        entry=self.seed_pool()[0]
+        entry.update(state='reviving',lifecycle_sequence=2,
+                     intent={'action':'revive','key':'outreach-pool-revive-'+entry['sandbox_id']+'-2'})
+        self.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',
+                                    (canonical([entry]),'sandbox_pool'))
+        self.cma.statuses[entry['sandbox_id']]={'status':status}
+        self.queue('wake')
+        return entry
+
+    def test_retained_revive_paused_clears_intent_and_uses_fresh_key(self):
+        entry=self.retained_revive('paused')
+        pool=SandboxPool(self.ledger,self.cfg['sandbox_pool']);pool.health(self.cma)
+        self.assertNotIn('intent',self.state()[0]);self.assertEqual(self.state()[0]['state'],'paused')
+        pool.slot(self.ledger.tasks.get('wake'),cma=self.cma)
+        self.assertEqual(self.lifecycle_calls('revive')[0][2],
+                         'outreach-pool-revive-'+entry['sandbox_id']+'-3')
+        self.assertEqual(self.state()[0]['lifecycle_sequence'],3)
+
+    def test_retained_revive_reviving_keeps_key(self):
+        entry=self.retained_revive('reviving');self.tick()
+        self.assertEqual(self.state()[0]['intent'],entry['intent'])
+        self.assertFalse(self.lifecycle_calls());self.assertFalse(self.cma.creates)
+
+    def test_revive_poll_delayed_active_admits_in_same_tick(self):
+        self.retained_revive('paused')
+        original=self.cma.request
+        def request(path,method='GET',body=None,key=None):
+            if method=='GET' and self.poll_now>=10:self.cma.statuses[path.split('/')[-1]]={'status':'active'}
+            return original(path,method,body,key)
+        with patch.object(self.cma,'request',request):self.tick()
+        self.assertEqual(self.poll_sleeps,[5,5])
+        self.assertEqual(self.ledger.tasks.get('wake')['state'],'running')
+        self.assertNotIn('intent',self.state()[0]);self.assertEqual(self.state()[0]['state'],'active')
+
+    def test_revive_poll_timeout_keeps_reviving_and_admits_nothing(self):
+        self.retained_revive('paused');self.tick()
+        self.assertEqual(self.poll_sleeps,[5]*11)
+        self.assertEqual(self.state()[0]['state'],'reviving')
+        self.assertEqual(self.state()[0]['intent']['action'],'revive')
+        self.assertEqual(self.ledger.tasks.get('wake')['state'],'queued');self.assertFalse(self.cma.creates)
+
+    def test_revive_poll_disabled_does_not_get_after_post(self):
+        self.retained_revive('paused');self.cfg['sandbox_pool']['revive_wait_seconds']=0
+        self.cma.lifecycle_status['revive']='active';self.tick()
+        post=next(i for i,c in enumerate(self.cma.calls) if c[0].endswith('/revive'))
+        self.assertFalse(any(c[1]=='GET' for c in self.cma.calls[post+1:]))
+        self.assertFalse(self.poll_sleeps);self.assertFalse(self.cma.creates)
+        self.assertEqual(self.state()[0]['state'],'reviving')
+
+    def test_revive_poll_respects_remaining_tick_budget(self):
+        self.retained_revive('paused')
+        Tick(12,clock=lambda:self.poll_now).bind(self.ledger)
+        self.tick()
+        self.assertEqual(self.poll_sleeps,[5,5]);self.assertLess(self.poll_now,12)
+        self.assertFalse(self.cma.creates)
+
+    def test_revive_poll_get_refusal_keeps_intent(self):
+        self.retained_revive('paused')
+        original=self.cma.request
+        def request(path,method='GET',body=None,key=None):
+            if method=='GET' and self.lifecycle_calls('revive'):
+                raise CMARequestError(409,'sandbox_not_paused')
+            return original(path,method,body,key)
+        with patch.object(self.cma,'request',request):self.tick()
+        self.assertEqual(self.state()[0]['state'],'reviving')
+        self.assertEqual(self.state()[0]['intent']['action'],'revive')
+        self.assertFalse(self.cma.creates)
+
+    def test_revive_poll_bounds_get_timeout_by_config(self):
+        from managed.tick import artifact_io_timeout
+        self.retained_revive('paused');self.cfg['sandbox_pool']['revive_wait_seconds']=7
+        original=self.cma.request;timeouts=[]
+        def request(path,method='GET',body=None,key=None):
+            if method=='GET' and self.lifecycle_calls('revive'):
+                timeout=artifact_io_timeout(30);timeouts.append(timeout)
+                self.poll_now+=timeout
+                raise TimeoutError('Synthetic bounded read timeout')
+            return original(path,method,body,key)
+        with patch.object(self.cma,'request',request):self.tick()
+        self.assertEqual(timeouts,[7]);self.assertEqual(self.poll_now,7)
+        self.assertEqual(self.state()[0]['state'],'reviving');self.assertFalse(self.cma.creates)
+
+    def test_revive_wait_configuration(self):
+        config=self.cfg['sandbox_pool']
+        for value in (True,False,-1,1.5,'5',None,[],{}):
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,'revive_wait_seconds'):
+                SandboxPool(self.ledger,{**config,'revive_wait_seconds':value})
+        for value in (0,1,15,60,120):
+            SandboxPool(self.ledger,{**config,'revive_wait_seconds':value})
 
     def test_pausing_capacity_waits_for_pause_before_demand_can_revive(self):
         entry=self.seed_pool()[0];self.occupy(entry,0);self.cma.statuses[entry['sandbox_id']]={'status':'pausing'}

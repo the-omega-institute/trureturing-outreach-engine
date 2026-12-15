@@ -63,9 +63,10 @@ def check_config(config):
             raise ValueError('Bound automation '+field)
     pool=config.get('sandbox_pool')
     if pool:
-        from .sandbox_pool import group_config
+        from .sandbox_pool import group_config, validate_revive_wait
         from .sandbox_memory import validate as validate_memory
         group_config(pool, config['kinds'])
+        validate_revive_wait(pool)
         validate_memory(pool)
         if 'revive_stall_seconds' in pool:
             from .sandbox_lifecycle import native

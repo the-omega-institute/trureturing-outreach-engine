@@ -65,7 +65,7 @@ def workflows(ledger):
 
 POOL_FIELDS = ('correspondence', 'max_sandboxes', 'agents_per_sandbox', 'reserve_review_slots',
                'group_limits', 'kind_groups', 'group_hosts', 'group_caps', 'idle_seconds', 'entries', 'failed', 'available',
-               'observed', 'attempted', 'errors', 'agent_cleanup_remaining', 'lifecycle_config')
+               'observed', 'attempted', 'errors', 'agent_cleanup_remaining', 'lifecycle_config', 'revive_wait_seconds')
 POOL_OPS = ('__init__', 'health', 'idle', 'slot', 'assigned', 'remember', 'failed_entry',
             'record_capacity_failure', 'clear_capacity_failure', 'transition', 'replacement_quota')
 
@@ -209,7 +209,7 @@ def main():
                     if ledger.snapshot:
                         capture.entries[-1]['saved_snapshot'] = {'generation': ledger.generation, 'digest': ledger.snapshot['sha256']}
                     return result
-                frame = {'admissions': [], '_errors': {}}
+                frame = {'admissions': [], '_errors': {}, 'script': capture.entries}
                 token = recording._STAGE.set(frame)
                 caught = None
                 depth += 1

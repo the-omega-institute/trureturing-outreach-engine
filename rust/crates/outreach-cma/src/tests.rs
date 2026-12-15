@@ -37,6 +37,14 @@ struct Clock {
     remaining: Option<Duration>,
 }
 impl TimePort for Clock {
+    fn monotonic(&self) -> f64 {
+        self.sleeps
+            .lock()
+            .unwrap()
+            .iter()
+            .sum::<Duration>()
+            .as_secs_f64()
+    }
     fn remaining(&self) -> Option<Duration> {
         self.remaining
     }
@@ -115,6 +123,38 @@ fn config(workers: usize) -> Config {
 }
 fn client(fake: Fake) -> Cma<Fake, TestCredentials, Clock> {
     Cma::new(config(1), fake, TestCredentials(true), Clock::default()).unwrap()
+}
+
+#[test]
+fn pool_poll_uses_injected_clock_and_caps_direct_and_proxy_reads() {
+    for direct in [true, false] {
+        for (cap, remaining, expected) in [(7., None, 7.), (60., Some(3.), 3.), (0., None, 0.)] {
+            let mut c = Cma::new(
+                config(1),
+                Fake::values(&[r#"{"status":"reviving"}"#]),
+                TestCredentials(direct),
+                Clock {
+                    remaining: remaining.map(Duration::from_secs_f64),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(c.poll_time().unwrap(), (0., remaining));
+            c.poll_sleep(5.).unwrap();
+            assert_eq!(c.poll_time().unwrap().0, 5.);
+            let result = c.sandbox_with_timeout("sbx_test", cap);
+            let calls = c.transport.calls.lock().unwrap();
+            if expected == 0. {
+                assert!(result.is_err());
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(result.unwrap()["status"], "reviving");
+                assert_eq!(calls[0].timeout, Duration::from_secs_f64(expected));
+                assert_eq!(calls[0].method, "GET");
+                assert!(calls[0].key.is_none());
+            }
+        }
+    }
 }
 fn request_body() -> Value {
     object([

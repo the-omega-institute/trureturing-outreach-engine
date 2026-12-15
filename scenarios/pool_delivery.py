@@ -7,6 +7,13 @@ from managed.transports import Readback, Submission
 POOL_SETS = {'available', 'attempted'}
 
 def pool(case, ledger, script, *, capture=False):
+    # Restore timing through the same scripted runtime boundary as CMA I/O.
+    with patch.object(sandbox_pool,'revive_poll_time',lambda ledger: script.call('runtime','pool_time',(),{})), \
+         patch.object(sandbox_pool,'revive_poll_sleep',lambda seconds: script.call('runtime','sleep',(seconds,),{})):
+        return _pool(case,ledger,script,capture=capture)
+
+
+def _pool(case, ledger, script, *, capture=False):
     if case['operation'] == 'memory-tick':
         return memory_tick(case, ledger, script, capture=capture)
     instance = sandbox_pool.SandboxPool.__new__(sandbox_pool.SandboxPool)

@@ -41,6 +41,11 @@ pub struct RetirementIntent {
 /// bounded ownership sweeps/operator checks.
 pub trait CmaPool {
     fn sandbox(&mut self, id: &str) -> StageResult<Value>;
+    /// Monotonic seconds and the remaining tick allowance, if bounded.
+    fn poll_time(&mut self) -> StageResult<(f64, Option<f64>)>;
+    fn poll_sleep(&mut self, seconds: f64) -> StageResult<()>;
+    /// The adapter must bound the complete read (including retries) by seconds.
+    fn sandbox_with_timeout(&mut self, id: &str, seconds: f64) -> StageResult<Value>;
     /// Sandbox-wide measurements reached through an Agent handle. This is
     /// optional admission evidence. Never fail a
     /// tick or propagate telemetry with `?`; handle Unknown as missing evidence.
@@ -319,6 +324,11 @@ impl SandboxPool {
                 format!("sandbox_pool.{k} must be a positive integer"),
             )?;
         }
+        let wait = default(config, "revive_wait_seconds", 60.into());
+        require(
+            wait.as_u64().is_some(),
+            "sandbox_pool.revive_wait_seconds must be a non-negative integer",
+        )?;
         require(
             idle.is_finite() && idle >= 0.,
             "Invalid pool idle pause seconds",
@@ -347,6 +357,9 @@ impl SandboxPool {
                 ),
             ]),
         };
+        if let Some(wait) = config.get("revive_wait_seconds") {
+            pool.runtime["revive_wait_seconds"] = wait.clone();
+        }
         for (field, key) in [
             ("group_hosts", "host"),
             ("group_caps", "agents_per_sandbox"),
@@ -1134,7 +1147,8 @@ impl SandboxPool {
                     let mut e = self.entry(&id);
                     let mut intent = e["intent"].clone();
                     if (intent["action"] == "pause" && status == "paused")
-                        || (intent["action"] == "revive" && status == "active")
+                        || (intent["action"] == "revive"
+                            && ["active", "paused"].contains(&s(&status)))
                     {
                         remove(&mut e, "intent");
                         intent = object([]);
@@ -1286,6 +1300,15 @@ impl SandboxPool {
                     e["state"] = string("paused");
                     remove(&mut e, "intent");
                 }
+                // A POST may return a cached view. Only a later GET opens admission.
+                if action == "revive"
+                    && let Err(error) = self.wait_for_revive(cma, &mut e)
+                {
+                    if error.is_interruption() {
+                        return Err(error);
+                    }
+                    self.error(r, id, &error)?;
+                }
             }
             Err(error) => {
                 if error.is_interruption() {
@@ -1309,6 +1332,40 @@ impl SandboxPool {
         self.put(e);
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         ports.save(&r.tables)?;
+        Ok(())
+    }
+    fn wait_for_revive(&mut self, cma: &mut impl CmaPool, e: &mut Value) -> StageResult<()> {
+        let wait = num(&default(&self.runtime, "revive_wait_seconds", 60.into())).min(60.);
+        if wait == 0. {
+            return Ok(());
+        }
+        let (mut now, mut remaining) = cma.poll_time()?;
+        let deadline = now + wait.min(remaining.unwrap_or(wait));
+        while now < deadline && remaining.is_none_or(|left| left > 0.) {
+            let id = s(&e["sandbox_id"]);
+            let sandbox =
+                cma.sandbox_with_timeout(id, (deadline - now).min(remaining.unwrap_or(wait)))?;
+            self.runtime["observed"][id] = sandbox.clone();
+            if sandbox["status"] == "active" {
+                e["state"] = string("active");
+                remove(e, "intent");
+                self.runtime["available"]
+                    .as_array_mut()
+                    .expect("available")
+                    .push(e["sandbox_id"].clone());
+                self.runtime["available"]
+                    .as_array_mut()
+                    .expect("available")
+                    .sort_by(|a, b| s(a).cmp(s(b)));
+                return Ok(());
+            }
+            (now, remaining) = cma.poll_time()?;
+            if now + 5. >= deadline || remaining.is_some_and(|left| left <= 5.) {
+                break;
+            }
+            cma.poll_sleep(5.)?;
+            (now, remaining) = cma.poll_time()?;
+        }
         Ok(())
     }
     pub fn idle(
@@ -1569,6 +1626,9 @@ impl SandboxPool {
                     && self.runtime["observed"][id]["status"] == "paused"
                 {
                     self.transition(r, cma, ports, id, "revive")?;
+                    if array(&self.runtime["available"]).contains(&e["sandbox_id"]) {
+                        return Ok(Value::Array(vec![true.into(), self.entry(id)]));
+                    }
                 }
                 return Ok(Value::Array(vec![false.into(), Value::Null]));
             }

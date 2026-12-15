@@ -746,6 +746,15 @@ through the scheduled queue independently.
 
 ## Sandbox pool retirement
 
+CMA auto-pauses a Sandbox after about 15 minutes without an Agent turn. When
+health observes `paused` with a retained revive intent, it clears that intent so
+the next revive uses a fresh numbered key, even if the earlier revival completed
+and CMA paused it again. After a successful revive POST, the pool polls GET
+immediately and every five seconds for up to 60 seconds, bounded by the remaining
+tick budget; only a GET reporting `active` clears the intent and opens admission
+in that tick. Optional `sandbox_pool.revive_wait_seconds` is a non-negative
+integer (default 60, capped at 60); zero disables polling.
+
 Groups may share Sandboxes: set `host` to another, non-hosted group's name and
 omit `max_sandboxes` on the hosted group. It uses the host's creation quota,
 replacement back-off and sleeping Sandboxes. Optional group `agents_per_sandbox`

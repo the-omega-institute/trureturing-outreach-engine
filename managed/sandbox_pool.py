@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import time
 
 from .tick import units, unit
 from .queue import canonical, require
@@ -37,6 +38,24 @@ POOL_WAIT_SECONDS=30*60
 # cannot monopolize the coordinator or issue an unbounded CMA request burst.
 AGENT_CLEANUP_PER_TICK=8
 AGENT_SWEEP_VERSION=1
+
+
+def validate_revive_wait(config):
+    value=config.get('revive_wait_seconds',60)
+    require(type(value) is int and value>=0,
+            'sandbox_pool.revive_wait_seconds must be a non-negative integer')
+    return value
+
+
+def revive_poll_time(ledger):
+    def read():
+        tick=getattr(ledger,'tick',None)
+        return [time.monotonic(), max(0,tick.limit()-tick.clock()) if tick else None]
+    return recording._capture('runtime','pool_time',read,(),{})
+
+
+def revive_poll_sleep(seconds):
+    return recording._capture('runtime','sleep',time.sleep,(seconds,),{})
 
 
 def group_config(config, kinds):
@@ -247,6 +266,8 @@ class SandboxPool:
         self.correspondence = correspondence
         self.max_sandboxes=config['max_sandboxes']
         self.agents_per_sandbox=config['agents_per_sandbox']
+        validate_revive_wait(config)
+        if 'revive_wait_seconds' in config:self.revive_wait_seconds=config['revive_wait_seconds']
         from .sandbox_memory import for_tick
         if 'memory_admission' in config:self.memory = for_tick(ledger, config)
         self.reserve_review_slots=min(reserve_review_slots, max(0, self.agents_per_sandbox-1))
@@ -628,7 +649,9 @@ class SandboxPool:
                     self.observed[sandbox_id]=sandbox
                     intent=entry.get('intent',{})
                     if ((intent.get('action')=='pause' and status=='paused') or
-                            (intent.get('action')=='revive' and status=='active')):
+                            (intent.get('action')=='revive' and status in {'active','paused'})):
+                        # CMA can auto-pause again before our next tick sees active.
+                        # A paused observation needs a fresh revive key either way.
                         entry.pop('intent')
                         intent={}
                     entry['state']=('pausing' if intent['action']=='pause' else 'reviving') if intent else status
@@ -699,8 +722,33 @@ class SandboxPool:
                         # uncertain failures retain the original intent/key.
                         entry.pop('intent');entry['state']=sandbox.get('status')
                 self.error(sandbox_id,exc)
+            else:
+                if action=='revive':
+                    try:self.wait_for_revive(cma,entry)
+                    except Exception as exc:self.error(sandbox_id,exc)
             self.write('sandbox_pool',self.entries)
             self.ledger.save()
+
+    def wait_for_revive(self,cma,entry):
+        wait=min(60,getattr(self,'revive_wait_seconds',60))
+        if not wait:return
+        now,remaining=revive_poll_time(self.ledger)
+        deadline=now+min(wait,remaining) if remaining is not None else now+wait
+        while now<deadline and (remaining is None or remaining>0):
+            # Bound the request and its retries by the poll/tick deadline too.
+            from .tick import artifact_io_budget
+            with artifact_io_budget(time.monotonic,time.monotonic()+min(
+                    max(0,deadline-now),remaining if remaining is not None else wait)):
+                sandbox=cma.request('/api/v1/sandboxes/'+entry['sandbox_id'])
+            self.observed[entry['sandbox_id']]=sandbox
+            if sandbox.get('status')=='active':
+                entry.pop('intent',None);entry['state']='active'
+                self.available.add(entry['sandbox_id'])
+                return
+            now,remaining=revive_poll_time(self.ledger)
+            if now+5>=deadline or (remaining is not None and remaining<=5):break
+            revive_poll_sleep(5)
+            now,remaining=revive_poll_time(self.ledger)
 
     @recording.pool_operation
     def idle(self, cma, *, rows=None):
@@ -737,6 +785,7 @@ class SandboxPool:
         allowed,entry,sleeping=self.slot_decision(row,rows)
         if sleeping and cma is not None and self.observed[sleeping['sandbox_id']].get('status')=='paused':
             self.transition(cma,sleeping,'revive')
+            allowed,entry,_=self.slot_decision(row,rows)
         return allowed,entry
 
     def can_admit(self, row, rows):

@@ -714,13 +714,7 @@
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-6",
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-7",
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-8",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-9",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-10",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-11",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-12",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-13",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-14",
-    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-15"
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_post_active_view_still_requires_next_get-9"
   ],
   "test_sandbox_pool.PoolLifecycleTests.test_scheduled_states_are_healthy_even_with_interruption_metadata": [
     "pool-test_sandbox_pool-PoolLifecycleTests-test_scheduled_states_are_healthy_even_with_interruption_metadata-1",
@@ -4381,5 +4375,68 @@
   ],
   "test_automation.AutomationTests.test_delivery_urgency_precedes_deferred_rotation_within_group": [
     "delivery-test_automation-AutomationTests-test_delivery_urgency_precedes_deferred_rotation_within_group-1"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_retained_revive_paused_clears_intent_and_uses_fresh_key": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_paused_clears_intent_and_uses_fresh_key-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_paused_clears_intent_and_uses_fresh_key-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_paused_clears_intent_and_uses_fresh_key-3"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_retained_revive_reviving_keeps_key": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_reviving_keeps_key-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_reviving_keeps_key-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_reviving_keeps_key-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_retained_revive_reviving_keeps_key-4"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_delayed_active_admits_in_same_tick": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_delayed_active_admits_in_same_tick-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_delayed_active_admits_in_same_tick-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_delayed_active_admits_in_same_tick-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_delayed_active_admits_in_same_tick-4",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_delayed_active_admits_in_same_tick-5"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_disabled_does_not_get_after_post": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_disabled_does_not_get_after_post-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_disabled_does_not_get_after_post-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_disabled_does_not_get_after_post-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_disabled_does_not_get_after_post-4"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_respects_remaining_tick_budget": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_respects_remaining_tick_budget-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_respects_remaining_tick_budget-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_respects_remaining_tick_budget-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_respects_remaining_tick_budget-4"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_timeout_keeps_reviving_and_admits_nothing": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_timeout_keeps_reviving_and_admits_nothing-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_timeout_keeps_reviving_and_admits_nothing-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_timeout_keeps_reviving_and_admits_nothing-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_timeout_keeps_reviving_and_admits_nothing-4"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_wait_configuration": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-4",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-5",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-6",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-7",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-8",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-9",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-10",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-11",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-12",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_wait_configuration-13"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_bounds_get_timeout_by_config": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_bounds_get_timeout_by_config-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_bounds_get_timeout_by_config-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_bounds_get_timeout_by_config-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_bounds_get_timeout_by_config-4"
+  ],
+  "test_sandbox_pool.PoolLifecycleTests.test_revive_poll_get_refusal_keeps_intent": [
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-1",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-2",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-3",
+    "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-4"
   ]
 }

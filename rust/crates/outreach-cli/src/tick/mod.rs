@@ -102,6 +102,9 @@ impl outreach_mail::Runtime for Clock {
     } // never transmits MIME
 }
 impl outreach_cma::transport::TimePort for Clock {
+    fn monotonic(&self) -> f64 {
+        self.elapsed()
+    }
     fn remaining(&self) -> Option<Duration> {
         self.artifact_deadline
             .lock()

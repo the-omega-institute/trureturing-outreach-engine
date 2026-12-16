@@ -96,6 +96,52 @@ class FilingTests(unittest.TestCase):
                 restored.tasks.close()
         self.assertEqual(len(issues), 1)
 
+    def test_generic_barrier_issue_crash_and_fallback(self):
+        from test_cma_journal import Death, Remote
+        for stage in ('before', 'after', 'fallback', 'blocked'):
+            with self.subTest(stage=stage):
+                remote = Remote()
+                def reopen():
+                    folder = self.enterContext(tempfile.TemporaryDirectory())
+                    self.ledger = Ledger(remote, folder, clock=lambda:100)
+                    self.addCleanup(self.ledger.tasks.close)
+                    self.ledger.tasks.clock = lambda:100
+                reopen()
+                self.note('checked-note')
+                self.ledger.save(force=True)
+                if stage in ('fallback', 'blocked'):
+                    remote.fail = 'verify'
+                    remote.fail_pointer = stage == 'blocked'
+                posts, issues = [], []
+                def github(path, method='GET', body=None):
+                    if method == 'GET':
+                        return list(issues)
+                    posts.append(body)
+                    if stage == 'before' and len(posts) == 1:
+                        raise Death()
+                    issues.append({**body, 'html_url':'https://github.com/'+filing.REPO+'/issues/1'})
+                    if stage == 'after':
+                        raise Death()
+                    return issues[-1]
+                if remote.fail:
+                    filing.advance(self.ledger, self.config, github)
+                    self.assertEqual(remote.full, 2)
+                    self.assertEqual(len(posts), int(stage == 'fallback'))
+                    continue
+                with self.assertRaises(Death):
+                    filing.advance(self.ledger, self.config, github)
+                self.assertEqual(remote.records[-1]['kind'], 'generic')
+                reopen()
+                def item():
+                    return self.ledger.tasks.get('checked-note')['data']['formalization_requests'][0]
+                self.assertEqual(item()['state'], 'pending')
+                self.assertIn(item()['key'], posts[0]['body'])
+                self.ledger.tasks.clock = lambda:3700
+                filing.advance(self.ledger, self.config, github)
+                self.assertEqual(item()['state'], 'filed')
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(posts[0], posts[-1])
+
     def test_unavailable_filing_leaves_pass_and_visible_pending_work(self):
         note = self.note('checked-note')
         with patch.dict('os.environ', {'CMA_ACCESS_TOKEN': ''}):

@@ -1,19 +1,23 @@
 """Synthetic crash boundaries against the native SQLite replay path."""
 import hashlib
 import json
+import os
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from managed import cma_journal
+from managed import cma_journal, run_log
 from managed.cma import CMA
 from managed.control import Ledger, Releases as ControlReleases, advance
 from managed.sandbox_pool import SandboxPool
 from managed.queue import GateError, canonical, require
 from managed.send_journal import native as send_native
-from test_tasks import Releases, request, use_fixture_workflow_revisions
+from managed.tick import Tick
+from test_tasks import request, use_fixture_workflow_revisions
 from test_sandbox_pool import PoolCMA
 from test_snapshot_prune import RetentionReleases
 
@@ -23,10 +27,31 @@ class Death(BaseException):
 
 
 class JournalAssetTests(unittest.TestCase):
+    def test_capacity_preserves_young_uncommitted_upload(self):
+        remote = RetentionReleases()
+        young, old = ['cma-journal-'+c*64+'.json' for c in 'ab']
+        remote.assets = {young:b'pending',old:b'abandoned'}
+        remote.body['snapshot'] = {'name':'state-current.sqlite3'}
+        remote.clock = lambda:datetime(2026,11,23,0,30,tzinfo=timezone.utc).timestamp()
+        original = remote.release
+        def listing():
+            rel = original()
+            rel['assets'][0]['created_at'] = '2026-11-23T00:00:01Z'
+            return rel
+        remote.release = listing
+        remote.evict_oldest_log = lambda protect:0
+        with patch.object(remote,'upload',side_effect=[RuntimeError('file_count limited'),None]) as upload:
+            remote.upload_retained(Path(run_log.log_name()))
+        self.assertEqual(upload.call_count,2)
+        self.assertEqual(remote.deleted,[old])
+        self.assertIn(young, remote.assets)
+        self.assertEqual(ControlReleases.prune_journal(remote,{}),0)
+
     def test_unreferenced_names_pruned_without_receipts(self):
         for sweep in (ControlReleases.prune_journal,ControlReleases.prune_ingested):
             with self.subTest(sweep=sweep.__name__):
                 remote = RetentionReleases()
+                remote.clock = lambda:datetime(2026,11,24,tzinfo=timezone.utc).timestamp()
                 live, retained, orphan = ['cma-journal-'+c*64+'.json' for c in 'abc']
                 other = ['cma-journal-invalid.json','send-journal-'+'d'*64+'.json']
                 remote.assets = dict.fromkeys([live,retained,orphan,*other],b'uploaded')
@@ -60,12 +85,19 @@ class JournalAssetTests(unittest.TestCase):
                 self.assertEqual(upload.call_args_list[0],upload.call_args_list[1])
 
 
-class Remote(Releases):
+class Remote(RetentionReleases):
+    repo = 'example/synthetic'
+    prune_absorbed = ControlReleases.prune_absorbed
+
     def __init__(self):
         super().__init__()
         self.full = 0
         self.fail = None
         self.records = []
+
+    def download_chain(self, pointer, folder):
+        for asset in pointer['cma_journal']:
+            self.download(asset['name'],folder)
 
     def upload(self, path):
         if path.name.startswith('state-'):
@@ -80,7 +112,7 @@ class Remote(Releases):
         sha = hashlib.sha256(raw.encode()).hexdigest()
         name = 'cma-journal-' + sha + '.json'
         self.assets[name] = raw.encode()
-        return {'asset':{'id':len(self.records), 'name':name, 'digest':'sha256:' + sha},
+        return {'asset':{'id':self.ids.setdefault(name,len(self.ids)+1), 'name':name, 'digest':'sha256:' + sha},
                 'readback':raw + (' ' if self.fail == 'verify' else '')}
 
 
@@ -113,6 +145,105 @@ class JournalTests(unittest.TestCase):
     def advance(self):
         advance(self.ledger, self.cma, self.cfg, self.ledger.folder, revision='b'*40)
 
+    def batch_fixture(self, count, permanent=False):
+        self.seed()
+        for i in range(count):
+            self.ledger.tasks.db.execute("INSERT OR REPLACE INTO pipeline_state VALUES('batch',?)", (str(i),))
+            self.ledger.save(force=True)
+        names = [a['name'] for a in self.remote.body['cma_journal']]
+        self.assertEqual(len(names),count)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in names:
+            (root/name).write_bytes(self.remote.assets[name])
+        gh = root/'gh'
+        gh.write_text(f'#!{sys.executable}\n' + """
+import sys
+from pathlib import Path
+root = Path(__file__).parent
+dest = Path(sys.argv[sys.argv.index('--dir')+1])
+assert sys.argv[1:3] == ['release','download']
+names = [sys.argv[i+1] for i,arg in enumerate(sys.argv) if arg == '--pattern']
+log = root/'calls'
+first = not log.exists()
+with log.open('a') as out:
+    print(*names,file=out)
+for name in names:
+    if name == (root/'fail').read_text():
+        if (root/'missing').exists():
+            continue
+        if first:
+            (dest/name).write_bytes(b'partial')
+            continue
+    assert not (dest/name).exists()
+    (dest/name).write_bytes((root/name).read_bytes())
+sys.exit(int(first))
+""")
+        gh.chmod(0o700)
+        (root/'fail').write_text(names[1])
+        if permanent:
+            (root/'missing').touch()
+        self.enterContext(patch.dict(os.environ,PATH=str(root)))
+        self.remote.download_chain = ControlReleases(self.remote.repo).download_chain
+        return names,root/'calls'
+
+    def test_long_chain_retries_only_partial_asset(self):
+        names,log = self.batch_fixture(192)
+        lines = []
+        token = run_log.OUTPUT.set(lines.append)
+        try:
+            tasks = self.open()
+        finally:
+            run_log.OUTPUT.reset(token)
+        self.assertEqual([row.split() for row in log.read_text().splitlines()],[names,[names[1]]])
+        self.assertEqual(tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='batch'").fetchone()[0],'191')
+        self.assertRegex(lines[0],r'^tick-phase journal-restore [0-9.]+s units=192$')
+
+    def test_missing_batch_asset_fails_closed(self):
+        names,log = self.batch_fixture(3,permanent=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.open()
+        self.assertEqual([row.split() for row in log.read_text().splitlines()],[names,[names[1]],[names[1]]])
+        self.assertEqual(self.remote.body['schema_version'],2)
+
+    def test_final_cleanup_failure_leaves_snapshot_durable(self):
+        self.seed()
+        self.advance()
+        chain = self.remote.body['cma_journal']
+        original = self.remote.run
+        def fail_first(*args):
+            if args[:3] == ('api','-X','DELETE'):
+                self.assertEqual(self.remote.body['schema_version'],1)
+                if args[-1].endswith('/'+str(chain[0]['id'])):
+                    raise RuntimeError('synthetic')
+            return original(*args)
+        with patch.object(self.remote,'run',side_effect=fail_first):
+            self.assertTrue(self.ledger.save(final=True))
+        self.assertIn(chain[0]['name'], self.remote.assets)
+        self.assertNotIn(chain[1]['name'], self.remote.assets)
+        self.assertEqual(self.open().get('job-0')['state'],'running')
+
+    def test_failed_final_pointer_keeps_live_assets(self):
+        self.seed()
+        self.advance()
+        self.remote.fail_pointer = True
+        with self.assertRaises(TimeoutError):
+            self.ledger.save(final=True)
+        self.assertEqual(self.remote.body['schema_version'],2)
+        self.assertFalse(self.remote.deleted)
+        restored = self.open().get('job-0')
+        self.assertEqual(restored['state'],'admitting')
+        self.assertIn(restored['data']['command_key'],self.cma.commands)
+
+    def test_absorption_cannot_delete_reused_name_or_retained_handle(self):
+        self.seed()
+        self.advance()
+        first,second = self.remote.body['cma_journal']
+        self.remote.ids[first['name']] = 999
+        self.ledger.run_history = [dict(name='state-old.sqlite3',cma_journal=[second])]
+        self.assertTrue(self.ledger.save(final=True))
+        self.assertIn(first['name'],self.remote.assets)
+        self.assertIn(second['name'],self.remote.assets)
+
     def test_shared_pass_and_idempotent_replay(self):
         self.seed(8)
         self.advance()
@@ -131,7 +262,7 @@ class JournalTests(unittest.TestCase):
         cma_journal.restore(self.ledger, self.remote.body)
         self.assertEqual(tasks.all(), rows)
         self.assertEqual(list(tasks.db.execute('SELECT * FROM task_events')), events)
-        self.ledger.save(force=True)
+        self.ledger.save(force=True, final=True)
         self.assertEqual(self.remote.full, 2)
         self.assertEqual(self.remote.body['schema_version'], 1)
         self.assertNotIn('cma_journal', self.remote.body)
@@ -247,17 +378,82 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(len(self.cma.commands),1)
         self.assertEqual(len(self.cma.creates), 1)
 
-    def test_debounce_rebases_chain_and_prune_requires_oldest_coverage(self):
+    def test_debounce_extends_chain_and_prune_requires_oldest_coverage(self):
         self.seed()
         self.advance()
         assets = [{**a, 'id':str(a['id'])} for a in self.remote.body['cma_journal']]
         self.assertFalse(self.ledger.save())
         self.now += 46
         self.assertTrue(self.ledger.save())
+        self.assertEqual(self.remote.records[-1]['kind'],'generic')
+        self.assertNotIn('intent', self.remote.records[-1])
+        rows = self.ledger.tasks.all()
+        tasks = self.open()
+        self.assertEqual(tasks.all(), rows)
+        cma_journal.restore(self.ledger, self.remote.body)
+        self.assertEqual(tasks.all(), rows)
+        self.assertEqual(len(self.ledger.ingestion_receipts()), len(assets)+1)
+        self.ledger.save(final=True)
         self.assertNotIn('cma_journal',self.remote.body)
         receipts = self.ledger.ingestion_receipts()
         self.assertEqual(send_native('prune',assets=assets,covered=receipts,retained={}), [])
         self.assertEqual(send_native('prune',assets=assets,covered=receipts,retained=receipts), assets)
+
+    def test_tick_only_final_uploads_snapshot(self):
+        self.seed()
+        tasks = self.open()
+        self.remote.full = 0
+        tick = Tick(clock=lambda:self.now)
+        tick.bind(self.ledger)
+        for n in range(5):
+            self.now += 45
+            tasks.db.execute("INSERT OR REPLACE INTO pipeline_state VALUES('progress',?)", (str(n),))
+            self.assertTrue(self.ledger.save())
+            for m in range(3):
+                tasks.db.execute("INSERT OR REPLACE INTO pipeline_state VALUES('intent',?)", (str(m),))
+                self.assertFalse(self.ledger.save())
+                self.assertTrue(self.ledger.save(force=True))
+                self.assertFalse(self.ledger.save(force=True))
+        self.assertEqual(self.remote.full, 0)
+        self.assertEqual(len(self.remote.records), 20)
+        self.assertEqual(self.remote.body['schema_version'], 2)
+        tick.finish()
+        lines = []
+        token = run_log.OUTPUT.set(lines.append)
+        try:
+            self.assertTrue(self.ledger.save(final=True))
+        finally:
+            run_log.OUTPUT.reset(token)
+        self.assertIn('journal-assets created=20 deleted=20 remaining=0',lines)
+        self.assertFalse(any(n.startswith('cma-journal-') for n in self.remote.assets))
+        self.assertEqual(tick.timings, {'snapshot-journal':(0,20), 'snapshot-full':(0,1)})
+        self.assertEqual(self.remote.full, 1)
+        self.assertEqual(self.remote.body['schema_version'], 1)
+        self.assertNotIn('cma_journal', self.remote.body)
+
+    def test_chain_full_resets_and_resumes(self):
+        self.seed()
+        for i in range(194):
+            self.ledger.tasks.db.execute("INSERT OR REPLACE INTO pipeline_state VALUES('k',?)", (str(i),))
+            self.ledger.save(force=True)
+            if i == 191:
+                self.assertEqual(len(self.remote.body['cma_journal']), 192)
+            if i == 192:
+                self.assertEqual(self.remote.body['schema_version'], 1)
+        self.assertEqual(self.remote.full, 2)
+        self.assertEqual(len(self.remote.body['cma_journal']), 1)
+        self.assertEqual(self.open().db.execute("SELECT payload FROM pipeline_state WHERE key='k'").fetchone()[0], '193')
+
+    def test_schema_untracked_and_oversized_writes_force_full(self):
+        self.seed()
+        db = self.ledger.tasks.db
+        for sql in ("CREATE TABLE extra(value)", "INSERT INTO extra VALUES(1)",
+                    "INSERT INTO pipeline_state VALUES('big',hex(zeroblob(2097152)))"):
+            db.execute(sql)
+            self.assertTrue(self.ledger.save(force=True))
+            self.assertEqual(self.remote.body['schema_version'], 1)
+        self.assertEqual(self.remote.full, 4)
+        self.assertFalse(self.remote.records)
 
     def test_failed_retire_barrier_keeps_agent(self):
         self.seed()

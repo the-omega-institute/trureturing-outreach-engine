@@ -92,9 +92,9 @@ class TickBudgetTests(unittest.TestCase):
 
     def run_tick(self,seconds=600,mail=None,mailbox=None,reconcile=None):
         log=io.StringIO();forced=[];save=Ledger.save
-        def record_save(ledger,force=False):
+        def record_save(ledger,force=False,**kwargs):
             forced.append(force)
-            return save(ledger,force)
+            return save(ledger,force,**kwargs)
         output=self.folder/'status.json'
         with ExitStack() as stack:
             stack.enter_context(redirect_stderr(log))
@@ -269,6 +269,9 @@ class TickBudgetTests(unittest.TestCase):
         self.cma.response=response
         log,_=self.run_tick()
         phases=[line.split()[1] for line in log.splitlines() if line.startswith('tick-phase ')]
+        for name in ('snapshot-full','snapshot-journal'):
+            self.assertEqual(phases.count(name),1)
+            self.assertRegex(log,rf'tick-phase {name} \d+\.\d{{3}}s units=\d+')
         for name in ['restore','ingest','mailbox-intake','pipeline','advance','credit-recovery',
                      'pool-health','firstcontact-history','automation','delivery','mathesis','maintenance','final-save']:
             self.assertEqual(phases.count(name),1,name)
@@ -296,12 +299,12 @@ class TickBudgetTests(unittest.TestCase):
         box=Mock(settings={'reconciled':True,'live_since':'2026-11-01T00:00:00Z'})
         box.verify_owner.return_value='owner@example.invalid'
         box.sent_events_page.return_value=([],None)
-        def fail_intent(ledger,force=False):
+        def fail_intent(ledger,force=False,**kwargs):
             if force and not failed and ledger.tasks.db.execute(
                     "SELECT 1 FROM pipeline_state WHERE key='sent-events-pending'").fetchone():
                 failed.append(True)
                 raise TimeoutError('Synthetic checkpoint failure')
-            return save(ledger,force)
+            return save(ledger,force,**kwargs)
         with patch.object(Ledger,'save',fail_intent), \
                 patch('managed.mailbox.intake'), \
                 patch('managed.sent_events.record_page',return_value=1), \

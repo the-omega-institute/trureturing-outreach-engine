@@ -296,6 +296,13 @@ class Releases:
             return result
         return _upload_with_retention(self,upload,'cma-journal')
 
+    def download_chain(self, pointer, folder):
+        from .note_chain import call_native
+        request={'schema':'outreach.send-journal-io.v1','operation':'cma-download',
+                 'repository':self.repo,'tag':self.tag,'pointer':pointer}
+        require(call_native(request,str(folder),program='outreach-creation-recovery',
+                            timeout=390) is True,'Incomplete journal download')
+
     def prune_logs(self, keep, *, tick, incoming=None):
         from .run_log import log_run_id, log_workflow_id
         release = self.release()
@@ -424,14 +431,15 @@ class Releases:
             asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
             asset={'id':asset_id,'name':name,'digest':asset_digest or None}
             if name.startswith('cma-journal-'):
-                journals.append(asset)
+                journals.append(dict(asset,created_at=created))
             elif name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and input_identity(asset) in covered:
                 victims.append((asset_id,name))
         if journals:
-            victims.extend((a['id'],a['name']) for a in native('prune',pointer=pointer,assets=journals,covered={}))
+            victims.extend((a['id'],a['name']) for a in native('prune',pointer=pointer,assets=journals,
+                           now=getattr(self,'clock',time.time)(),covered={}))
         deleted=0
-        for asset_id,_ in units(self,'input-prune',victims,key=lambda r:r[0]):
-            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset_id}');deleted+=1
+        for asset_id,name in units(self,'input-prune',victims,key=lambda r:r[0]):
+            _delete_input(self,asset_id,name);deleted+=1
         return deleted
 
     def prune_journal(self, receipts):
@@ -447,17 +455,26 @@ class Releases:
         if eligible and (cache is None or cache[0]!=oldest['name']):
             cache=(oldest['name'],self.snapshot_receipts(oldest))
             self._journal_coverage_cache=cache
-        raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
-                     '--jq','.[]|select(.name|startswith("send-journal-") or startswith("cma-journal-"))|[.id,.name,(.digest // "")]|@tsv')
-        assets=[]
-        for line in raw.decode().splitlines():
-            if not line.strip():continue
-            asset_id,name,asset_digest=(line.split('\t')+[''])[:3]
-            assets.append({'id':asset_id,'name':name,'digest':asset_digest or None})
-        victims=native('prune', pointer=pointer, assets=assets, covered=eligible, retained=cache[1] if eligible else {})
+        victims=native('prune', pointer=pointer, assets=_journal_rows(self,rel),
+                       now=getattr(self,'clock',time.time)(),covered=eligible, retained=cache[1] if eligible else {})
         for asset in victims:
-            self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset["id"]}')
+            _delete_input(self,asset['id'],asset['name'])
         return len(victims)
+
+    def prune_absorbed(self, handles):
+        from .send_journal import native
+        with artifact_io_budget(time.monotonic,time.monotonic()+JOURNAL_CLEANUP_SECONDS):
+            rel=self.release()
+            assets=[a for a in _journal_rows(self,rel) if a['name'].startswith('cma-journal-')]
+            victims=native('prune',pointer=json.loads(rel['body']),assets=assets,absorbed=handles)
+            remaining=len(assets)
+            for asset in victims:
+                try:_delete_input(self,asset['id'],asset['name'])
+                except (TimeoutError,subprocess.TimeoutExpired):break
+                except (RuntimeError,OSError):continue
+                remaining-=1
+            return remaining
+
     def download(self,name,folder):
         self.run('release','download',self.tag,'--repo',self.repo,'--pattern',name,'--dir',str(folder))
         return Path(folder)/name
@@ -518,12 +535,30 @@ class Releases:
 
 
 SNAPSHOTS_KEPT=3
+JOURNAL_CLEANUP_SECONDS=30
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
 INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
+
+
+def _delete_input(releases,asset_id,name):
+    releases.run('api','-X','DELETE',f'repos/{releases.repo}/releases/assets/{asset_id}')
+    if name.startswith('cma-journal-'):
+        releases.journal_deleted=getattr(releases,'journal_deleted',0)+1
+
+
+def _journal_rows(releases,rel):
+    raw=releases.run('api','--paginate',f'repos/{releases.repo}/releases/{rel["id"]}/assets?per_page=100',
+                     '--jq','.[]|select(.name|startswith("send-journal-") or startswith("cma-journal-"))|[.id,.name,.created_at,(.digest // "")]|@tsv')
+    assets=[]
+    for line in raw.decode().splitlines():
+        if not line.strip():continue
+        asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
+        assets.append({'id':asset_id,'name':name,'digest':asset_digest or None,'created_at':created})
+    return assets
 
 
 def snapshot_read_grace(rows,protected,now):
@@ -606,30 +641,56 @@ class Ledger:
             self._recording_baseline=recording.snapshot_index(self.folder/'state.sqlite3')
             self._recording_saved_input=recording.snapshot_receipt(self.folder/'state.sqlite3',self.snapshot)
         self.tasks=Tasks(self.folder/'state.sqlite3')
-        self._cma_journal = (cma_journal.Journal(self) if not operator_read and
+        self._cma_journal = (cma_journal.Journal(self,rel) if not operator_read and
                              callable(getattr(releases,'cma_checkpoint',None)) else None)
+        if self._cma_journal and self.snapshot and not self.tasks.migrated:
+            self._cma_journal.mark(self,pointer)
+            self.saved_version=self._cma_journal.version
     def version(self):
         # Queue writes use a second connection to this same SQLite file.
         # total_changes alone would miss its send-intent/send-call markers.
-        return (self.tasks.db.total_changes,self.tasks.db.execute('PRAGMA data_version').fetchone()[0])
+        db=self.tasks.db
+        return (db.total_changes,db.execute('PRAGMA data_version').fetchone()[0],
+                db.execute('PRAGMA main.schema_version').fetchone()[0])
     @recording.save_pointer
-    def save(self,force=False):
-        """Publish at most once per 45s for replayable local progress.
+    def save(self,force=False,*,final=False,cma=None):
+        try:
+            return self._save(force,final,cma)
+        finally:
+            if final and self._cma_journal:
+                self._cma_journal.finish(self)
 
-        force=True is mandatory at the end of a tick and BEFORE an external
-        side effect: persist its intent, original handles and idempotency keys
-        first, unless its dedicated journal provides that barrier. A forced
-        failure must prevent the call. Replaying observations
-        and deterministic derivations may use ordinary debounced saves.
+    def _save(self,force,final,cma):
+        """Debounce replayable progress. Force a barrier before external effects.
+
+        The final tick save must absorb any live chain even if no rows changed
+        since the last barrier. A failed forced save must prevent the call.
         """
+        force=force or final
         version=self.version()
-        if version==self.saved_version and self.published_run==self.run_id:return False
+        journal=self._cma_journal
+        if version==self.saved_version:
+            chain=journal and journal.pointer and 'cma_journal' in journal.pointer
+            if chain:
+                if not final:return False
+            elif self.published_run==self.run_id or not force:return False
+            else:
+                # Unchanged new run: advance retention without another upload.
+                return self._commit_snapshot(version,self.current,self.snapshot['sha256'])
         if force and getattr(self, '_delivery_journal_active', False):
             from .send_journal import force as journal_force
             journal_force(self)
         if not force and self.last_saved_at is not None and self.clock()-self.last_saved_at<SAVE_INTERVAL:
             return False
-        generation=self.generation+1
+        require(not self.tasks.db.in_transaction,'Uncommitted ledger checkpoint')
+        if not final and journal and journal.pointer and journal.publish(self,version,cma):
+            self.saved_version=journal.version
+            self.last_saved_at=self.clock()
+            return True
+        with measure(self,'snapshot-full'):
+            return self._save_full(version)
+
+    def _save_full(self,version):
         path=self.folder/'next.sqlite3';self.tasks.snapshot(path)
         with path.open('rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
         target=path.with_name('state-'+sha+'.sqlite3')
@@ -645,22 +706,27 @@ class Ledger:
         path.rename(target)
         upload=getattr(self.releases,'upload_retained',self.releases.upload)
         upload(target)
+        result=self._commit_snapshot(version,target.name,sha)
+        try:target.unlink()
+        except OSError:pass  # Local cleanup cannot invalidate a committed save.
+        return result
+
+    def _commit_snapshot(self,version,name,sha):
+        generation=self.generation+1
         history=self.run_history
         if self.snapshot and self.published_run!=self.run_id:
-            # The previous live pointer is the last committed snapshot of that
-            # run, including a run interrupted before its final-save phase.
+            # History tracks full snapshots. An interrupted run's journal
+            # changes enter the next final snapshot without a separate entry.
             history=[self.snapshot,*history][:SNAPSHOTS_KEPT-1]
         pointer={'schema_version':1,'generation':generation,
-            'snapshot':{'name':target.name,'sha256':sha},
+            'snapshot':{'name':name,'sha256':sha},
             'run_id':self.run_id,'run_history':history}
         self.releases.pointer(pointer,self.folder)
         if self._cma_journal:self._cma_journal.mark(self,pointer)
-        self.generation=generation;self.current=target.name
-        self.snapshot={'name':target.name,'sha256':sha,'generation':generation,'run_id':self.run_id}
+        self.generation=generation;self.current=name
+        self.snapshot={'name':name,'sha256':sha,'generation':generation,'run_id':self.run_id}
         self.published_run=self.run_id;self.run_history=history
         self.saved_version=version;self.last_saved_at=self.clock()
-        try:target.unlink()
-        except OSError:pass  # Local cleanup cannot invalidate a committed save.
         if hasattr(self.releases,'prune_snapshots'):
             # Part of publication, outside the optional maintenance deadline.
             try:self.releases.prune_snapshots(SNAPSHOTS_KEPT,{self.current})
@@ -4728,9 +4794,13 @@ def _main(argv=None):
                     # Also flush progress on an exceptional tick exit. Hard kills
                     # recover from the last forced intent and replay observations.
                     if args.action=='tick':
-                        with tick.phase('final-save'):
-                            tick.finish()
-                            ledger.save(force=True)
+                        try:
+                            with tick.phase('final-save'):
+                                tick.finish()
+                                ledger.save(force=True,final=True)
+                        finally:
+                            tick.report('snapshot-full')
+                            tick.report('snapshot-journal')
                 finally:ledger.tasks.close()
     output=(result if isinstance(result, str) else json.dumps(result,ensure_ascii=False,indent=2)+'\n')
     if args.output:args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(output)

@@ -8,6 +8,7 @@ pub const MAX_RECEIPT: usize = 2048;
 pub const FORCE_LIMIT: u64 = 2;
 pub const RECEIPT_IO_SECONDS: u64 = 5;
 pub const PRUNE_LIMIT: usize = 64;
+pub const JOURNAL_UPLOAD_GRACE_SECONDS: f64 = 30.0 * 60.0;
 pub const RECEIPT_LIMIT: u64 = 64;
 
 /// Ancillary saves cannot consume the as-yet-unused automatic-send base slot.
@@ -370,27 +371,51 @@ pub fn prune(input: &Value) -> Result<Value> {
             }
         }
     }
+    // Only the serialized writer supplies handles from a chain it has
+    // replaced with a committed full snapshot. Never exempt a reused name.
+    let absorbed = input.get("absorbed");
+    let limit = if absorbed.is_some() {
+        require(
+            input["pointer"]["schema_version"] == 1,
+            "Expected full snapshot",
+        )?;
+        crate::cma_journal::LIMIT
+    } else {
+        PRUNE_LIMIT
+    };
     let mut victims = vec![];
     for asset in array(&input["assets"]) {
         let name = s(&asset["name"]);
-        let eligible =
-            if input.get("pointer").is_some() && crate::cma_journal::asset_hash(name).is_some() {
-                !protected.contains(name)
-            } else {
-                let identity = outreach_canon::input_identity(asset)?;
-                journal_asset(name)
-                    && input["covered"].get(&identity).is_some_and(|first| {
-                        input.get("retained").is_none()
-                            || input["retained"].get(&identity) == Some(first)
-                    })
-            };
+        let eligible = if let Some(handles) = absorbed {
+            crate::cma_journal::asset_hash(name).is_some()
+                && !protected.contains(name)
+                && array(handles).iter().any(|a| {
+                    a["name"] == name
+                        && a["id"]
+                            .as_u64()
+                            .is_some_and(|id| id > 0 && id.to_string() == s(&asset["id"]))
+                })
+        } else if input.get("pointer").is_some() && crate::cma_journal::asset_hash(name).is_some() {
+            !protected.contains(name)
+                && input["now"]
+                    .as_f64()
+                    .zip(crate::gates::stamp(&asset["created_at"]))
+                    .is_some_and(|(now, created)| now - created >= JOURNAL_UPLOAD_GRACE_SECONDS)
+        } else {
+            let identity = outreach_canon::input_identity(asset)?;
+            journal_asset(name)
+                && input["covered"].get(&identity).is_some_and(|first| {
+                    input.get("retained").is_none()
+                        || input["retained"].get(&identity) == Some(first)
+                })
+        };
         if eligible
             && asset["id"]
                 .as_str()
                 .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
         {
             victims.push(asset.clone());
-            if victims.len() == PRUNE_LIMIT {
+            if victims.len() == limit {
                 break;
             }
         }

@@ -271,6 +271,31 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.delivery()['phase'], 'delivered')
         self.assertIn('find', self.client.gets); self.assertEqual(self.client.posts, 1)
 
+    def test_generic_barrier_crash_at_mathesis_post(self):
+        from test_cma_journal import Death, Remote as JournalRemote
+        self.ready()
+        journal = JournalRemote()
+        journal.assets = self.remote.assets
+        self.remote.cma_checkpoint = journal.cma_checkpoint
+        self.remote.download_chain = journal.download_chain
+        self.restore()
+        deliver = self.client.deliver
+        def crash(*args):
+            deliver(*args)
+            raise Death()
+        with patch.object(self.client,'deliver',side_effect=crash), self.assertRaises(Death):
+            self.run_delivery()
+        self.assertEqual(journal.records[-1]['kind'], 'generic')
+        self.restore()
+        self.assertEqual(self.delivery()['phase'], 'pending')
+        key = self.delivery()['request_hash']
+        with patch.object(self.client,'find',wraps=self.client.find) as find:
+            self.run_delivery()
+        self.assertEqual(find.call_args.args[0], self.metadata)
+        self.assertEqual(self.delivery()['request_hash'], key)
+        self.assertEqual(self.delivery()['phase'], 'delivered')
+        self.assertEqual(self.client.posts, 1)
+
     def test_get_timeout_preserves_original_handle_before_another_current_version(self):
         self.ready(); self.client.fail_status = True; self.run_delivery()
         self.assertEqual(self.delivery()['receipt']['submission'], 'original-submission')

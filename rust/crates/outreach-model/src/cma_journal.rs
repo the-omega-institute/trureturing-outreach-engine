@@ -1,11 +1,13 @@
-//! CMA barriers extend one immutable SQLite base. Only the ordered handles
+//! Ledger barriers extend one immutable SQLite base. Only the ordered handles
 //! committed by the serialized writer are authoritative, never a listing.
 use outreach_canon::{Error, Result, Value, canonical, digest};
 
 pub const PREFIX: &str = "cma-journal-";
 pub const SCHEMA: &str = "outreach.cma-journal.v1";
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
-const LIMIT: usize = 64;
+// Allow several dozen effects plus progress saves while keeping the ordered
+// handles (~200 bytes each) well within the Release body and asset limits.
+pub const LIMIT: usize = 192;
 
 fn check(ok: bool) -> Result<()> {
     ok.then_some(())
@@ -47,11 +49,17 @@ pub fn assets(pointer: &Value) -> Result<&[Value]> {
 }
 
 pub fn name(receipt: &Value) -> Result<String> {
+    // Existing CMA receipts have no kind. Missing intent alone must never
+    // downgrade one into a generic barrier.
+    let valid_kind = match receipt.get("kind") {
+        None => receipt["intent"]["key"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty()),
+        Some(kind) => kind == "generic" && receipt.get("intent").is_none(),
+    };
     check(
         receipt["schema"] == SCHEMA
-            && receipt["intent"]["key"]
-                .as_str()
-                .is_some_and(|k| !k.is_empty())
+            && valid_kind
             && receipt["tasks"].is_array()
             && receipt["events"].is_array()
             && receipt["state"].is_array()
@@ -133,8 +141,13 @@ pub fn request(input: &Value) -> Result<Value> {
     let list = assets(pointer)?;
     match input["operation"].as_str() {
         Some("inventory") => Ok(list.to_vec().into()),
-        Some("prepare") => {
-            validate_intent(input)?;
+        Some("prepare" | "prepare-generic") => {
+            let generic = input["operation"] == "prepare-generic";
+            if generic {
+                check(input.get("intent").is_none() && input.get("current").is_none())?;
+            } else {
+                validate_intent(input)?;
+            }
             if list.len() == LIMIT || !complete(input) {
                 return Ok(Value::Null);
             }
@@ -143,7 +156,11 @@ pub fn request(input: &Value) -> Result<Value> {
             receipt["generation"] = pointer["generation"].clone();
             receipt["base"] = pointer["snapshot"]["sha256"].clone();
             receipt["parent"] = digest(&Value::Array(list.to_vec()))?.into();
-            receipt["intent"] = input["intent"].clone();
+            if generic {
+                receipt["kind"] = "generic".into();
+            } else {
+                receipt["intent"] = input["intent"].clone();
+            }
             if canonical(&receipt)?.len() > MAX_BYTES {
                 return Ok(Value::Null);
             }

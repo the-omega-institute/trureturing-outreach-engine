@@ -729,7 +729,8 @@ def save_pointer(save):
             # save or a failed new pointer write. Never issue an observing GET.
             try:
                 snapshot = self.snapshot
-                pointer('end', {'schema_version': 1, 'generation': self.generation,
+                journal = getattr(self, '_cma_journal', None)
+                pointer('end', (journal and journal.pointer) or {'schema_version': 1, 'generation': self.generation,
                     'snapshot': {'name': snapshot['name'], 'sha256': snapshot['sha256']} if snapshot else None,
                     'run_id': self.published_run, 'run_history': self.run_history})
             except Exception as error:

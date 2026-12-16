@@ -41,6 +41,53 @@ pub struct Gh<C> {
     pub monotonic: fn() -> Instant,
 }
 impl<C: Credentials> Gh<C> {
+    /// gh can leave partial files on error, or succeed with only some patterns
+    /// matched. Only the committed content hashes establish completion.
+    pub fn download_chain(
+        &mut self,
+        pointer: &Value,
+        tag: &str,
+        directory: &std::path::Path,
+    ) -> StageResult<Value> {
+        use outreach_core::cma_journal::{MAX_BYTES, asset_hash, assets};
+        self.safe(tag, "journal")?;
+        let repo = self.repository.clone();
+        let dest = directory.to_string_lossy();
+        let mut pending: Vec<_> = assets(pointer)?.iter().map(|a| s(&a["name"])).collect();
+        for delay in [0, 2, 5] {
+            if pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(delay));
+            let mut args = vec!["release", "download", tag, "--repo", &repo, "--dir", &dest];
+            for name in &pending {
+                args.extend(["--pattern", name]);
+            }
+            let deadline = (self.monotonic)() + Duration::from_secs(120);
+            let _ = self.run_receipt(&args, deadline);
+            pending.retain(|name| {
+                let path = directory.join(name);
+                let mut bytes = Vec::new();
+                let valid = std::fs::File::open(&path)
+                    .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+                    .is_ok_and(|len| {
+                        len <= MAX_BYTES
+                            && asset_hash(name) == Some(outreach_canon::sha256(&bytes).as_str())
+                    });
+                if !valid {
+                    let _ = std::fs::remove_file(path);
+                }
+                !valid
+            });
+        }
+        check(
+            pending.is_empty(),
+            "GateError",
+            "Incomplete journal download",
+        )?;
+        Ok(Value::Bool(true))
+    }
+
     /// Constant-size immutable upload followed by an independent asset-ID GET.
     /// No Release inventory or mutable pointer is read at a send boundary.
     pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {

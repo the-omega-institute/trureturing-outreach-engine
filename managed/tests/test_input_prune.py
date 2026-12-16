@@ -42,10 +42,6 @@ class InputPruneTests(unittest.TestCase):
                 rel=super().release();body=control.json.loads(rel['body'])
                 body['run_history'][-1]['generation']=5
                 rel['body']=control.canonical(body);return rel
-            def run(self,*args,**kwargs):
-                if args[:2]==('api','--paginate'):
-                    return '\n'.join('\t'.join((a[0],a[1],a[3])) for a in self.assets).encode()
-                return super().run(*args,**kwargs)
         assets=[(str(i+1),f'send-journal-{i:064x}.json','2026-12-04T00:00:00Z',f'sha256:{i}') for i in range(70)]
         remote=Bounded(assets)
         receipts={control.input_identity({'id':a[0],'name':a[1],'digest':a[3]}):4 for a in assets}

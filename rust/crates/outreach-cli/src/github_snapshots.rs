@@ -641,7 +641,8 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
         let Ok(pointer) = parse(release["body"].as_str().unwrap_or("{}")) else {
             return Ok(0);
         };
-        if pointer["schema_version"] != 1 || !pointer["snapshot"].is_object() {
+        if outreach_core::cma_journal::assets(&pointer).is_err() || !pointer["snapshot"].is_object()
+        {
             return Ok(0);
         }
         let Some(current) = pointer["snapshot"]["name"]

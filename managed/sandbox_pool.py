@@ -7,7 +7,7 @@ import time
 from .tick import units, unit
 from .queue import canonical, require
 from .tasks import ACTIVE, KINDS
-from . import recording
+from . import recording, cma_journal
 from . import sandbox_lifecycle
 
 HEALTHY={'active','paused','pausing','reviving'}
@@ -595,11 +595,11 @@ class SandboxPool:
                 if not ready:return
                 entry.setdefault('cleanup_intent',{'key':'outreach-pool-retire-'+sandbox_id})
                 self.write('sandbox_pool_cleanup',self.failed)
-                self.ledger.save(force=True)
+                key=entry['cleanup_intent']['key']+('-ack-'+entry['operator_check_acknowledged']
+                    if entry.get('operator_check_acknowledged') else '')
+                cma_journal.checkpoint(self.ledger,'pool-retire',key,sandbox_id=sandbox_id)
                 budget=self.agent_cleanup_remaining
-                entry['cleanup']=cma.retire_sandbox(None,sandbox_id,
-                    entry['cleanup_intent']['key']+('-ack-'+entry['operator_check_acknowledged']
-                        if entry.get('operator_check_acknowledged') else ''),
+                entry['cleanup']=cma.retire_sandbox(None,sandbox_id,key,
                     entry.get('cleanup') or {},dead_ok=True,
                     finished=ledger_agents(rows),max_agent_deletions=budget,
                     sweep_owned=True,task_ids={r['id'] for r in rows},now=now)
@@ -739,7 +739,7 @@ class SandboxPool:
             entry['state']='pausing' if action=='pause' else 'reviving'
             self.available.discard(sandbox_id)
             self.write('sandbox_pool',self.entries)
-            self.ledger.save(force=True)  # Original lifecycle intent/key must survive a lost response.
+            cma_journal.checkpoint(self.ledger,action,intent['key'],sandbox_id=sandbox_id)
             try:
                 result=cma.request('/api/v1/sandboxes/'+sandbox_id+'/'+action,'POST',None,intent['key'])
                 if action=='pause' and result.get('status')=='paused':
@@ -888,7 +888,10 @@ class SandboxPool:
             if self.memory:self.memory.assigned(entry)
             self.entries.append(entry)
             self.write('sandbox_pool',self.entries)
-            self.ledger.save(force=True)  # Persist shared ownership before any reuse/admission.
+            if row['data'].get('create_key'):
+                cma_journal.checkpoint(self.ledger,'pool-owner',row['data']['create_key'],row,sandbox_id=sandbox_id)
+            else:
+                self.ledger.save(force=True)
         self.available.add(sandbox_id)
         self.observed[sandbox_id]={'status':'active'}
 

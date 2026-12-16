@@ -5,7 +5,7 @@ is the live writer; local commands inspect, stage or sign, never race that write
 Every external-call intent is checkpointed before the call. Mail requires an
 activated, reconciled adapter; public publication/Mathesis submission is separate.
 """
-from . import recording
+from . import recording, cma_journal
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -190,6 +190,27 @@ def refresh_oracle_capacity(ledger,fetcher=None,now=None):
     return snapshot
 
 
+def _upload_with_retention(releases,upload,name,protect=()):
+    """Retry only an explicit capacity rejection, preserving pending work."""
+    from .run_log import TICK_LOGS_KEPT, RUN_LOGS_KEPT, log_name
+    try:return upload()
+    except RuntimeError as exc:
+        if 'file_count limited' not in str(exc):raise
+        # At capacity, give up read grace first (never the live pointer,
+        # committed run history or explicit protection), then excess tick
+        # and run logs, the oldest diagnostic, and finally covered inputs.
+        # Stop after the first cleanup that frees space.
+        incoming=name if name.startswith('run-log-') else log_name()
+        for cleanup in (lambda:releases.prune_snapshots(SNAPSHOTS_KEPT,{name,*protect},read_grace=False),
+                        lambda:releases.prune_logs(TICK_LOGS_KEPT,tick=True,
+                                              incoming=name if name.startswith('tick-log-') else None),
+                        lambda:releases.prune_logs(RUN_LOGS_KEPT,tick=False,incoming=incoming),
+                        lambda:releases.evict_oldest_log({name,*protect}),
+                        releases.prune_ingested):
+            if cleanup():break
+        return upload()
+
+
 class Releases:
     def __init__(self,repo=REPO,tag=TAG,clock=time.time):self.repo=repo;self.tag=tag;self.clock=clock
     # Generic retries are read-only. pointer() reconciles its idempotent edit.
@@ -264,6 +285,17 @@ class Releases:
                            program='outreach-creation-recovery', timeout=min(timeout,RECEIPT_IO_SECONDS)
                            if timeout is not None else RECEIPT_IO_SECONDS)
 
+    def cma_checkpoint(self, receipt):
+        from .note_chain import call_native
+        from .send_journal import RECEIPT_IO_SECONDS
+        request={'schema':'outreach.send-journal-io.v1', 'operation':'cma-checkpoint',
+                 'repository':self.repo, 'release_id':self._journal_release_id, 'receipt':receipt}
+        def upload():
+            result=call_native(request,program='outreach-creation-recovery',timeout=RECEIPT_IO_SECONDS)
+            if result.get('error')=='file_count limited':raise RuntimeError('file_count limited')
+            return result
+        return _upload_with_retention(self,upload,'cma-journal')
+
     def prune_logs(self, keep, *, tick, incoming=None):
         from .run_log import log_run_id, log_workflow_id
         release = self.release()
@@ -327,24 +359,8 @@ class Releases:
         self.run('release','upload',self.tag,str(path),'--repo',self.repo)
 
     def upload_retained(self,path,protect=()):
-        """Retry only an explicit capacity rejection, preserving pending work."""
-        from .run_log import TICK_LOGS_KEPT, RUN_LOGS_KEPT, log_name
-        try:self.upload(path)
-        except RuntimeError as exc:
-            if 'file_count limited' not in str(exc):raise
-            # At capacity, give up read grace first (never the live pointer,
-            # committed run history or explicit protection), then excess tick
-            # and run logs, the oldest diagnostic, and finally covered inputs.
-            # Stop after the first cleanup that frees space.
-            incoming=path.name if path.name.startswith('run-log-') else log_name()
-            for cleanup in (lambda:self.prune_snapshots(SNAPSHOTS_KEPT,{path.name,*protect},read_grace=False),
-                            lambda:self.prune_logs(TICK_LOGS_KEPT,tick=True,
-                                                  incoming=path.name if path.name.startswith('tick-log-') else None),
-                            lambda:self.prune_logs(RUN_LOGS_KEPT,tick=False,incoming=incoming),
-                            lambda:self.evict_oldest_log({path.name,*protect}),
-                            self.prune_ingested):
-                if cleanup():break
-            self.upload(path)
+        return _upload_with_retention(self,lambda:self.upload(path),path.name,protect)
+
     def snapshot_rows(self,rel):
         raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
                      '--jq','.[]|select(.name|startswith("state-"))|[.id,.name,.created_at]|@tsv')
@@ -356,7 +372,7 @@ class Releases:
         if rel is None:return 0
         try:pointer=json.loads(rel.get('body') or '{}')
         except (TypeError,ValueError):return 0
-        if not isinstance(pointer,dict) or pointer.get('schema_version')!=1:return 0
+        if not cma_journal.valid_pointer(pointer):return 0
         if not isinstance(pointer.get('snapshot'),dict):return 0
         current=(pointer.get('snapshot') or {}).get('name')
         if not current:return 0
@@ -384,31 +400,35 @@ class Releases:
             finally:db.close()
 
     def prune_ingested(self,receipts=None):
-        """Delete only identities receipted in the oldest retained run final."""
+        """Sweep unreferenced CMA assets and durably covered input identities."""
+        from .send_journal import native
         rel=self.release()
         if rel is None:return 0
         pointer=json.loads(rel.get('body') or '{}')
-        if not pointer.get('snapshot'):return 0
+        if not cma_journal.valid_pointer(pointer) or not pointer.get('snapshot'):return 0
         history=pointer.get('run_history',[])
-        if len(history)<SNAPSHOTS_KEPT-1:return 0
-        if receipts is None:receipts=self.snapshot_receipts(pointer['snapshot'])
-        if not receipts:return 0
-        oldest_generation=history[-1].get('generation')
-        if oldest_generation is not None:
-            receipts={identity:first for identity,first in receipts.items() if first<=oldest_generation}
-            if not receipts:return 0
-        oldest=self.snapshot_receipts(history[-1])
-        covered={identity for identity,first in receipts.items() if oldest.get(identity)==first}
-        if not covered:return 0
+        covered=set()
+        if len(history)>=SNAPSHOTS_KEPT-1:
+            if receipts is None:receipts=self.snapshot_receipts(pointer['snapshot'])
+            oldest_generation=history[-1].get('generation')
+            if oldest_generation is not None:
+                receipts={identity:first for identity,first in receipts.items() if first<=oldest_generation}
+            if receipts:
+                oldest=self.snapshot_receipts(history[-1])
+                covered={identity for identity,first in receipts.items() if oldest.get(identity)==first}
         raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
                      '--jq','.[]|[.id,.name,.created_at,(.digest // "")]|@tsv')
-        victims=[]
+        victims=[];journals=[]
         for line in raw.decode().splitlines():
             if not line.strip():continue
             asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
-            identity=input_identity({'id':asset_id,'name':name,'digest':asset_digest or None})
-            if name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and identity in covered:
+            asset={'id':asset_id,'name':name,'digest':asset_digest or None}
+            if name.startswith('cma-journal-'):
+                journals.append(asset)
+            elif name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and input_identity(asset) in covered:
                 victims.append((asset_id,name))
+        if journals:
+            victims.extend((a['id'],a['name']) for a in native('prune',pointer=pointer,assets=journals,covered={}))
         deleted=0
         for asset_id,_ in units(self,'input-prune',victims,key=lambda r:r[0]):
             self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset_id}');deleted+=1
@@ -420,21 +440,21 @@ class Releases:
         rel=self.release()
         if rel is None:return 0
         pointer=json.loads(rel.get('body') or '{}')
+        if not cma_journal.valid_pointer(pointer) or not pointer.get('snapshot'):return 0
         plan=native('prune-coverage',pointer=pointer,receipts=receipts)
         oldest=plan['snapshot'];eligible=plan['receipts']
-        if not eligible:return 0
         cache=getattr(self,'_journal_coverage_cache',None)
-        if cache is None or cache[0]!=oldest['name']:
+        if eligible and (cache is None or cache[0]!=oldest['name']):
             cache=(oldest['name'],self.snapshot_receipts(oldest))
             self._journal_coverage_cache=cache
         raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
-                     '--jq','.[]|select(.name|startswith("send-journal-"))|[.id,.name,(.digest // "")]|@tsv')
+                     '--jq','.[]|select(.name|startswith("send-journal-") or startswith("cma-journal-"))|[.id,.name,(.digest // "")]|@tsv')
         assets=[]
         for line in raw.decode().splitlines():
             if not line.strip():continue
             asset_id,name,asset_digest=(line.split('\t')+[''])[:3]
             assets.append({'id':asset_id,'name':name,'digest':asset_digest or None})
-        victims=native('prune', assets=assets, covered=eligible, retained=cache[1])
+        victims=native('prune', pointer=pointer, assets=assets, covered=eligible, retained=cache[1] if eligible else {})
         for asset in victims:
             self.run('api','-X','DELETE',f'repos/{self.repo}/releases/assets/{asset["id"]}')
         return len(victims)
@@ -552,7 +572,7 @@ class Ledger:
         if rel:
             for attempt in range(SNAPSHOT_READ_ATTEMPTS):
                 pointer=json.loads(rel.get('body') or '{}')
-                require(pointer.get('schema_version')==1,'Unknown control ledger')
+                require(cma_journal.valid_pointer(pointer),'Unknown control ledger')
                 snap=pointer.get('snapshot')
                 if operator_read:
                     from .operator_snapshot import plan
@@ -579,11 +599,15 @@ class Ledger:
                                {**snap,'generation':self.generation,'run_id':self.published_run})
                 self.run_history=pointer.get('run_history',[])[:SNAPSHOTS_KEPT-1]
                 break
+        if rel and not self.operator_committed and 'cma_journal' in pointer:
+            cma_journal.restore(self, pointer)
         if recording.enabled():recording.pointer('start', json.loads(rel.get('body') or '{}') if rel else None)
         if recording.enabled():
             self._recording_baseline=recording.snapshot_index(self.folder/'state.sqlite3')
             self._recording_saved_input=recording.snapshot_receipt(self.folder/'state.sqlite3',self.snapshot)
         self.tasks=Tasks(self.folder/'state.sqlite3')
+        self._cma_journal = (cma_journal.Journal(self) if not operator_read and
+                             callable(getattr(releases,'cma_checkpoint',None)) else None)
     def version(self):
         # Queue writes use a second connection to this same SQLite file.
         # total_changes alone would miss its send-intent/send-call markers.
@@ -613,6 +637,10 @@ class Ledger:
             # A fresh process has no saved_version yet. Repointing at the same
             # bytes within the same run adds no new checkpoint or coverage.
             path.unlink();self.saved_version=version;self.last_saved_at=self.clock()
+            if self._cma_journal:
+                self._cma_journal.mark(self,{'schema_version':1,'generation':self.generation,
+                    'snapshot':{'name':target.name,'sha256':sha},'run_id':self.run_id,
+                    'run_history':self.run_history})
             return False
         path.rename(target)
         upload=getattr(self.releases,'upload_retained',self.releases.upload)
@@ -622,9 +650,11 @@ class Ledger:
             # The previous live pointer is the last committed snapshot of that
             # run, including a run interrupted before its final-save phase.
             history=[self.snapshot,*history][:SNAPSHOTS_KEPT-1]
-        self.releases.pointer({'schema_version':1,'generation':generation,
+        pointer={'schema_version':1,'generation':generation,
             'snapshot':{'name':target.name,'sha256':sha},
-            'run_id':self.run_id,'run_history':history},self.folder)
+            'run_id':self.run_id,'run_history':history}
+        self.releases.pointer(pointer,self.folder)
+        if self._cma_journal:self._cma_journal.mark(self,pointer)
         self.generation=generation;self.current=target.name
         self.snapshot={'name':target.name,'sha256':sha,'generation':generation,'run_id':self.run_id}
         self.published_run=self.run_id;self.run_history=history
@@ -692,7 +722,7 @@ class Ledger:
         known=self.ingestion_receipts()
         self.tasks.db.executemany('DELETE FROM input_asset_receipts WHERE identity=?',
                                   ((identity,) for identity in known if identity not in present_identities
-                                   and not json.loads(identity)[1].startswith('send-journal-')))
+                                   and not json.loads(identity)[1].startswith(('send-journal-','cma-journal-'))))
         # Legacy snapshots have no receipts. Give-ups remain authoritative;
         # seed fresh identity coverage without retrying or changing counters.
         given_up=given_up_digests(retained)
@@ -2109,7 +2139,8 @@ def sandbox_failure(ledger,cma,row,pool=None):
                           stalled='provisioning' if stalled else None, group=pool.group(row))
     key='outreach-sandbox-failure-'+row['request_hash']+'-'+str(data.get('sandbox_failures',0))
     data['sandbox_failure_intent']={'sandbox_id':sid,'agent_id':data.get('agent_id'),'key':key}
-    row=ledger.tasks.update(row['id'],row['revision'],row['state'],data);ledger.save(force=True)
+    row=ledger.tasks.update(row['id'],row['revision'],row['state'],data)
+    cma_journal.checkpoint(ledger,'sandbox-failure',key,row)
     cleanup=cma.retire(data['agent_id'],key,
         sid if sandbox.get('status')=='failed' and not (known_failed or {}).get('lifecycle_stall') else None) if data.get('agent_id') else {}
     history=[*data.get('sandbox_failure_history',[]),{'sandbox_id':sid,'agent_id':data.get('agent_id'),
@@ -2145,10 +2176,10 @@ def admission_rejected(ledger,cma,row,exc):
         history.append(rejection_detail(exc))
         data['admission_rejection_ticks']=data.get('admission_rejection_ticks',0)+1
     row=ledger.tasks.update(row['id'],row['revision'],'admission-unknown',data)
-    ledger.save(force=True)
+    key='outreach-admission-retire-'+row['request_hash']+'-'+str(data.get('admission_rejections',0))
+    cma_journal.checkpoint(ledger,'admission-rejected',key,row)
     if data['admission_rejection_ticks']<3:return row
-    data['cleanup']=cma.retire(data['agent_id'],
-        'outreach-admission-retire-'+row['request_hash']+'-'+str(data.get('admission_rejections',0)),
+    data['cleanup']=cma.retire(data['agent_id'],key,
         data.get('owned_sandbox_id'),previous=data.get('cleanup'),now=ledger.tasks.clock())
     if not data['cleanup'].get('deleted'):
         return ledger.tasks.update(row['id'],row['revision'],row['state'],data)
@@ -3271,10 +3302,17 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 continue
             history_retired+=1
             with retirement_time():
+                key='outreach-retire-history-'+row['request_hash']+'-'+str(index)
+                if isinstance(getattr(ledger,'_cma_journal',None),cma_journal.Journal):
+                    try:cma_journal.checkpoint(ledger,'history-retire',key,row)
+                    except Exception as exc:
+                        # No CMA attempt occurred. Leave the entry due for the next tick.
+                        print('history-retire checkpoint failed '+type(exc).__name__,file=sys.stderr)
+                        if tick:tick.pending.setdefault('advance',[]).append(original['id'])
+                        continue
                 retire_started=advance_clock();retire_timed_out=False
                 try:
-                    entry['cleanup']=cma.retire(entry['agent_id'],
-                        'outreach-retire-history-'+row['request_hash']+'-'+str(index),None,
+                    entry['cleanup']=cma.retire(entry['agent_id'],key,None,
                         previous=entry.get('cleanup'),now=tasks.clock())
                     if cleanup.get('retire_backoff_seconds'):
                         entry['cleanup']['retire_backoff_seconds']=cleanup['retire_backoff_seconds']
@@ -3622,7 +3660,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             data=sandbox_lifecycle.native('create-attempt',task=row,now=tasks.clock())
                             row=tasks.update(row['id'],row['revision'],row['state'],data)
                         with measure(ledger,'provision-checkpoint'):
-                            ledger.save(force=True)  # Original create body/key precede CMA creation.
+                            cma_journal.checkpoint(ledger,'create',data['create_key'],row)
                         try:
                             with measure(ledger,'provision-create'):
                                 op=cma.create(data['create_body'],data['create_key'])
@@ -3699,7 +3737,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         admission_rejected(ledger,cma,row,None);continue
                     command=admission_command(data)
                     with measure(ledger,'admit-checkpoint'):
-                        ledger.save(force=True)  # Agent, pool entry and exact command precede admission.
+                        cma_journal.checkpoint(ledger,'admit',command['command_key'],row)
                     try:
                         with measure(ledger,'admit-receipt'):
                             receipt=cma.admit(data['agent_id'],command['prompt'],command['command_key'])
@@ -3881,14 +3919,14 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                          recheck.attempt(ledger,'retire',row['id'],data['agent_id'])), retirement_time():
                     if not ready:continue
                     if pool:pool.observe_live(current_rows())
-                    ledger.save(force=True)
                     retire_key='outreach-retire-'+row['request_hash']
                     if data.get('execution_restart'):retire_key+='-execution-'+data['execution_restart']
                     prior_attempts=cleanup.get('cleanup_attempts',0)
-                    retire_started=advance_clock();retire_timed_out=False
                     acknowledgement=cleanup.get('operator_check_acknowledged')
                     if acknowledgement:retire_key+='-ack-'+acknowledgement
                     if prior_attempts:retire_key+='-retry-'+str(prior_attempts)
+                    cma_journal.checkpoint(ledger,'retire',retire_key,row)
+                    retire_started=advance_clock();retire_timed_out=False
                     try:
                         result=cma.retire(data['agent_id'],retire_key,owned_sandbox,
                                           previous=cleanup,now=tasks.clock())

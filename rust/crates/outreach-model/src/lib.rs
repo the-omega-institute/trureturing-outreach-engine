@@ -1,4 +1,5 @@
 //! Read models for the Python-owned ledger. Unknown JSON fields stay in canon.
+pub mod cma_journal;
 use outreach_canon::{CanonValue, Error, Result, Value, canonical, python_eq};
 use std::{fmt, str::FromStr};
 

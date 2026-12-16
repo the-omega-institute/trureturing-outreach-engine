@@ -23,6 +23,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::cma_journal::SCHEMA {
+        let response = if request["operation"] == "restore" {
+            let directory = std::path::PathBuf::from(
+                std::env::args_os().nth(1).ok_or("Missing restore folder")?,
+            );
+            outreach_ledger::cma_journal::restore(
+                &directory.join("state.sqlite3"),
+                &request["pointer"],
+                |name| Ok(std::fs::read(directory.join(name))?),
+            )?;
+            Value::Bool(true)
+        } else {
+            outreach_core::cma_journal::request(&request)?
+        };
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.send-journal-io.v1" {
         let mut store = outreach_live::github::Gh {
             repository: request["repository"]
@@ -35,6 +52,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let response = if request["operation"] == "inventory" {
             store.send_journal_assets(&request["release_id"])
+        } else if request["operation"] == "cma-checkpoint" {
+            store
+                .cma_checkpoint(&request["release_id"], &request["receipt"])
+                .or_else(|e| {
+                    if e.summary["code"] == "file_count limited" {
+                        Ok(object([("error", e.summary["code"].clone())]))
+                    } else {
+                        Err(e)
+                    }
+                })
         } else {
             store.send_checkpoint(&request["release_id"], &request["receipt"])
         }

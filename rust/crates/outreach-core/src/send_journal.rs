@@ -1,7 +1,7 @@
 //! Small immutable mail barriers. The adapter executes effects; this reducer
 //! owns their order, byte identity, binding validation and conservative replay.
 use crate::{array, object, s, string, validation::require};
-use outreach_canon::{Result, Value, canonical, digest, sha256};
+use outreach_canon::{Error, Result, Value, canonical, digest, sha256};
 
 pub const PREFIX: &str = "send-journal-";
 pub const MAX_RECEIPT: usize = 2048;
@@ -316,11 +316,15 @@ pub fn authorize_resolution(value: &Value, secret: &str) -> Result<()> {
     )
 }
 
-/// Only exact identities covered by every retained snapshot can disappear.
+fn journal_asset(name: &str) -> bool {
+    (name.starts_with(PREFIX) && name.ends_with(".json"))
+        || crate::cma_journal::asset_hash(name).is_some()
+}
+
 pub fn prune_coverage(input: &Value) -> Result<Value> {
     let history = array(&input["pointer"]["run_history"]);
     let mut receipts = object([]);
-    let snapshot = if input["pointer"]["schema_version"] == 1 && history.len() >= 2 {
+    let snapshot = if crate::cma_journal::assets(&input["pointer"]).is_ok() && history.len() >= 2 {
         history.last().cloned().unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -331,8 +335,7 @@ pub fn prune_coverage(input: &Value) -> Result<Value> {
     ) {
         for (identity, first) in current {
             if first.as_u64().is_some_and(|n| n <= generation)
-                && outreach_canon::parse(identity)
-                    .is_ok_and(|id| s(&id[1]).starts_with(PREFIX) && s(&id[1]).ends_with(".json"))
+                && outreach_canon::parse(identity).is_ok_and(|id| journal_asset(s(&id[1])))
             {
                 receipts[identity] = first.clone();
             }
@@ -342,14 +345,46 @@ pub fn prune_coverage(input: &Value) -> Result<Value> {
 }
 
 pub fn prune(input: &Value) -> Result<Value> {
+    // CMA restore follows pointer names exclusively. A failed upload or
+    // changed listing digest may never have a matching identity receipt.
+    let mut protected = std::collections::BTreeSet::new();
+    if let Some(pointer) = input.get("pointer") {
+        crate::cma_journal::assets(pointer)?;
+        if !pointer["snapshot"].is_object()
+            || pointer.get("run_history").is_some_and(|v| !v.is_array())
+        {
+            return Err(Error::new("Invalid journal retention pointer"));
+        }
+        for entry in std::iter::once(pointer).chain(array(&pointer["run_history"])) {
+            if let Some(chain) = entry.get("cma_journal") {
+                for asset in chain
+                    .as_array()
+                    .ok_or_else(|| Error::new("Invalid retained journal"))?
+                {
+                    protected.insert(
+                        asset["name"]
+                            .as_str()
+                            .ok_or_else(|| Error::new("Invalid retained asset"))?,
+                    );
+                }
+            }
+        }
+    }
     let mut victims = vec![];
     for asset in array(&input["assets"]) {
-        let identity = outreach_canon::input_identity(asset)?;
-        if s(&asset["name"]).starts_with(PREFIX)
-            && s(&asset["name"]).ends_with(".json")
-            && input["covered"].get(&identity).is_some_and(|first| {
-                input.get("retained").is_none() || input["retained"].get(&identity) == Some(first)
-            })
+        let name = s(&asset["name"]);
+        let eligible =
+            if input.get("pointer").is_some() && crate::cma_journal::asset_hash(name).is_some() {
+                !protected.contains(name)
+            } else {
+                let identity = outreach_canon::input_identity(asset)?;
+                journal_asset(name)
+                    && input["covered"].get(&identity).is_some_and(|first| {
+                        input.get("retained").is_none()
+                            || input["retained"].get(&identity) == Some(first)
+                    })
+            };
+        if eligible
             && asset["id"]
                 .as_str()
                 .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))

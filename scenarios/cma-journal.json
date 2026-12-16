@@ -1,0 +1,21 @@
+{
+  "start": [0, 1, 2],
+  "end": [7, 1, 2],
+  "counts": {"task":1,"event":1,"state":1},
+  "current": {"id":"job","revision":3,"request_hash":"synthetic"},
+  "pointer": {
+    "schema_version": 1,
+    "generation": 7,
+    "snapshot": {"name":"state-test.sqlite3","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  },
+  "intent": {"action":"admit","key":"retry","task_id":"job","revision":3,"request_hash":"synthetic"},
+  "delta": {
+    "tasks": [{
+      "id":"job","revision":3,"old_revision":2,"old_hash":"synthetic","request_hash":"synthetic",
+      "request":"{}","owner":"synthetic","kind":"research","state":"admitting","updated":123.5,
+      "data":"{\"agent_id\":\"agent\",\"command_key\":\"first\",\"prompt\":\"original\",\"repairs\":[{\"command_key\":\"retry\",\"prompt\":\"exact\\ncorrection\"}]}"
+    }],
+    "events": [{"seq":4,"id":"job","state":"admitting","revision":3,"at":123.5,"data":"{}"}],
+    "state": [{"key":"sandbox_pool","payload":"[{\"intent\":{\"action\":\"revive\",\"key\":\"resume\"},\"sandbox_id\":\"shared\"}]"}]
+  }
+}

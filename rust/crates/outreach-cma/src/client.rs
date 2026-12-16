@@ -405,6 +405,16 @@ impl<T: Transport, C: Credentials, P: TimePort> Agents for Cma<T, C, P> {
     fn agent(&mut self, agent: &str) -> StageResult<Value> {
         Ok(self.get(&format!("/api/v1/agents/{}", id(agent)?))?)
     }
+    fn agent_with_timeout(&mut self, agent: &str, seconds: f64) -> StageResult<Value> {
+        Ok(self.request_bounded(
+            &format!("/api/v1/agents/{}", id(agent)?),
+            "GET",
+            None,
+            None,
+            false,
+            Some(std::time::Duration::from_secs_f64(seconds)),
+        )?)
+    }
     fn agent_sandbox(&mut self, sandbox: &str) -> StageResult<Value> {
         CmaPool::sandbox(self, sandbox)
     }

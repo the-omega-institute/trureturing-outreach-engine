@@ -147,6 +147,57 @@ def candidates():
         yield c
     c=base('final-message-only');c['provider']['output']=[{'type':'message','content':[{'type':'output_text','text':'old progress'}]},{'type':'tool','content':[]},{'type':'message','content':[{'type':'output_text','text':json.dumps(result())}]}];yield c
     c=base('read-capacity-deferred','read');c['artifact']=artifact();c['read_remaining']=2;c['read_unit_remaining']=240;c['provider']['artifact_errors']=[{'type':'RuntimeError','message':'file_capacity'}];yield c
+    for code, message in [
+        ('insufficient_credits', 'The model billing account has insufficient credits (HTTP 402).'),
+        ('upstream_rate_limited', 'The upstream model service is limiting requests.'),
+        ('upstream_unavailable', 'The upstream model service is temporarily unavailable.'),
+        ('upstream_timeout', 'The upstream model service timed out.'),
+        ('runtime_lost', 'The Agent runtime was lost.'),
+        ('agent_turn_no_progress', 'The Agent turn made no progress.'),
+        ('provider_turn_failed', 'The provider reported an error while processing this Turn.'),
+        ('agent_log_capacity_exceeded', 'This Agent cannot continue because its conversation history is full.'),
+        ('request_too_large', 'Request exceeds the limit.'),
+        ('payload_too_large', 'Payload exceeds the limit.'),
+        ('context_length_exceeded', 'Context exceeds the limit.'),
+        ('input_too_large', 'Input exceeds the limit.'),
+        ('prompt_too_large', 'Prompt exceeds the limit.'),
+        ('AGENT_TURN_FAILED', 'Transport error'),
+        ('Agent_Turn_Failed', '402 Payment Required'),
+    ]:
+        for operation in (('classify','advance') if code in {'runtime_lost','provider_turn_failed','agent_turn_no_progress'} else ('classify',)):
+            c=base(operation+'-'+code.lower().replace('_','-')+('-credit' if message.startswith('402') else ''),operation)
+            c['provider']['response_error']={'code':code,'message':message}
+            yield c
+    for attempt in range(3):
+        c=base('turn-continue-'+str(attempt),'advance')
+        c['provider']['response_error']={'code':'agent_turn_failed','message':'The Agent run failed.'}
+        if attempt:
+            row(c)['data']['turn_continuations']=attempt
+        yield c
+    for name in ('replay','lost','wait'):
+        c=base('turn-'+name,'advance','admission-unknown')
+        row(c)['data'].update(turn_continuations=1,
+            turn_commands=[dict(command_key='saved-continuation-key',prompt='Continue the original task.',
+                                source_response_id='resp_original')],
+            recovery=dict(status='retry-scheduled',attempts=1,error_class='turn-failed',
+                          next_at=c['now']+int(name=='wait')))
+        if name=='lost':c['provider']['admit_error']={'type':'TimeoutError','message':'Receipt lost'}
+        yield c
+    for status in ('stopped','deleted','failed','ready','paused','starting','refused','replay-refused'):
+        replay=status=='replay-refused'
+        c=base('turn-runtime-'+status,'advance','admission-unknown' if replay else 'admitting')
+        c['tick_seconds']=15
+        error={'code':'provider_turn_failed' if replay else 'runtime_lost'}
+        row(c)['data'].update(turn_continuations=1,response_error=error,response_status='failed',
+            turn_commands=[dict(command_key='original-key',prompt='Continue.',error=error,
+                                source_response_id='resp_original')],
+            recovery=dict(status='retry-scheduled',attempts=1,error_class='turn-failed',next_at=c['now']))
+        if status.endswith('refused'):
+            body={'error':{'code':'agent_command_not_admissible'}}
+            c['provider']['admit_error']=dict(type='HTTPError',status=409,message='HTTP Error 409: Conflict',
+                body=base64.b64encode(json.dumps(body).encode()).decode())
+        else:c['provider']['probe_status']=status
+        yield c
     for name in ('corrected','repair-limit','lost-repair','replay-repair'):
         c=base('advance-'+name,'advance','held',dict(agent_id='agt_original',response_id='resp_original',response_text=json.dumps(result(unexpected=True)),reason=control.RESULT_REPAIR_REASON+'old diagnosis',repair_error='Exact original error',repair_attempts=1 if name=='repair-limit' else 0))
         if name=='repair-limit':c['provider']['result']['unexpected']=True
@@ -419,6 +470,7 @@ class Provider:
         return {'status':provider.get('probe_status','ready')}
     def response(self,response):
         p=self.case['provider'];self.clock[0]=p.get('response_elapsed',self.clock[0]);v=copy.deepcopy(p['result']);
+        if 'response_error' in p:return {'status':'failed','error':p['response_error']}
         if response=='resp_running' and isinstance(v,dict):
             v['task_id']='running'
             for a in v['artifacts']:a['release_tag']='outreach-task-running'

@@ -19,6 +19,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == "outreach.turn-admission.v1" {
+        let response = outreach_core::turn_recovery::admission(&request, &request["recovery"]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.turn-recovery.v1" {
+        let response = outreach_core::turn_recovery::plan(
+            &request["data"],
+            &request["response"],
+            &request["recovery"],
+            request["now"]
+                .as_f64()
+                .ok_or("Missing turn recovery clock")?,
+        )?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.inputs-bundle.v1" {
         let response = inputs_bundle::request(&request);
         println!("{}", dumps(&response, SerializeOptions::default())?);

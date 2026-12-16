@@ -2448,7 +2448,19 @@ def sandbox_failure(ledger,cma,row,pool=None):
     sid=data.get('sandbox_id') or data.get('pool_sandbox_id') or data.get('owned_sandbox_id')
     agent={}
     if data.get('agent_id'):
-        agent=cma.request('/api/v1/agents/'+data['agent_id'])
+        path='/api/v1/agents/'+data['agent_id']
+        command=pending_turn(data) if row['state'] in {'admitting','admission-unknown'} else None
+        if command and failure_code(command.get('error'))=='runtime_lost':
+            tick=getattr(ledger,'tick',None)
+            clock=tick.clock if tick else time.monotonic
+            deadline=min(clock()+30,tick.limit()) if tick else clock()+30
+            if clock()>=deadline:return True
+            with artifact_io_budget(clock,deadline):
+                agent=cma.request(path)
+            if turn_admission_stopped(ledger,row,agent_status=agent.get('status')):return True
+            if tick and clock()>=tick.limit():return True
+        else:
+            agent=cma.request(path)
         sid=sid or (agent.get('sandbox') or {}).get('id')
     known_failed=next((e for e in pool.failed if e['sandbox_id']==sid),None) if pool and isinstance(pool.failed,list) else None
     sandbox=({'status':'failed'} if known_failed else pool.observed[sid]
@@ -2583,10 +2595,14 @@ def runtime_guard(ledger,cma,row,response,config):
     return row
 
 
+def failure_code(error):
+    return str(error.get('code') or '').lower() if isinstance(error,dict) else ''
+
+
 def transport_failure(response):
     error=response.get('error') or {}
     return (response['status']=='failed' and isinstance(error,dict) and
-            error.get('code')=='agent_turn_failed' and
+            failure_code(error)=='agent_turn_failed' and
             any(s in str(error.get('message') or '').lower() for s in
                 ('stream disconnected','transport error','network error','connection reset',
                  'connection aborted','connection lost','broken pipe','unexpected eof',
@@ -2595,18 +2611,24 @@ def transport_failure(response):
 
 def credit_failure(response):
     error=response.get('error') or {}
-    return (isinstance(error,dict) and error.get('code')=='agent_turn_failed' and
+    code=failure_code(error)
+    return (code=='insufficient_credits' or code=='agent_turn_failed' and
             any(s in str(error.get('message') or '').lower() for s in
                 ('insufficient_credits','402 payment required')))
+
+
+REQUEST_TOO_LARGE=re.compile(r'\b413\b|\b(?:request(?: body)?|payload|input|prompt)(?: is)?[ _-]too[ _-]large\b|'
+                             r'\bcontext[ _-]length[ _-]exceeded\b')
 
 
 def execution_failure_class(error):
     """Classify terminal execution errors, never uncertain API observations."""
     if not isinstance(error,dict):return 'rate-limit' if transient_http_status(error) else 'unknown'
-    code=str(error.get('code') or '').lower()
+    code=failure_code(error)
     message=str(error.get('message') or '').lower()
     if credit_failure({'error':error}):return 'credit'
-    if code in {'rate_limit_exceeded','rate_limit_error'} or (code=='agent_turn_failed' and
+    if code in {'rate_limit_exceeded','rate_limit_error','upstream_rate_limited',
+                'upstream_unavailable','upstream_timeout'} or (code=='agent_turn_failed' and
             any(s in message for s in ('429 too many requests','rate limit','rate_limit'))):
         return 'rate-limit'
     # Transient refusals that retry safely with backoff: CMA reports the prompt
@@ -2625,10 +2647,13 @@ def execution_failure_class(error):
         return 'rate-limit'
     if code in {'','http_error','agent_turn_failed'} and transient_http_status(error):
         return 'rate-limit'
-    if code in {'request_too_large','payload_too_large'} or (code=='agent_turn_failed' and
-            re.search(r'\b413\b',message)):
+    continuation=code in {'agent_turn_failed','runtime_lost','provider_turn_failed','agent_turn_no_progress'}
+    if (code=='agent_log_capacity_exceeded' or REQUEST_TOO_LARGE.search(code) or
+            error.get('http_status',error.get('status'))==413 or
+            (continuation or code in {'','http_error'}) and REQUEST_TOO_LARGE.search(message)):
         return 'request-too-large'
     if transport_failure({'status':'failed','error':error}):return 'network'
+    if continuation:return 'turn-failed'
     return 'unknown'
 
 
@@ -2760,6 +2785,27 @@ def recover_execution_failure(ledger,row,response,config):
     data=dict(row['data']);error=response.get('error')
     error_class=('runtime-guard' if any(c['kind']=='cancel' for c in
                  data.get('runtime_guard',{}).get('controls',[])) else execution_failure_class(error))
+    plan=None
+    if error_class=='turn-failed' and response.get('status')=='failed':
+        from .note_chain import call_native
+        plan=call_native({
+            'schema':'outreach.turn-recovery.v1','now':ledger.tasks.clock(),
+            'data':{k:data[k] for k in ('agent_id','response_id','turn_continuations','turn_commands',
+                                         'cleanup','runtime_guard') if k in data},
+            'response':{'status':'failed','error':error},'recovery':config.get('recovery',{})},
+            program='outreach-creation-recovery',label='Turn recovery')
+        if plan is None:error_class='unknown'
+    if plan is not None:
+        require(plan and plan['state'] in {'admitting','failed'},'Invalid continuation decision')
+        data.pop('last_error',None);data.pop('reason',None)
+        data.update(plan['fields'])
+        row=ledger.tasks.update(row['id'],row['revision'],plan['state'],data)
+        ledger.save(force=True)
+        if row['state']=='admitting':
+            print('turn-continue',row['id'],'n='+str(data['turn_continuations']),file=sys.stderr,flush=True)
+        elif data['recovery']['suggested_exit']=='rewrite-task':
+            print('turn-continue-exhausted',row['id'],file=sys.stderr,flush=True)
+        return row
     counter='rate_limit_retries' if error_class=='rate-limit' else 'transport_retries'
     attempts=data.get(counter,0) if error_class in {'rate-limit','network'} else 0
     limit=rate_limit_budget(config)
@@ -2815,10 +2861,15 @@ def recover_execution_failure(ledger,row,response,config):
 
 
 def reclassified_retry(data):
-    """A failure parked as unknown whose saved error is now a known transient."""
+    """Only legacy message matches can reopen a parked unknown failure."""
     recovery=data.get('recovery') or {}
-    return (recovery.get('status')=='needs-operator' and recovery.get('error_class')=='unknown'
-            and (execution_failure_class(data.get('response_error'))=='rate-limit' or saved_http_failure(data)))
+    if recovery.get('status')!='needs-operator' or recovery.get('error_class')!='unknown':return False
+    error=data.get('response_error')
+    code=failure_code(error)
+    if code not in {'','http_error','agent_turn_failed'}:return False
+    message=error.get('message') if isinstance(error,dict) else error
+    return bool(saved_http_failure(data) or
+                execution_failure_class({'code':code,'message':message or ''})=='rate-limit')
 
 
 def recover_execution_failures(ledger,cma,config,*,rows=None):
@@ -2873,6 +2924,15 @@ def recover_execution_failures(ledger,cma,config,*,rows=None):
                 data.pop('last_error',None);data.pop('reason',None)
                 ledger.tasks.update(row['id'],row['revision'],'running',data);ledger.save();continue
             error=response.get('error')
+        # Rows without a recovery record (including legacy response lookups)
+        # must not acquire a new retry policy merely by upgrading the engine.
+        if failure_code(error) in {'runtime_lost','provider_turn_failed','agent_turn_no_progress',
+                                   'upstream_rate_limited','upstream_unavailable','upstream_timeout'}:
+            if data.get('response_error')!=error or data.get('recovery',{}).get('status')=='lookup-pending':
+                data.update(response_error=error,recovery={'status':'needs-operator','error_class':'unknown',
+                            'attempts':0,'suggested_exit':'rewrite-task'})
+                ledger.tasks.update(row['id'],row['revision'],'failed',data);ledger.save()
+            continue
         if credit_failure({'error':error}):
             if http_error:
                 data.update(reason='Original CMA response ended failed',response_error=error)
@@ -2938,15 +2998,36 @@ class CreditGate:
             self.save()  # The caller force-saves before create/admit.
 
 
+COMMAND_LISTS=('credit_commands','transport_commands','rate_limit_commands','turn_commands','repairs')
+
+
 def admission_command(data):
-    for key in ('credit_commands','transport_commands','rate_limit_commands','repairs'):
+    for key in COMMAND_LISTS:
         if data.get(key) and not data[key][-1].get('response_id'):return data[key][-1]
     return data
 
 
+def pending_turn(data):
+    commands=data.get('turn_commands')
+    if commands and commands[-1] is admission_command(data):return commands[-1]
+
+
+def turn_admission_stopped(ledger,row,**observation):
+    from .note_chain import call_native
+    data=row['data']
+    decision=call_native({'schema':'outreach.turn-admission.v1','recovery':data.get('recovery',{}),
+                          **observation},program='outreach-creation-recovery',label='Turn admission')
+    if decision in ('continue','unhandled'):return False
+    if decision=='defer':return True
+    require(isinstance(decision,dict) and decision['recovery']['status']=='needs-operator',
+            'Invalid continuation retirement decision')
+    ledger.tasks.update(row['id'],row['revision'],'failed',{**data,**decision})
+    ledger.save(force=True)
+    return True
+
+
 def response_command(data):
-    return next((c for c in [*data.get('credit_commands',[]),*data.get('transport_commands',[]),
-                            *data.get('rate_limit_commands',[]),*data.get('repairs',[])]
+    return next((c for key in COMMAND_LISTS for c in data.get(key,[])
                  if c.get('response_id')==data['response_id']),data)
 
 
@@ -4061,7 +4142,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         if data.get('credit_recovered'):data['command_key']+='-credit-recovery'
                         if data.get('execution_restart'):data['command_key']+='-execution-'+data['execution_restart']
                         row=tasks.update(row['id'],row['revision'],'admitting',data);ledger.save()
-            if row['state']=='admitting' and sandbox_failure(ledger,cma,row,failure_pool):continue
+            # Saved continuations already observed this Agent before admission.
+            if row['state']=='admitting' and not pending_turn(data) and sandbox_failure(ledger,cma,row,failure_pool):continue
             if row['state']=='credit-wait':
                 if (config['paused'] or not config['kinds'].get(row['kind'],False)
                         or data.get('credit_retry_exhausted') or not credit.allow(row)):continue
@@ -4083,11 +4165,18 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     command=admission_command(data)
                     with measure(ledger,'admit-checkpoint'):
                         cma_journal.checkpoint(ledger,'admit',command['command_key'],row)
+                    if tick and tick.clock()>=tick.limit():continue
                     try:
                         with measure(ledger,'admit-receipt'):
                             receipt=cma.admit(data['agent_id'],command['prompt'],command['command_key'])
                     except Exception as exc:
                         status=getattr(exc,'code',None)
+                        if status==409 and command is pending_turn(data):
+                            body=rejection_detail(exc)['body']
+                            if isinstance(body,str):
+                                try:body=json.loads(body)
+                                except ValueError:body={}
+                            if turn_admission_stopped(ledger,row,http_status=status,body=body):continue
                         if (status==409 and command is not data and agent_retired(data)
                                 and data.get('recovery',{}).get('status')=='retry-scheduled'):
                             # A scheduled retry targeted an Agent that cleanup already
@@ -4726,7 +4815,7 @@ def _main(argv=None):
     p=commands.add_parser('todo');p.add_argument('--work',type=Path,required=True);p.add_argument('--format',choices=['md','json'],default='md')
     commands.add_parser('mathesis-test')
     p=commands.add_parser('requeue-large');p.add_argument('--task',required=True)
-    p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
+    p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True,action='append');p.add_argument('--reason',required=True)
     p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
     p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('pool-adopt');p.add_argument('--sandbox',required=True);p.add_argument('--workspace',required=True)
@@ -4769,16 +4858,33 @@ def _main(argv=None):
             finally:ledger.tasks.close()
         elif args.action=='requeue-failed':
             require(args.reason.strip(),'Recovery request needs a reason')
-            ledger=operator_ledger(releases,folder,lambda tasks:
-                require(tasks.get(args.task)['state']=='failed','Task is not failed'))
+            task_ids=list(dict.fromkeys(args.task))
+            # Preserve single-target committed-snapshot fallback. Batches bind
+            # every revision to one read, even when some tasks are ineligible.
+            probe=(lambda tasks:require(tasks.get(task_ids[0])['state']=='failed','Task is not failed'))
+            ledger=operator_ledger(releases,folder,probe if len(task_ids)==1 else None)
             try:
-                row=ledger.tasks.get(args.task)
-                require(row['state']=='failed','Only failed tasks may be requeued')
-                envelope={'schema_version':1,'task_id':row['id'],'request_hash':row['request_hash'],
-                          'failed_revision':row['revision'],'reason':args.reason}
-                secret=review_key()
-                envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
-                result=stage(envelope,'failed-requeue',releases,folder)
+                staged=[];skipped=[];failed=[];secret=None
+                snapshot='committed snapshot' if ledger.operator_committed else 'latest ledger'
+                for task_id in task_ids:
+                    try:row=ledger.tasks.get(task_id)
+                    except ValueError:
+                        skipped.append({'task_id':task_id,'state':'unknown','reason':f'Task missing from the {snapshot}'})
+                        continue
+                    if row['state']!='failed':
+                        skipped.append({'task_id':task_id,'state':row['state'],
+                                        'reason':f'Task not failed in the {snapshot}'})
+                        continue
+                    envelope={'schema_version':1,'task_id':row['id'],'request_hash':row['request_hash'],
+                              'failed_revision':row['revision'],'reason':args.reason}
+                    if secret is None:secret=review_key()
+                    envelope['signature']=hmac.new(secret.encode(),canonical(envelope).encode(),hashlib.sha256).hexdigest()
+                    try:receipt=stage(envelope,'failed-requeue',releases,folder)
+                    except Exception as exc:
+                        failed.append({'task_id':task_id,'error':type(exc).__name__})
+                        continue
+                    staged.append({'task_id':task_id,**receipt})
+                result=receipt if len(task_ids)==1 and staged else {'staged':staged,'skipped':skipped,'failed':failed}
             finally:ledger.tasks.close()
         elif args.action=='owner-draft-close':
             require(args.reason.strip(),'Owner-draft close needs a reason')
@@ -5072,6 +5178,8 @@ def _main(argv=None):
     output=(result if isinstance(result, str) else json.dumps(result,ensure_ascii=False,indent=2)+'\n')
     if args.output:args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(output)
     else:print(output,end='')
+    if args.action=='requeue-failed' and (failed or not staged):
+        raise SystemExit(1)
     if args.action=='doctor' and result['cma']['status']!='reachable':
         raise SystemExit(1)
 

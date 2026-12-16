@@ -1809,7 +1809,7 @@ class TransportTests(PoolFixture,unittest.TestCase):
         self.assertEqual(self.state(),[{**entry,'agents_placed':1}])
 
     def test_other_failures_retire_immediately_without_transport_retry(self):
-        for code,message in [('agent_turn_failed','tool execution failed'),
+        for code,message in [('agent_turn_failed','413 Payload Too Large'),
                              ('permission_denied',TRANSPORT_ERROR['message'])]:
             with self.subTest(code=code):
                 row=self.queue(code);self.cma.response=lambda _: {'status':'failed','error':{'code':code,'message':message}}

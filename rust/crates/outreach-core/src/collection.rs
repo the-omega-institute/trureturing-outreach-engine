@@ -519,8 +519,23 @@ fn collection_gates(r: &Replay<'_>, row: &Value, result: &Value) -> StageResult<
     )?;
     Ok(())
 }
-/// Completed-response branch only. Non-completed execution/recovery belongs to
-/// its coordinator slice and is never inferred as failure by this stage.
+
+fn retire_continuation(
+    r: &mut Replay<'_>,
+    p: &mut impl DeliveryPorts,
+    row: &mut Value,
+    fields: Value,
+) -> StageResult<()> {
+    let mut data = row["data"].clone();
+    data["reason"] = fields["reason"].clone();
+    data["recovery"] = fields["recovery"].clone();
+    update(r, row, "failed", &data)?;
+    p.save_forced(&r.tables)?;
+    Ok(())
+}
+
+/// Collect completed results or checkpoint a same-conversation continuation.
+/// Other terminal classes stay with their existing coordinator paths.
 #[allow(clippy::too_many_arguments)]
 fn collect(
     r: &mut Replay<'_>,
@@ -544,7 +559,8 @@ fn collect(
     } else {
         agents.response(s(&d["response_id"]))?
     };
-    if response["status"] != "completed" {
+    let turn = crate::turn_recovery::plan(&d, &response, &r.environment.config["recovery"], r.now)?;
+    if response["status"] != "completed" && turn.is_null() {
         return Ok(CollectionOutcome::Incomplete);
     }
     if d["recovery"]["scope"] == "observation" && d["recovery"]["status"] == "retry-scheduled" {
@@ -553,12 +569,25 @@ fn collect(
         update(r, &mut row, "running", &d)?;
         p.save(&r.tables)?;
     }
-    d["response_status"] = string("completed");
-    d["response_error"] = Value::Null;
     let credit = r.state("credit_block");
     if credit["probe_task"] == row["id"] {
         r.clear_state("credit_block")?;
     }
+    if !turn.is_null() {
+        remove(&mut d, &["last_error", "reason"]);
+        for (key, value) in turn["fields"].as_object().expect("turn fields") {
+            d[key] = value.clone();
+        }
+        update(r, &mut row, s(&turn["state"]), &d)?;
+        p.save_forced(&r.tables)?;
+        return Ok(if turn["state"] == "failed" {
+            CollectionOutcome::Complete
+        } else {
+            CollectionOutcome::Incomplete
+        });
+    }
+    d["response_status"] = string("completed");
+    d["response_error"] = Value::Null;
     if truth(&d["recovery"]) {
         d["recovery"]["status"] = string("recovered");
     }
@@ -1778,11 +1807,13 @@ pub fn advance(
                     }
                     row = queue_repair(r, p, &row, &ignore_owners)?;
                 }
-                // Only repair commands are admitted here; ordinary admission is separate.
+                // Resume the exact saved turn, including uncertain admission receipts.
                 if ["admitting", "admission-unknown"].contains(&s(&row["state"]))
-                    && array(&row["data"]["repairs"])
-                        .last()
-                        .is_some_and(|command| !truth(&command["response_id"]))
+                    && let Some(commands) = ["turn_commands", "repairs"].into_iter().find(|key| {
+                        array(&row["data"][*key])
+                            .last()
+                            .is_some_and(|command| !truth(&command["response_id"]))
+                    })
                 {
                     if !p.allow("advance", s(&row["id"])) {
                         return Ok(());
@@ -1790,24 +1821,64 @@ pub fn advance(
                     if truth(&r.state("credit_block")) {
                         return Ok(());
                     }
-                    let agent = agents.agent(s(&row["data"]["agent_id"]))?;
-                    if agent["status"] == "failed" {
+                    let d = &row["data"];
+                    let command = array(&d[commands]).last().expect("pending command");
+                    let turn = commands == "turn_commands";
+                    let agent_id = s(&d["agent_id"]);
+                    if turn && s(&command["error"]["code"]).eq_ignore_ascii_case("runtime_lost") {
+                        let seconds = if runtime.tick() {
+                            (runtime.limit() - runtime.now()).min(30.)
+                        } else {
+                            30.
+                        };
+                        if seconds <= 0. {
+                            return Ok(());
+                        }
+                        runtime.artifact_deadline(Some(runtime.now() + seconds));
+                        let agent = agents.agent_with_timeout(agent_id, seconds);
+                        runtime.artifact_deadline(None);
+                        let agent = agent?;
+                        let observation = object([("agent_status", agent["status"].clone())]);
+                        let decision =
+                            crate::turn_recovery::admission(&observation, &d["recovery"]);
+                        if decision == "defer" {
+                            return Ok(());
+                        }
+                        if decision.is_object() {
+                            return retire_continuation(r, p, &mut row, decision);
+                        }
+                    } else if agents.agent(agent_id)?["status"] == "failed" {
                         return Ok(());
                     }
-                    let d = &row["data"];
-                    let command = array(&d["repairs"]).last().expect("repair command");
+                    if runtime.tick() && runtime.now() >= runtime.limit() {
+                        return Ok(());
+                    }
                     let intent = MessageIntent {
                         agent: s(&d["agent_id"]).into(),
                         prompt: command["prompt"].clone(),
                         key: s(&command["command_key"]).into(),
                     };
-                    let receipt = agents.message(Persisted::save(intent, p, &r.tables)?)?;
+                    let permit = Persisted::save(intent, p, &r.tables)?;
+                    if runtime.tick() && runtime.now() >= runtime.limit() {
+                        return Ok(());
+                    }
+                    let receipt = match agents.message(permit) {
+                        Err(e) if turn && e.summary["http_status"] == 409 => {
+                            let decision =
+                                crate::turn_recovery::admission(&e.summary, &d["recovery"]);
+                            if decision.is_object() {
+                                return retire_continuation(r, p, &mut row, decision);
+                            }
+                            return Err(e);
+                        }
+                        result => result?,
+                    };
                     let mut d = d.clone();
-                    let last = d["repairs"]
+                    let last = d[commands]
                         .as_array_mut()
-                        .expect("repairs")
+                        .expect("commands")
                         .last_mut()
-                        .expect("repair");
+                        .expect("pending command");
                     for (k, v) in receipt.as_object().into_iter().flatten() {
                         last[k] = v.clone();
                     }

@@ -39,6 +39,7 @@ pub mod submission_sync;
 pub mod task_writes;
 mod text;
 pub mod transitions;
+pub mod turn_recovery;
 pub mod validation;
 pub use digest::review_digest;
 pub use exceptions::{exceptions, render_exceptions};

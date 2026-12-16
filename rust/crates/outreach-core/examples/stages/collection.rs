@@ -35,11 +35,18 @@ impl Agents for AgentsFake {
     fn message(&mut self, p: Persisted<MessageIntent>) -> StageResult<Value> {
         self.0.0.borrow_mut().depend(&p);
         let i = p.intent();
-        self.0.call(
-            "admit",
-            vec![string(&i.agent), i.prompt.clone(), string(&i.key)],
-            object([]),
-        )
+        self.0
+            .call(
+                "admit",
+                vec![string(&i.agent), i.prompt.clone(), string(&i.key)],
+                object([]),
+            )
+            .map_err(|mut e| {
+                if let Ok(body) = outreach_canon::parse(s(&e.summary["body_text"])) {
+                    e.summary["body"] = body;
+                }
+                e
+            })
     }
     fn control(&mut self, _: Persisted<ControlIntent>) -> StageResult<Value> {
         unreachable!()
@@ -76,6 +83,10 @@ impl Agents for AgentsFake {
     }
     fn agent(&mut self, id: &str) -> StageResult<Value> {
         self.read(format!("/api/v1/agents/{id}"))
+    }
+    fn agent_with_timeout(&mut self, id: &str, seconds: f64) -> StageResult<Value> {
+        assert!(seconds > 0. && seconds <= 30.);
+        self.agent(id)
     }
     fn agent_sandbox(&mut self, id: &str) -> StageResult<Value> {
         self.read(format!("/api/v1/sandboxes/{id}"))
@@ -337,6 +348,11 @@ pub(crate) fn run(
         ..Default::default()
     };
     match s(&case["operation"]) {
+        "classify" => {
+            return Ok(string(outreach_core::turn_recovery::classify(
+                &case["provider"]["response_error"],
+            )));
+        }
         "advance" | "collect" | "retire" => {
             collection::advance(r, &mut agents, &mut files, p, &mut rt, &options)?
         }

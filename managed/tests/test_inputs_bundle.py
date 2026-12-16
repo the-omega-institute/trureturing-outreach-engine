@@ -491,11 +491,29 @@ class AdmissionTests(PoolFixture, unittest.TestCase):
         self.assertEqual(len(self.cma.admissions), 1)
         self.assertEqual(len(self.posts), 2)
         endpoint, _, body, key, _ = self.posts[0]
-        self.assertEqual(self.posts[0][:4], self.posts[1][:4])
+        self.assertEqual(self.posts[1][:4], (endpoint, 'POST', body, key + '-retry'))
         self.assertEqual(self.files.deletes, [
             (endpoint + '?' + urlencode({'path': self.bundle_path}), None, key + '-replace')])
         self.assertEqual(self.files.files, {'other': b'keep', self.bundle_path: base64.b64decode(body['content_base64'])})
         self.assertEqual(self.persisted[1]['reason'], 'file-name-taken')
+
+    def test_interruption_after_checkpointed_delete_never_deletes_again(self):
+        self.files.files[self.bundle_path] = b'old'
+        self.ledger.tasks.add(self.value)
+        delete = self.files.delete
+        def interrupted(*args):
+            delete(*args)
+            raise KeyboardInterrupt
+        with patch.object(self.files, 'delete', side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.restore()
+        self.assertEqual(self.state_data()['reason'], 'file-name-taken')
+        self.files.files[self.bundle_path] = b'new'
+        self.tick()
+        self.assertEqual(len(self.files.deletes), 1)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.files.files[self.bundle_path], b'new')
+        self.assertEqual(len(self.cma.admissions), 1)
 
     def test_second_collision_is_terminal(self):
         self.files.files[self.bundle_path] = b'old'

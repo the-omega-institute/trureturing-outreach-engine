@@ -157,7 +157,9 @@ pub fn intent(
         return Err("worktree");
     }
     let path = format!("{root}/.outreach-inputs/{task}.tar");
+    // A pending conditional write cannot reuse its key for a create-only body.
     let identity = digest(&Value::Array(vec![
+        string("create"),
         r["agent"].clone(),
         r["command"].clone(),
         string(&path),
@@ -197,7 +199,68 @@ pub fn intent(
     ]))
 }
 
-pub fn receipt(previous: &Value, status: u64, code: &str, view: &Value) -> Value {
+// Only explicit CMA codes can authorize removal or cross the public log boundary.
+fn problem(body: &Value, depth: usize) -> Option<&'static str> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some(raw) = body.as_str() {
+        return problem(&parse(raw).ok()?, depth - 1);
+    }
+    if let Some(code) = body.get("code") {
+        return match s(code) {
+            "file_name_taken" => Some("file_name_taken"),
+            "file_conflict" => Some("file_conflict"),
+            "file_capacity" => Some("file_capacity"),
+            "file_runtime_not_ready" => Some("file_runtime_not_ready"),
+            "agent_not_ready" => Some("agent_not_ready"),
+            _ => None,
+        };
+    }
+    ["body", "response", "error"]
+        .iter()
+        .find_map(|key| problem(body.get(*key)?, depth - 1))
+}
+
+/// Return the durable outcome if interrupted, plus at most one next effect.
+pub fn mutation(previous: &Value, step: &str, status: u64, raw: &str, view: &Value) -> Value {
+    let code = parse(raw).ok().and_then(|body| problem(&body, 4));
+    let mut result = object([]);
+    let taken = || skip(previous, "file-name-taken");
+    let state = match step {
+        "delete" => {
+            if (200..300).contains(&status) || status == 404 {
+                result["next"] = string("retry");
+            }
+            taken()
+        }
+        "create" if status == 409 && code == Some("file_name_taken") => {
+            // Checkpoint the terminal fallback before DELETE so restart cannot repeat it.
+            result["next"] = string("delete");
+            taken()
+        }
+        "create" | "retry" if status == 409 && code == Some("file_conflict") => {
+            skip(previous, "file-conflict")
+        }
+        "create" => receipt(previous, status, raw, view),
+        "retry" => {
+            let state = receipt(previous, status, raw, view);
+            if state["status"] == "written" {
+                state
+            } else {
+                taken()
+            }
+        }
+        _ => skip(previous, "unknown-operation"),
+    };
+    if let Some(code) = code {
+        result["problem"] = string(code);
+    }
+    result["state"] = state;
+    result
+}
+
+fn receipt(previous: &Value, status: u64, code: &str, view: &Value) -> Value {
     let transient = matches!(status, 408 | 425 | 429)
         || parse(code).is_ok_and(|body| body["response"]["status"] == 429)
         || ["file_capacity", "file_runtime_not_ready", "agent_not_ready"]
@@ -208,6 +271,9 @@ pub fn receipt(previous: &Value, status: u64, code: &str, view: &Value) -> Value
     }
     let mut state = previous.clone();
     if (200..300).contains(&status)
+        && view["path"].is_string()
+        && view["sha256"].is_string()
+        && view["size_bytes"].is_u64()
         && view["path"] == previous["path"]
         && view["sha256"] == previous["sha256"]
         && view["size_bytes"] == previous["bytes"]
@@ -222,6 +288,33 @@ pub fn receipt(previous: &Value, status: u64, code: &str, view: &Value) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_name_collision_can_remove_once() {
+        let pending = object([("status", string("pending")), ("attempt", 1.into())]);
+        let decide = |step, status, raw| mutation(&pending, step, status, raw, &Value::Null);
+        let taken = r#"{"body":"{\"code\":\"file_name_taken\"}"}"#;
+        assert_eq!(decide("create", 409, taken)["next"], "delete");
+        for raw in [
+            "file_name_taken",
+            r#"{"detail":"file_name_taken"}"#,
+            r#"{"code":"private","request_id":"file_name_taken"}"#,
+        ] {
+            let result = decide("create", 409, raw);
+            assert_eq!(result, object([("state", skip(&pending, "http-409"))]));
+        }
+        assert!(decide("create", 503, taken).get("next").is_none());
+        assert_eq!(decide("delete", 404, "")["next"], "retry");
+        for result in [
+            decide("delete", 403, ""),
+            decide("retry", 409, taken),
+            decide("retry", 0, ""),
+            decide("retry", 200, ""),
+        ] {
+            assert!(result.get("next").is_none());
+            assert_eq!(result["state"]["reason"], "file-name-taken");
+        }
+    }
 
     #[test]
     fn original_execution_only() {

@@ -10,10 +10,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from managed import control, inputs_bundle
 from managed.cma import CMARequestError
+from managed.queue import digest
 from managed.tasks import Tasks
 from managed.tick import Tick, artifact_io_budget, artifact_io_timeout
 from test_sandbox_pool import PoolFixture
@@ -45,6 +46,36 @@ def reference(name, raw, tag='synthetic'):
     return dict(name=name, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(), release_tag=tag)
 
 
+class FixtureFiles:
+    """CMA file writes compare the precondition to the current file, if any."""
+    def __init__(self):
+        self.files = {}
+        self.deletes = []
+
+    def write(self, body):
+        path = body['path']
+        raw = base64.b64decode(body['content_base64'], validate=True)
+        if len(raw) > 32 * 1024 * 1024:
+            raise CMARequestError(413, {})
+        current = self.files.get(path)
+        expected = body.get('expected_sha256')
+        if current != raw:
+            if expected is not None:
+                if current is None or hashlib.sha256(current).hexdigest() != expected:
+                    raise CMARequestError(409, {'code': 'file_conflict'})
+            elif current is not None:
+                raise CMARequestError(409, {'code': 'file_name_taken'})
+            self.files[path] = raw
+        return dict(path=path, sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
+
+    def delete(self, endpoint, body, key):
+        self.deletes.append((endpoint, body, key))
+        path, = parse_qs(urlsplit(endpoint).query)['path']
+        if self.files.pop(path, None) is None:
+            raise CMARequestError(404, {})
+        return {}
+
+
 def prompt_checks(prompt, task):
     scope = dict(TASK=task, paths=json.loads(prompt.split('Required paths by pin', 1)[1].splitlines()[1]))
     for start, end in [('rules = {', 'Treat archive'), ('def staging_route', 'Use the verified manifest'),
@@ -54,6 +85,24 @@ def prompt_checks(prompt, task):
 
 
 class SplitBundleTests(unittest.TestCase):
+    def test_cma_write_precondition(self):
+        files = FixtureFiles()
+        body = dict(path='work/sample.tar', directory=False, content_base64='YQ==')
+        sha = hashlib.sha256(b'a').hexdigest()
+        def rejected(request, code):
+            with self.assertRaises(CMARequestError) as error:
+                files.write(request)
+            self.assertEqual((error.exception.code, error.exception.body['code']), (409, code))
+        rejected(dict(body, expected_sha256=sha), 'file_conflict')
+        view = files.write(body)
+        self.assertEqual(view, dict(path=body['path'], sha256=sha, size_bytes=1))
+        self.assertEqual(files.write(body), view)
+        changed = dict(body, content_base64='Yg==')
+        rejected(changed, 'file_name_taken')
+        rejected(dict(changed, expected_sha256='0'*64), 'file_conflict')
+        self.assertEqual(files.write(dict(changed, expected_sha256=sha))['sha256'],
+                         hashlib.sha256(b'b').hexdigest())
+
     def test_pinned_selector_and_offload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -93,9 +142,9 @@ class SplitBundleTests(unittest.TestCase):
             self.assertEqual(effect, prepare())
             body, state = effect['body'], effect['state']
             raw = base64.b64decode(body['content_base64'], validate=True)
-            self.assertEqual(hashlib.sha256(raw).hexdigest(), body['expected_sha256'])
+            self.assertNotIn('expected_sha256', body)
             self.assertEqual(len(raw), state['bytes'])
-            self.assertEqual(state['sha256'], body['expected_sha256'])
+            self.assertEqual(state['sha256'], hashlib.sha256(raw).hexdigest())
             checks = prompt_checks(prompt, req)
             manifest, verified = checks['verified_bundle'](raw, state)
             self.assertEqual(set(manifest['repositories']), set(paths))
@@ -188,6 +237,8 @@ class SplitBundleTests(unittest.TestCase):
 
 
 class AdmissionTests(PoolFixture, unittest.TestCase):
+    bundle_path = 'fixture/work/.outreach-inputs/sample.tar'
+
     def setUp(self):
         super().setUp()
         root = self.folder / 'fixture'
@@ -199,12 +250,15 @@ class AdmissionTests(PoolFixture, unittest.TestCase):
         self.remote.repo = 'fixture/data'
         self.worktree = '/home/fixture/work'
         self.posts = []
+        self.files = FixtureFiles()
         self.persisted = []
         self.saved_rows = []
         self.errors = []
         self.view = {}
         original = self.cma.request
         def post(path, method='GET', body=None, key=None):
+            if method == 'DELETE' and '/files?' in path:
+                return self.files.delete(path, body, key)
             if not path.endswith('/files'):
                 record = original(path, method, body, key)
                 if path.startswith('/api/v1/agents/'):
@@ -222,8 +276,7 @@ class AdmissionTests(PoolFixture, unittest.TestCase):
                 tasks.close()
             if self.errors:
                 raise self.errors.pop(0)
-            return dict(path=body['path'], sha256=body['expected_sha256'],
-                        size_bytes=len(base64.b64decode(body['content_base64']))) | self.view
+            return self.files.write(body) | self.view
         self.cma.request = post
 
     def state_data(self):
@@ -400,7 +453,8 @@ class AdmissionTests(PoolFixture, unittest.TestCase):
         path, method, body, key, pending = self.posts[0]
         self.assertEqual((path, method), ('/api/v1/agents/'+self.cma.admissions[0][0]+'/files', 'POST'))
         self.assertEqual(pending['key'], key)
-        self.assertEqual(pending['sha256'], body['expected_sha256'])
+        self.assertNotIn('expected_sha256', body)
+        self.assertEqual(pending['sha256'], hashlib.sha256(base64.b64decode(body['content_base64'])).hexdigest())
         self.assertEqual(body['path'], 'fixture/work/.outreach-inputs/sample.tar')
         self.assertIs(body['directory'], False)
         self.assertEqual(self.state_data()['status'], 'written')
@@ -413,6 +467,96 @@ class AdmissionTests(PoolFixture, unittest.TestCase):
         self.ledger.tasks.add(self.value)
         self.tick()
         self.assertEqual(self.state_data()['reason'], 'http-400')
+        self.assertEqual(len(self.cma.admissions), 1)
+
+    def test_lost_receipt_replays_identical_bytes_without_delete(self):
+        self.ledger.tasks.add(self.value)
+        write = self.files.write
+        def lost(body):
+            write(body)
+            raise TimeoutError()
+        with patch.object(self.files, 'write', side_effect=lost):
+            self.tick()
+        self.assertEqual(self.state_data()['status'], 'pending')
+        self.tick()
+        self.assertEqual(self.posts[0][:4], self.posts[1][:4])
+        self.assertFalse(self.files.deletes)
+        self.assertEqual(self.state_data()['status'], 'written')
+
+    def test_name_taken_replaces_only_task_bundle(self):
+        self.files.files = {self.bundle_path: b'old', 'other': b'keep'}
+        self.ledger.tasks.add(self.value)
+        self.tick()
+        self.assertEqual(self.state_data()['status'], 'written')
+        self.assertEqual(len(self.cma.admissions), 1)
+        self.assertEqual(len(self.posts), 2)
+        endpoint, _, body, key, _ = self.posts[0]
+        self.assertEqual(self.posts[0][:4], self.posts[1][:4])
+        self.assertEqual(self.files.deletes, [
+            (endpoint + '?' + urlencode({'path': self.bundle_path}), None, key + '-replace')])
+        self.assertEqual(self.files.files, {'other': b'keep', self.bundle_path: base64.b64decode(body['content_base64'])})
+        self.assertEqual(self.persisted[1]['reason'], 'file-name-taken')
+
+    def test_second_collision_is_terminal(self):
+        self.files.files[self.bundle_path] = b'old'
+        delete = self.files.delete
+        def race(*args):
+            delete(*args)
+            self.files.files[self.bundle_path] = b'another'
+            return {}
+        self.ledger.tasks.add(self.value)
+        with patch.object(self.files, 'delete', side_effect=race), patch('sys.stderr', new_callable=io.StringIO) as log:
+            self.tick()
+            self.tick()
+        self.assertIn('inputs-bundle-skip sample file-name-taken file_name_taken', log.getvalue())
+        self.assertEqual(self.state_data()['reason'], 'file-name-taken')
+        self.assertEqual(len(self.files.deletes), 1)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(len(self.cma.admissions), 1)
+
+    def test_conflict_is_definite_and_logs_only_code(self):
+        problem = b'{"code":"file_conflict","detail":"private file_name_taken"}'
+        self.errors = [HTTPError('https://fixture.invalid', 409, '', {}, io.BytesIO(problem))]
+        self.ledger.tasks.add(self.value)
+        with patch('sys.stderr', new_callable=io.StringIO) as log:
+            self.tick()
+        self.assertIn('inputs-bundle-skip sample file-conflict file_conflict', log.getvalue())
+        self.assertNotIn('private', log.getvalue())
+        self.assertEqual(self.state_data()['reason'], 'file-conflict')
+        self.assertFalse(self.files.deletes)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.cma.admissions), 1)
+
+    def test_replacement_cannot_extend_budget(self):
+        row = self.ledger.tasks.add(self.value)
+        row = self.ledger.tasks.update('sample', row['revision'], 'admitting', {
+            'inputs_bundle': {'status': 'new'}, 'agent_id': 'sample', 'command_key': 'first'})
+        self.ledger.tick = Tick(seconds=120, clock=lambda: self.now)
+        self.files.files[self.bundle_path] = b'old'
+        delete = self.files.delete
+        def slow(*args):
+            self.now += artifact_io_timeout()
+            return delete(*args)
+        with patch.object(self.files, 'delete', side_effect=slow):
+            inputs_bundle.deliver(self.ledger, self.cma, row, self.folder,
+                                  {'source_revision': control.ROOT}, control.agent_paths(False))
+        self.assertEqual(self.state_data()['reason'], 'file-name-taken')
+        self.assertEqual(len(self.files.deletes), 1)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_old_conditional_intent_skips_cleanly(self):
+        self.ledger.tasks.add(self.value)
+        self.errors = [TimeoutError()]
+        self.tick()
+        row = self.ledger.tasks.get('sample')
+        data = row['data']
+        state = data['inputs_bundle']
+        state['key'] = 'outreach-inputs-' + digest([data['agent_id'], data['command_key'],
+                                                    state['path'], state['sha256']])
+        self.ledger.tasks.update('sample', row['revision'], row['state'], data)
+        self.tick()
+        self.assertEqual(self.state_data()['reason'], 'intent-changed')
+        self.assertEqual(len(self.posts), 1)
         self.assertEqual(len(self.cma.admissions), 1)
 
     def test_rejected_write_still_admits(self):

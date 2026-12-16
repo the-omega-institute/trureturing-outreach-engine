@@ -448,7 +448,7 @@ class StagingTests(unittest.TestCase):
 
     def test_target_and_prior_attachments_are_preserved_and_read_back(self):
         from managed import control
-        from test_inputs_bundle import fixture
+        from test_inputs_bundle import FixtureFiles, fixture
         self.split_conversations()
         self.remote = AttachmentReleases(); self.ledger.releases = self.remote
         payloads = [b'target attachment', b'prior attachment']
@@ -459,10 +459,10 @@ class StagingTests(unittest.TestCase):
         value['source_revision'] = fixture(source, {
             p: b'synthetic' for p in control.agent_paths(False)['source_revision']})
         (source / '.git').rename(self.root / '.git')
+        files = FixtureFiles()
         def request(path, method='GET', body=None, key=None):
             if method == 'POST' and path.endswith('/files'):
-                return {'path': body['path'], 'sha256': body['expected_sha256'],
-                        'size_bytes': len(base64.b64decode(body['content_base64']))}
+                return files.write(body)
             return {'status': 'active', 'worktree': {'path': '/home/fixture/work'}}
         self.cma.request = request
         with patch.object(control, 'request_binding', return_value={'workflow_hash': value['workflow_hash']}):

@@ -12,17 +12,21 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
-Parallel Agents can cause connect timeouts at the shared NyxID broker. Run proxy
-requests sequentially. To avoid broker timeouts on large downloads, try the pinned
-public engine archive once anonymously from GitHub codeload and fall back to NyxID
-if download or verification fails. Use NyxID exclusively for private data.
-Stream NyxID tarballs (`--stream`) with exponential backoff on timeouts or HTTP
-5xx (six attempts). Verify blob hashes and modes against the recursive NyxID tree
-and reject extra files. Limit engine repairs to 50 missing or mismatched blobs.
-If the separate policy tarball stays unavailable, fetch and verify only `policy/`
-via sequential NyxID contents reads (80 files maximum). After 30 minutes the coordinator
-automatically restarts an output-free `Source staging unavailable:` hold with no
-review or delivery activity, up to three times per task. Further holds need an operator.
+The CMA Sandbox has no egress to `codeload.github.com`. GitHub tarball endpoints
+redirect there even through NyxID, so both download paths timed out. Use
+`nyxid-blobs` for each repository. Verify the pinned commit and complete recursive
+tree. Select modules from the pinned tree, include the required instructions and
+workflow references, and stage the separate `policy/` subtree in split mode.
+Fetch each distinct blob SHA once per task. Verify every path, hash and mode.
+
+Run requests sequentially with a 60-second timeout per attempt. For transient
+transport errors, HTTP 408, 429, 5xx or rate-limited 403, retry after 5, 15, 45
+and 90 seconds. Respect longer Retry-After or quota reset delays. If a delay
+exceeds 300 seconds or five attempts fail, report `Source staging unavailable:`.
+After 30 minutes the coordinator automatically restarts an output-free hold
+with this prefix and no review or delivery activity, up to three times per task.
+Missing paths, truncated trees, verification errors and other permanent failures
+use `Source staging incomplete:` and require operator attention without a restart.
 
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each

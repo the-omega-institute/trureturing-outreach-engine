@@ -79,6 +79,23 @@ class ExecutionRecoveryTests(PoolFixture, unittest.TestCase):
             self.assertEqual(current['data']['source_staging_retries'], attempt)
             self.assertEqual(current['data']['execution_history'][-1]['result'], result)
 
+    def test_incomplete_staging_does_not_start_a_retry_clock(self):
+        row = self.running('incomplete', None)
+        result = dict(schema_version=1, task_id=row['id'], outcome='hold', packet=None,
+                      artifacts=[], report='Source staging incomplete: blob SHA mismatch')
+        self.cma.response = lambda _: {'status': 'completed', 'output': [{'type': 'message',
+            'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+        self.tick()
+        held = self.ledger.tasks.get(row['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertEqual(held['data']['result'], result)
+        self.assertFalse(control.source_staging_hold(held))
+        self.assertNotIn('source_staging_held_at', held['data'])
+        self.restore()
+        self.now += 3600
+        self.tick()
+        self.assertEqual(self.ledger.tasks.get(row['id']), held)
+
     def test_source_staging_requires_output_free_unreviewed_agent_hold(self):
         result = dict(outcome='hold', packet=None, artifacts=[], report='Source staging unavailable: timeout')
         cases = [{key: {}} for key in ('review','delivery_attempt','sent_receipt','draft_receipt')]

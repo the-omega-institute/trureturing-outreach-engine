@@ -1207,6 +1207,22 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
     raise ValueError('Task prompt exceeds prompt_max_characters after input offload')
 
 
+# Only stable entry points and workflow references are mandatory by name.
+# Discover the rest of the modules in the task's pinned tree.
+AGENT_ENGINE_PATHS = (
+    'AGENTS.md', 'managed/WORKSPACE.md', 'managed/control.py', 'managed/runtime.py',
+    'docs/REGISTRY.md', 'managed/tests/fixtures/letter.json',
+    'scripts/short_notes/service.py', 'scripts/short_notes/metadata.example.json',
+)
+AGENT_POLICY_PATHS = tuple(f'managed/{path}' for path in (
+    'automation.json', 'daily/DESIGN-notes.md', 'daily/workflow.json',
+    'firstcontact/review.md', 'firstcontact/workflow.json',
+    'replies/review.md', 'replies/voice.md', 'replies/workflow.json',
+    'research/review.md', 'research/workflow.json', 'submission/author-policy.json',
+    'submission/review.md', 'submission/workflow.json',
+))
+
+
 def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
     context=row if context is None else context
     from .author_contacts import INSTRUCTIONS as author_instructions
@@ -1215,33 +1231,24 @@ def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
                 +canonical(github)+'\n') if github else ''
     capacity_line=oracle_capacity_line(oracle_capacity)
     policy_revision = row['request'].get('policy_revision')
-    direct = policy_fallback = ''
     if policy_revision:
         staging = f"""Stage engine source from https://github.com/{ENGINE_REPO} at source_revision
 and https://github.com/{REPO} at policy_revision in a separate data directory.
-After verifying both trees, overlay only policy/ files at their original paths in
-the engine staging directory. Keep executable files from the engine tree.
-Set OUTREACH_DATA_ROOT to the staged data directory
-when recomputing the workflow digest so the resolver uses that exact policy tree.
-Use policy_revision for pinned reads of private tables."""
-        if ENGINE_REPO and ENGINE_REPO.casefold() != REPO.casefold():
-            direct = f"""For the public engine {ENGINE_REPO} only, with sha=source_revision, first try
-one anonymous download. Use no token, no Authorization header or credential lookup of any kind.
-curl -fsSL --connect-timeout 10 --max-time 120 https://codeload.github.com/{ENGINE_REPO}/tar.gz/$sha -o src.tgz
-Verify against the full NyxID tree as above. On success use route "direct" and skip
-the NyxID tarball for the engine. If download or verification fails, discard the
-archive and extracted files and start the full NyxID procedure below.
-"""
-        policy_fallback = """If the policy tarball remains unavailable, stage only files under policy/
-using sequential NyxID contents reads at ref=$sha (policy_revision), one per
-blob in that subtree (route "nyxid-files"). Verify the complete policy/ subtree
-against the NyxID tree with the same hash, mode and no-extra-files checks.
-All policy contents reads for staging, including repairs, are limited to policy/
-with a separate cap of 80 files across the task.
-"""
+Use policy_revision for pinned reads of private tables.
+Set data to the absolute staged data directory. The digest command uses hosted
+policy resolution without reading private config.json. Read operative documents
+under policy/ there. Its copies of AGENTS.md and managed/WORKSPACE.md take
+precedence over the engine copies when present.
+Keep executable code and runtime.py exclusively in the engine directory.
+Required paths by pin (also include every blob under policy/ for policy_revision):"""
+        paths = {'source_revision': AGENT_ENGINE_PATHS,
+                 'policy_revision': ['policy/' + path for path in AGENT_POLICY_PATHS]}
+        digest_env = 'GITHUB_ACTIONS=true OUTREACH_DATA_ROOT="$data"'
     else:
         staging = f"""Stage https://github.com/{REPO} at the exact source_revision in TASK.
-Use source_revision for pinned reads of private tables."""
+Use source_revision for pinned reads of private tables. Required paths by pin:"""
+        paths = {'source_revision': AGENT_ENGINE_PATHS + AGENT_POLICY_PATHS + ('managed/config.example.json',)}
+        digest_env = 'env -u OUTREACH_DATA_ROOT'
     identity = settings('identity')
     private_inputs = canonical({'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
                                 'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'})
@@ -1249,7 +1256,7 @@ Use source_revision for pinned reads of private tables."""
              'research task. Return triage_actions under that contract; write no letter, manuscript or mail packet.\n')
             if row['kind']=='research' and row['request']['inputs'].get('kind_tag')=='triage' else '') + '''Execute this single Outreach task at the pinned repository revision.
 Use the repository's managed workflow for its kind, AGENTS.md and managed/WORKSPACE.md.
-''' + staging + '''
+''' + staging + '\n' + canonical(paths) + '''
 Use the following private repository for task Releases. Use the configured branch
 when a contract specifically calls for a fresh registry check. Apply the configured
 identity, exact first-contact signature and Mathesis URL where policy uses placeholders.
@@ -1258,37 +1265,63 @@ PRIVATE DATA LOCATIONS AND IDENTITY:
 
 Run all NyxID proxy requests strictly sequentially, never in parallel. Wait for
 each to finish. No thread pools, background jobs or xargs -P.
-For each repository, use an isolated task directory in your worktree. Preserve
-pre-existing files and .git. Set repo=owner/repo, sha=the pinned commit SHA and
+Leave existing worktree files and .git untouched. Create a new empty staging
+directory per pin inside the task workspace. Keep scratch files outside both
+staging directories. Set engine to the absolute source_revision directory.
+Set repo=owner/repo, sha=the pinned commit SHA and
 user_service_id from the selected NyxID connection. Never read a raw token.
-Never use direct requests for the private policy/data repository. Use NyxID for
-all commit, tree and contents reads with the selected --via-service.
+Use only NyxID route "nyxid-blobs" for both engine and policy staging.
+For each commit, tree or blob request, enforce a 60-second wall-clock timeout
+per attempt (e.g. subprocess.run with timeout=60). Kill and reap a hung request
+before retrying. Discard partial responses. Retry transient transport errors
+(including connect timeout), HTTP 408, HTTP 429, HTTP 5xx and rate-limit 403
+(Retry-After, X-RateLimit-Remaining: 0 or explicit rate-limit message) only.
+Make at most 5 attempts per request. Wait 5, 15, 45 and 90 seconds respectively
+before retries. Honor Retry-After (seconds or HTTP date) or a depleted quota's
+X-RateLimit-Reset by waiting at least that long. If the required wait exceeds
+300 seconds, stop as unavailable instead of retrying early.
 nyxid proxy request api-github-pat "repos/$repo/commits/$sha" --via-service "$user_service_id" --output json
 Require the returned sha to equal $sha and set tree to commit.tree.sha.
 nyxid proxy request api-github-pat "repos/$repo/git/trees/$tree?recursive=1" --via-service "$user_service_id" --output json
-Require truncated=false. If truncated, rebuild the complete tree with
-per-directory Git tree reads by SHA.
-For every archive, extract src.tgz into an empty subdirectory with --strip-components=1.
-Verify locally that every tree blob exists with matching Git blob SHA-1
-(sha1(b"blob %d\\0" % len(data) + data)) and mode (100644 regular, 100755 executable,
-120000 symlink, hashing the link target bytes without following it). Reject extra files.
-
-''' + direct + '''For each remaining repository, use the NyxID tarball (route "nyxid-tarball").
-Always use --stream for binary tarballs through NyxID.
-nyxid proxy request api-github-pat "repos/$repo/tarball/$sha" --via-service "$user_service_id" --stream > src.tgz
-On connect timeout, other timeout or HTTP 5xx, retry the tarball with exponential
-backoff. Make at most 6 attempts total per NyxID tarball, waiting 20, 40, 80, 160 and 300 seconds
-between attempts (10 minutes total wait). Discard partial downloads.
-For NyxID tarballs, use sequential NyxID contents reads at ref=$sha only for
-individual missing or mismatched blobs (e.g. export-ignore), never for the whole
-tree. Reverify before use. For source_revision fetch at most 50 blobs across the
-task this way. Never rebuild the source tree file by file.
-''' + policy_fallback + '''If staging still fails or would exceed a cap, stop and return outcome=hold with
-packet=null, artifacts=[] and a report beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''"
-followed by the last error without secrets.
+Require the returned sha to equal $tree and truncated=false. Reject duplicate
+or unsafe paths and unsupported entries in scope (including policy submodules).
+Index the complete tree's blob entries by exact path as blobs.
+Use the required paths above as paths
+and the pin name as pin. Select before downloading, failing on any missing key:
+required = set(paths[pin])
+if pin == "policy_revision":
+    required.update(p for p in blobs if p.startswith("policy/"))
+else:
+    for p in blobs:
+        directory, _, name = p.rpartition("/")
+        if name.endswith(".py") and (directory == "managed" or
+                (directory == "scripts/short_notes" and not name.startswith("test_"))):
+            required.add(p)
+selected = [blobs[p] for p in sorted(required)]
+For each selected entry, set blob_sha to its tree sha. Fetch each distinct blob
+SHA only once per task. Reuse verified bytes across pins and paths, applying
+each entry's own mode. On a cache miss run:
+nyxid proxy request api-github-pat "repos/$repo/git/blobs/$blob_sha" --via-service "$user_service_id" --output json
+Require matching sha and base64 encoding. Ignore newlines in the base64 content
+when decoding the JSON field. Verify the decoded bytes against the pinned
+Git blob SHA-1 (sha1(b"blob %d\\0" % len(data) + data)).
+Write verified bytes at the exact relative path in this pin's staging directory.
+Apply and verify the tree mode (100644 regular, 100755 executable, 120000 symlink
+with link target bytes hashed without following it). Never write through links
+or allow links outside the verified selection. Recheck every staged hash and
+mode and require exactly the selected paths inside each staging directory.
+Reject extra files.
+On staging failure, stop and return outcome=hold with packet=null, artifacts=[].
+Only for exhausted transient transport or rate-limit failures, use a report
+beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''" followed by the last error without secrets.
+For all other staging failures, use a report beginning "Source staging incomplete:"
+and give the reason without secrets. This includes a missing required path, a
+truncated tree, a SHA or mode mismatch, a permanent HTTP error, or inability to
+compute the digest. A computed digest mismatch has its own hold below.
 In the report, state which route served each repository. Keep required hold prefixes first.
-Recompute the workflow digest
-with managed.control.workflow(kind) over the staged tree and its operative policy.
+Recompute the workflow digest with managed.control.workflow(kind) over the staged
+tree and its operative policy. Run in the verified engine directory with kind=TASK.kind:
+''' + digest_env + ''' python3 -B -E -S -c 'import sys, managed.control; print(managed.control.workflow(sys.argv[1]))' "$kind"
 If it computes a different workflow_hash, return outcome=hold
 with report beginning "''' + POLICY_IDENTITY_MISMATCH + ''':" and both digests. Return no
 packet or artifacts for this preflight hold. Do not use the default
@@ -1359,9 +1392,8 @@ service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local i
 is never a reason to HOLD. Unselected author order/license is a needs-decision question,
 not a HOLD. A shortnote task must deliver rebuildable
 LaTeX, a readable PDF, exact claim/source/verification evidence and checked references.
-For scientific PDFs, fetch managed/runtime.py at the same pinned workflow revision
-through the configured GitHub API connection. Save it in this task workspace and
-run python3 runtime.py --runtime .runtime/tex --source deliverables/note.tex
+For scientific PDFs, use the verified staged managed/runtime.py. From the task
+workspace run python3 "$engine/managed/runtime.py" --runtime .runtime/tex --source deliverables/note.tex
 --output deliverables (substitute the actual main source). This installs the
 checksum-pinned official Tectonic engine in the task only. Never retain the
 runtime/cache as an artifact and never put runtime.py into a public source archive;

@@ -4090,6 +4090,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if not ready:continue
                     if pool:pool.observe_live(current_rows())
                     if rearm:
+                        routing_check=cleanup['operator_check'].get('kind')=='cma-sandbox-cleanup'
                         data['cleanup']=cleanup=sandbox_lifecycle.probe(
                             cma,cleanup,data,owned_sandbox,tasks.clock())
                         row=tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
@@ -4097,8 +4098,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             print('cleanup-probe-gone',row['id'],file=sys.stderr,flush=True)
                             continue
                         if cleanup.get('operator_check'):continue
-                        if cleanup.get('not_ready_rearmed') and not cleanup.get('not_ready_retries'):
-                            print('cleanup-rearm',row['id'],'agent_not_ready',file=sys.stderr,flush=True)
+                        reason='unclassified-404' if routing_check else 'agent_not_ready'
+                        print('cleanup-rearm',row['id'],reason,file=sys.stderr,flush=True)
                     retire_key='outreach-retire-'+row['request_hash']
                     if data.get('execution_restart'):retire_key+='-execution-'+data['execution_restart']
                     prior_attempts=cleanup.get('cleanup_attempts',0)

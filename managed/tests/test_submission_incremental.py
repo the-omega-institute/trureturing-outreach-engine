@@ -18,6 +18,7 @@ from fixture_config import use_example_config
 from managed import data_writes, run_log, submission_sync as sync, submissions
 from managed.queue import GateError, canonical
 from managed.mailbox import Graph, GraphMailbox
+from managed.tests.fixture_clock import patch_sleep
 from test_submission_sync import board
 
 
@@ -639,7 +640,7 @@ class IncrementalSubmissionTests(unittest.TestCase):
 class SubmissionBoundaryTests(unittest.TestCase):
     def test_bounded_graph_read_uses_native_timeout_without_retry_or_sleep(self):
         with patch('managed.mailbox.recording.open', side_effect=TimeoutError) as opened, \
-                patch('managed.mailbox.time.sleep', side_effect=AssertionError('No in-call retries')):
+                patch_sleep('managed.mailbox.time', Mock(side_effect=AssertionError('No in-call retries'))):
             with self.assertRaises(TimeoutError):
                 Graph('synthetic-token').request('/me/mailFolders/inbox/messages', timeout=1.25)
         self.assertEqual(opened.call_count, 1)

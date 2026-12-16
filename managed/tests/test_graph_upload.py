@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 
 from managed import mailbox
 from managed.queue import GateError, digest
+from managed.tests.fixture_clock import patch_sleep
 from managed.transports import NotSent
 from test_reply_threading import exchange_text
 
@@ -135,7 +136,7 @@ class GraphUploadTests(unittest.TestCase):
                        'body': 'Here are the verification files.', 'attachments': []}
         self.opener = self.enterContext(patch('managed.mailbox.build_opener'))
         self.opener.return_value.open.side_effect = self.graph.open
-        self.enterContext(patch('managed.mailbox.time.sleep'))
+        self.enterContext(patch_sleep('managed.mailbox.time'))
 
     def test_two_real_sends_each_read_complete_drafts_and_keep_fresh_preflights(self):
         from urllib.parse import parse_qs, urlsplit

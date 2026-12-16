@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from managed import mathesis_delivery, mailbox, publication, sent_events, control
 from managed.tasks import Tasks
+from managed.tests.fixture_clock import patch_sleep
 from managed.queue import canonical, GateError
 
 from managed.scenario_contract import NOW, dump, logical, load as load_tables, encode, decode, files
@@ -290,9 +291,8 @@ def execute(case, *, capture=False):
                     return entry['allowed']
             ledger.tick = Budget()
         if case['stage'] == 'collection':
-            import time
-            clock=stack.enter_context(patch('managed.control.time', wraps=time))
-            clock.sleep=lambda delay: script.call('runtime', 'sleep', (delay,), {})
+            stack.enter_context(patch_sleep('managed.control.time',
+                                           lambda delay: script.call('runtime', 'sleep', (delay,), {})))
         error = None
         result = None
         try:

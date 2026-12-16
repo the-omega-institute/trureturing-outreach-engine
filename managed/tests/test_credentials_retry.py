@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from fixture_config import test_config
 from fixture_config import use_example_config
 from managed import credentials
+from managed.tests.fixture_clock import patch_sleep
 
 
 class FakeResponse(io.BytesIO):
@@ -32,7 +33,7 @@ class CredentialRetryTests(unittest.TestCase):
     def run_with(self, outcomes, method='GET'):
         calls = []
         with patch.object(credentials, 'build_opener', opener(list(outcomes), calls)), \
-                patch.object(credentials.time, 'sleep'):
+                patch_sleep('managed.credentials.time'):
             try:
                 return credentials.request(URL, method, {'a': 1} if method != 'GET' else None), calls
             except HTTPError as exc:

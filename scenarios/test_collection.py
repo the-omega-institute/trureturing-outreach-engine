@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -244,6 +245,14 @@ def candidates():
                 'body':base64.b64encode(json.dumps(body).encode()).decode()}
         else:c['provider']['probe_status']=state
         yield c
+    routing={'agent_id':'agt_original','status':'paused','errors':[refusal],
+             'cleanup_attempts':0,'not_ready_retries':1,'next_at':runner.NOW,
+             'operator_check':{'kind':'cma-sandbox-cleanup','sandbox_id':'sbx_pool',
+                 'reason':'Sandbox GET returned an unclassified 404; verify CMA routing/resource shape'}}
+    c=base('retire-probe-routing-404','retire','awaiting-review',
+           dict(agent_id='agt_original',result=result(),pool_sandbox_id='sbx_pool',cleanup=routing))
+    c['provider']['probe_status']='stopped'
+    yield c
     variants={
         'observation-fallback':{'pool_sandbox_id':'sbx_pool','cleanup':{
             'not_ready_pending':True,'not_ready_retries':1,'errors':[refusal]}},
@@ -457,9 +466,8 @@ def capture(case):
         for target,value in case.get('constants',{}).items():stack.enter_context(patch(target,value))
         ledger._collection_clock=p.clock
         stack.enter_context(patch.object(control,'workflow',return_value=case['workflow']))
-        # Subprocess waits for the native policy also use time.sleep.
-        clock=stack.enter_context(patch.object(control,'time',wraps=control.time))
-        clock.sleep=lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})
+        stack.enter_context(runner.patch_sleep('managed.control.time',
+                            lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})))
         error=None;value=None
         try:
             with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):value=execute(case,ledger,root,cap.proxy('cma',p))
@@ -478,6 +486,16 @@ def extract():
 
 
 class CollectionTests(unittest.TestCase):
+    def test_native_wait_does_not_consume_scripted_sleep(self):
+        real_sleep = time.sleep
+        script = runner.Script([], ROOT)
+        with runner.patch_sleep('managed.control.time',
+                                lambda delay: script.call('runtime', 'sleep', (delay,), {})):
+            self.assertIs(time.sleep, real_sleep)
+            self.assertIsNot(control.time.sleep, real_sleep)
+            for _ in range(500):
+                self.assertEqual(control.sandbox_lifecycle.native('retire-suffix', cleanup={}), '')
+
     def test_chain_order_survives_free_group_and_saved_passes(self):
         from chain_order import collection_cases
         for case in collection_cases():

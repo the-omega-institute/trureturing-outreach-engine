@@ -159,6 +159,12 @@ def main():
         from .location import example_config
         result = check_config(example_config())
     elif a.action == 'check':
+        # The standalone CLI has no workflow setup step.
+        if not (ENGINE_ROOT / 'rust/target/release/outreach-creation-recovery').is_file():
+            pool = load_config(ROOT).get('sandbox_pool') or {}
+            if 'memory_admission' in pool or 'revive_stall_seconds' in pool:
+                recording.run(['cargo', 'build', '--locked', '--release', '--bin', 'outreach-creation-recovery'],
+                              cwd=ENGINE_ROOT / 'rust', check=True)
         result = check()
     elif a.action == 'plan-notes':
         result = plan_notes(a.output)

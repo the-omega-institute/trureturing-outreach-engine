@@ -1,4 +1,4 @@
-//! Validate the platform queue feature and the registered writer lock graph.
+//! Validate platform queues, registered writer locks and native prerequisites.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -95,6 +95,47 @@ fn concurrency(
     }
     Ok(())
 }
+fn coverage_build(file: &str, name: &str, job: &Yaml) -> Result<()> {
+    // Each job gets a fresh runner. A cache hit can skip compilation, but a
+    // cache miss must build the release helper used by maintenance.check().
+    let mut built = false;
+    for step in job["steps"].as_vec().into_iter().flatten() {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        let run = run.replace("\\\n", " ");
+        for command in run.split(['\n', ';', '|', '&']) {
+            let words: Vec<_> = command
+                .split_whitespace()
+                .take_while(|s| !s.starts_with('#'))
+                .map(|s| s.trim_matches(['\'', '"']))
+                .collect();
+            if !built
+                && words
+                    .windows(3)
+                    .any(|w| w == ["-m", "managed.hosted", "coverage"])
+            {
+                return Err(format!(
+                    "{file}/{name}: build outreach-creation-recovery in rust before managed.hosted coverage"
+                ));
+            }
+            if step["working-directory"].as_str() == Some("rust")
+                && words.starts_with(&["cargo", "build", "--locked", "--release"])
+                && words
+                    .windows(2)
+                    .any(|w| w == ["--bin", "outreach-creation-recovery"])
+                && (step["if"].is_badvalue()
+                    || step["if"].as_str()
+                        == Some("steps.recovery-cache.outputs.cache-hit != 'true'"))
+                && (step["continue-on-error"].is_badvalue()
+                    || step["continue-on-error"].as_bool() == Some(false))
+            {
+                built = true;
+            }
+        }
+    }
+    Ok(())
+}
 pub fn validate(documents: &BTreeMap<String, Yaml>) -> Result<()> {
     let mut seen = BTreeSet::new();
     for (file, document) in documents {
@@ -105,6 +146,7 @@ pub fn validate(documents: &BTreeMap<String, Yaml>) -> Result<()> {
         for (name, job) in jobs {
             let name = name.as_str().ok_or("invalid job name")?;
             concurrency(file, name, &job["concurrency"], &mut seen)?;
+            coverage_build(file, name, job)?;
         }
     }
     for (file, job) in REGISTERED {
@@ -141,6 +183,39 @@ mod tests {
     #[test]
     fn actual_registered_workflows_have_one_retained_writer_lock() {
         validate(&bundle()).unwrap();
+    }
+    #[test]
+    fn coverage_needs_a_release_build_in_the_same_job_before_refresh() {
+        let build = "cargo build --locked --release --bin outreach-creation-recovery";
+        for replacement in [
+            "true",
+            "cargo build --locked --bin outreach-creation-recovery",
+            "cargo build --locked --release --bin outreach-note-chain",
+        ] {
+            let docs = changed("result-coverage.yml", build, replacement);
+            assert!(
+                validate(&docs)
+                    .unwrap_err()
+                    .contains("outreach-creation-recovery")
+            );
+        }
+        let mut docs = bundle();
+        let other = format!(
+            "
+jobs:
+  setup:
+    steps:
+      - run: {build}
+        working-directory: rust
+  refresh:
+    steps:
+      - run: python3 -m managed.hosted coverage
+      - run: {build}
+        working-directory: rust
+"
+        );
+        docs.insert("other.yml".into(), parse(&other).unwrap());
+        assert!(validate(&docs).unwrap_err().contains("other.yml/refresh"));
     }
     #[test]
     fn pending_manual_requests_cannot_revert_to_a_replaceable_slot() {

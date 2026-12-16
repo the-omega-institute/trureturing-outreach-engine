@@ -528,6 +528,34 @@ class MemoryAdmissionTests(PoolFixture, unittest.TestCase):
         self.assertEqual(check_config(config), {'status': 'validated'})
 
 
+class MaintenanceCommandTests(unittest.TestCase):
+    def test_standalone_check_builds_only_a_missing_native_prerequisite(self):
+        from managed import maintenance
+        for pool, present, needs_build in [
+            ({'memory_admission': {}}, False, True),
+            ({'memory_admission': {}}, True, False),
+            ({'revive_stall_seconds': 60}, False, True),
+            ({}, False, False),
+        ]:
+            with (
+                self.subTest(pool=pool, present=present),
+                patch('sys.argv', ['managed.maintenance', 'check']),
+                patch.object(maintenance, 'ENGINE_ROOT') as engine,
+                patch.object(maintenance, 'load_config', return_value={'sandbox_pool': pool}),
+                patch.object(maintenance.recording, 'run') as build,
+                patch.object(maintenance, 'check', return_value={}),
+                patch('builtins.print'),
+            ):
+                (engine / 'rust/target/release/outreach-creation-recovery').is_file.return_value = present
+                maintenance.main()
+                if needs_build:
+                    build.assert_called_once_with(
+                        ['cargo', 'build', '--locked', '--release', '--bin', 'outreach-creation-recovery'],
+                        cwd=engine / 'rust', check=True)
+                else:
+                    build.assert_not_called()
+
+
 class MemoryHostedReviewTests(unittest.TestCase):
     setUp = review_fixture.HostedReviewTests.setUp
     tearDown = review_fixture.HostedReviewTests.tearDown

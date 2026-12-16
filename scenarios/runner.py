@@ -202,7 +202,8 @@ def execute(case, *, capture=False):
                         and request.get('operation') in {'keys', 'queued-order', 'health'}):
                     return native_run(args, *a, **kw)
                 if (case['stage'] == 'collection' and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
-                        and request.get('operation') == 'source-staging-retry'):
+                        and request.get('operation') in {'source-staging-retry', 'retire-suffix',
+                                                         'retire-rearm', 'retire-probe', 'retire-outcome'}):
                     return native_run(args, *a, **kw)
                 if (case['stage'] == 'pool' and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
                         and request.get('operation') in {'validate', 'observe', 'replacement',
@@ -289,7 +290,9 @@ def execute(case, *, capture=False):
                     return entry['allowed']
             ledger.tick = Budget()
         if case['stage'] == 'collection':
-            stack.enter_context(patch('managed.control.time.sleep', lambda delay: script.call('runtime', 'sleep', (delay,), {})))
+            import time
+            clock=stack.enter_context(patch('managed.control.time', wraps=time))
+            clock.sleep=lambda delay: script.call('runtime', 'sleep', (delay,), {})
         error = None
         result = None
         try:

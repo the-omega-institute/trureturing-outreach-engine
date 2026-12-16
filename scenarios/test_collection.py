@@ -214,7 +214,41 @@ def candidates():
     for attempts in (0,1,2):
         c=base('retire-refusal-'+str(attempts),'retire','awaiting-review',dict(agent_id='agt_original',result=result(),cleanup={'cleanup_attempts':attempts}))
         c['provider']['retire']={'agent_id':'agt_original','deleted':False,'stopped':False,'errors':[{'action':'stop','status':409}]};yield c
+    refusal={'action':'stop','status':409,'error':{'code':'agent_not_ready'}}
+    for action,count in [('stop',0),('delete',12)]:
+        cleanup={'cleanup_attempts':2,'not_ready_retries':count}
+        c=base('retire-not-ready-'+action,'retire','awaiting-review',
+               dict(agent_id='agt_original',result=result(),cleanup=cleanup))
+        c['provider']['retire']={'agent_id':'agt_original','deleted':False,
+                                 'errors':[dict(refusal,action=action)]}
+        yield c
+    legacy={'cleanup_attempts':3,'status':'paused','errors':[refusal],
+            'operator_check':{'kind':'cma-agent-cleanup',
+                'reason':'Agent or owned Sandbox retirement did not complete after three bounded attempts'}}
+    for state in ('paused','error','missing','gone','sandbox-missing','sandbox-gone',
+                  'stopped','failed','mixed','deferred'):
+        cleanup=copy.deepcopy(legacy)
+        if state=='mixed':cleanup['errors'].append(dict(refusal,error={'code':'other'}))
+        if state=='deferred':cleanup['next_at']=runner.NOW+1
+        if state=='stopped':cleanup['errors'][0]['action']='delete'
+        c=base('retire-probe-'+state,'retire','awaiting-review',
+               dict(agent_id='agt_original',result=result(),pool_sandbox_id='sbx_pool',cleanup=cleanup))
+        if state=='error':c['provider']['probe_error']={'type':'TimeoutError','message':'Synthetic timeout'}
+        elif state.endswith(('missing','gone')):
+            sandbox=state.startswith('sandbox-')
+            resource='sandbox' if sandbox else 'agent'
+            body={'code':resource+'_not_found'} if state.endswith('gone') else {'detail':'Not Found'}
+            if sandbox:c['provider']['probe_status']='stopped'
+            c['provider']['sandbox_error' if sandbox else 'probe_error']={
+                'type':'HTTPError','message':'HTTP Error 404: Synthetic refusal','status':404,
+                'body':base64.b64encode(json.dumps(body).encode()).decode()}
+        else:c['provider']['probe_status']=state
+        yield c
     variants={
+        'observation-fallback':{'pool_sandbox_id':'sbx_pool','cleanup':{
+            'not_ready_pending':True,'not_ready_retries':1,'errors':[refusal]}},
+        'rearm':{'cleanup':legacy},
+        'already-rearmed':{'cleanup':dict(legacy,not_ready_rearmed=True)},
         'original':{},'owned':{'owned_sandbox_id':'sbx_legacy'},'pooled':{'owned_sandbox_id':'sbx_legacy','pool_sandbox_id':'sbx_pool'},
         'ack':{'execution_restart':'retry-1','cleanup':{'operator_check_acknowledged':'f'*64,'cleanup_attempts':1}},
         'operator-hold':{'cleanup':{'operator_check':{'reason':'verify'}}},'refusal-limit':{'cleanup':{'cleanup_attempts':3}},
@@ -367,7 +401,13 @@ def candidates():
 
 class Provider:
     def __init__(self, case):self.clock=[0.0];self.case=copy.deepcopy(case);self.errors=list(case['provider'].get('artifact_errors',[]));self.repo='fixture/repo'
-    def request(self,path):return {'status':'ready'}
+    def request(self,path):
+        provider=self.case['provider']
+        if path.startswith('/api/v1/sandboxes/'):
+            if 'sandbox_error' in provider:runner.raise_error(provider['sandbox_error'])
+            return {'status':'active'}
+        if 'probe_error' in provider:runner.raise_error(provider['probe_error'])
+        return {'status':provider.get('probe_status','ready')}
     def response(self,response):
         p=self.case['provider'];self.clock[0]=p.get('response_elapsed',self.clock[0]);v=copy.deepcopy(p['result']);
         if response=='resp_running' and isinstance(v,dict):
@@ -417,7 +457,9 @@ def capture(case):
         for target,value in case.get('constants',{}).items():stack.enter_context(patch(target,value))
         ledger._collection_clock=p.clock
         stack.enter_context(patch.object(control,'workflow',return_value=case['workflow']))
-        stack.enter_context(patch.object(control.time,'sleep',lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})))
+        # Subprocess waits for the native policy also use time.sleep.
+        clock=stack.enter_context(patch.object(control,'time',wraps=control.time))
+        clock.sleep=lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})
         error=None;value=None
         try:
             with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):value=execute(case,ledger,root,cap.proxy('cma',p))

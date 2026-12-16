@@ -800,6 +800,10 @@ class SandboxPool:
         self.write('sandbox_pool_cleanup',self.failed)
         self.ledger.save()
 
+    def report_agents(self, rows):
+        from .sandbox_memory import report_pool_agents
+        report_pool_agents(rows, self.entries)
+
     def load(self, entry, rows):
         if self.memory or getattr(self,'group_hosts',{}) or getattr(self,'group_caps',{}):
             from .sandbox_memory import live_agents

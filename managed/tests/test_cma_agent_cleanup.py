@@ -55,6 +55,67 @@ class LifecycleCMA(CMA):
 
 
 class CMAAgentCleanupTests(unittest.TestCase):
+    def test_sweep_defers_transient_agent_even_when_omitted_and_reuses_sandbox(self):
+        cma=LifecycleCMA({'agt_one':'paused'})
+        cma.sandbox_status='reviving'
+        prior={}
+        for now,retries,processed in ((0,1,1),(299,1,0),(300,2,1),(900,2,1)):
+            cma.calls.clear()
+            cma.omit_inventory=now>0
+            if now==900:cma.agents['agt_one']['status']='ready'
+            prior=cma.retire_sandbox(None,'sbx_one','key',prior,finished={'agt_one'},now=now)
+            outcome=prior['agent_cleanup'][0]
+            self.assertEqual(outcome['cleanup_attempts'],0)
+            self.assertEqual(outcome['not_ready_retries'],retries)
+            self.assertEqual(prior['_agent_deletions'],processed)
+            self.assertEqual(sum(path=='/api/v1/sandboxes/sbx_one' and method=='GET'
+                                 for path,method,_ in cma.calls),2 if now==900 else 1)
+            if now==299:self.assertFalse(any('/agents/' in path for path,_,_ in cma.calls))
+            if now==300:self.assertTrue(all(method=='GET' for _,method,_ in cma.calls))
+        self.assertTrue(outcome['deleted'])
+
+    def test_wait_missing_sandbox_preserves_readable_pool_and_owned_agent(self):
+        for owned in (None,'sbx_one'):
+            for status,body,gone in ((404,{'detail':'Not Found'},False),
+                                     (404,{'code':'sandbox_not_found'},True),(410,{},True)):
+                cma=LifecycleCMA({'agt_one':'paused'})
+                request=cma.request
+                def missing(path,*args):
+                    if path=='/api/v1/sandboxes/sbx_one':
+                        self.assertFalse(args)
+                        raise CMARequestError(status,body)
+                    return request(path,*args)
+                cma.request=missing
+                errors=[{'action':'stop','status':409,'error':'agent_not_ready'}]
+                result=cma.retire('agt_one','key',owned,previous={'errors':errors,
+                    'not_ready_pending':True,'observation_sandbox_id':'sbx_one'},now=300)
+                self.assertEqual(result['errors'],errors)
+                self.assertFalse(result['deleted'] or result.get('sandbox_retired'))
+                self.assertEqual(result['status'],'paused')
+                self.assertEqual(result['operator_check']['sandbox_id'],'sbx_one')
+                self.assertEqual(result.get('next_at'),None if gone else 21900)
+                self.assertIn('Sandbox is already gone; verify its Agents manually' if gone else
+                              'unclassified 404; verify CMA routing',result['operator_check']['reason'])
+                self.assertEqual(cma.calls,[('/api/v1/agents/agt_one','GET',None)])
+
+    def test_sweep_rechecks_listed_agent_after_prior_gone(self):
+        cma=LifecycleCMA({'agt_one':'paused'})
+        prior={'agent_cleanup':[{'agent_id':'agt_one','status':'gone','deleted':True,'gone':True}]}
+        result=cma.retire_sandbox(None,'sbx_one','key',prior,finished={'agt_one'},now=300)
+        self.assertIn(('/api/v1/agents/agt_one','GET',None),cma.calls)
+        self.assertFalse(result['agent_cleanup'][0]['deleted'])
+        self.assertFalse(result['sandbox_retired'])
+
+    def test_refusal_classified_before_diagnostic_truncation(self):
+        for body in ({'detail':'x'*600,'error':{'code':'agent_not_ready'}},
+                     {'title':'CMA agent_not_ready'}, {'type':'urn:agent_not_ready'},
+                     'x'*600+' agent_not_ready'):
+            cma=LifecycleCMA({'agt_one':'stopped'})
+            cma.delete_error=CMARequestError(409,body)
+            error=cma.retire('agt_one','key')['errors'][0]
+            self.assertTrue(error['agent_not_ready'])
+            self.assertLessEqual(len(error['error']),500)
+
     def test_hosted_review_agent_is_owned_by_ledger_cleanup_only(self):
         rows=[{'data':{'hosted_review':{
             'agent_id':'agt_review', 'phase':'completed', 'cleanup_complete':False},

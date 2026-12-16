@@ -13,6 +13,21 @@ use outreach_core::{
 };
 use std::{cell::RefCell, rc::Rc};
 struct AgentsFake(Fake, Option<(u64, String)>);
+impl AgentsFake {
+    fn read(&mut self, path: String) -> StageResult<Value> {
+        self.0
+            .call("request", vec![string(path)], object([]))
+            .map_err(|mut e| {
+                if let Some(status) = e.summary["http_status"].as_u64() {
+                    let text = s(&e.summary["body_text"]);
+                    let body = outreach_canon::parse(text).unwrap_or_else(|_| string(text));
+                    e.summary["cma_gone"] =
+                        resource_gone(status as u16, &body, &text.to_lowercase()).into();
+                }
+                e
+            })
+    }
+}
 impl Agents for AgentsFake {
     fn create(&mut self, _: Persisted<CreateIntent>) -> StageResult<Value> {
         unreachable!()
@@ -60,11 +75,10 @@ impl Agents for AgentsFake {
         unreachable!()
     }
     fn agent(&mut self, id: &str) -> StageResult<Value> {
-        self.0.call(
-            "request",
-            vec![string(format!("/api/v1/agents/{id}"))],
-            object([]),
-        )
+        self.read(format!("/api/v1/agents/{id}"))
+    }
+    fn agent_sandbox(&mut self, id: &str) -> StageResult<Value> {
+        self.read(format!("/api/v1/sandboxes/{id}"))
     }
     fn response(&mut self, id: &str) -> StageResult<Value> {
         self.0.call("response", vec![string(id)], object([]))

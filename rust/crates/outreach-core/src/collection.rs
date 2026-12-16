@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const REPAIR_REASON: &str = "Completed CMA result needs repair: ";
 const REPAIR_LIMIT: i64 = 2;
+use crate::sandbox_lifecycle::cleanup;
 const RETIRE_LIMIT: i64 = 3;
 
 /// Immutable task Release preservation has Python's existing input-asset
@@ -894,7 +895,7 @@ fn retire(
 ) -> StageResult<()> {
     let mut row = row.clone();
     let mut d = row["data"].clone();
-    let c = d
+    let mut c = d
         .get("cleanup")
         .filter(|v| v.is_object())
         .cloned()
@@ -907,11 +908,13 @@ fn retire(
         && !exhausted;
     let owned = owned(r, &d);
     let inflight = !truth(&c["deleted"]) && c["delete_outcome"] == "accepted";
+    let rearm = cleanup::rearm(&c, &d["agent_id"]);
     if active(&row["state"])
         || repair_pending
         || !truth(&d["agent_id"])
-        || (truth(&c["operator_check"]) && !inflight)
-        || (n(&c["cleanup_attempts"]) >= RETIRE_LIMIT && !inflight)
+        || ((truth(&c["operator_check"]) || n(&c["cleanup_attempts"]) >= RETIRE_LIMIT)
+            && !inflight
+            && rearm.is_none())
         || r.now < c["next_at"].as_f64().unwrap_or(0.)
         || (truth(&c["deleted"]) && (owned.is_none() || truth(&c["sandbox_retired"])))
         || !due(r, "retire", &row, &d["agent_id"])?
@@ -928,6 +931,49 @@ fn retire(
             crate::sandbox_pool::observe_entries(&mut entries, r.rows("tasks"), &r.clock_value);
             r.set_state("sandbox_pool", entries)?;
         }
+        if let Some(next) = rearm {
+            let view = match agents.agent(s(&d["agent_id"])) {
+                Ok(v) => v,
+                Err(e) if ordinary(&e) && e.summary["cma_gone"] == true => {
+                    object([("status", "deleted".into())])
+                }
+                Err(e) if ordinary(&e) => Value::Null,
+                Err(e) => return Err(e),
+            };
+            let sid = owned.as_deref().or_else(|| {
+                [
+                    &view["sandbox"]["id"],
+                    &d["pool_sandbox_id"],
+                    &d["sandbox_id"],
+                ]
+                .into_iter()
+                .find_map(|v| v.as_str().filter(|id| !id.is_empty()))
+            });
+            let sandbox = if let Some(id) = sid.filter(|_| cleanup::needs_sandbox(&view)) {
+                match agents.agent_sandbox(id) {
+                    Ok(v) => v,
+                    Err(e) if ordinary(&e) && e.summary["cma_gone"] == true => {
+                        object([("status", "gone".into()), ("id", string(id))])
+                    }
+                    Err(e) if ordinary(&e) => Value::Null,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                Value::Null
+            };
+            c = cleanup::probe(&c, next, &view, &sandbox, r.now)?;
+            d["cleanup"] = c.clone();
+            let state = s(&row["state"]).to_owned();
+            update(r, &mut row, &state, &d)?;
+            p.save(&r.tables)?;
+            if truth(&c["deleted"]) {
+                eprintln!("cleanup-probe-gone {}", s(&row["id"]));
+                return Ok(());
+            }
+            if truth(&c["operator_check"]) {
+                return Ok(());
+            }
+        }
         let mut key = format!("outreach-retire-{}", s(&row["request_hash"]));
         if truth(&d["execution_restart"]) {
             key += &format!("-execution-{}", s(&d["execution_restart"]));
@@ -937,8 +983,14 @@ fn retire(
             key += &format!("-ack-{}", s(&ack));
         }
         let prior = n(&c["cleanup_attempts"]);
-        if prior != 0 {
-            key += &format!("-retry-{prior}");
+        key += &cleanup::retry_suffix(&c);
+        let mut previous = c.clone();
+        if truth(&c["not_ready_pending"]) {
+            previous["observation_sandbox_id"] = if truth(&d["pool_sandbox_id"]) {
+                d["pool_sandbox_id"].clone()
+            } else {
+                d["sandbox_id"].clone()
+            };
         }
         let intent = RetireIntent {
             agent: s(&d["agent_id"]).into(),
@@ -946,34 +998,12 @@ fn retire(
             owned_sandbox: owned.clone(),
             sweep_owned: false,
             task_ids: BTreeSet::new(),
-            previous: c.clone(),
+            previous,
             now: r.clock_value.clone(),
         };
         let permit = Persisted::save(intent, p, &r.tables)?;
         let mut result = match agents.retire(permit) {
-            Ok(mut v) => {
-                let unfinished =
-                    !truth(&v["deleted"]) || (owned.is_some() && !truth(&v["sandbox_retired"]));
-                let attempts = prior
-                    + i64::from(
-                        unfinished
-                            && (truth(&v["errors"])
-                                || truth(&v["cleanup_error"])
-                                || truth(&v["sandbox_delete_error"])),
-                    );
-                v["cleanup_attempts"] = attempts.into();
-                if unfinished
-                    && attempts >= RETIRE_LIMIT
-                    && (truth(&v["deleted"]) || v["delete_outcome"] != "accepted")
-                    && !truth(&v["operator_check"])
-                {
-                    v["operator_check"] = operator(
-                        &d,
-                        "Agent or owned Sandbox retirement did not complete after three bounded attempts",
-                    );
-                }
-                v
-            }
+            Ok(v) => cleanup::outcome(&c, v, &d["agent_id"], owned.is_some(), None, r.now)?,
             Err(e) if ordinary(&e) => {
                 if cleanup_transport(r, &mut row, p, &e)? {
                     return Ok(());
@@ -1076,6 +1106,8 @@ pub fn acknowledge(r: &mut Replay<'_>, value: &Value, secret: &[u8]) -> outreach
                 "transport_error",
                 "transport_error_class",
                 "cleanup_started_at",
+                "not_ready_pending",
+                "not_ready_retries",
             ],
         );
         c["cleanup_attempts"] = 0.into();

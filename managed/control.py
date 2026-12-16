@@ -2178,6 +2178,8 @@ def clear_sandbox_operator_check(ledger,value,secret):
                         outcome.pop('operator_check',None)
                         outcome['cleanup_attempts']=0
                         outcome.pop('cleanup_started_at',None)
+                        for field in ('not_ready_pending','not_ready_retries','next_at'):
+                            outcome.pop(field,None)
                 # A later identical check is still a new acknowledgement, even
                 # if the clock and the other entry contents have not changed.
                 entry['operator_check_acknowledged']=event
@@ -2208,7 +2210,8 @@ def clear_task_operator_check(ledger,value,secret):
                 'Task cleanup row revision changed')
         row=ledger.tasks.get(value['task_id'])
         data=dict(row['data']);cleanup=dict(data.get('cleanup') or {})
-        for field in ('operator_check','transport_retries','next_at','transport_error','transport_error_class'):
+        for field in ('operator_check','transport_retries','next_at','transport_error','transport_error_class',
+                      'not_ready_pending','not_ready_retries'):
             cleanup.pop(field,None)
         cleanup['cleanup_attempts']=0
         cleanup['operator_check_acknowledged']=event
@@ -4062,8 +4065,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                           (not cleanup.get('deleted') or (owned_sandbox and not cleanup.get('sandbox_retired'))))
             # Only a row that would call retire in this tick is fenced; rows that
             # are not due or are on an operator check keep their revision.
-            due_retire=(needs_retire and (not cleanup.get('operator_check') or agent_inflight) and
-                        (cleanup.get('cleanup_attempts',0)<RETIRE_TASK_RETRIES or agent_inflight) and
+            rearm=(needs_retire and cleanup.get('operator_check') and not agent_inflight and
+                   tasks.clock()>=cleanup.get('next_at',0) and
+                   sandbox_lifecycle.rearm_candidate(cleanup,data['agent_id']))
+            due_retire=(needs_retire and (rearm or agent_inflight or
+                        (not cleanup.get('operator_check') and cleanup.get('cleanup_attempts',0)<RETIRE_TASK_RETRIES)) and
                         tasks.clock()>=cleanup.get('next_at',0))
             if due_retire and retry_sandbox in deferred_sandboxes:
                 # One slow call fences this Sandbox for the rest of the tick.
@@ -4074,12 +4080,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
                 retire_deferred(row['id'],retry_sandbox,retry_at)
                 continue
-            if row['state'] not in ACTIVE and not repair_pending and data.get('agent_id') and \
-                    (not cleanup.get('operator_check') or agent_inflight) and \
-                    (cleanup.get('cleanup_attempts',0)<RETIRE_TASK_RETRIES or agent_inflight) and \
-                    tasks.clock()>=cleanup.get('next_at',0) and \
-                    (not cleanup.get('deleted') or (owned_sandbox and not cleanup.get('sandbox_retired'))) and \
-                    recheck.due(tasks,'retire',row['id'],data['agent_id']):
+            if due_retire and recheck.due(tasks,'retire',row['id'],data['agent_id']):
                 if not retirement_ready():continue
                 # Deleting an Agent can destroy the only remaining artifact copy.
                 # Preserve verified result/readback (or exhausted repair evidence) first.
@@ -4088,17 +4089,31 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                          recheck.attempt(ledger,'retire',row['id'],data['agent_id'])), retirement_time():
                     if not ready:continue
                     if pool:pool.observe_live(current_rows())
+                    if rearm:
+                        data['cleanup']=cleanup=sandbox_lifecycle.probe(
+                            cma,cleanup,data,owned_sandbox,tasks.clock())
+                        row=tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
+                        if cleanup.get('deleted'):
+                            print('cleanup-probe-gone',row['id'],file=sys.stderr,flush=True)
+                            continue
+                        if cleanup.get('operator_check'):continue
+                        if cleanup.get('not_ready_rearmed') and not cleanup.get('not_ready_retries'):
+                            print('cleanup-rearm',row['id'],'agent_not_ready',file=sys.stderr,flush=True)
                     retire_key='outreach-retire-'+row['request_hash']
                     if data.get('execution_restart'):retire_key+='-execution-'+data['execution_restart']
                     prior_attempts=cleanup.get('cleanup_attempts',0)
                     acknowledgement=cleanup.get('operator_check_acknowledged')
                     if acknowledgement:retire_key+='-ack-'+acknowledgement
-                    if prior_attempts:retire_key+='-retry-'+str(prior_attempts)
+                    if cleanup:retire_key+=sandbox_lifecycle.native('retire-suffix',cleanup=cleanup)
                     cma_journal.checkpoint(ledger,'retire',retire_key,row)
                     retire_started=advance_clock();retire_timed_out=False
                     try:
+                        previous=cleanup
+                        if cleanup.get('not_ready_pending'):
+                            previous={**cleanup,'observation_sandbox_id':
+                                      data.get('pool_sandbox_id') or data.get('sandbox_id')}
                         result=cma.retire(data['agent_id'],retire_key,owned_sandbox,
-                                          previous=cleanup,now=tasks.clock())
+                                          previous=previous,now=tasks.clock())
                     except Exception as exc:
                         # A lost transport response is an observation failure;
                         # recover it under the original handle/key instead of
@@ -4121,25 +4136,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                     'agent_id':data['agent_id'],
                                     'reason':'Agent retirement raised errors after three bounded attempts'}
                     else:
-                        # Only a refusal/error consumes the bounded cleanup
-                        # budget. In-flight stopping/deleting observations are
-                        # normal progress and must be revisited with the same
-                        # lifecycle key.
-                        unfinished=(not result.get('deleted') or
-                                    (owned_sandbox and not result.get('sandbox_retired')))
-                        failed=(unfinished and
-                                bool(result.get('errors') or result.get('cleanup_error') or
-                                     result.get('sandbox_delete_error')))
-                        attempts=prior_attempts+(1 if failed else 0)
-                        result={**result,'cleanup_attempts':attempts}
-                        if cleanup.get('retire_backoff_seconds'):
-                            result['retire_backoff_seconds']=cleanup['retire_backoff_seconds']
-                        if (unfinished and attempts>=RETIRE_TASK_RETRIES and
-                                not (not result.get('deleted') and result.get('delete_outcome')=='accepted') and
-                                not result.get('operator_check')):
-                            result['operator_check']={'kind':'cma-agent-cleanup',
-                                'agent_id':data['agent_id'],
-                                'reason':'Agent or owned Sandbox retirement did not complete after three bounded attempts'}
+                        result=sandbox_lifecycle.native('retire-outcome',cleanup=cleanup,result=result,
+                            agent=data['agent_id'],owned=bool(owned_sandbox),now=tasks.clock())
                     if acknowledgement:result['operator_check_acknowledged']=acknowledgement
                     if retry_sandbox and (retire_timed_out or advance_clock()-retire_started>=recheck.SLOW_SECONDS):
                         result=sandbox_lifecycle.native('retire-backoff',cleanup=result,now=tasks.clock())
@@ -4158,6 +4156,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         updates.append(row['id'])
     if recording.enabled():recording.emit({'event': 'admission', 'gate': 'coordinator', 'decisions': dict(sorted(skips.items()))})
     if skips:print('admission-skips '+json.dumps(dict(sorted(skips.items()))),file=sys.stderr,flush=True)
+    if pool:pool.report_agents(current_rows())
     if pool and pool.memory and not tick:pool.memory.report(current_rows())
     with phase(ledger,'pool-idle'):
         if pool:pool.idle(cma,rows=current_rows())

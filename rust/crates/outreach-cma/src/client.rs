@@ -193,16 +193,13 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         }
         if response.status >= 400 {
             let body = parse_json(&response.body).unwrap_or_else(|_| {
+                let raw = String::from_utf8_lossy(&response.body);
+                if response.status == 409 && raw.contains("agent_not_ready") {
+                    return object([("code", "agent_not_ready".into())]);
+                }
                 object([
                     ("status", response.status.into()),
-                    (
-                        "detail",
-                        String::from_utf8_lossy(&response.body)
-                            .chars()
-                            .take(500)
-                            .collect::<String>()
-                            .into(),
-                    ),
+                    ("detail", raw.chars().take(500).collect::<String>().into()),
                 ])
             });
             return Err(Error::refused(response.status, body)
@@ -407,6 +404,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Agents for Cma<T, C, P> {
     }
     fn agent(&mut self, agent: &str) -> StageResult<Value> {
         Ok(self.get(&format!("/api/v1/agents/{}", id(agent)?))?)
+    }
+    fn agent_sandbox(&mut self, sandbox: &str) -> StageResult<Value> {
+        CmaPool::sandbox(self, sandbox)
     }
     fn response(&mut self, response: &str) -> StageResult<Value> {
         Ok(self.get(&format!("/api/v2/responses/{}", id(response)?))?)

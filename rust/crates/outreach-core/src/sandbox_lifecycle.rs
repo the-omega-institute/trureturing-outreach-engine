@@ -2,6 +2,7 @@
 //! supplies observations and persists decisions; this policy performs no I/O.
 use crate::{Value, array, gates::instant_micros, object, s, sandbox_pool::remove, string, truth};
 use outreach_canon::{Error, Result, float};
+pub mod cleanup;
 
 pub const REVIVE_STALL_SECONDS: u64 = 7200;
 
@@ -215,6 +216,34 @@ pub fn request(input: &Value) -> Result<Value> {
         "create-due" => Ok(create_due(&input["replacements"], &input["group"], now).into()),
         "retire-sandboxes" => Ok(retire_sandboxes(&input["entries"], &input["failed"])),
         "retire-backoff" => retire_backoff(&input["cleanup"], now),
+        "retire-rearm" => {
+            Ok(cleanup::rearm(&input["cleanup"], &input["agent"]).unwrap_or(Value::Null))
+        }
+        "retire-probe" => {
+            let c = &input["cleanup"];
+            let Some(next) = cleanup::rearm(c, &input["agent"]) else {
+                return Ok(c.clone());
+            };
+            cleanup::probe(c, next, &input["view"], &input["sandbox"], now)
+        }
+        "retire-suffix" => Ok(string(cleanup::retry_suffix(&input["cleanup"]))),
+        "retire-not-ready" => Ok(cleanup::not_ready(&input["error"]).into()),
+        "retire-wait" => Ok(cleanup::wait(&input["agent"], &input["sandbox"]).into()),
+        "retire-wait-error" => cleanup::wait_error(
+            input["result"].clone(),
+            &input["cleanup"],
+            s(&input["sandbox"]),
+            truth(&input["gone"]),
+            now,
+        ),
+        "retire-outcome" => cleanup::outcome(
+            &input["cleanup"],
+            input["result"].clone(),
+            &input["agent"],
+            truth(&input["owned"]),
+            input["sweep"].as_str(),
+            now,
+        ),
         "quota-waiting" => Ok(quota_waiting(&input["task"]).into()),
         "source-staging-retry" => Ok(
             crate::task_writes::source_staging_retry(&input["task"], now)

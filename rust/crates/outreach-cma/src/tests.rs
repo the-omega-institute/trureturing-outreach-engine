@@ -1281,6 +1281,182 @@ fn deterministic_refusals_clear_uncertainty_and_pinned_agent_keys() {
     }
 }
 #[test]
+fn sweep_waits_through_revive_then_retries_the_original_agent() {
+    let mut replies = vec![];
+    for (now, status) in [
+        (0, "paused"),
+        (100, "paused"),
+        (300, "paused"),
+        (900, "ready"),
+    ] {
+        replies.push(Ok(response(json(r#"{"status":"reviving"}"#))));
+        replies.push(Ok(response(json(
+            r#"{"items":[{"id":"agt_a","status":"paused"}]}"#,
+        ))));
+        match now {
+            0 => replies.push(Ok(Response {
+                status: 409,
+                headers: BTreeMap::new(),
+                body: br#"{"code":"agent_not_ready"}"#.to_vec(),
+            })),
+            100 => (),
+            _ => {
+                replies.push(Ok(response(object([("status", status.into())]))));
+                if status == "ready" {
+                    replies.push(Ok(response(json(r#"{"status":"stopping"}"#))));
+                }
+            }
+        }
+    }
+    let c = client(Fake::new(replies));
+    let empty = BTreeSet::new();
+    let owned = ["agt_a".to_owned()].into_iter().collect();
+    let mut r = object([]);
+    for (now, retries) in [(0, 1), (100, 1), (300, 2), (900, 2)] {
+        r = c
+            .cleanup_sandbox(sweep(&r, &owned, &empty, &now.into()))
+            .unwrap();
+        assert_eq!(r["agent_cleanup"][0]["cleanup_attempts"], 0);
+        assert_eq!(r["agent_cleanup"][0]["not_ready_retries"], retries);
+        assert_eq!(r["_agent_deletions"], i64::from(now != 100));
+        assert!(r.get("operator_check").is_none());
+    }
+    assert_eq!(r["agent_cleanup"][0]["stop_outcome"], "accepted");
+    let calls = c.transport.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|c| c.method == "POST").count(), 2);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.path.ends_with("/sandboxes/sbx_a"))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn sweep_verifies_a_still_listed_gone_agent() {
+    let c = client(Fake::new(vec![
+        Ok(response(json(r#"{"status":"active"}"#))),
+        Ok(response(json(
+            r#"{"items":[{"id":"agt_a","status":"paused"}]}"#,
+        ))),
+        Ok(response(json(r#"{"status":"stopping"}"#))),
+    ]));
+    let prior = json(r#"{"agent_cleanup":[{"agent_id":"agt_a","deleted":true,"gone":true}]}"#);
+    let r = c
+        .cleanup_sandbox(sweep(
+            &prior,
+            &BTreeSet::from(["agt_a".into()]),
+            &BTreeSet::new(),
+            &300.into(),
+        ))
+        .unwrap();
+    assert_eq!(r["agent_cleanup"][0]["deleted"], false);
+    assert_eq!(r["sandbox_retired"], false);
+    let calls = c.transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].method, "GET");
+    assert!(calls[2].path.ends_with("/agents/agt_a"));
+}
+
+#[test]
+fn task_wait_uses_saved_sandbox_and_handles_missing_sandbox_locally() {
+    for owned in [None, Some("sbx_a".to_owned())] {
+        for (status, body, gone) in [
+            (200, r#"{"status":"reviving"}"#, false),
+            (404, r#"{"detail":"Not Found"}"#, false),
+            (404, r#"{"code":"sandbox_not_found"}"#, true),
+            (410, "{}", true),
+        ] {
+            let sandbox = Response {
+                status,
+                headers: BTreeMap::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            let c = client(Fake::new(vec![
+                Ok(response(json(r#"{"status":"stopped"}"#))),
+                Ok(sandbox),
+            ]));
+            let i = outreach_core::cma::RetireIntent {
+                agent: "agt_a".into(),
+                key: "key".into(),
+                owned_sandbox: owned.clone(),
+                sweep_owned: false,
+                task_ids: BTreeSet::new(),
+                now: 300.into(),
+                previous: json(
+                    r#"{"not_ready_pending":true,"observation_sandbox_id":"sbx_pool",
+                    "errors":[{"action":"delete","status":409,"error":"agent_not_ready"}]}"#,
+                ),
+            };
+            let r = c.retire_task(&i).unwrap();
+            assert_eq!(r["deleted"], false);
+            assert_eq!(r["status"], "stopped");
+            assert!(r.get("sandbox_retired").is_none());
+            assert_eq!(r["errors"], i.previous["errors"]);
+            if gone {
+                assert_eq!(
+                    r["operator_check"]["reason"],
+                    "Sandbox is already gone; verify its Agents manually"
+                );
+                assert!(r.get("next_at").is_none());
+            } else if status == 404 {
+                assert!(
+                    r["operator_check"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("unclassified 404; verify CMA routing")
+                );
+                assert_eq!(r["next_at"].as_f64(), Some(21900.));
+            } else {
+                assert!(r.get("operator_check").is_none());
+            }
+            let calls = c.transport.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|c| c.method == "GET"));
+            assert!(
+                calls[1]
+                    .path
+                    .ends_with(owned.as_deref().unwrap_or("sbx_pool"))
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_classification_precedes_truncation_and_terminal_stop_is_benign() {
+    for body in [
+        format!(
+            r#"{{"detail":"{}","error":{{"code":"agent_not_ready"}}}}"#,
+            "x".repeat(600)
+        ),
+        format!("{} agent_not_ready", "x".repeat(600)),
+        r#"{"type":"urn:agent_not_ready"}"#.into(),
+        r#"{"title":"agent_not_ready"}"#.into(),
+    ] {
+        let refusal = || {
+            Ok(Response {
+                status: 409,
+                headers: BTreeMap::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        };
+        let c = client(Fake::new(vec![
+            Ok(response(json(r#"{"status":"failed"}"#))),
+            refusal(),
+            refusal(),
+        ]));
+        let r = c
+            .retire_agent("agt_a", "key", None, None, &object([]), &100.into())
+            .unwrap();
+        let errors = r["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["action"], "delete");
+        assert_eq!(errors[0]["agent_not_ready"], true);
+        assert!(errors[0]["error"].as_str().unwrap().len() <= 500);
+    }
+}
+#[test]
 fn cleanup_refusals_have_three_attempt_budget_but_observations_do_not() {
     let mut replies = vec![];
     for _ in 0..3 {

@@ -2,7 +2,9 @@
 import copy
 import hashlib
 import hmac
+import io
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from fixture_config import use_cli_config
@@ -24,6 +26,149 @@ def signed(value):
 
 
 class CleanupRecoveryTests(PoolFixture,unittest.TestCase):
+    def cleanup(self):
+        return self.ledger.tasks.get('finished')['data']['cleanup']
+
+    def test_probe_holds_routing_404_then_logs_confirmed_deletion(self):
+        self.cma=LifecycleCMA({'agt_finished':'paused'})
+        self.cma.get_error=CMARequestError(404,{'detail':'Not Found'})
+        prior={'cleanup_attempts':3,'errors':[{'action':'stop','status':409,'error':'agent_not_ready'}],
+               'operator_check':{'kind':'cma-agent-cleanup',
+                   'reason':'Agent or owned Sandbox retirement did not complete after three bounded attempts'}}
+        self.finished(state='failed',cleanup=prior)
+        output=io.StringIO()
+        with redirect_stderr(output):
+            self.tick()
+            self.assertEqual(self.cleanup(),dict(prior,next_at=self.now+21600))
+            self.assertNotIn('cleanup-probe-gone',output.getvalue())
+            self.cma.get_error=CMARequestError(404,{'code':'agent_not_found'})
+            self.now+=21599
+            self.tick()
+            self.assertEqual(len(self.cma.calls),1)
+            self.now+=1
+            self.tick()
+        self.assertTrue(self.cleanup()['deleted'])
+        self.assertNotIn('operator_check',self.cleanup())
+        self.assertEqual(output.getvalue().count('cleanup-probe-gone finished'),1)
+        self.assertTrue(all(method=='GET' for _,method,_ in self.cma.calls))
+
+    def test_wait_routing_check_preserves_slot_and_reprobes(self):
+        from managed.sandbox_memory import report_pool_agents
+        from managed.sandbox_pool import execution_live_reference
+        self.cma=LifecycleCMA({'agt_finished':'paused'})
+        entry={'sandbox_id':'sbx_one'}
+        self.finished(state='failed',pool_sandbox_id='sbx_one')
+        self.tick()
+        self.now=self.cleanup()['next_at']
+        request=self.cma.request
+        def missing(path,*args):
+            if path.endswith('/sandboxes/sbx_one'):raise CMARequestError(404,{'detail':'Not Found'})
+            return request(path,*args)
+        self.cma.request=missing
+        self.tick()
+        self.assertIn('unclassified 404',self.cleanup()['operator_check']['reason'])
+        self.assertEqual(self.cleanup()['next_at'],self.now+21600)
+        row=self.ledger.tasks.get('finished')
+        self.assertTrue(execution_live_reference(row,entry))
+        output=io.StringIO()
+        with redirect_stderr(output):
+            report_pool_agents([dict(row,state='running')],[entry])
+        self.assertIn('pool-agents live=1 retiring=0 stuck=0',output.getvalue())
+        self.cma.get_error=CMARequestError(410,{})
+        self.now+=21600
+        self.tick()
+        self.assertTrue(self.cleanup()['deleted'])
+        self.assertNotIn('operator_check',self.cleanup())
+
+    def test_revive_waits_for_ready_without_spending_stop_attempts(self):
+        self.finished(state='failed')
+        self.cma=LifecycleCMA({'agt_finished':'paused'})
+        agent=self.cma.agents['agt_finished']
+        agent['sandbox']={'id':'sbx_example'}
+        self.cma.sandbox_status='reviving'
+        for retry,delay in enumerate((300,600,1200,1200),1):
+            self.tick()
+            c=self.cleanup()
+            self.assertEqual(c['cleanup_attempts'],0)
+            self.assertEqual(c['not_ready_retries'],retry)
+            self.assertEqual(c['next_at'],self.now+delay)
+            self.assertNotIn('operator_check',c)
+            self.restore()
+            self.now+=delay-1
+            before=list(self.cma.calls)
+            self.tick()
+            self.assertEqual(before,self.cma.calls)
+            self.now+=1
+        self.assertEqual(sum(method=='POST' for _,method,_ in self.cma.calls),1)
+        agent['status']='ready'
+        self.tick()
+        self.assertTrue(self.cleanup()['deleted'])
+        self.assertEqual([method for _,method,_ in self.cma.calls if method!='GET'],['POST','POST','DELETE'])
+
+    def test_delete_waits_for_active_and_stops_after_twelve_retries(self):
+        self.finished(state='failed',pool_sandbox_id='sbx_example')
+        self.cma=LifecycleCMA({'agt_finished':'stopped'})
+        self.cma.sandbox_status='reviving'
+        self.cma.delete_error=CMARequestError(409,{'code':'agent_not_ready'})
+        for _ in range(12):
+            self.tick()
+            self.now=self.cleanup()['next_at']
+        self.assertEqual(sum(method=='DELETE' for _,method,_ in self.cma.calls),1)
+        self.cma.sandbox_status='active'
+        self.tick()
+        self.assertEqual(sum(method=='DELETE' for _,method,_ in self.cma.calls),2)
+        self.assertEqual(self.cleanup()['cleanup_attempts'],0)
+        self.assertIn('operator_check',self.cleanup())
+        self.cma.agents['agt_finished']['status']='ready'
+        self.now+=4000
+        self.tick()
+        self.assertIn('operator_check',self.cleanup())
+
+    def test_rearm_only_legacy_not_ready_once_and_report_occupied_slots(self):
+        sid=self.seed_pool()[0]['sandbox_id']
+        self.cma=LifecycleCMA({'agt_finished':'paused','agt_mixed':'ready'})
+        self.cma.sandbox_status='active'
+        error={'action':'stop','status':409,'error':{'code':'agent_not_ready'}}
+        prior={'cleanup_attempts':3,'status':'paused','errors':[error],
+               'operator_check':{'kind':'cma-agent-cleanup',
+                   'reason':'Agent or owned Sandbox retirement did not complete after three bounded attempts'}}
+        self.finished(state='failed',pool_sandbox_id=sid,cleanup=prior)
+        mixed=self.finished('mixed',state='failed',pool_sandbox_id=sid,cleanup={**prior,
+            'errors':[error,dict(error,error={'code':'other','detail':'agent_not_ready'})]})
+        output=io.StringIO()
+        with redirect_stderr(output):
+            self.tick()
+            self.assertEqual(self.cleanup(),dict(prior,next_at=self.now+21600))
+            self.restore()
+            self.cma.agents['agt_finished']['status']='ready'
+            self.cma.delete_error=CMARequestError(409,{'code':'other'})
+            self.now+=21599
+            self.tick()
+            self.assertEqual(len([p for p,_,_ in self.cma.calls if 'agt_finished' in p]),1)
+            self.now+=1
+            self.tick()
+            self.restore()
+            for _ in range(3):self.tick()
+        self.assertEqual(output.getvalue().count('cleanup-rearm finished agent_not_ready'),1)
+        self.assertIn('pool-agents live=0 retiring=0 stuck=2',output.getvalue())
+        self.assertIn('pool-agents live=0 retiring=0 stuck=1',output.getvalue())
+        self.assertEqual(self.cleanup()['cleanup_attempts'],3)
+        self.assertTrue(self.cleanup()['not_ready_rearmed'])
+        self.assertIn('operator_check',self.cleanup())
+        self.assertEqual(self.ledger.tasks.get('mixed'),mixed)
+        self.assertFalse(any('agt_mixed' in path for path,_,_ in self.cma.calls))
+
+    def test_rearm_prefilter_skips_native_for_exhausted_and_mixed_rows(self):
+        error={'action':'delete','status':409,'error':'agent_not_ready'}
+        other=dict(error,error='{"code":"other","detail":"agent_not_ready"}')
+        with patch.object(control.sandbox_lifecycle,'native') as native:
+            for changes in ({'not_ready_rearmed':True},{'not_ready_retries':12},
+                            {'cleanup_error':'failed'},{'errors':[error,other]},
+                            {'errors':[error,dict(error,status=422)]}):
+                self.assertFalse(control.sandbox_lifecycle.rearm_candidate(
+                    {'errors':[error],**changes},'agt_original'))
+            native.assert_not_called()
+
     def seed_cleanup(self,entries):
         self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
                                     ('sandbox_pool_cleanup',canonical(entries)))

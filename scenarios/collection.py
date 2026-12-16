@@ -18,6 +18,8 @@ def execute(case, ledger, root, cma):
         tick.stages=case.get('stages',['advance','delivery'])
         if case.get('clock_start'):ledger._collection_clock[0]=case['clock_start']
     row = ledger.tasks.get(case['task_id'])
+    if operation == 'classify':
+        return control.execution_failure_class(case['provider']['response_error'])
     if operation == 'repair':
         control.queue_result_repair(ledger, row, case['config'], frozenset(case.get('ignore_owners', [])))
     elif operation == 'ack':

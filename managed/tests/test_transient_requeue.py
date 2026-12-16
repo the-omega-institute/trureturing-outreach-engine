@@ -163,7 +163,7 @@ class TransientRequeueTests(PoolFixture, unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get(row['id'])['data']['recovery']['attempts'], 1)
         self.assertFalse(self.cma.admissions or self.cma.retire_calls)
 
-    def test_nontransient_http_and_other_errors_keep_existing_behavior(self):
+    def test_nontransient_observation_errors_are_distinct_from_failed_turns(self):
         row = self.running()
         for error in (HTTPError('fixture', 403, 'Forbidden', {}, None), ValueError('invalid result')):
             with self.subTest(error=error):
@@ -174,7 +174,7 @@ class TransientRequeueTests(PoolFixture, unittest.TestCase):
                 self.assertNotIn('recovery', current['data'])
                 self.assertIn(type(error).__name__, current['data']['last_error'])
         self.assertEqual(control.execution_failure_class({'code': 'agent_turn_failed',
-                         'message': 'HTTP Error 403: Forbidden'}), 'unknown')
+                         'message': 'HTTP Error 403: Forbidden'}), 'turn-failed')
 
     def test_http_text_classifies_legacy_inventory_and_reconciles_running_response(self):
         row = self.parked()
@@ -186,6 +186,22 @@ class TransientRequeueTests(PoolFixture, unittest.TestCase):
         self.assertEqual(recovered['state'], 'running')
         self.assertEqual(recovered['data']['http_observation_failure'], HTTP_503)
         self.assertFalse(self.cma.admissions or self.cma.creates or self.cma.retire_calls)
+
+    def test_direct_codes_never_reopen_parked_rows_even_with_old_http_diagnostics(self):
+        rows = []
+        for index, code in enumerate(['provider_turn_failed']*9 + [
+                'upstream_timeout', 'upstream_rate_limited', 'upstream_unavailable',
+                'agent_turn_no_progress', 'runtime_lost', 'input_not_written']):
+            error = {'code': code, 'message': 'HTTP Error 503: Service Unavailable'}
+            row = self.parked('parked-'+str(index), response_error=error,
+                              reason='Original failure', last_error=HTTP_503)
+            self.assertFalse(control.reclassified_retry(row['data']))
+            rows.append(row)
+        self.cma.response = Mock(side_effect=AssertionError('Must remain parked'))
+        control.recover_execution_failures(self.ledger, self.cma, self.cfg)
+        self.assertEqual([self.ledger.tasks.get(r['id']) for r in rows], rows)
+        self.cma.response.assert_not_called()
+        self.assertFalse(self.cma.admissions or self.cma.creates)
 
     def test_legacy_last_error_and_confirmed_terminal_http_use_existing_retry(self):
         for code in (408, 429, 500, 502, 503, 504):
@@ -376,7 +392,72 @@ class OperatorRequeueTests(PoolFixture, unittest.TestCase):
         self.assertEqual(restarted['data']['execution_history'][-1], self.failed['data'])
         self.assertEqual(self.ledger.tasks.db.execute('SELECT COUNT(*) FROM control_events').fetchone()[0], 2)
 
-    def test_cli_rejects_nonfailed_or_blank_reason_before_upload(self):
+    def test_cli_requeues_only_failed_tasks_from_one_snapshot(self):
+        from managed import operator_snapshot
+        self.queue('waiting')
+        other = self.queue('other')
+        self.ledger.tasks.update('other', other['revision'], 'failed', {})
+        self.ledger.save(force=True)
+        with patch.object(control, 'Releases', return_value=self.remote), \
+             patch.object(operator_snapshot, 'read', wraps=operator_snapshot.read) as read, \
+             patch.object(control, 'review_key', return_value=SECRET), redirect_stdout(io.StringIO()) as output:
+            control.main(['requeue-failed', '--task', self.failed['id'], '--task', 'waiting',
+                          '--task', 'other', '--reason', 'Restart'])
+        read.assert_called_once()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['skipped'][0]['task_id'], 'waiting')
+        self.assertEqual(result['skipped'][0]['state'], 'queued')
+        self.assertEqual(result['failed'], [])
+        self.assertEqual([r['task_id'] for r in result['staged']], [self.failed['id'], 'other'])
+        for receipt in result['staged']:
+            envelope = json.loads(self.remote.assets[receipt['asset']])
+            self.assertEqual(envelope['task_id'], receipt['task_id'])
+            self.assertEqual(envelope['reason'], 'Restart')
+        self.assertEqual(self.ledger.ingest(SECRET), [])
+        self.assertTrue(all(r['state'] == 'queued' for r in self.ledger.tasks.all()))
+
+    def test_cli_reports_partial_uploads_and_continues_after_exception(self):
+        for name in ('middle', 'last'):
+            row = self.queue(name)
+            self.ledger.tasks.update(name, row['revision'], 'failed', {})
+        self.ledger.save(force=True)
+        stage = control.stage
+        def upload(envelope, *args):
+            if envelope['task_id'] == 'middle':
+                raise RuntimeError('synthetic sensitive diagnostic')
+            return stage(envelope, *args)
+        with patch.object(control, 'Releases', return_value=self.remote), \
+             patch.object(control, 'review_key', return_value=SECRET), \
+             patch.object(control, 'stage', side_effect=upload), redirect_stdout(io.StringIO()) as output, \
+             self.assertRaises(SystemExit) as exit_status:
+            control.main(['requeue-failed', '--task', self.failed['id'], '--task', 'middle',
+                          '--task', 'last', '--reason', 'Restart'])
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertNotIn('sensitive', output.getvalue())
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['failed'], [{'task_id': 'middle', 'error': 'RuntimeError'}])
+        self.assertEqual([r['task_id'] for r in result['staged']], [self.failed['id'], 'last'])
+        self.assertTrue(all(r['asset'] in self.remote.assets for r in result['staged']))
+
+    def test_batch_does_not_probe_newer_failure_when_committed_row_is_queued(self):
+        waiting = self.queue('waiting')
+        self.ledger.run_id = 'finished-run'
+        self.ledger.save(force=True)
+        self.ledger.run_id = 'active-run'
+        self.ledger.tasks.update('waiting', waiting['revision'], 'failed', {})
+        self.ledger.save(force=True)
+        with patch.object(control, 'Releases', return_value=self.remote), \
+             patch.object(control, 'stage') as stage, redirect_stdout(io.StringIO()) as output, \
+             self.assertRaises(SystemExit) as exit_status:
+            control.main(['requeue-failed', '--task', waiting['id'], '--task', 'missing', '--reason', 'Restart'])
+        self.assertEqual(exit_status.exception.code, 1)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['staged'], [])
+        self.assertIn('not failed in the committed snapshot', result['skipped'][0]['reason'])
+        self.assertEqual(result['skipped'][1]['state'], 'unknown')
+        stage.assert_not_called()
+
+    def test_cli_skips_nonfailed_and_rejects_blank_reason_before_upload(self):
         self.ledger.save(force=True)
         with patch.object(control, 'Releases', return_value=self.remote), \
              patch.object(control, 'review_key', return_value=SECRET):
@@ -384,8 +465,10 @@ class OperatorRequeueTests(PoolFixture, unittest.TestCase):
                 control.main(['requeue-failed', '--task', self.failed['id'], '--reason', ' '])
             self.ledger.tasks.update(self.failed['id'], self.failed['revision'], 'running', self.failed['data'])
             self.ledger.save(force=True)
-            with self.assertRaisesRegex(ValueError, 'Only failed'):
+            with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exit_status:
                 control.main(['requeue-failed', '--task', self.failed['id'], '--reason', 'Restart'])
+            self.assertEqual(exit_status.exception.code, 1)
+            self.assertEqual(json.loads(output.getvalue())['skipped'][0]['state'], 'running')
         self.assertFalse(any(name.startswith('failed-requeue-') for name in self.remote.assets))
 
     def test_refuses_task_with_external_effects(self):

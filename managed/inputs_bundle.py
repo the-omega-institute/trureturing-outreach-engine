@@ -111,7 +111,8 @@ def mutate(cma, effect, state, task, step):
             query = urlencode({'path': state['path']})
             view = cma.request(effect['endpoint'] + '?' + query, 'DELETE', key=state['key'] + '-replace')
         else:
-            view = cma.request(effect['endpoint'], 'POST', effect['body'], state['key'])
+            key = state['key'] + ('-retry' if step == 'retry' else '')
+            view = cma.request(effect['endpoint'], 'POST', effect['body'], key)
     except Exception as exc:
         status, code, view = getattr(exc, 'code', None), problem_body(exc), None
         print('inputs-bundle-write', task, type(exc).__name__, file=sys.stderr)

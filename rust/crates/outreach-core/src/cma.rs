@@ -100,6 +100,7 @@ pub trait Agents {
     /// One observation of the original operation; never wait or create anew.
     fn operation(&mut self, operation: &str) -> StageResult<Value>;
     fn agent(&mut self, agent: &str) -> StageResult<Value>;
+    fn agent_with_timeout(&mut self, agent: &str, seconds: f64) -> StageResult<Value>;
     fn agent_sandbox(&mut self, sandbox: &str) -> StageResult<Value>;
     fn response(&mut self, response: &str) -> StageResult<Value>;
     fn controls(&mut self, agent: &str, response: &str) -> StageResult<Value>;

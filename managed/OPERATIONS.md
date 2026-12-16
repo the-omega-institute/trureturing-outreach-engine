@@ -418,6 +418,39 @@ without changing the persisted ledger format. Empty Mathesis passes inspect
 delivery fields before loading the full ledger; unfinished legacy migration and uncertain delivery handles
 still follow their original recovery paths.
 
+For failed CMA responses, `insufficient_credits` waits for the billing probe.
+`upstream_rate_limited`, `upstream_unavailable` and `upstream_timeout` retry
+the saved prompt on the same live Agent with rate-limit backoff. Oversized
+requests (including HTTP 413) and full conversation histories
+(`agent_log_capacity_exceeded`) require local takeover with the context intact.
+Older `agent_turn_failed` messages still receive the specific billing,
+backoff, size and transport checks.
+
+For `runtime_lost`, `provider_turn_failed`, `agent_turn_no_progress` and otherwise unclassified
+`agent_turn_failed` responses, the coordinator checkpoints a continuation on
+the original Agent and conversation. For `runtime_lost`, it reads the original
+Agent once when admission is due, allowing at most 30 seconds within the
+remaining tick. A paused or ready Agent can continue. A stopped, deleted or
+failed Agent requires local takeover. Other states defer admission. A continuation
+POST returning HTTP 409 with `agent_command_not_admissible` also requires
+immediate local takeover, without the pool conflict wait.
+
+The coordinator waits 2 minutes before the first continuation and 10 minutes
+before subsequent ones, then admits each on an eligible tick with its saved
+idempotency key. Set `recovery.turn_continue_max_attempts` to change the default
+of two per execution (zero disables continuations). Logs show
+`turn-continue <task> n=<k>` and, at the limit, `turn-continue-exhausted <task>`
+with the task failed for `rewrite-task`. Previously failed rows with the new
+CMA codes remain failed until an operator requeues them. After checking for earlier effects, use
+`python3 -m managed.control requeue-failed --task job-a --task job-b --reason "Reconciled prior work"`
+to request fresh executions. A batch stages a separately signed request for
+each failed task in one snapshot. Only a single target can fall back from the
+committed snapshot to the newest ledger. The batch reports `staged` receipts,
+`skipped` tasks with snapshot reasons and `failed` uploads with exception
+class names. It continues after upload errors and exits nonzero after printing
+the JSON if any upload failed or no request was staged. Check the receipts
+and reconcile uncertain uploads before retrying.
+
 To keep slow finished-Agent cleanup from consuming admission capacity, configure
 `"advance": {"retire_budget_fraction": 0.5}` in the private data config. An empty
 `advance` object uses the same 0.5 default; omitting the section retains the legacy

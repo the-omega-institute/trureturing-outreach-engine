@@ -187,12 +187,12 @@ class TransientPlatformFailureTests(unittest.TestCase):
         parked={'response_error':error,'recovery':{'status':'needs-operator','error_class':'unknown'}}
         self.assertTrue(reclassified_retry(parked))
 
-    def test_agent_command_queue_timeout_is_retryable(self):
+    def test_agent_command_queue_timeout_retries_only_on_fresh_failure(self):
         from managed.control import execution_failure_class, reclassified_retry
         error={'code':'agent_command_queue_timeout','message':'The admitted Agent command could not complete.'}
         self.assertEqual(execution_failure_class(error),'rate-limit')
         parked={'response_error':error,'recovery':{'status':'needs-operator','error_class':'unknown'}}
-        self.assertTrue(reclassified_retry(parked))
+        self.assertFalse(reclassified_retry(parked))
 
     def test_inactive_sandbox_create_is_a_runtime_retry(self):
         from managed.control import runtime_failure

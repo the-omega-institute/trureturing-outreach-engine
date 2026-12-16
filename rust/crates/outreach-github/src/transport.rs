@@ -40,11 +40,6 @@ pub enum Failure {
     InvalidResponse,
 }
 impl Failure {
-    pub(crate) fn retryable_network(self) -> bool {
-        // urllib.error.URLError is retried; a socket TimeoutError escapes the
-        // Python helper and must not silently gain another attempt here.
-        matches!(self, Self::Network)
-    }
     pub(crate) fn class(self, proxy: bool) -> &'static str {
         match self {
             Self::Timeout => {

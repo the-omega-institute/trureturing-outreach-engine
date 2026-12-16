@@ -1092,7 +1092,11 @@ fn nyxid_issue_inventory_uses_original_query_and_gateway_retry_policy() {
 }
 #[test]
 fn issue_post_is_never_retried_and_payload_and_marker_survive() {
-    for failure in [Err(Failure::Network), response(503, "gateway")] {
+    for failure in [
+        Err(Failure::Network),
+        Err(Failure::Timeout),
+        response(503, "gateway"),
+    ] {
         let fake = Fake {
             responses: vec![failure].into(),
             requests: vec![],
@@ -2006,9 +2010,38 @@ fn real_core_mints_issue_permit_after_save_and_reconciles_lost_post_by_original_
 }
 
 #[test]
-fn nyxid_timeout_500_403_and_429_are_not_gateway_retries() {
+fn nyxid_get_and_put_retry_timeouts_with_bounded_backoff() {
+    for method in ["GET", "PUT"] {
+        let body = (method == "PUT").then(|| object([("value", string("synthetic"))]));
+        let fake = Fake {
+            responses: [
+                Err(Failure::Timeout),
+                response(200, "{}"),
+                Err(Failure::Timeout),
+                Err(Failure::Timeout),
+                Err(Failure::Timeout),
+            ]
+            .into(),
+            requests: vec![],
+        };
+        let mut client = GitHub::nyxid(
+            fake,
+            TestCredentials,
+            Clock::default(),
+            Proxy::new("https://nyx.example.invalid", "github", "id").unwrap(),
+        );
+        let mut request = || client.json(method, "test", body.as_ref(), false, "test");
+        assert!(request().is_ok());
+        assert_eq!(request().unwrap_err().summary["type"], "TimeoutError");
+        let (fake, _, clock) = client.into_parts();
+        assert_eq!(fake.requests.len(), 5);
+        assert_eq!(clock.sleeps, [2, 2, 5]);
+        assert_eq!(fake.requests[0].body, fake.requests[1].body);
+    }
+}
+#[test]
+fn nyxid_500_403_and_429_are_not_gateway_retries() {
     for failure in [
-        Err(Failure::Timeout),
         response(500, "failure"),
         response(403, "limit"),
         response(429, "limit"),

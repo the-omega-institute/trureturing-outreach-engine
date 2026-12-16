@@ -7,6 +7,7 @@ Nothing in this module enables production or sends mail.
 import argparse
 import base64
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -54,9 +55,8 @@ def request(url, method='GET', body=None, token=None):
     if body is not None:
         raw = json.dumps(body).encode()
         headers['Content-Type'] = 'application/json'
-    # Idempotent reads and secret writes retry transient gateway errors
-    # (2026-11-15: two coordinator ticks failed on a single NyxID 502/503).
-    # Session refresh (POST) is never repeated: it may rotate the token.
+    # Only idempotent reads and secret writes retry transient failures here.
+    # Session refresh (POST) may rotate the token. Recovery belongs to refresh_session.
     attempts = RETRY_ATTEMPTS if method in {'GET', 'PUT'} else 1
     for attempt in range(attempts):
         try:
@@ -67,7 +67,8 @@ def request(url, method='GET', body=None, token=None):
         except HTTPError as exc:
             if exc.code not in TRANSIENT_STATUS or attempt == attempts - 1:
                 raise
-        except URLError:
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead):
+            # Response reads can bypass URLError. ConnectionError includes RemoteDisconnected.
             if attempt == attempts - 1:
                 raise
         time.sleep(RETRY_DELAYS[attempt])

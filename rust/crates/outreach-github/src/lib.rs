@@ -12,7 +12,7 @@ use outreach_core::mathesis_delivery::{StageError, StageResult};
 use outreach_core::{object, string};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use transport::{Request, Response, Transport};
+use transport::{Failure, Request, Response, Transport};
 
 const RETRY_DELAYS: [u64; 2] = [2, 5];
 
@@ -209,11 +209,9 @@ impl<T: Transport, C: Credentials, R: Runtime> GitHub<T, C, R> {
                 (Ok(response), Retry::ReadOnly) if method == "GET" && body.is_empty() => {
                     (500..600).contains(&response.status)
                 }
-                (Err(failure), Retry::ReadOnly) if method == "GET" && body.is_empty() => {
-                    failure.retryable_network()
-                }
+                (Err(Failure::Network), Retry::ReadOnly) => method == "GET" && body.is_empty(),
                 (Ok(response), Retry::ProxyRead) => [502, 503, 504].contains(&response.status),
-                (Err(failure), Retry::ProxyRead) => failure.retryable_network(),
+                (Err(Failure::Network | Failure::Timeout), Retry::ProxyRead) => true,
                 _ => false,
             };
             if again && let Some(delay) = delay {

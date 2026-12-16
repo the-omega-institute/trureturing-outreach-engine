@@ -1,10 +1,11 @@
 """SQLite and Release adapter for the native ledger journal."""
+import json
 import sys
 import time
 
 from . import run_log
 from .note_chain import call_native
-from .queue import require
+from .queue import canonical, require
 from .tick import measure
 
 
@@ -34,27 +35,35 @@ def restore(ledger, pointer):
             (ledger.folder / asset['name']).unlink(missing_ok=True)
 
 
-# Capture only primary keys. Keep the first precondition and read the final
-# opaque SQLite text once, even for tasks updated many times during collection.
-TRACK = """
-CREATE TEMP TABLE cma_changes(kind, id, revision, hash);
-CREATE TEMP TRIGGER cma_task AFTER UPDATE ON main.tasks
-WHEN OLD.id=NEW.id AND OLD.rowid=NEW.rowid BEGIN
-  INSERT INTO cma_changes VALUES('task',OLD.id,OLD.revision,OLD.request_hash); END;
-CREATE TEMP TRIGGER cma_event AFTER INSERT ON main.task_events BEGIN
-  INSERT INTO cma_changes VALUES('event',NEW.seq,NULL,NULL); END;
-CREATE TEMP TRIGGER cma_insert AFTER INSERT ON main.pipeline_state BEGIN
-  INSERT INTO cma_changes VALUES('state',NEW.key,NULL,NULL); END;
-CREATE TEMP TRIGGER cma_update AFTER UPDATE ON main.pipeline_state WHEN OLD.key=NEW.key BEGIN
-  INSERT INTO cma_changes VALUES('state',NEW.key,NULL,NULL); END;
-CREATE TEMP TRIGGER cma_delete AFTER DELETE ON main.pipeline_state BEGIN
-  INSERT INTO cma_changes VALUES('state',OLD.key,NULL,NULL); END;
-"""
+def track(db, reported):
+    tables = {name:[r[1] for r in db.execute('SELECT * FROM pragma_table_xinfo(?)', (name,))]
+              for name, in db.execute("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'")}
+    plan = native('tracking', {'schema_version':1}, tables=tables)
+    db.executescript(plan['sql'])
+    for name in plan['incompatible']:
+        if name not in reported:
+            run_log.journal_diagnostic(f'journal-untracked-table {name} incompatible-columns')
+            reported.add(name)
+
+
+def cma_row(*values):
+    try:
+        return canonical(values)
+    except (TypeError, ValueError):
+        # A JSON string cannot collide with a row array or SQL NULL (absent side).
+        return '"unserializable"'
 
 
 class Journal:
     def __init__(self, ledger, release):
-        ledger.tasks.db.executescript(TRACK)
+        db = ledger.tasks.db
+        # SQLite json_array can round binary64 timestamps. Use the same
+        # round-trip representation as the native adapter's JSON input.
+        db.create_function('cma_row', -1, cma_row)
+        db.execute('CREATE TEMP TABLE cma_changes(kind, prior, value)')
+        self.reported = set()
+        track(db, self.reported)
+        self.schema = ledger.version()[2]
         self.pointer = None
         self.absorbed = []
         self.created = 0
@@ -74,60 +83,62 @@ class Journal:
             remaining = max(0, self.initial + self.created - deleted)
         run_log.journal_assets(self.created, deleted, remaining)
 
-    def mark(self, ledger, pointer):
+    def mark(self, ledger, pointer, expected=None):
         db = ledger.tasks.db
+        version = ledger.version()
+        if expected is not None:
+            require(version == expected, 'Ledger changed during publication')
+        if self.schema != version[2]:
+            # Queue tables can be created lazily. Start tracking new tables
+            # only after the schema change has reached a full snapshot.
+            track(db, self.reported)
+            require(ledger.version() == version, 'Ledger changed during publication')
+            self.schema = version[2]
+        db.execute('DELETE FROM temp.cma_changes')
         if self.pointer and pointer['schema_version'] == 1:
             self.absorbed.extend(self.pointer.get('cma_journal', []))
-        self.version = ledger.version()
-        self.offset = db.execute('SELECT coalesce(max(rowid),0) FROM cma_changes').fetchone()[0]
+        # Only the TEMP delete is covered after the check. Leave any later
+        # external commit visible to the next data_version comparison.
+        self.version = (db.total_changes, *version[1:])
         self.pointer = pointer
-
-    def delta(self, ledger):
-        db = ledger.tasks.db
-
-        def rows(query):
-            return [dict(row) for row in db.execute(query, (self.offset,))]
-        return {
-            'tasks': rows("""SELECT t.*,c.revision AS old_revision,c.hash AS old_hash
-                FROM cma_changes c JOIN tasks t ON t.id=c.id WHERE c.rowid IN
-                (SELECT min(rowid) FROM cma_changes WHERE rowid>? AND kind='task' GROUP BY id)
-                ORDER BY c.rowid"""),
-            'events': rows("""SELECT e.* FROM cma_changes c JOIN task_events e ON e.seq=c.id
-                WHERE c.rowid>? AND c.kind='event' ORDER BY e.seq"""),
-            'state': rows("""SELECT DISTINCT c.id AS key,p.payload FROM cma_changes c
-                LEFT JOIN pipeline_state p ON p.key=c.id WHERE c.rowid>? AND c.kind='state'
-                ORDER BY c.id"""),
-        }
+        return self.version
 
     def prepare(self, ledger, end, cma):
-        counts = dict(ledger.tasks.db.execute(
-            'SELECT kind,count(*) FROM cma_changes WHERE rowid>? GROUP BY kind', (self.offset,)))
+        changes = [{'table':kind, 'old':json.loads(old) if old else None,
+                    'new':json.loads(new) if new else None}
+                   for kind,old,new in ledger.tasks.db.execute(
+                       'SELECT kind,prior,value FROM temp.cma_changes ORDER BY rowid')]
         return native('prepare' if cma else 'prepare-generic', self.pointer,
-                      start=self.version, end=end, counts=counts, delta=self.delta(ledger),
-                      **(cma or {}))
+                      start=self.version, end=end, delta={'rows':changes}, **(cma or {}))
 
     def publish(self, ledger, end, cma):
+        """Return None after durable publication, otherwise the full-save reason."""
         try:
             receipt = self.prepare(ledger, end, cma)
         except Exception:
             if cma:  # Native intent validation errors must stop the effect.
                 raise
-            return False
-        if receipt is None:
-            return False
+            return 'publication-failure prepare'
+        if isinstance(receipt, str):
+            return receipt
+        stage = 'upload'
         try:
             with measure(ledger, 'snapshot-journal'):
                 observed = ledger.releases.cma_checkpoint(receipt)
                 self.created += 1
+                stage = 'verify'
                 pointer = native('commit', self.pointer, receipt=receipt, **observed)
+                stage = 'pointer'
                 ledger.releases.pointer(pointer, ledger.folder)
+                stage = 'receipt'
+                require(ledger.version() == end, 'Ledger changed during publication')
                 ledger.receipt_input(observed['asset'])
                 self.mark(ledger, pointer)
-            return True
+            return None
         except Exception:
             # A lost acknowledgement may have published this very chain.
             # Replace it with the same local state before allowing the call.
-            return False
+            return 'publication-failure ' + stage
 
 
 def checkpoint(ledger, action, key, row=None, **fields):

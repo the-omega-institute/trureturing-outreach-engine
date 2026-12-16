@@ -314,7 +314,10 @@ def main():
                 box_init = GraphMailbox.__init__
                 hooks.enter_context(patch.object(GraphMailbox, '__init__', lambda self, graph, settings, clock=None: box_init(self, graph, settings, clock or (lambda: NOW))))
                 queue_init = Queue.__init__
-                hooks.enter_context(patch.object(Queue, '__init__', lambda self, path, workflows, reviewer='claude-loop', clock=None, checkpoint=lambda: None: queue_init(self, path, workflows, reviewer, clock or (lambda: NOW), checkpoint)))
+                def init_queue(self, *args, **kwargs):
+                    kwargs.setdefault('clock', lambda: NOW)
+                    queue_init(self, *args, **kwargs)
+                hooks.enter_context(patch.object(Queue, '__init__', init_queue))
                 hooks.enter_context(patch('time.time', return_value=NOW))
                 for name in POOL_OPS: hooks.enter_context(patch.object(sandbox_pool.SandboxPool, name, wrap_pool(name, getattr(sandbox_pool.SandboxPool, name))))
                 hooks.enter_context(patch.object(delivery, 'advance', mail))

@@ -344,7 +344,10 @@ def execute(case, *, capture=False):
                     from managed.queue import Queue
                     queue_init = Queue.__init__
                     queue_times = iter(case.get('queue_clock_values', []))
-                    with patch.object(Queue, '__init__', lambda self, path, workflows, reviewer='claude-loop', clock=None, checkpoint=lambda: None: queue_init(self, path, workflows, reviewer, lambda: next(queue_times, 2_000_000_000.0), checkpoint)):
+                    def init_queue(self, *args, **kwargs):
+                        kwargs['clock'] = lambda: next(queue_times, 2_000_000_000.0)
+                        queue_init(self, *args, **kwargs)
+                    with patch.object(Queue, '__init__', init_queue):
                         delivery.advance(ledger, case['config'], root, box)
                 elif case['stage'] == 'mathesis': mathesis_delivery.advance(ledger, case['config'], root, folder, script.adapter('mathesis'), KEY, script.adapter('publication'), **{k: v for k,v in case.get('options', {}).items() if k in {'again', 'attempted'}})
                 elif case['stage'] == 'intake': mailbox.intake(ledger, case['config'], root, box, revision=case['revision'], now=datetime.fromisoformat(case['datetime']))

@@ -70,11 +70,29 @@ even when the barrier can reuse unchanged durable state. A stale intent stops
 the call. History retirement remains due for a later tick on failure.
 
 Replayable progress uses generic entries with a 45-second debounce. Unchanged
-saves skip publication. A missing base, schema change, untracked write
-(including a write from another connection), entry over 4 MiB, chain at
-192 entries or journal publication failure requires a full snapshot. If that
-save fails too, the effect stays blocked. The next delta starts a fresh chain
-after a successful snapshot.
+saves skip publication. Version 2 entries capture inserts, updates and deletes
+on `tasks`, `task_events`, `pipeline_state`, `control_events`, `pipeline_sources`
+and `input_asset_receipts`. Delivery and send-journal recovery share the ledger
+connection, so the same triggers cover `items`, `versions`, `research`, `reviews`,
+`policies`, `attempts`, `reservations` and `events`. Replay uses the original keys,
+task arrival order, revisions, request hashes and event sequences.
+
+Every full save attempt logs `snapshot-full-reason <reason> <detail>` before
+the snapshot starts. Expect `final tick-end` for normal compaction. Other
+reasons include `missing-base`, `journal-unavailable`, `schema-change` (including
+initial Queue table creation), `migration` (including `task_migrations` writes),
+`untracked-table:<name>`, `untracked-write` (including rolled-back changes),
+`unserializable <table>` (a captured value such as a BLOB or infinity),
+`external-write` (another connection committed), `oversized` (over 4 MiB),
+`chain-full` (192 entries) and `publication-failure` with the failed stage.
+If the fallback save fails too, the effect stays blocked. The next delta
+starts a fresh chain after a successful snapshot.
+
+When a known table's columns or their order differ from the replay schema,
+the writer logs `journal-untracked-table <name> incompatible-columns` once
+per journal. Writes to that table trigger `untracked-table:<name> write`.
+Other tables can still use the journal. A write during a full save stops
+the checkpoint before it can clear pending changes or authorize an effect.
 
 On restart the writer downloads the chain in one batch and checks each
 receipt hash. Missing or corrupt files get two retries after 2 and 5 seconds.
@@ -104,8 +122,9 @@ These totals include failed attempts and overlap the enclosing phase times.
 With a restored base and only tracked changes, expect one full save and
 one journal publication per changed barrier or due progress save.
 
-Rollback below generic journal support is safe only after a final full
-save. Even older journal-aware engines refuse generic entries. Keep the
+The writer can restore version 1 entries from f017c49 and append version 2
+entries in the same chain. Older writers reject version 2 receipts. Rollback
+to an older writer is safe only after a final full save. Keep the
 current writer in service until it restores the chain and completes that
 save. Verify the live Release pointer
 has `schema_version: 1` and no `cma_journal` before starting an older engine.

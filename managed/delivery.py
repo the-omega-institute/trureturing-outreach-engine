@@ -1137,6 +1137,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
     quarantined_tasks=set(policy['blocked_tasks'])
     suffixes=home_domains(config)
     queue=Queue(tasks.path,{k:workflow(k) for k in ('firstcontact','reply')},
+                connection=tasks.db,
                 # Queue checkpoints are durability barriers: send-intent,
                 # send-call and the proof/cleanup of a definitely unsent draft.
                 reviewer='local-claude-loop',checkpoint=lambda:ledger.save(force=True),

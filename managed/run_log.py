@@ -84,6 +84,23 @@ def phase_timing(name, seconds, count):
         emit(f'tick-phase {name} {seconds:.3f}s units={count:d}')
 
 
+def snapshot_full_reason(reason):
+    journal_diagnostic('snapshot-full-reason ' + reason)
+
+
+def journal_diagnostic(line):
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+    emit = OUTPUT.get()
+    if emit is not None:
+        try:
+            emit(line)
+        except Exception:
+            pass  # Diagnostic output must never block a checkpoint.
+
+
 def journal_assets(created, deleted, remaining):
     line = f'journal-assets created={created:d} deleted={deleted:d} remaining={remaining:d}'
     print(line, file=sys.stderr, flush=True)

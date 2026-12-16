@@ -1,6 +1,7 @@
 //! Ledger barriers extend one immutable SQLite base. Only the ordered handles
 //! committed by the serialized writer are authoritative, never a listing.
 use outreach_canon::{Error, Result, Value, canonical, digest};
+pub mod rows;
 
 pub const PREFIX: &str = "cma-journal-";
 pub const SCHEMA: &str = "outreach.cma-journal.v1";
@@ -57,14 +58,24 @@ pub fn name(receipt: &Value) -> Result<String> {
             .is_some_and(|k| !k.is_empty()),
         Some(kind) => kind == "generic" && receipt.get("intent").is_none(),
     };
-    check(
-        receipt["schema"] == SCHEMA
-            && valid_kind
-            && receipt["tasks"].is_array()
-            && receipt["events"].is_array()
-            && receipt["state"].is_array()
-            && canonical(receipt)?.len() <= MAX_BYTES,
-    )?;
+    let valid_delta = match receipt["schema"].as_str() {
+        Some(SCHEMA) => {
+            receipt.get("rows").is_none()
+                && receipt["tasks"].is_array()
+                && receipt["events"].is_array()
+                && receipt["state"].is_array()
+        }
+        Some(rows::SCHEMA) => {
+            ["tasks", "events", "state"]
+                .iter()
+                .all(|k| receipt.get(*k).is_none())
+                && receipt["rows"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(|r| rows::validate(r).is_ok()))
+        }
+        _ => false,
+    };
+    check(valid_kind && valid_delta && canonical(receipt)?.len() <= MAX_BYTES)?;
     Ok(format!("{PREFIX}{}.json", digest(receipt)?))
 }
 
@@ -141,6 +152,7 @@ pub fn request(input: &Value) -> Result<Value> {
     let list = assets(pointer)?;
     match input["operation"].as_str() {
         Some("inventory") => Ok(list.to_vec().into()),
+        Some("tracking") => rows::tracking(&input["tables"]),
         Some("prepare" | "prepare-generic") => {
             let generic = input["operation"] == "prepare-generic";
             if generic {
@@ -148,11 +160,22 @@ pub fn request(input: &Value) -> Result<Value> {
             } else {
                 validate_intent(input)?;
             }
-            if list.len() == LIMIT || !complete(input) {
+            let extended = input["delta"].get("rows").is_some();
+            if extended {
+                if let Some(reason) = rows::refusal(input)? {
+                    return Ok(reason.into());
+                }
+                if list.len() == LIMIT {
+                    return Ok(format!("chain-full entries={LIMIT}").into());
+                }
+            } else if list.len() == LIMIT || !complete(input) {
                 return Ok(Value::Null);
             }
             let mut receipt = input["delta"].clone();
-            receipt["schema"] = SCHEMA.into();
+            if extended {
+                rows::compact(&mut receipt);
+            }
+            receipt["schema"] = if extended { rows::SCHEMA } else { SCHEMA }.into();
             receipt["generation"] = pointer["generation"].clone();
             receipt["base"] = pointer["snapshot"]["sha256"].clone();
             receipt["parent"] = digest(&Value::Array(list.to_vec()))?.into();
@@ -161,8 +184,13 @@ pub fn request(input: &Value) -> Result<Value> {
             } else {
                 receipt["intent"] = input["intent"].clone();
             }
-            if canonical(&receipt)?.len() > MAX_BYTES {
-                return Ok(Value::Null);
+            let bytes = canonical(&receipt)?.len();
+            if bytes > MAX_BYTES {
+                return Ok(if extended {
+                    format!("oversized bytes={bytes}").into()
+                } else {
+                    Value::Null
+                });
             }
             name(&receipt)?;
             Ok(receipt)

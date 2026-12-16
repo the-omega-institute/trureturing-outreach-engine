@@ -33,3 +33,12 @@ class CmaJournalParity(unittest.TestCase):
         second = {'id':2, 'name':'cma-journal-'+digest(expected)+'.json'}
         self.assertEqual(native('commit', pointer, asset=second, receipt=receipt, readback=canonical(expected)),
                          {**pointer, 'cma_journal':[asset, second]})
+        pointer['cma_journal'].append(second)
+        rows = json.loads(Path(__file__).with_name('ledger-rows-journal.json').read_text())
+        expected = {**rows['delta'], 'schema':'outreach.cma-journal.v2', 'kind':'generic',
+                    'generation':7, 'base':pointer['snapshot']['sha256'], 'parent':digest([asset, second])}
+        receipt = native(rows.pop('operation'), pointer, **rows)
+        self.assertEqual(receipt, expected)
+        third = {'id':3, 'name':'cma-journal-'+digest(expected)+'.json'}
+        self.assertEqual(native('commit', pointer, asset=third, receipt=receipt, readback=canonical(expected)),
+                         {**pointer, 'cma_journal':[asset, second, third]})

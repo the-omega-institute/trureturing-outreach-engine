@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +15,7 @@ from managed import cma_journal, run_log
 from managed.cma import CMA
 from managed.control import Ledger, Releases as ControlReleases, advance
 from managed.sandbox_pool import SandboxPool
-from managed.queue import GateError, canonical, require
+from managed.queue import GateError, Queue, canonical, require
 from managed.send_journal import native as send_native
 from managed.tick import Tick
 from test_tasks import request, use_fixture_workflow_revisions
@@ -445,6 +446,8 @@ sys.exit(int(first))
         self.assertEqual(self.open().db.execute("SELECT payload FROM pipeline_state WHERE key='k'").fetchone()[0], '193')
 
     def test_schema_untracked_and_oversized_writes_force_full(self):
+        lines = []
+        self.addCleanup(run_log.OUTPUT.reset, run_log.OUTPUT.set(lines.append))
         self.seed()
         db = self.ledger.tasks.db
         for sql in ("CREATE TABLE extra(value)", "INSERT INTO extra VALUES(1)",
@@ -454,6 +457,8 @@ sys.exit(int(first))
             self.assertEqual(self.remote.body['schema_version'], 1)
         self.assertEqual(self.remote.full, 4)
         self.assertFalse(self.remote.records)
+        self.assertEqual([line.split()[1] for line in lines if line.startswith('snapshot-full-reason ')],
+                         ['missing-base','schema-change','untracked-table:extra','oversized'])
 
     def test_failed_retire_barrier_keeps_agent(self):
         self.seed()
@@ -479,12 +484,167 @@ sys.exit(int(first))
         self.assertEqual([r['intent']['action'] for r in self.remote.records],['history-retire']*2)
         self.assertFalse(self.cma.retire_calls)
 
-    def test_untracked_write_requires_snapshot(self):
+    def test_full_save_rejects_write_after_backup(self):
         self.seed()
-        self.ledger.tasks.db.execute("INSERT INTO control_events VALUES('untracked','{}')")
-        self.advance()
-        self.assertEqual(self.remote.full, 2)
-        self.assertEqual(len(self.cma.commands), 1)
+        tasks = self.ledger.tasks
+        saved = self.ledger.saved_version
+        snapshot = tasks.snapshot
+        def late_write(path):
+            snapshot(path)
+            tasks.db.execute("INSERT INTO control_events VALUES('late','{}')")
+        tasks.db.execute("INSERT INTO control_events VALUES('early','{}')")
+        with patch.object(tasks, 'snapshot', side_effect=late_write):
+            with self.assertRaisesRegex(GateError, 'Ledger changed during publication'):
+                self.ledger.save(final=True)
+        self.assertEqual(self.ledger.saved_version, saved)
+        self.assertEqual(tasks.db.execute('SELECT count(*) FROM temp.cma_changes').fetchone()[0], 2)
+        self.assertTrue(self.ledger.save(force=True))
+        self.assertEqual([r[0] for r in self.open().db.execute('SELECT id FROM control_events ORDER BY id')],
+                         ['early','late'])
+
+    def test_unknown_column_stays_untracked_after_schema_snapshot(self):
+        self.seed()
+        lines = []
+        self.addCleanup(run_log.OUTPUT.reset, run_log.OUTPUT.set(lines.append))
+        db = self.ledger.tasks.db
+        db.execute('ALTER TABLE control_events ADD COLUMN extra TEXT')
+        self.ledger.save(force=True)
+        db.execute("INSERT INTO control_events VALUES('event','{}','extra')")
+        self.ledger.save(force=True)
+        self.assertEqual(self.remote.full, 3)
+        self.assertFalse(self.remote.records)
+        self.assertIn('snapshot-full-reason untracked-table:control_events write', lines)
+        lines.clear()
+        db = self.open().db
+        self.assertEqual(db.execute('SELECT extra FROM control_events').fetchone()[0], 'extra')
+        diagnostic = 'journal-untracked-table control_events incompatible-columns'
+        self.assertIn(diagnostic, lines)
+        db.execute('CREATE TABLE extra(value)')
+        self.ledger.save(force=True)
+        db.execute("UPDATE control_events SET extra='changed'")
+        self.ledger.save(force=True)
+        self.assertEqual(lines.count(diagnostic), 1)
+        self.assertIn('snapshot-full-reason untracked-table:control_events write', lines)
+
+    def test_unserializable_rows_only_force_snapshot_for_affected_interval(self):
+        self.seed()
+        lines = []
+        self.addCleanup(run_log.OUTPUT.reset, run_log.OUTPUT.set(lines.append))
+        db = self.ledger.tasks.db
+        db.execute("INSERT INTO control_events VALUES('blob',?)", (b'\x00\xff',))
+        self.ledger.save(force=True)
+        db.execute("UPDATE tasks SET updated=?", (float('inf'),))
+        cma_journal.checkpoint(self.ledger, 'history-retire', 'synthetic', self.ledger.tasks.get('job-0'))
+        self.assertEqual([line for line in lines if line.startswith('snapshot-full-reason ')],
+                         ['snapshot-full-reason unserializable control_events',
+                          'snapshot-full-reason unserializable tasks'])
+        self.assertEqual(self.remote.full, 3)
+        self.assertFalse(self.remote.records)
+        db.execute("INSERT INTO control_events VALUES('next','{}')")
+        self.ledger.save(force=True)
+        self.assertEqual(len(self.remote.records), 1)
+        restored = self.open().db
+        self.assertEqual(dict(restored.execute('SELECT * FROM control_events')),
+                         {'blob':b'\x00\xff', 'next':'{}'})
+        self.assertEqual(restored.execute('SELECT updated FROM tasks').fetchone()[0], float('inf'))
+
+    def test_repeated_task_edits_keep_first_guard_and_last_image(self):
+        self.seed()
+        db = self.ledger.tasks.db
+        db.execute("UPDATE tasks SET revision=2,data=hex(zeroblob(2097152))")
+        db.execute("UPDATE tasks SET revision=3,data='{}'")
+        self.ledger.save(force=True)
+        self.assertEqual(self.remote.full, 1)
+        change, = self.remote.records[0]['rows']
+        self.assertEqual(change['old'][1], 1)
+        self.assertEqual(self.open().get('job-0')['revision'], 3)
+
+    def test_migration_rollback_and_other_connection_require_snapshot(self):
+        self.seed()
+        lines = []
+        self.addCleanup(run_log.OUTPUT.reset, run_log.OUTPUT.set(lines.append))
+        tasks = self.ledger.tasks
+        tasks.db.execute("INSERT INTO task_migrations VALUES('synthetic','done')")
+        self.ledger.save(force=True)
+        with self.assertRaises(Death), tasks.tx():
+            tasks.db.execute("INSERT INTO control_events VALUES('rollback','{}')")
+            raise Death()
+        self.ledger.save(force=True)
+        other = sqlite3.connect(tasks.path, isolation_level=None)
+        self.addCleanup(other.close)
+        other.execute("INSERT INTO control_events VALUES('outside','{}')")
+        tasks.db.execute("INSERT INTO control_events VALUES('inside','{}')")
+        self.ledger.save(force=True)
+        self.assertEqual([line.split()[1] for line in lines if line.startswith('snapshot-full-reason ')],
+                         ['migration','untracked-write','external-write'])
+        self.assertFalse(self.remote.records)
+        # The rolled-back database matches the current snapshot byte-for-byte.
+        self.assertEqual(self.remote.full, 3)
+
+    def test_ingest_and_queue_tick_replays_exactly_before_single_final_snapshot(self):
+        def queue(tasks):
+            return Queue(tasks.path, {'reply':'a'*64}, connection=tasks.db)
+        queue(self.ledger.tasks).close()  # Include the Queue schema in the restored base.
+        self.seed()
+        tasks = self.open()
+        tick = Tick(clock=lambda:self.now)
+        tick.bind(self.ledger)
+        self.remote.full = 0
+        row = tasks.update('job-0', 1, 'failed', {'error_class':'request-too-large'})
+        envelope = {'task_id':row['id'], 'request_hash':row['request_hash']}
+        self.remote.assets['prompt-requeue-test.json'] = canonical(envelope).encode()
+        self.remote.assets['request-test.json'] = canonical(request('new-job','new-owner')).encode()
+        self.assertEqual(self.ledger.ingest(), [])
+        self.assertEqual(tasks.get('job-0')['state'], 'queued')
+        self.assertEqual(tasks.get('new-job')['state'], 'queued')
+        db = tasks.db
+        db.execute("INSERT INTO pipeline_sources VALUES('result','source','{}',0,NULL)")
+        self.ledger.save(force=True)
+        db.execute("UPDATE pipeline_sources SET task_id='job-0',baseline=1")
+        del self.remote.assets['prompt-requeue-test.json']
+        self.assertEqual(self.ledger.ingest(), [])
+        q = queue(tasks)
+        q.db.executescript("""
+            INSERT INTO items VALUES('item','drafted',1,'reply','');
+            INSERT INTO versions VALUES('item',1,'hash','workflow','{}');
+            INSERT INTO research VALUES('item',1,'{}');
+            INSERT INTO reviews VALUES('item',1,'{}');
+            INSERT INTO policies VALUES('reply',1,'{}');
+            INSERT INTO attempts VALUES('item','key','transport','sending',1,1,'{}','','');
+            INSERT INTO reservations VALUES('token','item');
+            INSERT INTO events(at,item,action,data) VALUES(123.45678901234567,'item','send-intent','{}');
+        """)
+        self.ledger.save(force=True)
+        q.db.executescript("""
+            UPDATE attempts SET calls=2;
+            UPDATE items SET state='sending';
+            INSERT OR REPLACE INTO policies VALUES('reply',2,'{}');
+            DELETE FROM reservations;
+            DELETE FROM research;
+            INSERT INTO versions VALUES('item',2,'other','workflow','{}');
+            INSERT INTO reviews VALUES('item',2,'{}');
+            UPDATE reviews SET envelope='changed' WHERE version=2;
+        """)
+        q.close()
+        self.ledger.save(force=True)
+        self.assertEqual(self.remote.full, 0)
+        self.assertEqual(len(self.remote.records), 5)
+        self.assertTrue(any(r['table']=='input_asset_receipts' and r['new'] is None
+                            for entry in self.remote.records for r in entry['rows']))
+
+        def snapshot(db):
+            return {name:[tuple(row) for row in db.execute(f'SELECT rowid,* FROM {name} ORDER BY rowid')]
+                    for name, in db.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
+        expected = snapshot(db)
+        writer = self.ledger
+        restored = self.open()
+        self.assertEqual(snapshot(restored.db), expected)
+        cma_journal.restore(self.ledger, self.remote.body)
+        self.assertEqual(snapshot(restored.db), expected)
+        tick.finish()
+        writer.save(final=True)
+        self.assertEqual(self.remote.full, 1)
+        self.assertEqual(snapshot(self.open().db), expected)
 
     def test_retry_prompt_and_credit_probe_survive(self):
         self.seed()

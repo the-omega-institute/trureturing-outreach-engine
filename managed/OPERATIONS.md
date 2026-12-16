@@ -12,6 +12,11 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
+To avoid NyxID proxy timeouts when Agents run in parallel, stage each pinned
+commit with a streamed tarball (`--stream`) and its recursive Git tree. Verify
+all blob SHA-1s and modes locally and reject extra files. Fetch individual files
+through the contents API only for missing or mismatched blobs, then verify again.
+
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each
 job downloads it to a temporary directory outside the private data checkout

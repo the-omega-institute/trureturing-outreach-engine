@@ -56,7 +56,8 @@ def replay(ledger):
     active = {input_identity(e['asset']) for k,e in records if k.startswith('send-journal-quarantine:')}
     pending = [a for identity, a in assets.items() if (identity not in known or identity in active) and identity not in retired]
     if not pending:return True
-    queue = Queue(ledger.tasks.path, {k: workflow(k) for k in ('firstcontact', 'reply')})
+    queue = Queue(ledger.tasks.path, {k: workflow(k) for k in ('firstcontact', 'reply')},
+                  connection=ledger.tasks.db)
     try:
         receipts = []
         with tempfile.TemporaryDirectory(dir=ledger.folder) as temp:
@@ -90,7 +91,7 @@ def replay(ledger):
             except (ValueError, subprocess.CalledProcessError):
                 quarantine(ledger, asset, receipt, validated=True)
             else:
-                # Commit transitions before coverage on the other connection.
+                # Commit transitions before recording coverage.
                 with ledger.tasks.tx():
                     _settle(ledger, asset, 'Receipt loaded and replayed', at=receipt['at'], replayed_task=item)
                     ledger.receipt_input(asset)

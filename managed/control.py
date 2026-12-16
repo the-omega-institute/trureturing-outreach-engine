@@ -648,8 +648,7 @@ class Ledger:
             self._cma_journal.mark(self,pointer)
             self.saved_version=self._cma_journal.version
     def version(self):
-        # Queue writes use a second connection to this same SQLite file.
-        # total_changes alone would miss its send-intent/send-call markers.
+        # Queue borrows this writer. Still reject commits from any other connection.
         db=self.tasks.db
         return (db.total_changes,db.execute('PRAGMA data_version').fetchone()[0],
                 db.execute('PRAGMA main.schema_version').fetchone()[0])
@@ -684,10 +683,22 @@ class Ledger:
         if not force and self.last_saved_at is not None and self.clock()-self.last_saved_at<SAVE_INTERVAL:
             return False
         require(not self.tasks.db.in_transaction,'Uncommitted ledger checkpoint')
-        if not final and journal and journal.pointer and journal.publish(self,version,cma):
-            self.saved_version=journal.version
-            self.last_saved_at=self.clock()
-            return True
+        if final:
+            reason='final tick-end'
+        elif not self.snapshot:
+            reason='missing-base initial'
+        elif not journal:
+            reason='journal-unavailable adapter'
+        elif not journal.pointer:
+            reason='migration startup'
+        else:
+            reason=journal.publish(self,version,cma)
+            if reason is None:
+                self.saved_version=journal.version
+                self.last_saved_at=self.clock()
+                return True
+        from .run_log import snapshot_full_reason
+        snapshot_full_reason(reason)
         with measure(self,'snapshot-full'):
             return self._save_full(version)
 
@@ -698,11 +709,12 @@ class Ledger:
         if target.name==self.current and self.published_run==self.run_id:
             # A fresh process has no saved_version yet. Repointing at the same
             # bytes within the same run adds no new checkpoint or coverage.
-            path.unlink();self.saved_version=version;self.last_saved_at=self.clock()
+            path.unlink()
             if self._cma_journal:
-                self._cma_journal.mark(self,{'schema_version':1,'generation':self.generation,
+                version=self._cma_journal.mark(self,{'schema_version':1,'generation':self.generation,
                     'snapshot':{'name':target.name,'sha256':sha},'run_id':self.run_id,
-                    'run_history':self.run_history})
+                    'run_history':self.run_history},expected=version)
+            self.saved_version=version;self.last_saved_at=self.clock()
             return False
         path.rename(target)
         upload=getattr(self.releases,'upload_retained',self.releases.upload)
@@ -723,7 +735,7 @@ class Ledger:
             'snapshot':{'name':name,'sha256':sha},
             'run_id':self.run_id,'run_history':history}
         self.releases.pointer(pointer,self.folder)
-        if self._cma_journal:self._cma_journal.mark(self,pointer)
+        if self._cma_journal:version=self._cma_journal.mark(self,pointer,expected=version)
         self.generation=generation;self.current=name
         self.snapshot={'name':name,'sha256':sha,'generation':generation,'run_id':self.run_id}
         self.published_run=self.run_id;self.run_history=history

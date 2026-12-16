@@ -1,0 +1,18 @@
+{
+  "operation": "prepare-generic",
+  "start": [12, 1, 2],
+  "end": [30, 1, 2],
+  "delta": {
+    "rows": [
+      {"table":"control_events","old":null,"new":["event","{ \"sample\": true }"]},
+      {"table":"pipeline_sources","old":null,"new":["result","source","{}",0,null]},
+      {"table":"pipeline_sources","old":["result"],"new":["result","source","{}",1,"job"]},
+      {"table":"input_asset_receipts","old":null,"new":["synthetic",8]},
+      {"table":"input_asset_receipts","old":["synthetic"],"new":null},
+      {"table":"items","old":null,"new":["item","drafted",1,"reply",""]},
+      {"table":"versions","old":null,"new":["item",1,"hash","workflow","{}"]},
+      {"table":"reviews","old":null,"new":["item",1,"{}"]},
+      {"table":"reviews","old":["item",1],"new":["item",1,"{ \"approved\": true }"]}
+    ]
+  }
+}

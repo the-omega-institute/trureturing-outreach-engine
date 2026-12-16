@@ -166,8 +166,8 @@ class AutomationTests(unittest.TestCase):
         def drafts_for(recipient):now[0]+=65;return []
         box.preflight=preflight;box.drafts_for=drafts_for
         init=Queue.__init__
-        with patch.object(Queue,'__init__',lambda q,path,workflows,reviewer='claude-loop',clock=None,checkpoint=lambda:None:
-                init(q,path,workflows,reviewer,lambda:now[0],checkpoint)):
+        with patch.object(Queue,'__init__',lambda q,*args,**kwargs:
+                init(q,*args,clock=lambda:now[0],**kwargs)):
             delivery.advance(self.ledger,self.cfg,self.root,box)
         self.assertEqual(len(checks),2)
         self.assertEqual(len(box.calls),1)
@@ -190,8 +190,8 @@ class AutomationTests(unittest.TestCase):
                 box.preflight=preflight
                 box.drafts_for=lambda recipient:(now.__setitem__(0,now[0]+65) or [])
                 init=Queue.__init__
-                with patch.object(Queue,'__init__',lambda q,path,workflows,reviewer='claude-loop',clock=None,checkpoint=lambda:None:
-                        init(q,path,workflows,reviewer,lambda:now[0],checkpoint)):
+                with patch.object(Queue,'__init__',lambda q,*args,**kwargs:
+                        init(q,*args,clock=lambda:now[0],**kwargs)):
                     delivery.advance(self.ledger,self.cfg,self.root,box)
                 self.assertEqual(len(checks),1 if mode=='tick-expired' else 2)
                 self.assertFalse(box.calls)
@@ -678,9 +678,8 @@ class AutomationTests(unittest.TestCase):
                 self.review(row, result)
         self.route()
         queue_init = Queue.__init__
-        with patch.object(Queue, '__init__', lambda q, path, workflows, reviewer='claude-loop',
-                clock=None, checkpoint=lambda: None: queue_init(q, path, workflows, reviewer,
-                    lambda: now[0], checkpoint)):
+        with patch.object(Queue, '__init__', lambda q, *args, **kwargs:
+                queue_init(q, *args, clock=lambda: now[0], **kwargs)):
             delivery.advance(self.ledger, self.cfg, self.root, box)
             self.assertEqual(len(box.calls), 2)
             q = self.mail_queue()
@@ -801,9 +800,8 @@ class AutomationTests(unittest.TestCase):
             draft = create(*args, **kwargs)
             now[0] += 51
             return draft
-        with patch.object(Queue, '__init__', lambda q, path, workflows, reviewer='claude-loop',
-                clock=None, checkpoint=lambda: None: queue_init(q, path, workflows, reviewer,
-                    lambda: now[0], checkpoint)), patch.object(box, 'create_draft', side_effect=slow_create):
+        with patch.object(Queue, '__init__', lambda q, *args, **kwargs:
+                queue_init(q, *args, clock=lambda: now[0], **kwargs)), patch.object(box, 'create_draft', side_effect=slow_create):
             delivery.advance(self.ledger, self.cfg, self.root, box)
         q = self.mail_queue()
         try:

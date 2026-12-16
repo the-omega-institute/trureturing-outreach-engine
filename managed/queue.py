@@ -164,7 +164,7 @@ class Queue:
     MAX_SUBMISSIONS = 3
 
     def __init__(self, path, workflows: dict, reviewer="claude-loop", clock: Callable = time.time,
-                 checkpoint: Callable = lambda: None, journal=None, journal_admit=None):
+                 checkpoint: Callable = lambda: None, journal=None, journal_admit=None, *, connection=None):
         require(workflows and all(k in {"firstcontact", "daily", "reply"} and isinstance(v, str)
                 and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in workflows.items()), "Invalid workflow digest registry")
         self.workflows = dict(workflows)
@@ -176,7 +176,9 @@ class Queue:
         self.checkpoint = checkpoint
         self.journal = journal
         self.journal_admit = journal_admit
-        self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5)
+        self._owns_db = connection is None
+        self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5) if self._owns_db else connection
+        require(not self.db.in_transaction, "Queue requires a committed ledger")
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -208,7 +210,8 @@ class Queue:
         """)
 
     def close(self):
-        self.db.close()
+        if self._owns_db:
+            self.db.close()
 
     @contextmanager
     def _tx(self):

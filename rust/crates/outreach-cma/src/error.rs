@@ -1,5 +1,5 @@
 use outreach_canon::{SerializeOptions, Value, canonical, dumps};
-use outreach_core::{array, casefold, mathesis_delivery::StageError, object, s};
+use outreach_core::{casefold, mathesis_delivery::StageError, object};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +66,7 @@ impl Error {
     }
     pub(crate) fn refused(status: u16, body: Value) -> Self {
         let text = casefold(&canonical(&body).unwrap_or_default());
-        let gone = status == 410
-            || (status != 404 && gone_marker(&text, false))
-            || (status == 404 && gone_marker(&problem_text(&body), true));
+        let gone = outreach_core::cma::resource_gone(status, &body, &text);
         let kind = if gone {
             ProblemKind::Gone
         } else if text.contains("file_runtime_not_ready") {
@@ -106,7 +104,7 @@ impl Error {
         self
     }
     pub(crate) fn observation(&self, action: &str) -> Value {
-        object([
+        let mut observation = object([
             ("action", action.into()),
             (
                 "status",
@@ -128,42 +126,13 @@ impl Error {
                 .collect::<String>()
                 .into(),
             ),
-        ])
+        ]);
+        if self.status == Some(409) && matches!(action, "stop" | "delete") {
+            observation["agent_not_ready"] =
+                outreach_core::sandbox_lifecycle::cleanup::not_ready_body(&self.body).into();
+        }
+        observation
     }
-}
-fn problem_text(v: &Value) -> String {
-    match v {
-        Value::Object(o) => o
-            .iter()
-            .filter(|(k, _)| !["status", "http_status"].contains(&k.as_str()))
-            .map(|(_, v)| problem_text(v))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Value::Array(_) => array(v)
-            .iter()
-            .map(problem_text)
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => casefold(s(v)),
-    }
-}
-fn gone_marker(text: &str, resource: bool) -> bool {
-    [
-        "agent_not_found",
-        "agent not found",
-        "agent gone",
-        "agent_gone",
-        "agent retired",
-        "sandbox_not_found",
-        "sandbox not found",
-        "sandbox_gone",
-        "sandbox gone",
-        "sandbox_retired",
-        "sandbox retired",
-    ]
-    .iter()
-    .any(|m| text.contains(m))
-        || (resource && text.contains("resource_not_found"))
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -204,6 +173,7 @@ impl From<Error> for StageError {
         Self {
             summary: object([
                 ("type", kind.into()),
+                ("cma_gone", (e.kind == ProblemKind::Gone).into()),
                 (
                     "http_status",
                     e.status.map(Value::from).unwrap_or(Value::Null),

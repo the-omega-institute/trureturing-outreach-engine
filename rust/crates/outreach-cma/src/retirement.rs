@@ -6,7 +6,7 @@ use crate::{
     transport::{Credentials, TimePort, Transport},
 };
 use outreach_canon::Value;
-use outreach_core::{array, cma::RetireIntent, object, s, truth};
+use outreach_core::{array, cma::RetireIntent, object, s, sandbox_lifecycle::cleanup, truth};
 use std::collections::{BTreeMap, BTreeSet};
 const WAIT: f64 = 86400.;
 pub(crate) struct Sweep<'a> {
@@ -116,12 +116,14 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         agent_id: &str,
         key: &str,
         listed: Option<&Value>,
-        sandbox: Option<&str>,
+        sandbox_context: Option<(&str, Option<&Value>)>,
         previous: &Value,
         now: &Value,
     ) -> Result<Value> {
         valid_now(now)?;
         id(agent_id)?;
+        let sandbox = sandbox_context.map(|(id, _)| id);
+        let was_gone = truth(&previous["deleted"]) && truth(&previous["gone"]);
         let mut result = object([
             ("agent_id", agent_id.into()),
             ("stopped", false.into()),
@@ -149,6 +151,8 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         let observing =
             previous["delete_outcome"] == "accepted" || truth(&previous["operator_check"]);
         let fresh = observing
+            || was_gone
+            || truth(&previous["not_ready_pending"])
             || previous.get("stop_outcome").is_some()
             || previous["delete_outcome"] == "uncertain"
             || listed.is_none()
@@ -179,8 +183,35 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         if truth(&result["deleted"]) || observing || status == "deleting" {
             return Ok(observation(result, now, sandbox, None));
         }
-        let terminal =
-            ["failed", "terminal", "completed", "cancelled", "canceled"].contains(&s(status));
+        if truth(&previous["not_ready_pending"]) && status != "ready" {
+            let view = if let Some((_, Some(view))) = sandbox_context {
+                view.clone()
+            } else if let Some(sid) =
+                sandbox.or_else(|| previous["observation_sandbox_id"].as_str())
+            {
+                id(sid)?;
+                match self.get(&format!("/api/v1/sandboxes/{sid}")) {
+                    Ok(v) => v,
+                    Err(e) if e.kind == ProblemKind::Gone || e.status == Some(404) => {
+                        return Ok(cleanup::wait_error(
+                            result,
+                            previous,
+                            sid,
+                            e.kind == ProblemKind::Gone,
+                            now.as_f64().unwrap_or_default(),
+                        )?);
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                Value::Null
+            };
+            if cleanup::wait(&agent, &view) {
+                result["errors"] = previous["errors"].clone();
+                return Ok(observation(result, now, sandbox, None));
+            }
+        }
+        let terminal = cleanup::terminal(status);
         // A prior successful stop owns subsequent observation. Stale ready/
         // working GETs cannot trigger a replacement stop or an unsafe DELETE.
         if previous["stop_outcome"] == "accepted" && status != "stopped" && !terminal {
@@ -224,9 +255,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 }
                 Err(e) if deterministic_refusal(&e) => {
                     clear_write_state(&mut result, "stop");
-                    let benign = terminal
-                        && e.status == Some(409)
-                        && outreach_canon::canonical(&e.body)?.contains("agent_not_ready");
+                    let benign = terminal && cleanup::not_ready(&e.observation("stop"));
                     if !benign {
                         result["errors"]
                             .as_array_mut()
@@ -299,7 +328,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             &i.agent,
             &i.key,
             None,
-            i.owned_sandbox.as_deref(),
+            i.owned_sandbox.as_deref().map(|id| (id, None)),
             &i.previous,
             &i.now,
         ) {
@@ -322,6 +351,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             Err(e) => return Err(e),
         };
         if let Some(sandbox) = &i.owned_sandbox
+            && !truth(&result["sandbox_gone"])
             && ((truth(&result["deleted"]) && !truth(&result["operator_check"]))
                 || result["status"] == "routing-404")
         {
@@ -376,14 +406,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 }
                 result["sandbox_id"] = i.sandbox.into();
                 result["sandbox_retired"] = true.into();
-                result["operator_check"] = object([
-                    ("kind", "cma-sandbox-cleanup".into()),
-                    ("sandbox_id", i.sandbox.into()),
-                    (
-                        "reason",
-                        "Sandbox is already gone; verify its Agents manually".into(),
-                    ),
-                ]);
+                result["operator_check"] = cleanup::sandbox_check(i.sandbox, true);
                 return Ok(result);
             }
             Err(e) => return Err(e),
@@ -464,6 +487,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 && (prior["delete_outcome"] == "accepted"
                     || prior["delete_outcome"] == "uncertain"
                     || prior.get("stop_outcome").is_some()
+                    || truth(&prior["not_ready_pending"])
                     || truth(&prior["operator_check"])
                     || checked.contains(aid))
             {
@@ -509,7 +533,10 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     Some(i.sandbox),
                 );
             }
-            if i.max_deletions.is_some_and(|max| processed >= max) {
+            if i.max_deletions.is_some_and(|max| processed >= max)
+                || i.now.as_f64().unwrap_or_default()
+                    < prior["next_at"].as_f64().unwrap_or_default()
+            {
                 if truth(&prior["operator_check"]) {
                     checks.insert(aid.to_owned());
                 } else {
@@ -519,44 +546,34 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             }
             processed += 1;
             processed_ids.insert(aid.to_owned());
-            let attempts = prior["cleanup_attempts"].as_i64().unwrap_or(0);
-            let key = format!(
-                "{}-agent-{aid}{}",
-                i.key,
-                if attempts > 0 {
-                    format!("-retry-{attempts}")
-                } else {
-                    String::new()
+            let key = format!("{}-agent-{aid}{}", i.key, cleanup::retry_suffix(&prior));
+            let outcome = match self.retire_agent(
+                aid,
+                &key,
+                Some(item),
+                Some((i.sandbox, Some(&sandbox))),
+                &prior,
+                i.now,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut v = prior.clone();
+                    v["agent_id"] = aid.into();
+                    v["stopped"] = false.into();
+                    v["deleted"] = false.into();
+                    v["status"] = item["status"].clone();
+                    v["errors"] = Value::Array(vec![e.observation("retire")]);
+                    v
                 }
-            );
-            let mut outcome =
-                match self.retire_agent(aid, &key, Some(item), Some(i.sandbox), &prior, i.now) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let mut v = prior.clone();
-                        v["agent_id"] = aid.into();
-                        v["stopped"] = false.into();
-                        v["deleted"] = false.into();
-                        v["status"] = item["status"].clone();
-                        v["errors"] = Value::Array(vec![e.observation("retire")]);
-                        v
-                    }
-                };
-            let failed = !truth(&outcome["deleted"])
-                && (truth(&outcome["errors"]) || truth(&outcome["cleanup_error"]));
-            let attempts = attempts + i64::from(failed);
-            outcome["cleanup_attempts"] = attempts.into();
-            if !truth(&outcome["deleted"])
-                && attempts >= 3
-                && outcome["delete_outcome"] != "accepted"
-                && !truth(&outcome["operator_check"])
-            {
-                outcome["operator_check"] = operator(
-                    aid,
-                    "Agent cleanup did not complete after three bounded attempts",
-                    Some(i.sandbox),
-                );
-            }
+            };
+            let outcome = cleanup::outcome(
+                &prior,
+                outcome,
+                &item["id"],
+                false,
+                Some(i.sandbox),
+                i.now.as_f64().unwrap_or_default(),
+            )?;
             if truth(&outcome["operator_check"]) {
                 checks.insert(aid.to_owned());
             } else if !truth(&outcome["deleted"]) {

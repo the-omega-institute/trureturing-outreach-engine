@@ -17,15 +17,37 @@ def live_data(row, entry):
     return candidates
 
 
-def live_agents(rows, entry):
+def occupied(rows, entry):
     # Include asynchronous reservations and simultaneous execution/review Agents.
-    identities = set()
+    identities = {}
     for row in rows:
         for index, data in enumerate(live_data(row, entry)):
             key = next(((name, data[name]) for name in ('agent_id', 'create_key') if data.get(name)),
                        ('reservation', (row['id'], index)))
-            identities.add(key)
-    return len(identities)
+            identities[key] = (row, data)
+    return identities
+
+
+def live_agents(rows, entry):
+    return len(occupied(rows, entry))
+
+
+def report_pool_agents(rows, entries):
+    from .sandbox_pool import ACTIVE
+    slots = {}
+    for entry in entries:
+        slots.update(occupied(rows, entry))
+    live = retiring = stuck = 0
+    for row, data in slots.values():
+        if row['state'] in ACTIVE:
+            live += 1
+        elif (data.get('cleanup') or {}).get('operator_check'):
+            stuck += 1
+        elif data is row['data']:
+            retiring += 1
+        else:
+            live += 1
+    print(f'pool-agents live={live} retiring={retiring} stuck={stuck}', file=sys.stderr, flush=True)
 
 
 def native(config, **payload):

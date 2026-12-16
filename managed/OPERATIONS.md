@@ -991,14 +991,42 @@ creation clears its group's replacement checks; cleanup checks remain independen
 
 ## CMA cleanup observations
 
-Idle `ready` Agents can be deleted directly. Working Agents must first be
-observed stopped; a `409 agent_not_ready` stop refusal for a terminal Agent
+Idle `ready` and working Agents must first be observed stopped. A
+`409 agent_not_ready` stop refusal for a terminal Agent
 does not consume a cleanup attempt. An accepted Agent DELETE is persisted and
 followed by GET observations of its original ID, even if inventory omits it or
 CMA continues to report its old status. Observations do not consume the three
 refusal attempts. After 24 hours without completion, or a terminal observation
 refusal, cleanup raises an operator check. Transient read failures retain the
 acceptance and the observation deadline.
+
+On stop or DELETE, `409 agent_not_ready` gets up to 12 retries on the original
+Agent after 5, 10, then 20 minutes per retry, separate from the three refusal
+attempts. Cleanup waits through revival. A failed or retired Sandbox cannot
+revive and does not delay ordinary retirement.
+
+A legacy task check caused solely by these refusals re-arms once when the
+Agent is ready, or when a stopped or terminal Agent has an active Sandbox.
+An earlier operator acknowledgement remains part of the key and permits the
+same single re-arm. Failed or inconclusive probes leave the check in place
+and schedule the next probe six hours later. A bare 404 can indicate a
+routing fault. During a retry wait, an unclassified Sandbox 404 raises a
+routing check on the same six-hour cadence. If the Sandbox is confirmed
+gone while the Agent remains readable, verify its Agents manually.
+Only an Agent reporting deleted, an HTTP 410 on its GET, or a classified
+resource-gone response clears the Agent check. The coordinator logs
+`cleanup-probe-gone <task>` after saving that change. Owned Sandbox cleanup
+remains separate.
+
+The Python coordinator logs `cleanup-rearm <task> agent_not_ready` on re-arm
+and reports occupied slots as `pool-agents live=<n> retiring=<m> stuck=<k>`
+each pool tick. Python owns the live tick and has the final ledger and pool
+inventory together. Rust policy calls and stage replays see partial snapshots,
+so only the coordinator emits this aggregate. `live` counts active work and
+reservations, including active rows with stale checks. `retiring` counts
+finished tasks awaiting stop. `stuck` counts occupied inactive rows with a
+cleanup `operator_check`. An accepted stop frees the slot even while CMA lists
+the Agent.
 
 Checked pool Agents remain observable on the retained-entry recheck cadence
 (six hours). A resource-gone GET clears their checks from the Agent outcome,

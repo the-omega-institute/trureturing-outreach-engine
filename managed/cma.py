@@ -3,7 +3,7 @@
 Tokens stay in the environment or NyxID credential store. A disconnected SSE
 stream never implies that a server-owned turn stopped.
 """
-from . import recording
+from . import recording, sandbox_lifecycle
 
 import json
 import base64
@@ -254,11 +254,14 @@ class CMA:
             except Exception:
                 body=None
         if body is None:body=str(exc)
+        error={'action':action,'status':getattr(exc,'code',None)}
+        if error['status']==409 and action in ('stop','delete'):
+            error['agent_not_ready']=sandbox_lifecycle.native(
+                'retire-not-ready',error={**error,'error':body})
         if not isinstance(body,str):
             try:body=json.dumps(body,ensure_ascii=False,sort_keys=True)
             except (TypeError,ValueError):body=str(body)
-        return {'action':action,'status':getattr(exc,'code',None),
-                'error':body[:500]}
+        return {**error,'error':body[:500]}
 
     @staticmethod
     def _operator_check(agent_id, reason, sandbox_id=None):
@@ -283,7 +286,8 @@ class CMA:
                 result['agent_id'],'Agent cleanup is still pending after 24 hours of observation',sandbox_id)
         return result
 
-    def _retire_agent(self, agent_id, key, agent=None, sandbox_id=None, previous=None, now=None):
+    def _retire_agent(self, agent_id, key, agent=None, sandbox_id=None, previous=None, now=None,
+                      sandbox_view=None):
         """Delete idle/terminal Agents; stop working Agents before deleting.
 
         An accepted DELETE owns the next observation, even if CMA still reports
@@ -291,6 +295,7 @@ class CMA:
         Checks pause writes but continue GET reconciliation by the original ID.
         """
         previous=previous or {}
+        was_gone=previous.get('deleted') and previous.get('gone')
         now=time.time() if now is None else now
         result={field:previous[field] for field in
                 ('delete_outcome','delete_requested_at','operator_check') if field in previous}
@@ -303,7 +308,7 @@ class CMA:
             # A listing that says ready/stopped would lead straight to DELETE;
             # confirm that with a fresh GET so a stale listing never deletes an
             # Agent that has started working since.
-            if observing or not agent or agent.get('status') in {'ready','stopped'}:
+            if was_gone or observing or previous.get('not_ready_pending') or not agent or agent.get('status') in {'ready','stopped'}:
                 agent=self.request('/api/v1/agents/'+agent_id)
         except Exception as exc:
             if CMA._gone(exc):
@@ -319,6 +324,19 @@ class CMA:
                       deleted=status=='deleted')
         if result['deleted'] or observing or status=='deleting':
             return CMA._cleanup_observation(result,now,sandbox_id)
+        if previous.get('not_ready_pending') and status!='ready':
+            sid=sandbox_id or previous.get('observation_sandbox_id')
+            view=sandbox_view
+            if sid and view is None:
+                try:view=self.request('/api/v1/sandboxes/'+sid)
+                except Exception as exc:
+                    gone=CMA._gone(exc)
+                    if not gone and getattr(exc,'code',None)!=404:raise
+                    return sandbox_lifecycle.native('retire-wait-error',result=result,cleanup=previous,
+                                                    sandbox=sid,gone=gone,now=now)
+            if sandbox_lifecycle.native('retire-wait',agent=agent,sandbox=view):
+                result['errors']=previous['errors']
+                return CMA._cleanup_observation(result,now,sandbox_id)
 
         original_status=status
         # Live CMA refuses DELETE of a ready Agent (409 agent_not_stopped), so an
@@ -335,9 +353,12 @@ class CMA:
                 if getattr(exc,'code',None) not in {400,409,422}:raise
                 # CMA cannot stop an already failed/terminal Agent. Its refusal
                 # does not invalidate DELETE or consume a cleanup attempt.
-                benign=(original_status in {'failed','terminal','completed','cancelled','canceled'} and
-                        getattr(exc,'code',None)==409 and 'agent_not_ready' in str(getattr(exc,'body','')))
-                if not benign:result['errors'].append(CMA._error('stop',exc))
+                error=CMA._error('stop',exc)
+                if error.get('agent_not_ready'):
+                    if original_status not in {'failed','terminal','completed','cancelled','canceled'}:
+                        result['errors'].append(error)
+                        return CMA._cleanup_observation(result,now,sandbox_id)
+                else:result['errors'].append(error)
                 agent={'status':original_status}
             if original_status not in {'failed','terminal','completed','cancelled','canceled'}:
                 try:agent=CMA._await_status(self,agent_id,{'stopped','deleted'},agent)
@@ -399,7 +420,8 @@ class CMA:
                         owned_sandbox_id)}
             result=self.retire_sandbox(agent_id,owned_sandbox_id,key,result,
                                       sweep_owned=sweep_owned,task_ids=task_ids,now=now)
-        if owned_sandbox_id and result.get('deleted') and not result.get('operator_check'):
+        if (owned_sandbox_id and result.get('deleted') and not result.get('operator_check')
+                and not result.get('sandbox_gone')):
             # Keep Sandbox retention/deletion evidence across task ticks too.
             prior=dict(previous or {})
             prior.update(result)
@@ -463,7 +485,8 @@ class CMA:
         listed={a.get('id') for a in owned}
         for aid,prior in outcomes_by_id.items():
             if aid not in listed and not prior.get('deleted') and (
-                    prior.get('delete_outcome')=='accepted' or prior.get('operator_check') or aid in checked):
+                    prior.get('delete_outcome')=='accepted' or prior.get('not_ready_pending') or
+                    prior.get('operator_check') or aid in checked):
                 owned.append({'id':aid,'status':prior.get('status')})
         pending=[];checks=[];processed=0;processed_ids=set()
         result.pop('operator_check',None)
@@ -481,27 +504,20 @@ class CMA:
             if aid in checked and not prior.get('operator_check'):
                 prior['operator_check']=CMA._operator_check(
                     aid,'Agent cleanup requires an operator check; observing the original handle',sandbox_id)
-            if max_agent_deletions is not None and processed>=max_agent_deletions:
+            if now<prior.get('next_at',0) or (max_agent_deletions is not None and processed>=max_agent_deletions):
                 if prior.get('operator_check'):checks.append(aid)
                 else:pending.append(aid)
                 continue
             processed+=1
             processed_ids.add(aid)
-            prior_attempts=prior.get('cleanup_attempts',0)
             agent_key=key+'-agent-'+aid
-            if prior_attempts:agent_key+='-retry-'+str(prior_attempts)
-            try:outcome=CMA._retire_agent(self,aid,agent_key,item,sandbox_id,prior,now)
+            if prior:agent_key+=sandbox_lifecycle.native('retire-suffix',cleanup=prior)
+            try:outcome=CMA._retire_agent(self,aid,agent_key,item,sandbox_id,prior,now,sandbox_view=sandbox)
             except Exception as exc:
                 outcome={**prior,'agent_id':aid,'stopped':False,'deleted':False,'status':item.get('status'),
                          'errors':[CMA._error('retire',exc)]}
-            failed=(not outcome.get('deleted') and
-                    bool(outcome.get('errors') or outcome.get('cleanup_error')))
-            attempts=prior_attempts+(1 if failed else 0)
-            outcome['cleanup_attempts']=attempts
-            if (not outcome.get('deleted') and attempts>=3 and
-                    outcome.get('delete_outcome')!='accepted' and not outcome.get('operator_check')):
-                outcome['operator_check']=CMA._operator_check(
-                    aid,'Agent cleanup did not complete after three bounded attempts',sandbox_id)
+            outcome=sandbox_lifecycle.native('retire-outcome',cleanup=prior,result=outcome,
+                                             agent=aid,sweep=sandbox_id,now=now)
             outcomes_by_id[aid]=outcome
             if outcome.get('operator_check'):checks.append(aid)
             elif not outcome.get('deleted'):pending.append(aid)

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from managed import control, hosted
+from managed.tests.fixture_clock import patch_sleep
 
 
 class CheckoutRetryTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class CheckoutRetryTests(unittest.TestCase):
         self.releases = self.enterContext(patch.object(control, 'Releases')).return_value
         self.load = self.enterContext(patch.object(hosted, 'load_config'))
         self.workflow = self.enterContext(patch.object(control, 'workflow'))
-        self.sleep = self.enterContext(patch.object(hosted.time, 'sleep'))
+        self.sleep = self.enterContext(patch_sleep('managed.hosted.time')).sleep
         self.run = self.enterContext(patch.object(hosted.recording, 'run', side_effect=self.git))
 
     def git(self, args, **kwargs):

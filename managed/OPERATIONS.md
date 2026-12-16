@@ -1018,8 +1018,9 @@ resource-gone response clears the Agent check. The coordinator logs
 `cleanup-probe-gone <task>` after saving that change. Owned Sandbox cleanup
 remains separate.
 
-The Python coordinator logs `cleanup-rearm <task> agent_not_ready` on re-arm
-and reports occupied slots as `pool-agents live=<n> retiring=<m> stuck=<k>`
+The Python coordinator logs `cleanup-rearm <task> agent_not_ready` for a legacy
+re-arm and `cleanup-rearm <task> unclassified-404` when a positive probe clears
+a routing check. It reports occupied slots as `pool-agents live=<n> retiring=<m> stuck=<k>`
 each pool tick. Python owns the live tick and has the final ledger and pool
 inventory together. Rust policy calls and stage replays see partial snapshots,
 so only the coordinator emits this aggregate. `live` counts active work and

@@ -11,7 +11,11 @@ def native(operation, **values):
 
 def rearm_candidate(cleanup, agent):
     """Skip native process startup for obviously ineligible ledger rows."""
-    if (cleanup.get('operator_check') or {}).get('kind') == 'cma-sandbox-cleanup':
+    check = cleanup.get('operator_check') or {}
+    if check.get('kind') == 'cma-sandbox-cleanup':
+        # Only the routing check can resume a wait (sandbox_lifecycle/cleanup.rs).
+        if check.get('reason') != 'Sandbox GET returned an unclassified 404; verify CMA routing/resource shape':
+            return False
         return bool(native('retire-rearm', cleanup=cleanup, agent=agent))
     errors = cleanup.get('errors')
     if not errors or any(cleanup.get(k) for k in (

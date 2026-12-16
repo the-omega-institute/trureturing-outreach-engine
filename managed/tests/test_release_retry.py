@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from managed.control import Releases
 from managed.queue import canonical
+from managed.tests.fixture_clock import patch_sleep
 
 
 def result(code, stderr=b'', stdout=b'ok'):
@@ -16,7 +17,7 @@ def result(code, stderr=b'', stdout=b'ok'):
 class ReleaseRetryTests(unittest.TestCase):
     def setUp(self):
         self.releases = Releases('owner/repo', 'tag')
-        self.sleep = self.enterContext(patch('managed.control.time.sleep'))
+        self.sleep = self.enterContext(patch_sleep('managed.control.time')).sleep
 
     def pointer_body(self, body):
         return result(0, stdout=json.dumps({'body': body}).encode())

@@ -52,11 +52,8 @@ class CleanupRecoveryTests(PoolFixture,unittest.TestCase):
         self.assertEqual(output.getvalue().count('cleanup-probe-gone finished'),1)
         self.assertTrue(all(method=='GET' for _,method,_ in self.cma.calls))
 
-    def test_wait_routing_check_preserves_slot_and_reprobes(self):
-        from managed.sandbox_memory import report_pool_agents
-        from managed.sandbox_pool import execution_live_reference
+    def create_routing_check(self):
         self.cma=LifecycleCMA({'agt_finished':'paused'})
-        entry={'sandbox_id':'sbx_one'}
         self.finished(state='failed',pool_sandbox_id='sbx_one')
         self.tick()
         self.now=self.cleanup()['next_at']
@@ -64,10 +61,41 @@ class CleanupRecoveryTests(PoolFixture,unittest.TestCase):
         def missing(path,*args):
             if path.endswith('/sandboxes/sbx_one'):raise CMARequestError(404,{'detail':'Not Found'})
             return request(path,*args)
-        self.cma.request=missing
-        self.tick()
+        with patch.object(self.cma,'request',missing):
+            self.tick()
         self.assertIn('unclassified 404',self.cleanup()['operator_check']['reason'])
         self.assertEqual(self.cleanup()['next_at'],self.now+21600)
+
+    def test_routing_check_resumes_same_retry_after_six_hours(self):
+        self.create_routing_check()
+        held=self.cleanup()
+        self.restore()
+        self.cma.agents['agt_finished']['status']='stopped'
+        self.cma.sandbox_status='active'
+        self.cma.calls.clear()
+        output=io.StringIO()
+        with redirect_stderr(output):
+            self.now+=21599
+            self.tick()
+            self.assertEqual(self.cleanup(),held)
+            self.assertFalse(self.cma.calls)
+            self.assertNotIn('cleanup-rearm',output.getvalue())
+            self.now+=1
+            self.tick()
+        self.assertEqual(self.cma.calls[:2],[('/api/v1/agents/agt_finished','GET',None),
+                                            ('/api/v1/sandboxes/sbx_one','GET',None)])
+        key='outreach-retire-'+self.ledger.tasks.get('finished')['request_hash']+'-ready-1-delete'
+        self.assertEqual([k for _,method,k in self.cma.calls if method!='GET'],[key])
+        self.assertTrue(self.cleanup()['deleted'])
+        self.assertNotIn('operator_check',self.cleanup())
+        self.assertEqual(self.cleanup()['not_ready_retries'],held['not_ready_retries'])
+        self.assertEqual(output.getvalue().splitlines().count('cleanup-rearm finished unclassified-404'),1)
+
+    def test_wait_routing_check_preserves_slot_and_reprobes(self):
+        from managed.sandbox_memory import report_pool_agents
+        from managed.sandbox_pool import execution_live_reference
+        self.create_routing_check()
+        entry={'sandbox_id':'sbx_one'}
         row=self.ledger.tasks.get('finished')
         self.assertTrue(execution_live_reference(row,entry))
         output=io.StringIO()
@@ -162,6 +190,11 @@ class CleanupRecoveryTests(PoolFixture,unittest.TestCase):
         error={'action':'delete','status':409,'error':'agent_not_ready'}
         other=dict(error,error='{"code":"other","detail":"agent_not_ready"}')
         with patch.object(control.sandbox_lifecycle,'native') as native:
+            for reason in ('Sandbox is already gone; verify its Agents manually',
+                           'Foreign Agents remain; operator must reconcile them before Sandbox DELETE'):
+                check={'kind':'cma-sandbox-cleanup','sandbox_id':'sbx_one','reason':reason}
+                self.assertFalse(control.sandbox_lifecycle.rearm_candidate(
+                    {'agent_id':'agt_original','operator_check':check,'errors':[error]},'agt_original'))
             for changes in ({'not_ready_rearmed':True},{'not_ready_retries':12},
                             {'cleanup_error':'failed'},{'errors':[error,other]},
                             {'errors':[error,dict(error,status=422)]}):

@@ -13,6 +13,7 @@ from fixture_config import use_cli_config
 from managed.cma import CMA, output_text
 from managed.handoff import prepare
 from managed.control import validate_result, verify_artifacts
+from managed.tests.fixture_clock import patch_sleep
 
 
 class CMAContractTests(unittest.TestCase):
@@ -132,7 +133,7 @@ class CMAContractTests(unittest.TestCase):
     def test_retire_waits_for_stop_and_delete_within_one_call(self):
         cma=CMA();cma.retire_wait=10
         seq=[{'status':'running'},{},{'status':'stopping'},{'status':'stopped'},{},{'status':'deleting'},{'status':'deleted'}]
-        with patch('managed.cma.time.sleep'),patch.object(cma,'request',side_effect=seq) as request:
+        with patch_sleep('managed.cma.time'),patch.object(cma,'request',side_effect=seq) as request:
             result=cma.retire('agt_example','key')
         self.assertTrue(result['deleted'])
         self.assertIn(('/api/v1/agents/agt_example','DELETE',None,'key-delete'),[c.args for c in request.call_args_list])

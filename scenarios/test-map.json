@@ -3763,6 +3763,7 @@
     "collection-retire-probe-failed",
     "collection-retire-probe-mixed",
     "collection-retire-probe-deferred",
+    "collection-retire-probe-routing-404",
     "collection-retire-observation-fallback",
     "collection-retire-rearm",
     "collection-retire-already-rearmed",

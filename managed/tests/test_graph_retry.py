@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from managed import mailbox
+from managed.tests.fixture_clock import patch_sleep
 
 
 class Response(io.BytesIO):
@@ -23,13 +24,13 @@ class Opener:
 class GraphRetryTests(unittest.TestCase):
     def test_get_retries_read_timeouts(self):
         opener = Opener(2)
-        with patch.object(mailbox, 'build_opener', return_value=opener), patch.object(mailbox.time, 'sleep'):
+        with patch.object(mailbox, 'build_opener', return_value=opener), patch_sleep('managed.mailbox.time'):
             self.assertEqual(mailbox.Graph('t').request('/me/messages'), {'ok': True})
         self.assertEqual(opener.calls, 3)
 
     def test_get_gives_up_after_three_timeouts(self):
         opener = Opener(5)
-        with patch.object(mailbox, 'build_opener', return_value=opener), patch.object(mailbox.time, 'sleep'):
+        with patch.object(mailbox, 'build_opener', return_value=opener), patch_sleep('managed.mailbox.time'):
             with self.assertRaises(TimeoutError):
                 mailbox.Graph('t').request('/me/messages')
         self.assertEqual(opener.calls, 3)
@@ -44,7 +45,7 @@ class GraphRetryTests(unittest.TestCase):
                 if self.calls == 1:
                     raise HTTPError(request.full_url, self.code, 'x', {}, None)
                 return Response(b'{}')
-        with patch.object(mailbox.time, 'sleep'):
+        with patch_sleep('managed.mailbox.time'):
             opener = Flaky(504)
             with patch.object(mailbox, 'build_opener', return_value=opener):
                 self.assertEqual(mailbox.Graph('t').request('/me/messages'), {})
@@ -57,7 +58,7 @@ class GraphRetryTests(unittest.TestCase):
 
     def test_writes_are_never_repeated(self):
         opener = Opener(1)
-        with patch.object(mailbox, 'build_opener', return_value=opener), patch.object(mailbox.time, 'sleep'):
+        with patch.object(mailbox, 'build_opener', return_value=opener), patch_sleep('managed.mailbox.time'):
             with self.assertRaises(TimeoutError):
                 mailbox.Graph('t').request('/me/messages', method='POST', body={})
         self.assertEqual(opener.calls, 1)

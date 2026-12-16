@@ -1645,6 +1645,38 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(box.saved[0][1],box.saved[1][1]);self.assertTrue(box.saved[1][2])
         self.assertEqual(self.ledger.tasks.get(row['id'])['data']['draft_receipt']['remote_id'],'draft-id')
 
+    def test_generic_barrier_recovers_graph_draft_without_recreating(self):
+        from test_cma_journal import Death, Remote
+        from test_reply_threading import DraftGraph
+        self.ledger.tasks.close()
+        self.remote = Remote()
+        self.ledger = Ledger(self.remote, self.folder)
+        row = self.add()
+        result = self.result(row, route='owner')
+        self.review(row, result)
+        self.route()
+        graph = DraftGraph(result['packet'])
+        box = mailbox.GraphMailbox(graph, {'account':result['packet']['sender'],'reconciled':True})
+        self.ledger.save(force=True)
+        save = box.save_draft
+        def crash(packet, key, recovery=False):
+            save(packet, key, recovery=recovery)
+            raise Death()
+        with patch.object(box,'save_draft',side_effect=crash) as call, self.assertRaises(Death):
+            delivery.advance(self.ledger,self.cfg,self.root,box)
+        self.assertEqual(self.remote.records[-1]['kind'], 'generic')
+        self.ledger.tasks.close()
+        self.folder = self.root/'recovered'
+        self.folder.mkdir()
+        self.ledger = Ledger(self.remote, self.folder)
+        key = call.call_args.args[1]
+        self.assertEqual(self.ledger.tasks.get(row['id'])['data']['draft_intent']['key'],key)
+        delivery.advance(self.ledger,self.cfg,self.root,box)
+        data = self.ledger.tasks.get(row['id'])['data']
+        self.assertEqual(data['draft_intent']['key'],key)
+        self.assertIn(data['draft_receipt']['remote_id'],graph.drafts)
+        self.assertEqual(len(graph.mimes),1)
+
     def uncertain_owner_draft(self, age):
         from test_reply_threading import DraftGraph
         row=self.add();result=self.result(row,route='owner');self.review(row,result);self.route()

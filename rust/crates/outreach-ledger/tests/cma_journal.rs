@@ -75,6 +75,42 @@ fn replay_exact_command_once_and_refuse_stale_base() {
         "resume"
     );
     assert_eq!(query("SELECT CAST(count(*) AS TEXT) FROM task_events"), "1");
+    let mut generic = parse(include_str!("../../../../scenarios/generic-journal.json")).unwrap();
+    generic["pointer"] = pointer;
+    let delta = request(&generic).unwrap();
+    assert_eq!(delta["kind"], "generic");
+    assert!(delta.get("intent").is_none());
+    let mut invalid = delta.clone();
+    invalid["intent"] = input["intent"].clone();
+    assert!(name(&invalid).is_err());
+    invalid.as_object_mut().unwrap().shift_remove("kind");
+    invalid.as_object_mut().unwrap().shift_remove("intent");
+    assert!(name(&invalid).is_err());
+    let second = canonical(&delta).unwrap();
+    generic["operation"] = "commit".into();
+    generic["asset"]["id"] = 2.into();
+    generic["asset"]["name"] = name(&delta).unwrap().into();
+    generic["receipt"] = delta;
+    generic["readback"] = second.clone().into();
+    pointer = request(&generic).unwrap();
+    let read = |name: &str| {
+        Ok(if name == generic["asset"]["name"] {
+            second.as_bytes().to_vec()
+        } else {
+            raw.as_bytes().to_vec()
+        })
+    };
+    for _ in 0..2 {
+        restore(&path, &pointer, read).unwrap();
+    }
+    assert_eq!(
+        query("SELECT payload FROM pipeline_state WHERE key='pending'"),
+        r#"{"key":"original"}"#
+    );
+    assert_eq!(
+        query("SELECT CAST(count(*) AS TEXT) FROM input_asset_receipts"),
+        "2"
+    );
     pointer["generation"] = Value::from(8);
     assert!(restore(&path, &pointer, read).is_err());
 }

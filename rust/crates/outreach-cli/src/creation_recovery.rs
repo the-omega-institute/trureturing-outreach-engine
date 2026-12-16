@@ -50,7 +50,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             temporary_root: std::env::temp_dir(),
             monotonic,
         };
-        let response = if request["operation"] == "inventory" {
+        let response = if request["operation"] == "cma-download" {
+            let directory = std::env::args_os().nth(1).ok_or("Missing restore folder")?;
+            store.download_chain(
+                &request["pointer"],
+                request["tag"].as_str().ok_or("Missing release tag")?,
+                std::path::Path::new(&directory),
+            )
+        } else if request["operation"] == "inventory" {
             store.send_journal_assets(&request["release_id"])
         } else if request["operation"] == "cma-checkpoint" {
             store

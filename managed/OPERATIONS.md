@@ -48,32 +48,59 @@ no attempt. `retire-deferred` logs give retry times and tick status includes
 `retire_deferred`. Result preservation and observed-retirement reconciliation
 continue through their existing paths; healthy-Sandbox retries keep their delay.
 
-Before CMA creation, admission, retirement (including stop and delete), or a
-pool lifecycle POST, the writer uploads a private immutable `cma-journal-`
-asset, verifies its bytes by asset ID and commits its handle in the Release
-pointer. The ordered chain binds the full snapshot generation and hash, prior
-handles, original key and changed SQLite rows. Those rows preserve the exact
-create body, command, result evidence, credit probe and pool ownership.
-The writer checks each task's current revision and request hash before
-publication. A stale intent stops the call. An unchanged barrier reuses the
-durable state. An untracked write, oversized delta, full chain or journal
-publication failure requires a forced snapshot before the call. If that save
-also fails, the effect stays blocked. History retirement remains due for a
-later tick and the writer can continue with other rows.
+Each forced ledger save before an external effect is a durability barrier.
+The writer uploads an immutable `cma-journal-` asset, verifies its bytes by
+asset ID and commits its handle in the private Release pointer before the
+call. The ordered chain binds the snapshot generation and hash, prior handles
+and changed SQLite rows. Generic entries carry no CMA intent. Their rows
+preserve the original keys and reservations for GitHub issues, mailbox
+drafts, Mathesis submissions and Release publication. The dedicated send
+journal still protects automatic mailbox submissions.
 
-On restart the writer verifies and replays the entire committed chain in one
-transaction before ingest. Missing bytes, invalid bindings or a changed task
+CMA creation, admission, retirement and pool lifecycle barriers also bind
+the original intent. The writer checks the task revision and request hash
+even when the barrier can reuse unchanged durable state. A stale intent stops
+the call. History retirement remains due for a later tick on failure.
+
+Replayable progress uses generic entries with a 45-second debounce. Unchanged
+saves skip publication. A missing base, schema change, untracked write
+(including a write from another connection), entry over 4 MiB, chain at
+192 entries or journal publication failure requires a full snapshot. If that
+save fails too, the effect stays blocked. The next delta starts a fresh chain
+after a successful snapshot.
+
+On restart the writer downloads the chain in one batch and checks each
+receipt hash. Missing or corrupt files get two retries after 2 and 5 seconds.
+`tick-phase journal-restore <seconds>s units=<entries>` includes download,
+backoff and transactional replay before ingest. Missing bytes after retries,
+invalid bindings or a changed task
 base stop restore. Unreferenced uploads grant no permission. Normal recovery
 uses the saved handles and keys, including after a lost CMA response.
-Debounced and final snapshots absorb the chain and its asset receipts.
-Cleanup can remove a `cma-journal-<64 lowercase hex digits>.json` upload
+The final tick save absorbs any chain and its asset receipts into a full
+snapshot, even when the last barrier already covered every change. An
+interrupted run's changes enter the next full snapshot without a separate
+run history entry. After the pointer commits, the writer makes a bounded
+best-effort pass over the exact assets it absorbed. The tick reports
+`journal-assets created=<n> deleted=<m> remaining=<k>`.
+General cleanup, including capacity recovery, waits at least 30 minutes
+before removing a `cma-journal-<64 lowercase hex digits>.json` upload
 once neither the live pointer nor retained `run_history` references its name,
 even if upload returned no digest or the pointer acknowledgement was lost.
 A Release file-count rejection triggers retention cleanup and one retry.
 Send journals still require receipt coverage in the oldest retained run.
 
-For rollback, keep the journal-aware writer in service until it restores
-the chain and publishes a full snapshot. Verify the live Release pointer
+At tick exit, `tick-phase snapshot-full <seconds>s units=<count>` reports
+full save attempts, including fallbacks and final compaction.
+`tick-phase snapshot-journal <seconds>s units=<count>` reports journal
+publication attempts from upload through pointer commit and local receipt.
+These totals include failed attempts and overlap the enclosing phase times.
+With a restored base and only tracked changes, expect one full save and
+one journal publication per changed barrier or due progress save.
+
+Rollback below generic journal support is safe only after a final full
+save. Even older journal-aware engines refuse generic entries. Keep the
+current writer in service until it restores the chain and completes that
+save. Verify the live Release pointer
 has `schema_version: 1` and no `cma_journal` before starting an older engine.
 Pointers with a chain always use `schema_version: 2` so older engines stop
 before acting on the base snapshot alone. Version 2 requires a nonempty

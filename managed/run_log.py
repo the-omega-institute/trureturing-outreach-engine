@@ -78,9 +78,18 @@ def phase_timing(name, seconds, count):
         'approved', 'advance', 'firstcontact-history', 'automation', 'delivery',
         'sent-events', 'mathesis', 'mathesis-delivery', 'formalization-requests', 'prior-work-issues',
         'maintenance', 'owner-drafts', 'final-save', 'independent-review', 'note-chain',
+        'snapshot-full', 'snapshot-journal', 'journal-restore',
         'receipts-listing', 'receipts-verification', 'receipts-push',
     }:
         emit(f'tick-phase {name} {seconds:.3f}s units={count:d}')
+
+
+def journal_assets(created, deleted, remaining):
+    line = f'journal-assets created={created:d} deleted={deleted:d} remaining={remaining:d}'
+    print(line, file=sys.stderr, flush=True)
+    emit = OUTPUT.get()
+    if emit is not None:
+        emit(line)
 
 
 def _restore(fd, saved):

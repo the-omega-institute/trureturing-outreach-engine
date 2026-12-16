@@ -1,0 +1,11 @@
+{
+  "operation": "prepare-generic",
+  "start": [8, 1, 2],
+  "end": [10, 1, 2],
+  "counts": {"state": 1},
+  "delta": {
+    "tasks": [],
+    "events": [],
+    "state": [{"key":"pending","payload":"{\"key\":\"original\"}"}]
+  }
+}

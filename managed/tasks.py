@@ -335,6 +335,7 @@ class Tasks:
         self.db=sqlite3.connect(self.path,isolation_level=None,timeout=10,factory=_TaskConnection)
         self.db.row_factory=sqlite3.Row
         self.db.execute('PRAGMA synchronous=FULL')
+        schema = self.db.execute('PRAGMA main.schema_version').fetchone()[0]
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, request TEXT NOT NULL,
           request_hash TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
@@ -365,7 +366,11 @@ class Tasks:
         CREATE TEMP TRIGGER task_rows_delete AFTER DELETE ON main.tasks BEGIN
           UPDATE task_rows_version SET generation=generation+1; END;
         ''')
+        changes = self.db.total_changes
         self.compact_events()
+        # Startup migrations precede the journal's TEMP change capture.
+        self.migrated = (changes != self.db.total_changes or
+                         schema != self.db.execute('PRAGMA main.schema_version').fetchone()[0])
 
     def compact_events(self):
         """One-time, resumable compaction; VACUUM actually shrinks snapshots.

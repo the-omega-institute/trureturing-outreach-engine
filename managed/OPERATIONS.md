@@ -12,10 +12,13 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
-To avoid NyxID proxy timeouts when Agents run in parallel, stage each pinned
-commit with a streamed tarball (`--stream`) and its recursive Git tree. Verify
-all blob SHA-1s and modes locally and reject extra files. Fetch individual files
-through the contents API only for missing or mismatched blobs, then verify again.
+Parallel Agents can cause connect timeouts at the shared NyxID broker. Run proxy
+requests sequentially. Fetch each pinned tarball (`--stream`) with exponential
+backoff on timeouts or HTTP 5xx (six attempts), then verify blob hashes and modes
+against the recursive tree and reject extra files. Refetch only missing or
+mismatched blobs (50 maximum) and verify again. After 30 minutes the coordinator
+automatically restarts an output-free `Source staging unavailable:` hold with no
+review or delivery activity, up to three times per task. Further holds need an operator.
 
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each

@@ -90,7 +90,12 @@ class LocationTests(unittest.TestCase):
                 for rule in ('truncated=false', 'per-directory Git tree reads', '--strip-components=1',
                              'Verify locally', 'Git blob SHA-1', r'blob %d\0', '100755 executable',
                              '120000 symlink', 'Reject extra files', 'only for individual missing or mismatched blobs',
-                             'never for the whole tree'):
+                             'never for the whole tree', 'all NyxID proxy requests strictly sequentially',
+                             'No thread pools, background jobs or xargs -P', 'connect timeout',
+                             'HTTP 5xx', 'exponential backoff', '6 attempts total',
+                             '20, 40, 80, 160 and 300 seconds', 'at most 50 blobs',
+                             'Never rebuild the tree file by file', 'outcome=hold with packet=null, artifacts=[]',
+                             'report beginning "Source staging unavailable:" followed by the last error'):
                     self.assertIn(rule, text)
                 self.assertNotIn('Read the commits, Git trees and contents APIs', text)
                 self.assertIn(control.POLICY_IDENTITY_MISMATCH, text)

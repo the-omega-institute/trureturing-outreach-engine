@@ -201,6 +201,9 @@ def execute(case, *, capture=False):
                         and request.get('schema') == 'outreach.engagements.v1'
                         and request.get('operation') in {'keys', 'queued-order', 'health'}):
                     return native_run(args, *a, **kw)
+                if (case['stage'] == 'collection' and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
+                        and request.get('operation') == 'source-staging-retry'):
+                    return native_run(args, *a, **kw)
                 if (case['stage'] == 'pool' and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
                         and request.get('operation') in {'validate', 'observe', 'replacement',
                             'create-due', 'quota', 'quota-waiting', 'clear'}):

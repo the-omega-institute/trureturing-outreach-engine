@@ -32,7 +32,8 @@ from .github_diagnostics import stderr_failure as github_failure
 from .queue import canonical, digest, require
 from .mail_domains import home_domains
 from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_MISMATCH, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH, matches_workflow,
-                    owners, policy_mismatch_hold, unstarted, validate_request, validate_review_edit, validate_review_rebind)
+                    SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
+                    unstarted, validate_request, validate_review_edit, validate_review_rebind)
 from .registry import email, firstcontact_gate
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
@@ -1227,12 +1228,20 @@ identity, exact first-contact signature and Mathesis URL where policy uses place
 PRIVATE DATA LOCATIONS AND IDENTITY:
 ''' + private_inputs + '''
 
+Run all NyxID proxy requests strictly sequentially, never in parallel. Wait for
+each to finish. No thread pools, background jobs or xargs -P.
 For each repository, use an isolated task directory in your worktree. Preserve
 pre-existing files and .git. Set repo=owner/repo, sha=the pinned commit SHA and
 user_service_id from the selected NyxID connection. Never read a raw token.
 nyxid proxy request api-github-pat "repos/$repo/commits/$sha" --via-service "$user_service_id" --output json
 Require the returned sha to equal $sha and set tree to commit.tree.sha.
 nyxid proxy request api-github-pat "repos/$repo/tarball/$sha" --via-service "$user_service_id" --stream > src.tgz
+On connect timeout, other timeout or HTTP 5xx, retry the tarball with exponential
+backoff. Make at most 6 attempts total, waiting 20, 40, 80, 160 and 300 seconds
+between attempts (10 minutes total wait). Discard partial downloads.
+If the tarball still cannot be fetched, stop and return outcome=hold with
+packet=null, artifacts=[] and a report beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''"
+followed by the last error without secrets. Never rebuild the tree file by file.
 nyxid proxy request api-github-pat "repos/$repo/git/trees/$tree?recursive=1" --via-service "$user_service_id" --output json
 Always use --stream for binary tarballs. Require truncated=false. If truncated,
 rebuild the complete tree with per-directory Git tree reads by SHA.
@@ -1241,7 +1250,8 @@ Verify locally that every tree blob exists with matching Git blob SHA-1
 (sha1(b"blob %d\\0" % len(data) + data)) and mode (100644 regular, 100755 executable,
 120000 symlink, hashing the link target bytes without following it). Reject extra files.
 Use per-file contents reads at ref=$sha only for individual missing or mismatched
-blobs (e.g. export-ignore), never for the whole tree. Reverify before use.
+blobs (e.g. export-ignore), never for the whole tree. Fetch sequentially, at most
+50 blobs across the task. If more are needed, stop and hold. Reverify before use.
 Recompute the workflow digest
 with managed.control.workflow(kind) over the staged tree and its operative policy.
 If it computes a different workflow_hash, return outcome=hold
@@ -2487,6 +2497,7 @@ def observation_recovered(data):
 
 
 EXECUTION_RESTART_FIELDS={'recovery','execution_history','execution_restart','prompt',
+                          'source_staging_retries',
                           'rate_limit_retries','transport_retries','thread_inputs',
                           'mailbox_history','resolution_retries','workflow_binding'}
 
@@ -3091,11 +3102,13 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
+    def local_hold(row):
+        return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
+
     def advance_needed(row):
         # Retained execution handles are evidence, not recurring CMA work. Keep
         # local hold/repin checks and unfinished owned-Sandbox retirement.
-        if (row['state'] in ACTIVE|{'queued','approved'} or
-                (row['state']=='held' and unstarted(row)) or policy_mismatch_hold(row)):
+        if row['state'] in ACTIVE|{'queued','approved'} or local_hold(row):
             return True
         data=row['data'];cleanup=data.get('cleanup') or {}
         owned=pool.owned_sandbox(data) if pool else data.get('owned_sandbox_id')
@@ -3104,7 +3117,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     rows=[r for r in stage_rows if (r['state']!='superseded' or
           r['data'].get('reason')==WORKFLOW_PIN_MISMATCH) and
           (r['state'] in ACTIVE|{'queued','approved'} or r['data'].get('agent_id') or
-           r['data'].get('operation_id') or (r['state']=='held' and unstarted(r)) or policy_mismatch_hold(r))
+           r['data'].get('operation_id') or local_hold(r))
           and advance_needed(r)]
     fetch_revision = getattr(ledger.releases, 'fetch_workflow_revision', None)
     fetched_revisions = set()
@@ -3468,6 +3481,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             else:
                 tasks.update(row['id'],row['revision'],'failed',{**data,'capacity_checked':True});ledger.save()
             continue
+        if source_staging_hold(row) and not config['paused'] and config['kinds'].get(row['kind']):
+            attempt=sandbox_lifecycle.native('source-staging-retry',task=row,now=tasks.clock())
+            if attempt:
+                data['source_staging_retries']=attempt
+                queued=execution_restart(row,data,data.get('prompt'),'source-staging-'+str(attempt))
+                tasks.update(row['id'],row['revision'],'queued',queued)
+                ledger.save();updates.append(row['id'])
+                print(f"source-staging-retry {row['id']} attempt={attempt}",file=sys.stderr,flush=True)
+                continue
         waiting = row['state'] in {'queued', 'held'} and unstarted(row)
         identity_hold = policy_mismatch_hold(row)
         if row['state'] == 'queued':
@@ -3956,6 +3978,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             data.pop('artifact_collection',None)
                             data.pop('completed_response',None)
                             data['result']=result
+                            if source_staging_hold({**row,'state':'held','data':data}):
+                                data['source_staging_held_at']=tasks.clock()
                             row=tasks.update(row['id'],row['revision'],'held' if result['outcome']=='hold' else 'awaiting-review',data);ledger.save()
             cleanup=data.get('cleanup',{})
             # Retain malformed deliveries through two correction turns, then

@@ -8,7 +8,9 @@ use crate::{
     mathesis_delivery::{DeliveryPorts, StageError, StageResult},
     object,
     persistence::Persisted,
-    s, string, truth,
+    s, string,
+    task_writes::{identity_hold, source_staging_hold, source_staging_retry},
+    truth,
     validation::{keys, require},
 };
 use outreach_canon::{Value, digest, float, sha256};
@@ -640,6 +642,12 @@ fn collect(
                 "awaiting-review"
             };
             d["result"] = result;
+            if state == "held"
+                && s(&d["result"]["report"])
+                    .starts_with(crate::task_writes::SOURCE_STAGING_UNAVAILABLE)
+            {
+                d["source_staging_held_at"] = r.clock_value.clone();
+            }
             update(r, &mut row, state, &d)?;
             p.save(&r.tables)?;
         }
@@ -1121,13 +1129,49 @@ fn cleanup_only(row: &Value) -> bool {
         && d.get("result").is_none()
         && !exhausted)
 }
+fn local_hold(row: &Value) -> bool {
+    row["state"] == "held"
+        && (crate::ingest::unstarted(row) || identity_hold(row) || source_staging_hold(row))
+}
+
+// Mirror execution_restart: archive the old handles once, keeping only retry context live.
+fn execution_restart(data: &Value, attempt: u64) -> Value {
+    let mut prior = data.clone();
+    remove(&mut prior, &["execution_history"]);
+    let mut history = array(&data["execution_history"]).to_vec();
+    let mut queued = object([]);
+    for (key, value) in prior.as_object().expect("task data") {
+        if key.starts_with("credit_")
+            || matches!(
+                key.as_str(),
+                "recovery"
+                    | "rate_limit_retries"
+                    | "transport_retries"
+                    | "thread_inputs"
+                    | "mailbox_history"
+                    | "resolution_retries"
+                    | "workflow_binding"
+                    | "capacity_retries"
+                    | "previous_operations"
+            )
+        {
+            queued[key.as_str()] = value.clone();
+        }
+    }
+    history.push(prior);
+    queued["execution_history"] = Value::Array(history);
+    queued["prompt"] = data["prompt"].clone();
+    queued["execution_restart"] = string(format!("source-staging-{attempt}"));
+    queued["source_staging_retries"] = attempt.into();
+    queued
+}
+
 fn advance_needed(r: &Replay<'_>, row: &Value) -> bool {
     // Saved handles remain evidence after deletion. Only an unfinished owned
     // Sandbox or an ordinary local hold/repin check needs another advance unit.
     active(&row["state"])
         || ["queued", "approved"].contains(&s(&row["state"]))
-        || (row["state"] == "held" && crate::ingest::unstarted(row))
-        || crate::task_writes::identity_hold(row)
+        || local_hold(row)
         || !truth(&row["data"]["cleanup"]["deleted"])
         || (owned(r, &row["data"]).is_some() && !truth(&row["data"]["cleanup"]["sandbox_retired"]))
 }
@@ -1450,8 +1494,7 @@ pub fn advance(
                     || row["state"] == "approved"
                     || truth(&row["data"]["agent_id"])
                     || truth(&row["data"]["operation_id"])
-                    || (row["state"] == "held" && crate::ingest::unstarted(row))
-                    || crate::task_writes::identity_hold(row))
+                    || local_hold(row))
                 || row.get("history_task").is_some()
         })
         .cloned()
@@ -1676,6 +1719,14 @@ pub fn advance(
                                 .unwrap_or(0.))
                 {
                     return Ok(());
+                }
+                if !truth(&r.environment.config["paused"])
+                    && truth(&r.environment.config["kinds"][s(&row["kind"])])
+                    && let Some(attempt) = source_staging_retry(&row, r.now)
+                {
+                    let data = execution_restart(&row["data"], attempt);
+                    update(r, &mut row, "queued", &data)?;
+                    return p.save(&r.tables);
                 }
                 if row["state"] == "queued"
                     && runtime.tick()

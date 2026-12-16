@@ -22,6 +22,7 @@ STATES=ACTIVE|{'queued','awaiting-review','approved','bounced','held','failed',
 WORKFLOW_CHANGED='Workflow changed; stage a new request revision'
 WORKFLOW_PIN_MISMATCH='Workflow hash does not match the pinned source revision'
 POLICY_IDENTITY_MISMATCH='Policy identity mismatch'
+SOURCE_STAGING_UNAVAILABLE='Source staging unavailable:'
 EVENT_COMPACTION='compact-task-events-v1'
 
 
@@ -111,13 +112,13 @@ def unstarted(row):
     return not handles & data.keys()
 
 
-def policy_mismatch_hold(row):
-    """Recognize a preflight hold with no scientific or delivery output."""
+def preflight_reason(row):
+    """Return the hold reason only when there is no scientific or delivery output."""
     if row['state'] != 'held':
-        return False
+        return ''
     data = row['data']
     if any(key in data for key in ('review', 'delivery_attempt', 'sent_receipt', 'draft_receipt')):
-        return False
+        return ''
     result = data.get('result')
     if unstarted(row):
         reason = data.get('reason', '')
@@ -125,10 +126,16 @@ def policy_mismatch_hold(row):
           and result.get('packet') is None and result.get('artifacts') == []):
         reason = result.get('report', '')
     else:
-        return False
-    if not isinstance(reason, str):
-        return False
-    label = re.split(r'[:.]', reason, maxsplit=1)[0]
+        return ''
+    return reason if isinstance(reason, str) else ''
+
+
+def source_staging_hold(row):
+    return agent_hold(row) and preflight_reason(row).startswith(SOURCE_STAGING_UNAVAILABLE)
+
+
+def policy_mismatch_hold(row):
+    label = re.split(r'[:.]', preflight_reason(row), maxsplit=1)[0]
     return label.strip().replace('-', ' ').casefold() == POLICY_IDENTITY_MISMATCH.casefold()
 
 

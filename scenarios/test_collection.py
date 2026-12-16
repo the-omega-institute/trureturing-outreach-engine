@@ -125,6 +125,20 @@ def candidates():
     yield from collection_cases()
     yield from deferral_cases()
     yield base('completed-empty')
+    c=base('source-staging','advance','held',dict(agent_id='agt_original',prompt='Synthetic prompt',
+        result={**result(),'outcome':'hold','report':'Source staging unavailable: HTTP 502'},
+        cleanup={'deleted':True},source_staging_retries=2,source_staging_held_at=runner.NOW-1800))
+    for name,extra in [('early',dict(source_staging_held_at=runner.NOW-1799)),
+                       ('exhausted',dict(source_staging_retries=3)),
+                       ('reviewed',dict(review={'verdict':'HOLD'})),
+                       ('attempted',dict(delivery_attempt={})),
+                       ('draft',dict(draft_receipt={})),('sent',dict(sent_receipt={}))]:
+        other=copy.deepcopy(row(c))
+        other['id']=other['request']['id']=other['data']['result']['task_id']=name
+        other['request_hash']=digest(other['request'])
+        other['data'].update(agent_id='agt_'+name,**extra)
+        c['initial_rows']['tasks']['rows'].append(other)
+    yield c
     for refusals in (0,1,2):
         c=base('read-capacity-'+str(refusals),'read')
         c['artifact']=artifact();c['provider']['files']={'evidence.txt':base64.b64encode(b'synthetic evidence').decode()}

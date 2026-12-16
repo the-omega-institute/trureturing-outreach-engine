@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 pub const WORKFLOW_CHANGED: &str = "Workflow changed; stage a new request revision";
 pub const PIN_MISMATCH: &str = "Workflow hash does not match the pinned source revision";
+pub(crate) const SOURCE_STAGING_UNAVAILABLE: &str = "Source staging unavailable:";
 pub enum Edit<'a> {
     Add(&'a Value),
     Update {
@@ -233,7 +234,7 @@ impl Replay<'_> {
         Ok((index + 1).into())
     }
 }
-pub(crate) fn identity_hold(row: &Value) -> bool {
+fn preflight_reason(row: &Value) -> Option<&str> {
     if row["state"] != "held"
         || [
             "review",
@@ -244,7 +245,7 @@ pub(crate) fn identity_hold(row: &Value) -> bool {
         .iter()
         .any(|k| row["data"].get(k).is_some())
     {
-        return false;
+        return None;
     }
     let result = &row["data"]["result"];
     let reason = if unstarted(row) {
@@ -256,9 +257,13 @@ pub(crate) fn identity_hold(row: &Value) -> bool {
     {
         &result["report"]
     } else {
-        return false;
+        return None;
     };
-    reason.as_str().is_some_and(|r| {
+    reason.as_str()
+}
+
+pub(crate) fn identity_hold(row: &Value) -> bool {
+    preflight_reason(row).is_some_and(|r| {
         crate::casefold(
             r.split([':', '.'])
                 .next()
@@ -268,4 +273,28 @@ pub(crate) fn identity_hold(row: &Value) -> bool {
                 .as_str(),
         ) == "policy identity mismatch"
     })
+}
+
+pub(crate) fn source_staging_hold(row: &Value) -> bool {
+    row["data"]["result"]["outcome"] == "hold"
+        && preflight_reason(row).is_some_and(|r| r.starts_with(SOURCE_STAGING_UNAVAILABLE))
+}
+
+pub(crate) fn source_staging_retry(row: &Value, now: f64) -> Option<u64> {
+    if !source_staging_hold(row) {
+        return None;
+    }
+    let data = &row["data"];
+    // Operator requeues archive the entire prior payload, including this counter.
+    let mut attempts = 0;
+    for execution in std::iter::once(data).chain(array(&data["execution_history"])) {
+        if let Some(value) = execution.get("source_staging_retries") {
+            attempts = attempts.max(value.as_u64()?);
+        }
+    }
+    let held_at = data
+        .get("source_staging_held_at")
+        .unwrap_or(&row["updated"])
+        .as_f64()?;
+    (attempts < 3 && now >= held_at + 30. * 60.).then(|| attempts + 1)
 }

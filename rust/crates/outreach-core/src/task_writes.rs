@@ -298,3 +298,25 @@ pub(crate) fn source_staging_retry(row: &Value, now: f64) -> Option<u64> {
         .as_f64()?;
     (attempts < 3 && now >= held_at + 30. * 60.).then(|| attempts + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unavailable_staging_restarts_after_cooldown() {
+        let mut row = outreach_canon::parse(
+            r#"{"state":"held","updated":0,"data":{"result":{
+                "outcome":"hold","packet":null,"artifacts":[],
+                "report":"Source staging unavailable: HTTP 429"}}}"#,
+        )
+        .unwrap();
+        assert!(source_staging_hold(&row));
+        assert_eq!(source_staging_retry(&row, 1799.), None);
+        assert_eq!(source_staging_retry(&row, 1800.), Some(1));
+
+        row["data"]["result"]["report"] = string("Source staging incomplete: truncated tree");
+        assert!(!source_staging_hold(&row));
+        assert_eq!(source_staging_retry(&row, 3600.), None);
+    }
+}

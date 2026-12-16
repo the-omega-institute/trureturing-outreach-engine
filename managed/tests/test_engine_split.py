@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,76 +69,196 @@ class LocationTests(unittest.TestCase):
         self.assertIn('https://github.com/sample/engine', prompt)
         self.assertIn('"repository":"sample/data"', prompt)
 
-    def test_direct_download_requires_a_distinct_public_engine_pin(self):
-        for split, engine in ((False, 'sample/engine'), (True, 'sample/data'), (True, 'Sample/Data')):
-            with self.subTest(split=split, engine=engine), patch.object(control, 'ENGINE_REPO', engine), \
-                    patch.object(control, 'REPO', 'sample/data'):
-                task = request('reply-a1', kind='reply')
-                if split:
-                    task['policy_revision'] = 'b' * 40
-                prompt = control.task_prompt({'kind': 'reply', 'request': task, 'data': {}})
-                self.assertNotIn('codeload.github.com', prompt)
-                self.assertNotIn('curl ', prompt)
 
-    @patch.object(control, 'ENGINE_REPO', 'sample/engine')
-    @patch.object(control, 'REPO', 'sample/data')
-    def test_prompt_verifies_streamed_tarball_for_each_pin_layout(self):
-        github = {'service': 'api-github-pat', 'user_service_id': 'sample-connection'}
+class StagingTests(unittest.TestCase):
+    def prompt(self, split, kind='reply'):
+        task = request('sample-task', kind=kind)
+        if split:
+            task['policy_revision'] = 'b' * 40
+        with patch.object(control, 'ENGINE_REPO', 'sample/engine'), patch.object(control, 'REPO', 'sample/data'), \
+                patch.object(control, 'settings', side_effect=location.example_config().__getitem__):
+            return control.task_prompt({'kind': kind, 'request': task, 'data': {}},
+                                       {'service': 'api-github-pat', 'user_service_id': 'sample-connection'})
+
+    def test_prompt_verifies_blobs_for_each_pin_layout(self):
         for split in (False, True):
-            with self.subTest(split=split):
-                task = request('reply-a1', kind='reply')
-                if split:
-                    task['policy_revision'] = 'b' * 40
-                prompt = control.task_prompt({'kind': 'reply', 'request': task, 'data': {}}, github)
-                commands = [line for line in prompt.splitlines()
-                            if line.startswith('nyxid proxy request api-github-pat ')]
-                self.assertEqual(len(commands), 3)
-                for command in commands:
-                    self.assertIn('--via-service "$user_service_id"', command)
-                self.assertIn('/commits/$sha', commands[0])
-                self.assertIn('commit.tree.sha', prompt)
-                self.assertIn('/git/trees/$tree?recursive=1', commands[1])
-                self.assertIn('/tarball/$sha', commands[2])
-                self.assertIn('--stream > src.tgz', commands[2])
-                text = ' '.join(prompt.split())
-                remaining = text.lower()
-                for prohibition in ('never read a raw token', 'use no token',
-                                    'do not upload with native github credentials or search for tokens'):
-                    remaining = remaining.replace(prohibition, '')
-                self.assertNotRegex(remaining, r'\btokens?\b|github_token|gh_token')
-                for rule in ('truncated=false', 'per-directory Git tree reads', '--strip-components=1',
-                             'Verify locally', 'Git blob SHA-1', r'blob %d\0', '100755 executable',
-                             '120000 symlink', 'Reject extra files', 'only for individual missing or mismatched blobs',
-                             'never for the whole tree', 'all NyxID proxy requests strictly sequentially',
-                             'No thread pools, background jobs or xargs -P', 'connect timeout',
-                             'HTTP 5xx', 'exponential backoff', '6 attempts total',
-                             '20, 40, 80, 160 and 300 seconds', 'at most 50 blobs',
-                             'Never rebuild the source tree file by file', 'outcome=hold with packet=null, artifacts=[]',
-                             'Never use direct requests for the private policy/data repository',
-                             'In the report, state which route served each repository',
-                             'report beginning "Source staging unavailable:" followed by the last error'):
-                    self.assertIn(rule, text)
-                self.assertNotIn('Read the commits, Git trees and contents APIs', text)
-                self.assertIn(control.POLICY_IDENTITY_MISMATCH, text)
-                if split:
-                    direct = ('curl -fsSL --connect-timeout 10 --max-time 120 '
-                              'https://codeload.github.com/sample/engine/tar.gz/$sha -o src.tgz')
-                    # The only direct request in the prompt is the anonymous engine download.
-                    self.assertEqual([line for line in prompt.splitlines() if line.startswith('curl ')],
-                                     [direct])
-                    self.assertLess(prompt.index(commands[1]), prompt.index(direct))
-                    self.assertLess(prompt.index(direct), prompt.index(commands[2]))
-                    for rule in ('one anonymous download', 'no token, no Authorization header or credential lookup',
-                                 'If download or verification fails, discard the archive and extracted files',
-                                 'If the policy tarball remains unavailable', 'only files under policy/',
-                                 'sequential NyxID contents reads at ref=$sha', 'separate cap of 80 files',
-                                 'route "direct"', 'route "nyxid-tarball"', 'route "nyxid-files"'):
+            for kind in control.KINDS:
+                with self.subTest(split=split, kind=kind):
+                    prompt = self.prompt(split, kind)
+                    text = ' '.join(prompt.split())
+                    for retired in ('curl ', 'codeload', 'tarball', 'src.tgz', 'nyxid-files',
+                                    '/contents/', '80 files', 'fetch managed/runtime.py'):
+                        self.assertNotIn(retired, text)
+                    commands = [line for line in prompt.splitlines()
+                                if line.startswith('nyxid proxy request api-github-pat ')]
+                    self.assertEqual(commands, [
+                        f'nyxid proxy request api-github-pat "repos/$repo/{endpoint}" '
+                        '--via-service "$user_service_id" --output json'
+                        for endpoint in ('commits/$sha', 'git/trees/$tree?recursive=1', 'git/blobs/$blob_sha')])
+                    remaining = text.lower().replace('never read a raw token', '').replace(
+                        'do not upload with native github credentials or search for tokens', '')
+                    self.assertNotRegex(remaining, r'\btokens?\b|github_token|gh_token')
+                    for rule in ('returned sha to equal $sha', 'commit.tree.sha', 'truncated=false',
+                                 'base64', 'Git blob SHA-1', r'blob %d\0', '100644 regular', '100755 executable',
+                                 '120000 symlink', 'Reject extra files', 'all NyxID proxy requests strictly sequentially',
+                                 '60-second wall-clock timeout', 'connect timeout', 'HTTP 429', 'rate-limit 403',
+                                 'HTTP 5xx', '5 attempts per request', '5, 15, 45 and 90 seconds',
+                                 'Honor Retry-After', 'exceeds 300 seconds', 'SHA only once per task',
+                                 'Ignore newlines in the base64 content', 'new empty staging directory per pin',
+                                 'outcome=hold with packet=null, artifacts=[]', 'route "nyxid-blobs"',
+                                 'state which route served each repository', 'missing required path',
+                                 'truncated tree', 'SHA or mode mismatch', 'report beginning "Source staging incomplete:"',
+                                 'Only for exhausted transient transport or rate-limit failures',
+                                 'report beginning "Source staging unavailable:" followed by the last error',
+                                 'managed.control.workflow(kind)', 'report beginning "Policy identity mismatch:"'):
                         self.assertIn(rule, text)
-                    self.assertIn('overlay only policy/ files at their original paths', text)
-                    self.assertIn('OUTREACH_DATA_ROOT', text)
-                else:
-                    self.assertNotIn('nyxid-files', text)
-                    self.assertNotIn('80 files', text)
+                    if split:
+                        self.assertIn('GITHUB_ACTIONS=true OUTREACH_DATA_ROOT="$data"', text)
+                        self.assertIn('take precedence over the engine copies', text)
+
+    def select(self, prompt, pin, tree):
+        # Exercise the exact selector printed in the synthetic task, including missing keys.
+        paths = json.loads(prompt.split('Required paths by pin', 1)[1].splitlines()[1])
+        start = prompt.index('required = set(')
+        end = prompt.index('For each selected entry', start)
+        scope = dict(paths=paths, pin=pin, blobs={p: p for p in tree})
+        exec(prompt[start:end], scope)
+        return set(scope['selected'])
+
+    def test_missing_required_blob_stops_selection(self):
+        for split in (True, False):
+            prompt = self.prompt(split)
+            trees = {'source_revision': set(control.AGENT_ENGINE_PATHS)}
+            if split:
+                trees['policy_revision'] = {'policy/' + p for p in control.AGENT_POLICY_PATHS}
+            else:
+                trees['source_revision'].update(control.AGENT_POLICY_PATHS, ['managed/config.example.json'])
+            for pin, tree in trees.items():
+                for missing in tree:
+                    with self.subTest(pin=pin, missing=missing), self.assertRaises(KeyError) as error:
+                        self.select(prompt, pin, tree - {missing})
+                    self.assertEqual(error.exception.args, (missing,))
+
+    def test_workflow_references_are_staged(self):
+        root = location.ENGINE_ROOT
+        policy = set(control.AGENT_POLICY_PATHS)
+        references = set()
+        for path in policy | {'AGENTS.md', 'managed/WORKSPACE.md'}:
+            # Resolve repository, managed/ and document-relative references. External
+            # sources, private tables and output names are absent from the engine.
+            for name in re.findall(r'[\w./-]+\.\w+\b', (root / path).read_text()):
+                if name.startswith('/'):
+                    continue
+                for base in (root, root / 'managed', (root / path).parent):
+                    candidate = Path(os.path.normpath(base / name))
+                    if candidate.is_relative_to(root) and candidate.is_file():
+                        references.add(str(candidate.relative_to(root)))
+                        break
+        self.assertTrue({'docs/REGISTRY.md', 'managed/tests/fixtures/letter.json',
+                         'scripts/short_notes/metadata.example.json'} <= references)
+        for split in (False, True):
+            prompt = self.prompt(split)
+            tree = set(control.AGENT_ENGINE_PATHS) | (references - policy)
+            if not split:
+                tree.update(policy, ['managed/config.example.json'])
+            staged = self.select(prompt, 'source_revision', tree)
+            if split:
+                private = self.select(prompt, 'policy_revision', {'policy/' + p for p in policy})
+                staged.update(p.removeprefix('policy/') for p in private)
+            self.assertFalse(references - staged, references - staged)
+
+    def test_subset_alone_matches_full_workflow_for_every_kind(self):
+        full = location.ENGINE_ROOT
+        policy = {'managed/' + p for kind in control.KINDS for p in control.workflow_inputs(kind)
+                  if p != 'runtime.py'}
+        self.assertEqual(set(control.AGENT_POLICY_PATHS), policy)
+        probe = """
+import json, sys
+from pathlib import Path
+from managed import control
+digests = {k: control.workflow(k) for k in control.KINDS}
+imports = [str(Path(m.__file__).relative_to(Path.cwd())) for m in sys.modules.values()
+           if getattr(m, '__file__', None) and Path(m.__file__).is_relative_to(Path.cwd())]
+print(json.dumps([digests, sorted(imports)]))
+"""
+        for split, older in ((False, False), (True, False), (True, True)):
+            with self.subTest(split=split, older=older), tempfile.TemporaryDirectory() as tmp:
+                engine, data = Path(tmp) / 'engine', Path(tmp) / 'data'
+                env = {'PATH': os.environ['PATH']}
+                prompt = self.prompt(split)
+                if split:
+                    env.update(GITHUB_ACTIONS='true', OUTREACH_DATA_ROOT=str(data))
+                    files = {'policy/' + p: (full / p).read_bytes() + b'\n' for p in policy}
+                    files.update({f'policy/extra/{i}': b'synthetic' for i in range(81)})
+                    selected = self.select(prompt, 'policy_revision', [*files, 'config.json', 'tables/other'])
+                    self.assertEqual(selected, set(files))
+                    for path in selected:
+                        (data / path).parent.mkdir(parents=True, exist_ok=True)
+                        (data / path).write_bytes(files[path])
+
+                def run(root):
+                    return json.loads(subprocess.check_output(
+                        [sys.executable, '-B', '-E', '-S', '-c', probe], cwd=root, env=env))
+
+                digests, imports = run(full)
+                modules = {str(p.relative_to(full)) for p in (full / 'managed').glob('*.py')}
+                modules.update(str(p.relative_to(full)) for p in (full / 'scripts/short_notes').glob('*.py')
+                               if not p.name.startswith('test_'))
+                expected = modules | set(control.AGENT_ENGINE_PATHS)
+                if not split:
+                    expected.update(policy, ['managed/config.example.json'])
+                files = {p: (full / p).read_bytes() for p in expected}
+                if older:
+                    # Simulate a pin whose imports depend on a module no longer in HEAD.
+                    files = {p.replace('cma_journal', 'legacy_journal'):
+                             b.replace(b'cma_journal', b'legacy_journal') if p.endswith('.py') else b
+                             for p, b in files.items()}
+                    self.assertNotIn('managed/cma_journal.py', files)
+                    self.assertIn('managed/legacy_journal.py', files)
+                tree = [*files, 'rust/Cargo.toml', 'managed/tests/example.py',
+                        'scenarios/runner.py', 'scripts/short_notes/test_workflow.py',
+                        'scripts/short_notes/nested/extra.py']
+                selected = self.select(prompt, 'source_revision', tree)
+                self.assertEqual(selected, set(files))
+                if not older:
+                    self.assertLessEqual(set(imports), selected)
+                for path in selected:
+                    (engine / path).parent.mkdir(parents=True, exist_ok=True)
+                    (engine / path).write_bytes(files[path])
+                if older:
+                    self.assertIn('managed/legacy_journal.py', run(engine)[1])
+                command = next(line for line in prompt.splitlines() if ' python3 -B -E -S -c ' in line)
+                for kind, digest in digests.items():
+                    actual = subprocess.check_output(
+                        ['/bin/sh', '-c', command], cwd=engine, text=True,
+                        env={'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                             'data': str(data), 'kind': kind})
+                    self.assertEqual(actual.strip(), digest, kind)
+                if split:
+                    self.assertNotEqual(digests, {k: control.workflow(k) for k in control.KINDS})
+                    self.check_runtime(engine, Path(tmp), env)
+
+    def check_runtime(self, engine, task, env):
+        # Exercise the actual CLI offline on non-Linux hosts, replacing only Tectonic installation.
+        output = task / 'deliverables'
+        output.mkdir()
+        (output / 'note.tex').write_text('Synthetic source')
+        compiler = task / 'tectonic'
+        compiler.write_text('#!/bin/sh\nprintf "%%PDF-synthetic" > note.pdf\n')
+        compiler.chmod(0o700)
+        command = """
+import sys
+from managed import runtime
+compiler = sys.argv.pop(1)
+runtime.install = lambda root: compiler
+runtime.main()
+"""
+        result = subprocess.check_output(
+            [sys.executable, '-B', '-E', '-S', '-c', command, str(compiler),
+             '--runtime', str(task / '.runtime/tex'), '--source', str(output / 'note.tex'),
+             '--output', str(output)], cwd=engine, env=env)
+        self.assertEqual(json.loads(result)['name'], 'note.pdf')
+
 
 
 class DataBranchTests(unittest.TestCase):

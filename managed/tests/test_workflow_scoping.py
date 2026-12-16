@@ -73,7 +73,10 @@ class WorkflowScopingTests(unittest.TestCase):
         for kind in control.KINDS:
             self.assertEqual(before[kind] != control.workflow(kind), kind in {'reply', 'firstcontact'}, kind)
             prompt = control.task_prompt({'kind': kind, 'request': {'inputs': {}}})
-            self.assertEqual('managed/replies/voice.md' in prompt, kind in {'reply', 'firstcontact'}, kind)
+            # The staging manifest lists the union of files for all kinds.
+            # Only outgoing mail instructs the agent to apply the voice guide.
+            self.assertEqual('read managed/replies/voice.md' in prompt, kind in {'reply', 'firstcontact'}, kind)
+            self.assertEqual('final voice_pass' in prompt, kind in {'reply', 'firstcontact'}, kind)
 
     def test_voice_examples_do_not_include_corpus_recipient_names_or_addresses(self):
         # SHA-256 of the lowercase recipient surnames, including compound surname parts.

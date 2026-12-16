@@ -447,13 +447,28 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(resolved['prior_context'][0]['thread_id'], 'graph-conversation')
 
     def test_target_and_prior_attachments_are_preserved_and_read_back(self):
+        from managed import control
+        from test_inputs_bundle import fixture
         self.split_conversations()
         self.remote = AttachmentReleases(); self.ledger.releases = self.remote
         payloads = [b'target attachment', b'prior attachment']
         for messages, raw in zip(self.threads.values(), payloads):
             messages[0]['attachments'] = [{'name': 'note.txt', 'contentBytes': base64.b64encode(raw).decode()}]
-        row = self.tick(self.build())
+        source = self.root / 'source'
+        value = self.build()
+        value['source_revision'] = fixture(source, {
+            p: b'synthetic' for p in control.agent_paths(False)['source_revision']})
+        (source / '.git').rename(self.root / '.git')
+        def request(path, method='GET', body=None, key=None):
+            if method == 'POST' and path.endswith('/files'):
+                return {'path': body['path'], 'sha256': body['expected_sha256'],
+                        'size_bytes': len(base64.b64decode(body['content_base64']))}
+            return {'status': 'active', 'worktree': {'path': '/home/fixture/work'}}
+        self.cma.request = request
+        with patch.object(control, 'request_binding', return_value={'workflow_hash': value['workflow_hash']}):
+            row = self.tick(value)
         self.assertEqual(row['state'], 'running')
+        self.assertEqual(row['data']['inputs_bundle']['status'], 'written')
         resolved = row['data']['thread_inputs']
         attachments = [resolved['thread'][0]['attachments'][0],
                        resolved['prior_context'][0]['thread'][0]['attachments'][0]]
@@ -462,7 +477,10 @@ class StagingTests(unittest.TestCase):
             ref = attachment['selected_input']
             self.assertEqual(self.remote.files[ref['release_tag'], ref['name']], raw)
             self.assertEqual(ref['bytes'], len(raw))
-        self.assertEqual([op for op, _ in self.remote.calls], ['lookup', 'create', 'upload', 'list'] * 2)
+        self.assertEqual([op for op, _ in self.remote.calls[:-2]], ['lookup', 'create', 'upload', 'list'] * 2)
+        # The first-turn bundle reads both resolved attachment references back.
+        self.assertCountEqual(self.remote.calls[-2:], [
+            ('download', attachment['selected_input']['release_tag']) for attachment in attachments])
 
     def test_unresolved_ids_are_recorded_when_an_incoming_id_resolves(self):
         self.locations = {'<in@example.invalid>': 'graph-conversation'}

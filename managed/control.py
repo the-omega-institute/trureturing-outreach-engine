@@ -5,7 +5,7 @@ is the live writer; local commands inspect, stage or sign, never race that write
 Every external-call intent is checkpointed before the call. Mail requires an
 activated, reconciled adapter; public publication/Mathesis submission is separate.
 """
-from . import recording, cma_journal
+from . import recording, cma_journal, inputs_bundle
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -352,7 +352,7 @@ class Releases:
                 ['git', 'fetch', '--depth=1', '--no-tags', '--no-write-fetch-head', 'origin', revision],
                 cwd=ENGINE_ROOT if engine else ROOT,
                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
-                capture_output=True, timeout=5)
+                capture_output=True, timeout=artifact_io_timeout(5))
             return result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -1178,7 +1178,8 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
                 candidates.append((0 if key=='previous_result' else 1,-inline_characters,root+(key,)))
     selected={}
     tag='outreach-task-'+row['id']
-    instruction=('\nOFFLOADED INPUTS: Download the JSON asset from the private task Release using '
+    instruction=('\nOFFLOADED INPUTS: Try the bundled JSON asset first. If missing or invalid, '
+                 'download it from the private task Release using '
                  'the already selected api-github-pat connection (Releases API, including the selected '
                  'user_service_id). Verify its exact byte size and SHA-256 against each stub before '
                  'reading it. Its fields map dotted paths to original values; replace each offloaded '
@@ -1223,6 +1224,21 @@ AGENT_POLICY_PATHS = tuple(f'managed/{path}' for path in (
 ))
 
 
+# Prefix, direct-child suffix (empty for recursive), excluded name prefixes.
+# The prompt and the native bundle planner consume the same selection rules.
+AGENT_PATH_RULES = {
+    'source_revision': [('managed/', '.py', []), ('scripts/short_notes/', '.py', ['test_'])],
+    'policy_revision': [('policy/', '', [])],
+}
+
+
+def agent_paths(split):
+    if split:
+        return {'source_revision': AGENT_ENGINE_PATHS,
+                'policy_revision': ['policy/' + path for path in AGENT_POLICY_PATHS]}
+    return {'source_revision': AGENT_ENGINE_PATHS + AGENT_POLICY_PATHS + ('managed/config.example.json',)}
+
+
 def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
     context=row if context is None else context
     from .author_contacts import INSTRUCTIONS as author_instructions
@@ -1241,14 +1257,12 @@ under policy/ there. Its copies of AGENTS.md and managed/WORKSPACE.md take
 precedence over the engine copies when present.
 Keep executable code and runtime.py exclusively in the engine directory.
 Required paths by pin (also include every blob under policy/ for policy_revision):"""
-        paths = {'source_revision': AGENT_ENGINE_PATHS,
-                 'policy_revision': ['policy/' + path for path in AGENT_POLICY_PATHS]}
         digest_env = 'GITHUB_ACTIONS=true OUTREACH_DATA_ROOT="$data"'
     else:
         staging = f"""Stage https://github.com/{REPO} at the exact source_revision in TASK.
 Use source_revision for pinned reads of private tables. Required paths by pin:"""
-        paths = {'source_revision': AGENT_ENGINE_PATHS + AGENT_POLICY_PATHS + ('managed/config.example.json',)}
         digest_env = 'env -u OUTREACH_DATA_ROOT'
+    paths = agent_paths(policy_revision)
     identity = settings('identity')
     private_inputs = canonical({'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
                                 'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'})
@@ -1270,13 +1284,136 @@ directory per pin inside the task workspace. Keep scratch files outside both
 staging directories. Set engine to the absolute source_revision directory.
 Set repo=owner/repo, sha=the pinned commit SHA and
 user_service_id from the selected NyxID connection. Never read a raw token.
-Use only NyxID route "nyxid-blobs" for both engine and policy staging.
+At the Agent worktree root, treat optional .outreach-inputs/''' + row['request'].get('id',row.get('id','<task-id>')) + '''.tar as private and untrusted.
+Keep it through interrupted turns. Never include it in checkpoints or deliverables.
+Delete .outreach-inputs/ only when returning the final result, for any outcome.
+Before reuse, recheck selection, hashes, modes and workflow digest against TASK.
+Coordinator bundle anchor (trust only this prompt, zero disables):
+''' + inputs_bundle.EMPTY_ANCHOR + '''
+Read only a regular archive (8 MiB max, no link following). Run verified_bundle
+before network reads, with paths as above and TASK as below. If absent,
+unreadable or returning None, discard the archive and use route "nyxid-blobs".
+rules = ''' + canonical(AGENT_PATH_RULES) + '''
+def select_paths(pin, blobs):
+    required = set(paths[pin])
+    for prefix, suffix, excluded in rules[pin]:
+        for p in blobs:
+            if p.startswith(prefix):
+                name = p[len(prefix):]
+                if not suffix or ("/" not in name and name.endswith(suffix) and not name.startswith(tuple(excluded))):
+                    required.add(p)
+    try:
+        return {p: blobs[p] for p in sorted(required)}
+    except KeyError as e:
+        raise ValueError("Source staging incomplete: missing required path " + e.args[0]) from e
+
+def verified_bundle(raw, anchor):
+    import hashlib, io, json, tarfile
+    if not (0 < len(raw) == anchor["bytes"] <= 8*1024*1024 and
+            hashlib.sha256(raw).hexdigest() == anchor["sha256"]):
+        return None
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+        members = tar.getmembers()
+        names = {m.name for m in members}
+        if (len(names) != len(members) or "manifest.json" not in names or
+                any("\\\\" in p or any(c in ("", ".", "..", ".git") for c in p.split("/")) for p in names)):
+            return None
+        header = tar.getmember("manifest.json")
+        if not header.isfile() or header.mode != 0o644:
+            return None
+        data = tar.extractfile(header).read()
+        if hashlib.sha256(data).hexdigest() != anchor["manifest_sha256"]:
+            return None
+        manifest = json.loads(data)
+        def check(ok):
+            if not ok:
+                raise ValueError("Source staging incomplete: invalid pinned Git proof")
+        objects = set()
+        def git_object(kind, oid):
+            path = "objects/"+pin+"/"+("commit" if kind == "commit" else oid)
+            check(path in names)
+            member = tar.getmember(path)
+            check(member.isfile() and member.mode == 0o644)
+            payload = tar.extractfile(member).read()
+            header = kind.encode() + b" %d\\0" % len(payload)
+            check(hashlib.sha1(header + payload).hexdigest() == oid)
+            objects.add(path)
+            return payload
+        def walk(oid, prefix):
+            tree = git_object("tree", oid)
+            i, seen = 0, set()
+            while i < len(tree):
+                end = tree.index(b"\\0", i)
+                mode, name = tree[i:end].decode("utf-8", "surrogateescape").split(" ", 1)
+                check(name not in ("", ".", "..", ".git") and "/" not in name and name not in seen)
+                seen.add(name)
+                sha = tree[end+1:end+21].hex()
+                check(len(sha) == 40)
+                i = end + 21
+                p = prefix + name
+                if mode == "40000":
+                    directory = p + "/"
+                    if (any(q.startswith(directory) for q in paths[pin]) or
+                            any(d.startswith(directory) or (not suffix and directory.startswith(d))
+                                for d, suffix, _ in rules[pin])):
+                        walk(sha, directory)
+                else:
+                    listing[p] = (mode, sha)
+        check(set(manifest["repositories"]) == set(paths))
+        for pin, repo in manifest["repositories"].items():
+            check(repo["commit"] == TASK[pin])
+            commit = git_object("commit", TASK[pin])
+            check(commit.split(b"\\n", 1)[0] == b"tree " + repo["tree"].encode())
+            listing = {}
+            walk(repo["tree"], "")
+            selected = select_paths(pin, listing)
+            check(selected.keys() == repo["blobs"].keys())
+            for p, (mode, sha) in selected.items():
+                entry = repo["blobs"][p]
+                check(mode in ("100644", "100755", "120000") and "\\\\" not in p)
+                check((entry["mode"], entry["sha"]) == (mode, sha))
+        blobs = {pin+"/"+p: e for pin,r in manifest["repositories"].items() for p,e in r["blobs"].items()}
+        assets = {"assets/"+a["tag"]+"/"+a["name"]: a for a in manifest["assets"]}
+        if names - {"manifest.json"} - objects - blobs.keys() - assets.keys():
+            return None
+        verified = {}
+        for m in members:
+            if m.name == "manifest.json" or m.name in objects:
+                continue
+            if m.isfile() and m.mode in (0o644, 0o755):
+                data, mode = tar.extractfile(m).read(), "100%03o" % m.mode
+            elif m.issym() and m.size == 0:
+                data, mode = m.linkname.encode("utf-8", "surrogateescape"), "120000"
+            else:
+                continue
+            if m.name in blobs:
+                if source_bytes(data, mode, blobs[m.name], lambda sha: None) is None:
+                    continue
+            else:
+                a = assets[m.name]
+                if (mode != "100644" or m.name != a["path"] or len(data) != a["bytes"] or
+                        hashlib.sha256(data).hexdigest() != a["sha256"]):
+                    continue
+            verified[m.name] = data
+        return manifest, verified
+Treat archive or manifest parse errors as no bundle. Git proof failures
+(including missing paths or objects) are "Source staging incomplete:" holds.
+Never use extractall or follow links. Reject hardlinks and special entries.
+Use only returned verified bytes. Stage only selected source, never objects,
+manifest or assets. Repair missing or invalid members individually.
+With a verified manifest, cross-check each NyxID commit and recursive tree
+once, with a shared 120-second deadline per task across all pins. Limit each
+timeout to min(60s, time left). Skip checks during required rate-limit waits.
+Compare commits before requesting trees. Transient failure or deadline expiry
+permits bundle-manifest. Permanent errors, malformed replies and disagreement
+require "Source staging incomplete:".
 For each commit, tree or blob request, enforce a 60-second wall-clock timeout
 per attempt (e.g. subprocess.run with timeout=60). Kill and reap a hung request
 before retrying. Discard partial responses. Retry transient transport errors
 (including connect timeout), HTTP 408, HTTP 429, HTTP 5xx and rate-limit 403
 (Retry-After, X-RateLimit-Remaining: 0 or explicit rate-limit message) only.
-Make at most 5 attempts per request. Wait 5, 15, 45 and 90 seconds respectively
+Only without a verified manifest for metadata, or for required missing blob
+or Release reads, make at most 5 attempts per request. Wait 5, 15, 45 and 90 seconds respectively
 before retries. Honor Retry-After (seconds or HTTP date) or a depleted quota's
 X-RateLimit-Reset by waiting at least that long. If the required wait exceeds
 300 seconds, stop as unavailable instead of retrying early.
@@ -1286,31 +1423,58 @@ nyxid proxy request api-github-pat "repos/$repo/git/trees/$tree?recursive=1" --v
 Require the returned sha to equal $tree and truncated=false. Reject duplicate
 or unsafe paths and unsupported entries in scope (including policy submodules).
 Index the complete tree's blob entries by exact path as blobs.
-Use the required paths above as paths
-and the pin name as pin. Select before downloading, failing on any missing key:
-required = set(paths[pin])
-if pin == "policy_revision":
-    required.update(p for p in blobs if p.startswith("policy/"))
-else:
-    for p in blobs:
-        directory, _, name = p.rpartition("/")
-        if name.endswith(".py") and (directory == "managed" or
-                (directory == "scripts/short_notes" and not name.startswith("test_"))):
-            required.add(p)
-selected = [blobs[p] for p in sorted(required)]
-For each selected entry, set blob_sha to its tree sha. Fetch each distinct blob
+Before downloading, project select_paths(pin, blobs) to sha, mode and size per
+path as remote. Use the commit JSON and local = manifest["repositories"][pin]
+or None without a verified manifest. Pass None only for unavailable reads.
+def staging_route(local, sha, commit, remote, repaired=False):
+    if ((local and local["commit"] != sha) or
+        (commit and (commit["sha"] != sha or
+                     (local and local["tree"] != commit["commit"]["tree"]["sha"]))) or
+        (local and remote is not None and local["blobs"] != remote)):
+        raise ValueError("Source staging incomplete: manifest or pin disagreement")
+    if commit is None or remote is None:
+        if local is None:
+            raise TimeoutError("Source staging unavailable: missing repository metadata")
+        return "bundle-manifest"
+    return "nyxid-blobs" if local is None or repaired else "bundle"
+Use the verified manifest entries when metadata remains unavailable. Otherwise
+use the matching selected GitHub entries. Set blob_sha to each entry's sha.
+Read regular file bytes or symlink target bytes in memory. Derive Git mode
+from member type and permissions. For regular files map 0o644 -> "100644" and
+0o755 -> "100755". Map symlink -> "120000". Anything else -> reject.
+Use this check before caching or writing any candidate. fetch_verified_blob
+means the verified NyxID fallback below:
+def source_bytes(candidate, mode, entry, fetch_verified_blob):
+    import hashlib
+    if (candidate is not None and mode == entry["mode"] and len(candidate) == entry["size"] and
+            hashlib.sha1(b"blob %d\\0" % len(candidate) + candidate).hexdigest() == entry["sha"]):
+        return candidate
+    return fetch_verified_blob(entry["sha"])
+Discard each missing or mismatching copy and fall back per file. Fetch each distinct blob
 SHA only once per task. Reuse verified bytes across pins and paths, applying
 each entry's own mode. On a cache miss run:
 nyxid proxy request api-github-pat "repos/$repo/git/blobs/$blob_sha" --via-service "$user_service_id" --output json
 Require matching sha and base64 encoding. Ignore newlines in the base64 content
 when decoding the JSON field. Verify the decoded bytes against the pinned
-Git blob SHA-1 (sha1(b"blob %d\\0" % len(data) + data)).
+Git blob SHA-1 (sha1(b"blob %d\\0" % len(data) + data)) and exact size.
+If a necessary blob is also unavailable, hold with "Source staging unavailable:"
+and the last error. A failed final verification is always incomplete.
 Write verified bytes at the exact relative path in this pin's staging directory.
 Apply and verify the tree mode (100644 regular, 100755 executable, 120000 symlink
 with link target bytes hashed without following it). Never write through links
-or allow links outside the verified selection. Recheck every staged hash and
+or allow links outside the verified selection. Recheck every staged hash, size and
 mode and require exactly the selected paths inside each staging directory.
 Reject extra files.
+For all Release inputs try assets/<release_tag>/<name> first (name = asset
+on offload stubs). Require regular files matching task size and SHA-256 before
+use, including nested references after expanding verified offloads. This
+satisfies download instructions. Repair via the private Releases API on the
+selected NyxID connection with identical retries, checks and failure rules.
+Report "bundle" per repository verified against GitHub and served entirely by
+the archive, or "nyxid-blobs" for GitHub staging including mixed fallback.
+If metadata stayed unavailable and all files verified against the manifest,
+proceed and report "bundle-manifest" and "NyxID was unavailable" for that
+repository. Mention any individual repairs. All routes require the digest below.
 On staging failure, stop and return outcome=hold with packet=null, artifacts=[].
 Only for exhausted transient transport or rate-limit failures, use a report
 beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''" followed by the last error without secrets.
@@ -2299,6 +2463,8 @@ def sandbox_failure(ledger,cma,row,pool=None):
     data['sandbox_failure_intent']={'sandbox_id':sid,'agent_id':data.get('agent_id'),'key':key}
     row=ledger.tasks.update(row['id'],row['revision'],row['state'],data)
     cma_journal.checkpoint(ledger,'sandbox-failure',key,row)
+    if data.get('agent_id') and sandbox.get('status')!='failed':
+        inputs_bundle.delete_bundle(cma,data,task=row['id'],tick=getattr(ledger,'tick',None))
     cleanup=cma.retire(data['agent_id'],key,
         sid if sandbox.get('status')=='failed' and not (known_failed or {}).get('lifecycle_stall') else None) if data.get('agent_id') else {}
     history=[*data.get('sandbox_failure_history',[]),{'sandbox_id':sid,'agent_id':data.get('agent_id'),
@@ -2337,6 +2503,7 @@ def admission_rejected(ledger,cma,row,exc):
     key='outreach-admission-retire-'+row['request_hash']+'-'+str(data.get('admission_rejections',0))
     cma_journal.checkpoint(ledger,'admission-rejected',key,row)
     if data['admission_rejection_ticks']<3:return row
+    inputs_bundle.delete_bundle(cma,data,task=row['id'],tick=getattr(ledger,'tick',None))
     data['cleanup']=cma.retire(data['agent_id'],key,
         data.get('owned_sandbox_id'),previous=data.get('cleanup'),now=ledger.tasks.clock())
     if not data['cleanup'].get('deleted'):
@@ -3471,6 +3638,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         print('history-retire checkpoint failed '+type(exc).__name__,file=sys.stderr)
                         if tick:tick.pending.setdefault('advance',[]).append(original['id'])
                         continue
+                inputs_bundle.delete_bundle(cma,entry,task=row['id'],tick=tick)
                 retire_started=advance_clock();retire_timed_out=False
                 try:
                     entry['cleanup']=cma.retire(entry['agent_id'],key,None,
@@ -3887,7 +4055,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         with measure(ledger,'provision-prompt'):
                             prompt=prepare_task_prompt(row,ledger.releases,folder,config,oracle_capacity)
                         if row['data'].get('prompt_offload'):data['prompt_offload']=row['data']['prompt_offload']
-                        data.update(prompt=prompt,command_key='outreach-command-'+row['request_hash'])
+                        data.update(prompt=prompt,command_key='outreach-command-'+row['request_hash'],
+                                    inputs_bundle={'status':'new'})
                         if data.get('admission_rejections'):data['command_key']+='-admission'+str(data['admission_rejections'])
                         if data.get('credit_recovered'):data['command_key']+='-credit-recovery'
                         if data.get('execution_restart'):data['command_key']+='-execution-'+data['execution_restart']
@@ -3905,6 +4074,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     credit.probe(row)
                     if data.get('admission_rejection_ticks',0)>=3:
                         admission_rejected(ledger,cma,row,None);continue
+                    if data.get('inputs_bundle',{}).get('status') in {'new','pending'}:
+                        split = bool(row['request'].get('policy_revision'))
+                        roots = {'source_revision': ENGINE_ROOT if split else ROOT, 'policy_revision': ROOT}
+                        row = inputs_bundle.deliver(ledger,cma,row,folder,roots,agent_paths(split))
+                        data = dict(row['data'])
+                        if data['inputs_bundle']['status']=='pending' or (tick and tick.clock()>=tick.limit()):continue
                     command=admission_command(data)
                     with measure(ledger,'admit-checkpoint'):
                         cma_journal.checkpoint(ledger,'admit',command['command_key'],row)
@@ -4107,6 +4282,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     if acknowledgement:retire_key+='-ack-'+acknowledgement
                     if cleanup:retire_key+=sandbox_lifecycle.native('retire-suffix',cleanup=cleanup)
                     cma_journal.checkpoint(ledger,'retire',retire_key,row)
+                    inputs_bundle.delete_bundle(cma,data,task=row['id'],tick=tick)
                     retire_started=advance_clock();retire_timed_out=False
                     try:
                         previous=cleanup

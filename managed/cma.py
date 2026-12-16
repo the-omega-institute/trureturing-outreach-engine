@@ -160,18 +160,21 @@ class CMA:
         if not isinstance(sandbox,str) or not sandbox.startswith('sbx_'):
             raise ValueError('Missing original Agent Sandbox identity')
         return sandbox
+    def worktree_root(self, agent_id):
+        agent=self.request('/api/v1/agents/'+agent_id)
+        worktree=PurePosixPath(agent['worktree']['path'])
+        # The deployed file API exposes paths relative to /home, not the cwd.
+        if not worktree.is_absolute() or '..' in worktree.parts:
+            raise ValueError('Invalid Agent worktree')
+        return worktree.relative_to('/home')
+
     def artifact(self, agent_id, relative, size, sha256):
         """Read one selected file below this Agent's actual worktree, with receipts."""
         path=PurePosixPath(relative)
         if (not relative or path.is_absolute() or any(p in {'','.', '..'} for p in relative.split('/'))
                 or not 0<size<=30*1024*1024):
             raise ValueError('Invalid Agent artifact path or size')
-        agent=self.request('/api/v1/agents/'+agent_id)
-        worktree=PurePosixPath(agent['worktree']['path'])
-        # The deployed file API exposes paths relative to /home, not the cwd.
-        if not worktree.is_absolute() or '..' in worktree.parts:
-            raise ValueError('Invalid Agent worktree')
-        root=worktree.relative_to('/home')
+        root=CMA.worktree_root(self,agent_id)
         query=urlencode({'path':str(root/path),'max_bytes':size})
         try:
             record=self.request('/api/v1/agents/'+agent_id+'/files/content?'+query)

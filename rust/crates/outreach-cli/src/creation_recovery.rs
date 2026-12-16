@@ -1,6 +1,7 @@
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
 use outreach_core::object;
 use std::io::Read;
+mod inputs_bundle;
 mod submission_sync;
 
 // The command host supplies OS time to adapters; reducers receive explicit time.
@@ -18,6 +19,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == "outreach.inputs-bundle.v1" {
+        let response = inputs_bundle::request(&request);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.owner-drafts.v1" {
         let response = outreach_core::delivery::owner_drafts::request(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

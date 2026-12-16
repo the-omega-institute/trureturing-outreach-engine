@@ -352,7 +352,6 @@ fn build(r: &Value) -> Result<Value> {
     let body = object([
         ("directory", false.into()),
         ("path", state["path"].clone()),
-        ("expected_sha256", state["sha256"].clone()),
         ("content_base64", string(STANDARD.encode(bytes))),
     ]);
     Ok(object([
@@ -371,8 +370,9 @@ pub fn request(r: &Value) -> Value {
     let result = match s(&r["operation"]) {
         "plan" | "build" => build(r),
         "receipt" => {
-            return bundle::receipt(
+            return bundle::mutation(
                 previous,
+                s(&r["step"]),
                 r["http"].as_u64().unwrap_or_default(),
                 s(&r["code"]),
                 &r["view"],

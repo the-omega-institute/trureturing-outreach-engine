@@ -97,36 +97,43 @@ def check_intent(effect, agent, path):
             or not 0 < state['bytes'] <= 8 * 1024 * 1024 or state['files'] <= 0
             or effect['endpoint'] != '/api/v1/agents/' + agent + '/files'
             or body['directory'] is not False or not body['content_base64']
-            or body['expected_sha256'] != state['sha256']
+            or body.get('expected_sha256') is not None or len(state['sha256']) != 64
             or len(state['manifest_sha256']) != 64
             or body['path'] != path or state['path'] != path):
         raise ValueError('Invalid inputs bundle intent')
     return state
 
 
-def post(cma, effect, state, task):
+def mutate(cma, effect, state, task, step):
     artifact_io_timeout()
     try:
-        view = cma.request(effect['endpoint'], 'POST', effect['body'], state['key'])
+        if step == 'delete':
+            query = urlencode({'path': state['path']})
+            view = cma.request(effect['endpoint'] + '?' + query, 'DELETE', key=state['key'] + '-replace')
+        else:
+            view = cma.request(effect['endpoint'], 'POST', effect['body'], state['key'])
     except Exception as exc:
         status, code, view = getattr(exc, 'code', None), problem_body(exc), None
         print('inputs-bundle-write', task, type(exc).__name__, file=sys.stderr)
     else:
         status, code = 200, None
-    return dict(http=status, code=code, view=view)
+    return dict(http=status, code=code, view=view, step=step)
 
 
 def receipt(state, response):
     # The POST may have consumed the remaining budget. Resolve its receipt
     # locally even then, so a lost response keeps the original handle.
-    result = native('receipt', state, **response)
+    decision = native('receipt', state, **response)
+    result = decision['state']
+    step = decision.get('next')
     check_metadata(result)
     if (result['status'] not in ('written', 'skipped', 'pending')
             or any(result[k] != v for k, v in state.items() if k != 'status')
             or (result['status'] == 'skipped' and not result['reason'])
-            or (result['status'] == 'pending' and state['attempt'] != 1)):
+            or (result['status'] == 'pending' and state['attempt'] != 1)
+            or (step is not None and (response['step'], step) not in (('create', 'delete'), ('delete', 'retry')))):
         raise ValueError('Invalid inputs bundle receipt')
-    return result
+    return result, step, decision.get('problem')
 
 
 def deliver(ledger, cma, row, folder, roots, paths):
@@ -134,6 +141,8 @@ def deliver(ledger, cma, row, folder, roots, paths):
     clock = tick.clock if tick else time.monotonic
     deadline = min(clock() + 30, tick.limit()) if tick else clock() + 30
     task = row['id']
+    problems = []
+    fallback = None
 
     def update(current, state):
         data = {**current['data'], 'inputs_bundle': state}
@@ -155,22 +164,32 @@ def deliver(ledger, cma, row, folder, roots, paths):
             row = update(row, state)
             cma_journal.checkpoint(ledger, 'inputs-bundle', state['key'], row)
             start = clock()
-            with artifact_io_budget(clock, deadline):
-                response = post(cma, effect, state, task)
-            state = receipt(state, response)
+            intent, step = state, 'create'
+            while step:
+                with artifact_io_budget(clock, deadline):
+                    if step == 'delete':
+                        artifact_io_timeout()
+                        row = update(row, state)
+                        cma_journal.checkpoint(ledger, 'inputs-bundle', intent['key'] + '-replace', row)
+                    response = mutate(cma, effect, intent, task, step)
+                state, step, problem = receipt(intent, response)
+                if step:
+                    fallback = state
+                if problem and problem not in problems:
+                    problems.append(problem)
             if state['status'] == 'written':
                 print(f"inputs-bundle {task} bytes={state['bytes']} files={state['files']} {clock()-start:.3f}s",
                       file=sys.stderr, flush=True)
     except Exception as exc:
         # The optional native helper may be absent or speak an older protocol.
         reason = 'budget' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'input-unavailable'
-        state = {**row['data']['inputs_bundle'], 'status': 'skipped', 'reason': reason}
+        state = fallback or {**row['data']['inputs_bundle'], 'status': 'skipped', 'reason': reason}
         state.pop('asset_cache', None)
         print('inputs-bundle-error', task, type(exc).__name__, file=sys.stderr)
     if state['status'] == 'pending':
         print('inputs-bundle-pending', task, file=sys.stderr, flush=True)
     elif state['status'] == 'skipped':
-        print('inputs-bundle-skip', task, state['reason'], file=sys.stderr, flush=True)
+        print('inputs-bundle-skip', task, state['reason'], *problems, file=sys.stderr, flush=True)
     if state != row['data']['inputs_bundle']:
         row = update(row, state)
         ledger.save()

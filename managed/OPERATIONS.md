@@ -12,17 +12,51 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
-The CMA Sandbox has no egress to `codeload.github.com`. GitHub tarball endpoints
-redirect there even through NyxID, so both download paths timed out. Use
-`nyxid-blobs` for each repository. Verify the pinned commit and complete recursive
-tree. Select modules from the pinned tree, include the required instructions and
-workflow references, and stage the separate `policy/` subtree in split mode.
-Fetch each distinct blob SHA once per task. Verify every path, hash and mode.
+On 2026-12-16, GitHub redirects for codeload and Release assets timed out in
+CMA Sandboxes. Staging via 80-114 sequential NyxID JSON requests also hit
+timeouts and 502s. Before the first turn the coordinator posts one deterministic
+ustar archive (8 MiB maximum) to `.outreach-inputs/<task-id>.tar` at the Agent
+worktree root. Resolve the worktree through CMA and use its path relative to
+`/home` for file operations. Reserve space for pinned source and policy first.
+Include only verified, local Release assets that fit. End downloads 12 seconds
+before the 30-second bundle or earlier tick deadline to allow time for the
+build, checkpoint and POST. Record only each included asset's path, SHA-256
+and byte count in the ledger. Re-download only those assets on replay. Skip
+with `intent-changed` if any is missing or differs. Check the mutation path,
+size and SHA-256 against the saved intent. Retry uncertain writes once on the
+next tick with the same path, digest and key, including capacity, readiness and
+rate-limit errors. Definitive refusals or preparation failures skip the copy.
+Keep private inputs through interrupted turns and exclude them from checkpoints
+and deliverables. Delete them when returning the final result for any outcome.
+Before timing retirement, allow up to three seconds within the remaining tick
+budget for a bodyless DELETE with the saved path in the query. Skip failed
+Sandboxes and mark both success and HTTP 404 as deleted.
 
-Run requests sequentially with a 60-second timeout per attempt. For transient
+Verify the tar size and SHA-256 and the SHA-256 of its `manifest.json` against
+the coordinator prompt. Discard an unverified archive and use NyxID. Check
+the exact path set, Git blob SHA-1, mode and size, and Release tag, name, size
+and SHA-256 before use. Hash the raw Git commit under objects/<pin>/commit
+against the task pin. Follow the root tree and required subtrees by object ID
+under objects/<pin>/, verifying every Git hash. Apply the task selector to
+those trees and require exactly the manifest paths, modes and blob IDs.
+Reserve the full manifest and proof for all pins before selecting blob content.
+Blobs exceeding the remaining space and paths or symlink targets outside ustar
+limits stay in the manifest for individual repair. With a verified manifest,
+try each commit and recursive
+tree once through NyxID within 120 seconds total across all pins. Any disagreement
+requires a `Source staging incomplete:` hold. If those reads remain unavailable,
+report `bundle-manifest` and the NyxID outage per verified repository. Otherwise
+report `bundle` or `nyxid-blobs`. Repair individual missing or invalid members
+via Git blobs or Releases. Always recompute the staged workflow hash and keep
+the `Policy identity mismatch:` hold for a different digest.
+
+Run requests sequentially with a 60-second timeout per attempt. Use the full
+retry schedule for metadata without a verified bundle and necessary repairs.
+For transient
 transport errors, HTTP 408, 429, 5xx or rate-limited 403, retry after 5, 15, 45
 and 90 seconds. Respect longer Retry-After or quota reset delays. If a delay
-exceeds 300 seconds or five attempts fail, report `Source staging unavailable:`.
+exceeds 300 seconds or five attempts fail and required inputs still cannot
+be verified, report `Source staging unavailable:`.
 After 30 minutes the coordinator automatically restarts an output-free hold
 with this prefix and no review or delivery activity, up to three times per task.
 Missing paths, truncated trees, verification errors and other permanent failures

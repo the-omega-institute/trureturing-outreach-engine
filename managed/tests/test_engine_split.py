@@ -119,11 +119,11 @@ class StagingTests(unittest.TestCase):
     def select(self, prompt, pin, tree):
         # Exercise the exact selector printed in the synthetic task, including missing keys.
         paths = json.loads(prompt.split('Required paths by pin', 1)[1].splitlines()[1])
-        start = prompt.index('required = set(')
-        end = prompt.index('For each selected entry', start)
-        scope = dict(paths=paths, pin=pin, blobs={p: p for p in tree})
+        start = prompt.index('rules = {')
+        end = prompt.index('def verified_bundle', start)
+        scope = dict(paths=paths)
         exec(prompt[start:end], scope)
-        return set(scope['selected'])
+        return set(scope['select_paths'](pin, {p: p for p in tree}))
 
     def test_missing_required_blob_stops_selection(self):
         for split in (True, False):
@@ -135,9 +135,10 @@ class StagingTests(unittest.TestCase):
                 trees['source_revision'].update(control.AGENT_POLICY_PATHS, ['managed/config.example.json'])
             for pin, tree in trees.items():
                 for missing in tree:
-                    with self.subTest(pin=pin, missing=missing), self.assertRaises(KeyError) as error:
+                    with self.subTest(pin=pin, missing=missing), self.assertRaisesRegex(
+                            ValueError, '^Source staging incomplete:') as error:
                         self.select(prompt, pin, tree - {missing})
-                    self.assertEqual(error.exception.args, (missing,))
+                    self.assertIn(missing, str(error.exception))
 
     def test_workflow_references_are_staged(self):
         root = location.ENGINE_ROOT

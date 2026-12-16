@@ -15,6 +15,7 @@ pub mod envelopes;
 mod exceptions;
 pub mod gates;
 pub mod ingest;
+pub mod inputs_bundle;
 mod lanes;
 pub mod mathesis_delivery;
 pub mod operator_snapshot;

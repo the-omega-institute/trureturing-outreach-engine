@@ -1137,18 +1137,16 @@ def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
     capacity_line=oracle_capacity_line(oracle_capacity)
     policy_revision = row['request'].get('policy_revision')
     if policy_revision:
-        staging = f"""Stage engine source from https://github.com/{ENGINE_REPO} at source_revision.
-Then stage policy/ from https://github.com/{REPO} at policy_revision in a separate data
-directory and overlay its policy files at their original paths in the engine staging
-directory. Use the explicitly selected api-github-pat connection for both repositories.
-Verify both commits and every staged blob against their respective Git trees. Keep
-executable files from the engine tree. Set OUTREACH_DATA_ROOT to the staged data directory
+        staging = f"""Stage engine source from https://github.com/{ENGINE_REPO} at source_revision
+and https://github.com/{REPO} at policy_revision in a separate data directory.
+After verifying both trees, overlay only policy/ files at their original paths in
+the engine staging directory. Keep executable files from the engine tree.
+Set OUTREACH_DATA_ROOT to the staged data directory
 when recomputing the workflow digest so the resolver uses that exact policy tree.
 Use policy_revision for pinned reads of private tables."""
     else:
-        staging = f"""Prepare https://github.com/{REPO} at the exact source_revision in TASK
-through the explicitly selected api-github-pat connection. Verify the commit and
-staged blobs against its Git tree. Use source_revision for pinned reads of private tables."""
+        staging = f"""Stage https://github.com/{REPO} at the exact source_revision in TASK.
+Use source_revision for pinned reads of private tables."""
     identity = settings('identity')
     private_inputs = canonical({'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
                                 'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'})
@@ -1163,8 +1161,22 @@ identity, exact first-contact signature and Mathesis URL where policy uses place
 PRIVATE DATA LOCATIONS AND IDENTITY:
 ''' + private_inputs + '''
 
-Read the commits, Git trees and contents APIs. Stage the verified files in an isolated
-task directory and preserve pre-existing files and .git. Recompute the workflow digest
+For each repository, use an isolated task directory in your worktree. Preserve
+pre-existing files and .git. Set repo=owner/repo, sha=the pinned commit SHA and
+user_service_id from the selected NyxID connection. Never read a raw token.
+nyxid proxy request api-github-pat "repos/$repo/commits/$sha" --via-service "$user_service_id" --output json
+Require the returned sha to equal $sha and set tree to commit.tree.sha.
+nyxid proxy request api-github-pat "repos/$repo/tarball/$sha" --via-service "$user_service_id" --stream > src.tgz
+nyxid proxy request api-github-pat "repos/$repo/git/trees/$tree?recursive=1" --via-service "$user_service_id" --output json
+Always use --stream for binary tarballs. Require truncated=false. If truncated,
+rebuild the complete tree with per-directory Git tree reads by SHA.
+Extract src.tgz into an empty subdirectory with --strip-components=1.
+Verify locally that every tree blob exists with matching Git blob SHA-1
+(sha1(b"blob %d\\0" % len(data) + data)) and mode (100644 regular, 100755 executable,
+120000 symlink, hashing the link target bytes without following it). Reject extra files.
+Use per-file contents reads at ref=$sha only for individual missing or mismatched
+blobs (e.g. export-ignore), never for the whole tree. Reverify before use.
+Recompute the workflow digest
 with managed.control.workflow(kind) over the staged tree and its operative policy.
 If it computes a different workflow_hash, return outcome=hold
 with report beginning "''' + POLICY_IDENTITY_MISMATCH + ''':" and both digests. Return no

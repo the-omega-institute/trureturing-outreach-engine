@@ -68,6 +68,36 @@ class LocationTests(unittest.TestCase):
         self.assertIn('https://github.com/sample/engine', prompt)
         self.assertIn('"repository":"sample/data"', prompt)
 
+    def test_prompt_verifies_streamed_tarball_for_each_pin_layout(self):
+        github = {'service': 'api-github-pat', 'user_service_id': 'sample-connection'}
+        for split in (False, True):
+            with self.subTest(split=split):
+                task = request('reply-a1', kind='reply')
+                if split:
+                    task['policy_revision'] = 'b' * 40
+                prompt = control.task_prompt({'kind': 'reply', 'request': task, 'data': {}}, github)
+                commands = [line for line in prompt.splitlines()
+                            if line.startswith('nyxid proxy request api-github-pat ')]
+                self.assertEqual(len(commands), 3)
+                for command in commands:
+                    self.assertIn('--via-service "$user_service_id"', command)
+                self.assertIn('/commits/$sha', commands[0])
+                self.assertIn('commit.tree.sha', prompt)
+                self.assertIn('/tarball/$sha', commands[1])
+                self.assertIn('--stream > src.tgz', commands[1])
+                self.assertIn('/git/trees/$tree?recursive=1', commands[2])
+                text = ' '.join(prompt.split())
+                for rule in ('truncated=false', 'per-directory Git tree reads', '--strip-components=1',
+                             'Verify locally', 'Git blob SHA-1', r'blob %d\0', '100755 executable',
+                             '120000 symlink', 'Reject extra files', 'only for individual missing or mismatched blobs',
+                             'never for the whole tree'):
+                    self.assertIn(rule, text)
+                self.assertNotIn('Read the commits, Git trees and contents APIs', text)
+                self.assertIn(control.POLICY_IDENTITY_MISMATCH, text)
+                if split:
+                    self.assertIn('overlay only policy/ files at their original paths', text)
+                    self.assertIn('OUTREACH_DATA_ROOT', text)
+
 
 class DataBranchTests(unittest.TestCase):
     def test_contents_write_uses_the_same_branch_and_its_blob_sha(self):

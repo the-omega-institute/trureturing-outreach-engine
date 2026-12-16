@@ -216,6 +216,10 @@ pub fn request(input: &Value) -> Result<Value> {
         "retire-sandboxes" => Ok(retire_sandboxes(&input["entries"], &input["failed"])),
         "retire-backoff" => retire_backoff(&input["cleanup"], now),
         "quota-waiting" => Ok(quota_waiting(&input["task"]).into()),
+        "source-staging-retry" => Ok(
+            crate::task_writes::source_staging_retry(&input["task"], now)
+                .map_or(Value::Null, Value::from),
+        ),
         "create-attempt" => {
             let mut data = input["task"]["data"].clone();
             if quota_waiting(&input["task"]) {

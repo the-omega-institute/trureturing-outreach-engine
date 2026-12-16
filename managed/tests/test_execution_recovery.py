@@ -1,5 +1,6 @@
 """Terminal CMA failures must retry within a budget or name an operator exit."""
 import copy
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,50 @@ class ExecutionRecoveryTests(PoolFixture, unittest.TestCase):
     def inventory(self):
         with patch('managed.daily_local.status', return_value={}):
             return work(self.ledger.tasks, control.ROOT)
+
+    def test_source_staging_cooldown_and_budget_survive_restore(self):
+        row = self.running('staging', None)
+        result = dict(schema_version=1, task_id=row['id'], outcome='hold', packet=None,
+                      artifacts=[], report='Source staging unavailable: HTTP 502')
+        self.cma.response = lambda _: {'status': 'completed', 'output': [{'type': 'message',
+            'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+        for attempt in range(1, 5):
+            self.tick()
+            held = self.ledger.tasks.get(row['id'])
+            self.assertEqual(held['state'], 'held')
+            self.assertEqual(held['data']['source_staging_held_at'], self.now)
+            self.restore()
+            self.now += 1799
+            self.tick()
+            self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'held')
+            self.now += 1
+            with patch('sys.stderr', new_callable=io.StringIO) as log:
+                self.tick()
+            current = self.ledger.tasks.get(row['id'])
+            if attempt == 4:
+                self.assertEqual(current, held)
+                self.assertNotIn('source-staging-retry', log.getvalue())
+                break
+            self.assertIn(f'source-staging-retry staging attempt={attempt}', log.getvalue())
+            self.assertEqual(current['state'], 'queued')
+            self.assertEqual(current['request'], row['request'])
+            self.assertEqual(current['data']['execution_restart'], f'source-staging-{attempt}')
+            self.assertEqual(current['data']['source_staging_retries'], attempt)
+            self.assertEqual(current['data']['execution_history'][-1]['result'], result)
+
+    def test_source_staging_requires_output_free_unreviewed_agent_hold(self):
+        result = dict(outcome='hold', packet=None, artifacts=[], report='Source staging unavailable: timeout')
+        cases = [{key: {}} for key in ('review','delivery_attempt','sent_receipt','draft_receipt')]
+        cases.append({'execution_history': [{'source_staging_retries': 3}]})
+        cases += [{'result': {**result, **change}} for change in
+                  ({'packet': {}}, {'artifacts': [{}]}, {'report': 'Ordinary hold'},
+                   {'report': 'Other issue. Source staging unavailable: timeout'})]
+        for index, extra in enumerate(cases):
+            row = self.queue(f'protected-{index}')
+            self.ledger.tasks.update(row['id'], row['revision'], 'held', {'result':result, **extra})
+        self.now += 3600
+        self.tick()
+        self.assertEqual([r['state'] for r in self.ledger.tasks.all()], ['held'] * len(cases))
 
     def test_rate_limit_backoff_survives_restore_and_retains_same_agent(self):
         row = self.running('limited', RATE_ERROR)

@@ -3697,6 +3697,7 @@
     "collection-deferrals-urgent",
     "collection-deferrals-owned-sandbox",
     "collection-completed-empty",
+    "collection-source-staging",
     "collection-read-capacity-0",
     "collection-read-capacity-1",
     "collection-read-capacity-2",

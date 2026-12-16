@@ -1203,6 +1203,7 @@ def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
                 +canonical(github)+'\n') if github else ''
     capacity_line=oracle_capacity_line(oracle_capacity)
     policy_revision = row['request'].get('policy_revision')
+    direct = policy_fallback = ''
     if policy_revision:
         staging = f"""Stage engine source from https://github.com/{ENGINE_REPO} at source_revision
 and https://github.com/{REPO} at policy_revision in a separate data directory.
@@ -1211,6 +1212,21 @@ the engine staging directory. Keep executable files from the engine tree.
 Set OUTREACH_DATA_ROOT to the staged data directory
 when recomputing the workflow digest so the resolver uses that exact policy tree.
 Use policy_revision for pinned reads of private tables."""
+        if ENGINE_REPO and ENGINE_REPO.casefold() != REPO.casefold():
+            direct = f"""For the public engine {ENGINE_REPO} only, with sha=source_revision, first try
+one anonymous download. Use no token, no Authorization header or credential lookup of any kind.
+curl -fsSL --connect-timeout 10 --max-time 120 https://codeload.github.com/{ENGINE_REPO}/tar.gz/$sha -o src.tgz
+Verify against the full NyxID tree as above. On success use route "direct" and skip
+the NyxID tarball for the engine. If download or verification fails, discard the
+archive and extracted files and start the full NyxID procedure below.
+"""
+        policy_fallback = """If the policy tarball remains unavailable, stage only files under policy/
+using sequential NyxID contents reads at ref=$sha (policy_revision), one per
+blob in that subtree (route "nyxid-files"). Verify the complete policy/ subtree
+against the NyxID tree with the same hash, mode and no-extra-files checks.
+All policy contents reads for staging, including repairs, are limited to policy/
+with a separate cap of 80 files across the task.
+"""
     else:
         staging = f"""Stage https://github.com/{REPO} at the exact source_revision in TASK.
 Use source_revision for pinned reads of private tables."""
@@ -1233,25 +1249,32 @@ each to finish. No thread pools, background jobs or xargs -P.
 For each repository, use an isolated task directory in your worktree. Preserve
 pre-existing files and .git. Set repo=owner/repo, sha=the pinned commit SHA and
 user_service_id from the selected NyxID connection. Never read a raw token.
+Never use direct requests for the private policy/data repository. Use NyxID for
+all commit, tree and contents reads with the selected --via-service.
 nyxid proxy request api-github-pat "repos/$repo/commits/$sha" --via-service "$user_service_id" --output json
 Require the returned sha to equal $sha and set tree to commit.tree.sha.
-nyxid proxy request api-github-pat "repos/$repo/tarball/$sha" --via-service "$user_service_id" --stream > src.tgz
-On connect timeout, other timeout or HTTP 5xx, retry the tarball with exponential
-backoff. Make at most 6 attempts total, waiting 20, 40, 80, 160 and 300 seconds
-between attempts (10 minutes total wait). Discard partial downloads.
-If the tarball still cannot be fetched, stop and return outcome=hold with
-packet=null, artifacts=[] and a report beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''"
-followed by the last error without secrets. Never rebuild the tree file by file.
 nyxid proxy request api-github-pat "repos/$repo/git/trees/$tree?recursive=1" --via-service "$user_service_id" --output json
-Always use --stream for binary tarballs. Require truncated=false. If truncated,
-rebuild the complete tree with per-directory Git tree reads by SHA.
-Extract src.tgz into an empty subdirectory with --strip-components=1.
+Require truncated=false. If truncated, rebuild the complete tree with
+per-directory Git tree reads by SHA.
+For every archive, extract src.tgz into an empty subdirectory with --strip-components=1.
 Verify locally that every tree blob exists with matching Git blob SHA-1
 (sha1(b"blob %d\\0" % len(data) + data)) and mode (100644 regular, 100755 executable,
 120000 symlink, hashing the link target bytes without following it). Reject extra files.
-Use per-file contents reads at ref=$sha only for individual missing or mismatched
-blobs (e.g. export-ignore), never for the whole tree. Fetch sequentially, at most
-50 blobs across the task. If more are needed, stop and hold. Reverify before use.
+
+''' + direct + '''For each remaining repository, use the NyxID tarball (route "nyxid-tarball").
+Always use --stream for binary tarballs through NyxID.
+nyxid proxy request api-github-pat "repos/$repo/tarball/$sha" --via-service "$user_service_id" --stream > src.tgz
+On connect timeout, other timeout or HTTP 5xx, retry the tarball with exponential
+backoff. Make at most 6 attempts total per NyxID tarball, waiting 20, 40, 80, 160 and 300 seconds
+between attempts (10 minutes total wait). Discard partial downloads.
+For NyxID tarballs, use sequential NyxID contents reads at ref=$sha only for
+individual missing or mismatched blobs (e.g. export-ignore), never for the whole
+tree. Reverify before use. For source_revision fetch at most 50 blobs across the
+task this way. Never rebuild the source tree file by file.
+''' + policy_fallback + '''If staging still fails or would exceed a cap, stop and return outcome=hold with
+packet=null, artifacts=[] and a report beginning "''' + SOURCE_STAGING_UNAVAILABLE + '''"
+followed by the last error without secrets.
+In the report, state which route served each repository. Keep required hold prefixes first.
 Recompute the workflow digest
 with managed.control.workflow(kind) over the staged tree and its operative policy.
 If it computes a different workflow_hash, return outcome=hold

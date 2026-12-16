@@ -68,6 +68,19 @@ class LocationTests(unittest.TestCase):
         self.assertIn('https://github.com/sample/engine', prompt)
         self.assertIn('"repository":"sample/data"', prompt)
 
+    def test_direct_download_requires_a_distinct_public_engine_pin(self):
+        for split, engine in ((False, 'sample/engine'), (True, 'sample/data'), (True, 'Sample/Data')):
+            with self.subTest(split=split, engine=engine), patch.object(control, 'ENGINE_REPO', engine), \
+                    patch.object(control, 'REPO', 'sample/data'):
+                task = request('reply-a1', kind='reply')
+                if split:
+                    task['policy_revision'] = 'b' * 40
+                prompt = control.task_prompt({'kind': 'reply', 'request': task, 'data': {}})
+                self.assertNotIn('codeload.github.com', prompt)
+                self.assertNotIn('curl ', prompt)
+
+    @patch.object(control, 'ENGINE_REPO', 'sample/engine')
+    @patch.object(control, 'REPO', 'sample/data')
     def test_prompt_verifies_streamed_tarball_for_each_pin_layout(self):
         github = {'service': 'api-github-pat', 'user_service_id': 'sample-connection'}
         for split in (False, True):
@@ -83,10 +96,15 @@ class LocationTests(unittest.TestCase):
                     self.assertIn('--via-service "$user_service_id"', command)
                 self.assertIn('/commits/$sha', commands[0])
                 self.assertIn('commit.tree.sha', prompt)
-                self.assertIn('/tarball/$sha', commands[1])
-                self.assertIn('--stream > src.tgz', commands[1])
-                self.assertIn('/git/trees/$tree?recursive=1', commands[2])
+                self.assertIn('/git/trees/$tree?recursive=1', commands[1])
+                self.assertIn('/tarball/$sha', commands[2])
+                self.assertIn('--stream > src.tgz', commands[2])
                 text = ' '.join(prompt.split())
+                remaining = text.lower()
+                for prohibition in ('never read a raw token', 'use no token',
+                                    'do not upload with native github credentials or search for tokens'):
+                    remaining = remaining.replace(prohibition, '')
+                self.assertNotRegex(remaining, r'\btokens?\b|github_token|gh_token')
                 for rule in ('truncated=false', 'per-directory Git tree reads', '--strip-components=1',
                              'Verify locally', 'Git blob SHA-1', r'blob %d\0', '100755 executable',
                              '120000 symlink', 'Reject extra files', 'only for individual missing or mismatched blobs',
@@ -94,14 +112,32 @@ class LocationTests(unittest.TestCase):
                              'No thread pools, background jobs or xargs -P', 'connect timeout',
                              'HTTP 5xx', 'exponential backoff', '6 attempts total',
                              '20, 40, 80, 160 and 300 seconds', 'at most 50 blobs',
-                             'Never rebuild the tree file by file', 'outcome=hold with packet=null, artifacts=[]',
+                             'Never rebuild the source tree file by file', 'outcome=hold with packet=null, artifacts=[]',
+                             'Never use direct requests for the private policy/data repository',
+                             'In the report, state which route served each repository',
                              'report beginning "Source staging unavailable:" followed by the last error'):
                     self.assertIn(rule, text)
                 self.assertNotIn('Read the commits, Git trees and contents APIs', text)
                 self.assertIn(control.POLICY_IDENTITY_MISMATCH, text)
                 if split:
+                    direct = ('curl -fsSL --connect-timeout 10 --max-time 120 '
+                              'https://codeload.github.com/sample/engine/tar.gz/$sha -o src.tgz')
+                    # The only direct request in the prompt is the anonymous engine download.
+                    self.assertEqual([line for line in prompt.splitlines() if line.startswith('curl ')],
+                                     [direct])
+                    self.assertLess(prompt.index(commands[1]), prompt.index(direct))
+                    self.assertLess(prompt.index(direct), prompt.index(commands[2]))
+                    for rule in ('one anonymous download', 'no token, no Authorization header or credential lookup',
+                                 'If download or verification fails, discard the archive and extracted files',
+                                 'If the policy tarball remains unavailable', 'only files under policy/',
+                                 'sequential NyxID contents reads at ref=$sha', 'separate cap of 80 files',
+                                 'route "direct"', 'route "nyxid-tarball"', 'route "nyxid-files"'):
+                        self.assertIn(rule, text)
                     self.assertIn('overlay only policy/ files at their original paths', text)
                     self.assertIn('OUTREACH_DATA_ROOT', text)
+                else:
+                    self.assertNotIn('nyxid-files', text)
+                    self.assertNotIn('80 files', text)
 
 
 class DataBranchTests(unittest.TestCase):

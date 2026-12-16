@@ -13,10 +13,14 @@ output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
 Parallel Agents can cause connect timeouts at the shared NyxID broker. Run proxy
-requests sequentially. Fetch each pinned tarball (`--stream`) with exponential
-backoff on timeouts or HTTP 5xx (six attempts), then verify blob hashes and modes
-against the recursive tree and reject extra files. Refetch only missing or
-mismatched blobs (50 maximum) and verify again. After 30 minutes the coordinator
+requests sequentially. To avoid broker timeouts on large downloads, try the pinned
+public engine archive once anonymously from GitHub codeload and fall back to NyxID
+if download or verification fails. Use NyxID exclusively for private data.
+Stream NyxID tarballs (`--stream`) with exponential backoff on timeouts or HTTP
+5xx (six attempts). Verify blob hashes and modes against the recursive NyxID tree
+and reject extra files. Limit engine repairs to 50 missing or mismatched blobs.
+If the separate policy tarball stays unavailable, fetch and verify only `policy/`
+via sequential NyxID contents reads (80 files maximum). After 30 minutes the coordinator
 automatically restarts an output-free `Source staging unavailable:` hold with no
 review or delivery activity, up to three times per task. Further holds need an operator.
 

@@ -811,7 +811,7 @@ impl<T: Transport, C: Credentials, R: Runtime> CoordinatorReleases<T, C, R> {
                 .ok_or_else(|| error("ValueError", "Missing control pointer"))?
                 .as_bytes(),
         )?;
-        if pointer["schema_version"] != 1
+        if outreach_core::cma_journal::assets(&pointer).is_err()
             || !pointer.is_object()
             || !(pointer["snapshot"].is_object() || pointer.get("snapshot") == Some(&Value::Null))
         {

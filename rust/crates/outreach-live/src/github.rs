@@ -44,9 +44,21 @@ impl<C: Credentials> Gh<C> {
     /// Constant-size immutable upload followed by an independent asset-ID GET.
     /// No Release inventory or mutable pointer is read at a send boundary.
     pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
+        let name = outreach_core::send_journal::name(receipt)?;
+        self.checkpoint(release_id, receipt, name)
+    }
+    pub fn cma_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
+        let name = outreach_core::cma_journal::name(receipt)?;
+        self.checkpoint(release_id, receipt, name)
+    }
+    fn checkpoint(
+        &mut self,
+        release_id: &Value,
+        receipt: &Value,
+        name: String,
+    ) -> StageResult<Value> {
         let deadline = (self.monotonic)()
             + Duration::from_secs(outreach_core::send_journal::RECEIPT_IO_SECONDS);
-        let name = outreach_core::send_journal::name(receipt)?;
         self.safe("outreach-control", &name)?;
         let id = release_id
             .as_u64()
@@ -110,7 +122,7 @@ impl<C: Credentials> Gh<C> {
         )?;
         let observed = String::from_utf8(observed.unwrap_or_default())
             .map_err(|_| error("GateError", "Journal readback invalid"))?;
-        outreach_core::send_journal::verify(&name, receipt, &observed)?;
+        check(observed == raw, "GateError", "Journal readback mismatch")?;
         Ok(outreach_core::object([
             ("readback", observed.into()),
             (
@@ -202,7 +214,10 @@ impl<C: Credentials> Gh<C> {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 std::thread::spawn(move || {
                     let mut bytes = Vec::new();
-                    let result = pipe.take(16384).read_to_end(&mut bytes).map(|_| bytes);
+                    let result = pipe
+                        .take(outreach_core::cma_journal::MAX_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map(|_| bytes);
                     let _ = tx.send(result);
                 });
                 rx
@@ -236,6 +251,14 @@ impl<C: Credentials> Gh<C> {
         };
         if output.status.success() {
             return Ok(Some(output.stdout));
+        }
+        if deadline.is_some()
+            && args.get(2) == Some(&"POST")
+            && file_count_limited(&output.stdout, &output.stderr)
+        {
+            let mut failure = error("RuntimeError", "Release capacity reached");
+            failure.summary["code"] = string("file_count limited");
+            return Err(failure);
         }
         if missing && String::from_utf8_lossy(&output.stderr).contains("(HTTP 404)") {
             return Ok(None);
@@ -398,6 +421,15 @@ pub(crate) fn stderr_failure(stderr: &str, args: &[&str]) -> String {
         format!("GitHub {detail}")
     }
 }
+fn file_count_limited(stdout: &[u8], stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("file_count limited")
+        || http::json(stdout).is_ok_and(|body| {
+            array(&body["errors"])
+                .iter()
+                .any(|e| e["field"] == "file_count" && e["code"] == "limited")
+        })
+}
+
 pub(crate) fn failure(stderr: &str, args: &[&str]) -> outreach_core::mathesis_delivery::StageError {
     let mut failure = error("RuntimeError", "GitHub operation failed");
     failure.summary["diagnostic"] = string(stderr_failure(stderr, args));

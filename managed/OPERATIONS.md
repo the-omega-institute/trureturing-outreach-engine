@@ -2,7 +2,7 @@
 
 The hosted coordinator and data writers share a concurrency group. Staged
 requests and reviews are immutable Release assets. A review binds the workflow
-hash and exact result. Force-save the original intent before an external effect
+hash and exact result. Durably checkpoint the original intent before an external effect
 and reconcile uncertain outcomes through the original handle.
 
 The hosted jobs use `OUTREACH_DATA_TOKEN` for private checkout and Release access.
@@ -42,6 +42,37 @@ Each attempted task retains its original handles and backs off for 15 minutes,
 no attempt. `retire-deferred` logs give retry times and tick status includes
 `retire_deferred`. Result preservation and observed-retirement reconciliation
 continue through their existing paths; healthy-Sandbox retries keep their delay.
+
+Before CMA creation, admission, retirement (including stop and delete), or a
+pool lifecycle POST, the writer uploads a private immutable `cma-journal-`
+asset, verifies its bytes by asset ID and commits its handle in the Release
+pointer. The ordered chain binds the full snapshot generation and hash, prior
+handles, original key and changed SQLite rows. Those rows preserve the exact
+create body, command, result evidence, credit probe and pool ownership.
+The writer checks each task's current revision and request hash before
+publication. A stale intent stops the call. An unchanged barrier reuses the
+durable state. An untracked write, oversized delta, full chain or journal
+publication failure requires a forced snapshot before the call. If that save
+also fails, the effect stays blocked. History retirement remains due for a
+later tick and the writer can continue with other rows.
+
+On restart the writer verifies and replays the entire committed chain in one
+transaction before ingest. Missing bytes, invalid bindings or a changed task
+base stop restore. Unreferenced uploads grant no permission. Normal recovery
+uses the saved handles and keys, including after a lost CMA response.
+Debounced and final snapshots absorb the chain and its asset receipts.
+Cleanup can remove a `cma-journal-<64 lowercase hex digits>.json` upload
+once neither the live pointer nor retained `run_history` references its name,
+even if upload returned no digest or the pointer acknowledgement was lost.
+A Release file-count rejection triggers retention cleanup and one retry.
+Send journals still require receipt coverage in the oldest retained run.
+
+For rollback, keep the journal-aware writer in service until it restores
+the chain and publishes a full snapshot. Verify the live Release pointer
+has `schema_version: 1` and no `cma_journal` before starting an older engine.
+Pointers with a chain always use `schema_version: 2` so older engines stop
+before acting on the base snapshot alone. Version 2 requires a nonempty
+chain and version 1 forbids the field. Never downgrade the version by hand.
 
 Delivery keeps its existing reserve (90 seconds, capped at 15% of the tick) by
 default. Set `OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS`, for example `240`, to

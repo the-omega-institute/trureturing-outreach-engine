@@ -8,9 +8,7 @@ pub fn request(input: &Value) -> Result<Value> {
     match input["operation"].as_str() {
         Some("select") => {
             let pointer = &input["pointer"];
-            if pointer["schema_version"] != 1 {
-                return Err(Error::new("Unknown control ledger"));
-            }
+            crate::cma_journal::assets(pointer)?;
             let history = match pointer.get("run_history") {
                 None => &[][..],
                 Some(value) => value

@@ -23,7 +23,7 @@ impl Pointer {
         ]))
     }
     pub fn parse(value: Value) -> Result<Self> {
-        ensure(value["schema_version"] == 1, "Unknown control ledger")?;
+        outreach_model::cma_journal::assets(&value)?;
         if !value["snapshot"].is_null() {
             ensure(
                 value["generation"].as_u64().is_some(),
@@ -154,11 +154,16 @@ impl<S: SnapshotStore> Checkpoints<S> {
             )?;
             file.write_all(&bytes)?;
             file.sync_all()?;
+            crate::cma_journal::restore(&path, pointer.value(), |name| store.read(name))?;
             let tables = crate::Ledger::open(&path)?.replay_snapshot()?;
             Some((
                 Receipt {
                     generation: pointer.generation(),
-                    digest: sha256(&bytes),
+                    digest: if pointer.value().get("cma_journal").is_some() {
+                        digest(pointer.value())?
+                    } else {
+                        sha256(&bytes)
+                    },
                 },
                 digest(&tables)?,
             ))

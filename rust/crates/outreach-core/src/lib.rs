@@ -28,6 +28,7 @@ pub mod sandbox_lifecycle;
 pub mod sandbox_memory;
 pub mod sandbox_pool;
 pub mod send_journal;
+pub use outreach_model::cma_journal;
 pub mod sent_events;
 pub mod shortnote_package;
 pub mod snapshot_retention;

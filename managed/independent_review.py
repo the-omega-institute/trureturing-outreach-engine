@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .cma import output_text
 from .queue import canonical, digest, require
+from . import cma_journal
 from .tasks import reviewable, review_current, matches_workflow
 from .tick import allowed, unit
 
@@ -42,9 +43,11 @@ def write(ledger, task_id, run):
     row = ledger.tasks.get(task_id)
     data = {**row['data'], 'hosted_review': copy.deepcopy(run)}
     data.pop('hosted_review_preparation', None)
-    ledger.tasks.update(task_id, row['revision'], row['state'],
-                        data)
-    ledger.save(force=True)
+    row = ledger.tasks.update(task_id, row['revision'], row['state'], data)
+    if run.get('create_key'):
+        cma_journal.checkpoint(ledger, 'hosted-review', run.get('command_key') or run['create_key'], row)
+    else:
+        ledger.save(force=True)
 
 
 def contracts(kind):

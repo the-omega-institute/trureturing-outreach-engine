@@ -122,7 +122,8 @@ class LocationTests(unittest.TestCase):
                 if split:
                     direct = ('curl -fsSL --connect-timeout 10 --max-time 120 '
                               'https://codeload.github.com/sample/engine/tar.gz/$sha -o src.tgz')
-                    self.assertEqual([line for line in prompt.splitlines() if 'codeload.github.com' in line],
+                    # The only direct request in the prompt is the anonymous engine download.
+                    self.assertEqual([line for line in prompt.splitlines() if line.startswith('curl ')],
                                      [direct])
                     self.assertLess(prompt.index(commands[1]), prompt.index(direct))
                     self.assertLess(prompt.index(direct), prompt.index(commands[2]))

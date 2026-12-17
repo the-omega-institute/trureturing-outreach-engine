@@ -543,10 +543,23 @@ expansion on the remote machine.
 | `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
 | `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | 10,800 seconds remotely, unlimited locally, independent of letter polish |
 
-The operator needs a logged-in NyxID CLI. The remote account needs Codex
-and Node on its login PATH, NyxID access to the selected GitHub connection,
+The operator needs a logged-in NyxID CLI. The remote account needs Codex,
+Node and `nyxid` on its login PATH, NyxID access to the selected GitHub connection,
 `/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64`,
-`head` and `tail`. The remote prompt uses sequential GitHub API reads
+`head` and `tail`. Before creating a reservation or uploading inputs, the
+executor checks for `nyxid` and its state directory in the remote login
+shell. A missing prerequisite fails the run locally. The check makes no
+GitHub request and shares the reservation call.
+
+Remote Codex keeps the `workspace-write` sandbox with network access.
+Its only added writable root is the remote account's `$HOME/.nyxid`, or
+`$HOME/.nyxid/profiles/$NYXID_PROFILE` when a profile is selected. NyxID
+needs this directory to open `.refresh.lock` and refresh its credentials.
+Same-machine tasks with a pinned `policy_revision` also use NyxID for
+GitHub reads and get the corresponding local directory. Tasks using the
+local `gh` preamble and the separate letter polish get no additional root.
+
+The remote prompt uses sequential GitHub API reads
 through NyxID for pinned commits, trees, Contents, blobs and private task
 Releases. For example, after resolving the exact Release asset ID, use the
 selected connection and its configured user service ID when present.
@@ -605,7 +618,9 @@ The limits are 256 MiB compressed, 1 GiB
 extracted and 20,000 entries. The executor checks the entire archive before
 installing any files and installs `result.json` last. A failed Codex exit
 returns only logs. A verified result can resume local staging, and
-`staged.json` prevents a second submission.
+`staged.json` prevents a second submission. A returned `Source staging incomplete:`
+hold still goes to the coordinator for operator attention. This prefix also
+covers permanent verification failures such as a mismatched blob SHA.
 
 The pool refreshes the ordered selection when it has open slots, with mail
 first and oldest creation time first within each group. Use the same workspace

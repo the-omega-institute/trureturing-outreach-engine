@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -75,8 +76,14 @@ if test -f "$HOME/reject"; then
     esac
 fi
 shell='sh -c'
-if test -f "$HOME/start-failure"; then shell=false; fi
+case "$7" in *nohup*) if test -f "$HOME/start-failure"; then shell=false; fi ;; esac
 case "$7" in *'echo running'*) touch "$HOME/polled";; esac
+if test -f "$HOME/no-remote-cli"; then export PATH=/usr/bin:/bin; fi
+if test -f "$HOME/remote-home"; then
+    export HOME="$(cat "$HOME/remote-home")"
+    export ZDOTDIR="$HOME" FIXTURE_PATH="$PATH"
+    if test -x /bin/zsh; then shell='/bin/zsh -lc'; else export NYXID_PROFILE=fixture; fi
+fi
 cmd=$(printf %s "$7" | sed "s@/bin/zsh -lc@$shell@g")
 exec sh -c "$cmd"
 '''
@@ -92,6 +99,7 @@ echo '{"type":"thread.started","thread_id":"remote-session"}'
 echo fixture-stderr >&2
 if test -f "$HOME/codex-failure"; then exit 7; fi
 if test -f "$HOME/long"; then sleep 30; fi
+if test -f "$HOME/hold"; then cp "$HOME/hold" result.json; exit 0; fi
 mkdir deliverables
 echo fixture-output > deliverables/example.txt
 echo '{"schema_version":1,"task_id":"job-1","outcome":"completed","report":"Checked.","artifacts":[],"packet":null}' > result.json
@@ -121,6 +129,7 @@ class RemoteTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
+        (self.home / '.nyxid').mkdir()
         self.workspace = self.home / 'operator'
         self.directory = self.workspace / 'local-runs/job-1'
         self.remote = self.home / 'outreach-runs'
@@ -134,6 +143,7 @@ class RemoteTests(unittest.TestCase):
         self.enterContext(patch.object(control, 'review_key', return_value='fixture-key'))
         self.enterContext(patch.dict(os.environ, {
             'HOME': str(self.home), 'PATH': str(self.home) + os.pathsep + os.environ['PATH'],
+            'NYXID_PROFILE': '',
             'OUTREACH_REMOTE_SERVICE': 'fixture', 'OUTREACH_REMOTE_PRINCIPAL': 'tester',
             'OUTREACH_REMOTE_POLL_SECONDS': '1', 'OUTREACH_REVIEW_KEY': 'must-not-leak',
             'OUTREACH_REVIEW_KEY_FILE': 'private', 'OUTREACH_REMOTE_GITHUB_CONNECTION': 'example-read',
@@ -181,6 +191,7 @@ esac
         self.assertEqual(args[-1], local_run.RUN_INSTRUCTION)
         self.assertIn('model_reasoning_effort=high', args)
         self.assertIn('sandbox_workspace_write.network_access=true', args)
+        self.assert_writable_root(args, self.home / '.nyxid')
         self.assertEqual((self.directory / 'deliverables/example.txt').read_text(), 'fixture-output\n')
         self.assertFalse((self.directory / 'deliverables/stale').exists())
         saved, = self.directory.glob('deliverables.superseded-*/stale')
@@ -192,6 +203,69 @@ esac
         self.assertEqual(envelope['signature'], control.sign_review(
             {k: v for k, v in envelope.items() if k != 'signature'}, 'fixture-key')['signature'])
         self.assertTrue((self.directory / 'staged.json').exists())
+
+    def assert_writable_root(self, args, expected):
+        setting, = [arg for arg in args if arg.startswith('sandbox_workspace_write.writable_roots=')]
+        self.assertEqual(args[args.index(setting) - 1], '-c')
+        self.assertEqual(tomllib.loads(setting), {'sandbox_workspace_write': {'writable_roots': [str(expected)]}})
+
+    def test_remote_profile_is_resolved_and_quoted_only_on_the_worker(self):
+        home = self.home / 'other user\'s "home" \\ $(false) \t\x7f\U00010000'
+        state = home / '.nyxid/profiles/fixture'
+        state.mkdir(parents=True)
+        (self.home / 'remote-home').write_text(str(home))
+        (home / '.zprofile').write_text('export PATH="$FIXTURE_PATH" NYXID_PROFILE=fixture\necho "Login banner"\n')
+        with redirect_stdout(io.StringIO()):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assert_writable_root((home / 'args').read_text().splitlines(), state)
+        self.assertEqual(list((home / 'outreach-runs').iterdir()), [])
+
+    def test_remote_preflight_reports_missing_cli_or_state_before_reservation(self):
+        (self.home / '.nyxid').rmdir()
+        for missing, reason in [(True, 'nyxid is missing from the remote login PATH'),
+                                (False, 'Remote NyxID state directory is missing')]:
+            with self.subTest(reason=reason):
+                if missing:
+                    (self.home / 'no-remote-cli').touch()
+                else:
+                    (self.home / 'no-remote-cli').unlink()
+                with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+                    local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+                self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': reason})
+                self.assertFalse(self.remote.exists())
+                self.assertFalse((self.home / 'args').exists())
+                self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_remote_incomplete_staging_preserves_permanent_verification_hold(self):
+        result = dict(schema_version=1, task_id='job-1', outcome='hold', packet=None,
+                      report='Source staging incomplete: blob SHA mismatch', artifacts=[])
+        (self.home / 'hold').write_text(json.dumps(result))
+        with redirect_stdout(io.StringIO()):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assertEqual(json.loads((self.directory / 'local-result.json').read_text())['result'], result)
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
+
+    def test_only_local_pinned_policy_uses_nyxid_for_github(self):
+        for split, profile in [(False, ''), (True, ''), (True, 'fixture')]:
+            row = copy.deepcopy(self.row)
+            if split:
+                row['request']['policy_revision'] = 'a' * 40
+            directory = self.home / f'local-{split}-{profile}'
+            with self.subTest(split=split, profile=profile), patch.dict(os.environ, NYXID_PROFILE=profile), \
+                 patch.object(subprocess, 'Popen', side_effect=RuntimeError('captured')) as launch, \
+                 self.assertRaisesRegex(RuntimeError, 'captured'):
+                local_run.execute(row, self.releases, directory, {}, None)
+            args = launch.call_args.args[0]
+            prompt = (directory / 'prompt.txt').read_text()
+            if split:
+                self.assertNotIn('existing gh session', prompt)
+                self.assertIn('nyxid proxy request api-github-pat', prompt)
+                state = self.home / '.nyxid'
+                self.assert_writable_root(args, state / 'profiles' / profile if profile else state)
+            else:
+                self.assertIn('existing gh session', prompt)
+                self.assertFalse(any('writable_roots' in arg for arg in args))
 
     def test_default_prompt_and_pinned_policy(self):
         for split in (False, True):

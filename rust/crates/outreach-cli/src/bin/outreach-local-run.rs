@@ -6,8 +6,8 @@ use outreach_core::{
     object, string,
 };
 use outreach_live::local_run::{
-    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, Exec, Nyx, NyxRejection, Result, Run,
-    check_command_patterns, monotonic, safe_id, wait,
+    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, Exec, Nyx, NyxRejection, RemotePreflight, Result,
+    Run, check_command_patterns, monotonic, safe_id, wait,
 };
 use std::{
     collections::BTreeSet,
@@ -293,6 +293,10 @@ fn report(result: Result<()>) -> ExitCode {
         if let Some(cleanup) = error.downcast_ref::<CleanupUnconfirmed>() {
             eprintln!("{cleanup}");
             return ExitCode::from(2);
+        }
+        if let Some(preflight) = error.downcast_ref::<RemotePreflight>() {
+            eprintln!("{preflight}");
+            return ExitCode::FAILURE;
         }
         // Never forward task inputs, filesystem paths or provider responses.
         let message = error.to_string();

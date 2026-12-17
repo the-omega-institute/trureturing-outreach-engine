@@ -142,6 +142,11 @@ impl Exec for Fake {
             .current_dir(self.home.path())
             .env("HOME", self.home.path())
             .env("ZDOTDIR", self.home.path())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.home.path().display()),
+            )
+            .env_remove("NYXID_PROFILE")
             .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
@@ -193,6 +198,8 @@ pub(super) fn fake(fault: &'static str) -> Fake {
     for name in ["prompt.txt", "binding.json", "context.json", "staged.json"] {
         fs::write(fake.home.path().join(name), "{}").unwrap();
     }
+    fs::create_dir(fake.home.path().join(".nyxid")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", fake.home.path().join("nyxid")).unwrap();
     fake
 }
 
@@ -280,9 +287,26 @@ fn round_trip_large_compressed_files_and_detached_exit() {
     assert!(count("part=\"$lock/input-") > 40);
     assert!(count("tail -c +") > 2);
     assert!(count("echo running") > 1);
-    assert_eq!(count("/bin/zsh -lc"), 1);
+    assert_eq!(count("/bin/zsh -lc"), 2); // Preflight and worker.
     assert_eq!(count("nohup"), 1);
     cleaned(&exec);
+}
+
+#[test]
+fn missing_nyxid_prerequisites_stop_in_the_reservation_call_before_mkdir() {
+    for (name, message) in [
+        ("nyxid", "nyxid is missing from the remote login PATH"),
+        (".nyxid", "Remote NyxID state directory is missing"),
+    ] {
+        let exec = fake("");
+        let home = exec.home.path();
+        fs::rename(home.join(name), home.join("absent")).unwrap();
+        let error = exercise(&exec, "exit 1").unwrap_err();
+        assert!(error.is::<RemotePreflight>());
+        assert_eq!(error.to_string(), message);
+        assert_eq!(exec.scripts.borrow().len(), 1);
+        assert!(!home.join("fixture root's").exists());
+    }
 }
 
 #[test]

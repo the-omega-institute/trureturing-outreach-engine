@@ -17,7 +17,28 @@ pub use transport::{
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const EXEC_RETRIES: u32 = 5;
 
+// Resolve in the remote login shell for both preflight and launch. A profile
+// selects one directory under profiles/, never an arbitrary path.
+const NYXID_STATE: &str = r#"nyxid_dir="$HOME/.nyxid"
+case "${NYXID_PROFILE:-}" in
+    "") ;;
+    .|..|*/*) nyxid_dir="" ;;
+    *) nyxid_dir="$nyxid_dir/profiles/$NYXID_PROFILE" ;;
+esac"#;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// A confirmed refusal before mkdir. Only local, fixed messages are exposed.
+#[derive(Debug)]
+pub struct RemotePreflight(&'static str);
+
+impl fmt::Display for RemotePreflight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RemotePreflight {}
 
 /// Safe to report through the adapter. Only the validated run basename
 /// may appear here, never the configured root or remote command output.
@@ -140,20 +161,42 @@ owns_worker() {{
     }
 
     fn reserve(&self) -> Result<()> {
+        // Use the worker's login PATH. Ignore startup output and emit only
+        // known markers for checks that stopped before any reservation.
+        let preflight = format!(
+            r#"{NYXID_STATE}
+command -v nyxid || exit 41
+test -d "$nyxid_dir" || exit 42"#
+        );
         let result = self.exec.execute(&format!(
             r#"{}
+/bin/zsh -lc {} >/dev/null || {{
+    case $? in
+        41) echo missing-nyxid ;;
+        42) echo missing-state ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+}}
 mkdir -p "$root"
 if ! mkdir "$lock" 2>/dev/null; then echo busy; exit 0; fi
 printf '%s\n' "$owner" > "$lock/owner"
 if ! mkdir "$run" 2>/dev/null; then rm -f "$lock/owner"; rmdir "$lock"; echo busy; exit 0; fi
 run_identity > "$lock/identity"
 "#,
-            self.paths()?
+            self.paths()?,
+            quote(&preflight)
         ))?;
-        if !result.trim().is_empty() {
-            return failure("Remote task is already reserved");
+        match result.trim() {
+            "" => Ok(()),
+            "missing-nyxid" => {
+                Err(RemotePreflight("nyxid is missing from the remote login PATH").into())
+            }
+            "missing-state" => {
+                Err(RemotePreflight("Remote NyxID state directory is missing").into())
+            }
+            _ => failure("Remote task is already reserved"),
         }
-        Ok(())
     }
 
     fn call(&self, body: &str) -> Result<String> {
@@ -214,11 +257,25 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
     }
 
     fn launch_script(&self, args: &[String]) -> Result<String> {
-        let argv = args
-            .iter()
-            .map(|arg| quote(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut argv = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>();
+        let setup = if matches!(args, [program, action, ..] if program == "codex" && action == "exec")
+        {
+            argv.insert(
+                2,
+                r#"-c "sandbox_workspace_write.writable_roots=$roots""#.into(),
+            );
+            // JSON string escapes are valid in TOML basic strings. Escape DEL
+            // as well and keep the path out of both shell and JS source.
+            format!(
+                r#"{NYXID_STATE}
+test -d "$nyxid_dir" &&
+roots=$(node -p 'JSON.stringify([process.argv[1]]).replace(/\x7f/g, "\\u007f")' "$nyxid_dir") &&
+"#
+            )
+        } else {
+            String::new()
+        };
+        let argv = argv.join(" ");
         // setsid makes the recorded child its own process group. Its last
         // argument binds this launch to the reservation even after PID reuse.
         // Keep the shell alive through status publication and TERM so cleanup
@@ -230,7 +287,7 @@ unset OUTREACH_REVIEW_KEY OUTREACH_REVIEW_KEY_FILE GITHUB_ACTIONS
 trap ':' TERM
 : > "$2/started"
 rc=0
-{argv} || rc=$?
+{setup}{argv} || rc=$?
 printf '%s\n' "$rc" > "$2/status.tmp"
 rm -f ./exit.status
 printf '%s\n' "$rc" > ./exit.status
@@ -412,9 +469,16 @@ fi
         transport::wrapped_command(&launch)?;
         transport::wrapped_command(&self.cleanup_script(Some(u32::MAX))?)?;
         self.supersede_deliverables()?;
+        let reservation = self.reserve();
+        if reservation
+            .as_ref()
+            .is_err_and(|error| error.is::<RemotePreflight>())
+        {
+            return reservation;
+        }
         let mut pid = None;
         let result = (|| {
-            self.reserve()?;
+            reservation?;
             self.upload(start)?;
             self.check_active(start)?;
             let handle = self.launch(&launch)?;

@@ -135,7 +135,7 @@ class OperatorSnapshotTests(unittest.TestCase):
         self.committed()
         self.update('job-1', 'running', {'agent_id': 'synthetic-agent'})
         self.publish()
-        def execute(row, releases, directory, config, capacity):
+        def execute(row, releases, directory, config, capacity, **_options):
             directory.mkdir(parents=True, exist_ok=True)
             envelope = control.sign_review({'schema_version': 1, 'task_id': row['id'],
                 'task_revision': row['revision'], 'request_hash': row['request_hash'],

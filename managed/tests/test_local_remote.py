@@ -253,7 +253,7 @@ esac
             for task in ('job-2', 'job-3'):
                 ledger.tasks.add(request(task, task))
             return ledger
-        def execute(row, *args, remote):
+        def execute(row, *args, remote, **_options):
             started.append(row['id'])
             barrier.wait()
             if row['id'] == 'job-1':
@@ -281,7 +281,7 @@ echo '{"status":{},"start":["job-1"]}'
 exit 1
 ''')
         scheduler.chmod(0o700)
-        def execute(row, *args, remote):
+        def execute(row, *args, remote, **_options):
             deadline = time.monotonic() + 5
             while not Path(remote['cancel']).exists():
                 self.assertLess(time.monotonic(), deadline)

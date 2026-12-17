@@ -576,7 +576,7 @@ class LocalRunTests(unittest.TestCase):
         active = maximum = started = 0
         directories = []
 
-        def execute(row, releases, directory, config, capacity, *, cancel):
+        def execute(row, releases, directory, config, capacity, *, cancel, **_options):
             self.assertFalse(cancel.exists())
             nonlocal active, maximum, started
             with lock:

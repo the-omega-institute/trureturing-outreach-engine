@@ -93,9 +93,9 @@ class RemoteTests(unittest.TestCase):
             'memory_pressure': '#!/bin/sh\necho "System-wide memory free percentage: 35%"\n',
             'ps': '''#!/bin/sh
 case "$*" in
-  *pgid=*) if test -f "$HOME/wrong-group"; then echo 7; else echo "$2"; fi ;;
+  *pgid=*) if test -f "$HOME/wrong-group"; then touch "$HOME/observed"; echo 7; else echo "$2"; fi ;;
   *command=*)
-    if test -f "$HOME/reused"; then echo unrelated; exit 0; fi
+    if test -f "$HOME/reused"; then touch "$HOME/observed"; echo unrelated; exit 0; fi
     for lock in "$HOME"/*/.job-*.lock; do
       test -f "$lock/pid" && test "$(cat "$lock/pid")" = "$3" || continue
       cat "$lock/owner"
@@ -173,6 +173,29 @@ esac
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())
 
+    def assert_cleanup_refused(self, fault):
+        (self.home / fault).touch()
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as error:
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn('Remote cleanup unconfirmed for job-1', log.getvalue())
+        self.assertTrue((self.home / 'observed').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+        self.assertEqual(self.pointer, self.releases.body)
+        lock = self.remote / '.job-1.lock'
+        self.assertTrue((self.remote / 'job-1-r1').is_dir())
+        self.assertFalse((lock / 'stopping').exists())
+        pid = int((lock / 'pid').read_text())
+        os.kill(pid, 0)
+        # Release the synthetic leader through its loop condition.
+        lock.rename(self.remote / 'released')
+
+    def test_remote_wrong_group_preserves_worker_and_reservation(self):
+        self.assert_cleanup_refused('wrong-group')
+
+    def test_remote_reused_pid_preserves_worker_and_reservation(self):
+        self.assert_cleanup_refused('reused')
+
     def test_pool_success_stages_once_and_reuses_local_result(self):
         original = operator_snapshot.read
         steps = []
@@ -227,6 +250,27 @@ esac
         self.assertEqual(finished, [('job-2', False)])
         reads.assert_called_once()
         self.assertTrue((self.directory / 'attempts/r1-1').is_file())
+
+    def test_scheduler_failure_still_reports_in_flight_cleanup_failure(self):
+        scheduler = self.home / 'scheduler'
+        scheduler.write_text('''#!/bin/sh
+read -r settings
+echo '"snapshot"'
+read -r tasks
+echo '{"status":{},"start":["job-1"]}'
+exit 1
+''')
+        scheduler.chmod(0o700)
+        def execute(row, *args, remote):
+            deadline = time.monotonic() + 5
+            while not Path(remote['cancel']).exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            raise local_run.CleanupUnconfirmed(row['id'])
+        with patch.object(local_run, 'NATIVE', scheduler), patch.object(local_run, 'execute', side_effect=execute), \
+             redirect_stdout(io.StringIO()), self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'job-1') as error:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace)])
+        self.assertIn('scheduler failed', str(error.exception.__context__))
 
     def test_gate_and_worker_failures_exhaust_a_revision_across_restarts(self):
         args = ['pool', '--kinds', 'research', '--workspace', str(self.workspace),

@@ -4,12 +4,20 @@ use outreach_core::{object, string};
 use std::{
     io::Read,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 pub trait Exec {
     fn execute(&self, script: &str) -> Result<String>;
+
+    fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
+        if monotonic() >= deadline {
+            return failure("Exec deadline reached");
+        }
+        self.execute(script)
+    }
 }
 
 pub struct Nyx<'a> {
@@ -68,6 +76,13 @@ impl Nyx<'_> {
 
 impl Exec for Nyx<'_> {
     fn execute(&self, script: &str) -> Result<String> {
+        self.execute_until(script, monotonic() + Duration::from_secs(60))
+    }
+
+    fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
+        if monotonic() >= deadline {
+            return failure("NyxID exec timed out");
+        }
         let mut child = self
             .command(script)?
             .spawn()
@@ -77,17 +92,15 @@ impl Exec for Nyx<'_> {
             .take()
             .ok_or("Missing NyxID stdout")?
             .take(OUTPUT_LIMIT + 1);
-        let reader = thread::spawn(move || {
+        let (sender, reader) = mpsc::channel();
+        thread::spawn(move || {
             let mut response = String::new();
-            out.read_to_string(&mut response).map(|_| response)
+            let _ = sender.send(out.read_to_string(&mut response).map(|_| response));
         });
-        let start = monotonic();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < Duration::from_secs(60) => {
-                    thread::sleep(Duration::from_millis(50))
-                }
+                Ok(None) if monotonic() < deadline => thread::sleep(Duration::from_millis(50)),
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -95,7 +108,9 @@ impl Exec for Nyx<'_> {
                 }
             }
         };
-        let output = reader.join().map_err(|_| "NyxID response unavailable")??;
+        let output = reader
+            .recv_timeout(deadline.saturating_duration_since(monotonic()))
+            .map_err(|_| "NyxID response unavailable")??;
         if !status.success() || output.len() as u64 > OUTPUT_LIMIT {
             return failure("NyxID exec failed or exceeded the capture limit");
         }

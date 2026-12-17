@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import time
 
 from . import control
 from .location import ENGINE_ROOT
@@ -355,6 +356,42 @@ def env_without_review_key():
 POLISH_TIMEOUT = 20 * 60
 
 
+def check_cancelled(cancel):
+    if cancel is not None and cancel.exists():
+        raise ValueError('Local Codex interrupted')
+
+
+def wait_local(process, pid_file, timeout, cancel):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        pid_file.write_text(str(process.pid) + '\n')
+        while True:
+            check_cancelled(cancel)
+            remaining = 0.2 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            try:
+                return process.wait(timeout=min(0.2, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        # Leave the leader unreaped through escalation. Descendants can
+        # ignore TERM and retain the inherited flock after the leader exits.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            time.sleep(1)
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can report EPERM for a group containing only a zombie.
+            if process.poll() is None:
+                raise
+        finally:
+            process.wait()
+        raise
+
+
 def polish_guard(original, polished):
     """Every link and attachment-like token of the draft must survive polishing."""
     import re
@@ -363,7 +400,7 @@ def polish_guard(original, polished):
     return missing
 
 
-def polish(result, directory, env, kind='reply'):
+def polish(result, directory, env, kind='reply', cancel=None):
     """Last step for every letter: one Codex pass over the full thread context."""
     packet = result.get('packet')
     if result.get('outcome') != 'completed' or not isinstance(packet, dict) or not packet.get('body'):
@@ -376,19 +413,19 @@ def polish(result, directory, env, kind='reply'):
         ending = ENDINGS.get(kind, ENDINGS['reply']).format(signoff=signoff)
         (directory / 'polish' / 'brief.txt').write_text(POLISH.format(ending=ending))
         with (directory / 'polish' / 'codex.jsonl').open('a') as log:
+            check_cancelled(cancel)
             process = subprocess.Popen(['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
                                         '-c', 'approval_policy="never"',
                                         '-c', 'sandbox_workspace_write.network_access=true', '--json',
                                         'Read polish/brief.txt and follow it.'],
                                        cwd=directory, stdin=subprocess.DEVNULL, stdout=log,
-                                       stderr=subprocess.STDOUT, env=env)
-            (directory / 'polish' / 'pid').write_text(str(process.pid) + '\n')
+                                       stderr=subprocess.STDOUT, env=env, start_new_session=True)
             try:
-                code = process.wait(timeout=POLISH_TIMEOUT)
+                code = wait_local(process, directory / 'polish' / 'pid', POLISH_TIMEOUT, cancel)
             except subprocess.TimeoutExpired:
                 # An overloaded upstream can keep Codex reconnecting long after
                 # body.txt is written.
-                process.kill(); process.wait(); code = -9
+                code = -9
             if not out.exists():
                 (directory / 'polish' / 'skipped.txt').write_text(
                     'Codex polish failed (exit ' + str(code) + '); original body kept.\n')
@@ -409,10 +446,13 @@ def polish(result, directory, env, kind='reply'):
     return result
 
 
-def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None):
+def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None):
     require(row['id'] not in {'', '.', '..'} and Path(row['id']).name == row['id'], 'Unsafe local task directory')
     if remote:
         require(re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', row['id']), 'Invalid remote task identity')
+        if remote.get('cancel'):
+            cancel = Path(remote['cancel'])
+    check_cancelled(cancel)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.lock').open('a') as lock:
@@ -467,16 +507,12 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
                     process = subprocess.Popen(cmd + ['--json', RUN_INSTRUCTION], stdin=subprocess.DEVNULL,
                                                stdout=output, stderr=errors, **launch)
-                    (directory / 'pid').write_text(str(process.pid) + '\n')
                     try:
-                        require(process.wait(timeout=timeout) == 0, 'Codex failed; inspect the private run logs')
+                        code = wait_local(process, directory / 'pid', timeout, cancel)
                     except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        process.wait()
                         raise ValueError('Local Codex timed out') from None
+                    require(code == 0, 'Codex failed; inspect the private run logs')
+        check_cancelled(cancel)
         session = None
         for line in events.read_text().splitlines():
             try:
@@ -509,7 +545,8 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 if 'alias_of' in patch: patch['alias_of'] = None
                 patch['new_contact'] = None
         if row['kind'] in {'reply', 'firstcontact'}:
-            raw = polish(raw, directory, env_without_review_key(), row['kind'])
+            raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel)
+        check_cancelled(cancel)
         result = preserve(raw, row, releases, directory)
         envelope = control.sign_review({'schema_version': 1, **binding, 'executor': 'local-codex',
                                         'session_id': session, 'context': context, 'result': result}, control.review_key())
@@ -537,22 +574,22 @@ def options(args):
         return
     require(args.timeout_seconds is None or args.timeout_seconds > 0, 'Invalid Codex timeout')
     opts = {'timeout': args.timeout_seconds} if args.timeout_seconds else {}
-    if args.action == 'run' and args.remote_service is None and args.remote_principal is None:
-        yield opts
-        return
-    require(all(s and s.strip() and not s.startswith('-') for s in (args.remote_service, args.remote_principal)),
-            'Specify both remote service and principal')
-    require(args.remote_root, 'Missing remote root')
-    require(args.remote_poll_seconds > 0, 'Invalid polling interval')
-    require(re.fullmatch(r'[a-z]+', args.remote_reasoning_effort), 'Invalid remote reasoning effort')
-    require(NATIVE.is_file(), 'Build outreach-local-run with cargo build --manifest-path rust/Cargo.toml '
-                              '--release --locked --bin outreach-local-run')
     with tempfile.TemporaryDirectory(prefix='outreach-cancel-') as folder:
         cancel = Path(folder) / 'stop'
         def stop(*_):
             cancel.touch()
-        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
+            if args.action == 'run' and args.remote_service is None and args.remote_principal is None:
+                yield {**opts, 'cancel': cancel}
+                return
+            require(all(s and s.strip() and not s.startswith('-') for s in (args.remote_service, args.remote_principal)),
+                    'Specify both remote service and principal')
+            require(args.remote_root, 'Missing remote root')
+            require(args.remote_poll_seconds > 0, 'Invalid polling interval')
+            require(re.fullmatch(r'[a-z]+', args.remote_reasoning_effort), 'Invalid remote reasoning effort')
+            require(NATIVE.is_file(), 'Build outreach-local-run with cargo build --manifest-path rust/Cargo.toml '
+                                      '--release --locked --bin outreach-local-run')
             yield {**opts, 'remote': {'service': args.remote_service, 'principal': args.remote_principal,
                                       'root': args.remote_root, 'reasoning_effort': args.remote_reasoning_effort,
                                       'github_connection': args.remote_github_connection,
@@ -605,9 +642,8 @@ def pool_adapter(args, kinds, releases, opts):
         return cancel.exists() or any(job.done() and isinstance(job.exception(), CleanupUnconfirmed)
                                       for _, job in jobs.values())
 
-    with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
-         subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          start_new_session=True, env=env_without_review_key()) as scheduler:
+    def serve(workers, scheduler):
+        nonlocal failed
         def send(message):
             print(canonical(message), file=scheduler.stdin, flush=True)
         try:
@@ -655,9 +691,17 @@ def pool_adapter(args, kinds, releases, opts):
         finally:
             if cleanup_error is None:
                 cancel.touch()
-    collect(wait=True)
-    if cleanup_error is not None:
-        raise cleanup_error
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
+             subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True, env=env_without_review_key()) as scheduler:
+            serve(workers, scheduler)
+    finally:
+        # A scheduler or pipe failure can race a worker's cleanup response.
+        collect(wait=True)
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 def main(argv=None):

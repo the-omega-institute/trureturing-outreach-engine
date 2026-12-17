@@ -546,7 +546,7 @@ expansion on the remote machine.
 The operator needs a logged-in NyxID CLI. The remote account needs Codex
 and Node on its login PATH, NyxID access to the selected GitHub connection,
 `/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
-`dd`. The remote prompt uses sequential GitHub API reads
+`dd` and `tail`. The remote prompt uses sequential GitHub API reads
 through NyxID for pinned commits, trees, Contents, blobs and private task
 Releases. For example, after resolving the exact Release asset ID, use the
 selected connection and its configured user service ID when present.
@@ -599,14 +599,21 @@ for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, logs, outputs and staging receipt intact.
 Other revisions have their own counts.
 
-SIGINT or SIGTERM stops admission and asks each worker to clean up. On
-timeout or interruption the remote executor tries once to retrieve only
-the logs before cleanup. Polling checks the worker's owner token and
-rechecks the exit status if the worker disappears. Cleanup checks a live
-leader's PID, group and owner, and signals only the recorded process group.
-Even after success it sends TERM and then KILL if needed to remaining
-members and confirms the group is empty before removing the run. A local
-Codex timeout also kills the recorded local process group.
+SIGINT, SIGTERM or SIGHUP stops admission and asks each worker to clean up.
+Local Codex and polish workers check for cancellation every 200 ms. On
+timeout or interruption they send TERM to the recorded group, allow one
+second for shutdown, then send KILL and reap the leader.
+
+The remote executor retries a failed status request up to five times with
+backoff within the run deadline. A successful poll resets the retry count.
+The worker shell stays alive after publishing status. Cleanup checks the
+leader's PID, group and owner token before each group signal and confirms
+the group is empty before removing the run.
+
+After failure or timeout, diagnostic recovery takes the tail of each log
+with a combined archive limit of 16 MiB and a 20-second deadline. A new
+interruption stops further slices. If already interrupted, the executor
+tries to recover just one 512 KiB slice within five seconds before cleanup.
 
 If NyxID cannot confirm cleanup, the pool stops admitting tasks and lets
 other workers finish before reporting the error. Reconcile the original

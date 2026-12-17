@@ -19,14 +19,30 @@ struct Fake {
 impl Exec for Fake {
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
+        if script.contains("echo running") && self.fault.starts_with("poll-") {
+            let n = self
+                .scripts
+                .borrow()
+                .iter()
+                .filter(|s| s.contains("echo running"))
+                .count();
+            if self.fault == "poll-recover" {
+                match n {
+                    6 => return Ok("running".into()),
+                    12 => return Ok("0".into()),
+                    _ => (),
+                }
+            }
+            return failure("Transient exec failure");
+        }
         // These tests supply a synthetic PID. Never send it a real signal.
         let signals = match self.fault {
             "race" => r#"printf '0\n' > "$lock/status"; return 1"#,
             "deadline" => r#"printf '0\n' > "$lock/status"; return 0"#,
-            "owner" | "pgid" | "stuck" | "children" => {
+            "owner" | "pgid" | "stuck" | "children" | "reuse" | "missing" => {
                 r#"
                 if test "$1" = -0; then
-                    if test "$2" = "$pid"; then test ! -f "$lock/status"; return; fi
+                    if test "$2" = "$pid"; then test ! -f "$HOME/gone"; return; fi
                     test ! -f "$HOME/empty"; return
                 fi
                 echo "$*" >> "$HOME/signals"
@@ -67,10 +83,12 @@ impl Exec for Fake {
         } else {
             "echo \"$pid\""
         };
-        let owner = if self.fault == "owner" {
-            "echo unrelated"
-        } else {
-            "echo worker \"$owner\""
+        let owner = match self.fault {
+            "owner" => "echo unrelated",
+            "reuse" => {
+                r#"if test -f "$HOME/signals"; then echo unrelated; else echo worker "$owner"; fi"#
+            }
+            _ => "echo worker \"$owner\"",
         };
         let mut command = args[6]
             .replace("/bin/zsh -lc", shell)
@@ -78,6 +96,9 @@ impl Exec for Fake {
             .replace("ps -ww -p \"$pid\" -o command=", owner);
         if self.fault == "oversize" && script.contains("wc -c") {
             return Ok(format!("268435457\n{}", "0".repeat(64)));
+        }
+        if self.fault == "oversize-logs" && script.contains("wc -c") {
+            return Ok(format!("16777217\n{}", "0".repeat(64)));
         }
         if self.fault == "upload" && script.contains("base64 -D") {
             command = command.replace("shasum -a 256", "echo bad");
@@ -339,6 +360,62 @@ fn cancellation_during_transfer_recovers_only_logs() {
 }
 
 #[test]
+fn failure_logs_are_tailed_bounded_and_interruptible() {
+    for fault in ["cancel", "cancel-transfer", "oversize-logs", "tails"] {
+        let exec = fake(fault);
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        run.reserve().unwrap();
+        let dir = home.join("fixture root's/job-r42");
+        let mut payload = vec![b'x'; 9 * 1024 * 1024];
+        fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut payload[..1_600_000])
+            .unwrap();
+        payload.extend_from_slice(b"last diagnostic");
+        fs::write(dir.join("codex.jsonl"), &payload).unwrap();
+        fs::write(dir.join("codex.stderr.log"), "error").unwrap();
+        if fault == "cancel" {
+            fs::write(&cancel, "").unwrap();
+        }
+        let result = run.download(false);
+        let slices = exec
+            .scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("dd if="))
+            .count();
+        match fault {
+            "oversize-logs" => {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Invalid Codex output metadata"
+                );
+                assert_eq!(slices, 0);
+            }
+            "cancel-transfer" => {
+                assert_eq!(result.unwrap_err().to_string(), "Remote run interrupted");
+                assert_eq!(slices, 1);
+                assert!(!home.join("codex.jsonl").exists());
+            }
+            _ => {
+                result.unwrap();
+                let log = fs::read(home.join("codex.jsonl")).unwrap();
+                assert!(payload.ends_with(&log) && log.ends_with(b"last diagnostic"));
+                assert!(log.len() < 8 * 1024 * 1024);
+                if fault == "cancel" {
+                    assert_eq!(slices, 1);
+                    assert!(log.len() < 256 * 1024);
+                } else {
+                    assert!(slices > 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn default_deadline_bounds_a_still_owned_worker() {
     let exec = fake("children");
     let cancel = exec.home.path().join("stop");
@@ -366,6 +443,68 @@ fn poll_collects_a_status_written_during_the_liveness_check() {
     )
     .unwrap();
     assert_eq!(run.poll(4242, monotonic()).unwrap(), 0);
+}
+
+#[test]
+fn poll_retries_transient_exec_failures_and_resets_only_after_success() {
+    for fault in ["poll-recover", "poll-down"] {
+        let exec = fake(fault);
+        let cancel = exec.home.path().join("stop");
+        let run = runner(&exec, &cancel);
+        let status = run.poll(4242, monotonic());
+        if fault == "poll-recover" {
+            assert_eq!(status.unwrap(), 0);
+            assert_eq!(exec.scripts.borrow().len(), 12);
+        } else {
+            assert_eq!(status.unwrap_err().to_string(), "Transient exec failure");
+            assert_eq!(exec.scripts.borrow().len(), 6);
+        }
+    }
+}
+
+#[test]
+fn leader_stays_alive_after_publishing_status_until_verified_cleanup() {
+    let exec = fake("");
+    let cancel = exec.home.path().join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    let pid = run.launch(&["true".into()]).unwrap();
+    assert_eq!(run.poll(pid, monotonic()).unwrap(), 0);
+    thread::sleep(Duration::from_millis(100));
+    run.checked(&format!("kill -0 {pid}")).unwrap();
+    run.cleanup(Some(pid)).unwrap();
+    cleaned(&exec);
+}
+
+#[test]
+fn cleanup_refuses_an_unowned_group_even_after_status_or_term() {
+    for fault in ["missing", "reuse"] {
+        let exec = fake(fault);
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        run.reserve().unwrap();
+        let lock = home.join("fixture root's/.job.lock");
+        fs::write(lock.join("pid"), "4242").unwrap();
+        fs::write(lock.join("status"), "0").unwrap();
+        if fault == "missing" {
+            fs::write(home.join("gone"), "").unwrap();
+        }
+        assert!(run.cleanup(Some(4242)).is_err());
+        assert!(home.join("fixture root's/job-r42").exists());
+        if fault == "reuse" {
+            assert_eq!(
+                fs::read_to_string(home.join("signals")).unwrap(),
+                "-TERM -4242\n"
+            );
+            // The original group is now empty, while the unrelated PID lives on.
+            fs::write(home.join("empty"), "").unwrap();
+            run.cleanup(Some(4242)).unwrap();
+            cleaned(&exec);
+        } else {
+            assert!(!home.join("signals").exists());
+        }
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::{
 pub use transport::{Exec, Nyx, monotonic};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+const POLL_RETRIES: u32 = 5;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn failure<T>(reason: &'static str) -> Result<T> {
@@ -126,7 +127,11 @@ run_identity > "$lock/identity"
     }
 
     fn call(&self, body: &str) -> Result<String> {
-        self.exec.execute(&format!(
+        self.call_until(body, None)
+    }
+
+    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
+        let script = format!(
             r#"{}
 test ! -L "$lock" && test ! -L "$run" || exit 1
 test ! -L "$lock/owner"
@@ -135,7 +140,11 @@ test -s "$lock/identity"
 test "$(run_identity)" = "$(cat "$lock/identity")"
 {body}"#,
             self.paths()?
-        ))
+        );
+        match deadline {
+            Some(end) => self.exec.execute_until(&script, end),
+            None => self.exec.execute(&script),
+        }
     }
 
     fn checked(&self, body: &str) -> Result<()> {
@@ -165,16 +174,20 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
             .join(" ");
         // setsid makes the recorded child its own process group. Its last
         // argument binds this launch to the reservation even after PID reuse.
+        // Keep the shell alive through status publication and TERM so cleanup
+        // can verify the leader again before escalating against descendants.
         let worker = format!(
             r#"
 cd "$1" || exit 1
 unset OUTREACH_REVIEW_KEY OUTREACH_REVIEW_KEY_FILE GITHUB_ACTIONS
+trap ':' TERM
 rc=0
 {argv} || rc=$?
 printf '%s\n' "$rc" > "$2/status.tmp"
 rm -f ./exit.status
 printf '%s\n' "$rc" > ./exit.status
 mv "$2/status.tmp" "$2/status"
+while test -d "$2"; do sleep 5 || :; done
 "#
         );
         let response = self.call(&format!(
@@ -200,20 +213,38 @@ echo "$pid"
 
     fn poll(&self, pid: u32, start: Instant) -> Result<u8> {
         let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
-        loop {
-            self.check_cancelled()?;
-            let final_poll = start.elapsed() >= timeout;
-            let response = self.call(&format!(
-                r#"
-pid={}
+        let mut failures = 0;
+        let probe = format!(
+            r#"
+pid={pid}
 test "$(cat "$lock/pid")" = "$pid"
 if test -f "$lock/status"; then cat "$lock/status"
 elif kill -0 "$pid" 2>/dev/null && owns_worker; then echo running
 elif test -f "$lock/status"; then cat "$lock/status"
 else echo lost; fi
-"#,
-                quote(&pid.to_string())
-            ))?;
+"#
+        );
+        loop {
+            self.check_cancelled()?;
+            let final_poll = start.elapsed() >= timeout;
+            // Only retry failed read-only execs. An explicit lost worker
+            // or malformed status is a definitive response.
+            let response = match self.call(&probe) {
+                Ok(response) => response,
+                Err(_) if !final_poll && failures < POLL_RETRIES => {
+                    let delay = Duration::from_secs(1 << failures);
+                    failures += 1;
+                    wait(
+                        self.cancel,
+                        delay
+                            .min(self.interval)
+                            .min(timeout.saturating_sub(start.elapsed())),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            failures = 0;
             if response.trim() != "running" {
                 return response
                     .trim()
@@ -240,12 +271,9 @@ group_alive() {{
     kill -0 -- "-$pid" 2>/dev/null || kill -0 "-$pid" 2>/dev/null
 }}
 check_leader() {{
-    if kill -0 "$pid" 2>/dev/null; then
-        group=$(ps -p "$pid" -o pgid= | tr -d ' ') || :
-        if test "$group" != "$pid" || ! owns_worker; then
-            ! kill -0 "$pid" 2>/dev/null || exit 1
-        fi
-    fi
+    kill -0 "$pid" 2>/dev/null || exit 1
+    group=$(ps -p "$pid" -o pgid= | tr -d ' ')
+    test "$group" = "$pid" && owns_worker || exit 1
 }}
 if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat "$lock/owner")" != "$owner"; then :; else
     if test -n "$expected" || test -f "$lock/pid"; then
@@ -254,9 +282,11 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
         case "$pid" in ''|*[!0-9]*) exit 1;; esac
         test "$pid" -gt 1
         test -z "$expected" || test "$pid" = "$expected"
-        check_leader
-        # A completed leader can leave children in its session.
+        # Remember verification across a lost cleanup reply. An unrelated
+        # PID alone cannot keep a previously stopped, empty group alive.
         if group_alive; then
+            check_leader
+            printf '%s\n' "$pid" > "$lock/stopping"
             kill -TERM "-$pid" 2>/dev/null || ! group_alive || exit 1
             sleep 1
             if group_alive; then
@@ -264,6 +294,8 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
                 kill -KILL "-$pid" 2>/dev/null || ! group_alive || exit 1
                 sleep 1
             fi
+        else
+            test "$(cat "$lock/stopping")" = "$pid" || exit 1
         fi
         ! group_alive || exit 1
     fi

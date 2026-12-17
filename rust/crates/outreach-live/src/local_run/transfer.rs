@@ -1,6 +1,6 @@
 //! Transfer only the three prepared inputs and the four Codex outputs. Never
 //! unpack untrusted tar headers, links or file modes over the local workspace.
-use super::{Exec, Result, Run, failure, quote};
+use super::{Exec, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -8,12 +8,13 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Component, Path},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const UPLOAD: usize = 30_000; // 40,000 base64 characters, leaving space for JSON and shell quoting.
 const SLICE: usize = 512 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
+const MAX_LOG_ARCHIVE: usize = 16 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const LOGS: [&str; 2] = ["codex.jsonl", "codex.stderr.log"];
@@ -54,43 +55,72 @@ rm -f "$lock/input.b64" "$lock/input.tgz"
     }
 
     pub(super) fn download(&self, success: bool) -> Result<()> {
-        let files = if success {
-            self.check_cancelled()?;
-            "set -- result.json codex.jsonl codex.stderr.log\nif test -e deliverables || test -L deliverables; then set -- \"$@\" deliverables; fi"
+        // A pending interrupt allows a single small diagnostic slice. A new
+        // interrupt during a longer log recovery stops the transfer.
+        let interrupted = !success && self.cancel.try_exists()?;
+        let (limit, deadline) = if success {
+            (MAX_ARCHIVE, None)
+        } else if interrupted {
+            (SLICE, Some(monotonic() + Duration::from_secs(5)))
         } else {
-            "set -- codex.jsonl codex.stderr.log"
+            (MAX_LOG_ARCHIVE, Some(monotonic() + Duration::from_secs(20)))
         };
-        let meta = self.call(&format!(
-            r#"
+        let check = || {
+            if !interrupted {
+                self.check_cancelled()?;
+            }
+            if deadline.is_some_and(|end| monotonic() >= end) {
+                return failure("Log recovery timed out");
+            }
+            Ok(())
+        };
+        check()?;
+        let files = if success {
+            "set -- result.json codex.jsonl codex.stderr.log\nif test -e deliverables || test -L deliverables; then set -- \"$@\" deliverables; fi".to_owned()
+        } else {
+            // Reserve room for tar headers and incompressible data.
+            let tail = (limit - 32 * 1024) / LOGS.len();
+            format!(
+                r#"set -- codex.jsonl codex.stderr.log
+mkdir "$lock/logs"
+for log do
+    test -f "$log" && test ! -L "$log" || exit 1
+    tail -c {tail} "$log" > "$lock/logs/$log"
+done
+cd "$lock/logs""#
+            )
+        };
+        let meta = self.call_until(
+            &format!(
+                r#"
 cd "$run"
 {files}
 COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz" "$@"
 wc -c < "$lock/output.tgz"
 shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
 "#
-        ))?;
+            ),
+            deadline,
+        )?;
         let mut fields = meta.split_whitespace();
         let size: usize = fields
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or("Missing output length")?;
         let expected = fields.next().ok_or("Missing output checksum")?;
-        if !(1..=MAX_ARCHIVE).contains(&size) || expected.len() != 64 || fields.next().is_some() {
+        if !(1..=limit).contains(&size) || expected.len() != 64 || fields.next().is_some() {
             return failure("Invalid Codex output metadata");
         }
         let temp = tempfile::tempdir_in(self.directory)?;
         let mut archive = tempfile::tempfile_in(temp.path())?;
         let mut sha = Sha256::new();
         for (index, offset) in (0..size).step_by(SLICE).enumerate() {
-            // A log-only recovery must work even with a pending interruption.
-            if success {
-                self.check_cancelled()?;
-            }
-            let encoded = self.call(&format!(
+            check()?;
+            let encoded = self.call_until(&format!(
                 "dd if=\"$lock/output.tgz\" bs={} skip={} count=1 2>/dev/null | base64 | tr -d '\\r\\n'",
                 quote(&SLICE.to_string()),
                 quote(&index.to_string())
-            ))?;
+            ), deadline)?;
             let bytes = STANDARD
                 .decode(encoded.trim())
                 .map_err(|_| "Malformed Codex output slice")?;
@@ -104,10 +134,9 @@ shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
             return failure("Codex output checksum mismatch");
         }
         archive.rewind()?;
+        check()?;
         unpack(archive, temp.path(), success)?;
-        if success {
-            self.check_cancelled()?;
-        }
+        check()?;
         // result.json is the existing resume marker. Install it last, only
         // after the complete archive, session log and artifacts are in place.
         for name in LOGS {
@@ -131,7 +160,11 @@ fn unpack(archive: File, target: &Path, success: bool) -> Result<()> {
     // Bound decoded tar metadata and padding as well as extracted file data.
     let decoded = GzDecoder::new(archive).take(MAX_EXTRACTED + 64 * 1024 * 1024);
     let mut tar = tar::Archive::new(decoded);
-    let mut remaining = MAX_EXTRACTED;
+    let mut remaining = if success {
+        MAX_EXTRACTED
+    } else {
+        MAX_LOG_ARCHIVE as u64
+    };
     for (index, entry) in tar.entries()?.enumerate() {
         if index >= MAX_ENTRIES {
             return failure("Too many Codex output entries");

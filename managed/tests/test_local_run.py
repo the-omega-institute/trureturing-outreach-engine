@@ -1,6 +1,6 @@
 """Local execution uses immutable task inputs and the coordinator's trust boundary."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import fcntl
 import hashlib
 import io
@@ -329,15 +329,20 @@ class LocalRunTests(unittest.TestCase):
             self.assertTrue(kwargs['start_new_session'])
             # Start the timeout only once the child has inherited the lock.
             kwargs['stdout'] = subprocess.PIPE
-            process = popen(['sh', '-c', 'sleep 10 & echo "$!"; wait'], **kwargs)
+            process = popen(['sh', '-c', 'trap "" TERM; sleep 10 & echo "$!"; wait'], **kwargs)
             with process.stdout as ready:
                 self.assertTrue(ready.readline().strip().isdigit())
             return process
         with patch.object(subprocess, 'Popen', side_effect=launch), \
              patch.object(os, 'killpg', wraps=os.killpg) as kill, self.assertRaisesRegex(ValueError, 'timed out'):
             local_run.execute(self.row, self.remote, self.directory, {}, None, timeout=0.05)
-        kill.assert_called_once_with(int((self.directory / 'pid').read_text()), signal.SIGKILL)
-        with (self.directory / '.lock').open() as lock:
+        pid = int((self.directory / 'pid').read_text())
+        self.assertEqual([call.args for call in kill.call_args_list],
+                         [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
+        self.assert_unlocked(self.directory)
+
+    def assert_unlocked(self, directory):
+        with (directory / '.lock').open() as lock:
             deadline = time.monotonic() + 2
             while True:
                 try:
@@ -347,6 +352,38 @@ class LocalRunTests(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail('Child retained the task lock')
                     time.sleep(0.01)
+
+    def test_local_interrupt_stops_unlimited_worker_and_skips_queued_task(self):
+        self.ledger.tasks.add(request('job-2', 'other'))
+        snapshot = (self.ledger, self.ledger.tasks.all(), {})
+        popen = subprocess.Popen
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous = signal.getsignal(sig)
+            directory = self.directory / 'local-runs/job-1'
+            def launch(command, **kwargs):
+                self.assertEqual(command[0], 'codex')
+                kwargs['stdout'] = subprocess.PIPE
+                process = popen(['sh', '-c', 'sleep 10 & echo "$!"; wait'], **kwargs)
+                with process.stdout as ready:
+                    self.assertTrue(ready.readline().strip().isdigit())
+                os.kill(os.getpid(), sig)
+                return process
+            with patch.object(control, 'Releases', return_value=self.remote), \
+                 patch.object(local_run, 'snapshot', return_value=nullcontext(snapshot)), \
+                 patch.object(local_run, 'prepare', side_effect=lambda row, *_: row), \
+                 patch.object(subprocess, 'Popen', side_effect=launch) as launched, \
+                 patch.object(os, 'killpg', wraps=os.killpg) as kill, \
+                 redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as error:
+                local_run.main(['run', '--task', 'job-1', '--task', 'job-2', '--workspace', str(self.directory)])
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(log.getvalue().count('Local Codex interrupted'), 2, log.getvalue())
+            launched.assert_called_once()
+            pid = int((directory / 'pid').read_text())
+            self.assertEqual([call.args for call in kill.call_args_list],
+                             [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
+            self.assert_unlocked(directory)
+            self.assertFalse((directory / 'staged.json').exists())
+            self.assertEqual(signal.getsignal(sig), previous)
 
     def test_executor_takeover_writes_failed_execution_binding(self):
         self.failed_row()
@@ -440,7 +477,8 @@ class LocalRunTests(unittest.TestCase):
         active = maximum = started = 0
         directories = []
 
-        def execute(row, releases, directory, config, capacity):
+        def execute(row, releases, directory, config, capacity, *, cancel):
+            self.assertFalse(cancel.exists())
             nonlocal active, maximum, started
             with lock:
                 active += 1

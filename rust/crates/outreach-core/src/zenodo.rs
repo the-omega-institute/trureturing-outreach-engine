@@ -15,8 +15,9 @@ pub fn windows() -> Value {
     object([
         ("schema", WINDOWS_SCHEMA.into()),
         ("request_ms", REQUEST_MS.into()),
-        // A parent response can require a fresh parent, draft and parent check.
-        ("newversion_ms", (4 * REQUEST_MS).into()),
+        // A malformed first parent read can require another parent GET,
+        // a draft GET and a final check of the parent after the POST.
+        ("newversion_ms", (5 * REQUEST_MS).into()),
         ("publish_ms", (2 * REQUEST_MS).into()),
     ])
 }

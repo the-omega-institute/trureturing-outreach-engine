@@ -4,7 +4,7 @@ use crate::{Error, Result, Value, gates::instant_micros, object, zenodo::Failure
 
 pub const SCHEMA: &str = "outreach.discovery.v1";
 pub const CANDIDATE_SCHEMA: &str = "outreach.discovery-candidate.v1";
-// Per-inventory ceiling. The host also supplies the time left since job start.
+// Whole-discovery ceiling. The host reserves the creation window first.
 const DISCOVERY_MS: u64 = 8 * 60 * 1000;
 const MIN_DISCOVERY_MS: u64 = 60_000;
 const INTERRUPTIONS_PER_ATTEMPT: u64 = 6;
@@ -128,7 +128,7 @@ fn begin(entry: &mut Value, mut detail: Value, stamp: &Value) -> Result<()> {
     Ok(())
 }
 
-fn finish(entry: &mut Value, mut detail: Value, stamp: &Value, post: bool) -> Result<()> {
+fn finish(entry: &mut Value, mut detail: Value, stamp: &Value, count_attempt: bool) -> Result<()> {
     let reason = detail["reason"].as_str().unwrap_or_default();
     let failure = match reason {
         "deadline" => Some(Failure::Timeout),
@@ -165,7 +165,7 @@ fn finish(entry: &mut Value, mut detail: Value, stamp: &Value, post: bool) -> Re
     } else {
         remove(&mut detail, "candidate_id");
         remove(entry, "discovery_transient_failures");
-        if !post {
+        if count_attempt {
             entry["discovery_attempts"] = count.saturating_add(1).into();
         }
     }
@@ -174,7 +174,7 @@ fn finish(entry: &mut Value, mut detail: Value, stamp: &Value, post: bool) -> Re
     } else {
         remove(entry, "discovery_pending");
     }
-    if !post && !keep_empty && !success {
+    if count_attempt && !keep_empty && !success {
         remove(entry, "discovery_empty_at");
     }
     if !success {
@@ -203,9 +203,20 @@ pub fn request(input: &Value) -> Result<Value> {
         Some("begin") if budget < MIN_DISCOVERY_MS => budget = 0,
         Some("begin") => begin(&mut entry, detail, stamp)?,
         Some("finish") if entry["discovery"]["reason"] == "running" => {
+            finish(&mut entry, detail, stamp, true)?
+        }
+        // A complete inventory authorized creation, but the host could no
+        // longer fit the POST. Keep the original empty clock and retry.
+        Some("defer")
+            if entry["discovery"]["reason"] == "running"
+                && matches!(
+                    detail["reason"].as_str(),
+                    Some("empty" | "newversion_no_draft")
+                ) =>
+        {
             finish(&mut entry, detail, stamp, false)?
         }
-        Some("post") => finish(&mut entry, detail, stamp, true)?,
+        Some("post") => finish(&mut entry, detail, stamp, false)?,
         _ => return Err(Error::new("Invalid discovery operation")),
     }
     if let Some(id) = entry["discovery"].get("candidate_id")
@@ -270,6 +281,46 @@ mod tests {
                 assert_eq!(response["entry"]["discovery_transient_failures"], 1);
             }
         }
+    }
+
+    #[test]
+    fn deferring_a_ready_creation_preserves_the_empty_witness_and_attempt_count() {
+        for reason in ["empty", "newversion_no_draft"] {
+            let mut entry = start(5);
+            let empty = "2026-01-01T01:00:00Z";
+            entry["discovery_empty_at"] = empty.into();
+            for _ in 0..2 {
+                entry = checkpoint(entry, "defer", &format!(r#"{{"reason":"{reason}"}}"#));
+                assert_eq!(entry["discovery_attempts"], 5);
+                assert_eq!(entry["discovery_empty_at"], empty);
+                assert!(entry.get("creation_retry_attempted_at").is_none());
+                assert!(entry.get("discovery_transient_failures").is_none());
+                assert!(pending(&entry));
+                entry = checkpoint(entry, "begin", "{}");
+            }
+            let failed = checkpoint(entry, "finish", r#"{"reason":"page_cap"}"#);
+            assert_eq!(failed["discovery_attempts"], 6);
+        }
+    }
+
+    #[test]
+    fn interruption_after_a_timeout_uses_the_shared_transient_count() {
+        let timed_out = checkpoint(start(0), "finish", r#"{"reason":"deadline"}"#);
+        let interrupted = checkpoint(timed_out, "begin", "{}");
+        assert!(!due(
+            &interrupted,
+            Some(3600),
+            &"2026-02-01T01:59:59Z".into()
+        ));
+        assert!(due(
+            &interrupted,
+            Some(3600),
+            &"2026-02-01T02:00:00Z".into()
+        ));
+        let resumed = checkpoint(interrupted, "begin", "{}");
+        assert_eq!(resumed["discovery_transient_failures"], 2);
+        assert_eq!(resumed["discovery"]["interruptions"], 1);
+        assert_eq!(resumed["discovery_attempts"], 0);
     }
 
     #[test]

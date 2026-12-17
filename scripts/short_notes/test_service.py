@@ -729,16 +729,48 @@ class ServiceTests(unittest.TestCase):
             clock.monotonic.return_value = 0
             before = copy.deepcopy(self.state())
             with patch.object(self.gh, 'save_state', wraps=self.gh.save_state) as save:
-                skipped = s.drain(self.catalog, self.gh, self.zenodo, self.pages, budget_seconds=59)
+                skipped = s.drain(self.catalog, self.gh, self.zenodo, self.pages, budget_seconds=149)
                 save.assert_not_called()
             self.assertEqual(skipped['failed'], [])
             self.assertEqual(self.state(), before)
-            deferred = s.drain(self.catalog, self.gh, self.zenodo, self.pages, budget_seconds=60)
+            deferred = s.drain(self.catalog, self.gh, self.zenodo, self.pages, budget_seconds=150)
         self.assertEqual(deferred['failed'], [])
         entry = self.state()['versions']['1']
         self.assertEqual((entry['record_id'], entry['phase']), (1, 'uploading'))
         self.assertEqual(self.ci()[1]['processed'], 1)
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_deferred_publishing_after_scheduled_upload_retry_requeues_the_same_request(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        path = '/deposit/depositions/1'
+        self.zenodo.fail_after = ('PUT', path)
+        self.assertEqual(self.ci()[0], 1)
+        self.age_creation(7200)
+        state = self.state()
+        delivery, = state['deliveries'].values()
+        delivery['updated_at'] = state['versions']['1']['requested_at']
+        self.gh.save_state(w.tag_for('alpha'), state)
+        original = self.gh.save_state
+
+        def slow_save(tag, value):
+            original(tag, value)
+            if value['versions']['1']['phase'] == 'publishing':
+                clock.monotonic.return_value = 91
+
+        with (patch.object(s, 'time', wraps=s.time) as clock, patch.object(w, 'time', clock),
+              patch.object(self.gh, 'save_state', side_effect=slow_save)):
+            clock.monotonic.return_value = 0
+            result = s.drain(self.catalog, self.gh, self.zenodo, self.pages, budget_seconds=180)
+        self.assertEqual((result['processed'], result['failed'], result['remaining']), (0, [], 1))
+        state = self.state()
+        self.assertEqual(state['versions']['1']['phase'], 'publishing')
+        delivery, = state['deliveries'].values()
+        self.assertEqual((delivery['status'], delivery['attempts']), ('queued', 1))
+        self.assertEqual(self.ci()[1]['processed'], 1)
+        self.assertEqual(self.state()['versions']['1']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+        self.assertEqual(self.zenodo.calls.count(('POST', path + '/actions/publish')), 1)
 
     def test_a_failed_note_does_not_prevent_an_independent_note(self):
         self.catalog = catalog('alpha', 'beta')

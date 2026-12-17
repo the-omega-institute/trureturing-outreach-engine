@@ -786,9 +786,9 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
             mark_delivery(gh, row, 'archived')
             accepted.append(row)
         except w.DeliveryBudgetExhausted as deferred:
-            # The old failed creation no longer describes this request once it
-            # has acquired a verified handle. Resume it as an ordinary upload.
-            if deferred.acquired_draft and row['status'] == 'failed':
+            # A failed creation or upload no longer describes the request
+            # once it has a new handle or has advanced to publication.
+            if row['status'] == 'failed' and (deferred.acquired_draft or deferred.phase == 'publishing'):
                 mark_delivery(gh, row, 'queued')
             break
         except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:

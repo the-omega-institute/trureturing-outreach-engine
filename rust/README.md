@@ -749,13 +749,15 @@ observations, monotonic time and private Release persistence. The GET plan
 limits three attempts and their backoff to 90 seconds, caps numeric
 `Retry-After` at 20 seconds and never replays a write. The publication
 windows reserve time for each request and the reads after a POST.
-Discovery requires at least one minute of the job budget and runs for at
-most eight minutes, shortened to the remaining time since job start.
+Discovery requires at least one minute after reserving the creation POST
+and up to four reconciliation reads for a new version. Discovery ends after
+eight minutes or when that remaining time runs out, whichever comes first.
+A budget deferral costs no attempt.
 Scheduling and the next checkpoint count an unfinished read as one timeout.
-Six consecutive interruptions cost one ordinary attempt.
-Timeouts, connection failures, HTTP 429, 5xx and deadline expiry use a
-separate exponential backoff capped at one day. They leave the six ordinary
-discovery attempts intact. A partial inventory supplies no empty observation.
+Interruptions share the transient-failure counter with timeouts, connection
+failures, HTTP 429, 5xx and deadline expiry. The default backoff doubles from
+one hour to a maximum of one day. Six consecutive interruptions cost one
+ordinary attempt. A partial inventory supplies no empty observation.
 Recovery rereads a retained candidate and checks fresh listings from page one.
 Scheduled upload recovery requires the failed request and the existing
 deposition handle. The outcome judge projects only HTTP status numbers,

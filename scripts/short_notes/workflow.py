@@ -486,9 +486,10 @@ class DiscoveryDeadline(TimeoutError):
 class DeliveryBudgetExhausted(RuntimeError):
     """Defer to the next drain without recording a provider failure."""
 
-    def __init__(self, message, *, acquired_draft=False):
+    def __init__(self, message, *, acquired_draft=False, phase=None):
         super().__init__(message)
         self.acquired_draft = acquired_draft
+        self.phase = phase
 
 
 _discovery_deadline = ContextVar('discovery_deadline', default=None)
@@ -937,7 +938,10 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
     counts = {'draft_candidates': 0, 'published_candidates': 0, 'pages': 0, 'skipped_submitted': 0}
     private = creation_diagnostics(entry.get('discovery'))
     started = time.monotonic()
-    clock = {} if drain_deadline is None else {'remaining_ms': max(0, int((drain_deadline - started) * 1000))}
+    clock = {}
+    if drain_deadline is not None:
+        reserve = publication_windows()['newversion_ms' if previous else 'request_ms']
+        clock['remaining_ms'] = max(0, int((drain_deadline - started) * 1000) - reserve)
     budget = discovery_checkpoint('begin', entry, {**counts, **private}, **clock)
     save(state)
 
@@ -1200,7 +1204,7 @@ def reconcile_creation(note, package, directory, state, entry, previous, save, z
         if not publication_fits(drain_deadline, 'newversion' if previous else 'request'):
             # We observed an empty inventory, but cannot spend the single POST permit.
             reason = 'newversion_no_draft' if previous else 'empty'
-            discovery_checkpoint('finish', entry, {**counts, **private, 'reason': reason})
+            discovery_checkpoint('defer', entry, {**counts, **private, 'reason': reason})
             save(state)
             raise DeliveryBudgetExhausted('Insufficient time for replacement creation')
         discovery_checkpoint('finish', entry, {**counts, **private})
@@ -1235,10 +1239,11 @@ def publication_fits(deadline, operation='request'):
     return deadline - time.monotonic() >= window / 1000
 
 
-def publication_request(zenodo, *args, deadline=None, acquired_draft=False):
+def publication_request(zenodo, *args, deadline=None, acquired_draft=False, phase=None):
     """Tag only failures from the Zenodo transport, including injected ports."""
     if not publication_fits(deadline):
-        raise DeliveryBudgetExhausted('Insufficient time for Zenodo request', acquired_draft=acquired_draft)
+        raise DeliveryBudgetExhausted('Insufficient time for Zenodo request',
+                                      acquired_draft=acquired_draft, phase=phase)
     try:
         return zenodo.request(*args)
     except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
@@ -1246,8 +1251,10 @@ def publication_request(zenodo, *args, deadline=None, acquired_draft=False):
         raise
 
 
-def create_deposition(metadata, state, entry, previous, save, zenodo, note, *, drain_deadline=None):
-    request = partial(publication_request, zenodo, deadline=drain_deadline)
+def create_deposition(metadata, state, entry, previous, save, zenodo, note):
+    # Both callers reserved the POST and its reconciliation reads before
+    # saving the intent. A slow save must not consume the only retry.
+    request = partial(publication_request, zenodo)
     try:
         response = (request('POST', f"/deposit/depositions/{previous['record_id']}/actions/newversion")
                     if previous else request('POST', '/deposit/depositions', {'metadata': metadata}))
@@ -1291,8 +1298,6 @@ def create_deposition(metadata, state, entry, previous, save, zenodo, note, *, d
                 reason = ('malformed' if decision['action'] in {'read', 'read_parent'} else decision['action'])
                 if reason == 'newversion_no_draft' and 'creation_retry_attempted_at' in entry:
                     reason = 'retry_consumed'
-        except DeliveryBudgetExhausted:
-            raise
         except Exception as error:
             reason = 'read_error'
             failure['error_class'] = zenodo_class(error)
@@ -1391,14 +1396,14 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
         state['versions'][revision] = entry
         save(state)
         if not entry.get('record_id'):
-            create_deposition(metadata, state, entry, previous, save, zenodo, note, drain_deadline=drain_deadline)
+            create_deposition(metadata, state, entry, previous, save, zenodo, note)
     elif not entry.get('record_id'):
         if discover and recover_record is None and reuse_draft_from is None:
             record = discover_creation(note, package, directory, state, entry, previous, save, zenodo, recovery_seconds,
                                        retained_states=retained_states, discovery_max_pages=discovery_max_pages,
                                        drain_deadline=drain_deadline)
             if record is None:
-                create_deposition(metadata, state, entry, previous, save, zenodo, note, drain_deadline=drain_deadline)
+                create_deposition(metadata, state, entry, previous, save, zenodo, note)
         elif recover_record is None:
             raise RuntimeError('Uncertain Zenodo creation: inspect the account and rerun with --recover-record ID; no second deposit was created')
         else:
@@ -1419,7 +1424,11 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
             entry.pop('discovery', None)
             save(state)
     path = f"/deposit/depositions/{entry['record_id']}"
-    request = partial(publication_request, zenodo, deadline=drain_deadline, acquired_draft=not had_record)
+
+    def request(*args):
+        return publication_request(zenodo, *args, deadline=drain_deadline,
+                                   acquired_draft=not had_record, phase=entry['phase'])
+
     record = request('GET', path)
     observed = {key: record.get(key) for key in ('id', 'submitted')} if isinstance(record, dict) else {}
     action = recovery_policy('outreach.zenodo-readback.v1', entry={'record_id': entry['record_id']},
@@ -1446,11 +1455,12 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
             return state
         if not publication_fits(drain_deadline, 'publish'):
             raise DeliveryBudgetExhausted('Insufficient time for Zenodo publication and verification',
-                                          acquired_draft=not had_record)
+                                          acquired_draft=not had_record, phase=entry['phase'])
         entry['phase'] = 'publishing'
         save(state)
         request('POST', path + '/actions/publish')
-        record = request('GET', path)
+        # The publication window already includes verification of this POST.
+        record = publication_request(zenodo, 'GET', path)
     check_remote_files(record, package, directory)
     if not record.get('submitted') or not record.get('doi'):
         raise ValueError('Zenodo has not returned a published DOI')

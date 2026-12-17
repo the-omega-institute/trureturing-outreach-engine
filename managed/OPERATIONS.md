@@ -903,15 +903,25 @@ supplies an empty observation; only the complete fallback can do so.
 
 The 15-minute delivery budget starts at the first step of the 18-minute job.
 Checkout, data preparation and the native build count against it. The worker
-checks for 90 seconds before each Zenodo request outside discovery, including
-each file deletion and upload. Before publishing it reserves two request
-windows for the POST and verification. Before creating a new version it
-reserves four for the POST and up to three parent and draft reads. A deferral
-keeps the existing request and any saved deposition ID for the next drain.
+requires 90 seconds of remaining time for each independent Zenodo request, including
+each file deletion and upload. Before saving a creation intent or retry
+marker, it reserves one 90-second window for a first version or five for a
+new version (the POST and up to four parent and draft reads). Publishing
+reserves two windows for the POST and verification. Once the creation marker
+is saved, the worker sends the reserved POST. Reconciliation and verification
+reads after a successful POST keep their individual timeouts even if the
+checkpoint took longer than expected. A deferral keeps the existing request
+and any saved deposition ID for the next drain. If a failed request acquires
+a draft ID or reaches `publishing` before deferral, the drain marks it
+`queued` so the next run can check the same record.
 
-Rust limits discovery to eight minutes or the remaining delivery time,
-whichever is shorter. With less than one minute left the worker skips discovery
-without writing a checkpoint or reporting a Zenodo failure.
+Rust limits the entire discovery to eight minutes or the delivery time left
+after reserving the creation windows, whichever is shorter. With less than
+one minute available for discovery, the worker skips it without writing a
+checkpoint or reporting a Zenodo failure. Including the reservation, discovery
+requires 150 seconds for a first version or 510 seconds for a new version.
+Deferring a replacement creation
+for lack of time consumes neither an ordinary attempt nor the retry marker.
 Canary reads, probes, both inventories, retries and direct verification
 share this limit. Expiry saves `discovery.reason=deadline` with partial counts
 and the interrupted listing status and page when known. A retained
@@ -1008,15 +1018,15 @@ while an attempt is in progress). Discovery charges `discovery_attempts` on
 completion. A legacy `running` receipt has its prepaid attempt discounted once.
 An unfinished `running` receipt with `count_on_finish=true` counts as a
 timeout for scheduling from its start. The next start records that timeout
-and preserves `previous_reason`. Consecutive interruptions wait 1, 2, 4, 8,
-16 and then 24 hours at the default threshold. Every six consecutive
-interruptions cost one ordinary attempt. A completed read resets the
-interruption count.
-Deadlines, HTTP 429 and 5xx, timeouts and resets increment the separate
-`discovery_transient_failures` streak and do not spend the six attempts per
-creation intent. The first failure waits one recovery threshold from the end
-of discovery. Each consecutive failure doubles that delay up to one day.
-A completed nontransient observation resets the streak. Page caps,
+and preserves `previous_reason`. Interruptions, deadlines, HTTP 429 and 5xx,
+timeouts and resets share the `discovery_transient_failures` counter.
+Starting from zero, the default waits are 1, 2, 4, 8, 16 and then 24 hours.
+An interruption after a first timeout therefore waits two hours. For a
+completed discovery that fails, the delay starts at completion. A completed
+nontransient observation resets the shared counter. Transient failures leave
+the six ordinary attempts intact, except that every six consecutive
+interruptions cost one ordinary attempt.
+Any completed discovery resets the consecutive interruption count. Page caps,
 duplicates, malformed rows, reducer failures and ordinary read errors retain
 the six-attempt budget and exponential backoff. Identity mismatches and
 ambiguity consume an attempt and remain terminal. Existing exceptions follow.

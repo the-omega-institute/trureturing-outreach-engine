@@ -1213,7 +1213,7 @@ class WorkflowTests(unittest.TestCase):
         package, folder = self.package()
         state = self.fence(package)
         before = copy.deepcopy(state)
-        for remaining in (0, 59.999):
+        for remaining in (0, 59.999, 90.5, 149.999):
             with (self.subTest(remaining=remaining), patch.object(w, 'time', wraps=w.time) as clock,
                   patch.object(self, 'save') as save,
                   self.assertRaises(w.DeliveryBudgetExhausted) as raised):
@@ -1225,18 +1225,62 @@ class WorkflowTests(unittest.TestCase):
             save.assert_not_called()
             self.assertEqual(self.zenodo.calls, [])
 
-    def test_second_empty_inventory_preserves_the_retry_when_a_post_cannot_fit(self):
+    def test_creation_marker_save_cannot_defer_the_reserved_post(self):
+        package, folder = self.package()
+        for retry in (False, True):
+            with self.subTest(retry=retry), patch.object(w, 'time', wraps=w.time) as clock:
+                self.zenodo = FakeZenodo()
+                state = self.fence(package) if retry else None
+                if retry:
+                    state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00Z'
+                clock.monotonic.return_value = 0
+
+                def save(value):
+                    self.save(value)
+                    entry = value['versions']['1']
+                    if entry.get('discovery', {}).get('reason') == 'running':
+                        clock.monotonic.return_value += 60
+                    elif entry['phase'] == 'creating':
+                        self.assertEqual('creation_retry_attempted_at' in entry, retry)
+                        self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+                        clock.monotonic.return_value += 1
+
+                with self.assertRaises(w.DeliveryBudgetExhausted) as deferred:
+                    w.publish(package, folder, state, save, self.zenodo, discover=retry,
+                              drain_deadline=150.5 if retry else 90.5)
+                self.assertTrue(deferred.exception.acquired_draft)
+                entry = self.saved['versions']['1']
+                self.assertEqual((entry['phase'], entry['record_id']), ('uploading', 1))
+                self.assertEqual('creation_retry_attempted_at' in entry, retry)
+                self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+                result = w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
+                self.assertEqual(result['versions']['1']['phase'], 'published')
+                self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_second_empty_inventory_deferral_spends_neither_attempt_nor_retry(self):
         package, folder = self.package()
         state = self.fence(package)
-        state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00Z'
+        empty_at = '2026-01-01T01:00:00Z'
+        state['versions']['1'].update(discovery_empty_at=empty_at, discovery_attempts=5)
+        fits = w.publication_fits
+
+        def late_check(deadline, operation):
+            clock.monotonic.return_value = 61
+            return fits(deadline, operation)
+
         with (patch.object(w, 'time', wraps=w.time) as clock,
-              self.assertRaises(w.DeliveryBudgetExhausted)):
-            clock.monotonic.return_value = 0
-            w.publish(package, folder, state, self.save, self.zenodo, discover=True, drain_deadline=89)
-        entry = self.saved['versions']['1']
-        self.assertEqual(entry['discovery']['reason'], 'empty')
-        self.assertNotIn('creation_retry_attempted_at', entry)
-        self.assertNotIn('discovery_transient_failures', entry)
+              patch.object(w, 'publication_fits', side_effect=late_check)):
+            for _ in range(2):
+                clock.monotonic.return_value = 0
+                with self.assertRaises(w.DeliveryBudgetExhausted):
+                    w.publish(package, folder, state, self.save, self.zenodo, discover=True, drain_deadline=150)
+                state = self.saved
+                entry = state['versions']['1']
+                self.assertEqual(entry['discovery']['reason'], 'empty')
+                self.assertEqual(entry['discovery_attempts'], 5)
+                self.assertEqual(entry['discovery_empty_at'], empty_at)
+                self.assertNotIn('creation_retry_attempted_at', entry)
+                self.assertNotIn('discovery_transient_failures', entry)
         self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
         result = w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
         self.assertEqual(result['versions']['1']['phase'], 'published')
@@ -1255,9 +1299,85 @@ class WorkflowTests(unittest.TestCase):
             second, directory = self.package(2)
             self.zenodo.calls.clear()
             with self.assertRaises(w.DeliveryBudgetExhausted):
-                w.publish(second, directory, self.saved, self.save, self.zenodo, drain_deadline=359)
+                w.publish(second, directory, self.saved, self.save, self.zenodo, drain_deadline=449.999)
             self.assertNotIn('2', self.saved['versions'])
             self.assertEqual(self.zenodo.calls, [])
+
+    def test_newversion_reconciles_all_four_reads_before_deferring_upload(self):
+        state = self.deliver()
+        package, folder = self.package(2)
+        self.zenodo.calls.clear()
+        original = self.zenodo.request
+        parent = '/deposit/depositions/1'
+        post = ('POST', parent + '/actions/newversion')
+
+        def save(value):
+            self.save(value)
+            if value['versions']['2']['phase'] == 'creating':
+                clock.monotonic.return_value += 1
+
+        def slow(method, path, data=None):
+            result = original(method, path, data)
+            if (method, path) == post:
+                # A draft response requires a parent GET. A malformed link on
+                # that GET forces a fresh parent, draft and final parent check.
+                result = copy.deepcopy(self.zenodo.records[2])
+            elif self.zenodo.calls.count(('GET', parent)) == 1:
+                result['links']['latest_draft'] = 'invalid'
+            clock.monotonic.return_value += 89.9
+            return result
+
+        with (patch.object(w, 'time', wraps=w.time) as clock,
+              patch.object(self.zenodo, 'request', side_effect=slow),
+              self.assertRaises(w.DeliveryBudgetExhausted) as deferred):
+            clock.monotonic.return_value = 0
+            w.publish(package, folder, state, save, self.zenodo, drain_deadline=450)
+        self.assertTrue(deferred.exception.acquired_draft)
+        self.assertEqual(self.zenodo.calls, [post, ('GET', parent), ('GET', parent),
+                                            ('GET', '/deposit/depositions/2'), ('GET', parent)])
+        entry = self.saved['versions']['2']
+        self.assertEqual((entry['record_id'], entry['phase']), (2, 'uploading'))
+        result = w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
+        self.assertEqual(result['versions']['2']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls.count(post), 1)
+
+    def test_newversion_discovery_reserves_the_post_and_all_reconciliation_reads(self):
+        package, folder, state = self.newversion_500_without_draft()
+        self.zenodo.calls.clear()
+        with patch.object(w, 'time', wraps=w.time) as clock:
+            clock.monotonic.return_value = 0
+            with patch.object(self, 'save') as save, self.assertRaises(w.DeliveryBudgetExhausted):
+                w.publish(package, folder, state, save, self.zenodo, discover=True, drain_deadline=509.999)
+            save.assert_not_called()
+            self.assertEqual(self.zenodo.calls, [])
+            with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
+                w.publish(package, folder, state, self.save, self.zenodo, discover=True, drain_deadline=510)
+            self.assertEqual(self.saved['versions']['2']['discovery']['reason'], 'newversion_no_draft')
+
+    def test_publish_verifies_the_post_even_when_the_checkpoint_takes_time(self):
+        package, folder = self.package()
+        original = self.zenodo.request
+        path = '/deposit/depositions/1'
+        post = ('POST', path + '/actions/publish')
+
+        def save(value):
+            self.save(value)
+            if value['versions']['1']['phase'] == 'publishing':
+                clock.monotonic.return_value += 5
+
+        def slow(method, target, data=None):
+            result = original(method, target, data)
+            if (method, target) == post:
+                clock.monotonic.return_value += 90
+            return result
+
+        with patch.object(w, 'time', wraps=w.time) as clock, patch.object(self.zenodo, 'request', side_effect=slow):
+            clock.monotonic.return_value = 0
+            w.publish(package, folder, None, save, self.zenodo, drain_deadline=180)
+        self.assertEqual(self.saved['versions']['1']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls[-2:], [post, ('GET', path)])
+        w.publish(package, folder, self.saved, self.save, self.zenodo)
+        self.assertEqual(self.zenodo.calls.count(post), 1)
 
     def test_deadline_preserves_candidate_and_requires_new_inventory_before_adoption(self):
         package, folder = self.package()
@@ -1281,7 +1401,7 @@ class WorkflowTests(unittest.TestCase):
                       self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
                     time_port.monotonic.side_effect = lambda: clock[0]
                     w.publish(package, folder, state, self.save, self.zenodo, discover=True,
-                              drain_deadline=seconds if conflict else None)
+                              drain_deadline=seconds + 90 if conflict else None)
                 self.assertEqual(raised.exception.zenodo_class, 'timeout')
                 entry = self.saved['versions']['1']
                 discovery = entry['discovery']
@@ -1325,7 +1445,7 @@ class WorkflowTests(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
             clock.monotonic.return_value = 100
             w.publish(package, folder, state, self.save, self.zenodo, discover=True,
-                      retained_states=gh.list_releases, drain_deadline=160)
+                      retained_states=gh.list_releases, drain_deadline=250)
         self.assertEqual(run.call_args.kwargs['timeout'], 60)
         self.assertEqual(raised.exception.zenodo_class, 'timeout')
         self.assertNotIn('private', str(raised.exception))

@@ -727,7 +727,8 @@ this branch.
 `outreach-delivery-outcome --result PRIVATE_JSON` is the native final business
 outcome in Coordinator delivery and the standalone Delivery workflow. The
 existing transport emits its result into the runner temporary directory before
-this control reads it. Only aggregate counts reach public stdout. Failed items,
+this control reads it. Public output includes aggregate counts and the
+allowlisted Zenodo classes described below. Failed items,
 attention, unknown status, missing evidence and malformed evidence fail the job.
 The control never retries or creates a deposit and never sends correspondence.
 
@@ -739,6 +740,29 @@ point under its existing single-writer concurrency group.
 A Rust process launching the old Python tick is not an implementation of that
 cutover. Preserve original operation handles and verify the actual provider
 receipts before retiring an execution path.
+
+## Zenodo recovery
+
+`outreach-creation-recovery` exposes the pure `outreach-core::zenodo` request
+policy and `creation_recovery` receipt transitions. Python supplies transport
+observations, monotonic time and private Release persistence. The GET plan
+limits three attempts and their backoff to 90 seconds, caps numeric
+`Retry-After` at 20 seconds and never replays a write. The publication
+windows reserve time for each request and the reads after a POST.
+Discovery requires at least one minute after reserving the creation POST
+and up to four reconciliation reads for a new version. Discovery ends after
+eight minutes or when that remaining time runs out, whichever comes first.
+A budget deferral costs no attempt.
+Scheduling and the next checkpoint count an unfinished read as one timeout.
+Interruptions share the transient-failure counter with timeouts, connection
+failures, HTTP 429, 5xx and deadline expiry. The default backoff doubles from
+one hour to a maximum of one day. Six consecutive interruptions cost one
+ordinary attempt. A partial inventory supplies no empty observation.
+Recovery rereads a retained candidate and checks fresh listings from page one.
+Scheduled upload recovery requires the failed request and the existing
+deposition handle. The outcome judge projects only HTTP status numbers,
+`timeout`, `reset` and `reducer` from structured failure classes.
+See [operator recovery](../managed/OPERATIONS.md) for receipt fields and gates.
 
 ## Live CMA adapter (cutover slice, not scheduled yet)
 

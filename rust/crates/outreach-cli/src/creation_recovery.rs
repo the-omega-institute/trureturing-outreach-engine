@@ -230,6 +230,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.len() > 128 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
+    if request["schema"] == outreach_core::zenodo::WINDOWS_SCHEMA {
+        let response = outreach_core::zenodo::windows();
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == outreach_core::zenodo::REQUEST_SCHEMA {
+        let response = outreach_core::zenodo::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == outreach_core::creation_recovery::discovery::SCHEMA {
+        let response = outreach_core::creation_recovery::discovery::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == outreach_core::creation_recovery::discovery::CANDIDATE_SCHEMA {
+        let status = outreach_core::creation_recovery::discovery::candidate(&request);
+        let response = object([
+            ("schema", request["schema"].clone()),
+            ("status", status.into()),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.zenodo-readback.v1" {
+        let action =
+            outreach_core::creation_recovery::readback(&request["entry"], &request["record"]);
+        let response = object([
+            ("schema", request["schema"].clone()),
+            ("action", action.into()),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.newversion-draft.v1" {
         use outreach_core::creation_recovery::{
             NewversionDraft, newversion_candidate, newversion_draft, newversion_response,
@@ -340,17 +374,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if request["schema"] != "outreach.creation-recovery.v1" {
         return Err("invalid schema".into());
     }
-    let eligible = outreach_core::creation_recovery::due(
+    let admission = outreach_core::creation_recovery::admission(&request);
+    let fields = outreach_core::creation_recovery::delivery_failure(
         &request["entry"],
-        request["recovery_seconds"].as_u64(),
-        &request["observed_at"],
+        &request["delivery"],
+        &request["failure"],
     );
     println!(
         "{}",
         dumps(
             &object([
                 ("schema", Value::from("outreach.creation-recovery.v1")),
-                ("eligible", Value::Bool(eligible)),
+                ("eligible", Value::Bool(admission.unwrap_or(false))),
+                ("admission", admission.into()),
+                ("failure_fields", fields),
                 (
                     "pending",
                     Value::Bool(outreach_core::creation_recovery::pending(&request["entry"]))

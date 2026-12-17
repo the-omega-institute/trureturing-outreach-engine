@@ -1,5 +1,10 @@
 //! Creation reconciliation with one guarded retry for either creation path.
-use crate::{Value, gates::instant_micros};
+use crate::{Value, gates::instant_micros, object, zenodo::Failure};
+
+pub mod discovery;
+
+const MAX_DISCOVERY_ATTEMPTS: u64 = 6;
+const MAX_BACKOFF_SECONDS: u64 = 86_400;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewversionDraft {
@@ -18,6 +23,22 @@ fn deposition_id(value: &Value) -> Option<String> {
         _ => return None,
     };
     (!id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// A retained ID can only be resumed through a fresh GET of that exact
+/// deposition. An unknown submission state cannot authorize an upload.
+pub fn readback(entry: &Value, record: &Value) -> &'static str {
+    let Some(expected) = deposition_id(&entry["record_id"]) else {
+        return "reject";
+    };
+    if deposition_id(&record["id"]) != Some(expected) {
+        return "reject";
+    }
+    match record["submitted"].as_bool() {
+        Some(false) => "upload",
+        Some(true) => "verify",
+        None => "reject",
+    }
 }
 
 fn same_concept(prior: &Value, draft: &Value) -> bool {
@@ -311,6 +332,7 @@ const RETRYABLE: &[&str] = &[
     "duplicate",
     "duplicate_conflict",
     "read_error",
+    "deadline",
     "malformed",
     "empty",
     "too_young",
@@ -343,12 +365,176 @@ pub fn pending(entry: &Value) -> bool {
                     .as_u64()
                     .is_some_and(|n| n >= 1)
                 && entry.get("creation_retry_attempted_at").is_none()
+        } else if discovery::terminal(&discovery["previous_reason"]) {
+            false
         } else {
             discovery.get("reason").is_none() || reason.is_some_and(|r| RETRYABLE.contains(&r))
         }
     } else {
         false
     }
+}
+
+fn backoff(delay: u64, count: u64) -> u64 {
+    delay
+        .saturating_mul(1u64 << count.saturating_sub(1).min(32))
+        .min(MAX_BACKOFF_SECONDS)
+}
+
+fn elapsed(now: i64, last: i64, seconds: u64) -> bool {
+    i128::from(now) - i128::from(last) >= i128::from(seconds) * 1_000_000
+}
+
+/// Legacy receipts have no typed class. Accept only the exact previous
+/// ZenodoHTTPError format, never arbitrary substrings of an exception.
+fn legacy_upload_failure(delivery: &Value) -> Option<Failure> {
+    let message = delivery["error"].as_str()?;
+    let (method, code) = message
+        .strip_prefix("Zenodo ")?
+        .strip_suffix("; retained the receipt for recovery")?
+        .split_once(" returned HTTP ")?;
+    if !matches!(method, "GET" | "PUT" | "DELETE" | "POST")
+        || code.len() != 3
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(Failure::Http(code.parse().ok()?))
+}
+
+fn upload_failures(entry: &Value, delivery: &Value) -> Option<u64> {
+    if delivery["status"] != "failed"
+        || delivery["action"] != "publish"
+        || entry["phase"] != "uploading"
+        || !entry["publication"].is_null()
+    {
+        return None;
+    }
+    let id = deposition_id(&entry["record_id"])?;
+    if delivery.get("zenodo_class").is_none() {
+        return legacy_upload_failure(delivery)?.transient().then_some(1);
+    }
+    let failures = delivery["zenodo_transient_failures"].as_u64()?;
+    (failures > 0
+        && Failure::parse(&delivery["zenodo_class"])?.transient()
+        && deposition_id(&delivery["zenodo_record_id"]) == Some(id))
+    .then_some(failures)
+}
+
+/// A replacement delivery receipt carries the streak for this exact request
+/// and deposition only. A different failure ends the streak.
+pub fn delivery_failure(entry: &Value, previous: &Value, class: &Value) -> Value {
+    let Some(failure) = Failure::parse(class) else {
+        return object([]);
+    };
+    let mut fields = object([("zenodo_class", failure.class())]);
+    if failure.transient()
+        && entry["phase"] == "uploading"
+        && deposition_id(&entry["record_id"]).is_some()
+        && entry["publication"].is_null()
+    {
+        let failures = upload_failures(entry, previous).unwrap_or(0);
+        fields["zenodo_transient_failures"] = failures.saturating_add(1).into();
+        fields["zenodo_record_id"] = entry["record_id"].clone();
+    }
+    fields
+}
+
+fn scheduled(
+    entry: &Value,
+    delivery: &Value,
+    recovery_seconds: Option<u64>,
+    observed_at: &Value,
+) -> bool {
+    if entry["phase"] != "uploading" {
+        return due(entry, recovery_seconds, observed_at);
+    }
+    let (Some(count), Some(delay), Some(now), Some(last), Some(requested)) = (
+        upload_failures(entry, delivery),
+        recovery_seconds.filter(|n| *n >= 1800),
+        instant_micros(observed_at),
+        instant_micros(&delivery["updated_at"]),
+        instant_micros(&entry["requested_at"]),
+    ) else {
+        return false;
+    };
+    if let Some(retry) = entry.get("creation_retry_attempted_at")
+        && !instant_micros(retry).is_some_and(|t| elapsed(now, t, delay))
+    {
+        return false;
+    }
+    elapsed(now, requested, delay) && elapsed(now, last, backoff(delay, count))
+}
+
+fn effective_reason(discovery: &Value) -> Option<&str> {
+    if discovery["reason"] == "running" {
+        discovery["previous_reason"].as_str()
+    } else {
+        discovery["reason"].as_str()
+    }
+}
+
+// Carry a previously granted exception through interruptions without giving
+// a manual read of an exhausted ordinary receipt a new scheduled budget.
+fn allows_extra_read(entry: &Value) -> bool {
+    let discovery = &entry["discovery"];
+    let reason = effective_reason(discovery);
+    if !pending(entry) {
+        return false;
+    }
+    if reason == Some("newversion_waiting_inventory") {
+        return true;
+    }
+    if entry.get("creation_retry_attempted_at").is_some() {
+        return false;
+    }
+    if reason == Some("prior_lookup") {
+        return true;
+    }
+    let no_candidates = discovery["draft_candidates"].as_u64() == Some(0)
+        && discovery["published_candidates"].as_u64() == Some(0)
+        && discovery["pages"].as_u64().is_some_and(|n| n >= 2);
+    no_candidates
+        && match reason {
+            Some("duplicate" | "duplicate_conflict") => entry["discovery_pending"] == true,
+            Some("empty" | "too_young" | "newversion_no_draft") => {
+                instant_micros(&entry["discovery_empty_at"]).is_some()
+            }
+            _ => false,
+        }
+}
+
+/// Some revisions have both a normal and an explicit recovery request.
+/// Only the latest failed upload can resume automatically. Replaying a sibling
+/// must not evade its clock or a later permanent refusal.
+pub fn admission(input: &Value) -> Option<bool> {
+    let entry = &input["entry"];
+    let delay = input["recovery_seconds"].as_u64();
+    let now = &input["observed_at"];
+    if entry["phase"] != "uploading" {
+        return (matches!(
+            entry["phase"].as_str(),
+            Some("creating" | "needs_attention")
+        ) && entry["record_id"].is_null())
+        .then(|| due(entry, delay, now));
+    }
+    let mut latest = None;
+    for (name, delivery) in input["deliveries"].as_object()? {
+        if delivery["revision"] != input["revision"]
+            || delivery["action"] != "publish"
+            || delivery["status"] != "failed"
+        {
+            continue;
+        }
+        let Some(at) = instant_micros(&delivery["updated_at"]) else {
+            return Some(false);
+        };
+        if latest.is_none_or(|(last, _, _)| at > last) {
+            latest = Some((at, name, delivery));
+        }
+    }
+    let (_, name, delivery) = latest?;
+    Some(input["request_name"].as_str() == Some(name) && scheduled(entry, delivery, delay, now))
 }
 
 pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) -> bool {
@@ -359,21 +545,13 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         return false;
     };
     let discovery = &entry["discovery"];
-    let reason = if discovery["reason"] == "running" {
-        discovery["previous_reason"].as_str()
-    } else {
-        discovery["reason"].as_str()
-    };
+    let reason = effective_reason(discovery);
     let pending = pending(entry);
     if (entry["phase"] != "creating" && !pending) || !entry["record_id"].is_null() {
         return false;
     }
-    let attempts = match entry.get("discovery_attempts") {
-        Some(value) => match value.as_u64() {
-            Some(n) => n,
-            None => return false,
-        },
-        None => 0,
+    let Some(counts) = discovery::resume(entry) else {
+        return false;
     };
     let Some(mut requested) = instant_micros(&entry["requested_at"]) else {
         return false;
@@ -396,54 +574,52 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
     // failures cannot permanently strand this later, successful observation.
     // The existing reconciler must still repeat the inventories and enforce its
     // single durable replacement-creation marker before any POST.
-    let waiting_on_clock = matches!(reason, Some("empty" | "too_young" | "newversion_no_draft"))
-        && pending
-        && matches!(empty, Some(Some(_)))
-        && discovery["draft_candidates"].as_u64() == Some(0)
-        && discovery["published_candidates"].as_u64() == Some(0)
-        && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
-        && entry.get("creation_retry_attempted_at").is_none();
+    let extra_read = allows_extra_read(entry);
+    let waiting_on_clock =
+        matches!(reason, Some("empty" | "too_young" | "newversion_no_draft")) && extra_read;
     // Legacy overlap failures predate identity-aware page deduplication.
     // Re-admit only an empty-candidate read, under the same grace clocks, so an
     // exhausted old budget cannot strand it. This supplies no empty observation or POST
     // authority. Identity-matching conflicts still fence the reconciler.
-    let repaired_overlap = matches!(reason, Some("duplicate" | "duplicate_conflict"))
-        && pending
-        && entry["discovery_pending"] == true
-        && discovery["draft_candidates"].as_u64() == Some(0)
-        && discovery["published_candidates"].as_u64() == Some(0)
-        && discovery["pages"].as_u64().is_some_and(|n| n >= 2)
-        && entry.get("creation_retry_attempted_at").is_none();
-    let legacy_prior = reason == Some("prior_lookup") && pending;
-    if attempts >= 6
-        && reason != Some("newversion_waiting_inventory")
-        && !waiting_on_clock
-        && !repaired_overlap
-        && !legacy_prior
+    let legacy = matches!(
+        reason,
+        Some("duplicate" | "duplicate_conflict" | "prior_lookup")
+    ) && extra_read;
+    let transient = counts.interruptions > 0
+        || counts.transients > 0
+            && matches!(
+                reason,
+                Some("read_error" | "deadline" | "newversion_waiting_inventory")
+            )
+            && Failure::parse(&discovery["error_class"]).is_some_and(Failure::transient);
+    if counts.attempts >= MAX_DISCOVERY_ATTEMPTS
+        && !extra_read
+        && !((transient || discovery["reason"] == "running")
+            && discovery["resume_after_cap"] == true)
     {
         return false;
     }
-    if attempts > 0 {
+    if transient || discovery["reason"] == "running" || counts.attempts > 0 {
         let Some(last) = instant_micros(&entry["discovery_attempted_at"]) else {
             return false;
         };
         if last > now {
             return false;
         }
-        if !waiting_on_clock {
-            let backoff = if repaired_overlap || legacy_prior {
+        if transient || !waiting_on_clock {
+            let wait = if transient {
+                backoff(delay, counts.transients)
+            } else if legacy {
                 delay
             } else {
-                delay
-                    .saturating_mul(1u64 << (attempts - 1).min(32))
-                    .min(86400)
+                backoff(delay, counts.attempts)
             };
-            if i128::from(now) - i128::from(last) < i128::from(backoff) * 1_000_000 {
+            if !elapsed(now, last, wait) {
                 return false;
             }
         }
     }
-    i128::from(now) - i128::from(requested) >= i128::from(delay) * 1_000_000
+    elapsed(now, requested, delay)
 }
 
 #[cfg(test)]
@@ -454,6 +630,51 @@ mod tests {
 
     fn parse(raw: &str) -> Value {
         CanonValue::parse(raw).unwrap().into_value()
+    }
+
+    #[test]
+    fn uploads_need_a_transient_failure_for_the_same_retained_handle() {
+        let entry =
+            parse(r#"{"phase":"uploading","record_id":1,"requested_at":"2026-01-01T00:00:00Z"}"#);
+        let mut delivery = parse(
+            r#"{"status":"failed","action":"publish","updated_at":"2026-01-01T01:00:00Z",
+            "error":"Zenodo PUT returned HTTP 504; retained the receipt for recovery"}"#,
+        );
+        let due_at = |d: &Value, at: &str| scheduled(&entry, d, Some(3600), &at.into());
+        assert!(!due_at(&delivery, "2026-01-01T01:59:59.999999Z"));
+        assert!(due_at(&delivery, "2026-01-01T02:00:00Z"));
+        for error in [
+            "Zenodo PUT returned HTTP 403; retained the receipt for recovery",
+            "Zenodo PUT returned HTTP 429; retained the receipt for recovery extra",
+            "unrelated timeout",
+        ] {
+            let mut invalid = delivery.clone();
+            invalid["error"] = error.into();
+            assert!(!due_at(&invalid, "2026-01-02T02:00:00Z"));
+        }
+        let fields = delivery_failure(&entry, &delivery, &"reset".into());
+        delivery
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_eq!(delivery["zenodo_transient_failures"], 2);
+        assert!(!due_at(&delivery, "2026-01-01T02:59:59Z"));
+        assert!(due_at(&delivery, "2026-01-01T03:00:00Z"));
+        for (key, value) in [
+            ("updated_at", "invalid".into()),
+            ("action", "promote".into()),
+            ("status", "dispatched".into()),
+            ("zenodo_class", 403.into()),
+            ("zenodo_record_id", 2.into()),
+            ("zenodo_transient_failures", false.into()),
+        ] {
+            let mut invalid = delivery.clone();
+            invalid[key] = value;
+            assert!(!due_at(&invalid, "2026-01-02T02:00:00Z"));
+        }
+        delivery["zenodo_transient_failures"] = u64::MAX.into();
+        assert!(!due_at(&delivery, "2026-01-02T00:59:59Z"));
+        assert!(due_at(&delivery, "2026-01-02T01:00:00Z"));
     }
 
     #[test]

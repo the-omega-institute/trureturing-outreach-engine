@@ -795,8 +795,8 @@ group. Detailed note status is captured in the private control Release run log;
 when the mounted Zenodo credential is available, an uncertain creation status
 also lists account-owned records matching the exact note keyword and revision.
 This bounded inspection uses GET requests only and never retries a creation.
-Public note-delivery output contains only counts, including warning annotations
-when notes need attention. Dispatch selections are read from `GITHUB_EVENT_PATH`
+Public note-delivery output contains counts, warning annotations and allowlisted
+Zenodo error classes. Dispatch selections are read from `GITHUB_EVENT_PATH`
 inside the captured process, keeping note IDs, revisions and draft IDs out of
 the step environment printed by Actions. Manual `action=notes` inputs
 replace the entire `OUTREACH_NOTE_REQUEST` selection, including optional fields.
@@ -813,6 +813,34 @@ before any effect. Paused notes stay paused; batch and time limits still apply. 
 empty-inventory waits have `phase=needs_attention` and `discovery_pending=true`;
 scheduled drains recheck them after the grace period. Ambiguous or inconsistent
 inventories stay parked for explicit inspection.
+
+Scheduled drains also resume a failed publication in `uploading` after a
+transient Zenodo failure. Only the latest failed publish request for the
+revision can resume automatically. A new failure records `zenodo_class`,
+`zenodo_record_id` and `zenodo_transient_failures` in its delivery receipt.
+The ID must match the retained version. The worker reopens the immutable request and package, reads the
+same deposition and checks its ID and submission state before upload. A
+submitted record goes through publication verification. The grace period
+starts at the last failure and doubles on consecutive transient failures
+of this upload, up to one day. The creation and replacement grace clocks
+still apply. For older failed uploads, only the exact Zenodo client HTTP
+error format with status 429 or 5xx qualifies. Permanent refusals, invalid
+metadata, missing handles and failures in other phases require inspection.
+
+**Deploying this change.** Older entries that spent all six discovery attempts
+on transient `read_error` failures lack an error class. Dispatch one manual
+`action=notes`, `note_action=publish` for each affected note and revision,
+leaving `recover_record` empty. The scheduled drain automatically re-admits
+eligible `uploading` failures whose saved message matches the original
+Zenodo HTTP 429 or 5xx format after the grace period.
+
+Zenodo GETs have a 90-second total budget, including at most three attempts
+of up to 30 seconds each. HTTP 429, all 5xx responses, timeouts and connection
+failures qualify for retry. Delays start at one second and double. A numeric
+`Retry-After` can extend the wait to at most 20 seconds. POST, PUT and DELETE
+are issued once per operation. A lost creation response always goes through
+the retained intent and discovery gates below.
+
 Routine tick workflows coalesce replaceable wake-up hints. Explicit operator
 workflows keep their own run identities. The coordinator and delivery jobs use
 the same `outreach-control-single-writer` lock with `queue: max`, as do standalone
@@ -872,6 +900,34 @@ verified canary itself appearing in a complete draft traversal establishes
 coverage of both states and permits omitting the published listing. Otherwise
 the published listing keeps its own budget. An empty unvalidated query never
 supplies an empty observation; only the complete fallback can do so.
+
+The 15-minute delivery budget starts at the first step of the 18-minute job.
+Checkout, data preparation and the native build count against it. The worker
+requires 90 seconds of remaining time for each independent Zenodo request, including
+each file deletion and upload. Before saving a creation intent or retry
+marker, it reserves one 90-second window for a first version or five for a
+new version (the POST and up to four parent and draft reads). Publishing
+reserves two windows for the POST and verification. Once the creation marker
+is saved, the worker sends the reserved POST. Reconciliation and verification
+reads after a successful POST keep their individual timeouts even if the
+checkpoint took longer than expected. A deferral keeps the existing request
+and any saved deposition ID for the next drain. If a failed request acquires
+a draft ID or reaches `publishing` before deferral, the drain marks it
+`queued` so the next run can check the same record.
+
+Rust limits the entire discovery to eight minutes or the delivery time left
+after reserving the creation windows, whichever is shorter. With less than
+one minute available for discovery, the worker skips it without writing a
+checkpoint or reporting a Zenodo failure. Including the reservation, discovery
+requires 150 seconds for a first version or 510 seconds for a new version.
+Deferring a replacement creation
+for lack of time consumes neither an ordinary attempt nor the retry marker.
+Canary reads, probes, both inventories, retries and direct verification
+share this limit. Expiry saves `discovery.reason=deadline` with partial counts
+and the interrupted listing status and page when known. A retained
+`discovery.candidate_id` is a read handle only. Recovery reads it again and
+restarts pagination at page one because offsets can move between runs.
+An incomplete traversal cannot establish absence or authorize a write.
 
 The deposit listing is backed by Zenodo's search index. Pagination ends only on
 an empty page, including when the server caps page size or returns a short page;
@@ -958,11 +1014,23 @@ published record together with a matching draft stops as `ambiguous`. Adoption
 of a concept's direct `latest_draft` waits until both listings are reconciled.
 The private receipt keeps the chosen `discovery.query_form_index` (zero based)
 when narrowing is validated, and `discovery.reason` (`running` with `previous_reason`
-while an attempt is in progress). Incomplete, unreadable, malformed, empty and
-too-young observations stay retryable: scheduled drains revisit them with
-exponential backoff from the threshold, capped at one day, for at most six
-attempts per creation intent, and an attempt interrupted mid-inventory resumes
-under its previous reason. `newversion_waiting_inventory` (a previous published
+while an attempt is in progress). Discovery charges `discovery_attempts` on
+completion. A legacy `running` receipt has its prepaid attempt discounted once.
+An unfinished `running` receipt with `count_on_finish=true` counts as a
+timeout for scheduling from its start. The next start records that timeout
+and preserves `previous_reason`. Interruptions, deadlines, HTTP 429 and 5xx,
+timeouts and resets share the `discovery_transient_failures` counter.
+Starting from zero, the default waits are 1, 2, 4, 8, 16 and then 24 hours.
+An interruption after a first timeout therefore waits two hours. For a
+completed discovery that fails, the delay starts at completion. A completed
+nontransient observation resets the shared counter. Transient failures leave
+the six ordinary attempts intact, except that every six consecutive
+interruptions cost one ordinary attempt.
+Any completed discovery resets the consecutive interruption count. Page caps,
+duplicates, malformed rows, reducer failures and ordinary read errors retain
+the six-attempt budget and exponential backoff. Identity mismatches and
+ambiguity consume an attempt and remain terminal. Existing exceptions follow.
+`newversion_waiting_inventory` (a previous published
 version exists, its direct `latest_draft` passed the checks, no matching
 publication was seen and the listing stayed incomplete) has no attempt limit:
 it is retried at most once a day with no end until the listings reconcile or an
@@ -990,8 +1058,11 @@ the scheduling clock exception of `empty` and `too_young`; all retry guards
 still apply at the final creation decision.
 Discovery page and skip counts describe the selected inventory; validation probe
 reads are not added to those counters unless a probe is reused as the target's
-published listing. Public drain output stays count-only; it
-includes no keyword, note ID or query-form index.
+published listing. A read failure or transient ending adds only the HTTP
+status number, `timeout` (including deadline), `reset` or `reducer` as
+`zenodo_class` to the public counts. The native delivery outcome deduplicates
+those classes. No URL, exception text, keyword, note ID, title, credential
+or query-form index is published.
 
 Two spaced inventories reduce the chance of missing delayed indexing or a row
 skipped by changing offset pagination. They cannot prove absence: a committed
@@ -1046,15 +1117,17 @@ still needs inspection.
 After dispatch, inspect the new private log and retained state: the exact version
 must have `phase=published`, the original `record_id` and `package_id`, and its
 published DOI. Check that the selected request is `dispatched`. A new delivery
-failure fails that run and records `failed`; subsequent scheduled drains apply
-the creation-recovery threshold or skip that receipt, report
+failure fails that run and records `failed`. Subsequent scheduled drains apply
+the creation or upload recovery rules above, report
 `status=needs_attention` and list its request in private
 JSON/status output. Public logs emit `processed`, `failed`, `remaining` and
 `needs_attention` counts, with a count-only GitHub `::warning::` annotation when
-`needs_attention > 0`. Previously recorded failures alone return success;
-new failures and feed/verification failures still fail. Successful recovery marks
-the old failed request `recovered` in the queue view while preserving its stored
-historical receipt and removing it from the attention count. Other notes continue
+`needs_attention > 0`. Previously recorded failures alone allow the Python
+drain to exit successfully. The native delivery outcome still fails the job
+while any work remains unresolved. A successful retry of the same request
+records `dispatched`. If a different request recovered that revision, the
+queue displays the old request as `recovered` and preserves its historical
+receipt. Both paths remove the failure from the attention count. Other notes continue
 through the scheduled queue independently.
 
 ## Sandbox pool admission and retirement

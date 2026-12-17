@@ -42,6 +42,7 @@ mod text;
 pub mod transitions;
 pub mod turn_recovery;
 pub mod validation;
+pub mod zenodo;
 pub use digest::review_digest;
 pub use exceptions::{exceptions, render_exceptions};
 pub use lanes::linked as linked_contacts;

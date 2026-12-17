@@ -1,5 +1,5 @@
 //! Authoritative business outcome for a delivery adapter's private JSON receipt.
-use crate::{Result, Value, object};
+use crate::{Result, Value, array, object, zenodo::Failure};
 use outreach_canon::Error;
 
 /// Manual diagnostics do not execute a delivery. Read the event inside the
@@ -20,8 +20,8 @@ fn count(v: &Value, name: &str) -> Result<usize> {
             .ok_or_else(|| Error::new(format!("delivery {name} must be an array")))
     })
 }
-/// Only aggregate counts leave the private boundary. A completed process is not
-/// a completed publication when unresolved work remains in the receipt.
+/// Project aggregate counts and allowlisted transport classes only. Never use
+/// a provider's exception text, response body or private receipt as a label.
 pub fn assess(value: &Value) -> Result<Value> {
     if !value.is_object() {
         return Err(Error::new("delivery result must be an object"));
@@ -47,7 +47,7 @@ pub fn assess(value: &Value) -> Result<Value> {
                 | "queued"
                 | "staged"
         );
-    Ok(object([
+    let mut result = object([
         ("schema", "outreach.delivery-outcome.v1".into()),
         (
             "state",
@@ -55,7 +55,19 @@ pub fn assess(value: &Value) -> Result<Value> {
         ),
         ("failed", failed.into()),
         ("needs_attention", attention.into()),
-    ]))
+    ]);
+    let mut classes = Vec::new();
+    for item in array(&value["failed"]) {
+        if let Some(error) = Failure::parse(&item["zenodo_class"])
+            && !classes.contains(&error.class())
+        {
+            classes.push(error.class());
+        }
+    }
+    if !classes.is_empty() {
+        result["zenodo_classes"] = classes.into();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -81,6 +93,22 @@ mod tests {
             result(r#"{"status":"idle","failed":[{}]}"#)["state"],
             "unresolved"
         );
+    }
+    #[test]
+    fn public_classes_are_rebuilt_from_a_closed_vocabulary() {
+        let receipt = result(
+            r#"{"status":"needs_attention","failed":[
+            {"zenodo_class":504,"error":"private"},{"zenodo_class":"timeout"},
+            {"zenodo_class":504},{"zenodo_class":"reset"},{"zenodo_class":"reducer"},
+            {"zenodo_class":"private"},{"zenodo_class":600},{"zenodo_class":"429\nprivate"},
+            {"zenodo_class":true},{"zenodo_class":{"message":"private"}}]}"#,
+        );
+        assert_eq!(receipt["state"], "unresolved");
+        assert_eq!(
+            receipt["zenodo_classes"],
+            outreach_canon::parse(r#"[504,"timeout","reset","reducer"]"#).unwrap()
+        );
+        assert!(!format!("{receipt:?}").contains("private"));
     }
     #[test]
     fn successful_empty_drain_and_deployment_are_healthy() {

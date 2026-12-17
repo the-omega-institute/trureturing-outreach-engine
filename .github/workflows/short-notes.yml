@@ -64,6 +64,8 @@ jobs:
     env:
       HAS_OUTREACH_APP: ${{ secrets.OUTREACH_APP_ID != '' && secrets.OUTREACH_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Record delivery job start
+        run: echo "SHORT_NOTE_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Create GitHub App token
         id: app-token
         if: env.HAS_OUTREACH_APP == 'true'

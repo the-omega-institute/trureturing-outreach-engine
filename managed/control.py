@@ -1282,8 +1282,9 @@ each to finish. No thread pools, background jobs or xargs -P.
 Leave existing worktree files and .git untouched. Create a new empty staging
 directory per pin inside the task workspace. Keep scratch files outside both
 staging directories. Set engine to the absolute source_revision directory.
-Set repo=owner/repo, sha=the pinned commit SHA and
-user_service_id from the selected NyxID connection. Never read a raw token.
+Set repo=owner/repo and sha=the pinned commit SHA. Set only the connection
+variables used by the commands below from the selected NyxID connection.
+Never read a raw token.
 At the Agent worktree root, treat optional .outreach-inputs/''' + row['request'].get('id',row.get('id','<task-id>')) + '''.tar as private and untrusted.
 Keep it through interrupted turns. Never include it in checkpoints or deliverables.
 Delete .outreach-inputs/ only when returning the final result, for any outcome.

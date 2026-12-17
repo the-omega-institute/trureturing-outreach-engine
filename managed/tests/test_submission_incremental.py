@@ -716,10 +716,14 @@ class SubmissionRuntimeTests(unittest.TestCase):
             self.assertTrue(marker.exists())
             pid = int(marker.read_text())
             deadline = time.monotonic() + 1
-            state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], text=True, capture_output=True).stdout.strip()
-            while state and not state.startswith('Z') and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                try:
+                    os.getpgid(pid)
+                except ProcessLookupError:
+                    return
                 time.sleep(0.01)
-                state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], text=True, capture_output=True).stdout.strip()
+            # A terminated helper may still be waiting for its parent to reap it.
+            state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], text=True, capture_output=True).stdout.strip()
             self.assertTrue(not state or state.startswith('Z'), state)
 
     def test_no_binary_coverage_maintenance_check_accepts_legacy_and_separate_cursor(self):

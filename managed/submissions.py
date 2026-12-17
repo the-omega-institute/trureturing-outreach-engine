@@ -4,10 +4,10 @@ from datetime import date, datetime
 import json
 from pathlib import Path, PurePosixPath
 import re
-import os
 import signal
 import subprocess
 
+from .process_groups import signal_group
 from .queue import require
 
 from .location import DATA_ROOT as ROOT, ENGINE_ROOT, settings
@@ -42,7 +42,7 @@ def sync_native(operation, *, timeout=30, **inputs):
             # Git/credential helpers inherit this group. Killing only the adapter
             # leaves an uncertain push running after the receipt step has stopped.
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                signal_group(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             process.communicate()

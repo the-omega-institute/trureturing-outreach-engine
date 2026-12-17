@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod github;
 pub mod http;
 mod local;
+pub mod local_run;
 pub mod mathesis;
 pub mod shortnotes;
 #[cfg(test)]

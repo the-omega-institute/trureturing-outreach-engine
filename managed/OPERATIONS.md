@@ -496,6 +496,159 @@ For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.
 
+## Local runs and remote Codex
+
+Use a private workspace for `local-runs/<task-id>/`. Keep the operator's
+existing data checkout, Release access and review key on the local machine.
+Build the native helpers from the engine repository root.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release \
+  --bin outreach-creation-recovery --bin outreach-local-run
+python3 -m managed.local_run list --kinds shortnote,mathesis,firstcontact
+python3 -m managed.local_run run --task "$TASK" --workspace "$WORKSPACE"
+```
+
+With no remote service or principal configured, Codex runs locally. To move
+only the main Codex invocation to an authorized remote machine, supply both.
+The operator still restores a read-only snapshot, prepares the context,
+checks outputs, performs any letter polish, preserves Release artifacts and
+signs and stages the same `local-result` request. Only the coordinator can
+admit it. The usual `--task` batching, `--parallel`, revision checks and
+explicit `--takeover` for eligible failed rows still apply.
+Reply and firstcontact polishing still runs Codex on the local machine,
+even with remote execution. Install Codex locally for these tasks.
+
+```sh
+python3 -m managed.local_run run --task "$TASK" --workspace "$WORKSPACE" \
+  --remote-service "$SERVICE" --remote-principal "$PRINCIPAL" \
+  --remote-reasoning-effort high --timeout-seconds 10800
+
+python3 -m managed.local_run pool --kinds shortnote,mathesis,firstcontact \
+  --workspace "$WORKSPACE" --remote-service "$SERVICE" \
+  --remote-principal "$PRINCIPAL" --min-parallel 5 --max-parallel 16 \
+  --min-free-percent 35
+```
+
+Flags override environment defaults. Quote a literal `'~/...'` root for
+expansion on the remote machine.
+
+| Option | Environment | Default |
+| --- | --- | --- |
+| `--remote-service` | `OUTREACH_REMOTE_SERVICE` | Unset |
+| `--remote-principal` | `OUTREACH_REMOTE_PRINCIPAL` | Unset |
+| `--remote-root` | `OUTREACH_REMOTE_ROOT` | `~/outreach-runs` |
+| `--remote-reasoning-effort` | `OUTREACH_REMOTE_REASONING_EFFORT` | `high` |
+| `--remote-github-connection` | `OUTREACH_REMOTE_GITHUB_CONNECTION` | Configured GitHub service or CMA default |
+| `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
+| `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | 10,800 seconds remotely, unlimited locally, independent of letter polish |
+
+The operator needs a logged-in NyxID CLI. The remote account needs Codex
+and Node on its login PATH, NyxID access to the selected GitHub connection,
+`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
+`dd` and `tail`. The remote prompt uses sequential GitHub API reads
+through NyxID for pinned commits, trees, Contents, blobs and private task
+Releases. For example, after resolving the exact Release asset ID, use the
+selected connection and its configured user service ID when present.
+
+```sh
+nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
+  --via-service "$user_service_id" -H "Accept: application/octet-stream" \
+  --stream > "$scratch"
+```
+
+Omit `--via-service` and its value if the connection has no selected ID.
+The proxy resolves GitHub's asset redirect server-side. An asset read
+without `--stream` is invalid, including for JSON and text. It can alter
+binary bytes or append a newline. Verify size and SHA-256 before using the
+asset. Never follow a browser download link or forward a credential.
+
+The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
+without forwarded stdin. Before reserving a new run it moves any previous
+local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
+preserve that directory it stops before making a reservation. The executor
+reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
+root. Only `binding.json`, `context.json` and `prompt.txt` go up, in chunks
+of at most 40,000 base64 characters. The remote verifies SHA-256 before
+extraction. A detached login shell records the PID and exit status. The
+operator downloads `result.json`, `deliverables/` when present, `codex.jsonl`
+and `codex.stderr.log` in 512 KiB slices, verifies SHA-256 locally and rejects
+links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
+extracted and 20,000 entries. The executor checks the entire archive before
+installing any files and installs `result.json` last. A failed Codex exit
+returns only logs. A verified result can resume local staging, and
+`staged.json` prevents a second submission.
+
+The pool refreshes the ordered selection when it has open slots, with mail
+first and oldest creation time first within each group. Use the same workspace
+and remote root for cooperating executors. Local locks cover execution through
+staging. A busy remote reservation cannot be taken over. Before starting work
+the pool samples `memory_pressure`. Below the free-memory floor it starts
+nothing. An unknown reading or a reading exactly at the floor allows refills
+up to the minimum. Above the floor it can refill to the minimum, then add
+at most one worker per subsequent sample up to the maximum. Falling memory
+never stops active work. Each JSON status line reports counts, snapshot
+health (`null` when skipped) and the free percentage when sampled.
+
+Failed preparation or execution starts a five-minute cooldown for that task
+revision. The pool stops retrying after three failures, including across
+pool restarts. Each failure creates one empty marker under
+`local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
+the pool and remove only the markers for the affected revision. For example,
+for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
+directory. Leave the binding, logs, outputs and staging receipt intact.
+Other revisions have their own counts.
+
+The main thread preserves inherited signal ignores, including SIGHUP under
+`nohup`. The first handled SIGINT, SIGTERM or SIGHUP stops admission and
+asks each worker to clean up. A second signal restores its previous handler
+and raises `KeyboardInterrupt` to interrupt a blocked snapshot read.
+Local Codex and polish workers check for cancellation every 200 ms. On
+timeout or interruption they send TERM to the recorded group, allow one
+second for shutdown, then send KILL and reap the leader. After normal exit
+they also sweep that group for lingering children before releasing the lock.
+
+The remote executor retries a failed status request up to five times with
+backoff within the run deadline. A successful poll resets the retry count.
+Launch confirms that the worker shell started and checks its PID and owner
+token. The shell stays alive after publishing status. Cleanup checks the
+leader's PID, group and owner token before each group signal and confirms
+the group is empty before removing the run.
+
+After failure or timeout, diagnostic recovery takes up to 2 MiB from the
+end of each log. Each slice contains up to 256 KiB per log, newest first.
+The executor verifies each slice with SHA-256 and saves the recovered tails
+in chronological order. A later timeout leaves those tails intact. Recovery
+allows 20 seconds for the snapshot and first slice plus five seconds per
+additional slice, up to 55 seconds total. A new interruption stops further
+slices. If already interrupted, the executor tries to recover just one
+slice within five seconds before cleanup.
+
+If NyxID cannot confirm cleanup, the pool stops admitting tasks and lets
+other workers finish before reporting the error. Reconcile the original
+task directory and lock with the recorded owner and PID before retrying.
+Never remove another run's lock or stop processes by name.
+
+An empty process group without a `stopping` record can follow a reboot,
+a failed shell launch or an externally killed leader. The executor cannot
+confirm who stopped the worker. It reports the run directory and retains
+the reservation even if an exit status exists. Before restarting the pool,
+perform these checks under the configured remote root.
+
+1. Pause other executors using this task. Match `<task-id>-r<revision>`
+   and its `binding.json` to the local task, revision and request hash.
+   Check that `.<task-id>.lock/identity` matches the directory's device
+   and inode, and that both `pid` files agree. Inspect the lock's `owner`
+   token and look for any remaining worker with that token or recorded
+   process group ID. Check the whole group even if the leader is gone.
+2. If any process remains, ownership is uncertain or a record disagrees,
+   leave both directories intact and reconcile with the operator who
+   launched the run. Never synthesize a `stopping` record.
+3. Once the reservation is verified and the group is empty, preserve any
+   needed private logs and check for an existing result or staging receipt.
+   Move only the verified run directory and its lock aside under private
+   storage, lock last. Correct the startup failure before retrying.
+
 ## Daily judgment over held replies
 
 The hosted coordinator derives the private reply holding pool once per tick,

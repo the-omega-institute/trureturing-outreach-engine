@@ -17,6 +17,7 @@ pub mod gates;
 pub mod ingest;
 pub mod inputs_bundle;
 mod lanes;
+pub mod local_pool;
 pub mod mathesis_delivery;
 pub mod operator_snapshot;
 pub mod persistence;

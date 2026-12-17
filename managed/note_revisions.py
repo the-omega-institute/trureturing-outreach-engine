@@ -20,11 +20,17 @@ READY_STATES = {'handoff-ready', 'verified'}
 HEAD_STATES = READY_STATES | {'round-complete'}
 NOTE_ROLES = {'note-pdf', 'note-tex', 'source-archive'}
 HOLD_STATES = {'queued', 'credit-wait', 'awaiting-review', 'approved', 'handoff-ready', 'bounced'}
+TEMPLATE_COMMENT_INSTRUCTION = (
+    "Keep the template's typography and structure and remove its instruction comments "
+    "(% lines telling you what to write) before delivering note.tex, or the presentation "
+    "check will return it for revision."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
     'including prior-work findings and attribution. Make no new claims beyond the supplied versions. '
     'Keep the stable note ID and use a revision greater than both inputs and any existing public revision. '
+    f'{TEMPLATE_COMMENT_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

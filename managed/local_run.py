@@ -233,7 +233,11 @@ def ingest(ledger, envelope, secret):
     control.validate_result(result, candidate, allow_packet_artifact=False)
     gates(candidate, tasks, result)
     require(all('agent_path' not in a for a in result['artifacts']), 'Local result needs preserved Release artifacts')
-    control.verify_artifacts(result, ledger.releases, ledger.folder, shortnote=row['kind']=='shortnote')
+    presentation = {}
+    control.verify_artifacts(result, ledger.releases, ledger.folder, shortnote=row['kind']=='shortnote',
+                             presentation=presentation)
+    data['result'] = result
+    state = control.collected_state(data, presentation)
     with tasks.tx():
         # Compare again at the actual ledger write boundary.
         current = tasks.get(row['id'])
@@ -247,11 +251,11 @@ def ingest(ledger, envelope, secret):
         else:
             require(current['revision'] == row['revision'] and executable(current),
                     'Local result admission raced CMA')
-        data.update(result=result, executor='local-codex', local_session_id=envelope['session_id'])
+        data.update(executor='local-codex', local_session_id=envelope['session_id'])
         if takeover:
             data['local_takeover'] = True
             data['failed_execution'] = envelope['failed_execution']
-        tasks._update(row['id'], row['revision'], 'held' if result['outcome'] == 'hold' else 'awaiting-review', data)
+        tasks._update(row['id'], row['revision'], state, data)
         tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event_id, canonical(envelope)))
     return tasks.get(row['id'])
 

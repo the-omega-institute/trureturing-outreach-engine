@@ -19,6 +19,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == outreach_core::shortnote_package::presentation::SCHEMA {
+        let response = outreach_core::shortnote_package::presentation::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.turn-admission.v1" {
         let response = outreach_core::turn_recovery::admission(&request, &request["recovery"]);
         println!("{}", dumps(&response, SerializeOptions::default())?);

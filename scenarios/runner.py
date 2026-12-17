@@ -196,7 +196,8 @@ def execute(case, *, capture=False):
                 # Rust journal reducer, including on the legacy non-journal path.
                 request = json.loads(kw.get('input', '{}'))
                 if case['stage'] == 'collection' and request.get('schema') in {
-                        'outreach.turn-recovery.v1', 'outreach.turn-admission.v1'}:
+                        'outreach.turn-recovery.v1', 'outreach.turn-admission.v1',
+                        'outreach.shortnote-presentation.v1'}:
                     return native_run(args, *a, **kw)
                 if (case['stage'] in {'admission', 'collection'}
                         and request.get('schema') == 'outreach.admission-order.v1'):

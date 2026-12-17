@@ -18,9 +18,24 @@ METADATA = {'id': 'alpha', 'revision': 1, 'problem_ids': ['alpha'], 'topic': 'Qu
             'abstract': 'Line one.\nLine two.  ', 'summary': 'Checked result.',
             'license': 'cc-by-4.0', 'evidence_url': 'https://example.invalid/proof'}
 
+SOURCES = {
+    'template': b'Synthetic\n% Give checked bibliographic details here',
+    'identifier': b'Table\nFIRST\\_COLUMN',
+    'handle': b'Abstract\ngemini-fixture',
+    'unresolved': b'See ??',
+    'style': b'Claim. \\cite{example}',
+    'exempt': b'\\texttt{ABC_DEF} \\href{https://example.invalid}{ABC_DEF} 10\\%',
+    'model-prose': b'The values were computed with GPT-4 assistance. We compared gpt-5.2, GPT-4o, and Gemini 2.5.',
+    'model-bibliography': br'\bibitem{example} Example Author. \emph{A Synthetic Study of GPT-4}.',
+    'math-constants': br'Consider $\mathrm{SL}_2$ and the sequence $A_{n}$ with bound $A_N$.',
+}
+
 
 def cases():
     yield 'valid', METADATA, None
+    for label in SOURCES:
+        yield label, METADATA, None
+    yield 'metadata-handle', {**METADATA, 'abstract': 'By codex-fixture'}, None
     yield 'evidence', {**METADATA, 'finite_checks': {'synthetic': True}}, None
     yield 'unknown', {**METADATA, 'unknown': True}, None
     for field in METADATA:
@@ -97,7 +112,7 @@ def main():
             text_difference = case[3] if len(case) == 4 else None
             directory = folder / label
             raw = metadata if isinstance(metadata, bytes) else canonical(metadata).encode()
-            files = [('metadata.json', raw, 'evidence'), ('note.tex', b'Synthetic source', 'note-tex'),
+            files = [('metadata.json', raw, 'evidence'), ('note.tex', SOURCES.get(label, b'Synthetic source'), 'note-tex'),
                      ('note.pdf', b'%PDF-Synthetic', 'note-pdf')]
             if manifest:
                 files.append((manifest, b'{}', 'evidence'))
@@ -131,12 +146,25 @@ def main():
                     actual_errors[0]['error'] = expected_errors[0]['error']
             assert canonical(expected) == canonical(actual), (label, expected['errors'], actual['errors'])
             accepted = not expected['errors'][0]
+            if label in SOURCES:
+                assert accepted, (label, expected['errors'])
             if accepted:
                 stored = next(r for r in actual['tables']['tasks']['rows'] if r['id'] == row['id'])
-                assert stored['state'] == 'awaiting-review' and stored['data']['result'] == result
+                if label in {'template', 'identifier', 'handle', 'unresolved', 'metadata-handle'}:
+                    assert stored['state'] == 'bounced' and stored['data']['result'] == result
+                    review = stored['data']['review']
+                    assert review['verdict'] == 'BOUNCE' and review['reviewer'] == 'shortnote-presentation-lint'
+                    assert ('metadata.json:1:' if label == 'metadata-handle' else 'note.tex:') in review['reason']
+                elif label == 'style':
+                    assert stored['state'] == 'awaiting-review'
+                    report = stored['data']['result']['report']
+                    assert report.startswith(result['report']) and report.count('note.tex:1:') == 1
+                    assert stored['data']['result'] == {**result, 'report': report}
+                else:
+                    assert stored['state'] == 'awaiting-review' and stored['data']['result'] == result
             rejected += not accepted
             total += 1
-    print(f'Short-note local acceptance: {total} Python/Rust comparisons; {rejected} matching rejections; exact reviewed results preserved')
+    print(f'Short-note local acceptance: {total} Python/Rust comparisons; {rejected} matching rejections; presentation decisions matched')
 
 
 if __name__ == '__main__':

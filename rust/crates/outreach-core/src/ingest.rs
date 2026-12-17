@@ -1230,6 +1230,8 @@ impl<'a> Replay<'a> {
                 .all(|a| a.get("agent_path").is_none()),
             "Local result needs preserved Release artifacts",
         )?;
+        let mut presentation =
+            crate::shortnote_package::presentation::inputs(s(&row["kind"]), &v["result"])?;
         for a in array(&v["result"]["artifacts"]) {
             let raw = (self.resource)(a)?;
             require(
@@ -1244,6 +1246,9 @@ impl<'a> Replay<'a> {
                 let metadata = outreach_canon::parse_unique(outreach_canon::decode_utf8(&raw)?)?;
                 crate::shortnote_package::reviewed_metadata(&metadata)?;
             }
+            if let Some(slot) = presentation.get_mut(s(&a["name"])) {
+                *slot = string(String::from_utf8_lossy(&raw));
+            }
         }
         let mut data = candidate["data"].clone();
         data["result"] = v["result"].clone();
@@ -1253,15 +1258,8 @@ impl<'a> Replay<'a> {
             data["local_takeover"] = true.into();
             data["failed_execution"] = v["failed_execution"].clone();
         }
-        self.update(
-            &row,
-            if v["result"]["outcome"] == "hold" {
-                "held"
-            } else {
-                "awaiting-review"
-            },
-            data,
-        )?;
+        let state = crate::shortnote_package::presentation::admit(&mut data, &presentation)?;
+        self.update(&row, state, data)?;
         self.control(v)
     }
     pub(crate) fn mathesis(&mut self, v: &Value, key: &[u8]) -> Result<()> {

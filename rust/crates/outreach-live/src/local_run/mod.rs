@@ -10,7 +10,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-pub use transport::{Exec, Nyx, NyxRejection, monotonic};
+pub use transport::{
+    BLOCKED_COMMAND_ERROR, Exec, Nyx, NyxRejection, check_command_patterns, monotonic,
+};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const POLL_RETRIES: u32 = 5;
@@ -383,6 +385,13 @@ fi
     pub fn execute(&self, argv: &[String]) -> Result<()> {
         let start = monotonic();
         self.check_cancelled()?;
+        // Validate raw fields before path normalization or nested shell quoting.
+        for value in [self.root, self.id, self.token]
+            .into_iter()
+            .chain(argv.iter().map(String::as_str))
+        {
+            check_command_patterns(value)?;
+        }
         // Check the two longest fixed commands before reserving anything.
         // In particular, even a ten-digit PID must leave room for cleanup.
         let launch = self.launch_script(argv)?;

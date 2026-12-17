@@ -2,7 +2,7 @@ use super::{Result, failure, quote};
 use outreach_canon::parse_unique;
 use regex::Regex;
 use std::{
-    cell::Cell,
+    cell::RefCell,
     io::{self, Read},
     process::{Command, Stdio},
     sync::{LazyLock, mpsc},
@@ -33,17 +33,25 @@ pub trait Exec {
 pub struct Nyx<'a> {
     service: &'a str,
     principal: &'a str,
-    rejection: Cell<Option<NyxRejection>>,
+    rejection: RefCell<Option<NyxRejection>>,
 }
 
-/// Only numeric, top-level response metadata can reach the attempt record.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Private attempt metadata. Never forward the provider's response to stdout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NyxRejection {
     pub http_status: Option<u16>,
     pub error_code: Option<u32>,
+    pub message: Option<String>,
 }
 
 const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
+
+fn validation_message(message: &str) -> bool {
+    message.len() <= 512
+        && !message.contains(char::is_control)
+        && (message.starts_with("Validation error:")
+            || message.starts_with("Forbidden: Command contains a blocked pattern:"))
+}
 
 fn rejection(stderr: &[u8], stdout: &str) -> Option<NyxRejection> {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
@@ -79,10 +87,17 @@ fn rejection(stderr: &[u8], stdout: &str) -> Option<NyxRejection> {
                         .map(|n| n as u16)
                 })
             });
+            class.message = value["message"]
+                .as_str()
+                .filter(|m| validation_message(m))
+                .map(str::to_owned);
         }
         if class.http_status.is_some() && class.error_code.is_some() {
             break;
         }
+    }
+    if !matches!(class.http_status, Some(400 | 403)) {
+        class.message = None;
     }
     (class != NyxRejection::default()).then_some(class)
 }
@@ -94,6 +109,30 @@ pub fn monotonic() -> Instant {
 
 const OUTPUT_LIMIT: u64 = 1_048_576;
 pub(super) const NYXID_COMMAND_LIMIT: usize = 8192;
+pub const BLOCKED_COMMAND_ERROR: &str = "NyxID exec command contains a blocked pattern";
+const BLOCKED_PATTERNS: &[&str] = &[
+    "dd if=",
+    "mkfs",
+    "shutdown",
+    "reboot",
+    "halt",
+    "init 0",
+    "rm -rf /",
+    ":(){ :|:& };:",
+];
+
+/// NyxID matches literal substrings even in quoted arguments and comments.
+pub(super) fn first_blocked_pattern(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    BLOCKED_PATTERNS.iter().filter_map(|p| lower.find(p)).min()
+}
+
+pub fn check_command_patterns(text: &str) -> Result<()> {
+    if first_blocked_pattern(text).is_some() {
+        return failure(BLOCKED_COMMAND_ERROR);
+    }
+    Ok(())
+}
 
 /// NyxID validates the single command passed to the login shell. Count UTF-8
 /// bytes conservatively, including every escape and the completion marker.
@@ -107,6 +146,7 @@ pub(super) fn wrapped_command(script: &str) -> Result<String> {
     if command.len() > NYXID_COMMAND_LIMIT {
         return failure("NyxID exec command exceeds the limit");
     }
+    check_command_patterns(&command)?;
     Ok(command)
 }
 
@@ -115,7 +155,7 @@ impl<'a> Nyx<'a> {
         Self {
             service,
             principal,
-            rejection: Cell::new(None),
+            rejection: RefCell::new(None),
         }
     }
 
@@ -194,10 +234,10 @@ impl Exec for Nyx<'_> {
         };
         let output = read_after_exit(reader, deadline);
         if !status.success() {
-            if self.rejection.get().is_none() {
+            if self.rejection.borrow().is_none() {
                 let stderr = read_after_exit(errors, deadline).unwrap_or_default();
-                self.rejection
-                    .set(rejection(&stderr, output.as_deref().unwrap_or_default()));
+                *self.rejection.borrow_mut() =
+                    rejection(&stderr, output.as_deref().unwrap_or_default());
             }
             return failure("NyxID exec failed");
         }
@@ -246,11 +286,77 @@ mod tests {
     }
 
     #[test]
-    fn only_numeric_nyxid_response_fields_survive() {
+    fn final_command_rejects_literal_substrings_even_in_comments_and_quotes() {
+        let exec = Nyx::new("fixture", "operator");
+        for pattern in [
+            "DD if=",
+            "mKfS.ext4",
+            "shutDOWN",
+            "REbootx",
+            "xHaLtx",
+            "Init 01",
+            "rm -Rf /tmp",
+            ":(){ :|:& };:",
+        ] {
+            for script in [format!("# {pattern}"), format!("printf %s '{pattern}'")] {
+                assert_eq!(
+                    exec.command(&script).unwrap_err().to_string(),
+                    BLOCKED_COMMAND_ERROR
+                );
+            }
+        }
+        for script in [
+            "dd  if=",
+            "init  0",
+            "rm -rf \"$run\"",
+            "tail -c +1 file | head -c 3",
+        ] {
+            exec.command(script).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_bounded_top_level_validation_messages_on_400_or_403_survive() {
+        for (status, message) in [
+            (400, "Validation error: command exceeds 8192 characters"),
+            (403, "Forbidden: Command contains a blocked pattern: dd if="),
+            (
+                403,
+                "Forbidden: Command contains a blocked pattern: new rule",
+            ),
+        ] {
+            let body = format!(
+                r#"{{"error":"fixture","error_code":1002,"message":"{message}","token":"private"}}"#
+            );
+            let class = rejection(format!("HTTP {status}").as_bytes(), &body).unwrap();
+            assert_eq!(class.message.as_deref(), Some(message));
+            for prefix in ["", "HTTP 401", "HTTP 429", "HTTP 500"] {
+                assert_eq!(rejection(prefix.as_bytes(), &body).unwrap().message, None);
+            }
+        }
+        for body in [
+            r#"{"error":"forbidden","message":"private input"}"#,
+            r#"{"error":"forbidden","message":"private Validation error: text"}"#,
+            r#"{"error":"forbidden","message":"Forbidden: private"}"#,
+            r#"{"error":"validation","message":"Validation error: text\nprivate"}"#,
+            r#"{"error":"validation","body":{"message":"Validation error: nested"}}"#,
+            r#"{"error":"validation","message":"Validation error: one","message":"Validation error: two"}"#,
+            &format!(
+                r#"{{"error":"validation","message":"Validation error: {}"}}"#,
+                "x".repeat(512)
+            ),
+        ] {
+            assert_eq!(rejection(b"HTTP 403", body).unwrap().message, None);
+        }
+    }
+
+    #[test]
+    fn other_nyxid_responses_keep_only_numeric_metadata() {
         let json = r#"{"error":"validation_error","error_code":1008,"message":"HTTP 500 secret"}"#;
         let expected = Some(NyxRejection {
             http_status: Some(400),
             error_code: Some(1008),
+            message: None,
         });
         for prefix in [
             "HTTP 400",

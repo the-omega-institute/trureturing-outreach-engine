@@ -545,8 +545,8 @@ expansion on the remote machine.
 
 The operator needs a logged-in NyxID CLI. The remote account needs Codex
 and Node on its login PATH, NyxID access to the selected GitHub connection,
-`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
-`dd` and `tail`. The remote prompt uses sequential GitHub API reads
+`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64`,
+`head` and `tail`. The remote prompt uses sequential GitHub API reads
 through NyxID for pinned commits, trees, Contents, blobs and private task
 Releases. For example, after resolving the exact Release asset ID, use the
 selected connection and its configured user service ID when present.
@@ -570,19 +570,34 @@ shell quoting, ownership checks and `OUTREACH_OK` marker. It checks launch
 and cleanup before reserving and checks every command before sending it.
 Keep the remote root short if it contains many quotes.
 
+NyxID also rejects case-insensitive substrings anywhere in that command,
+including in words, comments, quoted paths and base64 data. Spaces match
+literally. The patterns observed on 18 December 2026 were `dd if=`, `mkfs`,
+`shutdown`, `reboot`, `halt`, `init 0`, `rm -rf /` and `:(){ :|:& };:`.
+For example, a task ID containing `xHaLtx` matches `halt`. The executor rejects
+blocked IDs, remote roots and launch arguments locally before reservation.
+The pool reports and skips affected task IDs before probing memory, leaving
+other workers running. The server list can grow. Keep `BLOCKED_PATTERNS`
+in `local_run/transport.rs` in sync with
+confirmed new rules.
+
 Before reserving a new run the executor moves any previous
 local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
 preserve that directory it stops before making a reservation. The executor
 reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
 root. Only `binding.json`, `context.json` and `prompt.txt` go up, in one
-compressed archive. Each append fills the remaining command budget with
-complete base64 groups. The remote decodes the temporary file and verifies
-the archive's SHA-256 before extraction. A detached login shell records the
-PID and exit status.
+compressed archive. The executor fills the remaining command budget with
+base64 data, ending a part inside the first blocked match if needed. Each
+part has a fixed-width offset so a retry replaces the same part. The remote
+joins the parts in order, decodes the complete stream and verifies the
+archive's SHA-256 before extraction. A detached login shell records the PID
+and exit status.
 
 The operator downloads `result.json`, `deliverables/` when present,
-`codex.jsonl` and `codex.stderr.log` in 512 KiB slices, verifies SHA-256
-locally and rejects links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
+`codex.jsonl` and `codex.stderr.log` in 512 KiB slices using `tail` and `head`,
+checks the exact length of each slice (including a short final slice),
+verifies SHA-256 locally and rejects links and unexpected paths.
+The limits are 256 MiB compressed, 1 GiB
 extracted and 20,000 entries. The executor checks the entire archive before
 installing any files and installs `result.json` last. A failed Codex exit
 returns only logs. A verified result can resume local staging, and
@@ -609,9 +624,12 @@ directory. Leave the binding, logs, outputs and staging receipt intact.
 Other revisions have their own counts.
 
 For a NyxID rejection, check the private attempt file for `http_status` and
-`error_code`. HTTP 400 with code 1008 indicates a validation error. The
-executor records only those two numbers, uses `null` for a missing field
-and discards the response text. Public errors stay generic.
+`error_code`. A missing number is `null`. HTTP 400 with code 1008 indicates
+a validation error. HTTP 403 with code 1002 can indicate a blocked pattern.
+For 400 and 403 only, the record may also include a single-line top-level
+`message` of up to 512 bytes beginning with `Validation error:` or
+`Forbidden: Command contains a blocked pattern:`. The executor discards
+other response fields and keeps provider messages out of public errors.
 
 The first recognized rejection for a run goes into
 `attempts/r<revision>-nyxid-<session>`. For a failed pool job, the scheduler

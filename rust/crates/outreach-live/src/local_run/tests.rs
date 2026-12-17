@@ -10,9 +10,9 @@ use tempfile::TempDir;
 
 // Run the actual wire commands against synthetic scratch directories only.
 // Use a clean shell in place of a login profile, which may not exist on CI.
-struct Fake {
-    home: TempDir,
-    scripts: RefCell<Vec<String>>,
+pub(super) struct Fake {
+    pub(super) home: TempDir,
+    pub(super) scripts: RefCell<Vec<String>>,
     deadlines: RefCell<Vec<Instant>>,
     fault: &'static str,
 }
@@ -80,6 +80,7 @@ impl Exec for Fake {
             ["ssh", "exec", "fixture", "--principal", "operator", "--"]
         );
         assert!(args[6].len() <= transport::NYXID_COMMAND_LIMIT);
+        assert!(transport::first_blocked_pattern(args[6]).is_none());
         // The test sandbox disallows ps. Supply its two observations, but
         // still exercise the actual detached session, signals and cleanup.
         let shell = if Path::new("/bin/zsh").is_file() {
@@ -124,7 +125,7 @@ impl Exec for Fake {
         }
         assert!(out.stdout.len() < 1_048_576);
         let mut response = String::from_utf8(out.stdout)?;
-        if script.contains("dd if=") || script.contains("base64 < slice") {
+        if script.contains("tail -c +") || script.contains("base64 < slice") {
             match self.fault {
                 "corrupt" => response.replace_range(..2, "AA"),
                 "corrupt-logs" if self.deadlines.borrow().len() == 3 => {
@@ -155,7 +156,7 @@ impl Exec for Fake {
     }
 }
 
-fn fake(fault: &'static str) -> Fake {
+pub(super) fn fake(fault: &'static str) -> Fake {
     let fake = Fake {
         home: tempfile::tempdir().unwrap(),
         scripts: RefCell::new(vec![]),
@@ -168,7 +169,7 @@ fn fake(fault: &'static str) -> Fake {
     fake
 }
 
-fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
+pub(super) fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
     let dir = exec.home.path();
     Run {
         exec,
@@ -249,12 +250,36 @@ fn round_trip_large_compressed_files_and_detached_exit() {
     );
     let scripts = exec.scripts.borrow();
     let count = |needle: &str| scripts.iter().filter(|s| s.contains(needle)).count();
-    assert!(count(">> \"$lock/input.b64\"") > 40);
-    assert!(count("dd if=") > 2);
+    assert!(count("part=\"$lock/input-") > 40);
+    assert!(count("tail -c +") > 2);
     assert!(count("echo running") > 1);
     assert_eq!(count("/bin/zsh -lc"), 1);
     assert_eq!(count("nohup"), 1);
     cleaned(&exec);
+}
+
+#[test]
+fn blocked_fields_fail_before_exec_or_superseding_deliverables() {
+    let exec = fake("");
+    let dir = exec.home.path();
+    fs::create_dir(dir.join("deliverables")).unwrap();
+    let cancel = dir.join("stop");
+    for field in ["id", "root", "owner", "argv"] {
+        let mut run = runner(&exec, &cancel);
+        let mut args = vec!["codex".to_owned()];
+        match field {
+            "id" => run.id = "task-xHaLtx",
+            "root" => run.root = "~/operator's jobs/rm -rf /",
+            "owner" => run.token = "fixture-MKfs-nonce",
+            _ => args.push("read 'rebootx'".into()),
+        }
+        assert_eq!(
+            run.execute(&args).unwrap_err().to_string(),
+            BLOCKED_COMMAND_ERROR
+        );
+        assert!(dir.join("deliverables").is_dir());
+        assert!(exec.scripts.borrow().is_empty());
+    }
 }
 
 #[test]
@@ -302,7 +327,13 @@ fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
         assert!(!exec.home.path().join("result.json").exists());
         if fault == "oversize" {
             assert!(!exec.home.path().join("codex.jsonl").exists());
-            assert!(!exec.scripts.borrow().iter().any(|s| s.contains("dd if=")));
+            assert!(
+                !exec
+                    .scripts
+                    .borrow()
+                    .iter()
+                    .any(|s| s.contains("tail -c +"))
+            );
         }
         if fault == "codex" {
             assert_eq!(

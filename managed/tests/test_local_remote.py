@@ -28,13 +28,22 @@ test "$1 $2 $3 $4 $5 $6" = "ssh exec fixture --principal tester --"
 test "${#7}" -le 8192
 test -z "$OUTREACH_REVIEW_KEY$OUTREACH_REVIEW_KEY_FILE"
 test ! -t 0
+touch "$HOME/nyxid-called"
+case "$(printf %s "$7" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    *'dd if='*|*mkfs*|*shutdown*|*reboot*|*halt*|*'init 0'*|*'rm -rf /'*|*':(){ :|:& };:'*)
+        exit 1 ;;
+esac
 if test -f "$HOME/reject"; then
     case "$7" in
-        *'>> "$lock/input.b64"'*)
+        *'part="$lock/input-'*)
+            if test -s "$HOME/reject"; then
+                cat "$HOME/reject" >&2
+                exit 1
+            fi
             echo 'HTTP 400 {"error":"validation_error","error_code":1008,"message":"private input","token":"secret"}' >&2
             printf '\377'
             # More than a pipe buffer. It must be drained and discarded.
-            dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null
+            head -c 262144 /dev/zero >&2
             exit 1 ;;
         *'group_alive()'*)
             if test -f "$HOME/reject-cleanup"; then
@@ -194,6 +203,50 @@ esac
             local_run.execute(self.row, self.releases, self.directory, {}, None,
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_blocked_root_is_a_local_error_before_any_nyxid_call(self):
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace),
+                            '--remote-root', "~/user's private xHaLtx runs"])
+        self.assertEqual(json.loads(log.getvalue()), {
+            'task_id': 'job-1', 'error': 'NyxID exec command contains a blocked pattern'})
+        self.assertFalse((self.home / 'nyxid-called').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
+
+    def test_pool_skips_blocked_ids_before_probing_and_preserves_other_work(self):
+        config = dict(action='pool', service='fixture', principal='tester', cancel=str(self.home / 'stop'),
+                      poll_seconds=1, workspace=str(self.workspace), min_parallel=2, max_parallel=2,
+                      min_free_percent=35, root='~/outreach-runs')
+        for healthy in [[], ['job-1']]:
+            ordered = [dict(id=task, revision=1) for task in ['job-MkFs-test', *healthy]]
+            snapshot = dict(ordered=ordered, active=['running'], failed=[], staged=0)
+            requests = [config, snapshot, dict(stop=True, failed=[])]
+            result = subprocess.run([str(local_run.NATIVE)], input=''.join(json.dumps(r) + '\n' for r in requests),
+                                    capture_output=True, env=local_run.env_without_review_key(), text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('NyxID exec command contains a blocked pattern', result.stderr)
+            self.assertNotIn('job-MkFs-test', result.stderr)
+            _, step, _ = map(json.loads, result.stdout.splitlines())
+            self.assertEqual(step['start'], healthy)
+            self.assertEqual(step['status']['active'], 1)
+            self.assertEqual((self.home / 'nyxid-called').exists(), bool(healthy))
+
+    def test_validation_messages_are_private_and_do_not_include_other_fields(self):
+        for status, code, reason, message in [
+            (400, 1008, 'validation_error', 'Validation error: command exceeds 8192 characters'),
+            (403, 1002, 'forbidden', 'Forbidden: Command contains a blocked pattern: dd if='),
+        ]:
+            body = dict(error=reason, error_code=code, message=message, token='secret', body='private input')
+            (self.home / 'reject').write_text(f'HTTP {status} {json.dumps(body)}\n')
+            with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+                local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+            self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': 'Remote execution failed'})
+            record, = (self.directory / 'attempts').iterdir()
+            self.assertEqual(json.loads(record.read_text()),
+                             {'http_status': status, 'error_code': code, 'message': message})
+            self.assertEqual(record.stat().st_mode & 0o077, 0)
+            self.assertEqual(list(self.remote.iterdir()), [])
+            record.unlink()
 
     def test_rejected_upload_records_only_numeric_class_and_cleans_reservation(self):
         (self.home / 'reject').touch()

@@ -6,7 +6,8 @@ use outreach_core::{
     object, string,
 };
 use outreach_live::local_run::{
-    CleanupUnconfirmed, Exec, Nyx, NyxRejection, Result, Run, monotonic, safe_id, wait,
+    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, Exec, Nyx, NyxRejection, Result, Run,
+    check_command_patterns, monotonic, safe_id, wait,
 };
 use std::{
     collections::BTreeSet,
@@ -88,7 +89,7 @@ fn write_diagnostic(path: &Path, class: NyxRejection) -> Result<()> {
     let dir = path.parent().ok_or("Missing diagnostic directory")?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    let value = object([
+    let mut value = object([
         (
             "http_status",
             class.http_status.map_or(Value::Null, Value::from),
@@ -98,6 +99,9 @@ fn write_diagnostic(path: &Path, class: NyxRejection) -> Result<()> {
             class.error_code.map_or(Value::Null, Value::from),
         ),
     ]);
+    if let Some(message) = class.message {
+        value["message"] = string(message);
+    }
     writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
     file.persist(path)?;
     Ok(())
@@ -146,6 +150,11 @@ fn available(runs: &Path, task: &Candidate) -> bool {
 }
 
 fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration) -> Result<()> {
+    for key in ["root", "reasoning_effort"] {
+        if let Some(value) = config[key].as_str() {
+            check_command_patterns(value)?;
+        }
+    }
     let mut pool = Pool::new(
         config["min_parallel"]
             .as_u64()
@@ -164,6 +173,7 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
     let workspace = Path::new(config["workspace"].as_str().ok_or("Missing workspace")?);
     let runs = workspace.join("local-runs");
     let start = monotonic();
+    let mut reported_blocked = false;
     while !cancel.try_exists()? {
         emit(string("snapshot"))?;
         let snapshot = read()?;
@@ -175,7 +185,16 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
             break;
         }
         let active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
-        let ordered = candidates(&snapshot["ordered"])?;
+        let mut ordered = candidates(&snapshot["ordered"])?;
+        // Exclude blocked IDs before sampling memory. Stopping the scheduler
+        // for one candidate would also cancel unrelated active workers.
+        let count = ordered.len();
+        ordered.retain(|task| check_command_patterns(&task.id).is_ok());
+        let blocked = ordered.len() != count;
+        if blocked && !reported_blocked {
+            eprintln!("{BLOCKED_COMMAND_ERROR}. Skipping affected task IDs.");
+        }
+        reported_blocked = blocked;
         let step = pool.step(
             start.elapsed().as_secs(),
             ordered.into_iter().filter(|task| available(&runs, task)),
@@ -272,6 +291,7 @@ fn report(result: Result<()>) -> ExitCode {
             | "Remote task is already reserved"
             | "Remote Codex failed; inspect private run logs"
             | "Unsafe remote root"
+            | BLOCKED_COMMAND_ERROR
             | "Codex output checksum mismatch" => &message,
             _ => "Remote execution failed",
         };
@@ -319,6 +339,7 @@ mod tests {
             NyxRejection {
                 http_status: Some(400),
                 error_code: Some(1008),
+                message: Some("Validation error: command too long".into()),
             },
         )
         .unwrap();

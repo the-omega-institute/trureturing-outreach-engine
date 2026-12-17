@@ -866,7 +866,8 @@ pub fn run<T: ReadTransport + Send>(
                                 && !truth(&r["data"]["completed_response"])
                                 && !(["admitting", "admission-unknown"].contains(&s(&r["state"]))
                                     && truth(&r["data"]["repairs"])))
-                                || r["state"] == "queued"
+                                || (r["state"] == "queued"
+                                    && !outreach_core::sandbox_pool::local_queued(r, &env.config))
                         })
                         .cloned()
                         .collect();

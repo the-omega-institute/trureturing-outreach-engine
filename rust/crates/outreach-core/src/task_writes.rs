@@ -182,6 +182,10 @@ impl Replay<'_> {
                 Edit::Claim { id, limit, ignore } => {
                     let row = this.task(&string(id))?;
                     require(row["state"] == "queued", "Task is not queued")?;
+                    require(
+                        !crate::sandbox_pool::local_queued(&row, &this.environment.config),
+                        "Local task kind cannot be claimed for CMA",
+                    )?;
                     let active: Vec<_> = this
                         .rows("tasks")
                         .iter()

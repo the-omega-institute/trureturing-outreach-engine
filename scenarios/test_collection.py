@@ -555,6 +555,9 @@ class CollectionTests(unittest.TestCase):
                 capture(case)
                 self.assertIsNone(case['error'])
                 visits=list(dict.fromkeys(r[1] for r in case['runtime'] if r[0]=='visit'))
+                if case['id'].endswith('local-kinds-saved'):
+                    self.assertEqual(visits, ['reply','triage'])
+                    continue
                 self.assertLess(visits.index('contact'),visits.index('revision'))
                 self.assertLess(visits.index('mathesis'),visits.index('new-note'))
                 if case['id'].endswith(('priority-lanes','followup')):

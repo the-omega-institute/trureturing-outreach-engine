@@ -4,7 +4,9 @@
 use crate::{
     array,
     ingest::{Replay, unstarted},
-    s, string,
+    s,
+    sandbox_pool::local_queued,
+    string,
     task_writes::{Edit, PIN_MISMATCH, WORKFLOW_CHANGED},
     truth,
     validation::require,
@@ -38,6 +40,41 @@ pub trait Gates {
     fn slot(&mut self, row: &Value, rows: &[Value]) -> Result<bool>;
     /// Validate source, lineage and policy on the resulting immutable request.
     fn queued(&mut self, row: &Value, rows: &[Value]) -> Result<()>;
+}
+
+/// A definitive creation refusal can leave an unstarted task holding the
+/// single billing probe. Keep the block and every uncertain execution intent.
+pub(crate) fn local_probe(block: &Value, row: &Value, config: &Value) -> Option<Value> {
+    if truth(&block["probe_task"])
+        && block["probe_task"] == row["id"]
+        && local_queued(row, config)
+        && unstarted(row)
+    {
+        let mut released = block.clone();
+        released["probe_task"] = Value::Null;
+        Some(released)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn reconcile_local_probe(replay: &mut Replay<'_>) -> Result<()> {
+    let config = &replay.environment.config;
+    if config["sandbox_pool"].get("local_kinds").is_none() {
+        return Ok(());
+    }
+    crate::lanes::validate(config)?;
+    let block = replay.state("credit_block");
+    if truth(&block["probe_task"])
+        && let Some(row) = replay
+            .rows("tasks")
+            .iter()
+            .find(|r| r["id"] == block["probe_task"])
+        && let Some(released) = local_probe(&block, row, config)
+    {
+        replay.set_state("credit_block", released)?;
+    }
+    Ok(())
 }
 
 fn lane<'a>(row: &'a Value, config: &Value, correspondence: &BTreeSet<String>) -> &'a str {
@@ -134,7 +171,7 @@ pub(crate) fn rotate_groups(
     for (index, row) in rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r["state"] == "queued")
+        .filter(|(_, r)| r["state"] == "queued" && !local_queued(r, config))
     {
         let id = s(&row["id"]);
         let kind = crate::sandbox_pool::queued_kind(row, correspondence.contains(id));
@@ -183,7 +220,11 @@ pub(crate) fn priority_order(
     deferred: &BTreeMap<String, usize>,
     quota_lanes: &BTreeSet<String>,
 ) -> Vec<Value> {
-    let mut ordered = rows.to_vec();
+    let mut ordered: Vec<_> = rows
+        .iter()
+        .filter(|row| !local_queued(row, config))
+        .cloned()
+        .collect();
     ordered.sort_by_key(|r| {
         (
             r["state"] == "queued",
@@ -266,6 +307,9 @@ pub fn prepare(
         row["state"] == "queued" && unstarted(row),
         "Task is not unstarted queued work",
     )?;
+    if local_queued(row, &replay.environment.config) {
+        return Ok(None);
+    }
     let kind = s(&row["kind"]);
     let current = workflows.current(kind)?;
     let pinned = workflows.pinned(&row["request"])?;
@@ -335,6 +379,7 @@ pub fn admit(
     deferred: &BTreeMap<String, usize>,
 ) -> Result<Vec<Value>> {
     let config = replay.environment.config.clone();
+    reconcile_local_probe(replay)?;
     if truth(&config["paused"]) {
         return Ok(vec![]);
     }
@@ -347,7 +392,12 @@ pub fn admit(
         .as_object()
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
-    let mut rows = replay.rows("tasks").to_vec();
+    let mut rows: Vec<_> = replay
+        .rows("tasks")
+        .iter()
+        .filter(|row| !local_queued(row, &config))
+        .cloned()
+        .collect();
     let urgency = crate::engagements::task_keys(&rows, &replay.environment.tables, replay.now);
     for row in &mut rows {
         row["queue_order"] = replay.queue_order(row)?;

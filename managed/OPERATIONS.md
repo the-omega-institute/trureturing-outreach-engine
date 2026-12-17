@@ -1057,7 +1057,40 @@ the old failed request `recovered` in the queue view while preserving its stored
 historical receipt and removing it from the attention count. Other notes continue
 through the scheduled queue independently.
 
-## Sandbox pool retirement
+## Sandbox pool admission and retirement
+
+Keep the desired task kinds enabled in the root `kinds` map. In the private
+configuration, assign each enabled kind to one entry in `sandbox_pool.groups`
+or to the optional `sandbox_pool.local_kinds` list. Use known kind names once
+each. Remove local kinds from every group, including hosted groups. You can
+remove a group when all its kinds move to local execution. For example, this
+`sandbox_pool` fragment leaves correspondence work on CMA.
+
+```json
+{
+  "local_kinds": ["shortnote", "mathesis", "firstcontact"],
+  "groups": [
+    {"name": "mail", "kinds": ["reply", "research", "submission", "daily"], "max_sandboxes": 1}
+  ]
+}
+```
+
+Omitting `local_kinds` preserves existing routing. With local kinds configured,
+a group may keep `"kinds": []` to retain its last healthy Sandbox. Removing the
+group lets its Sandboxes retire once their live references are gone. If all
+enabled kinds are local, you can use `"groups": []` or omit `groups`. Turn off
+`prioritize_correspondence_notes` when removing the reply group.
+
+Queued local tasks stay in the ledger and take no CMA slots, quota shares or
+admission turns. The task's original kind takes precedence over
+`prioritize_correspondence_notes` and research triage routing. A tick with
+local work logs one summary such as
+`local-kinds queued=4 kinds=firstcontact,mathesis,shortnote`.
+Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
+and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
+Existing CMA executions keep their saved `pool_group` through provisioning,
+collection and cleanup. Returning a kind to a group and removing it from
+`local_kinds` makes its queued work eligible for CMA again.
 
 CMA auto-pauses a Sandbox after about 15 minutes without an Agent turn. When
 health observes `paused` with a retained revive intent, it clears that intent so

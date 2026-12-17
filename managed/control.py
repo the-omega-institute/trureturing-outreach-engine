@@ -39,6 +39,7 @@ from .thread_staging import (answer_continuation, effective_inputs, later_inboun
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
 from .tick import Tick, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
+from .sandbox_pool import kind_routes, local_kind, local_queued
 from . import note_closure, note_revisions, recheck, sandbox_lifecycle
 from .formalization_requests import BACKFILL_PREFIX
 from .prior_work_issues import BACKFILL_PREFIX as PRIOR_WORK_BACKFILL
@@ -3197,6 +3198,10 @@ def downstream_order(rows, config, correspondence=()):
 def dispatch_order(rows, config=None, correspondence=(), deferred=None):
     """Apply pool turns after all within-group priorities have been resolved."""
     from .sandbox_pool import rotate_groups
+    pool = (config or {}).get('sandbox_pool') or {}
+    if 'local_kinds' in pool:
+        routes = kind_routes(config)
+        rows = [row for row in rows if not local_queued(row, routes)]
     ordered = _priority_order(rows, config, correspondence, deferred)
     return rotate_groups(ordered, config or {}, correspondence, deferred or {})
 
@@ -3294,6 +3299,8 @@ def lane_demand(row,tasks,config,active,ignore,revisions=None):
     The caller scopes competing demand to lanes that share Sandbox slots.
     """
     if row['state']!='queued' or not config['kinds'].get(row['kind'],False):return False
+    pool = config.get('sandbox_pool') or {}
+    if 'local_kinds' in pool and local_queued(row, kind_routes(config)):return False
     if mailbox_retry_waiting(row,tasks.clock()):return False
     recovery=row['data'].get('recovery',{})
     if recovery.get('status')=='lookup-pending':return False
@@ -3379,15 +3386,28 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     from .independent_review import enabled as hosted_review_enabled
     initial_rows = current_rows()
     correspondence = linked_contacts(initial_rows, ROOT, config)
-    revisions = note_revisions.Revisions(tasks, initial_rows) if config['kinds'].get('mathesis') else None
     pool=SandboxPool(ledger,config['sandbox_pool'],config['kinds'],
                      correspondence=correspondence,rows=initial_rows,
                      reserve_review_slots=int(bool(hosted_review_enabled(config)))) if config.get('sandbox_pool') else None
     grouped=bool(pool and config['sandbox_pool'].get('groups'))
+    routes = pool.kind_groups if pool and 'local_kinds' in config['sandbox_pool'] else {}
+    revisions = (note_revisions.Revisions(tasks, initial_rows)
+                 if config['kinds'].get('mathesis') and not local_kind('mathesis', routes) else None)
     multiple_groups=grouped and len(config['sandbox_pool']['groups'])>1
     reserve_seconds=admission_reserve(config.get('sandbox_pool') or {})
     failure_pool=pool or SandboxPool(ledger,{'max_sandboxes':1,'agents_per_sandbox':1},rows=initial_rows)
     credit=CreditGate(ledger,config)
+    if routes and credit.block and credit.block.get('probe_task'):
+        probe = next((r for r in initial_rows if r['id'] == credit.block['probe_task']), None)
+        if local_queued(probe, routes):
+            # Only key presence and the execution restart flag enter unstarted().
+            task = {k: probe[k] for k in ('id', 'state', 'kind')}
+            task['data'] = {k: bool(v) for k, v in probe['data'].items()}
+            released = sandbox_lifecycle.native('local-probe', block=credit.block, task=task,
+                config={'sandbox_pool': {'local_kinds': config['sandbox_pool']['local_kinds']}})
+            if released is not None:
+                credit.block = released
+                credit.save()
     def admission_groups():
         # Reuse health's verified availability and the ordinary live-reference
         # and review-reservation counts. This performs no provider I/O and does
@@ -3400,6 +3420,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         groups=set();checked=set()
         for row in current:
             if row['state']!='queued' or not config['kinds'].get(row['kind'],False):continue
+            if local_queued(row, routes):continue
             if busy&owners(row,mailbox_self) or mailbox_retry_waiting(row,tasks.clock()):continue
             recovery=row['data'].get('recovery',{})
             if (recovery.get('status')=='lookup-pending' or
@@ -3453,10 +3474,17 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
+    from collections import Counter
+    if routes:
+        local = Counter(r['kind'] for r in stage_rows if local_queued(r, routes))
+        if local:
+            print(f"local-kinds queued={local.total()} kinds={','.join(sorted(local))}",
+                  file=sys.stderr, flush=True)
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
 
     def advance_needed(row):
+        if local_queued(row, routes):return False
         # Retained execution handles are evidence, not recurring CMA work. Keep
         # local hold/repin checks and unfinished owned-Sandbox retirement.
         if row['state'] in ACTIVE|{'queued','approved'} or local_hold(row):
@@ -3659,7 +3687,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             pending=tick.pending.setdefault('advance',[])
             if row['id'] not in pending:pending.append(row['id'])
         return ready
-    from collections import Counter
     skips=Counter()  # content-free admission decisions, logged once per tick
     def short_on_time(row):
         if not tick or tick.limit()-tick.clock() >= reserve_seconds:
@@ -3808,7 +3835,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 if retry_key:
                     data.pop(retry_key, None)
                 row=tasks.update(row['id'],row['revision'],'queued',data);ledger.save()
-        if mailbox_retry_waiting(row,tasks.clock()):continue
+        # Legacy hold recovery immediately above can have just requeued a row.
+        if local_queued(row, routes) or mailbox_retry_waiting(row,tasks.clock()):continue
         if (row['state']=='queued' and row['kind'] in CORRESPONDENCE_KINDS
                 and answer_continuation(row) and not config['paused'] and config['kinds'].get(row['kind'])
                 and unstarted(row) and supersede_if_covered(row, answers_only=True)):

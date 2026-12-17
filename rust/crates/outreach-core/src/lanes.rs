@@ -155,7 +155,10 @@ pub fn validate(config: &Value) -> Result<()> {
     if truth(pool) && !pool.is_object() {
         return Err(Error::new("sandbox_pool must be an object"));
     }
-    if pool.get("groups").is_some() || pool.get("prioritize_correspondence_notes").is_some() {
+    if pool.get("groups").is_some()
+        || pool.get("prioritize_correspondence_notes").is_some()
+        || pool.get("local_kinds").is_some()
+    {
         validate_groups(config)?;
     }
     if let Some(v) = config.get("kind_quota") {
@@ -242,7 +245,11 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         .ok_or_else(|| Error::new("Missing kinds"))?;
     let mut lanes: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
     for (kind, enabled) in kinds {
-        if !truth(enabled) {
+        if !truth(enabled)
+            || array(&pool["local_kinds"])
+                .iter()
+                .any(|local| local == kind)
+        {
             continue;
         }
         kind.parse::<TaskKind>()?;
@@ -261,9 +268,9 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     }
     let priority = truth(&pool["prioritize_correspondence_notes"]);
     if priority
-        && kinds
-            .iter()
-            .any(|(k, v)| ["shortnote", "mathesis"].contains(&k.as_str()) && truth(v))
+        && lanes
+            .values()
+            .any(|names| names.contains("shortnote") || names.contains("mathesis"))
     {
         let group = groups.get("reply").copied().ok_or_else(|| {
             Error::new("Correspondence note priority requires a Sandbox group for reply")
@@ -280,6 +287,9 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     let mut active: BTreeMap<(Option<&str>, &str), i64> = BTreeMap::new();
     let mut queued = active.clone();
     for row in rows {
+        if crate::sandbox_pool::local_queued(row, config) {
+            continue;
+        }
         let state: TaskState = s(&row["state"]).parse()?;
         let kind = s(&row["kind"]);
         kind.parse::<TaskKind>()?;

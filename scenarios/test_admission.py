@@ -101,6 +101,15 @@ class AdmissionTests(unittest.TestCase):
                         self.assertEqual(set(ids),{'contact','mathesis'})
                     elif name=='chain-blocked-downstream':
                         self.assertEqual(ids,['revision','new-note'])
+                    elif name=='chain-local-kinds-saved':
+                        self.assertEqual(ids,['reply','triage'])
+                        block=next(r['payload'] for r in case['expected_final_rows']['pipeline_state']['rows']
+                                   if r['key']=='credit_block')
+                        self.assertIsNone(block['probe_task'])
+                        initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}
+                        for row in rows:
+                            if row['kind'] in case['config']['sandbox_pool']['local_kinds']:
+                                self.assertEqual(row, initial[row['id']])
                     else:
                         self.assertEqual(ids[:6:2],['reply','triage','correspondence'])
                         self.assertLess(ids.index('contact'),ids.index('revision'))

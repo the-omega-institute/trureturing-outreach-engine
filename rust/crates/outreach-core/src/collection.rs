@@ -1268,6 +1268,7 @@ fn admission_groups(
             let recovery = &row["data"]["recovery"];
             let mailbox = &row["data"]["mailbox_retry"];
             row["state"] == "queued"
+                && !crate::sandbox_pool::local_queued(row, config)
                 && truth(&config["kinds"][s(&row["kind"])])
                 && credit_allows(r, row)
                 && busy.is_disjoint(&owners(row, &ignore))
@@ -1539,6 +1540,7 @@ pub fn advance(
         }
     }
     let mut retired = 0;
+    crate::admission::reconcile_local_probe(r)?;
     let correspondence = crate::lanes::linked(r.rows("tasks"), r.environment)?;
     let quota_lanes = crate::lanes::summary(r.rows("tasks"), r.environment)?
         .as_object()
@@ -1550,6 +1552,7 @@ pub fn advance(
             (row["state"] != "superseded"
                 || row["data"]["reason"] == crate::task_writes::PIN_MISMATCH)
                 && advance_needed(r, row)
+                && !crate::sandbox_pool::local_queued(row, &r.environment.config)
                 && (active(&row["state"])
                     || row["state"] == "queued"
                     || row["state"] == "approved"

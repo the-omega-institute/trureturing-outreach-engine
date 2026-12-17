@@ -1,0 +1,526 @@
+"""Synthetic checks for local execution alongside the serialized CMA writer."""
+from collections import Counter
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from managed import control, lanes, local_run, pipeline
+from managed.firstcontact_history import PAPER_CONTACT_REASON
+from managed.queue import canonical
+from managed.sandbox_pool import SandboxPool, group_config, local_queued, rotate_groups, task_group
+from managed.tasks import WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH
+from managed.tick import Tick
+from test_sandbox_groups import GroupFixture
+from test_tasks import request
+
+
+class LocalKindTests(GroupFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.local = ['shortnote', 'mathesis', 'firstcontact']
+        self.cfg.update(kind_quota='equal', followup_lane=True, advance={})
+        self.cfg['kinds'].update(reply=True, mathesis=True, firstcontact=True)
+        self.pool = self.cfg['sandbox_pool']
+        self.pool.update(local_kinds=self.local, prioritize_correspondence_notes=True,
+                         groups=[{'name': 'mail', 'kinds': ['reply', 'research'], 'max_sandboxes': 2}])
+
+    def contact_tables(self):
+        tables = self.folder / 'tables'
+        tables.mkdir(exist_ok=True)
+        contact = dict(id='author', name='Synthetic Author', email='author@example.invalid')
+        (tables / 'contacts.json').write_text(canonical({'contacts': [contact]}))
+        (tables / 'refusals.json').write_text(canonical({'refusals': []}))
+        self.enterContext(patch.object(control, 'ROOT', self.folder))
+
+    def test_validate_local_kinds_and_group_coverage(self):
+        lanes.validate(self.cfg)
+        for invalid, reason in [
+            (None, 'list'), ('shortnote', 'list'), ([{}], 'known'), (['other'], 'known'),
+            (self.local * 2, 'duplicate'), (self.local + ['reply'], 'group'),
+            (['mathesis'], 'missing'),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, reason):
+                lanes.validate({**self.cfg, 'sandbox_pool': {**self.pool, 'local_kinds': invalid}})
+        for groups in ({}, {'groups': []}):
+            with self.subTest(groups=groups):
+                pool = dict(max_sandboxes=1, local_kinds=self.local, **groups)
+                group_config(pool, {'shortnote': True})
+                with self.assertRaisesRegex(ValueError, 'missing'):
+                    lanes.validate({**self.cfg, 'sandbox_pool': pool})
+        with self.assertRaisesRegex(ValueError, 'known'):
+            lanes.validate({'kinds': {}, 'sandbox_pool': {'local_kinds': ['other']}})
+
+    def test_local_reply_requires_enabled_research_to_be_local(self):
+        pool = dict(max_sandboxes=1, local_kinds=['reply'],
+                    groups=[dict(name='science', kinds=['research'], max_sandboxes=1)])
+        with self.assertRaisesRegex(ValueError, 'research.*local'):
+            group_config(pool, dict(reply=True, research=True))
+        group_config(pool, dict(reply=True, research=False))
+        group_config(dict(local_kinds=['reply', 'research']), dict(reply=True, research=True))
+
+    def test_local_queue_is_untouched_while_mail_admits(self):
+        self.contact_tables()
+        reply = self.queue('mail', 'reply')
+        queued = [self.queue('note', 'shortnote', reply_origin_task_id=reply['id']),
+                  self.queue('followup', 'mathesis', owner_ids=['scholar']),
+                  self.queue('contact', 'firstcontact', recipient_emails=['author@example.invalid']),
+                  self.queue('new', 'shortnote')]
+        self.cfg['max_active'] = 1
+        saved = {'units': {'advance': [r['id'] for r in queued]}}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('tick_deferred', canonical(saved)))
+        tick = Tick(540, clock=lambda: 0)
+        tick.bind(self.ledger)
+        tick.current = 'advance'
+        log = io.StringIO()
+        with redirect_stderr(log), patch('managed.recording.admission') as decisions:
+            self.tick()
+            tick.finish()
+        self.assertEqual([c.args[0] for c in decisions.call_args_list], ['mail'])
+        self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
+        self.assertEqual(len(self.cma.creates), 1)
+        self.assertEqual(len(self.cma.admissions), 1)
+        self.assertEqual([line for line in log.getvalue().splitlines() if 'local-kinds' in line],
+                         ['local-kinds queued=4 kinds=firstcontact,mathesis,shortnote'])
+        self.assertFalse(tick.pending.get('advance'))
+        self.assertFalse(self.state('tick_deferred'))
+        rows = self.ledger.tasks.all()
+        self.assertEqual([self.ledger.tasks.get(r['id']) for r in queued], queued)
+        self.assertEqual({r['id'] for r in local_run.selection(rows, set(self.local))},
+                         {r['id'] for r in queued})
+        for row in queued:
+            self.assertTrue(local_run.executable(row))
+            self.assertEqual(local_run.target(rows, row['id']), row)
+
+    def test_local_notes_never_use_reply_slots_or_quota(self):
+        note = self.queue('linked', 'shortnote')
+        note = self.ledger.tasks.update(note['id'], note['revision'], 'queued', {'pool_group': 'mail'})
+        linked = {note['id']}
+        pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'], correspondence=linked)
+        self.assertIsNone(task_group(note, pool.kind_groups, linked))
+        self.assertFalse(pool.can_admit(note, [note]))
+        self.assertEqual(pool.slot(note, cma=self.cma), (False, None))
+        self.assertFalse(pool.busy('mail', [note]))
+        self.assertEqual(lanes.quotas(self.cfg), {'reply': 6, 'research': 6})
+        self.assertFalse(control.lane_demand(note, self.ledger.tasks, self.cfg, [], set()))
+        self.assertFalse(self.cma.calls)
+        self.pool['groups'] = [dict(name=kind, kinds=[kind], max_sandboxes=1)
+                               for kind in ('reply', 'research')]
+        first = self.queue('first')
+        second = self.queue('second')
+        mail = self.queue('other', 'reply')
+        rows = [first, note, second, mail]
+        saved = {note['id']: 0}
+        self.assertEqual(rotate_groups(rows, self.cfg, linked, saved), [first, note, mail, second])
+        self.assertEqual(control.dispatch_order(rows, self.cfg, linked, saved), [mail, first, second])
+
+    def test_all_local_queue_uses_no_admission_units_or_reserve(self):
+        self.pool.update(local_kinds=list(self.cfg['kinds']), groups=[],
+                         prioritize_correspondence_notes=False)
+        rows = [self.queue('triage', kind_tag='triage'), self.queue('note', 'shortnote')]
+        pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'])
+        self.assertFalse(pool.busy(None, rows))
+        self.assertFalse(pool.can_admit(rows[0], rows))
+        self.assertEqual(pool.slot(rows[0], cma=self.cma), (False, None))
+        tick = Tick(1, clock=lambda: 0)
+        tick.bind(self.ledger)
+        tick.current = 'advance'
+        with patch('managed.recording.admission') as decisions, redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        decisions.assert_not_called()
+        self.assertNotIn('admission-skips', log.getvalue())
+        self.assertFalse(tick.pending.get('advance'))
+        self.assertFalse(self.cma.calls or self.cma.creates or self.cma.admissions)
+        self.assertEqual(self.ledger.tasks.all(), rows)
+
+    def test_large_local_queue_reads_tables_once_per_tick_and_rotates_after_restore(self):
+        self.contact_tables()
+        tables = self.folder / 'tables'
+        result = dict(id='result', upstream_status='resolved-at-current-snapshot',
+                      upstream=dict(repository='synthetic', resolution_kind='proof',
+                                    declaration_gids=['proof']))
+        link = dict(scenario=3, result_id=result['id'], source_identity=pipeline.source_identity(result))
+        (tables / 'results.json').write_text(canonical({'results': [result]}))
+        (tables / 'decisions.json').write_text('{}')
+        (tables / 'threads.json').write_text('{"lines":[]}')
+        for index in range(800):
+            if index % 16:
+                self.queue(f'local-{index}', 'shortnote', pipeline=link)
+            else:
+                self.queue(f'local-{index}', 'firstcontact', recipient_emails=['author@example.invalid'])
+        reads = Counter()
+        read_text = Path.read_text
+
+        def count(path, *args, **kwargs):
+            if path.parent == tables:
+                reads[path.name] += 1
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', count), patch.object(
+                control, 'queued_gates', wraps=control.queued_gates) as gates:
+            for start in (0, 32):
+                reads.clear()
+                gates.reset_mock()
+                self.tick()
+                self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
+                                 [f'local-{i}' for i in range(start, start+32)])
+                self.assertEqual(reads, {name+'.json': 1 for name in
+                                 ('results', 'decisions', 'contacts', 'refusals', 'threads')})
+                if not start:
+                    self.restore()
+                    (tables / 'results.json').write_text('{"results":[]}')
+        self.assertEqual(self.ledger.tasks.get('local-1')['state'], 'queued')
+        self.assertEqual(self.ledger.tasks.get('local-33')['state'], 'held')
+        self.assertEqual(self.ledger.tasks.get('local-65')['state'], 'queued')
+        self.assertFalse(self.cma.calls or self.cma.creates)
+
+    def test_local_checks_stop_at_reserve_and_resume_with_the_next_row(self):
+        for index in range(3):
+            self.queue(f'note-{index}', 'shortnote')
+        now = 0
+        visited = []
+
+        def check(row, *args):
+            nonlocal now
+            visited.append(row['id'])
+            now += 1
+
+        with patch.object(control, 'queued_gates', check):
+            for _ in range(4):
+                tick = Tick(150, clock=lambda: now)
+                tick.bind(self.ledger)
+                tick.current = 'advance'
+                self.tick()
+                self.assertFalse(tick.pending.get('advance'))
+        self.assertEqual(visited, ['note-0', 'note-1', 'note-2', 'note-0'])
+
+    def test_removing_local_kinds_clears_the_admission_cursor(self):
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('local_admission_cursor', canonical(32)))
+        self.pool['groups'][0]['kinds'].extend(self.pool.pop('local_kinds'))
+        self.tick()
+        self.assertEqual(self.state('local_admission_cursor'), [])
+
+    def test_invalid_native_local_checks_fall_back_to_the_same_rotation(self):
+        rows = [self.queue(f'note-{i}', 'shortnote') for i in range(34)]
+        native = control.sandbox_lifecycle.native
+        for invalid in (-1, len(rows), 0, True):
+            def respond(operation, **values):
+                if operation == 'local-checks':
+                    return [*range(31), invalid]
+                return native(operation, **values)
+
+            self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
+                                         ('local_admission_cursor', canonical(rows[30]['queue_order'])))
+            with self.subTest(index=invalid), patch.object(control.sandbox_lifecycle, 'native', respond), \
+                    patch.object(control, 'queued_gates') as gates, redirect_stderr(io.StringIO()) as log:
+                self.tick()
+                self.assertIn('Invalid native local-checks indices', log.getvalue())
+                self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
+                                 [r['id'] for r in rows[31:] + rows[:29]])
+                self.assertEqual(self.state('local_admission_cursor'), rows[28]['queue_order'])
+
+    def test_queued_local_notes_do_not_keep_surplus_capacity_busy(self):
+        self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))
+        entries = self.seed_pool(3)
+        for entry, group in zip(entries, ['mail', 'mail', 'notes']):
+            entry.update(group=group, idle_since=self.now - 1000)
+        self.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',
+                                     (canonical(entries), 'sandbox_pool'))
+        row = self.queue('linked', 'shortnote')
+        pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'], correspondence={row['id']})
+        pool.health(self.cma)
+        pool.idle(self.cma)
+        self.assertEqual([entry['group'] for entry in pool.entries], ['mail', 'notes'])
+        self.assertEqual([(entry['sandbox_id'], entry['rotated']) for entry in pool.failed],
+                         [(entries[1]['sandbox_id'], 'idle')])
+        self.assertEqual(self.ledger.tasks.get(row['id']), row)
+
+    def test_unstarted_local_probe_after_capacity_refusal_releases_only_the_reservation(self):
+        self.pool['local_kinds'] = ['mathesis', 'firstcontact']
+        self.pool['groups'].append(dict(name='notes', kinds=['shortnote'], max_sandboxes=1))
+        self.queue('probe', 'shortnote')
+        control.CreditGate(self.ledger, self.cfg).observe('prior')
+        refused = {'status': 'failed', 'error': 'sandbox limit reached: 10 of 10'}
+        with patch.object(self.cma, 'operation', return_value=refused):
+            self.tick()
+        row = self.ledger.tasks.get('probe')
+        self.assertTrue(local_run.executable(row))
+        self.assertEqual(self.state('credit_block')['probe_task'], 'probe')
+        self.restore()
+        self.pool['local_kinds'] = self.local
+        self.pool['groups'].pop()
+        self.queue('mail', 'reply')
+        self.tick()
+        self.assertEqual(self.ledger.tasks.get('probe'), row)
+        self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
+        self.assertEqual(self.state('credit_block')['probe_task'], 'mail')
+
+    def test_restarted_cma_note_keeps_advancing_after_kind_moves_local(self):
+        row = self.queue('restart', 'shortnote')
+        data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
+                    execution_history=[{'agent_id': 'agt_old'}],
+                    recovery=dict(status='retry-scheduled', next_at=0, attempts=1))
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
+        self.assertFalse(local_run.executable(row))
+        self.assertFalse(local_queued(row, group_config(self.pool, self.cfg['kinds'])[1]))
+        with redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertNotIn('local-kinds', log.getvalue())
+        running = self.ledger.tasks.get(row['id'])
+        self.assertEqual(running['state'], 'running')
+        self.assertEqual(running['data']['pool_group'], 'mail')
+        self.assertEqual(self.cma.admissions[0][1], running['data']['prompt'])
+        self.assertTrue(running['data']['create_key'].endswith('-execution-runtime-lost-1'))
+        self.assertEqual(len(self.cma.creates), 1)
+
+    def test_restart_prefers_its_previous_group_and_obeys_its_limit(self):
+        self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))
+        self.pool['agents_per_sandbox'] = 1
+        notes, mail = self.tagged_entries()
+        row = self.queue('restart', 'shortnote')
+        data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
+                    execution_history=[dict(pool_group='notes', cleanup=dict(deleted=True))])
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
+        pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'])
+        pool.health(self.cma)
+        self.assertEqual(pool.group(row), 'notes')
+        self.assertEqual(pool.slot(row), (True, notes))
+        self.occupy(notes, 0, state='running')
+        self.assertEqual(pool.slot(row), (False, None))
+        self.assertEqual(pool.slot(self.queue('mail', 'reply')), (True, mail))
+
+    def test_local_probe_with_uncertain_intent_keeps_its_handle_and_advances(self):
+        row = self.queue('uncertain', 'shortnote')
+        intent = dict(create_key='original', create_body={'name': 'outreach-uncertain'})
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', intent)
+        block = {'since': 900, 'last_probe_at': 950, 'probe_task': row['id']}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('credit_block', canonical(block)))
+        self.queue('mail', 'reply')
+        with redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertNotIn('local-kinds', log.getvalue())
+        self.assertEqual(self.state('credit_block'), block)
+        self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'running')
+        self.assertFalse(local_run.executable(row))
+        self.assertEqual(self.cma.creates, {'original': intent['create_body']})
+        self.assertEqual(self.ledger.tasks.get('mail')['state'], 'queued')
+        self.now += control.CREDIT_PROBE_ACCEPT
+        self.tick()
+        self.assertFalse(self.state('credit_block'))
+        self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
+
+    def test_retained_create_intent_without_local_kinds_keeps_original_placement(self):
+        self.pool.pop('local_kinds')
+        self.pool['groups'][0]['kinds'].extend(self.local)
+        entries = self.seed_pool()
+        entries[0].update(group='mail', agents_placed=0)
+        self.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',
+                                     (canonical(entries), 'sandbox_pool'))
+        row = self.queue('retry', 'shortnote')
+        body = {'name': 'outreach-retry', 'workspace_id': 'wks_original'}
+        self.ledger.tasks.update(row['id'], row['revision'], 'queued',
+                                 dict(create_key='original', create_body=body, workspace_id='wks_original'))
+        self.tick()
+        running = self.ledger.tasks.get(row['id'])
+        self.assertEqual(running['state'], 'running')
+        self.assertEqual(self.cma.creates, {'original': body})
+        self.assertEqual(running['data']['workspace_id'], 'wks_original')
+        self.assertEqual(self.state()[0].get('agents_placed', 0), 0)
+
+    def test_held_restart_releases_probe_without_losing_execution_evidence(self):
+        row = self.ledger.tasks.add({**request('stale', kind='shortnote'), 'workflow_hash': 'a'*64})
+        self.ledger.tasks.update(row['id'], row['revision'], 'queued', {'create_key': 'original'})
+        block = dict(since=900, last_probe_at=950, probe_task=row['id'])
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('credit_block', canonical(block)))
+        self.tick()
+        held = self.ledger.tasks.get(row['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertEqual(held['data']['reason'], WORKFLOW_CHANGED)
+        self.assertEqual(held['data']['create_key'], 'original')
+        self.assertEqual(self.state('credit_block'), {**block, 'probe_task': None})
+        self.assertFalse(self.cma.creates)
+        self.queue('mail', 'reply')
+        self.tick()
+        self.assertEqual(self.state('credit_block')['probe_task'], 'mail')
+        self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
+
+    def test_legacy_hold_requeued_in_place_cannot_fall_through_to_admission(self):
+        self.pool['local_kinds'] = [*self.local, 'research']
+        self.pool['groups'][0]['kinds'] = ['reply']
+        row = self.queue('retry', kind_tag='triage')
+        self.ledger.tasks.update(row['id'], row['revision'], 'held',
+            {'reason': 'Thread resolution failed: TimeoutError: synthetic timeout'})
+        with patch('managed.recording.admission') as decisions:
+            self.tick()
+        decisions.assert_not_called()
+        retry = self.ledger.tasks.get(row['id'])
+        self.assertEqual(retry['state'], 'queued')
+        self.assertTrue(local_run.executable(retry))
+        self.assertFalse(self.cma.creates or self.cma.admissions)
+
+    def test_local_repin_is_bounded_and_progresses_without_cma_capacity(self):
+        self.cfg['max_active'] = 0
+        count = 40
+        for index in range(count):
+            self.ledger.tasks.add({**request(f'note-{index}', kind='shortnote'), 'workflow_hash': 'a'*64})
+        current = control.workflow('shortnote')
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if source == 'a'*40:
+                return {'workflow_hash': 'a'*64}
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned), patch('managed.recording.admission') as decisions:
+            with redirect_stderr(io.StringIO()) as log, patch.object(
+                    control, 'workflow', wraps=control.workflow) as workflow:
+                self.tick()
+            self.assertEqual([c.args for c in workflow.call_args_list if len(c.args) == 1], [('shortnote',)])
+            self.assertIn('local-kinds queued=8 kinds=shortnote', log.getvalue())
+            self.assertIn('local-kinds waiting-repin=32 kinds=shortnote', log.getvalue())
+            self.assertEqual(self.ledger.tasks.get(f'note-{count-1}')['state'], 'queued')
+            self.assertEqual(len(self.ledger.tasks.all()), count + control.WORKFLOW_REPIN_LIMIT)
+            for _ in range(control.WORKFLOW_REPIN_LIMIT, count, control.WORKFLOW_REPIN_LIMIT):
+                self.tick()
+            decisions.assert_not_called()
+        for index in range(count):
+            old = self.ledger.tasks.get(f'note-{index}')
+            self.assertEqual(old['data']['reason'], WORKFLOW_CHANGED)
+            successor = self.ledger.tasks.get(old['data']['successor'])
+            self.assertEqual(successor['queue_order'], old['queue_order'])
+            self.assertEqual(successor['request']['workflow_hash'], current)
+            self.assertTrue(local_run.executable(successor))
+            local_run.gates(successor, self.ledger.tasks)
+        self.assertFalse(self.cma.calls or self.cma.creates or self.cma.admissions)
+
+    def test_full_local_repin_batch_leaves_held_repair_budget_intact(self):
+        for index in range(control.WORKFLOW_REPIN_LIMIT):
+            self.queue(f'note-{index}', 'shortnote')
+        held = self.queue('held', 'research')
+        self.ledger.tasks.update(held['id'], held['revision'], 'held', {'reason': 'stale'})
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if source == 'a'*40:
+                return {'workflow_hash': 'a'*64}
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned):
+            self.tick()
+        originals = [self.ledger.tasks.get(f'note-{i}') for i in range(control.WORKFLOW_REPIN_LIMIT)]
+        for row in [*originals, self.ledger.tasks.get('held')]:
+            self.assertEqual(row['state'], 'superseded')
+            self.assertEqual(row['data']['reason'], WORKFLOW_PIN_MISMATCH)
+
+    def test_local_unavailable_or_changed_binding_is_reported_separately(self):
+        ready = self.queue('ready', 'shortnote')
+        waiting = [self.queue('unavailable', 'mathesis'), self.queue('changed', 'firstcontact')]
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if kind == 'mathesis' and source == 'b'*40:
+                raise FileNotFoundError
+            if kind in {'mathesis', 'firstcontact'}:
+                return {'workflow_hash': 'a'*64}
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned), redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertEqual(self.ledger.tasks.all(), [ready, *waiting])
+        self.assertIn('local-kinds queued=1 kinds=shortnote', log.getvalue())
+        self.assertIn('local-kinds waiting-repin=2 kinds=firstcontact,mathesis', log.getvalue())
+
+    def test_local_pin_mismatch_and_unavailable_source_rebind_without_fetch(self):
+        for name, source in [('mismatch', 'a'), ('unavailable', 'c')]:
+            self.ledger.tasks.add({**request(name, kind='shortnote'), 'source_revision': source*40})
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if source == 'a'*40:
+                return {'workflow_hash': 'a'*64}
+            if source == 'c'*40:
+                raise FileNotFoundError
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned), \
+                patch.object(self.remote, 'fetch_workflow_revision', create=True) as fetch:
+            self.tick()
+            fetch.assert_not_called()
+        for name in ('mismatch', 'unavailable'):
+            old = self.ledger.tasks.get(name)
+            self.assertEqual(old['data']['reason'], WORKFLOW_PIN_MISMATCH)
+            successor = self.ledger.tasks.get(old['data']['successor'])
+            self.assertEqual(successor['request']['source_revision'], 'b'*40)
+            self.assertTrue(local_run.executable(successor))
+        self.assertFalse(self.cma.creates)
+
+    def test_local_checks_hold_blocked_contacts_before_mailbox_and_claim(self):
+        self.contact_tables()
+        self.queue('paper', 'firstcontact', excluded_recipients=[
+            dict(contact_id='author', reason='active thread; continue as a reply')])
+        self.queue('missing', 'firstcontact')
+        with patch('managed.recording.admission') as decisions, redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        decisions.assert_not_called()
+        self.assertNotIn('local-kinds', log.getvalue())
+        paper = self.ledger.tasks.get('paper')
+        self.assertEqual(paper['state'], 'held')
+        self.assertEqual(paper['data']['reason'], PAPER_CONTACT_REASON)
+        self.assertEqual(paper['data']['excluded_contact_ids'], ['author'])
+        missing = self.ledger.tasks.get('missing')
+        self.assertEqual(missing['state'], 'held')
+        self.assertIn('recipient_emails', missing['data']['reason'])
+        self.assertFalse(self.cma.calls or self.cma.creates)
+
+    def test_covered_local_answer_is_superseded_before_repin(self):
+        self.pool.update(local_kinds=list(self.cfg['kinds']), groups=[],
+                         prioritize_correspondence_notes=False)
+        answers = [{'answers': {'question': 'proceed'}}]
+        self.queue('old', 'reply', user_answers=answers, latest_inbound_message_id='inbound@example.invalid')
+        self.queue('new', 'reply', user_answers=answers, latest_inbound_message_id='<inbound@example.invalid>')
+        with redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        old = self.ledger.tasks.get('old')
+        self.assertEqual(old['state'], 'superseded')
+        self.assertEqual(old['data']['superseded_by'], 'new')
+        self.assertTrue(local_run.executable(self.ledger.tasks.get('new')))
+        self.assertIn('local-kinds queued=1 kinds=reply', log.getvalue())
+        self.assertFalse(self.cma.calls or self.cma.creates)
+
+    def test_removed_group_finishes_provisioning_collection_and_cleanup(self):
+        self.cma.create_status = 'queued'
+        self.queue('existing')
+        self.tick()
+        existing = self.ledger.tasks.get('existing')
+        self.assertEqual(existing['state'], 'provisioning')
+        self.assertEqual(existing['data']['pool_group'], 'mail')
+        self.restore()
+        self.pool.update(local_kinds=[*self.local, 'research'],
+                         groups=[{'name': 'replies', 'kinds': ['reply'], 'max_sandboxes': 1}])
+        queued = self.queue('new', kind_tag='triage')
+        self.cma.operations[existing['data']['operation_id']]['status'] = 'succeeded'
+        self.tick()
+        running = self.ledger.tasks.get('existing')
+        self.assertEqual(running['state'], 'running')
+        self.assertEqual(running['data']['pool_group'], 'mail')
+        self.assertEqual(self.state()[0]['group'], 'mail')
+        self.assertFalse(self.cma.retire_calls)
+        self.assertFalse(any(method == 'DELETE' for _, method, _ in self.cma.calls))
+        result = dict(schema_version=1, task_id='existing', outcome='completed',
+                      report='Checked synthetic result.', artifacts=[], packet=None)
+        self.cma.response = lambda _: {'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': canonical(result)}]}]}
+        self.tick()
+        done = self.ledger.tasks.get('existing')
+        self.assertEqual(done['state'], 'awaiting-review')
+        self.assertEqual(done['data']['result'], result)
+        self.assertTrue(done['data']['cleanup']['deleted'])
+        self.assertEqual(self.cma.retire_calls[0][0], running['data']['agent_id'])
+        self.assertEqual(self.state('sandbox_pool_cleanup')[0]['rotated'], 'group-removed')
+        self.assertEqual(len(self.cma.creates), 1)
+        self.assertEqual(self.ledger.tasks.get('new'), queued)

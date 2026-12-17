@@ -14,16 +14,12 @@ from zoneinfo import ZoneInfo
 
 from .location import source_head
 from .queue import canonical, digest, require
-from .registry import active_thread_ids, email, people, preflight
+from .registry import active_thread_ids, email, people, preflight, read
 from .author_contacts import INSTRUCTIONS as AUTHOR_CONTACT_INSTRUCTIONS
 from .tasks import unstarted
 from . import note_chain, note_closure, note_revisions
 
 ZONE = ZoneInfo('Asia/Singapore')
-
-
-def read(root, name):
-    return json.loads((Path(root)/'tables'/(name+'.json')).read_text())
 
 
 def source_identity(row):

@@ -383,13 +383,17 @@ fn set_state(tables: &mut Value, key: &str, payload: Value) {
     }
 }
 fn gap(stage: &str, tasks: &[Value], reason: &str) -> Value {
+    gap_ids(
+        stage,
+        tasks.iter().map(|r| r["id"].clone()).collect(),
+        reason,
+    )
+}
+fn gap_ids(stage: &str, ids: Vec<Value>, reason: &str) -> Value {
     object([
         ("stage", string(stage)),
         ("reason", string(reason)),
-        (
-            "task_ids",
-            Value::Array(tasks.iter().map(|r| r["id"].clone()).collect()),
-        ),
+        ("task_ids", Value::Array(ids)),
     ])
 }
 fn task_identity(table: &str, row: &Value) -> Value {
@@ -858,6 +862,19 @@ pub fn run<T: ReadTransport + Send>(
                         &recorder,
                         &mut gaps,
                     )?;
+                    let local: Vec<_> = replay
+                        .rows("tasks")
+                        .iter()
+                        .filter(|r| outreach_core::sandbox_pool::local_queued(r, &env.config))
+                        .map(|r| r["id"].clone())
+                        .collect();
+                    if !local.is_empty() {
+                        gaps.push(gap_ids(
+                            "local-admission-checks",
+                            local,
+                            "Local workflow repins, policy holds and answer supersession remain uncovered",
+                        ));
+                    }
                     let uncovered: Vec<_> = replay
                         .rows("tasks")
                         .iter()
@@ -866,7 +883,8 @@ pub fn run<T: ReadTransport + Send>(
                                 && !truth(&r["data"]["completed_response"])
                                 && !(["admitting", "admission-unknown"].contains(&s(&r["state"]))
                                     && truth(&r["data"]["repairs"])))
-                                || r["state"] == "queued"
+                                || (r["state"] == "queued"
+                                    && !outreach_core::sandbox_pool::local_queued(r, &env.config))
                         })
                         .cloned()
                         .collect();

@@ -5,13 +5,12 @@ separately to CMA; effective_inputs is only an execution/readback view.
 """
 from . import recording
 import copy
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .location import owner_labels, source_head
 from .queue import digest, require
-from .registry import email, people, preflight
+from .registry import email, people, preflight, read as read_table
 from .tasks import ACTIVE, STATES, newer_reply
 
 
@@ -28,7 +27,7 @@ IN_FLIGHT_STATES = ACTIVE | {'queued', 'awaiting-review', 'bounced', 'approved',
 
 
 def thread_record(root, identity):
-    rows = json.loads((Path(root)/'tables/threads.json').read_text())['lines']
+    rows = read_table(root, 'threads')['lines']
     row = next((r for r in rows if r['id'] == identity), None)
     require(row is not None, 'Unknown historical thread: ' + identity)
     return row

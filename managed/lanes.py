@@ -2,7 +2,7 @@
 from collections import Counter, deque
 
 from .correspondence import LANE as CORRESPONDENCE, enabled as correspondence_priority
-from .sandbox_pool import group_config, task_group
+from .sandbox_pool import group_config, local_kind, local_queued, task_group
 from .tasks import ACTIVE, KINDS, NOTE_KINDS
 
 
@@ -27,7 +27,7 @@ def validate(config):
     if type(config.get('followup_lane',False)) is not bool:
         raise ValueError('followup_lane must be a boolean')
     pool = config.get('sandbox_pool') or {}
-    if 'groups' in pool or 'prioritize_correspondence_notes' in pool:
+    if 'groups' in pool or 'prioritize_correspondence_notes' in pool or 'local_kinds' in pool:
         group_config(pool, config['kinds'])
     if 'kind_quota' not in config:return
     if config['kind_quota'] != 'equal':
@@ -45,13 +45,13 @@ def _group_quotas(config):
     limits, kind_groups = group_config(pool, config['kinds'])
     group_lanes = {}
     for kind, enabled in config['kinds'].items():
-        if not enabled:
+        if not enabled or local_kind(kind, kind_groups):
             continue
         names = group_lanes.setdefault(kind_groups.get(kind), set())
         names.add(kind)
         if config.get('followup_lane') and kind in NOTE_KINDS:
             names.add('followup')
-    if correspondence_priority(config) and any(config['kinds'].get(kind) for kind in NOTE_KINDS):
+    if correspondence_priority(config) and any(NOTE_KINDS & names for names in group_lanes.values()):
         group_lanes.setdefault(kind_groups['reply'], set()).add(CORRESPONDENCE)
     shares = {}
     groups={g['name']:g for g in pool.get('groups',[])}
@@ -82,6 +82,7 @@ def summary(rows, config, correspondence=()):
     active = Counter()
     queued = Counter()
     for row in rows:
+        if local_queued(row, kind_groups):continue
         key = (task_group(row, kind_groups, correspondence), lane(row, config, correspondence))
         if row['state'] in ACTIVE:
             active[key] += 1
@@ -130,5 +131,6 @@ def at_share(row, rows, config, eligible, correspondence=()):
         return False
     below_share = {name for name, quota in group_shares.items() if active[name] < quota}
     return bool(below_share) and any(
-        r['state'] == 'queued' and task_group(r, kind_groups, correspondence) == group
+        r['state'] == 'queued' and not local_queued(r, kind_groups)
+        and task_group(r, kind_groups, correspondence) == group
         and lane(r, config, correspondence) in below_share and eligible(r) for r in rows)

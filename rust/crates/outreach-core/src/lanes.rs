@@ -155,7 +155,10 @@ pub fn validate(config: &Value) -> Result<()> {
     if truth(pool) && !pool.is_object() {
         return Err(Error::new("sandbox_pool must be an object"));
     }
-    if pool.get("groups").is_some() || pool.get("prioritize_correspondence_notes").is_some() {
+    if pool.get("groups").is_some()
+        || pool.get("prioritize_correspondence_notes").is_some()
+        || pool.get("local_kinds").is_some()
+    {
         validate_groups(config)?;
     }
     if let Some(v) = config.get("kind_quota") {
@@ -242,7 +245,11 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
         .ok_or_else(|| Error::new("Missing kinds"))?;
     let mut lanes: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
     for (kind, enabled) in kinds {
-        if !truth(enabled) {
+        if !truth(enabled)
+            || array(&pool["local_kinds"])
+                .iter()
+                .any(|local| local == kind)
+        {
             continue;
         }
         kind.parse::<TaskKind>()?;
@@ -261,9 +268,9 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     }
     let priority = truth(&pool["prioritize_correspondence_notes"]);
     if priority
-        && kinds
-            .iter()
-            .any(|(k, v)| ["shortnote", "mathesis"].contains(&k.as_str()) && truth(v))
+        && lanes
+            .values()
+            .any(|names| names.contains("shortnote") || names.contains("mathesis"))
     {
         let group = groups.get("reply").copied().ok_or_else(|| {
             Error::new("Correspondence note priority requires a Sandbox group for reply")
@@ -280,6 +287,9 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
     let mut active: BTreeMap<(Option<&str>, &str), i64> = BTreeMap::new();
     let mut queued = active.clone();
     for row in rows {
+        if crate::sandbox_pool::local_queued(row, config) {
+            continue;
+        }
         let state: TaskState = s(&row["state"]).parse()?;
         let kind = s(&row["kind"]);
         kind.parse::<TaskKind>()?;
@@ -357,6 +367,39 @@ pub fn summary(rows: &[Value], env: &Environment) -> Result<Value> {
 #[cfg(test)]
 mod advance_config_tests {
     use super::*;
+
+    #[test]
+    fn summary_excludes_local_triage_and_linked_notes_but_counts_live_cma_work() {
+        let config = outreach_canon::parse(
+            r#"{
+            "kind_quota":"equal","max_active":6,"followup_lane":true,
+            "kinds":{"reply":true,"research":true,"shortnote":true,"mathesis":true},
+            "sandbox_pool":{"local_kinds":["research","shortnote"],"max_sandboxes":1,
+                "agents_per_sandbox":6,"prioritize_correspondence_notes":true,
+                "groups":[{"name":"mail","kinds":["reply","mathesis"],"max_sandboxes":1}]}
+        }"#,
+        )
+        .unwrap();
+        let rows = outreach_canon::parse(r#"[
+            {"id":"reply","state":"queued","kind":"reply"},
+            {"id":"triage","state":"queued","kind":"research","request":{"inputs":{"kind_tag":"triage"}}},
+            {"id":"note","state":"queued","kind":"shortnote","request":{"inputs":{"reply_origin_task_id":"reply"}}},
+            {"id":"live","state":"running","kind":"shortnote","data":{"pool_lane":"correspondence","pool_group":"mail"}}
+        ]"#).unwrap();
+        let env = Environment {
+            config,
+            tables: outreach_canon::parse(
+                r#"{"contacts":{"contacts":[]},"refusals":{"refusals":[]}}"#,
+            )
+            .unwrap(),
+            workflow: &|_| unreachable!(),
+        };
+        let result = summary(array(&rows), &env).unwrap();
+        assert!(result.get("research").is_none() && result.get("shortnote").is_none());
+        assert_eq!(result["reply"]["queued"], 1);
+        assert_eq!(result["correspondence"]["queued"], 0);
+        assert_eq!(result["correspondence"]["active"], 1);
+    }
 
     #[test]
     fn rejects_invalid_advance_sections_before_a_tick() {

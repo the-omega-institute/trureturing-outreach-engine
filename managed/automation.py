@@ -16,6 +16,7 @@ from .location import settings, source_head
 from .policy import policy_text
 from .tick import units
 from .queue import digest, require
+from .registry import read as read_table
 from .mail_domains import home_domains, home_recipient_override
 from .tasks import (ACTIVE, matches_workflow, owner_draft_rebindable, parked,
                     review_current, submission_ready_unreviewed, validate_request)
@@ -289,7 +290,7 @@ def owner_gate(request, root, *, registry_people=None):
     from .registry import people
     path=Path(root)/'tables/decisions.json'
     if not path.exists():return
-    controlled={n.casefold() for n in json.loads(path.read_text()).get('owner_controlled_threads',[])}
+    controlled={n.casefold() for n in read_table(root, 'decisions').get('owner_controlled_threads',[])}
     owners={request['owner'],*request['inputs'].get('owner_ids',[])}
     for person in people(root) if registry_people is None else registry_people:
         if owners & {person['id'],*(r['id'] for r in person['records'])}:
@@ -306,7 +307,7 @@ def owner_participant_gate(addresses, root):
     from .registry import people
     path=Path(root)/'tables/decisions.json'
     if not path.exists() or not addresses:return
-    controlled={n.casefold() for n in json.loads(path.read_text()).get('owner_controlled_threads',[])}
+    controlled={n.casefold() for n in read_table(root, 'decisions').get('owner_controlled_threads',[])}
     for person in people(root):
         if addresses & set(person['emails']):
             require(person['name'].casefold() not in controlled and
@@ -334,7 +335,7 @@ def paper_gate(request, root):
         return
     require(request['kind'] == 'submission' and isinstance(link,dict)
             and set(link) == {'paper_id','identity'}, 'Invalid submission board source')
-    rows = json.loads((Path(root)/'tables/submissions.json').read_text())['papers']
+    rows = read_table(root, 'submissions')['papers']
     paper = next((paper_summary(r) for r in rows if r['id'] == link['paper_id']), None)
     require(paper is not None and paper['stage'] != 'submitted', 'Paper removed or already submitted')
     require(link['identity'] in {digest(paper), paper_identity(paper)},

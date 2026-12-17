@@ -6,6 +6,8 @@ owned by the serialized coordinator.
 """
 import argparse
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from functools import lru_cache
 import hashlib
@@ -20,8 +22,27 @@ from .queue import digest, require
 from .location import DATA_ROOT as ROOT, DATA_REPO, data_file, owner_labels
 
 
+_gate_cache = ContextVar('gate_cache', default=None)
+
+
+@contextmanager
+def gate_reads(cache):
+    """Share one advance's read-only tables across nested policy checks only."""
+    token = _gate_cache.set(cache)
+    try:
+        yield
+    finally:
+        _gate_cache.reset(token)
+
+
 def read(root, name):
-    return json.loads((Path(root) / 'tables' / (name + '.json')).read_text())
+    path = Path(root) / 'tables' / (name + '.json')
+    cache = _gate_cache.get()
+    if cache is None:
+        return json.loads(path.read_text())
+    if path not in cache:
+        cache[path] = json.loads(path.read_text())
+    return cache[path]
 
 
 def write(root, name, value):
@@ -152,6 +173,16 @@ def workspace_path(value):
 
 def people(root=ROOT):
     """Merge only explicitly recorded aliases, preserving all original contact IDs."""
+    cache = _gate_cache.get()
+    if cache is None:
+        return _people(root)
+    key = ('people', Path(root))
+    if key not in cache:
+        cache[key] = _people(root)
+    return cache[key]
+
+
+def _people(root):
     rows = read(root, 'contacts')['contacts']
     parent = {}
 
@@ -310,7 +341,7 @@ def excluded_region(address, person, root=ROOT):
     path = Path(root) / 'tables/decisions.json'
     if not path.exists():
         return False
-    rule = json.loads(path.read_text()).get('firstcontact_excluded_regions')
+    rule = read(root, 'decisions').get('firstcontact_excluded_regions')
     if not rule:
         return False
     if any(address.endswith(s) for s in rule.get('domain_suffixes', [])):

@@ -6,6 +6,7 @@ use crate::persistence::Persisted;
 use crate::sandbox_lifecycle;
 use crate::{array, ingest::Replay, object, s, string, truth, validation::require};
 use outreach_canon::Value;
+use outreach_model::TaskKind;
 use std::collections::BTreeSet;
 
 pub const HEALTHY: [&str; 4] = ["active", "paused", "pausing", "reviving"];
@@ -23,6 +24,13 @@ pub fn admission_reserve(config: &Value) -> outreach_canon::Result<u64> {
             "sandbox_pool.admission_reserve_seconds must be a positive integer",
         )
     })
+}
+
+/// Admission only. Active execution and historical cleanup retain their handles.
+pub fn local_queued(row: &Value, config: &Value) -> bool {
+    row["state"] == "queued"
+        && array(&config["sandbox_pool"]["local_kinds"]).contains(&row["kind"])
+        && crate::ingest::unstarted(row)
 }
 
 pub(crate) fn queued_kind(row: &Value, linked: bool) -> &str {
@@ -192,6 +200,9 @@ fn count_live_agents<'a>(rows: impl IntoIterator<Item = &'a Value>, entry: &Valu
 }
 pub fn summary(entries: &[Value], rows: &[Value], config: &Value) -> Value {
     let mut kinds = object([]);
+    for kind in array(&config["sandbox_pool"]["local_kinds"]) {
+        kinds[s(kind)] = Value::Null;
+    }
     let mut names = Vec::new();
     for group in array(&config["sandbox_pool"]["groups"]) {
         names.push(group["name"].clone());
@@ -480,15 +491,49 @@ impl SandboxPool {
     fn in_failed(&self, id: &str) -> bool {
         self.failed().iter().any(|e| e["sandbox_id"] == id)
     }
+    fn local_queued(&self, row: &Value) -> bool {
+        row["state"] == "queued"
+            && self.runtime["kind_groups"]
+                .get(s(&row["kind"]))
+                .is_some_and(Value::is_null)
+            && crate::ingest::unstarted(row)
+    }
     pub fn group(&self, row: &Value) -> Value {
-        if !self.grouped() || row.is_null() {
+        if row.is_null()
+            || self.local_queued(row)
+            || (!self.grouped() && !truth(&self.runtime["kind_groups"]))
+        {
             return Value::Null;
         }
         let triage = row["kind"] == "research" && row["request"]["inputs"]["kind_tag"] == "triage";
         if row["state"] == "queued" {
             let linked = array(&self.runtime["correspondence"]).contains(&row["id"])
                 || self.runtime["correspondence"].get(s(&row["id"])).is_some();
-            self.runtime["kind_groups"][queued_kind(row, linked)].clone()
+            let group = &self.runtime["kind_groups"][queued_kind(row, linked)];
+            // A CMA restart can outlive its kind's group. Prefer its original
+            // group, then the ordinary route or the first owning group.
+            if self.runtime["kind_groups"]
+                .get(s(&row["kind"]))
+                .is_some_and(Value::is_null)
+            {
+                let limits = &self.runtime["group_limits"];
+                let data = &row["data"];
+                for saved in std::iter::once(data).chain(array(&data["execution_history"]).last()) {
+                    if limits.get(s(&saved["pool_group"])).is_some() {
+                        return saved["pool_group"].clone();
+                    }
+                }
+                if group.is_null()
+                    && let Some((name, _)) = limits
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .find(|(_, cap)| count(cap) > 0)
+                {
+                    return string(name);
+                }
+            }
+            group.clone()
         } else if truth(&row["data"]["pool_group"]) {
             row["data"]["pool_group"].clone()
         } else if triage {
@@ -808,7 +853,10 @@ impl SandboxPool {
         true
     }
     fn busy(&self, r: &Replay<'_>, rows: &[Value], group: &Value) -> StageResult<bool> {
-        for row in rows.iter().filter(|row| self.sandbox_group(row) == *group) {
+        for row in rows
+            .iter()
+            .filter(|row| !self.local_queued(row) && self.sandbox_group(row) == *group)
+        {
             if row["state"] == "queued" || active(&row["state"]) {
                 return Ok(true);
             }
@@ -863,7 +911,7 @@ impl SandboxPool {
         if rows.iter().any(|row| live_reference(row, &e)) {
             return Ok(false);
         }
-        let group = if self.grouped() {
+        let group = if self.grouped() || truth(&self.runtime["kind_groups"]) {
             e["group"].clone()
         } else {
             Value::Null
@@ -1530,6 +1578,9 @@ impl SandboxPool {
     /// Capacity already verified by health, without creation/revival effects or
     /// reserving a slot. Ordinary admission still applies all of its own gates.
     pub fn has_free_slot(&self, row: &Value, rows: &[Value]) -> bool {
+        if self.local_queued(row) {
+            return false;
+        }
         let group = self.group(row);
         self.entries().iter().any(|entry| {
             (!self.grouped() || entry["group"] == self.host_group(&group))
@@ -1546,6 +1597,9 @@ impl SandboxPool {
         row: &Value,
         rows: &[Value],
     ) -> StageResult<Value> {
+        if self.local_queued(row) {
+            return Ok(Value::Array(vec![false.into(), Value::Null]));
+        }
         if let Some(cma) = cma.as_deref_mut() {
             self.observe_memory(r, cma, rows)?;
         }
@@ -1672,7 +1726,7 @@ impl SandboxPool {
             ("idle_since", r.clock_value.clone()),
             ("agents_placed", 1.into()),
         ]);
-        if self.grouped() {
+        if self.grouped() || truth(&self.sandbox_group(row)) {
             let group = self.sandbox_group(row);
             entry["group"] = if truth(&group) {
                 group
@@ -1712,26 +1766,46 @@ pub(crate) fn error_text(e: &StageError) -> String {
         .unwrap_or(&e.summary["type"]))
     .to_owned()
 }
+/// Compile the routing table once. An explicit null destination means local
+/// execution, including for rows that would otherwise borrow the reply route.
+/// Absent keys retain the legacy ungrouped pool behavior.
 pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)> {
     let priority = default(config, "prioritize_correspondence_notes", false.into());
     require(
         priority.is_boolean(),
         "prioritize_correspondence_notes must be a boolean",
     )?;
-    if config.get("groups").is_none() {
+    let mut kg = object([]);
+    if let Some(local) = config.get("local_kinds") {
+        require(local.is_array(), "sandbox_pool.local_kinds must be a list")?;
+        for kind in array(local) {
+            let kind = s(kind);
+            require(
+                kind.parse::<TaskKind>().is_ok(),
+                "sandbox_pool.local_kinds entries must be known task kinds",
+            )?;
+            require(
+                kg.get(kind).is_none(),
+                format!("sandbox_pool.local_kinds contains duplicate kind: {kind}"),
+            )?;
+            kg[kind] = Value::Null;
+        }
+    }
+    let has_local = truth(&kg);
+    if config.get("groups").is_none() && !has_local {
         require(
             priority != true,
             "Correspondence note priority requires a Sandbox group for reply",
         )?;
         return Ok((object([]), object([])));
     }
-    let groups = &config["groups"];
+    let groups = default(config, "groups", Value::Array(vec![]));
     require(
-        groups.is_array() && !array(groups).is_empty(),
+        groups.is_array() && (has_local || !array(&groups).is_empty()),
         "sandbox_pool.groups must be a nonempty list",
     )?;
+    let groups = &groups;
     let mut limits = object([]);
-    let mut kg = object([]);
     for g in array(groups) {
         require(g.is_object(), "Each sandbox_pool group must be an object")?;
         let name = s(&g["name"]);
@@ -1763,24 +1837,21 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
             )?;
         }
         require(
-            g["kinds"].is_array() && !array(&g["kinds"]).is_empty(),
+            g["kinds"].is_array() && (has_local || !array(&g["kinds"]).is_empty()),
             "Sandbox group kinds must be a nonempty list",
         )?;
         limits[name] = limit;
         for kind in array(&g["kinds"]) {
             let kind = s(kind);
             require(
-                [
-                    "firstcontact",
-                    "reply",
-                    "research",
-                    "shortnote",
-                    "daily",
-                    "mathesis",
-                    "submission",
-                ]
-                .contains(&kind),
+                kind.parse::<TaskKind>().is_ok(),
                 "Sandbox group kinds must be known",
+            )?;
+            require(
+                !kg.get(kind).is_some_and(Value::is_null),
+                format!(
+                    "Task kind belongs to both sandbox_pool.local_kinds and a Sandbox group: {kind}"
+                ),
             )?;
             require(
                 kg.get(kind).is_none(),
@@ -1821,6 +1892,12 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
         ),
     )?;
     require(
+        !kg.get("reply").is_some_and(Value::is_null)
+            || !truth(&kinds["research"])
+            || kg.get("research").is_some_and(Value::is_null),
+        "Enabled research must be local when reply is local because triage uses the reply group",
+    )?;
+    require(
         limits
             .as_object()
             .into_iter()
@@ -1831,7 +1908,7 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
         "Sandbox group limits exceed sandbox_pool.max_sandboxes",
     )?;
     require(
-        priority != true || kg.get("reply").is_some(),
+        priority != true || kg["reply"].is_string(),
         "Correspondence note priority requires a Sandbox group for reply",
     )?;
     Ok((limits, kg))
@@ -1961,6 +2038,98 @@ mod tests {
                 ["ready", "working"].contains(&status)
             );
         }
+    }
+
+    #[test]
+    fn local_kinds_are_known_disjoint_and_cover_enabled_kinds() {
+        let pool = json(
+            r#"{
+            "max_sandboxes":1, "local_kinds":["shortnote","mathesis"],
+            "groups":[{"name":"mail","kinds":["reply"],"max_sandboxes":1}]
+        }"#,
+        );
+        let kinds = json(r#"{"reply":true,"shortnote":true,"mathesis":false}"#);
+        assert!(group_config(&pool, &kinds).is_ok());
+        for local in [
+            r#""shortnote""#,
+            "null",
+            "[1]",
+            "[null]",
+            "[{}]",
+            r#"["unknown","shortnote"]"#,
+            r#"["shortnote","shortnote"]"#,
+            r#"["shortnote","reply"]"#,
+            r#"["mathesis"]"#,
+        ] {
+            let mut invalid = pool.clone();
+            invalid["local_kinds"] = json(local);
+            assert!(group_config(&invalid, &kinds).is_err(), "{local}");
+        }
+        let mut all_local = json(r#"{"local_kinds":["shortnote","reply"]}"#);
+        assert!(group_config(&all_local, &kinds).is_ok());
+        all_local["groups"] = json("[]");
+        assert!(group_config(&all_local, &kinds).is_ok());
+        all_local["local_kinds"] = json(r#"["shortnote"]"#);
+        assert!(group_config(&all_local, &kinds).is_err());
+        remove(&mut all_local, "groups");
+        assert!(group_config(&all_local, &kinds).is_err());
+    }
+
+    #[test]
+    fn local_reply_requires_enabled_research_to_be_local_for_triage() {
+        let mut pool = json(
+            r#"{"local_kinds":["reply"],"max_sandboxes":1,
+            "groups":[{"name":"science","kinds":["research"],"max_sandboxes":1}]}"#,
+        );
+        let kinds = json(r#"{"research":true,"reply":true}"#);
+        assert!(group_config(&pool, &kinds).is_err());
+        assert!(group_config(&pool, &json(r#"{"research":false,"reply":true}"#)).is_ok());
+        pool["groups"] = json("[]");
+        pool["local_kinds"] = json(r#"["reply","research"]"#);
+        assert!(group_config(&pool, &kinds).is_ok());
+    }
+
+    #[test]
+    fn local_routes_precede_correspondence_and_triage_but_keep_live_groups() {
+        let config = json(
+            r#"{
+            "local_kinds":["shortnote","research"], "max_sandboxes":1,
+            "groups":[{"name":"mail","kinds":["reply"],"max_sandboxes":1}],
+            "prioritize_correspondence_notes":true
+        }"#,
+        );
+        let (limits, routes) = group_config(&config, &object([])).unwrap();
+        let mut pool = SandboxPool::restored(json(
+            r#"{
+            "entries":[{"sandbox_id":"sbx_test","group":"mail"}],
+            "agents_per_sandbox":2,"available":["sbx_test"],"correspondence":["linked"]
+        }"#,
+        ));
+        pool.runtime["group_limits"] = limits;
+        pool.runtime["kind_groups"] = routes;
+        let mut note = json(
+            r#"{"id":"linked","kind":"shortnote","state":"queued","data":{"pool_group":"notes"}}"#,
+        );
+        let triage = json(
+            r#"{"kind":"research","state":"queued","request":{"inputs":{"kind_tag":"triage"}}}"#,
+        );
+        for row in [&note, &triage] {
+            assert!(pool.group(row).is_null());
+            assert!(!pool.has_free_slot(row, &[]));
+        }
+        let mut restarted = note.clone();
+        restarted["id"] = string("restarted");
+        restarted["data"] = json(r#"{"prompt":"cached","execution_restart":"runtime-lost-1"}"#);
+        assert_eq!(pool.group(&restarted), "mail");
+        assert!(pool.has_free_slot(&restarted, &[]));
+        assert!(pool.has_free_slot(&json(r#"{"kind":"reply","state":"queued"}"#), &[]));
+        for state in ["provisioning", "admitting", "running", "awaiting-review"] {
+            note["state"] = string(state);
+            assert_eq!(pool.group(&note), "notes");
+        }
+        pool.runtime["group_limits"] = object([]);
+        assert_eq!(pool.group(&note), "notes");
+        assert!(!pool.has_free_slot(&triage, &[]));
     }
 
     #[test]

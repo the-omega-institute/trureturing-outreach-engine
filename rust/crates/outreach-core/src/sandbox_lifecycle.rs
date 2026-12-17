@@ -204,6 +204,25 @@ pub fn clear(records: &Value, checks: &Value, group: &Value) -> Value {
 pub fn request(input: &Value) -> Result<Value> {
     let now = input["now"].as_f64().unwrap_or(0.);
     match s(&input["operation"]) {
+        "local-checks" => {
+            let keys: Vec<_> = crate::array(&input["keys"])
+                .iter()
+                .map(|key| key.as_i64().unwrap_or(0))
+                .collect();
+            Ok(crate::admission::local_turns(&keys, input["after"].as_i64().unwrap_or(0)).into())
+        }
+        "local-probe" => {
+            Ok(
+                crate::admission::local_probe(&input["block"], &input["task"], &input["config"])
+                    .unwrap_or(Value::Null),
+            )
+        }
+        "group-config" => Ok(
+            match crate::sandbox_pool::group_config(&input["config"], &input["kinds"]) {
+                Ok((limits, kinds)) => object([("limits", limits), ("kind_groups", kinds)]),
+                Err(error) => object([("error", error.summary["reason"].clone())]),
+            },
+        ),
         "validate" => Ok(stall_seconds(&input["config"])?.into()),
         "observe" => observe(
             &input["entry"],

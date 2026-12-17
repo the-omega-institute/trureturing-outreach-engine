@@ -1,4 +1,5 @@
 """Ordered, ledger-backed CMA Sandbox rotation; no per-task inventory calls."""
+from functools import lru_cache
 import json
 import math
 import os
@@ -6,7 +7,7 @@ import time
 
 from .tick import units, unit
 from .queue import canonical, require
-from .tasks import ACTIVE, KINDS
+from .tasks import ACTIVE, KINDS, unstarted
 from . import recording, cma_journal
 from . import sandbox_lifecycle
 
@@ -65,9 +66,23 @@ def admission_reserve(config):
     return value
 
 
+@lru_cache(maxsize=16)
+def _native_groups(policy):
+    # Lane checks reuse the same routing table for every row. Key by the
+    # projected configuration bytes so edits cannot reuse stale decisions.
+    result = sandbox_lifecycle.native('group-config', **json.loads(policy))
+    require('error' not in result, result.get('error'))
+    return result['limits'], result['kind_groups']
+
+
 def group_config(config, kinds):
     """Return owning limits (zero for hosted groups) and task-kind membership."""
     admission_reserve(config)
+    if 'local_kinds' in config:
+        pool = {k: config[k] for k in ('groups', 'local_kinds', 'max_sandboxes',
+                                       'prioritize_correspondence_notes') if k in config}
+        limits, routes = _native_groups(canonical({'config': pool, 'kinds': kinds}))
+        return limits.copy(), routes.copy()
     priority = config.get('prioritize_correspondence_notes', False)
     require(type(priority) is bool, 'prioritize_correspondence_notes must be a boolean')
     if 'groups' not in config:
@@ -116,7 +131,27 @@ def group_config(config, kinds):
     return limits, kind_groups
 
 
+def local_kind(kind, kind_groups):
+    """Rust marks local destinations explicitly with null in the routing table."""
+    return kind in kind_groups and kind_groups[kind] is None
+
+
+def local_queued(row, kind_groups):
+    return (row is not None and row['state'] == 'queued'
+            and local_kind(row['kind'], kind_groups) and unstarted(row))
+
+
+def kind_routes(config):
+    """Use the compiled routing table for local kinds, including offline views."""
+    pool = config.get('sandbox_pool') or {}
+    if 'local_kinds' in pool:
+        return group_config(pool, config.get('kinds', {}))[1]
+    return {kind: g['name'] for g in pool.get('groups', []) for kind in g['kinds']}
+
+
 def task_group(row, kind_groups, correspondence):
+    if local_queued(row, kind_groups):
+        return None
     if row['kind'] == 'research' and row['request']['inputs'].get('kind_tag') == 'triage':
         return (row['data'].get('pool_group') if row['state'] != 'queued' else None) or kind_groups.get('reply')
     if row['state'] == 'queued':
@@ -129,7 +164,7 @@ def rotate_groups(rows, config, correspondence, deferred):
     groups = (config.get('sandbox_pool') or {}).get('groups', [])
     if len(groups) < 2:
         return rows
-    kinds = {kind: g['name'] for g in groups for kind in g['kinds']}
+    kinds = kind_routes(config)
     positions, keys = [], []
     for index, row in enumerate(rows):
         if row['state'] != 'queued':
@@ -277,7 +312,7 @@ def summary(tasks, rows=None, config=None):
     if not entries:return []
     rows=tasks.pool_rows() if rows is None else rows
     groups=(config or {}).get('sandbox_pool', {}).get('groups', [])
-    kind_groups={kind:g['name'] for g in groups for kind in g['kinds']}
+    kind_groups=kind_routes(config or {})
     from .sandbox_memory import live_agents
     names=dict.fromkeys(g['name'] for g in groups)
     names.update(dict.fromkeys(task_group(r,kind_groups,()) for r in rows
@@ -360,9 +395,19 @@ class SandboxPool:
                                     if state is not None and sid not in saved})
 
     def group(self, row):
-        if not self.group_limits or row is None:
+        if not self.kind_groups or row is None:
             return None
-        return task_group(row, self.kind_groups, self.correspondence)
+        group = task_group(row, self.kind_groups, self.correspondence)
+        if (row['state'] == 'queued' and local_kind(row['kind'], self.kind_groups)
+                and not unstarted(row)):
+            # A CMA restart can outlive its kind's group. Match pool migration
+            # when neither the original placement nor a reply route remains.
+            data = row['data']
+            for saved in (data, *data.get('execution_history', [])[-1:]):
+                if saved.get('pool_group') in self.group_limits:
+                    return saved['pool_group']
+            return group or next((name for name, limit in self.group_limits.items() if limit), None)
+        return group
 
     def host_group(self, group):
         return getattr(self, 'group_hosts', {}).get(group, group)
@@ -509,7 +554,7 @@ class SandboxPool:
         follow their own paths.
         """
         if any(live_reference(r,entry) for r in rows):return False
-        group = entry.get('group') if self.group_limits else None
+        group = entry.get('group') if self.kind_groups else None
         if group is not None and not self.group_limits.get(group):
             self.failed_entry(entry['sandbox_id'], entry.get('workspace_id'), rotated='group-removed')
             return True
@@ -557,7 +602,7 @@ class SandboxPool:
         the notes group's only Sandbox was rotated 'idle' beside 258 queued
         tasks and the account could not create a replacement.
         """
-        mine=[r for r in rows if self.sandbox_group(r)==group]
+        mine=[r for r in rows if not local_queued(r,self.kind_groups) and self.sandbox_group(r)==group]
         if any(r['state']=='queued' or r['state'] in ACTIVE for r in mine):return True
         from .control import workflow
         from .independent_review import effect_started, pending_effect
@@ -818,6 +863,7 @@ class SandboxPool:
 
     @recording.pool_operation
     def slot(self, row=None, *, cma=None, rows=None):
+        if local_queued(row, self.kind_groups):return False, None
         rows=self.ledger.tasks.all() if rows is None else rows
         if self.memory:self.memory.observe(self.entries,cma,rows,self.observed)
         allowed,entry,sleeping=self.slot_decision(row,rows)
@@ -831,6 +877,7 @@ class SandboxPool:
         return self.slot_decision(row,rows)[0]
 
     def slot_decision(self, row, rows):
+        if local_queued(row, self.kind_groups):return False, None, None
         group = self.group(row)
         if self.group_limits and group not in self.group_limits:
             return False, None, None
@@ -886,8 +933,9 @@ class SandboxPool:
     def remember(self, sandbox_id, workspace_id, row):
         entry={'sandbox_id':sandbox_id,'workspace_id':workspace_id,'created_by_task':row['id'],
                'state':'active','idle_since':self.ledger.tasks.clock(),'agents_placed':1}
-        if self.group_limits:
-            entry['group'] = self.sandbox_group(row) or next(name for name,limit in self.group_limits.items() if limit)
+        group = self.sandbox_group(row)
+        if self.group_limits or group:
+            entry['group'] = group or next(name for name,limit in self.group_limits.items() if limit)
         if not any(e['sandbox_id']==sandbox_id for e in self.entries):
             if self.memory:self.memory.assigned(entry)
             self.entries.append(entry)

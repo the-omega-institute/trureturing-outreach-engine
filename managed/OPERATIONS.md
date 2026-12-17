@@ -1057,7 +1057,73 @@ the old failed request `recovered` in the queue view while preserving its stored
 historical receipt and removing it from the attention count. Other notes continue
 through the scheduled queue independently.
 
-## Sandbox pool retirement
+## Sandbox pool admission and retirement
+
+Keep the desired task kinds enabled in the root `kinds` map. In the private
+configuration, assign each enabled kind to one entry in `sandbox_pool.groups`
+or to the optional `sandbox_pool.local_kinds` list. Use known kind names once
+each. Remove local kinds from every group, including hosted groups. You can
+remove a group when all its kinds move to local execution. For example, this
+`sandbox_pool` fragment leaves correspondence work on CMA.
+
+```json
+{
+  "local_kinds": ["shortnote", "mathesis", "firstcontact"],
+  "groups": [
+    {"name": "mail", "kinds": ["reply", "research", "submission", "daily"], "max_sandboxes": 1}
+  ]
+}
+```
+
+Omitting `local_kinds` preserves existing routing. With local kinds configured,
+a group may keep `"kinds": []` to retain its last healthy Sandbox. Removing the
+group lets its Sandboxes retire once their live references are gone. If all
+enabled kinds are local, you can use `"groups": []` or omit `groups`. Turn off
+`prioritize_correspondence_notes` when removing the reply group. If `reply` is
+local and `research` is enabled, include `research` in `local_kinds` too.
+Research triage uses the reply group on CMA, so validation rejects a grouped
+research route when replies are local.
+
+Only queued, unstarted tasks take the local route. Their original kind takes
+precedence over `prioritize_correspondence_notes` and research triage routing.
+They use no CMA slots, quota shares, admission turns or credit probes. The
+coordinator still supersedes covered answer continuations, checks paper and
+lineage restrictions and records blocked work as `held` with a reason. It
+repairs stale, mismatched or unavailable workflow pins against the current
+verified binding without waiting for a slot. Up to eight local requests can
+be re-pinned per tick. Their successors inherit queue order and remain local.
+
+Each unpaused tick checks up to 32 queued, unstarted rows across all enabled
+local kinds. It stops before the next row if the remaining tick budget falls
+below `sandbox_pool.admission_reserve_seconds` (150 seconds by default).
+After a partial pass, the coordinator saves the last visited queue position
+under `local_admission_cursor` in `pipeline_state`. The next tick resumes after
+that position and wraps to the start of the queue. The coordinator clears the
+cursor when it checks the entire queue or no local candidates remain, including
+when you remove `local_kinds`.
+
+The tick reports the whole queued, unstarted local backlog, including rows
+outside the 32-row window. `waiting-repin` counts every row whose workflow hash
+differs from the current hash for its kind, plus any checked rows still waiting
+for a verified binding. `queued` counts the remaining rows. The log omits zero
+counts. For example, after eight repairs in a queue of 40 stale shortnotes,
+the log shows
+
+```text
+local-kinds queued=8 kinds=shortnote
+local-kinds waiting-repin=32 kinds=shortnote
+```
+
+Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
+and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
+
+Existing CMA executions continue through provisioning, collection and cleanup.
+A retry queued with an execution handle stays on CMA. A retained creation
+intent keeps its idempotency key and payload. Restarts use the saved
+`pool_group` when available, then the ordinary reply route if applicable,
+then the first owning group. With no groups the pool is ungrouped. Normal
+capacity limits still apply. Returning a kind to a group and removing it from
+`local_kinds` makes its unstarted queue eligible for CMA again.
 
 CMA auto-pauses a Sandbox after about 15 minutes without an Agent turn. When
 health observes `paused` with a retained revive intent, it clears that intent so

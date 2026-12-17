@@ -222,12 +222,19 @@ impl Replay<'_> {
     }
     /// Supplied SQLite arrival keys take precedence over a replay's contiguous
     /// synthetic arrival order. Repins always retain their first ancestor's key.
-    pub fn queue_order(&self, row: &Value) -> Result<Value> {
-        if let Some(key) = row["data"]
+    fn saved_order(row: &Value) -> Option<&Value> {
+        row["data"]
             .get("queue_order")
             .or_else(|| row.get("_replay_queue_order"))
             .or_else(|| row.get("queue_order"))
-        {
+    }
+    pub(crate) fn arrival_key(row: &Value, index: usize) -> i64 {
+        Self::saved_order(row)
+            .and_then(Value::as_i64)
+            .unwrap_or((index + 1) as i64)
+    }
+    pub fn queue_order(&self, row: &Value) -> Result<Value> {
+        if let Some(key) = Self::saved_order(row) {
             return Ok(key.clone());
         }
         let index = self

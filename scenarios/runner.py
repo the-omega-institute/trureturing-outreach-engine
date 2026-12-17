@@ -197,7 +197,7 @@ def execute(case, *, capture=False):
                 request = json.loads(kw.get('input', '{}'))
                 if (case['stage'] in {'admission', 'collection', 'pool'}
                         and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
-                        and request.get('operation') in {'group-config', 'local-probe'}):
+                        and request.get('operation') in {'group-config', 'local-probe', 'local-checks'}):
                     return native_run(args, *a, **kw)
                 if case['stage'] == 'collection' and request.get('schema') in {
                         'outreach.turn-recovery.v1', 'outreach.turn-admission.v1',

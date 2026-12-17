@@ -3663,6 +3663,8 @@
     "admission-chain-local-kinds-two-groups",
     "admission-queue-300-workflow-change",
     "admission-local-queue-300-workflow-change",
+    "admission-local-resume-wrap",
+    "admission-local-budget-reserve",
     "admission-local-cma-restart",
     "admission-local-covered-answer",
     "admission-local-contact-holds",

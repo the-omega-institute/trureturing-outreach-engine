@@ -114,9 +114,20 @@ reads=[dict(provider='cma',method='GET',endpoint=base+'/api/v1/sandboxes/'+sandb
         let expected = parse(&fs::read_to_string(temp.0.join("expected.json")).unwrap()).unwrap();
         let ids = queued["task_ids"].as_array().unwrap();
         let expected = expected.as_array().unwrap();
+        let local = report["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|gap| gap["stage"] == "local-admission-checks");
         if name.starts_with("local-kinds-") {
             assert_eq!(ids, expected, "{name}");
+            assert_eq!(
+                local.unwrap()["task_ids"],
+                parse(r#"["new-note","revision","contact","mathesis","correspondence"]"#).unwrap(),
+                "{name}"
+            );
         } else {
+            assert!(local.is_none(), "{name}");
             assert_eq!(&ids[..expected.len()], expected, "{name}");
         }
         assert_eq!(before, fs::read(temp.0.join("snapshot.sqlite3")).unwrap());

@@ -1,10 +1,12 @@
 """Synthetic checks for local execution alongside the serialized CMA writer."""
+from collections import Counter
 from contextlib import redirect_stderr
 import io
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from managed import control, lanes, local_run
+from managed import control, lanes, local_run, pipeline
 from managed.firstcontact_history import PAPER_CONTACT_REASON
 from managed.queue import canonical
 from managed.sandbox_pool import SandboxPool, group_config, local_queued, rotate_groups, task_group
@@ -133,6 +135,67 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertFalse(self.cma.calls or self.cma.creates or self.cma.admissions)
         self.assertEqual(self.ledger.tasks.all(), rows)
 
+    def test_large_local_queue_reads_tables_once_per_tick_and_rotates_after_restore(self):
+        self.contact_tables()
+        tables = self.folder / 'tables'
+        result = dict(id='result', upstream_status='resolved-at-current-snapshot',
+                      upstream=dict(repository='synthetic', resolution_kind='proof',
+                                    declaration_gids=['proof']))
+        link = dict(scenario=3, result_id=result['id'], source_identity=pipeline.source_identity(result))
+        (tables / 'results.json').write_text(canonical({'results': [result]}))
+        (tables / 'decisions.json').write_text('{}')
+        (tables / 'threads.json').write_text('{"lines":[]}')
+        for index in range(800):
+            if index % 16:
+                self.queue(f'local-{index}', 'shortnote', pipeline=link)
+            else:
+                self.queue(f'local-{index}', 'firstcontact', recipient_emails=['author@example.invalid'])
+        reads = Counter()
+        read_text = Path.read_text
+
+        def count(path, *args, **kwargs):
+            if path.parent == tables:
+                reads[path.name] += 1
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', count), patch.object(
+                control, 'queued_gates', wraps=control.queued_gates) as gates:
+            for start in (0, 32):
+                reads.clear()
+                gates.reset_mock()
+                self.tick()
+                self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
+                                 [f'local-{i}' for i in range(start, start+32)])
+                self.assertEqual(reads, {name+'.json': 1 for name in
+                                 ('results', 'decisions', 'contacts', 'refusals', 'threads')})
+                if not start:
+                    self.restore()
+                    (tables / 'results.json').write_text('{"results":[]}')
+        self.assertEqual(self.ledger.tasks.get('local-1')['state'], 'queued')
+        self.assertEqual(self.ledger.tasks.get('local-33')['state'], 'held')
+        self.assertEqual(self.ledger.tasks.get('local-65')['state'], 'queued')
+        self.assertFalse(self.cma.calls or self.cma.creates)
+
+    def test_local_checks_stop_at_reserve_and_resume_with_the_next_row(self):
+        for index in range(3):
+            self.queue(f'note-{index}', 'shortnote')
+        now = 0
+        visited = []
+
+        def check(row, *args):
+            nonlocal now
+            visited.append(row['id'])
+            now += 1
+
+        with patch.object(control, 'queued_gates', check):
+            for _ in range(4):
+                tick = Tick(150, clock=lambda: now)
+                tick.bind(self.ledger)
+                tick.current = 'advance'
+                self.tick()
+                self.assertFalse(tick.pending.get('advance'))
+        self.assertEqual(visited, ['note-0', 'note-1', 'note-2', 'note-0'])
+
     def test_queued_local_notes_do_not_keep_surplus_capacity_busy(self):
         self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))
         entries = self.seed_pool(3)
@@ -224,6 +287,24 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertFalse(self.state('credit_block'))
         self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
 
+    def test_retained_create_intent_without_local_kinds_keeps_original_placement(self):
+        self.pool.pop('local_kinds')
+        self.pool['groups'][0]['kinds'].extend(self.local)
+        entries = self.seed_pool()
+        entries[0].update(group='mail', agents_placed=0)
+        self.ledger.tasks.db.execute('UPDATE pipeline_state SET payload=? WHERE key=?',
+                                     (canonical(entries), 'sandbox_pool'))
+        row = self.queue('retry', 'shortnote')
+        body = {'name': 'outreach-retry', 'workspace_id': 'wks_original'}
+        self.ledger.tasks.update(row['id'], row['revision'], 'queued',
+                                 dict(create_key='original', create_body=body, workspace_id='wks_original'))
+        self.tick()
+        running = self.ledger.tasks.get(row['id'])
+        self.assertEqual(running['state'], 'running')
+        self.assertEqual(self.cma.creates, {'original': body})
+        self.assertEqual(running['data']['workspace_id'], 'wks_original')
+        self.assertEqual(self.state()[0].get('agents_placed', 0), 0)
+
     def test_held_restart_releases_probe_without_losing_execution_evidence(self):
         row = self.ledger.tasks.add({**request('stale', kind='shortnote'), 'workflow_hash': 'a'*64})
         self.ledger.tasks.update(row['id'], row['revision'], 'queued', {'create_key': 'original'})
@@ -284,6 +365,43 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
             self.assertTrue(local_run.executable(successor))
             local_run.gates(successor, self.ledger.tasks)
         self.assertFalse(self.cma.calls or self.cma.creates or self.cma.admissions)
+
+    def test_full_local_repin_batch_leaves_held_repair_budget_intact(self):
+        for index in range(control.WORKFLOW_REPIN_LIMIT):
+            self.queue(f'note-{index}', 'shortnote')
+        held = self.queue('held', 'research')
+        self.ledger.tasks.update(held['id'], held['revision'], 'held', {'reason': 'stale'})
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if source == 'a'*40:
+                return {'workflow_hash': 'a'*64}
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned):
+            self.tick()
+        originals = [self.ledger.tasks.get(f'note-{i}') for i in range(control.WORKFLOW_REPIN_LIMIT)]
+        for row in [*originals, self.ledger.tasks.get('held')]:
+            self.assertEqual(row['state'], 'superseded')
+            self.assertEqual(row['data']['reason'], WORKFLOW_PIN_MISMATCH)
+
+    def test_local_unavailable_or_changed_binding_is_reported_separately(self):
+        ready = self.queue('ready', 'shortnote')
+        waiting = [self.queue('unavailable', 'mathesis'), self.queue('changed', 'firstcontact')]
+        binding = control.request_binding
+
+        def pinned(kind, source, policy=None):
+            if kind == 'mathesis' and source == 'b'*40:
+                raise FileNotFoundError
+            if kind in {'mathesis', 'firstcontact'}:
+                return {'workflow_hash': 'a'*64}
+            return binding(kind, source, policy)
+
+        with patch.object(control, 'request_binding', pinned), redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertEqual(self.ledger.tasks.all(), [ready, *waiting])
+        self.assertIn('local-kinds queued=1 kinds=shortnote', log.getvalue())
+        self.assertIn('local-kinds waiting-repin=2 kinds=firstcontact,mathesis', log.getvalue())
 
     def test_local_pin_mismatch_and_unavailable_source_rebind_without_fetch(self):
         for name, source in [('mismatch', 'a'), ('unavailable', 'c')]:

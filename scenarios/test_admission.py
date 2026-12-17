@@ -27,6 +27,8 @@ def candidates():
     for name, count, limit, mismatch in [
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
+            ('local-resume-wrap', 35, 0, False),
+            ('local-budget-reserve', 1, 0, False),
             ('local-cma-restart', 1, 1, True),
             ('local-covered-answer', 2, 0, True),
             ('local-contact-holds', 2, 0, True),
@@ -46,6 +48,8 @@ def candidates():
             # The normal coordinator has already initialized pool bookkeeping.
             for key in ('sandbox_pool', 'sandbox_pool_cleanup', 'sandbox_pool_errors'):
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (key, '[]'))
+            if name == 'local-resume-wrap':
+                tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('local_admission_cursor', '33'))
             for index in range(count):
                 task = request(index, workflow='b'*64 if mismatch else 'a'*64)
                 if name == 'local-covered-answer':
@@ -89,7 +93,7 @@ def candidates():
                               dict(op='update', id='$last', state='queued', data={})]
             case.update(workflow='c'*64, revision='c'*40)
             case['pin_workflows']['c'*40] = 'c'*64
-        if name == 'budget-reserve': case['tick_seconds'] = 149
+        if name in {'budget-reserve', 'local-budget-reserve'}: case['tick_seconds'] = 149
         if name == 'credit-refusal-no-churn': case['slot_blocked'] = ['note-000']
         if name == 'dirty-current-pin-refused': case['pin_workflows']['b'*40] = 'c'*64
         if name == 'unavailable-old-pin': case['pin_workflows']['a'*40] = None
@@ -155,6 +159,8 @@ class AdmissionTests(unittest.TestCase):
                 elif name == 'local-queue-300-workflow-change':
                     self.assertFalse(requests)
                     self.assertEqual(len(rows), 308)
+                    self.assertEqual(next(r['payload'] for r in case['expected_final_rows']['pipeline_state']['rows']
+                                          if r['key'] == 'local_admission_cursor'), 32)
                     by_id = {r['id']: r for r in rows}
                     for index, original in enumerate(case['initial_rows']['tasks']['rows']):
                         old = by_id[original['id']]
@@ -167,6 +173,12 @@ class AdmissionTests(unittest.TestCase):
                         self.assertEqual(successor['state'], 'queued')
                         self.assertEqual(successor['data']['queue_order'], index+1)
                         self.assertEqual(successor['request']['workflow_hash'], case['workflow'])
+                elif name == 'local-resume-wrap':
+                    self.assertFalse(requests)
+                    self.assertEqual([r['id'] for r in rows if r['state'] == 'superseded'],
+                                     [f'note-{i:03d}' for i in [0, 1, 2, 3, 4, 5, 33, 34]])
+                    self.assertEqual(next(r['payload'] for r in case['expected_final_rows']['pipeline_state']['rows']
+                                          if r['key'] == 'local_admission_cursor'), 30)
                 elif name == 'local-cma-restart':
                     self.assertEqual([r['id'] for r in requests], ['note-000'])
                     self.assertEqual(rows[0]['state'], 'provisioning')
@@ -190,7 +202,7 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual([r['owner'] for r in requests], ['owner-000'])
                     successors = [r for r in rows if r['id'].startswith('shortnote-')]
                     self.assertTrue(all(r['data']['queue_order'] == 1 for r in successors))
-                elif name in {'budget-reserve', 'unreached-queue-unchanged', 'dirty-current-pin-refused', 'unavailable-current-pin-refused'}:
+                elif name in {'budget-reserve', 'local-budget-reserve', 'unreached-queue-unchanged', 'dirty-current-pin-refused', 'unavailable-current-pin-refused'}:
                     self.assertFalse(requests)
                     self.assertEqual(case['expected_final_rows'], runner.logical(case['initial_rows']))
                 elif name == 'credit-refusal-no-churn':

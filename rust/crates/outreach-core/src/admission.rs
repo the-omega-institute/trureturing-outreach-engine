@@ -16,6 +16,17 @@ use outreach_model::TaskState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const WORKFLOW_REPIN_LIMIT: usize = 8;
+const LOCAL_CHECK_LIMIT: usize = 32;
+const LOCAL_CURSOR: &str = "local_admission_cursor";
+
+/// Resume after the last visited arrival key, even if it was held or repinned.
+/// Return positions in the original snapshot, never a newly created successor.
+pub(crate) fn local_turns(keys: &[i64], after: i64) -> Vec<usize> {
+    let mut turns: Vec<_> = (0..keys.len()).collect();
+    turns.sort_by_key(|&i| (keys[i] <= after, keys[i]));
+    turns.truncate(LOCAL_CHECK_LIMIT);
+    turns
+}
 
 pub struct Binding {
     pub source: String,
@@ -523,15 +534,17 @@ pub fn admit(
         );
     }
     let ordered = dispatch_order(&rows, &config, &correspondence, deferred, &quota_lanes);
-    // Snapshot the local queue in physical arrival order. A successor created
-    // during this pass must not re-enter it or consume an admission turn.
-    let locals: Vec<_> = replay
+    let (keys, locals): (Vec<_>, Vec<_>) = replay
         .rows("tasks")
         .iter()
-        .filter(|row| local_queued(row, &config))
-        .map(|row| row["id"].clone())
-        .collect();
-    let mut repins = 0;
+        .enumerate()
+        .filter(|(_, row)| local_queued(row, &config) && truth(&config["kinds"][s(&row["kind"])]))
+        .map(|(index, row)| (Replay::arrival_key(row, index), row["id"].clone()))
+        .unzip();
+    let after = replay.state(LOCAL_CURSOR).as_i64().unwrap_or(0);
+    let turns = local_turns(&keys, after);
+    let mut visited = 0;
+    let mut local_repins = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
             .chain(array(&r["request"]["inputs"]["owner_ids"]))
@@ -541,7 +554,19 @@ pub fn admit(
             .collect()
     };
     let mut admitted = vec![];
-    for id in locals.iter().chain(ordered.iter().map(|row| &row["id"])) {
+    let local_ids = turns.iter().map(|&i| &locals[i]);
+    for (index, id) in local_ids
+        .chain(ordered.iter().map(|row| &row["id"]))
+        .enumerate()
+    {
+        if index < turns.len() {
+            // Once the reserve is reached, skip the rest of this local batch
+            // without deferring any local IDs into the CMA work queue.
+            if index != visited || short(gates.remaining_seconds()) {
+                continue;
+            }
+            visited += 1;
+        }
         let row = replay.task(id)?;
         if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {
             continue;
@@ -597,7 +622,7 @@ pub fn admit(
             }
         }
         let prepared = if local {
-            bind_queued(replay, &row, workflows, repins < WORKFLOW_REPIN_LIMIT)?
+            bind_queued(replay, &row, workflows, local_repins < WORKFLOW_REPIN_LIMIT)?
         } else if fresh {
             prepare(replay, &row, workflows)?
         } else {
@@ -607,7 +632,7 @@ pub fn admit(
             continue;
         };
         if prepared["id"] != *id {
-            repins += usize::from(local);
+            local_repins += usize::from(local);
             if correspondence.contains(s(id)) {
                 correspondence.insert(s(&prepared["id"]).into());
             }
@@ -630,6 +655,11 @@ pub fn admit(
             ignore,
         })?;
         admitted.push(claimed["request"].clone());
+    }
+    if visited > 0 && visited < locals.len() {
+        replay.set_state(LOCAL_CURSOR, keys[turns[visited - 1]].into())?;
+    } else if visited == locals.len() && after != 0 {
+        replay.clear_state(LOCAL_CURSOR)?;
     }
     reconcile_local_probe(replay)?;
     Ok(admitted)

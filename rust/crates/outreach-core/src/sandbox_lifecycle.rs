@@ -204,6 +204,13 @@ pub fn clear(records: &Value, checks: &Value, group: &Value) -> Value {
 pub fn request(input: &Value) -> Result<Value> {
     let now = input["now"].as_f64().unwrap_or(0.);
     match s(&input["operation"]) {
+        "local-checks" => {
+            let keys: Vec<_> = crate::array(&input["keys"])
+                .iter()
+                .map(|key| key.as_i64().unwrap_or(0))
+                .collect();
+            Ok(crate::admission::local_turns(&keys, input["after"].as_i64().unwrap_or(0)).into())
+        }
         "local-probe" => {
             Ok(
                 crate::admission::local_probe(&input["block"], &input["task"], &input["config"])

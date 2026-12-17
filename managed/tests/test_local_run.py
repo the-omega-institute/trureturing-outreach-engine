@@ -302,6 +302,7 @@ class LocalRunTests(unittest.TestCase):
             local_run.ingest(self.ledger, self.envelope(context={'mailbox_history': {}}), 'fixture-key')
 
     def test_executor_logs_pid_session_and_reuses_staged_result_without_second_process(self):
+        pid = os.getpgrp() + 2
         def launch(command, **kwargs):
             self.assertEqual(command[:5], ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check'])
             self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
@@ -310,19 +311,40 @@ class LocalRunTests(unittest.TestCase):
             self.assertNotIn('OUTREACH_REVIEW_KEY', kwargs['env'])
             kwargs['stdout'].write(canonical({'type': 'thread.started', 'thread_id': 'fixture-session'}) + '\n')
             (self.directory / 'result.json').write_text(canonical(self.result))
-            return Mock(pid=12345, wait=Mock(return_value=0))
+            return Mock(pid=pid, wait=Mock(return_value=0))
         with patch('managed.local_run.subprocess.Popen', side_effect=launch) as process, \
              patch.object(os, 'killpg', side_effect=ProcessLookupError), \
              patch('managed.control.review_key', return_value='fixture-key'):
             receipt = local_run.execute(self.row, self.remote, self.directory, {}, None)
             self.assertEqual(local_run.execute(self.row, self.remote, self.directory, {}, None), receipt)
         process.assert_called_once()
-        self.assertEqual((self.directory / 'pid').read_text(), '12345\n')
+        self.assertEqual((self.directory / 'pid').read_text(), f'{pid}\n')
         self.assertEqual((self.directory / 'prompt.txt').read_text(), local_run.prompt(self.row, {}, None))
         envelope = json.loads((self.directory / 'local-result.json').read_text())
         self.assertEqual(envelope['session_id'], 'fixture-session')
         self.assertTrue(receipt['asset'].startswith('local-result-'))
         self.assertEqual(self.ledger.tasks.get(self.row['id']), self.row)
+
+    def test_sweep_refuses_reserved_and_own_group_before_any_signal(self):
+        with patch.object(os, 'killpg') as kill:
+            for pgid in (-1, 0, 1, os.getpgrp()):
+                with self.subTest(pgid=pgid), self.assertRaisesRegex(ValueError, 'unsafe process group'):
+                    local_run.sweep_local_group(pgid, reaped=True)
+            kill.assert_not_called()
+
+    def test_sweep_stops_probing_as_soon_as_the_group_disappears(self):
+        pid = os.getpgrp() + 2
+        with patch.object(os, 'killpg', side_effect=[None, None, ProcessLookupError]) as kill:
+            local_run.sweep_local_group(pid, reaped=True)
+        self.assertEqual([call.args for call in kill.call_args_list],
+                         [(pid, signal.SIGTERM), (pid, 0), (pid, 0)])
+
+    def test_wait_interrupted_after_reaping_does_not_retry_a_missing_group(self):
+        process = Mock(pid=os.getpgrp() + 2, returncode=0, wait=Mock(side_effect=[KeyboardInterrupt, 0]))
+        with patch.object(os, 'killpg', side_effect=ProcessLookupError) as kill, \
+             self.assertRaises(KeyboardInterrupt):
+            local_run.wait_local(process, self.directory / 'pid', None, None)
+        kill.assert_called_once_with(process.pid, signal.SIGTERM)
 
     def test_local_timeout_escalates_even_when_term_reports_eperm(self):
         popen = subprocess.Popen
@@ -344,13 +366,15 @@ class LocalRunTests(unittest.TestCase):
              patch.object(os, 'killpg', side_effect=signal_group) as kill, self.assertRaisesRegex(ValueError, 'timed out'):
             local_run.execute(self.row, self.remote, self.directory, {}, None, timeout=0.05)
         pid = int((self.directory / 'pid').read_text())
-        self.assertEqual([call.args for call in kill.call_args_list],
+        kill.assert_any_call(pid, 0)
+        self.assertEqual([call.args for call in kill.call_args_list if call.args[1]],
                          [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
         self.assert_unlocked(self.directory)
 
     def test_normal_exit_sweeps_term_ignoring_child_before_staging(self):
         popen = subprocess.Popen
         def launch(command, **kwargs):
+            self.assertTrue(kwargs['start_new_session'])
             kwargs['stdout'].write(canonical({'type': 'thread.started', 'thread_id': 'fixture-session'}) + '\n')
             kwargs['stdout'].flush()
             (self.directory / 'result.json').write_text(canonical(self.result))
@@ -360,7 +384,8 @@ class LocalRunTests(unittest.TestCase):
              patch.object(control, 'review_key', return_value='fixture-key'):
             local_run.execute(self.row, self.remote, self.directory, {}, None)
         pid = int((self.directory / 'pid').read_text())
-        self.assertEqual([call.args for call in kill.call_args_list],
+        kill.assert_any_call(pid, 0)
+        self.assertEqual([call.args for call in kill.call_args_list if call.args[1]],
                          [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
         self.assertTrue((self.directory / 'staged.json').exists())
         self.assert_unlocked(self.directory)
@@ -414,6 +439,17 @@ class LocalRunTests(unittest.TestCase):
             local_run.main(['run', '--task', 'job-1'])
         self.assertEqual(signal.getsignal(sig), previous)
 
+    def test_reentered_stop_handler_defaults_after_previous_handler_was_popped(self):
+        args = SimpleNamespace(action='run', timeout_seconds=None, remote_service=None, remote_principal=None)
+        with patch.object(signal, 'getsignal', return_value=signal.default_int_handler), \
+             patch.object(signal, 'signal') as install, local_run.options(args):
+            stop = next(call.args[1] for call in install.call_args_list if call.args[0] == signal.SIGTERM)
+            stop(signal.SIGTERM, None)
+            for expected in (signal.default_int_handler, signal.SIG_DFL):
+                with self.assertRaises(KeyboardInterrupt):
+                    stop(signal.SIGTERM, None)
+                install.assert_called_with(signal.SIGTERM, expected)
+
     def test_local_interrupt_stops_unlimited_worker_and_skips_queued_task(self):
         self.ledger.tasks.add(request('job-2', 'other'))
         snapshot = (self.ledger, self.ledger.tasks.all(), {})
@@ -423,6 +459,7 @@ class LocalRunTests(unittest.TestCase):
             directory = self.directory / 'local-runs/job-1'
             def launch(command, **kwargs):
                 self.assertEqual(command[0], 'codex')
+                self.assertTrue(kwargs['start_new_session'])
                 kwargs['stdout'] = subprocess.PIPE
                 process = popen(['sh', '-c', 'sleep 10 & echo "$!"; wait'], **kwargs)
                 with process.stdout as ready:
@@ -440,8 +477,8 @@ class LocalRunTests(unittest.TestCase):
             self.assertEqual(log.getvalue().count('Local Codex interrupted'), 2, log.getvalue())
             launched.assert_called_once()
             pid = int((directory / 'pid').read_text())
-            self.assertEqual([call.args for call in kill.call_args_list],
-                             [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
+            signals = [call.args for call in kill.call_args_list if call.args[1]]
+            self.assertIn(signals, ([(pid, signal.SIGTERM)], [(pid, signal.SIGTERM), (pid, signal.SIGKILL)]))
             self.assert_unlocked(directory)
             self.assertFalse((directory / 'staged.json').exists())
             self.assertEqual(signal.getsignal(sig), previous)
@@ -453,7 +490,7 @@ class LocalRunTests(unittest.TestCase):
             kwargs['stdout'].write(canonical({'type': 'thread.started',
                                               'thread_id': 'takeover-session'}) + '\n')
             (self.directory / 'result.json').write_text(canonical(self.result))
-            return Mock(pid=12346, wait=Mock(return_value=0))
+            return Mock(pid=os.getpgrp() + 2, wait=Mock(return_value=0))
 
         with patch('managed.local_run.subprocess.Popen', side_effect=launch), \
              patch.object(os, 'killpg', side_effect=ProcessLookupError), \

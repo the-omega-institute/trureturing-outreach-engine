@@ -14,6 +14,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
     time::Duration,
 };
 
@@ -210,11 +211,11 @@ fn run() -> Result<()> {
     runner.execute(&strings(&request["argv"])?)
 }
 
-fn main() {
-    if let Err(error) = run() {
+fn report(result: Result<()>) -> ExitCode {
+    if let Err(error) = result {
         if let Some(cleanup) = error.downcast_ref::<CleanupUnconfirmed>() {
             eprintln!("{cleanup}");
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
         // Never forward task inputs, filesystem paths or provider responses.
         let message = error.to_string();
@@ -228,13 +229,31 @@ fn main() {
             _ => "Remote execution failed",
         };
         eprintln!("{reason}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    report(run())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unconfirmed_cleanup_exits_with_code_two() {
+        assert_eq!(
+            report(Err(CleanupUnconfirmed::default().into())),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            report(Err("Remote cleanup unconfirmed".into())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(report(Ok(())), ExitCode::SUCCESS);
+    }
 
     #[test]
     fn three_failures_survive_restart_and_only_block_the_failed_revision() {

@@ -113,6 +113,17 @@ impl LiveCommands {
         Self { deadline }
     }
 }
+
+#[cfg(unix)]
+fn worker_group(id: u32) -> StageResult<rustix::process::Pid> {
+    use rustix::process::{Pid, getpgrp};
+    i32::try_from(id)
+        .ok()
+        .and_then(Pid::from_raw)
+        .filter(|&group| group != Pid::INIT && group != getpgrp())
+        .ok_or_else(|| error("ValueError", "Refusing to signal unsafe process group"))
+}
+
 // The live process adapter samples the caller's monotonic deadline. Pure core
 // stages continue to receive time through their ports.
 #[allow(clippy::disallowed_methods)]
@@ -176,15 +187,14 @@ impl Commands for LiveCommands {
             // git/gh may spawn credential helpers; stop the entire task group so
             // inherited pipes cannot keep the readers or deadline wait alive.
             #[cfg(unix)]
-            {
-                let _ = Command::new("/bin/kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+            let group_cleanup = worker_group(child.id()).map(|pgid| {
+                use rustix::process::{Signal, kill_process_group};
+                let _ = kill_process_group(pgid, Signal::KILL);
+            });
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(unix)]
+            group_cleanup?;
         }
         let stdout = stdout.join();
         let stderr = stderr.join();
@@ -643,6 +653,19 @@ impl<P: Commands> MailRegistry for ContactStore<P> {
 #[allow(clippy::disallowed_methods)] // Live deadline tests measure monotonic elapsed time.
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn refuses_reserved_and_own_worker_groups() {
+        let own = rustix::process::getpgrp().as_raw_pid() as u32;
+        for id in [0, 1, own, u32::MAX] {
+            let err = worker_group(id).unwrap_err();
+            assert_eq!(
+                err.summary["message"],
+                "Refusing to signal unsafe process group"
+            );
+        }
+    }
+
     #[test]
     fn live_commands_drains_both_pipes_and_preserves_exit_status() {
         let mut commands = LiveCommands::new(Instant::now() + Duration::from_secs(10));

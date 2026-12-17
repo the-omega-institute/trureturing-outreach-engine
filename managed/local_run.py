@@ -18,6 +18,7 @@ import time
 
 from . import control
 from .location import ENGINE_ROOT
+from .process_groups import signal_group
 from .thread_staging import effective_inputs
 from .queue import canonical, digest, require
 from .tasks import KINDS, matches_workflow, unstarted
@@ -363,18 +364,29 @@ def check_cancelled(cancel):
 
 
 def sweep_local_group(pgid, reaped):
-    # macOS can report EPERM for a zombie leader even when live descendants
-    # received TERM. Always escalate while the leader is still unreaped.
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        signal_group(pgid, signal.SIGTERM)
     except ProcessLookupError:
         if reaped:
             return  # The group is gone and its ID can be reused.
     except PermissionError:
         pass
-    time.sleep(1)
+    # EPERM can reflect a zombie leader on macOS. Only ESRCH confirms
+    # that the group disappeared and its number may be reused.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            signal_group(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        signal_group(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -396,7 +408,7 @@ def wait_local(process, pid_file, timeout, cancel):
                 continue
     except BaseException:
         try:
-            sweep_local_group(pgid, reaped=False)
+            sweep_local_group(pgid, reaped=process.returncode is not None)
         finally:
             process.wait()
         raise
@@ -516,7 +528,7 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 if process.returncode == 2:
                     message = (process.stderr or '').strip()
                     if not message.startswith('Remote cleanup unconfirmed for '):
-                        message = 'Remote cleanup unconfirmed for ' + row['id']
+                        message = f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}"
                     raise CleanupUnconfirmed(message)
                 require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
             else:
@@ -597,7 +609,7 @@ def options(args):
         def stop(sig, _frame):
             nonlocal interrupted
             if interrupted:
-                signal.signal(sig, previous.pop(sig))
+                signal.signal(sig, previous.pop(sig, signal.SIG_DFL))
                 raise KeyboardInterrupt
             interrupted = True
             cancel.touch()

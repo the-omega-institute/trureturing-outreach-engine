@@ -24,6 +24,7 @@ ryu = "=1.0.23"
 serde_json = { version = "=1.0.157", features = ["arbitrary_precision", "raw_value", "preserve_order"] }
 base64 = "=0.22.1"
 tempfile = { version = "=3.27.0", default-features = false }
+rustix = { version = "=1.1.6", features = ["process"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

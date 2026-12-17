@@ -19,18 +19,18 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Safe to report through the adapter. Only the validated run basename
 /// may appear here, never the configured root or remote command output.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CleanupUnconfirmed {
-    missing_stop: Option<String>,
+    detail: Option<(String, &'static str)>,
 }
 
 impl fmt::Display for CleanupUnconfirmed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Remote cleanup unconfirmed")?;
-        if let Some(run) = &self.missing_stop {
+        if let Some((run, reason)) = &self.detail {
             write!(
                 f,
-                " for {run}. Empty group without a stopping record. Manually check the reservation and process group before retrying."
+                " for {run}. {reason}. Manually check the reservation and process group before retrying."
             )?;
         }
         Ok(())
@@ -227,7 +227,7 @@ printf '%s\n' "$pid" > "$run/pid"
 tries=0
 until test -f "$lock/started"; do
     kill -0 "$pid" 2>/dev/null || exit 1
-    test "$tries" -lt 50 || exit 1
+    test "$tries" -lt 300 || exit 1
     tries=$((tries + 1))
     sleep 0.1
 done
@@ -312,8 +312,13 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
     if test -n "$expected" || test -f "$lock/pid"; then
         test ! -L "$lock/pid"
         pid=$(cat "$lock/pid")
-        case "$pid" in ''|*[!0-9]*) exit 1;; esac
-        test "$pid" -gt 1
+        # Check the remote shell's group before even probing a negative PID.
+        caller_group=$(perl -e 'print getpgrp(0)')
+        case "$pid" in ''|0*|*[!0-9]*) echo unsafe-group; exit 0;; esac
+        if ! test "$pid" -gt 1 || ! test "$pid" -le 2147483647 || ! test "$pid" -ne "$caller_group"; then
+            echo unsafe-group
+            exit 0
+        fi
         test -z "$expected" || test "$pid" = "$expected"
         # Remember verification across a lost cleanup reply. An unrelated
         # PID alone cannot keep a previously stopped, empty group alive.
@@ -348,19 +353,19 @@ fi
                 thread::sleep(Duration::from_secs(1));
             }
             if let Ok(reply) = self.exec.execute(&script) {
-                match reply.trim() {
+                let reason = match reply.trim() {
                     "" => return Ok(()),
-                    "missing-stop" => {
-                        return Err(CleanupUnconfirmed {
-                            missing_stop: Some(format!("{}-r{}", self.id, self.revision)),
-                        }
-                        .into());
-                    }
-                    _ => (),
+                    "missing-stop" => "Empty group without a stopping record",
+                    "unsafe-group" => "Refusing to signal unsafe process group",
+                    _ => continue,
+                };
+                return Err(CleanupUnconfirmed {
+                    detail: Some((format!("{}-r{}", self.id, self.revision), reason)),
                 }
+                .into());
             }
         }
-        Err(CleanupUnconfirmed { missing_stop: None }.into())
+        Err(CleanupUnconfirmed::default().into())
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {

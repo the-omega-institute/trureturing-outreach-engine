@@ -171,7 +171,7 @@ esac
 
     def test_native_exit_two_reports_unconfirmed_cleanup(self):
         with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 2)), \
-             self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'job-1'):
+             self.assertRaisesRegex(local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
             local_run.execute(self.row, self.releases, self.directory, {}, None,
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())

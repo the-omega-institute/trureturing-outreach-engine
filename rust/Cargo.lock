@@ -336,6 +336,7 @@ dependencies = [
  "outreach-canon",
  "outreach-core",
  "regex",
+ "rustix",
 ]
 
 [[package]]

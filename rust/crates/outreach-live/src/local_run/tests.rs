@@ -49,6 +49,7 @@ impl Exec for Fake {
         let signals = match self.fault {
             "race" => r#"printf '0\n' > "$lock/status"; return 1"#,
             "deadline" => r#"printf '0\n' > "$lock/status"; return 0"#,
+            "unsafe-group" => r#"touch "$HOME/signals"; return 1"#,
             "owner" | "pgid" | "stuck" | "children" | "reuse" | "missing" => {
                 r#"
                 if test "$1" = -0; then
@@ -66,7 +67,9 @@ impl Exec for Fake {
         } else {
             format!(
                 "fixture_kill() {{\n{signals}\n}}\n{}",
-                script.replace("kill ", "fixture_kill ")
+                script
+                    .replace("kill ", "fixture_kill ")
+                    .replace("perl -e 'print getpgrp(0)'", "echo 2345")
             )
         };
         let wire = Nyx {
@@ -522,6 +525,52 @@ fn leader_stays_alive_after_publishing_status_until_verified_cleanup() {
 }
 
 #[test]
+fn cleanup_refuses_reserved_and_own_groups_before_probing() {
+    let exec = fake("unsafe-group");
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    let lock = home.join("fixture root's/.job.lock");
+    for pid in ["-1", "0", "1", "2345", "4294967297"] {
+        fs::write(lock.join("pid"), pid).unwrap();
+        let error = run.cleanup(None).unwrap_err();
+        assert!(error.is::<CleanupUnconfirmed>());
+        assert!(
+            error
+                .to_string()
+                .contains("Refusing to signal unsafe process group")
+        );
+        assert!(!home.join("signals").exists());
+        assert!(!lock.join("stopping").exists());
+    }
+}
+
+#[test]
+fn empty_group_without_stopping_record_preserves_reservation_and_reports_run() {
+    let exec = fake("missing");
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    let lock = home.join("fixture root's/.job.lock");
+    fs::write(lock.join("pid"), "4242").unwrap();
+    fs::write(home.join("empty"), "").unwrap();
+    let error = run.cleanup(Some(4242)).unwrap_err();
+    assert!(error.is::<CleanupUnconfirmed>());
+    assert_eq!(
+        error.to_string(),
+        "Remote cleanup unconfirmed for job-r42. Empty group without a stopping record. \
+         Manually check the reservation and process group before retrying."
+    );
+    assert_eq!(exec.scripts.borrow().len(), 2); // Reservation and a single cleanup.
+    assert!(lock.join("pid").is_file());
+    assert!(!lock.join("stopping").exists());
+    assert!(home.join("fixture root's/job-r42").is_dir());
+    assert!(!home.join("signals").exists());
+}
+
+#[test]
 fn cleanup_refuses_an_unowned_group_even_after_status_or_term() {
     for fault in ["missing", "reuse"] {
         let exec = fake(fault);
@@ -573,11 +622,13 @@ fn reused_pid_or_wrong_group_never_receives_a_signal() {
 
 #[test]
 fn cleanup_requires_the_pid_record_for_a_known_launch() {
-    let exec = fake("");
+    let exec = fake("missing");
     let cancel = exec.home.path().join("stop");
     let run = runner(&exec, &cancel);
     run.reserve().unwrap();
-    assert!(run.cleanup(Some(4242)).is_err());
+    let error = run.cleanup(Some(4242)).unwrap_err();
+    assert!(error.is::<CleanupUnconfirmed>());
+    assert_eq!(error.to_string(), "Remote cleanup unconfirmed");
     assert!(exec.home.path().join("fixture root's/job-r42").exists());
 }
 

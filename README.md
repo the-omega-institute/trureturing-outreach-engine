@@ -16,6 +16,12 @@ The maintained data-branch catalog, `tables/publications.json` (`research-public
 During the transition, registration accepts a reviewed revision whose links exactly match `next_problem_ids`, link checks accept either mapping, and coverage and represented-problem reports continue to use only `problem_ids`.
 Do not finalize a pending `next_problem_ids` before the new revision is public; once it is public, the operator moves `next_problem_ids` into `problem_ids` and deletes `next_problem_ids`.
 
+Scheduled delivery resumes transient Zenodo creation and upload failures after
+the recovery grace period. Each discovery has an eight-minute limit. Deadlines,
+HTTP 429 and 5xx, timeouts and resets use separate capped backoff and preserve
+the six ordinary discovery attempts. See [Zenodo publication recovery](managed/OPERATIONS.md#recover-one-short-note-zenodo-publication)
+for the retained receipt, identity checks and single replacement-create gate.
+
 ## Production review
 
 Set `independent_review.enabled=true` in the private data configuration to run

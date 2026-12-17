@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import copy
 from datetime import date, datetime, timezone
 import hashlib
 import html
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
@@ -44,9 +49,6 @@ DISCOVERY_QUERY_FORMS = ('keywords:"{}"', 'metadata.keywords:"{}"',
                          'metadata.subjects.subject:"{}"', '"{}"')
 MAX_DISCOVERY_ATTEMPTS = 6
 MAX_DISCOVERY_BACKOFF_SECONDS = 24 * 3600
-RETRYABLE_DISCOVERY_REASONS = {'page_cap', 'duplicate', 'duplicate_conflict', 'read_error', 'malformed',
-                             'empty', 'too_young', 'retry_consumed',
-                             'newversion_no_draft', 'newversion_waiting_inventory'}
 MIN_CREATION_RECOVERY_SECONDS = 1800
 DEFAULT_CREATION_RECOVERY_SECONDS = 3600
 INITIAL_NOTES = 'Versioned short-note artifacts and publication receipts.'
@@ -62,14 +64,24 @@ def validate_recovery_seconds(value):
     return value
 
 
+def recovery_policy(schema, *, timeout=30, **fields):
+    try:
+        result = subprocess.run(
+            [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
+            input=json.dumps({'schema': schema, **fields}), text=True, capture_output=True,
+            timeout=timeout, check=True)
+        response = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError('Native creation-recovery unavailable') from None
+    if not isinstance(response, dict) or response.get('schema') != schema:
+        raise ValueError('Native creation-recovery result invalid')
+    return response
+
+
 def pending_creation_discovery(entry):
     """Retain the Rust scheduler's retryability across an interrupted inventory."""
-    request = {'schema': 'outreach.creation-recovery.v1', 'entry': entry}
-    result = subprocess.run(
-        [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
-        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
-    response = json.loads(result.stdout)
-    if response.get('schema') != request['schema'] or type(response.get('pending')) is not bool:
+    response = recovery_policy('outreach.creation-recovery.v1', entry=entry)
+    if type(response.get('pending')) is not bool:
         raise ValueError('Native creation-recovery result invalid')
     return response['pending']
 
@@ -339,7 +351,10 @@ class GitHub:
         env = dict(os.environ)
         if self.token:
             env['GH_TOKEN'] = self.token
-        result = recording.run(['gh', *args], capture_output=True, env=env)
+        options = {}
+        if _discovery_deadline.get() is not None and '--paginate' in args:
+            options['timeout'] = remaining_time()['remaining_ms'] / 1000
+        result = recording.run(['gh', *args], capture_output=True, env=env, **options)
         if result.returncode:
             error = result.stderr.decode(errors='replace')
             if allow_missing and '(HTTP 404)' in error:
@@ -459,7 +474,78 @@ class NoRedirect(HTTPRedirectHandler):
 class ZenodoHTTPError(RuntimeError):
     def __init__(self, method, code):
         self.code = code
+        self.zenodo_class = code
         super().__init__(f'Zenodo {method} returned HTTP {code}; retained the receipt for recovery')
+
+
+class DiscoveryDeadline(TimeoutError):
+    pass
+
+
+_discovery_deadline = ContextVar('discovery_deadline', default=None)
+
+
+def remaining_time():
+    deadline = _discovery_deadline.get()
+    if deadline is None:
+        return {}
+    remaining = int((deadline - time.monotonic()) * 1000)
+    if remaining <= 0:
+        raise DiscoveryDeadline()
+    return {'remaining_ms': remaining}
+
+
+def discovery_timeout():
+    return min(30, remaining_time().get('remaining_ms', 30000) / 1000)
+
+
+def discovery_read(zenodo, path):
+    remaining_time()
+    record = zenodo.request('GET', path)
+    remaining_time()
+    return record
+
+
+def read_failure(error):
+    try:
+        remaining_time()
+    except DiscoveryDeadline as expired:
+        error = expired
+    return {'reason': 'deadline' if isinstance(error, DiscoveryDeadline) else 'read_error',
+            'error_class': zenodo_class(error)}
+
+
+def zenodo_class(error):
+    """Translate transport types only. No provider text enters a policy label."""
+    if isinstance(error, (HTTPError, ZenodoHTTPError)):
+        return error.code
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return 'timeout'
+    if isinstance(error, URLError) or isinstance(cause, (ConnectionError, IncompleteRead)):
+        return 'reset'
+    return 'reducer'
+
+
+@contextmanager
+def io_timeout(seconds):
+    # urllib limits inactivity, not a trickling body or DNS resolution. The
+    # hosted CLI runs on the POSIX main thread. Leave an enclosing alarm alone.
+    if (not hasattr(signal, 'setitimer') or threading.current_thread() is not threading.main_thread()
+            or signal.getitimer(signal.ITIMER_REAL)[0]):
+        yield
+        return
+
+    def expired(*_):
+        raise TimeoutError()
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class Zenodo:
@@ -482,18 +568,55 @@ class Zenodo:
         elif data is not None:
             headers['Content-Type'] = 'application/octet-stream'
         request = Request(target, method=method, data=data, headers=headers)
-        for attempt in range(3):
+        started = time.monotonic()
+        failures, error, retry_after = 0, None, None
+        while True:
+            left = remaining_time()
+            plan = recovery_policy(
+                'outreach.zenodo-request.v1', method=method, failures=failures,
+                elapsed_ms=int((time.monotonic() - started) * 1000), retry_after=retry_after,
+                failure=zenodo_class(error) if error else None, timeout=discovery_timeout(), **left)
+            if any(type(plan.get(k)) is not int or plan[k] < 0
+                   for k in ('delay_ms', 'timeout_ms', 'request_ms')):
+                raise ValueError('Native Zenodo request plan invalid')
+            if not plan['timeout_ms']:
+                if error is None:
+                    raise TimeoutError()
+                error.transient = plan['transient']
+                raise error from None
+            end = started + plan['request_ms'] / 1000
+            if _discovery_deadline.get() is not None:
+                end = min(end, _discovery_deadline.get())
+            if plan['delay_ms']:
+                delay = plan['delay_ms'] / 1000
+                if delay >= end - time.monotonic():
+                    remaining_time()
+                    error.transient = plan['transient']
+                    raise error from None
+                time.sleep(delay)
+            remaining_time()
+            timeout = min(end - time.monotonic(), plan['timeout_ms'] / 1000)
+            if timeout <= 0:
+                raise TimeoutError()
+            retry_after = None
             try:
-                with recording.open('zenodo', build_opener(NoRedirect), request, timeout=90) as response:
-                    raw = response.read()
+                with io_timeout(timeout):
+                    with recording.open('zenodo', build_opener(NoRedirect), request, timeout=timeout) as response:
+                        raw = response.read()
+                remaining_time()
+                if time.monotonic() >= end:
+                    raise TimeoutError()
                 return json.loads(raw) if raw else None
-            except HTTPError as error:
-                code = error.code
-                error.close()
-                if method == 'GET' and code in (500, 502, 503, 504) and attempt < 2:
-                    time.sleep(attempt + 1)
-                    continue
-                raise ZenodoHTTPError(method, code) from None
+            except HTTPError as exc:
+                retry_after = (exc.headers or {}).get('Retry-After')
+                exc.close()
+                error = ZenodoHTTPError(method, exc.code)
+            except DiscoveryDeadline:
+                raise
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+                error = TimeoutError() if zenodo_class(exc) == 'timeout' else ConnectionResetError()
+                error.zenodo_class = zenodo_class(exc)
+            failures += 1
 
 
 # A misconfigured budget must not turn one discovery into an unbounded traversal.
@@ -529,9 +652,9 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
         query = urlencode(parameters)
         diagnostic['pages'] = page
         try:
-            rows = zenodo.request('GET', '/deposit/depositions?' + query)
-        except Exception:
-            diagnostic['reason'] = 'read_error'
+            rows = discovery_read(zenodo, '/deposit/depositions?' + query)
+        except Exception as error:
+            diagnostic.update(read_failure(error), status=status, page=page)
             return records, diagnostic
         try:
             # Identity belongs to this adapter. Rust retains the result with
@@ -545,13 +668,20 @@ def deposition_inventory(zenodo, status, page_budget, note, *, q=None):
                 input=json.dumps({'schema': 'outreach.deposition-page.v1', 'rows': rows, 'seen': seen,
                                   'identity_matches': identity_matches, 'diagnostics': evidence,
                                   'note_id': note['id'], 'revision': str(note['revision'])}),
-                text=True, capture_output=True, timeout=30, check=True)
+                text=True, capture_output=True, timeout=discovery_timeout(), check=True)
             reduced = json.loads(reduced.stdout)
+            remaining_time()
+            if (not isinstance(reduced.get('seen'), dict) or not isinstance(reduced.get('diagnostics'), dict)
+                    or not isinstance(reduced.get('indices'), list)
+                    or any(type(i) is not int or not 0 <= i < len(identity_matches) for i in reduced['indices'])
+                    or any(type(reduced.get(k)) is not int for k in ('duplicate_rows', 'changed_unrelated_rows'))
+                    or reduced['reason'] not in (None, 'duplicate', 'duplicate_conflict', 'malformed')):
+                raise ValueError('Invalid inventory reducer result')
             seen = reduced['seen']
             evidence = reduced['diagnostics']
             diagnostic['evidence'] = evidence
         except Exception:
-            diagnostic['reason'] = 'read_error'
+            diagnostic.update(read_failure(None), status=status, page=page)
             return records, diagnostic
         # Preserve keyword evidence before revision matching and deduplication:
         # a changed row can inherit older metadata and still fence a retry.
@@ -595,6 +725,7 @@ def discovery_canary(zenodo, states):
     reads = 0
     try:
         for state in states():
+            remaining_time()
             if (not isinstance(state, dict) or state.get('zenodo_api') != zenodo.base
                     or not isinstance(state.get('id'), str) or not SLUG.fullmatch(state['id'])
                     or not isinstance(state.get('versions'), dict)):
@@ -608,7 +739,9 @@ def discovery_canary(zenodo, states):
                     return None
                 reads += 1
                 try:
-                    record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
+                    record = discovery_read(zenodo, f"/deposit/depositions/{entry['record_id']}")
+                except DiscoveryDeadline:
+                    raise
                 except Exception:
                     continue
                 if (isinstance(record, dict) and str(record.get('id')) == str(entry['record_id'])
@@ -617,6 +750,10 @@ def discovery_canary(zenodo, states):
                         and isinstance(record['metadata'].get('keywords'), list)
                         and keyword in record['metadata']['keywords']):
                     return str(entry['record_id']), keyword
+    except subprocess.TimeoutExpired:
+        raise DiscoveryDeadline() from None
+    except DiscoveryDeadline:
+        raise
     except Exception:
         # An unavailable retained store cannot validate a query. The ordinary
         # full inventory still has to complete before it can establish absence.
@@ -688,7 +825,7 @@ def creation_diagnostics(discovery, addition=None, *, source=None, response=None
     try:
         result = subprocess.run(
             [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
-            input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+            input=json.dumps(request), text=True, capture_output=True, timeout=discovery_timeout(), check=True)
         response = json.loads(result.stdout)
         return response if isinstance(response, dict) else {}
     except Exception:
@@ -710,7 +847,7 @@ def newversion_draft_recovery(prior, state, note, draft=None, *, original_record
         request['candidate'] = candidate
     result = subprocess.run(
         [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
-        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+        input=json.dumps(request), text=True, capture_output=True, timeout=discovery_timeout(), check=True)
     response = json.loads(result.stdout)
     if (response.get('schema') != request['schema']
             or response.get('action') not in {'read', 'read_parent', 'adopt', 'newversion_no_draft',
@@ -726,7 +863,7 @@ def newversion_inventory_recovery(parent, rows, state, note, original_record_id)
         input=json.dumps({'schema': 'outreach.newversion-inventory.v1', 'parent': parent,
                           'rows': rows, 'versions': state['versions'], 'note_id': note['id'],
                           'revision': str(note['revision']), 'original_record_id': original_record_id}),
-        text=True, capture_output=True, timeout=30, check=True)
+        text=True, capture_output=True, timeout=discovery_timeout(), check=True)
     return json.loads(result.stdout)
 
 
@@ -742,7 +879,7 @@ def empty_creation_recovery(entry, prior, counts, full, recovery_seconds, stamp,
         request['prior'] = prior
     result = subprocess.run(
         [str(Path(__file__).resolve().parents[2] / 'rust/target/release/outreach-creation-recovery')],
-        input=json.dumps(request), text=True, capture_output=True, timeout=30, check=True)
+        input=json.dumps(request), text=True, capture_output=True, timeout=discovery_timeout(), check=True)
     response = json.loads(result.stdout)
     if (response.get('schema') != request['schema']
             or response.get('action') not in {'empty', 'too_young', 'full_inventory', 'retry',
@@ -763,38 +900,60 @@ def check_remote_metadata(record, note):
         raise ValueError('Zenodo metadata differs from this note')
 
 
+def discovery_checkpoint(operation, entry, discovery, **clock):
+    response = recovery_policy('outreach.discovery.v1', operation=operation,
+                               entry=entry, discovery=discovery, observed_at=now(), **clock)
+    if not isinstance(response.get('entry'), dict) or type(response.get('budget_ms')) is not int:
+        raise ValueError('Native discovery checkpoint invalid')
+    entry.clear()
+    entry.update(response['entry'])
+    return response['budget_ms']
+
+
 def discover_creation(note, package, directory, state, entry, previous, save, zenodo,
                       recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, *, retained_states=None,
-                      discovery_max_pages=None):
+                      discovery_max_pages=None, drain_deadline=None):
     """Reconcile uncertain creation and durably fence its single retry."""
+    started = time.monotonic()
+    validate_recovery_seconds(recovery_seconds)
+    page_budget = validate_discovery_max_pages(discovery_max_pages)
     counts = {'draft_candidates': 0, 'published_candidates': 0, 'pages': 0, 'skipped_submitted': 0}
     private = creation_diagnostics(entry.get('discovery'))
+    clock = {} if drain_deadline is None else {'remaining_ms': max(0, int((drain_deadline - started) * 1000))}
+    budget = discovery_checkpoint('begin', entry, {**counts, **private}, **clock)
+    save(state)
+
+    def attention(reason, **evidence):
+        discovery_checkpoint('finish', entry, {**counts, **private, 'reason': reason, **evidence})
+        save(state)
+        error = RuntimeError('Zenodo recovery needs_attention: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
+        error.zenodo_class = entry['discovery'].get('error_class')
+        raise error from None
+
+    token = _discovery_deadline.set(started + budget / 1000)
+    try:
+        remaining_time()
+        return reconcile_creation(note, package, directory, state, entry, previous, save, zenodo,
+                                  recovery_seconds, retained_states, page_budget, counts, private, attention)
+    except DiscoveryDeadline:
+        attention('deadline')
+    finally:
+        _discovery_deadline.reset(token)
+
+
+def reconcile_creation(note, package, directory, state, entry, previous, save, zenodo,
+                       recovery_seconds, retained_states, page_budget, counts, private, attention):
     full = False
-    page_budget = validate_discovery_max_pages(discovery_max_pages)
     candidates = {'draft': {}, 'published': {}}
     observed_rows = []
     unsubmitted_keywords = set()
 
-    validate_recovery_seconds(recovery_seconds)
-
-    def attention(reason, *, keep_empty=False):
-        entry.update(phase='needs_attention', discovery={**counts, **private, 'reason': reason})
-        if reason in RETRYABLE_DISCOVERY_REASONS:
-            entry['discovery_pending'] = True
-        else:
-            entry.pop('discovery_pending', None)
-        if not keep_empty:
-            entry.pop('discovery_empty_at', None)
-        save(state)
-        raise RuntimeError('Zenodo recovery needs_attention: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
-
     def observe(rows, diagnostic, *, count_pages=True):
-        nonlocal private
         # Public discovery counts describe the selected inventory. Canary
         # probes are validation reads and stay private; their matching rows are
         # still retained so an unusual index response can fence creation.
         unsubmitted_keywords.update(diagnostic.get('unsubmitted_keywords', []))
-        private = {**private, **creation_diagnostics(private, diagnostic.get('evidence'))}
+        private.update(creation_diagnostics(private, diagnostic.get('evidence')))
         if count_pages:
             counts['pages'] += diagnostic['pages']
             counts['skipped_submitted'] += diagnostic['skipped_submitted']
@@ -812,6 +971,9 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             counts[kind + '_candidates'] = len(matches)
         if sum(len(matches) for matches in candidates.values()) > 1:
             attention('ambiguous')
+        for matches in candidates.values():
+            if matches:
+                private['candidate_id'] = next(iter(matches))
 
     def inventory(status, *, q=None, cached=None):
         rows, diagnostic = (cached if cached is not None else
@@ -827,7 +989,8 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
                                       and not candidates['published']
                                       and diagnostic['reason'] in {
                                           'page_cap', 'duplicate', 'duplicate_conflict', 'read_error', 'malformed'})
-            attention('newversion_waiting_inventory' if waiting_for_inventory else diagnostic['reason'])
+            evidence = {key: diagnostic[key] for key in ('error_class', 'status', 'page') if key in diagnostic}
+            attention('newversion_waiting_inventory' if waiting_for_inventory else diagnostic['reason'], **evidence)
         return rows
 
     def contains_canary(rows):
@@ -846,13 +1009,12 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         full = True
 
     def read_record(path, expected_id=None, *, source=None):
-        nonlocal private
         try:
-            record = zenodo.request('GET', path)
-        except Exception:
-            attention('read_error')
+            record = discovery_read(zenodo, path)
+        except Exception as error:
+            attention(**read_failure(error))
         if source is not None:
-            private = {**private, **creation_diagnostics(private, source=source, response=record)}
+            private.update(creation_diagnostics(private, source=source, response=record))
         if (not isinstance(record, dict) or not isinstance(record.get('metadata'), dict)
                 or not re.fullmatch(r'[1-9][0-9]*', str(record.get('id', '')))
                 or type(record.get('submitted')) is not bool):
@@ -865,40 +1027,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         try:
             return newversion_draft_recovery(*args, **kwargs)
         except Exception:
-            attention('read_error')
-
-    attempts = entry.get('discovery_attempts', 0)
-    if type(attempts) is not int or attempts < 0:
-        attention('malformed')
-    old_discovery = entry.get('discovery')
-    old_pending = pending_creation_discovery(entry)
-    previous_reason = None
-    have_previous_reason = False
-    if isinstance(old_discovery, dict):
-        if old_discovery.get('reason') == 'running':
-            if 'previous_reason' in old_discovery:
-                previous_reason = old_discovery.get('previous_reason')
-                have_previous_reason = True
-        elif 'reason' in old_discovery:
-            previous_reason = old_discovery.get('reason')
-            have_previous_reason = previous_reason is not None
-    running_discovery = {**counts, **private, 'reason': 'running'}
-    if have_previous_reason:
-        running_discovery['previous_reason'] = previous_reason
-    entry.update(discovery_attempts=attempts + 1, discovery_attempted_at=now(),
-                 discovery=running_discovery)
-    if not have_previous_reason and old_pending:
-        # Preserve retryability for legacy/reasonless pending rows even though
-        # there is no concrete reason to copy into the running marker.
-        entry['discovery_pending'] = True
-    elif have_previous_reason and previous_reason in RETRYABLE_DISCOVERY_REASONS:
-        entry['discovery_pending'] = True
-    elif old_pending:
-        entry['discovery_pending'] = True
-    else:
-        entry.pop('discovery_pending', None)
-    # Count even an interrupted traversal against the scheduled read budget.
-    save(state)
+            attention(**read_failure(None))
 
     # A lost newversion response has a stronger handle than the search index.
     # The concept's direct latest_draft may still inherit the previous revision's
@@ -920,8 +1049,28 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
                 # check both listings for a publication before adopting it.
                 direct_draft = record
                 candidates['draft'][str(record['id'])] = record
+                private['candidate_id'] = str(record['id'])
         if decision['action'] == 'malformed':
             attention('malformed')
+
+    # Resume by handle. Earlier offsets cannot supply fresh coverage of a
+    # moving search index, so repeat the listings even after a successful GET.
+    candidate_id = entry['discovery'].get('candidate_id')
+    if candidate_id and candidate_id not in candidates['draft']:
+        record = read_record(f'/deposit/depositions/{candidate_id}', candidate_id, source='draft_get')
+        try:
+            status = recovery_policy(
+                'outreach.discovery-candidate.v1', timeout=discovery_timeout(),
+                candidate_id=candidate_id, record=record, prior=prior, versions=state['versions'],
+                original_record_id=previous['record_id'] if previous else None,
+                revision=str(note['revision']), note_id=note['id'],
+                identity_matches=remote_note_identity(record['metadata'], note))['status']
+        except Exception:
+            attention(**read_failure(None))
+        if status not in candidates:
+            attention('identity_mismatch')
+        candidates[status][str(candidate_id)] = record
+        private['candidate_id'] = candidate_id
 
     # Legacy search field names vary across backends. Validate the same form
     # against a known publication on every attempt before trusting an empty
@@ -935,6 +1084,8 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             rows, diagnostic = deposition_inventory(zenodo, 'published', min(page_budget, MAX_DISCOVERY_PROBE_PAGES),
                                                    note, q=form.format(keyword))
             observe(rows, diagnostic, count_pages=False)
+            if diagnostic['reason'] == 'deadline':
+                attention('deadline', status='published', page=diagnostic['page'], probe=index)
             if diagnostic['reason'] is None and contains_canary(rows):
                 private['query_form_index'] = index
                 query = form.format('trureturing-note:' + note['id'])
@@ -957,27 +1108,35 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
             try:
                 ids = newversion_inventory_recovery(prior, observed_rows, state, note, previous['record_id'])
             except Exception:
-                attention('read_error')
+                attention(**read_failure(None))
             for record_id in ids:
                 candidates['draft'][record_id] = next(row for row in observed_rows if str(row['id']) == record_id)
+                private['candidate_id'] = record_id
             counts['draft_candidates'] = len(candidates['draft'])
             if sum(len(matches) for matches in candidates.values()) > 1:
                 attention('ambiguous')
 
     reconcile_inventory_drafts()
 
+    def empty_decision():
+        try:
+            result = empty_creation_recovery(
+                entry, prior, counts, full, recovery_seconds, stamp, note['id'], unsubmitted_keywords)
+            remaining_time()
+            return result
+        except Exception:
+            attention(**read_failure(None))
+
     retry_decision = None
     stamp = now()
     if not any(candidates.values()):
-        retry_decision = empty_creation_recovery(
-            entry, prior, counts, full, recovery_seconds, stamp, note['id'], unsubmitted_keywords)
+        retry_decision = empty_decision()
         if retry_decision == 'full_inventory':
             # Draft indexing may differ from the published canary. A full
             # traversal can find inherited drafts and fences first creation.
             full_inventory()
             reconcile_inventory_drafts()
-            retry_decision = empty_creation_recovery(
-                entry, prior, counts, full, recovery_seconds, stamp, note['id'], unsubmitted_keywords)
+            retry_decision = empty_decision()
     if candidates['published']:
         candidate = next(iter(candidates['published'].values()))
         record = read_record(f"/deposit/depositions/{int(candidate['id'])}", candidate['id'], source='draft_get')
@@ -1010,33 +1169,43 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
     else:
         if retry_decision == 'empty':
             entry['discovery_empty_at'] = stamp
-            attention('newversion_no_draft' if prior else 'empty', keep_empty=True)
+            attention('newversion_no_draft' if prior else 'empty')
         # Enforce both clocks at the final creation decision, including
         # manual dispatch and retry_failed. Adoption above needs no delay.
         if retry_decision == 'too_young':
-            attention('too_young', keep_empty=True)
+            attention('too_young')
         if retry_decision != 'retry':
             attention(retry_decision)
-        entry.pop('discovery_pending', None)
-        entry.update(phase='creating', discovery={**counts, **private}, creation_retry_attempted_at=stamp,
-                     discovery_attempts=0)
+        remaining_time()
+        discovery_checkpoint('finish', entry, {**counts, **private})
+        entry.update(phase='creating', creation_retry_attempted_at=stamp, discovery_attempts=0)
         entry.pop('discovery_attempted_at', None)
         # This durable marker consumes the single retry BEFORE the POST.
         # A lost response/save can be discovered, but cannot cause a third POST.
         save(state)
         return None
-    entry.pop('discovery_pending', None)
+    remaining_time()
+    discovery_checkpoint('finish', entry, {**counts, **{key: value for key, value in private.items()
+                                                       if key == 'query_form_index'}})
     entry.pop('discovery_empty_at', None)
-    entry.update(record_id=record['id'], phase='uploading',
-                 discovery={**counts, **{key: value for key, value in private.items() if key == 'query_form_index'}})
+    entry.update(record_id=record['id'], phase='uploading')
     save(state)
     return record
 
 
+def publication_request(zenodo, *args):
+    """Tag only failures from the Zenodo transport, including injected ports."""
+    try:
+        return zenodo.request(*args)
+    except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+        error.zenodo_class = zenodo_class(error)
+        raise
+
+
 def create_deposition(metadata, state, entry, previous, save, zenodo, note):
     try:
-        response = (zenodo.request('POST', f"/deposit/depositions/{previous['record_id']}/actions/newversion")
-                    if previous else zenodo.request('POST', '/deposit/depositions', {'metadata': metadata}))
+        response = (publication_request(zenodo, 'POST', f"/deposit/depositions/{previous['record_id']}/actions/newversion")
+                    if previous else publication_request(zenodo, 'POST', '/deposit/depositions', {'metadata': metadata}))
     except ZenodoHTTPError as error:
         if error.code in (400, 401, 403, 404, 422):
             entry.update(phase='needs_attention' if entry.get('creation_retry_attempted_at') else 'creation_rejected',
@@ -1052,6 +1221,7 @@ def create_deposition(metadata, state, entry, previous, save, zenodo, note):
         observations = [('newversion_post', response)]
         record = prior = response
         reason = None
+        failure = {}
         try:
             decision = newversion_draft_recovery(prior, state, note, original_record_id=previous['record_id'])
             if decision['action'] == 'read_parent':
@@ -1076,19 +1246,24 @@ def create_deposition(metadata, state, entry, previous, save, zenodo, note):
                 reason = ('malformed' if decision['action'] in {'read', 'read_parent'} else decision['action'])
                 if reason == 'newversion_no_draft' and 'creation_retry_attempted_at' in entry:
                     reason = 'retry_consumed'
-        except Exception:
+        except Exception as error:
             reason = 'read_error'
+            failure['error_class'] = zenodo_class(error)
         if reason is not None:
             evidence = entry.get('discovery', {})
             for source, observed in observations:
                 evidence = {**evidence, **creation_diagnostics(evidence, source=source, response=observed)}
-            entry.update(phase='needs_attention', discovery={**evidence, 'reason': reason})
-            if reason in RETRYABLE_DISCOVERY_REASONS:
-                entry['discovery_pending'] = True
-            else:
-                entry.pop('discovery_pending', None)
+            try:
+                discovery_checkpoint('post', entry, {**evidence, 'reason': reason, **failure})
+            except (RuntimeError, ValueError):
+                # Preserve the pre-existing fail-closed receipt even when the
+                # native process itself was the failed read after a POST.
+                entry.update(phase='needs_attention', discovery_pending=True,
+                             discovery={**evidence, 'reason': 'read_error', 'error_class': 'reducer'})
             save(state)
-            raise RuntimeError('Zenodo new-version recovery needs_attention')
+            error = RuntimeError('Zenodo new-version recovery needs_attention')
+            error.zenodo_class = entry['discovery'].get('error_class')
+            raise error
     else:
         record = response
     entry.update(record_id=record['id'], phase='uploading')
@@ -1099,7 +1274,7 @@ def create_deposition(metadata, state, entry, previous, save, zenodo, note):
 
 def publish(package, directory, state, save, zenodo, recover_record=None, reuse_draft_from=None, reserve_only=False,
             *, discover=False, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, retained_states=None,
-            discovery_max_pages=None):
+            discovery_max_pages=None, drain_deadline=None):
     """Save remote identity before upload/publish; never blindly repeat creation."""
     validate_recovery_seconds(recovery_seconds)
     validate_discovery_max_pages(discovery_max_pages)
@@ -1169,7 +1344,8 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
     elif not entry.get('record_id'):
         if discover and recover_record is None and reuse_draft_from is None:
             record = discover_creation(note, package, directory, state, entry, previous, save, zenodo, recovery_seconds,
-                                       retained_states=retained_states, discovery_max_pages=discovery_max_pages)
+                                       retained_states=retained_states, discovery_max_pages=discovery_max_pages,
+                                       drain_deadline=drain_deadline)
             if record is None:
                 create_deposition(metadata, state, entry, previous, save, zenodo, note)
         elif recover_record is None:
@@ -1191,16 +1367,22 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
             entry['record_id'], entry['phase'] = record['id'], 'uploading'
             entry.pop('discovery', None)
             save(state)
-    record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
-    if not record.get('submitted'):
-        record = zenodo.request('PUT', f"/deposit/depositions/{entry['record_id']}", {'metadata': metadata})
+    path = f"/deposit/depositions/{entry['record_id']}"
+    record = publication_request(zenodo, 'GET', path)
+    observed = {key: record.get(key) for key in ('id', 'submitted')} if isinstance(record, dict) else {}
+    action = recovery_policy('outreach.zenodo-readback.v1', entry={'record_id': entry['record_id']},
+                             record=observed).get('action')
+    if action not in ('upload', 'verify'):
+        raise ValueError('Zenodo receipt identity or submission state differs')
+    if action == 'upload':
+        record = publication_request(zenodo, 'PUT', path, {'metadata': metadata})
         # A new Zenodo version inherits old files. Replace its draft file set only.
         for old in record.get('files', []):
-            zenodo.request('DELETE', f"/deposit/depositions/{entry['record_id']}/files/{quote(str(old['id']), safe='')}")
+            publication_request(zenodo, 'DELETE', f"{path}/files/{quote(str(old['id']), safe='')}")
         bucket = record['links']['bucket']
         for name in package['files']:
-            zenodo.request('PUT', bucket + '/' + quote(name), (Path(directory) / name).read_bytes())
-        record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
+            publication_request(zenodo, 'PUT', bucket + '/' + quote(name), (Path(directory) / name).read_bytes())
+        record = publication_request(zenodo, 'GET', path)
         check_remote_files(record, package, directory)
         check_remote_metadata(record, note)
         reserved = record.get('metadata', {}).get('prereserve_doi', {})
@@ -1212,8 +1394,8 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
             return state
         entry['phase'] = 'publishing'
         save(state)
-        zenodo.request('POST', f"/deposit/depositions/{entry['record_id']}/actions/publish")
-        record = zenodo.request('GET', f"/deposit/depositions/{entry['record_id']}")
+        publication_request(zenodo, 'POST', path + '/actions/publish')
+        record = publication_request(zenodo, 'GET', path)
     check_remote_files(record, package, directory)
     if not record.get('submitted') or not record.get('doi'):
         raise ValueError('Zenodo has not returned a published DOI')
@@ -1359,7 +1541,8 @@ def release_state(release, note_id):
 
 
 def operate(action, note_id, revision, gh, zenodo=None, paper=None, recover_record=None, pages=None, reuse_draft_from=None,
-            *, discover=False, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, discovery_max_pages=None):
+            *, discover=False, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS, discovery_max_pages=None,
+            drain_deadline=None):
     tag = tag_for(note_id)
     release = gh.release(tag)
     if release is None:
@@ -1392,7 +1575,8 @@ def operate(action, note_id, revision, gh, zenodo=None, paper=None, recover_reco
                 gh.download(tag, name, temp)
             state = publish(package, temp, state, save, zenodo, recover_record, reuse_draft_from,
                             reserve_only=action == 'reserve', discover=discover, recovery_seconds=recovery_seconds,
-                            retained_states=retained_states, discovery_max_pages=discovery_max_pages)
+                            retained_states=retained_states, discovery_max_pages=discovery_max_pages,
+                            drain_deadline=drain_deadline)
             if action == 'reserve':
                 return state
         elif action == 'promote':

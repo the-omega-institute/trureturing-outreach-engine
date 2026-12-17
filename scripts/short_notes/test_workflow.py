@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import unicodedata
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, unquote, parse_qs
 import zipfile
 
@@ -1200,13 +1200,89 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(entry['discovery']['reason'], failure)
                 self.assertEqual(entry['discovery']['pages'], 2)
                 self.assertEqual(entry['discovery']['draft_candidates'], 1)
-                self.assertEqual(entry['discovery_attempts'], 1)
+                self.assertEqual(entry['discovery_attempts'], 0 if failure == 'read_error' else 1)
+                self.assertEqual(entry.get('discovery_transient_failures', 0), int(failure == 'read_error'))
                 self.assertIn('discovery_attempted_at', entry)
                 self.assertNotIn('discovery_empty_at', entry)
                 self.assertNotIn('creation_retry_attempted_at', entry)
                 self.assertNotIn('reason', str(raised.exception))
                 self.assertNotIn('Synthetic private detail', str(raised.exception))
                 self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+
+    def test_deadline_preserves_candidate_and_requires_new_inventory_before_adoption(self):
+        package, folder = self.package()
+        for seconds, conflict in [(480, False), (5, True)]:
+            with self.subTest(seconds=seconds):
+                self.zenodo = FakeZenodo()
+                state = self.fence(package)
+                state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00Z'
+                row = self.zenodo.record(1, w.zenodo_metadata(package['metadata']))
+                original = self.zenodo.request
+                clock = [0]
+
+                def slow(method, path, data=None):
+                    result = original(method, path, data)
+                    if 'page=2' in path:
+                        clock[0] = seconds
+                    return result
+
+                self.zenodo.request = slow
+                with (patch.object(w, 'time', wraps=w.time) as time_port,
+                      self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
+                    time_port.monotonic.side_effect = lambda: clock[0]
+                    w.publish(package, folder, state, self.save, self.zenodo, discover=True,
+                              drain_deadline=5 if conflict else None)
+                self.assertEqual(raised.exception.zenodo_class, 'timeout')
+                entry = self.saved['versions']['1']
+                discovery = entry['discovery']
+                self.assertEqual((discovery['reason'], discovery['status'], discovery['page']),
+                                 ('deadline', 'draft', 2))
+                self.assertEqual((discovery['candidate_id'], discovery['draft_candidates']), ('1', 1))
+                self.assertEqual((entry['discovery_attempts'], entry['discovery_transient_failures']), (0, 1))
+                self.assertTrue(entry['discovery_pending'])
+                for key in ('record_id', 'creation_retry_attempted_at', 'discovery_empty_at'):
+                    self.assertNotIn(key, entry)
+                self.assertEqual(len(self.zenodo.calls), 2)
+                self.assertIsNone(w._discovery_deadline.get())
+
+                def changed_index(method, path, data=None):
+                    result = original(method, path, data)
+                    if '?' in path:
+                        return [{**row, 'id': 2}] if conflict and 'page=1' in path else []
+                    return result
+
+                self.zenodo.request = changed_index
+                self.zenodo.calls.clear()
+                if conflict:
+                    with self.assertRaisesRegex(RuntimeError, 'needs_attention'):
+                        w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
+                    self.assertEqual(self.saved['versions']['1']['discovery']['reason'], 'ambiguous')
+                    self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+                else:
+                    w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
+                    self.assertEqual(self.saved['versions']['1']['phase'], 'published')
+                    self.assertTrue(any('status=published' in path for _, path in self.zenodo.calls))
+                self.assertEqual(self.zenodo.calls[0], ('GET', '/deposit/depositions/1'))
+                self.assertIn('page=1', self.zenodo.calls[1][1])
+                self.assertNotIn(('POST', '/deposit/depositions'), self.zenodo.calls)
+
+    def test_retained_canary_lookup_shares_deadline_and_leaves_a_retryable_receipt(self):
+        package, folder = self.package()
+        gh = w.GitHub('synthetic')
+        state = self.fence(package)
+        with (patch.object(w.recording, 'run', side_effect=w.subprocess.TimeoutExpired('private', 2)) as run,
+              patch.object(w, 'time', wraps=w.time) as clock,
+              self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
+            clock.monotonic.return_value = 100
+            w.publish(package, folder, state, self.save, self.zenodo, discover=True,
+                      retained_states=gh.list_releases, drain_deadline=102)
+        self.assertEqual(run.call_args.kwargs['timeout'], 2)
+        self.assertEqual(raised.exception.zenodo_class, 'timeout')
+        self.assertNotIn('private', str(raised.exception))
+        entry = self.saved['versions']['1']
+        self.assertEqual(entry['discovery']['reason'], 'deadline')
+        self.assertEqual(entry['discovery_attempts'], 0)
+        self.assertEqual(self.zenodo.calls, [])
 
     def test_endlessly_repeated_skipped_rows_still_hit_the_page_cap(self):
         package, folder = self.package()
@@ -1248,9 +1324,11 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else RuntimeError):
                         w.publish(package, folder, state, self.save, self.zenodo, discover=True)
                 entry = self.saved['versions']['1']
-                self.assertEqual(entry['discovery_attempts'], 1)
+                self.assertEqual(entry['discovery_attempts'], 0)
                 if not isinstance(error, KeyboardInterrupt):
                     self.assertEqual(entry['discovery']['reason'], 'read_error')
+                    self.assertEqual(entry['discovery']['error_class'], 'reset')
+                    self.assertEqual(entry['discovery_transient_failures'], 1)
                     self.assertTrue(entry['discovery_pending'])
 
     def test_candidate_readback_disagreement_parks_without_writes(self):
@@ -2152,7 +2230,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_transient_zenodo_reads_retry_with_the_original_request(self):
         error=HTTPError('https://zenodo.org/api/deposit/depositions',502,'Bad Gateway',{},io.BytesIO())
-        with patch.object(w.recording,'open',side_effect=[error,io.BytesIO(b'[]')]) as opened, \
+        with patch.object(w, 'time', wraps=w.time), \
+                patch.object(w.recording,'open',side_effect=[error,io.BytesIO(b'[]')]) as opened, \
                 patch.object(w.time,'sleep') as pause:
             self.assertEqual(w.Zenodo('synthetic-secret').request('GET','/deposit/depositions'),[])
             self.assertEqual(opened.call_count,2)
@@ -2163,12 +2242,77 @@ class WorkflowTests(unittest.TestCase):
         for method,code in [('POST',502),('PUT',503),('DELETE',504),('GET',404)]:
             with self.subTest(method=method):
                 error=HTTPError('https://zenodo.org/api/deposit/depositions',code,'Refused',{},io.BytesIO())
-                with patch.object(w.recording,'open',side_effect=error) as opened,patch.object(w.time,'sleep') as pause:
+                with (patch.object(w, 'time', wraps=w.time),
+                      patch.object(w.recording,'open',side_effect=error) as opened,
+                      patch.object(w.time,'sleep') as pause):
                     with self.assertRaises(w.ZenodoHTTPError) as failure:
                         w.Zenodo('synthetic-secret').request(method,'/deposit/depositions')
                     self.assertEqual(failure.exception.code,code)
                     opened.assert_called_once()
                     pause.assert_not_called()
+
+    def test_zenodo_get_backoff_retry_after_and_wrapped_transport_errors(self):
+        def http(code, hint):
+            return HTTPError('https://example.invalid/private', code, 'private',
+                             {'Retry-After': hint}, io.BytesIO())
+        for first, second, pauses in [
+                (http(429, '7'), http(599, '999'), [7, 20]),
+                (http(501, '-4'), http(503, 'tomorrow'), [1, 2]),
+                (URLError(TimeoutError()), URLError(ConnectionResetError()), [1, 2]),
+                (TimeoutError(), ConnectionResetError(), [1, 2])]:
+            with (self.subTest(first=type(first).__name__),
+                  patch.object(w, 'time', wraps=w.time),
+                  patch.object(w.recording, 'open', side_effect=[first, second, io.BytesIO(b'[]')]) as opened,
+                  patch.object(w.time, 'sleep') as sleep):
+                self.assertEqual(w.Zenodo('synthetic').request('GET', '/deposit/depositions'), [])
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], pauses)
+                self.assertEqual(opened.call_count, 3)
+                self.assertTrue(all(call.kwargs['timeout'] <= 30 for call in opened.call_args_list))
+                self.assertTrue(all(call.args[2] is opened.call_args.args[2] for call in opened.call_args_list))
+
+    def test_zenodo_transient_writes_are_classified_without_replay(self):
+        for method in ('POST', 'PUT', 'DELETE'):
+            for failure, label in [
+                    (HTTPError('https://example.invalid/private', 429, 'private', {}, io.BytesIO()), 429),
+                    (HTTPError('https://example.invalid/private', 504, 'private', {}, io.BytesIO()), 504),
+                    (TimeoutError('private'), 'timeout'), (URLError(ConnectionResetError('private')), 'reset')]:
+                with (self.subTest(method=method, label=label),
+                      patch.object(w, 'time', wraps=w.time),
+                      patch.object(w.recording, 'open', side_effect=failure) as opened,
+                      patch.object(w.time, 'sleep') as sleep,
+                      self.assertRaises((w.ZenodoHTTPError, OSError)) as raised):
+                    w.Zenodo('synthetic').request(method, '/deposit/depositions')
+                opened.assert_called_once()
+                sleep.assert_not_called()
+                self.assertTrue(raised.exception.transient)
+                self.assertEqual(raised.exception.zenodo_class, label)
+                self.assertNotIn('private', str(raised.exception))
+
+    def test_zenodo_get_deadline_limits_attempts_sleep_and_socket_timeout(self):
+        clock = [0]
+
+        def slow(*args, timeout):
+            clock[0] += timeout
+            raise TimeoutError('private')
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        for deadline, timeouts, elapsed in [(None, [30, 30, 27], 90), (31, [30], 30), (5, [5], 5)]:
+            clock[0] = 0
+            token = w._discovery_deadline.set(deadline)
+            try:
+                with (self.subTest(deadline=deadline),
+                      patch.object(w, 'time', wraps=w.time),
+                      patch.object(w.recording, 'open', side_effect=slow) as opened,
+                      patch.object(w.time, 'monotonic', side_effect=lambda: clock[0]),
+                      patch.object(w.time, 'sleep', side_effect=advance),
+                      self.assertRaises(TimeoutError)):
+                    w.Zenodo('synthetic').request('GET', '/deposit/depositions')
+                self.assertEqual([call.kwargs['timeout'] for call in opened.call_args_list], timeouts)
+                self.assertEqual(clock[0], elapsed)
+            finally:
+                w._discovery_deadline.reset(token)
 
 if __name__ == '__main__':
     unittest.main()

@@ -372,17 +372,17 @@ def enqueue(catalog, request, gh):
     return {'id': note['id'], 'request': name, 'status': 'queued'}
 
 
-def stale_creation(entry, recovery_seconds):
-    request = {'schema': 'outreach.creation-recovery.v1', 'entry': entry,
-               'recovery_seconds': recovery_seconds,
-               'observed_at': datetime.now(timezone.utc).isoformat()}
-    result = subprocess.run([str(ROOT / 'rust/target/release/outreach-creation-recovery')],
-                            input=json.dumps(request), text=True, capture_output=True,
-                            timeout=30, check=True)
-    response = json.loads(result.stdout)
-    if response.get('schema') != request['schema'] or type(response.get('eligible')) is not bool:
+def scheduled_admission(entry, recovery_seconds, **selection):
+    response = w.recovery_policy('outreach.creation-recovery.v1', entry=entry, **selection,
+                                 recovery_seconds=recovery_seconds,
+                                 observed_at=datetime.now(timezone.utc).isoformat())
+    if 'admission' not in response or type(response['admission']) not in (bool, type(None)):
         raise ValueError('Native creation-recovery result invalid')
-    return response['eligible']
+    return response['admission']
+
+
+def stale_creation(entry, recovery_seconds):
+    return scheduled_admission(entry, recovery_seconds) is True
 
 
 def queue(catalog, gh, retry_failed=False, *, releases=None, recovery_seconds=None):
@@ -400,31 +400,39 @@ def queue(catalog, gh, retry_failed=False, *, releases=None, recovery_seconds=No
                 continue
             previous = state.get('deliveries', {}).get(name, {})
             status = previous.get('status', 'queued')
-            recovering = (previous.get('action') == 'publish'
-                          and stale_creation(state.get('versions', {}).get(str(previous.get('revision')), {}),
-                                             recovery_seconds))
             if note['paused']:
                 status = 'paused'
-            if status == 'dispatched' or status == 'paused' or (status == 'failed' and not retry_failed and not recovering):
-                eligible = False
-            else:
-                eligible = True
-            if not eligible and (previous.get('action') or note['paused']):
-                request = {'action': previous.get('action', 'paused')}
-                if 'revision' in previous:
-                    request['revision'] = previous['revision']
-            else:
+            scheduled = recovery_seconds is not None and not retry_failed and status not in ('paused', 'dispatched')
+            eligible = status not in ('paused', 'dispatched') and (retry_failed or status != 'failed')
+
+            def read_request():
                 with tempfile.TemporaryDirectory() as temp:
                     request = validate_request(w.read(gh.download(w.tag_for(note['id']), name, temp)))
                 if request_name(request) != name or request['id'] != note['id']:
                     raise ValueError('Request asset identity differs from its note')
-            if (recovery_seconds is not None and not retry_failed and status not in ('paused', 'dispatched')
-                    and request['action'] == 'publish'):
-                entry = state.get('versions', {}).get(str(request.get('revision')), {})
-                if (entry.get('phase') == 'creating' or entry.get('phase') == 'needs_attention') and not entry.get('record_id'):
-                    # Also respect the grace period after process death before
-                    # a failed delivery receipt could be written.
-                    eligible = stale_creation(entry, recovery_seconds)
+                return request
+
+            # Use the receipt for admission if available. A process may have
+            # stopped after saving the version but before writing a delivery.
+            known = bool(previous.get('action') or note['paused'])
+            if known:
+                request = {'action': previous.get('action', 'paused')}
+                if 'revision' in previous:
+                    request['revision'] = previous['revision']
+            else:
+                request = read_request()
+            if scheduled and request['action'] == 'publish':
+                revision = request['revision']
+                admission = scheduled_admission(state.get('versions', {}).get(str(revision), {}), recovery_seconds,
+                                                deliveries=state.get('deliveries', {}), revision=revision,
+                                                request_name=name)
+                if admission is not None:
+                    eligible = admission
+            if eligible and known:
+                selected = read_request()
+                if any(selected.get(key) != value for key, value in request.items()):
+                    raise ValueError('Request asset differs from its retained delivery')
+                request = selected
             note_rows.append({'id': note['id'], 'request': name, 'status': status,
                               'eligible': eligible, 'operation': request,
                               'order': (asset.get('created_at', ''), asset.get('id', ordinal))})
@@ -660,6 +668,11 @@ def mark_delivery(gh, row, status, error=None):
             value['revision'] = row['operation']['revision']
         if error:
             value['error'] = str(error)[:500]
+            if getattr(error, 'zenodo_class', None) is not None and value['action'] == 'publish':
+                entry = state.get('versions', {}).get(str(value['revision']), {})
+                policy = w.recovery_policy('outreach.creation-recovery.v1', entry=entry, delivery=previous,
+                                           failure=error.zenodo_class)
+                value.update(policy['failure_fields'])
         state['deliveries'][row['request']] = value
     return update_receipt(gh, row['id'], update)
 
@@ -719,6 +732,7 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
         raise ValueError('Select a batch limit of 1..100 and a positive time budget')
     w.validate_recovery_seconds(recovery_seconds)
     discovery_max_pages = w.validate_discovery_max_pages(discovery_max_pages)
+    deadline = time.monotonic() + budget_seconds
     releases = note_releases(catalog, gh)
     planned = [row for row in queue(catalog, gh, retry_failed, releases=releases,
                                    recovery_seconds=recovery_seconds) if row['eligible']]
@@ -730,9 +744,8 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
         raise ValueError('PAGES_TOKEN is required before processing delivery requests')
     accepted, failed = [], []
     attempted = 0
-    started = time.monotonic()
     for row in planned[:limit]:
-        if time.monotonic() - started >= budget_seconds:
+        if time.monotonic() >= deadline:
             break
         request = row['operation']
         attempted += 1
@@ -750,12 +763,16 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
                 w.operate(request['action'], row['id'], request.get('revision'), gh, zenodo,
                           request.get('publication'), request.get('recover_record'),
                           reuse_draft_from=request.get('reuse_draft_from'), discover=True,
-                          recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages)
+                          recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages,
+                          drain_deadline=deadline)
             mark_delivery(gh, row, 'archived')
             accepted.append(row)
         except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
-            mark_delivery(gh, row, 'failed', error)
-            failed.append({'id': row['id'], 'request': row['request'], 'error': str(error)[:500]})
+            receipt = mark_delivery(gh, row, 'failed', error)['deliveries'][row['request']]
+            failure = {'id': row['id'], 'request': row['request'], 'error': str(error)[:500]}
+            if 'zenodo_class' in receipt:
+                failure['zenodo_class'] = receipt['zenodo_class']
+            failed.append(failure)
     projection_changed = False
     if accepted:
         try:
@@ -1265,13 +1282,16 @@ def main(argv=None):
         Path(args.output).write_bytes(raw)
     print(raw.decode(), end='')
     if isinstance(result, dict) and 'needs_attention' in result:
-        # Hosted stdout is private. Emit counts through its public boundary,
-        # without note IDs, request handles, metadata or exception text.
+        # Hosted stdout is private. Public output never copies exception text.
         from managed.run_log import OUTPUT
         emit = OUTPUT.get()
         if emit is not None:
             emit(f"notes processed={result['processed']} failed={len(result['failed'])} "
                  f"remaining={result['remaining']} needs_attention={len(result['needs_attention'])}")
+            for failure in result['failed']:
+                label = failure.get('zenodo_class')
+                if (type(label) is int and 100 <= label <= 599) or label in ('timeout', 'reset', 'reducer'):
+                    emit(f'notes zenodo_class={label}')
             if result['needs_attention']:
                 emit(f"::warning::notes needs_attention={len(result['needs_attention'])}")
     if isinstance(result, dict) and (result.get('failed') or result.get('ready') is False

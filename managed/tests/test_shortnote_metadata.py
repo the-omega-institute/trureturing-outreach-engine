@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from managed import control, publication
+from managed import automation, control, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
@@ -29,10 +29,10 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.raw = {}
         self.cfg = {'paused': False, 'kinds': {'shortnote': True}, 'max_active': 1, 'agent_template': {}}
 
-    def result(self, metadata):
+    def result(self, metadata, tex=b'Synthetic source'):
         artifacts = []
         files = [('metadata.json', metadata if isinstance(metadata, bytes) else publication.notes.w.encode(metadata), 'evidence'),
-                 ('note.tex', b'Synthetic source', 'note-tex'), ('note.pdf', b'%PDF-Synthetic', 'note-pdf')]
+                 ('note.tex', tex, 'note-tex'), ('note.pdf', b'%PDF-Synthetic', 'note-pdf')]
         for name, raw, role in files:
             sha = hashlib.sha256(raw).hexdigest()
             self.raw[sha] = raw
@@ -61,6 +61,59 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertEqual(row['state'], 'awaiting-review')
         self.assertEqual(json.loads(self.remote.files['outreach-task-note-1', 'metadata.json']), metadata)
         self.assertNotIn('repair_error', row['data'])
+
+    def test_blockers_go_directly_to_one_bound_revision(self):
+        tex = b'Title\n% Give checked bibliographic details\nEXAMPLE_ROW & ??\n'
+        cma = RepairCMA(self.result({**self.metadata, 'abstract': 'By codex-fixture'}, tex))
+        cma.artifact = lambda agent, name, size, sha: self.raw[sha]
+        row = self.tick(cma)
+        self.assertEqual(row['state'], 'bounced')
+        self.assertFalse(self.ledger.tasks.reviews())
+        self.assertNotIn('repair_error', row['data'])
+        self.assertNotIn('review_history', row['data'])
+        review = row['data']['review']
+        self.assertEqual(review['reviewer'], 'shortnote-presentation-lint')
+        self.assertEqual(review['verdict'], 'BOUNCE')
+        for finding in ('metadata.json:', 'codex-fixture', 'note.tex:2: template instruction % Give',
+                        'note.tex:3: code identifier EXAMPLE_ROW', 'note.tex:3: unresolved reference'):
+            self.assertIn(finding, review['reason'])
+        self.assertEqual(self.remote.files['outreach-task-note-1', 'note.tex'], tex)
+        self.cfg['automation'] = {'enabled': True}
+        for _ in range(2):
+            automation.reconcile(self.ledger, self.cfg, self.root, 'a' * 40)
+        parent = self.ledger.tasks.get(row['id'])
+        self.assertEqual(parent['state'], 'revising')
+        self.assertEqual(len(self.ledger.tasks.all()), 2)
+        child = self.ledger.tasks.get(parent['data']['continuation_id'])
+        automation.parent_gate(child['request'], self.ledger.tasks)
+        inputs = child['request']['inputs']
+        self.assertEqual(inputs['review_feedback'], review)
+        self.assertEqual(inputs['previous_result'], row['data']['result'])
+        self.assertEqual(inputs['review_revisions'], 1)
+
+    def test_citation_style_is_in_the_reviewed_report_only(self):
+        tex = b'See the proof.\n\\cite{demo}\n'
+        cma = RepairCMA(self.result(self.metadata, tex))
+        cma.artifact = lambda agent, name, size, sha: self.raw[sha]
+        row = self.tick(cma)
+        self.assertEqual(row['state'], 'awaiting-review')
+        self.assertNotIn('review', row['data'])
+        result = row['data']['result']
+        self.assertIn('note.tex:2: move citation before the period: \\cite{demo}', result['report'])
+        self.assertEqual(len(self.ledger.tasks.reviews()), 1)
+        control.validate_result(result, row)
+
+    def test_verified_progress_does_not_skip_presentation(self):
+        result = self.result(self.metadata, b'Synthetic\nSAMPLE_TOKEN')
+        for a in result['artifacts']:
+            self.remote.files[a['release_tag'], a['name']] = self.raw[a['sha256']]
+        progress = {control.artifact_key(self.remote, a): 'verified' for a in result['artifacts']}
+        presentation = {}
+        self.assertTrue(control.verify_artifacts(result, self.remote, self.root, progress=progress,
+                                                 shortnote=True, presentation=presentation))
+        data = {'result': result}
+        self.assertEqual(control.collected_state(data, presentation), 'bounced')
+        self.assertIn('note.tex:2: code identifier SAMPLE_TOKEN', data['review']['reason'])
 
     def check_repair(self, metadata, reason):
         cma = self.agent(metadata, self.metadata)

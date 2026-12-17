@@ -2072,8 +2072,30 @@ def artifact_key(releases,a):
     return digest([getattr(releases,'repo',None),a['release_tag'],a['name'],a['bytes'],a['sha256']])
 
 
+def presentation_native(result, **args):
+    from .note_chain import call_native
+    return call_native({'schema': 'outreach.shortnote-presentation.v1',
+                        'result': {k: result[k] for k in ('outcome', 'report', 'artifacts')}, **args},
+                       program='outreach-creation-recovery', label='Short-note presentation',
+                       input_bound=224 * 1024 * 1024)
+
+
+def collected_state(data, presentation):
+    result = data['result']
+    if not presentation:
+        return 'held' if result['outcome'] == 'hold' else 'awaiting-review'
+    decision = presentation_native(result, files=presentation)
+    require(decision['state'] in {'awaiting-review', 'bounced'} and isinstance(decision['report'], str)
+            and (decision['review'] is None if decision['state'] == 'awaiting-review' else
+                 decision['review']['verdict'] == 'BOUNCE'), 'Invalid presentation decision')
+    result['report'] = decision['report']
+    if decision['review'] is not None:
+        data['review'] = decision['review']
+    return decision['state']
+
+
 def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=None,checkpoint=None,
-                     tick=None,unit_deadline=None,shortnote=False):
+                     tick=None,unit_deadline=None,shortnote=False,presentation=None):
     from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
     reference=packet_artifact(result)
     import threading
@@ -2092,6 +2114,8 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
 
     from .publication import uses_legacy_metadata, reviewed_json, reviewed_metadata
     check_metadata=shortnote and result['outcome']=='completed' and uses_legacy_metadata(result)
+    selected = (presentation_native(result) if presentation is not None and shortnote
+                and result['outcome']=='completed' else {})
     def validate_metadata(a,raw):
         if check_metadata and a['name']=='metadata.json':
             reviewed_metadata(reviewed_json(raw))
@@ -2131,15 +2155,18 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
                 path.unlink()
             if not within_unit():return deferred
             releases.run('release','download',a['release_tag'],'--repo',releases.repo,'--pattern',a['name'],'--dir',str(dest))
-            require(path.stat().st_size==a['bytes'] and hashlib.sha256(path.read_bytes()).hexdigest()==a['sha256'],'Artifact readback failed')
+            raw=path.read_bytes()
+            require(len(raw)==a['bytes'] and hashlib.sha256(raw).hexdigest()==a['sha256'],'Artifact readback failed')
             observations.put((key,'verified'))
-            validate_metadata(a,path.read_bytes())
+            validate_metadata(a,raw)
+            if a['name'] in selected:
+                return raw.decode('utf-8', errors='replace')
             if a is reference:
                 # Parse only the preserved, checksum-verified Release readback.
                 return json.loads(path.read_text(encoding='utf-8'))
         return None
     artifacts=result['artifacts']
-    remaining=[a for a in artifacts if a is reference or
+    remaining=[a for a in artifacts if a is reference or a['name'] in selected or
                (check_metadata and a['name']=='metadata.json') or
                progress.get(artifact_key(releases,a))!='verified']
     if tick and reference is not None:
@@ -2166,6 +2193,7 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
             for a,future in zip(batch,futures):
                 value=future.result()
                 deferred_batch |= value is deferred
+                if a['name'] in selected:selected[a['name']]=value
                 if a is reference:packet=value
             if deferred_batch:return False
             offset+=len(batch)
@@ -2173,6 +2201,8 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
     for a in artifacts:a.pop('agent_path',None)
     if reference is not None:
         result['packet']=packet
+    if presentation is not None:
+        presentation.update(selected)
     return True
 
 
@@ -4281,10 +4311,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                     ledger.save()
 
                             preserving_hold_artifacts=result['outcome']=='hold' and bool(result['artifacts'])
+                            presentation={}
                             complete=verify_artifacts(result,ledger.releases,folder,cma,data['agent_id'],
                                 progress=progress,checkpoint=checkpoint_artifacts,tick=tick,
                                 unit_deadline=result_started+unit_seconds if tick else None,
-                                shortnote=row['kind']=='shortnote')
+                                shortnote=row['kind']=='shortnote',presentation=presentation)
                             if not complete:
                                 if tick.clock()>=tick.limit():
                                     tick.allow('advance',row['id'])
@@ -4314,7 +4345,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             data['result']=result
                             if source_staging_hold({**row,'state':'held','data':data}):
                                 data['source_staging_held_at']=tasks.clock()
-                            row=tasks.update(row['id'],row['revision'],'held' if result['outcome']=='hold' else 'awaiting-review',data);ledger.save()
+                            state=collected_state(data,presentation)
+                            row=tasks.update(row['id'],row['revision'],state,data);ledger.save()
             cleanup=data.get('cleanup',{})
             # Retain malformed deliveries through two correction turns, then
             # free their Agent/Sandbox while keeping the final response visible.

@@ -362,15 +362,13 @@ fn verify(
     row: &mut Value,
     data: &mut Value,
     result: &mut Value,
+    presentation: &mut Value,
     clock: &mut CollectionClock,
     unit: f64,
     workers: usize,
 ) -> StageResult<bool> {
     let reference = result["packet"]["artifact"].as_str().map(str::to_owned);
     let shortnote = row["kind"] == "shortnote";
-    let check_metadata = shortnote
-        && result["outcome"] == "completed"
-        && crate::shortnote_package::uses_legacy_metadata(result)?;
     let mut remaining = vec![];
     let mut progress = object([]);
     for a in array(&result["artifacts"]) {
@@ -379,7 +377,7 @@ fn verify(
             progress[&key] = value.clone();
         }
         if reference.as_deref() == a["name"].as_str()
-            || (check_metadata && a["name"] == "metadata.json")
+            || presentation.get(s(&a["name"])).is_some()
             || progress[&key] != "verified"
         {
             remaining.push(a.clone());
@@ -466,6 +464,9 @@ fn verify(
                 data["artifact_progress"][&key] = string("verified");
                 observed = true;
                 metadata(result, shortnote, a, &raw)?;
+                if let Some(slot) = presentation.get_mut(s(&a["name"])) {
+                    *slot = string(String::from_utf8_lossy(&raw));
+                }
                 if reference.as_deref() == a["name"].as_str() {
                     result["packet"] = json(outreach_canon::decode_utf8(&raw)?)?;
                 }
@@ -618,9 +619,11 @@ fn collect(
         dirty: false,
     };
     let mut hold = false;
+    let mut presentation = Value::Null;
     let outcome = (|| -> StageResult<Option<Value>> {
         let mut result = json(&text)?;
         collection_gates(r, &row, &result)?;
+        presentation = crate::shortnote_package::presentation::inputs(s(&row["kind"]), &result)?;
         hold = result["outcome"] == "hold" && truth(&result["artifacts"]);
         let verified = verify(
             r,
@@ -631,6 +634,7 @@ fn collect(
             &mut row,
             &mut d,
             &mut result,
+            &mut presentation,
             &mut clock,
             started + options.unit_seconds,
             options.artifact_workers,
@@ -666,12 +670,8 @@ fn collect(
                     "completed_response",
                 ],
             );
-            let state = if result["outcome"] == "hold" {
-                "held"
-            } else {
-                "awaiting-review"
-            };
             d["result"] = result;
+            let state = crate::shortnote_package::presentation::admit(&mut d, &presentation)?;
             if state == "held"
                 && s(&d["result"]["report"])
                     .starts_with(crate::task_writes::SOURCE_STAGING_UNAVAILABLE)

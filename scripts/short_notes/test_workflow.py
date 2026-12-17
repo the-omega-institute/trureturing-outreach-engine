@@ -1209,9 +1209,59 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn('Synthetic private detail', str(raised.exception))
                 self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
 
+    def test_insufficient_discovery_time_leaves_the_receipt_untouched(self):
+        package, folder = self.package()
+        state = self.fence(package)
+        before = copy.deepcopy(state)
+        for remaining in (0, 59.999):
+            with (self.subTest(remaining=remaining), patch.object(w, 'time', wraps=w.time) as clock,
+                  patch.object(self, 'save') as save,
+                  self.assertRaises(w.DeliveryBudgetExhausted) as raised):
+                clock.monotonic.return_value = 100
+                w.publish(package, folder, state, save, self.zenodo, discover=True,
+                          drain_deadline=100 + remaining)
+            self.assertFalse(hasattr(raised.exception, 'zenodo_class'))
+            self.assertEqual(state, before)
+            save.assert_not_called()
+            self.assertEqual(self.zenodo.calls, [])
+
+    def test_second_empty_inventory_preserves_the_retry_when_a_post_cannot_fit(self):
+        package, folder = self.package()
+        state = self.fence(package)
+        state['versions']['1']['discovery_empty_at'] = '2026-01-01T01:00:00Z'
+        with (patch.object(w, 'time', wraps=w.time) as clock,
+              self.assertRaises(w.DeliveryBudgetExhausted)):
+            clock.monotonic.return_value = 0
+            w.publish(package, folder, state, self.save, self.zenodo, discover=True, drain_deadline=89)
+        entry = self.saved['versions']['1']
+        self.assertEqual(entry['discovery']['reason'], 'empty')
+        self.assertNotIn('creation_retry_attempted_at', entry)
+        self.assertNotIn('discovery_transient_failures', entry)
+        self.assertTrue(all(method == 'GET' for method, _ in self.zenodo.calls))
+        result = w.publish(package, folder, self.saved, self.save, self.zenodo, discover=True)
+        self.assertEqual(result['versions']['1']['phase'], 'published')
+        self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
+
+    def test_publish_and_newversion_need_time_for_their_verification_reads(self):
+        package, folder = self.package()
+        with patch.object(w, 'time', wraps=w.time) as clock:
+            clock.monotonic.return_value = 0
+            with self.assertRaises(w.DeliveryBudgetExhausted):
+                w.publish(package, folder, None, self.save, self.zenodo, drain_deadline=179)
+            self.assertEqual(self.saved['versions']['1']['phase'], 'uploading')
+            self.assertNotIn(('POST', '/deposit/depositions/1/actions/publish'), self.zenodo.calls)
+            w.publish(package, folder, self.saved, self.save, self.zenodo, drain_deadline=180)
+            self.assertEqual(self.saved['versions']['1']['phase'], 'published')
+            second, directory = self.package(2)
+            self.zenodo.calls.clear()
+            with self.assertRaises(w.DeliveryBudgetExhausted):
+                w.publish(second, directory, self.saved, self.save, self.zenodo, drain_deadline=359)
+            self.assertNotIn('2', self.saved['versions'])
+            self.assertEqual(self.zenodo.calls, [])
+
     def test_deadline_preserves_candidate_and_requires_new_inventory_before_adoption(self):
         package, folder = self.package()
-        for seconds, conflict in [(480, False), (5, True)]:
+        for seconds, conflict in [(480, False), (60, True)]:
             with self.subTest(seconds=seconds):
                 self.zenodo = FakeZenodo()
                 state = self.fence(package)
@@ -1231,7 +1281,7 @@ class WorkflowTests(unittest.TestCase):
                       self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
                     time_port.monotonic.side_effect = lambda: clock[0]
                     w.publish(package, folder, state, self.save, self.zenodo, discover=True,
-                              drain_deadline=5 if conflict else None)
+                              drain_deadline=seconds if conflict else None)
                 self.assertEqual(raised.exception.zenodo_class, 'timeout')
                 entry = self.saved['versions']['1']
                 discovery = entry['discovery']
@@ -1270,13 +1320,13 @@ class WorkflowTests(unittest.TestCase):
         package, folder = self.package()
         gh = w.GitHub('synthetic')
         state = self.fence(package)
-        with (patch.object(w.recording, 'run', side_effect=w.subprocess.TimeoutExpired('private', 2)) as run,
+        with (patch.object(w.recording, 'run', side_effect=w.subprocess.TimeoutExpired('private', 60)) as run,
               patch.object(w, 'time', wraps=w.time) as clock,
               self.assertRaisesRegex(RuntimeError, 'needs_attention') as raised):
             clock.monotonic.return_value = 100
             w.publish(package, folder, state, self.save, self.zenodo, discover=True,
-                      retained_states=gh.list_releases, drain_deadline=102)
-        self.assertEqual(run.call_args.kwargs['timeout'], 2)
+                      retained_states=gh.list_releases, drain_deadline=160)
+        self.assertEqual(run.call_args.kwargs['timeout'], 60)
         self.assertEqual(raised.exception.zenodo_class, 'timeout')
         self.assertNotIn('private', str(raised.exception))
         entry = self.saved['versions']['1']
@@ -2287,6 +2337,32 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(raised.exception.transient)
                 self.assertEqual(raised.exception.zenodo_class, label)
                 self.assertNotIn('private', str(raised.exception))
+
+    def test_completed_zenodo_writes_disarm_before_close_and_keep_the_response_at_deadline(self):
+        for method in ('POST', 'PUT', 'DELETE', 'GET'):
+            with (self.subTest(method=method), patch.object(w, 'time', wraps=w.time) as clock,
+                  patch.object(w.signal, 'getitimer', return_value=(0, 0)),
+                  patch.object(w.signal, 'setitimer') as timer):
+                clock.monotonic.return_value = 0
+
+                class Response(io.BytesIO):
+                    def read(response):
+                        clock.monotonic.return_value = 90
+                        return super().read()
+
+                    def __exit__(response, *args):
+                        if method != 'GET':
+                            self.assertEqual(timer.call_args.args, (w.signal.ITIMER_REAL, 0))
+                        super().__exit__(*args)
+
+                with patch.object(w.recording, 'open', return_value=Response(b'{"id":77}')) as opened:
+                    client = w.Zenodo('synthetic')
+                    if method == 'GET':
+                        with self.assertRaises(TimeoutError):
+                            client.request(method, '/deposit/depositions')
+                    else:
+                        self.assertEqual(client.request(method, '/deposit/depositions'), {'id': 77})
+                    opened.assert_called_once()
 
     def test_zenodo_get_deadline_limits_attempts_sleep_and_socket_timeout(self):
         clock = [0]

@@ -747,8 +747,12 @@ receipts before retiring an execution path.
 policy and `creation_recovery` receipt transitions. Python supplies transport
 observations, monotonic time and private Release persistence. The GET plan
 limits three attempts and their backoff to 90 seconds, caps numeric
-`Retry-After` at 20 seconds and never replays a write. The discovery
-checkpoint limits a run to eight minutes or the remaining drain time.
+`Retry-After` at 20 seconds and never replays a write. The publication
+windows reserve time for each request and the reads after a POST.
+Discovery requires at least one minute of the job budget and runs for at
+most eight minutes, shortened to the remaining time since job start.
+Scheduling and the next checkpoint count an unfinished read as one timeout.
+Six consecutive interruptions cost one ordinary attempt.
 Timeouts, connection failures, HTTP 429, 5xx and deadline expiry use a
 separate exponential backoff capped at one day. They leave the six ordinary
 discovery attempts intact. A partial inventory supplies no empty observation.

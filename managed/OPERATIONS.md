@@ -827,6 +827,13 @@ still apply. For older failed uploads, only the exact Zenodo client HTTP
 error format with status 429 or 5xx qualifies. Permanent refusals, invalid
 metadata, missing handles and failures in other phases require inspection.
 
+**Deploying this change.** Older entries that spent all six discovery attempts
+on transient `read_error` failures lack an error class. Dispatch one manual
+`action=notes`, `note_action=publish` for each affected note and revision,
+leaving `recover_record` empty. The scheduled drain automatically re-admits
+eligible `uploading` failures whose saved message matches the original
+Zenodo HTTP 429 or 5xx format after the grace period.
+
 Zenodo GETs have a 90-second total budget, including at most three attempts
 of up to 30 seconds each. HTTP 429, all 5xx responses, timeouts and connection
 failures qualify for retry. Delays start at one second and double. A numeric
@@ -894,9 +901,18 @@ coverage of both states and permits omitting the published listing. Otherwise
 the published listing keeps its own budget. An empty unvalidated query never
 supplies an empty observation; only the complete fallback can do so.
 
-Rust sets an eight-minute wall-clock limit per discovery, shortened to the
-remaining drain budget (15 minutes by default) within the 18-minute delivery
-job. Canary reads, probes, both inventories, retries and direct verification
+The 15-minute delivery budget starts at the first step of the 18-minute job.
+Checkout, data preparation and the native build count against it. The worker
+checks for 90 seconds before each Zenodo request outside discovery, including
+each file deletion and upload. Before publishing it reserves two request
+windows for the POST and verification. Before creating a new version it
+reserves four for the POST and up to three parent and draft reads. A deferral
+keeps the existing request and any saved deposition ID for the next drain.
+
+Rust limits discovery to eight minutes or the remaining delivery time,
+whichever is shorter. With less than one minute left the worker skips discovery
+without writing a checkpoint or reporting a Zenodo failure.
+Canary reads, probes, both inventories, retries and direct verification
 share this limit. Expiry saves `discovery.reason=deadline` with partial counts
 and the interrupted listing status and page when known. A retained
 `discovery.candidate_id` is a read handle only. Recovery reads it again and
@@ -990,6 +1006,12 @@ The private receipt keeps the chosen `discovery.query_form_index` (zero based)
 when narrowing is validated, and `discovery.reason` (`running` with `previous_reason`
 while an attempt is in progress). Discovery charges `discovery_attempts` on
 completion. A legacy `running` receipt has its prepaid attempt discounted once.
+An unfinished `running` receipt with `count_on_finish=true` counts as a
+timeout for scheduling from its start. The next start records that timeout
+and preserves `previous_reason`. Consecutive interruptions wait 1, 2, 4, 8,
+16 and then 24 hours at the default threshold. Every six consecutive
+interruptions cost one ordinary attempt. A completed read resets the
+interruption count.
 Deadlines, HTTP 429 and 5xx, timeouts and resets increment the separate
 `discovery_transient_failures` streak and do not spend the six attempts per
 creation intent. The first failure waits one recovery threshold from the end

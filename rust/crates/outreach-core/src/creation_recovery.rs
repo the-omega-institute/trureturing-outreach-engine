@@ -550,10 +550,7 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
     if (entry["phase"] != "creating" && !pending) || !entry["record_id"].is_null() {
         return false;
     }
-    let Some(attempts) = discovery::attempts(entry) else {
-        return false;
-    };
-    let Some(transients) = discovery::counter(entry, "discovery_transient_failures") else {
+    let Some(counts) = discovery::resume(entry) else {
         return false;
     };
     let Some(mut requested) = instant_micros(&entry["requested_at"]) else {
@@ -588,33 +585,34 @@ pub fn due(entry: &Value, recovery_seconds: Option<u64>, observed_at: &Value) ->
         reason,
         Some("duplicate" | "duplicate_conflict" | "prior_lookup")
     ) && extra_read;
-    let transient = transients > 0
-        && matches!(
-            reason,
-            Some("read_error" | "deadline" | "newversion_waiting_inventory")
-        )
-        && Failure::parse(&discovery["error_class"]).is_some_and(Failure::transient);
-    if attempts >= MAX_DISCOVERY_ATTEMPTS
+    let transient = counts.interruptions > 0
+        || counts.transients > 0
+            && matches!(
+                reason,
+                Some("read_error" | "deadline" | "newversion_waiting_inventory")
+            )
+            && Failure::parse(&discovery["error_class"]).is_some_and(Failure::transient);
+    if counts.attempts >= MAX_DISCOVERY_ATTEMPTS
         && !extra_read
         && !((transient || discovery["reason"] == "running")
             && discovery["resume_after_cap"] == true)
     {
         return false;
     }
-    if transient || discovery["reason"] == "running" || attempts > 0 {
+    if transient || discovery["reason"] == "running" || counts.attempts > 0 {
         let Some(last) = instant_micros(&entry["discovery_attempted_at"]) else {
             return false;
         };
         if last > now {
             return false;
         }
-        if !waiting_on_clock {
+        if transient || !waiting_on_clock {
             let wait = if transient {
-                backoff(delay, transients)
+                backoff(delay, counts.transients)
             } else if legacy {
                 delay
             } else {
-                backoff(delay, attempts)
+                backoff(delay, counts.attempts)
             };
             if !elapsed(now, last, wait) {
                 return false;

@@ -670,9 +670,16 @@ def mark_delivery(gh, row, status, error=None):
             value['error'] = str(error)[:500]
             if getattr(error, 'zenodo_class', None) is not None and value['action'] == 'publish':
                 entry = state.get('versions', {}).get(str(value['revision']), {})
-                policy = w.recovery_policy('outreach.creation-recovery.v1', entry=entry, delivery=previous,
-                                           failure=error.zenodo_class)
-                value.update(policy['failure_fields'])
+                try:
+                    policy = w.recovery_policy('outreach.creation-recovery.v1', entry=entry, delivery=previous,
+                                               failure=error.zenodo_class)
+                    fields = policy['failure_fields']
+                    if not isinstance(fields, dict) or 'zenodo_class' not in fields:
+                        raise ValueError('Missing native failure classification')
+                    value.update(fields)
+                except (RuntimeError, ValueError, OSError, KeyError, TypeError):
+                    # An unclassified HTTP error must not match the legacy upload retry format.
+                    value['error'] = f'Unclassified delivery failure ({error})'[:500]
         state['deliveries'][row['request']] = value
     return update_receipt(gh, row['id'], update)
 
@@ -725,6 +732,17 @@ def synchronize_if_changed(catalog, gh, pages, submissions=None, *, cache, relea
     return receipt
 
 
+def delivery_deadline(budget_seconds=900):
+    # Convert the first workflow step's Unix timestamp to the local monotonic clock once.
+    deadline = time.monotonic() + budget_seconds
+    start = os.environ.get('SHORT_NOTE_JOB_STARTED_AT')
+    if start is not None:
+        if not re.fullmatch(r'[0-9]{1,12}', start):
+            raise ValueError('Invalid delivery job start time')
+        deadline -= max(0, time.time() - int(start))
+    return deadline
+
+
 def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_seconds=900, submissions=None,
           *, cache=None, fetch=None, only_request=None, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS,
           discovery_max_pages=None):
@@ -732,7 +750,7 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
         raise ValueError('Select a batch limit of 1..100 and a positive time budget')
     w.validate_recovery_seconds(recovery_seconds)
     discovery_max_pages = w.validate_discovery_max_pages(discovery_max_pages)
-    deadline = time.monotonic() + budget_seconds
+    deadline = delivery_deadline(budget_seconds)
     releases = note_releases(catalog, gh)
     planned = [row for row in queue(catalog, gh, retry_failed, releases=releases,
                                    recovery_seconds=recovery_seconds) if row['eligible']]
@@ -767,6 +785,12 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
                           drain_deadline=deadline)
             mark_delivery(gh, row, 'archived')
             accepted.append(row)
+        except w.DeliveryBudgetExhausted as deferred:
+            # The old failed creation no longer describes this request once it
+            # has acquired a verified handle. Resume it as an ordinary upload.
+            if deferred.acquired_draft and row['status'] == 'failed':
+                mark_delivery(gh, row, 'queued')
+            break
         except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
             receipt = mark_delivery(gh, row, 'failed', error)['deliveries'][row['request']]
             failure = {'id': row['id'], 'request': row['request'], 'error': str(error)[:500]}
@@ -1216,7 +1240,8 @@ def execute(args):
             package = w.read(gh.download(w.tag_for(args.id), f'note-v{args.revision}.json', temp))
         check_links(note, package['metadata'])
         state = w.operate('reserve', args.id, args.revision, gh, zenodo,
-                          recover_record=args.recover_record, reuse_draft_from=args.reuse_draft_from)
+                          recover_record=args.recover_record, reuse_draft_from=args.reuse_draft_from,
+                          drain_deadline=delivery_deadline())
         entry = state['versions'][str(args.revision)]
         result = {'id': args.id, 'revision': args.revision, 'phase': entry['phase'],
                   'reserved_doi': entry.get('reserved_doi'), 'published_doi': entry.get('doi'),

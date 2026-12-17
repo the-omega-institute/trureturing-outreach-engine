@@ -4,9 +4,10 @@ use crate::{Error, Result, Value, gates::instant_micros, object, zenodo::Failure
 
 pub const SCHEMA: &str = "outreach.discovery.v1";
 pub const CANDIDATE_SCHEMA: &str = "outreach.discovery-candidate.v1";
-// Half the hosted delivery job, less one minute to checkpoint the receipt.
-const DELIVERY_JOB_MINUTES: u64 = 18;
-const DISCOVERY_MS: u64 = (DELIVERY_JOB_MINUTES / 2 - 1) * 60 * 1000;
+// Per-inventory ceiling. The host also supplies the time left since job start.
+const DISCOVERY_MS: u64 = 8 * 60 * 1000;
+const MIN_DISCOVERY_MS: u64 = 60_000;
+const INTERRUPTIONS_PER_ATTEMPT: u64 = 6;
 
 pub(super) fn terminal(reason: &Value) -> bool {
     matches!(
@@ -46,11 +47,11 @@ pub fn candidate(input: &Value) -> &'static str {
     }
 }
 
-pub(super) fn counter(entry: &Value, key: &str) -> Option<u64> {
+fn counter(entry: &Value, key: &str) -> Option<u64> {
     entry.get(key).map_or(Some(0), Value::as_u64)
 }
 
-pub(super) fn attempts(entry: &Value) -> Option<u64> {
+fn attempts(entry: &Value) -> Option<u64> {
     let attempts = counter(entry, "discovery_attempts")?;
     let discovery = &entry["discovery"];
     // Legacy workers charged at the start, including a job cancellation.
@@ -58,12 +59,40 @@ pub(super) fn attempts(entry: &Value) -> Option<u64> {
     Some(attempts.saturating_sub(u64::from(prepaid)))
 }
 
+pub(super) struct Resume {
+    pub attempts: u64,
+    pub transients: u64,
+    pub interruptions: u64,
+}
+
+// Scheduling observes the missing finish before the next begin can persist it.
+// Both paths must project exactly the same counters from the durable receipt.
+pub(super) fn resume(entry: &Value) -> Option<Resume> {
+    let old = &entry["discovery"];
+    let mut counts = Resume {
+        attempts: attempts(entry)?,
+        transients: counter(entry, "discovery_transient_failures")?,
+        interruptions: 0,
+    };
+    if old["reason"] == "running" && old["count_on_finish"] == true {
+        counts.transients = counts.transients.saturating_add(1);
+        counts.interruptions = counter(old, "interruptions")?.saturating_add(1);
+        if counts
+            .interruptions
+            .is_multiple_of(INTERRUPTIONS_PER_ATTEMPT)
+        {
+            counts.attempts = counts.attempts.saturating_add(1);
+        }
+    }
+    Some(counts)
+}
+
 fn remove(entry: &mut Value, key: &str) {
     entry.as_object_mut().unwrap().shift_remove(key);
 }
 
 fn begin(entry: &mut Value, mut detail: Value, stamp: &Value) -> Result<()> {
-    let count = attempts(entry).ok_or_else(|| Error::new("Invalid discovery attempts"))?;
+    let counts = resume(entry).ok_or_else(|| Error::new("Invalid discovery counts"))?;
     let old = &entry["discovery"];
     let previous = if old["reason"] == "running" || terminal(&old["previous_reason"]) {
         old.get("previous_reason")
@@ -78,7 +107,12 @@ fn begin(entry: &mut Value, mut detail: Value, stamp: &Value) -> Result<()> {
             detail[key] = value.clone();
         }
     }
-    if count >= MAX_DISCOVERY_ATTEMPTS && super::allows_extra_read(entry) {
+    if counts.interruptions > 0 {
+        detail["interruptions"] = counts.interruptions.into();
+        detail["error_class"] = Failure::Timeout.class();
+        entry["discovery_transient_failures"] = counts.transients.into();
+    }
+    if counts.attempts >= MAX_DISCOVERY_ATTEMPTS && super::allows_extra_read(entry) {
         detail["resume_after_cap"] = true.into();
     }
     if pending(entry) {
@@ -88,7 +122,7 @@ fn begin(entry: &mut Value, mut detail: Value, stamp: &Value) -> Result<()> {
     }
     detail["reason"] = "running".into();
     detail["count_on_finish"] = true.into();
-    entry["discovery_attempts"] = count.into();
+    entry["discovery_attempts"] = counts.attempts.into();
     entry["discovery_attempted_at"] = stamp.clone();
     entry["discovery"] = detail;
     Ok(())
@@ -159,12 +193,14 @@ pub fn request(input: &Value) -> Result<Value> {
     if !entry.is_object() || !detail.is_object() || instant_micros(stamp).is_none() {
         return Err(Error::new("Invalid discovery checkpoint"));
     }
-    let budget = input
+    let mut budget = input
         .get("remaining_ms")
         .map_or(Some(DISCOVERY_MS), Value::as_u64)
         .ok_or_else(|| Error::new("Invalid discovery clock"))?
         .min(DISCOVERY_MS);
     match input["operation"].as_str() {
+        // No read was started. Leave even a prior running receipt untouched.
+        Some("begin") if budget < MIN_DISCOVERY_MS => budget = 0,
         Some("begin") => begin(&mut entry, detail, stamp)?,
         Some("finish") if entry["discovery"]["reason"] == "running" => {
             finish(&mut entry, detail, stamp, false)?
@@ -196,10 +232,10 @@ mod tests {
             ("entry", entry),
             ("discovery", parse(detail).unwrap()),
             ("observed_at", "2026-02-01T00:00:00Z".into()),
-            ("remaining_ms", 5000.into()),
+            ("remaining_ms", 60_000.into()),
         ]))
         .unwrap();
-        assert_eq!(response["budget_ms"], 5000);
+        assert_eq!(response["budget_ms"], 60_000);
         response["entry"].clone()
     }
 
@@ -213,6 +249,85 @@ mod tests {
             "begin",
             "{}",
         )
+    }
+
+    #[test]
+    fn short_job_budget_defers_before_begin_and_never_mutates_the_receipt() {
+        let entry = start(2);
+        for (remaining, expected) in [(0, 0), (59_999, 0), (60_000, 60_000), (900_000, 480_000)] {
+            let response = request(&object([
+                ("operation", "begin".into()),
+                ("entry", entry.clone()),
+                ("discovery", object([])),
+                ("observed_at", "2026-02-02T00:00:00Z".into()),
+                ("remaining_ms", remaining.into()),
+            ]))
+            .unwrap();
+            assert_eq!(response["budget_ms"], expected);
+            if expected == 0 {
+                assert_eq!(response["entry"], entry);
+            } else {
+                assert_eq!(response["entry"]["discovery_transient_failures"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_reads_back_off_from_the_start_and_count_once_on_resume() {
+        for attempts in [0, 5] {
+            let mut entry = start(attempts);
+            entry["discovery"]["candidate_id"] = "77".into();
+            for (index, hours) in [1, 2, 4, 8, 16].into_iter().enumerate() {
+                let before = format!("2026-02-01T{:02}:59:59.999999Z", hours - 1);
+                let ready = format!("2026-02-01T{hours:02}:00:00Z");
+                assert!(!due(&entry, Some(3600), &before.into()));
+                assert!(due(&entry, Some(3600), &ready.into()));
+                entry = checkpoint(entry, "begin", "{}");
+                assert_eq!(entry["discovery_transient_failures"], index + 1);
+                assert_eq!(entry["discovery_attempts"], attempts);
+                assert_eq!(entry["discovery"]["error_class"], "timeout");
+                assert_eq!(entry["discovery"]["candidate_id"], "77");
+            }
+            assert!(!due(&entry, Some(3600), &"2026-02-01T23:59:59Z".into()));
+            assert_eq!(
+                due(&entry, Some(3600), &"2026-02-02T00:00:00Z".into()),
+                attempts == 0
+            );
+            let resumed = checkpoint(entry, "begin", "{}");
+            assert_eq!(resumed["discovery_attempts"], attempts + 1);
+            assert_eq!(resumed["discovery_transient_failures"], 6);
+            let failed = checkpoint(resumed, "finish", r#"{"reason":"deadline"}"#);
+            assert_eq!(failed["discovery_attempts"], attempts + 1);
+            assert_eq!(failed["discovery_transient_failures"], 7);
+            assert!(failed["discovery"].get("interruptions").is_none());
+        }
+    }
+
+    #[test]
+    fn interruptions_preserve_the_previous_reason_without_bypassing_its_fences() {
+        for reason in [
+            "empty",
+            "page_cap",
+            "ambiguous",
+            "newversion_draft_rejected",
+        ] {
+            let mut entry = start(0);
+            entry["phase"] = "needs_attention".into();
+            entry["discovery"] = object([("reason", reason.into())]);
+            for _ in 0..2 {
+                entry = checkpoint(entry, "begin", "{}");
+            }
+            assert_eq!(entry["discovery"]["previous_reason"], reason);
+            assert_eq!(entry["discovery"]["error_class"], "timeout");
+            assert!(!due(&entry, Some(3600), &"2026-02-01T01:59:59Z".into()));
+            assert_eq!(
+                due(&entry, Some(3600), &"2026-02-01T02:00:00Z".into()),
+                matches!(reason, "empty" | "page_cap")
+            );
+            let ended = checkpoint(entry, "finish", r#"{"reason":"page_cap"}"#);
+            assert_eq!(ended["discovery_attempts"], 1);
+            assert!(ended.get("discovery_transient_failures").is_none());
+        }
     }
 
     #[test]

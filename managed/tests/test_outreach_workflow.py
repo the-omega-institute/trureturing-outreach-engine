@@ -4,6 +4,17 @@ import unittest
 
 
 class OutreachWorkflowTests(unittest.TestCase):
+    def test_both_delivery_jobs_start_the_budget_before_checkout_and_build(self):
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        for path, job in [('outreach-control.yml', 'delivery'), ('short-notes.yml', 'deliver')]:
+            with self.subTest(workflow=path):
+                delivery = (workflows / path).read_text().split(f'\n  {job}:', 1)[1]
+                self.assertIn('timeout-minutes: 18', delivery)
+                first_step = delivery.split('    steps:\n', 1)[1].split('\n      - ', 1)[0]
+                self.assertIn('SHORT_NOTE_JOB_STARTED_AT=$(date +%s)', first_step)
+                self.assertIn('>> "$GITHUB_ENV"', first_step)
+                self.assertIn('python3 -m managed.hosted notes', delivery)
+
     def test_tick_reconciles_receipts_nonfatally_without_running_author_watch(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github' / 'workflows' /
                     'outreach-control.yml').read_text()

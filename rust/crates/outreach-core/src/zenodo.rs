@@ -4,9 +4,22 @@
 use crate::{Error, Result, Value, object};
 
 pub const REQUEST_SCHEMA: &str = "outreach.zenodo-request.v1";
+pub const WINDOWS_SCHEMA: &str = "outreach.zenodo-windows.v1";
 const REQUEST_MS: u64 = 90_000;
 const GET_ATTEMPT_MS: u64 = 30_000;
 const RETRY_AFTER_CAP: u64 = 20;
+
+/// Minimum time to start a publication operation. File changes can resume on
+/// the same draft. Reserve the readback(s) needed to reconcile a POST as well.
+pub fn windows() -> Value {
+    object([
+        ("schema", WINDOWS_SCHEMA.into()),
+        ("request_ms", REQUEST_MS.into()),
+        // A parent response can require a fresh parent, draft and parent check.
+        ("newversion_ms", (4 * REQUEST_MS).into()),
+        ("publish_ms", (2 * REQUEST_MS).into()),
+    ])
+}
 
 /// Only this closed vocabulary may leave the private receipt boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

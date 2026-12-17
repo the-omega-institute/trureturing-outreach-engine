@@ -64,8 +64,9 @@ class MetadataAcceptanceTests(unittest.TestCase):
 
     def test_blockers_go_directly_to_one_bound_revision(self):
         instruction = note_revisions.TEMPLATE_COMMENT_INSTRUCTION
-        self.assertIn(instruction, control.task_prompt(self.row))
-        self.assertIn(instruction, note_revisions.INSTRUCTIONS)
+        locator = note_revisions.LOCATOR_INSTRUCTION
+        self.assertIn(f'{instruction}\n{locator}', control.task_prompt(self.row))
+        self.assertIn(f'{instruction} {locator}', note_revisions.INSTRUCTIONS)
         tex = b'Title\n% Give checked bibliographic details\nEXAMPLE_ROW & ??\n'
         cma = RepairCMA(self.result({**self.metadata, 'abstract': 'By codex-fixture'}, tex))
         cma.artifact = lambda agent, name, size, sha: self.raw[sha]

@@ -25,12 +25,17 @@ TEMPLATE_COMMENT_INSTRUCTION = (
     "(% lines telling you what to write) before delivering note.tex, or the presentation "
     "check will return it for revision."
 )
+LOCATOR_INSTRUCTION = (
+    "Cite theorem, lemma, remark, figure, equation and page numbers as printed in the PDF of the "
+    "cited version; arXiv's HTML rendering numbers proofs and equations differently."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
     'including prior-work findings and attribution. Make no new claims beyond the supplied versions. '
     'Keep the stable note ID and use a revision greater than both inputs and any existing public revision. '
     f'{TEMPLATE_COMMENT_INSTRUCTION} '
+    f'{LOCATOR_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

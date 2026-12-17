@@ -1079,18 +1079,33 @@ Omitting `local_kinds` preserves existing routing. With local kinds configured,
 a group may keep `"kinds": []` to retain its last healthy Sandbox. Removing the
 group lets its Sandboxes retire once their live references are gone. If all
 enabled kinds are local, you can use `"groups": []` or omit `groups`. Turn off
-`prioritize_correspondence_notes` when removing the reply group.
+`prioritize_correspondence_notes` when removing the reply group. If `reply` is
+local and `research` is enabled, include `research` in `local_kinds` too.
+Research triage uses the reply group on CMA, so validation rejects a grouped
+research route when replies are local.
 
-Queued local tasks stay in the ledger and take no CMA slots, quota shares or
-admission turns. The task's original kind takes precedence over
-`prioritize_correspondence_notes` and research triage routing. A tick with
-local work logs one summary such as
+Only queued, unstarted tasks take the local route. Their original kind takes
+precedence over `prioritize_correspondence_notes` and research triage routing.
+They use no CMA slots, quota shares, admission turns or credit probes. The
+coordinator still supersedes covered answer continuations, checks paper and
+lineage restrictions and records blocked work as `held` with a reason. It
+repairs stale, mismatched or unavailable workflow pins against the current
+verified binding without waiting for a slot. Up to eight local requests can
+be re-pinned per tick. Their successors inherit queue order and remain local.
+
+After these checks, the tick counts queued local work with the same
+`unstarted` test as the local runner. A sample log entry is
 `local-kinds queued=4 kinds=firstcontact,mathesis,shortnote`.
 Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
-Existing CMA executions keep their saved `pool_group` through provisioning,
-collection and cleanup. Returning a kind to a group and removing it from
-`local_kinds` makes its queued work eligible for CMA again.
+
+Existing CMA executions continue through provisioning, collection and cleanup.
+A retry queued with an execution handle stays on CMA. A retained creation
+intent keeps its idempotency key and payload. Restarts use the saved
+`pool_group` when available, then the ordinary reply route if applicable,
+then the first owning group. With no groups the pool is ungrouped. Normal
+capacity limits still apply. Returning a kind to a group and removing it from
+`local_kinds` makes its unstarted queue eligible for CMA again.
 
 CMA auto-pauses a Sandbox after about 15 minutes without an Agent turn. When
 health observes `paused` with a retained revive intent, it clears that intent so

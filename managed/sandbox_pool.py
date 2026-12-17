@@ -7,7 +7,7 @@ import time
 
 from .tick import units, unit
 from .queue import canonical, require
-from .tasks import ACTIVE, KINDS
+from .tasks import ACTIVE, KINDS, unstarted
 from . import recording, cma_journal
 from . import sandbox_lifecycle
 
@@ -137,7 +137,8 @@ def local_kind(kind, kind_groups):
 
 
 def local_queued(row, kind_groups):
-    return row is not None and row['state'] == 'queued' and local_kind(row['kind'], kind_groups)
+    return (row is not None and row['state'] == 'queued'
+            and local_kind(row['kind'], kind_groups) and unstarted(row))
 
 
 def kind_routes(config):
@@ -396,7 +397,17 @@ class SandboxPool:
     def group(self, row):
         if not self.kind_groups or row is None:
             return None
-        return task_group(row, self.kind_groups, self.correspondence)
+        group = task_group(row, self.kind_groups, self.correspondence)
+        if (row['state'] == 'queued' and local_kind(row['kind'], self.kind_groups)
+                and not unstarted(row)):
+            # A CMA restart can outlive its kind's group. Match pool migration
+            # when neither the original placement nor a reply route remains.
+            data = row['data']
+            for saved in (data, *data.get('execution_history', [])[-1:]):
+                if saved.get('pool_group') in self.group_limits:
+                    return saved['pool_group']
+            return group or next((name for name, limit in self.group_limits.items() if limit), None)
+        return group
 
     def host_group(self, group):
         return getattr(self, 'group_hosts', {}).get(group, group)

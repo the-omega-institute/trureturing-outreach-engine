@@ -518,6 +518,8 @@ def capture(case):
         for target,value in case.get('constants',{}).items():stack.enter_context(patch(target,value))
         ledger._collection_clock=p.clock
         stack.enter_context(patch.object(control,'workflow',return_value=case['workflow']))
+        if 'binding' in case:
+            stack.enter_context(patch.object(control,'request_binding',return_value=case['binding']))
         stack.enter_context(runner.patch_sleep('managed.control.time',
                             lambda delay:cap.call('runtime','sleep',lambda d:None,(delay,),{})))
         error=None;value=None
@@ -557,6 +559,9 @@ class CollectionTests(unittest.TestCase):
                 visits=list(dict.fromkeys(r[1] for r in case['runtime'] if r[0]=='visit'))
                 if case['id'].endswith('local-kinds-saved'):
                     self.assertEqual(visits, ['reply','triage'])
+                    continue
+                if case['id'].endswith('local-kinds-two-groups'):
+                    self.assertEqual(visits, ['reply','science-a','triage','science-b'])
                     continue
                 self.assertLess(visits.index('contact'),visits.index('revision'))
                 self.assertLess(visits.index('mathesis'),visits.index('new-note'))

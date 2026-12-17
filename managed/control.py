@@ -3391,15 +3391,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                      reserve_review_slots=int(bool(hosted_review_enabled(config)))) if config.get('sandbox_pool') else None
     grouped=bool(pool and config['sandbox_pool'].get('groups'))
     routes = pool.kind_groups if pool and 'local_kinds' in config['sandbox_pool'] else {}
-    revisions = (note_revisions.Revisions(tasks, initial_rows)
-                 if config['kinds'].get('mathesis') and not local_kind('mathesis', routes) else None)
+    revisions = note_revisions.Revisions(tasks, initial_rows) if config['kinds'].get('mathesis') else None
     multiple_groups=grouped and len(config['sandbox_pool']['groups'])>1
     reserve_seconds=admission_reserve(config.get('sandbox_pool') or {})
     failure_pool=pool or SandboxPool(ledger,{'max_sandboxes':1,'agents_per_sandbox':1},rows=initial_rows)
     credit=CreditGate(ledger,config)
-    if routes and credit.block and credit.block.get('probe_task'):
-        probe = next((r for r in initial_rows if r['id'] == credit.block['probe_task']), None)
-        if local_queued(probe, routes):
+    def reconcile_local_probe():
+        if not routes or not credit.block or not credit.block.get('probe_task'):return
+        probe = next((r for r in current_rows() if r['id'] == credit.block['probe_task']), None)
+        if probe and local_kind(probe['kind'], routes) and probe['state'] not in ACTIVE:
             # Only key presence and the execution restart flag enter unstarted().
             task = {k: probe[k] for k in ('id', 'state', 'kind')}
             task['data'] = {k: bool(v) for k, v in probe['data'].items()}
@@ -3408,6 +3408,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if released is not None:
                 credit.block = released
                 credit.save()
+    reconcile_local_probe()
     def admission_groups():
         # Reuse health's verified availability and the ordinary live-reference
         # and review-reservation counts. This performs no provider I/O and does
@@ -3475,11 +3476,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
     from collections import Counter
-    if routes:
-        local = Counter(r['kind'] for r in stage_rows if local_queued(r, routes))
-        if local:
-            print(f"local-kinds queued={local.total()} kinds={','.join(sorted(local))}",
-                  file=sys.stderr, flush=True)
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
 
@@ -3505,13 +3501,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
 
     current_policy = current_policy_revision()
 
-    def read_pinned_workflow(kind, source, policy=None):
-        key = (kind, source, policy)
+    def read_pinned_workflow(kind, source, policy=None, *, fetch=True):
+        key = (kind, source, policy, fetch)
         if key not in pin_checks:
             try:
                 pin_checks[key] = request_binding(kind, source, policy)['workflow_hash']
             except (ValueError, FileNotFoundError):
                 pin_checks[key] = None
+                if not fetch:
+                    return None
                 pins = ((source, True), (policy, False)) if policy else ((source, False),)
                 for commit, engine in pins:
                     pin = (commit, engine)
@@ -3734,6 +3732,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         or (unstarted(row) and row['data'].get('reason') == WORKFLOW_CHANGED
                             and not mailbox_retry_waiting(row, tasks.clock()))):
                     supersede_if_covered(row)
+            # Local ledger checks neither consume CMA units nor join queue rotation.
+            yield from (r for r in stage_rows if local_queued(r, routes))
         yield from units(ledger,'advance',advance_order(),timed=False,preserve_order=True)
     def supersede_if_covered(row, *, answers_only=False):
         candidates = current_rows()
@@ -3836,7 +3836,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     data.pop(retry_key, None)
                 row=tasks.update(row['id'],row['revision'],'queued',data);ledger.save()
         # Legacy hold recovery immediately above can have just requeued a row.
-        if local_queued(row, routes) or mailbox_retry_waiting(row,tasks.clock()):continue
+        if mailbox_retry_waiting(row,tasks.clock()):continue
         if (row['state']=='queued' and row['kind'] in CORRESPONDENCE_KINDS
                 and answer_continuation(row) and not config['paused'] and config['kinds'].get(row['kind'])
                 and unstarted(row) and supersede_if_covered(row, answers_only=True)):
@@ -3894,7 +3894,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             policy_revision=current_policy)
                 repins += int(bool(mismatch))
                 ledger.save();updates.append(row['id']);continue
-        if row['state']=='queued':
+        local = local_queued(row, routes)
+        if row['state']=='queued' and not local:
             # The account Sandbox limit only blocks creating a Sandbox. With a
             # pool, free slots in existing Sandboxes still admit work (checked
             # after pool.slot below); 2026-11-08 one failed 4th-Sandbox create
@@ -3920,18 +3921,26 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 if pool_entry is None and capacity_group in retirement_groups:available=False
                 if not available:skips['pool-slot']+=1;recording.admission(row['id'],'pool-slot',False);continue
                 if capacity_group in capacity_limited and pool_entry is None:skips['capacity-limited']+=1;recording.admission(row['id'],'capacity-limited',False);continue
-            # Only work with an admission slot pays for pin validation/repair.
-            # Dispatch this successor in place, without a per-tick repin cap.
+        if row['state']=='queued':
+            # Local work has no slot. Bound its ledger repairs while preserving
+            # the uncapped, in-place repair of CMA work with an admission slot.
             if unstarted(row):
-                mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
+                mismatch = pinned_workflow_mismatch(row, lambda kind, source, policy=None:
+                    read_pinned_workflow(kind, source, policy, fetch=not local))
                 # Legacy review compatibility must not issue a new Agent with
                 # an old digest in its immutable request.
                 stale = row['request']['workflow_hash'] != workflow(row['kind'])
                 unavailable = mismatch is None
                 if mismatch or stale or unavailable:
+                    if local and repins >= WORKFLOW_REPIN_LIMIT:continue
                     revision = revision or source_head(ENGINE_ROOT)
-                    binding = request_binding(row['kind'], revision, current_policy)
+                    try:
+                        binding = request_binding(row['kind'], revision, current_policy)
+                    except (ValueError, FileNotFoundError):
+                        if local:continue
+                        raise
                     if binding['workflow_hash'] != workflow(row['kind']):
+                        if local:continue
                         skips['workflow-changed'] += 1
                         recording.admission(row['id'],'workflow-changed',False)
                         continue
@@ -3942,6 +3951,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         row = tasks.repin(old_id, row['revision'], binding['workflow_hash'], revision,
                                           reason=WORKFLOW_PIN_MISMATCH if mismatch or unavailable else WORKFLOW_CHANGED,
                                           policy_revision=current_policy)
+                        if local:repins += 1
                         data = dict(row['data'])
                         if old_id in correspondence:
                             correspondence[row['id']] = correspondence[old_id]
@@ -3950,6 +3960,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             credit.save()
                         ledger.save();updates.append(old_id)
                     elif unavailable:
+                        if local:continue
                         skips['workflow-source-unavailable'] += 1
                         recording.admission(row['id'],'workflow-source-unavailable',False)
                         if tick:tick.pending.setdefault('advance', []).append(row['id'])
@@ -3965,12 +3976,14 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 hold = paper_contact_hold(row, ROOT)
                 if not hold:queued_gates(row,tasks,revisions)
             except ValueError as exc:
-                skips['gate-held']+=1
-                recording.admission(row['id'],'gate-held',False)
+                if not local:
+                    skips['gate-held']+=1
+                    recording.admission(row['id'],'gate-held',False)
                 tasks.update(row['id'],row['revision'],'held',{**data,'reason':str(exc)});ledger.save();continue
             if hold:
                 tasks.update(row['id'],row['revision'],'held',{**data,**hold})
                 ledger.save();continue
+            if local:continue
             if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
             skips['passed-gates:'+row['kind']]+=1
             recording.admission(row['id'],'passed-gates',True)
@@ -4053,6 +4066,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if short_on_time(row):continue
             with unit(ledger,'advance',row['id'],'claim') as ready:
                 if not ready:continue
+                require(not local_queued(row, routes), 'Local task kind cannot be claimed for CMA')
                 if grouped:credit.probe(row)
                 row=tasks.claim(row['id'],config['max_active'],mailbox_self)
                 profile=dict(config['agent_template'].get('profile',{}))
@@ -4073,7 +4087,13 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                       ('-runtime%d'%row['data']['runtime_retries'] if row['data'].get('runtime_retries') else '')+
                       ('-credit-recovery' if row['data'].get('credit_recovered') else '')+
                       ('-execution-'+row['data']['execution_restart'] if row['data'].get('execution_restart') else '')}
-                if pool_entry:
+                # Reconcile any retained creation intent on its original key
+                # and target. Only a fresh creation may take a new placement.
+                if row['data'].get('create_key'):
+                    data['create_key']=row['data']['create_key']
+                    data['create_body']=row['data'].get('create_body',body)
+                    pool_entry=None
+                elif pool_entry:
                     data.update(pool_sandbox_id=pool_entry['sandbox_id'],sandbox_id=pool_entry['sandbox_id'],
                                 workspace_id=pool_entry['workspace_id'])
                 elif pool:
@@ -4484,6 +4504,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             tasks.update(row['id'],current['revision'],state,data);ledger.save()
         updates.append(row['id'])
     if recording.enabled():recording.emit({'event': 'admission', 'gate': 'coordinator', 'decisions': dict(sorted(skips.items()))})
+    reconcile_local_probe()
+    if routes:
+        queued = Counter(r['kind'] for r in current_rows() if local_queued(r, routes))
+        if queued:
+            print(f"local-kinds queued={queued.total()} kinds={','.join(sorted(queued))}",
+                  file=sys.stderr, flush=True)
     if skips:print('admission-skips '+json.dumps(dict(sorted(skips.items()))),file=sys.stderr,flush=True)
     if pool:pool.report_agents(current_rows())
     if pool and pool.memory and not tick:pool.memory.report(current_rows())

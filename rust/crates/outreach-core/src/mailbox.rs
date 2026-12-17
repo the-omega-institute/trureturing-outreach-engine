@@ -146,52 +146,8 @@ pub(crate) fn merge(a: &mut Value, b: &Value) {
 }
 pub(crate) fn coverage(rows: &[Value], finished: bool) -> BTreeMap<String, Vec<Value>> {
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for row in rows {
-        let state = s(&row["state"]);
-        let done = finished
-            && [
-                "verified",
-                "no-reply",
-                "answered-by-mail",
-                "question-closed",
-                "owner-discarded",
-            ]
-            .contains(&state);
-        if row["kind"] != "reply"
-            || (!done
-                && [
-                    "verified",
-                    "failed",
-                    "no-reply",
-                    "superseded",
-                    "answered-by-mail",
-                    "question-closed",
-                    "handoff-ready",
-                    "round-complete",
-                    "submission-ready",
-                    "revising",
-                    "owner-discarded",
-                ]
-                .contains(&state))
-        {
-            continue;
-        }
-        let i = &row["request"]["inputs"];
-        let mut ids = vec![
-            i["latest_inbound_message_id"].clone(),
-            row["data"]["thread_inputs"]["latest_inbound_message_id"].clone(),
-        ];
-        if done {
-            let p = crate::fallback(&[
-                &row["data"]["packet_override"],
-                &row["data"]["result"]["packet"],
-            ]);
-            ids.push(p["latest_inbound_message_id"].clone());
-        } else {
-            ids.extend_from_slice(array(&i["thread_ref"]["internetMessageIds"]));
-        }
-        let ids: BTreeSet<_> = ids.iter().filter_map(crate::ingest::message_id).collect();
-        for id in ids {
+    for row in rows.iter().filter(|row| row["kind"] == "reply") {
+        for id in inbound_ids(row, finished) {
             out.entry(id).or_default().push(object([
                 ("task_id", row["id"].clone()),
                 ("state", row["state"].clone()),
@@ -199,4 +155,50 @@ pub(crate) fn coverage(rows: &[Value], finished: bool) -> BTreeMap<String, Vec<V
         }
     }
     out
+}
+
+pub(crate) fn inbound_ids(row: &Value, finished: bool) -> BTreeSet<String> {
+    let state = s(&row["state"]);
+    let done = finished
+        && [
+            "verified",
+            "no-reply",
+            "answered-by-mail",
+            "question-closed",
+            "owner-discarded",
+        ]
+        .contains(&state);
+    if !done
+        && [
+            "verified",
+            "failed",
+            "no-reply",
+            "superseded",
+            "answered-by-mail",
+            "question-closed",
+            "handoff-ready",
+            "round-complete",
+            "submission-ready",
+            "revising",
+            "owner-discarded",
+        ]
+        .contains(&state)
+    {
+        return BTreeSet::new();
+    }
+    let i = &row["request"]["inputs"];
+    let mut ids = vec![
+        i["latest_inbound_message_id"].clone(),
+        row["data"]["thread_inputs"]["latest_inbound_message_id"].clone(),
+    ];
+    if done {
+        let p = crate::fallback(&[
+            &row["data"]["packet_override"],
+            &row["data"]["result"]["packet"],
+        ]);
+        ids.push(p["latest_inbound_message_id"].clone());
+    } else {
+        ids.extend_from_slice(array(&i["thread_ref"]["internetMessageIds"]));
+    }
+    ids.iter().filter_map(crate::ingest::message_id).collect()
 }

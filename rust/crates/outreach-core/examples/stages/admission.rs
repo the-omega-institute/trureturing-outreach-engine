@@ -35,7 +35,7 @@ impl Workflows for Pins<'_> {
         })
     }
 }
-struct Slots<'a>(&'a Value);
+struct Slots<'a>(&'a Value, &'a outreach_core::Environment<'a>);
 impl Gates for Slots<'_> {
     fn remaining_seconds(&mut self) -> Option<f64> {
         self.0["tick_seconds"].as_f64()
@@ -43,8 +43,8 @@ impl Gates for Slots<'_> {
     fn slot(&mut self, row: &Value, _: &[Value]) -> Result<bool> {
         Ok(!array(&self.0["slot_blocked"]).contains(&row["id"]))
     }
-    fn queued(&mut self, _: &Value, _: &[Value]) -> Result<()> {
-        Ok(())
+    fn queued(&mut self, row: &Value, _: &[Value]) -> Result<()> {
+        outreach_core::results::firstcontact_gate(&row["request"], self.1)
     }
 }
 pub fn run(replay: &mut Replay<'_>, case: &Value) -> StageResult<Value> {
@@ -86,10 +86,11 @@ pub fn run(replay: &mut Replay<'_>, case: &Value) -> StageResult<Value> {
                 _ => return Err(Error::new("unknown admission setup step")),
             }
         }
+        let mut slots = Slots(case, replay.environment);
         admission::admit(
             replay,
             &mut Pins(case),
-            &mut Slots(case),
+            &mut slots,
             &BTreeSet::new(),
             &array(&case["previous_units"]["advance"])
                 .iter()

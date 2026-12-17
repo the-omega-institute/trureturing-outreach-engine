@@ -369,6 +369,39 @@ mod advance_config_tests {
     use super::*;
 
     #[test]
+    fn summary_excludes_local_triage_and_linked_notes_but_counts_live_cma_work() {
+        let config = outreach_canon::parse(
+            r#"{
+            "kind_quota":"equal","max_active":6,"followup_lane":true,
+            "kinds":{"reply":true,"research":true,"shortnote":true,"mathesis":true},
+            "sandbox_pool":{"local_kinds":["research","shortnote"],"max_sandboxes":1,
+                "agents_per_sandbox":6,"prioritize_correspondence_notes":true,
+                "groups":[{"name":"mail","kinds":["reply","mathesis"],"max_sandboxes":1}]}
+        }"#,
+        )
+        .unwrap();
+        let rows = outreach_canon::parse(r#"[
+            {"id":"reply","state":"queued","kind":"reply"},
+            {"id":"triage","state":"queued","kind":"research","request":{"inputs":{"kind_tag":"triage"}}},
+            {"id":"note","state":"queued","kind":"shortnote","request":{"inputs":{"reply_origin_task_id":"reply"}}},
+            {"id":"live","state":"running","kind":"shortnote","data":{"pool_lane":"correspondence","pool_group":"mail"}}
+        ]"#).unwrap();
+        let env = Environment {
+            config,
+            tables: outreach_canon::parse(
+                r#"{"contacts":{"contacts":[]},"refusals":{"refusals":[]}}"#,
+            )
+            .unwrap(),
+            workflow: &|_| unreachable!(),
+        };
+        let result = summary(array(&rows), &env).unwrap();
+        assert!(result.get("research").is_none() && result.get("shortnote").is_none());
+        assert_eq!(result["reply"]["queued"], 1);
+        assert_eq!(result["correspondence"]["queued"], 0);
+        assert_eq!(result["correspondence"]["active"], 1);
+    }
+
+    #[test]
     fn rejects_invalid_advance_sections_before_a_tick() {
         for raw in ["true", "false", "null", "[]", "\"enabled\""] {
             let config = outreach_canon::parse_unique(&format!("{{\"advance\":{raw}}}")).unwrap();

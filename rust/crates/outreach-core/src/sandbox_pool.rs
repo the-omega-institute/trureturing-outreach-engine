@@ -28,7 +28,9 @@ pub fn admission_reserve(config: &Value) -> outreach_canon::Result<u64> {
 
 /// Admission only. Active execution and historical cleanup retain their handles.
 pub fn local_queued(row: &Value, config: &Value) -> bool {
-    row["state"] == "queued" && array(&config["sandbox_pool"]["local_kinds"]).contains(&row["kind"])
+    row["state"] == "queued"
+        && array(&config["sandbox_pool"]["local_kinds"]).contains(&row["kind"])
+        && crate::ingest::unstarted(row)
 }
 
 pub(crate) fn queued_kind(row: &Value, linked: bool) -> &str {
@@ -494,6 +496,7 @@ impl SandboxPool {
             && self.runtime["kind_groups"]
                 .get(s(&row["kind"]))
                 .is_some_and(Value::is_null)
+            && crate::ingest::unstarted(row)
     }
     pub fn group(&self, row: &Value) -> Value {
         if row.is_null()
@@ -506,7 +509,31 @@ impl SandboxPool {
         if row["state"] == "queued" {
             let linked = array(&self.runtime["correspondence"]).contains(&row["id"])
                 || self.runtime["correspondence"].get(s(&row["id"])).is_some();
-            self.runtime["kind_groups"][queued_kind(row, linked)].clone()
+            let group = &self.runtime["kind_groups"][queued_kind(row, linked)];
+            // A CMA restart can outlive its kind's group. Prefer its original
+            // group, then the ordinary route or the first owning group.
+            if self.runtime["kind_groups"]
+                .get(s(&row["kind"]))
+                .is_some_and(Value::is_null)
+            {
+                let limits = &self.runtime["group_limits"];
+                let data = &row["data"];
+                for saved in std::iter::once(data).chain(array(&data["execution_history"]).last()) {
+                    if limits.get(s(&saved["pool_group"])).is_some() {
+                        return saved["pool_group"].clone();
+                    }
+                }
+                if group.is_null()
+                    && let Some((name, _)) = limits
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .find(|(_, cap)| count(cap) > 0)
+                {
+                    return string(name);
+                }
+            }
+            group.clone()
         } else if truth(&row["data"]["pool_group"]) {
             row["data"]["pool_group"].clone()
         } else if triage {
@@ -1865,6 +1892,12 @@ pub fn group_config(config: &Value, kinds: &Value) -> StageResult<(Value, Value)
         ),
     )?;
     require(
+        !kg.get("reply").is_some_and(Value::is_null)
+            || !truth(&kinds["research"])
+            || kg.get("research").is_some_and(Value::is_null),
+        "Enabled research must be local when reply is local because triage uses the reply group",
+    )?;
+    require(
         limits
             .as_object()
             .into_iter()
@@ -2043,6 +2076,20 @@ mod tests {
     }
 
     #[test]
+    fn local_reply_requires_enabled_research_to_be_local_for_triage() {
+        let mut pool = json(
+            r#"{"local_kinds":["reply"],"max_sandboxes":1,
+            "groups":[{"name":"science","kinds":["research"],"max_sandboxes":1}]}"#,
+        );
+        let kinds = json(r#"{"research":true,"reply":true}"#);
+        assert!(group_config(&pool, &kinds).is_err());
+        assert!(group_config(&pool, &json(r#"{"research":false,"reply":true}"#)).is_ok());
+        pool["groups"] = json("[]");
+        pool["local_kinds"] = json(r#"["reply","research"]"#);
+        assert!(group_config(&pool, &kinds).is_ok());
+    }
+
+    #[test]
     fn local_routes_precede_correspondence_and_triage_but_keep_live_groups() {
         let config = json(
             r#"{
@@ -2070,6 +2117,11 @@ mod tests {
             assert!(pool.group(row).is_null());
             assert!(!pool.has_free_slot(row, &[]));
         }
+        let mut restarted = note.clone();
+        restarted["id"] = string("restarted");
+        restarted["data"] = json(r#"{"prompt":"cached","execution_restart":"runtime-lost-1"}"#);
+        assert_eq!(pool.group(&restarted), "mail");
+        assert!(pool.has_free_slot(&restarted, &[]));
         assert!(pool.has_free_slot(&json(r#"{"kind":"reply","state":"queued"}"#), &[]));
         for state in ["provisioning", "admitting", "running", "awaiting-review"] {
             note["state"] = string(state);

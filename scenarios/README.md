@@ -76,7 +76,7 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-`test_admission.py` covers 19 Python-first queued-admission cases. Refresh them
+`test_admission.py` covers 24 Python-first queued-admission cases. Refresh them
 with `python3.12 scenarios/test_admission.py --extract`. The adapter runs the live
 Python `control.advance` and stops at its real `Tasks.claim` boundary, before
 creation intents or external effects. Rust runs its pure admission policy against
@@ -84,17 +84,23 @@ the same workflow and slot observations, comparing claimed requests and complete
 logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
-Eight synthetic chain cases include a PASSed note's firstcontact and Mathesis
+The local 300-note variant re-pins eight requests, preserves queue positions
+and claims none. Other local cases cover a CMA restart with a cached prompt,
+supersession by a later answer and two first-contact holds before mailbox reads.
+Nine synthetic chain cases include a PASSed note's firstcontact and Mathesis
 children competing with fresh short notes and registered revisions. They check
 global and free-group admission, saved deferrals, equal-quota interleaving,
 reply/correspondence priority, both followup kinds and refused downstream work.
 First contacts stop after the real queued/slot/credit gates and claim before
-mailbox hydration; mailbox behavior has separate parity cases. Eight matching
+mailbox hydration. Mailbox behavior has separate parity cases. Nine matching
 collection cases check the dynamic advance and free-group retry order without
 starting execution. The shadow tick also checks queue order against these
 Python-first claims and preserves the source snapshot. The `local-kinds-saved`
 pair checks that saved deferrals and correspondence priority cannot admit local
 shortnote, Mathesis or firstcontact tasks. Only reply and research triage run.
+The `local-kinds-two-groups` pair interleaves reply and triage with two
+research tasks. A linked local note retains its position in the mixed queue
+without taking a reply turn.
 
 `test_sandbox_memory.py` adds 36 Python-first pool scripts. Refresh them with
 `python3.12 scenarios/test_sandbox_memory.py --extract`. They run the production
@@ -108,8 +114,10 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,268 scenarios**, including 245 pure mail presentation cases in
-`mail-html.json`. Refresh that family with
+There are **3,274 scenarios**, including 24 admission cases, 214 collection
+cases and 245 pure mail presentation cases in `mail-html.json`. The Python
+runner also checks 95 native note-chain contracts and 23 bridge sequences,
+for **3,392 checks** in total. Refresh the mail presentation cases with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
 `mail_html_scenarios` example without changing the core dependency graph. The

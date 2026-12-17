@@ -15,6 +15,8 @@ use outreach_canon::{Result, Value};
 use outreach_model::TaskState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+const WORKFLOW_REPIN_LIMIT: usize = 8;
+
 pub struct Binding {
     pub source: String,
     pub policy: Option<String>,
@@ -36,19 +38,20 @@ pub trait Gates {
     }
     fn skipped(&mut self, _row: &Value, _reason: &str) {}
     /// Read-only capacity, owner, lane, credit and pool-slot admission checks.
-    /// A refusal must precede every workflow read and every repin.
+    /// A refusal precedes CMA binding repair. Local work never asks for a slot.
     fn slot(&mut self, row: &Value, rows: &[Value]) -> Result<bool>;
     /// Validate source, lineage and policy on the resulting immutable request.
     fn queued(&mut self, row: &Value, rows: &[Value]) -> Result<()>;
 }
 
-/// A definitive creation refusal can leave an unstarted task holding the
-/// single billing probe. Keep the block and every uncertain execution intent.
+/// Release only the reservation when the task has moved to local execution
+/// or been held. A queued CMA retry still needs its original probe.
 pub(crate) fn local_probe(block: &Value, row: &Value, config: &Value) -> Option<Value> {
+    let held = row["state"] == "held"
+        && array(&config["sandbox_pool"]["local_kinds"]).contains(&row["kind"]);
     if truth(&block["probe_task"])
         && block["probe_task"] == row["id"]
-        && local_queued(row, config)
-        && unstarted(row)
+        && (local_queued(row, config) || held)
     {
         let mut released = block.clone();
         released["probe_task"] = Value::Null;
@@ -56,6 +59,23 @@ pub(crate) fn local_probe(block: &Value, row: &Value, config: &Value) -> Option<
     } else {
         None
     }
+}
+
+#[test]
+fn local_cma_probe_is_reserved_until_a_hold_prevents_progress() {
+    let block = outreach_canon::parse(r#"{"probe_task":"retry","since":1}"#).unwrap();
+    let config =
+        outreach_canon::parse(r#"{"sandbox_pool":{"local_kinds":["shortnote"]}}"#).unwrap();
+    let mut row = outreach_canon::parse(
+        r#"{"id":"retry","kind":"shortnote","state":"queued",
+        "data":{"create_key":"original"}}"#,
+    )
+    .unwrap();
+    assert_eq!(local_probe(&block, &row, &config), None);
+    row["state"] = string("held");
+    let released = local_probe(&block, &row, &config).unwrap();
+    assert!(released["probe_task"].is_null());
+    assert_eq!(released["since"], 1);
 }
 
 pub(crate) fn reconcile_local_probe(replay: &mut Replay<'_>) -> Result<()> {
@@ -187,6 +207,39 @@ pub(crate) fn rotate_groups(
 }
 
 #[test]
+fn rotating_a_mixed_queue_preserves_the_local_correspondence_position() {
+    let case = outreach_canon::parse(include_str!(
+        "../../../../scenarios/cases/admission-chain-local-kinds-two-groups.json"
+    ))
+    .unwrap();
+    let rows = array(&case["initial_rows"]["tasks"]["rows"]);
+    let mut mixed = [
+        "reply",
+        "triage",
+        "correspondence",
+        "science-a",
+        "science-b",
+    ]
+    .map(|id| rows.iter().find(|row| row["id"] == id).unwrap().clone());
+    rotate_groups(
+        &mut mixed,
+        &case["config"],
+        &BTreeSet::from(["correspondence".into()]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(mixed[2]["id"], "correspondence");
+    let claims: Vec<_> = mixed
+        .iter()
+        .filter(|r| r["id"] != "correspondence")
+        .map(|r| &r["request"])
+        .collect();
+    assert_eq!(
+        claims,
+        array(&case["expected_result"]).iter().collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn saved_group_resumes_first_and_empty_groups_drop_out() {
     let groups = [
         ("mail", None),
@@ -296,20 +349,26 @@ pub(crate) fn priority_order(
     )
 }
 
-/// Repair one admitted candidate in place. No per-pass repin allowance applies.
-/// None refuses admission without rewriting a request whose binding is unknown.
+/// Repair one candidate in place. A local successor stays queued for local_run.
 pub fn prepare(
     replay: &mut Replay<'_>,
     row: &Value,
     workflows: &mut impl Workflows,
 ) -> Result<Option<Value>> {
+    let prepared = bind_queued(replay, row, workflows, true)?;
+    Ok(prepared.filter(|r| !local_queued(r, &replay.environment.config)))
+}
+
+fn bind_queued(
+    replay: &mut Replay<'_>,
+    row: &Value,
+    workflows: &mut impl Workflows,
+    can_repin: bool,
+) -> Result<Option<Value>> {
     require(
         row["state"] == "queued" && unstarted(row),
         "Task is not unstarted queued work",
     )?;
-    if local_queued(row, &replay.environment.config) {
-        return Ok(None);
-    }
     let kind = s(&row["kind"]);
     let current = workflows.current(kind)?;
     let pinned = workflows.pinned(&row["request"])?;
@@ -330,7 +389,13 @@ pub fn prepare(
     let stale = row["request"]["workflow_hash"] != current;
     let mut row = row.clone();
     if mismatch || stale || pinned.is_none() {
-        let binding = workflows.binding(kind)?;
+        if !can_repin {
+            return Ok(None);
+        }
+        let binding = match workflows.binding(kind) {
+            Err(_) if local_queued(&row, &replay.environment.config) => return Ok(None),
+            binding => binding?,
+        };
         if binding.workflow != current {
             return Ok(None);
         }
@@ -367,6 +432,55 @@ pub fn prepare(
         WORKFLOW_CHANGED,
     )?;
     Ok(Some(row))
+}
+
+fn covered_answer(row: &Value, rows: &[Value]) -> Option<Value> {
+    let answer = |r: &Value| {
+        let inputs = &r["request"]["inputs"];
+        inputs["automation_parent"]["purpose"] == "user-answer" || truth(&inputs["user_answers"])
+    };
+    if !["reply", "research"].contains(&s(&row["kind"])) || !answer(row) {
+        return None;
+    }
+    let inputs = crate::results::effective_inputs(row);
+    let ids = crate::ingest::message_id(&inputs["latest_inbound_message_id"])
+        .map(|id| BTreeSet::from([id]))
+        .unwrap_or_else(|| crate::mailbox::inbound_ids(row, true));
+    if ids.is_empty() {
+        return None;
+    }
+    rows.iter()
+        .rev()
+        .take_while(|other| other["id"] != row["id"])
+        .find(|other| {
+            other["kind"] == row["kind"]
+                && answer(other)
+                && !ids.is_disjoint(&crate::mailbox::inbound_ids(other, true))
+        })
+        .map(|other| other["id"].clone())
+}
+
+/// The immutable request and its lineage are checked after any repin. Holds
+/// are visible in the ledger even when the local runner has no CMA slot.
+fn passes_queued_gates(
+    replay: &mut Replay<'_>,
+    row: &Value,
+    gates: &mut impl Gates,
+) -> Result<bool> {
+    let hold = crate::results::paper_contact_hold(row, &replay.environment.tables)
+        .unwrap_or_else(|error| Some(crate::object([("reason", string(error.to_string()))])));
+    let mut data = row["data"].clone();
+    if let Some(hold) = hold {
+        for (key, value) in hold.as_object().expect("paper hold") {
+            data[key] = value.clone();
+        }
+    } else if let Err(error) = gates.queued(row, replay.rows("tasks")) {
+        data["reason"] = string(error.to_string());
+    } else {
+        return Ok(true);
+    }
+    replay.update(row, "held", data)?;
+    Ok(false)
 }
 
 /// Run the queued portion of a pass through claim. The returned requests are
@@ -409,6 +523,15 @@ pub fn admit(
         );
     }
     let ordered = dispatch_order(&rows, &config, &correspondence, deferred, &quota_lanes);
+    // Snapshot the local queue in physical arrival order. A successor created
+    // during this pass must not re-enter it or consume an admission turn.
+    let locals: Vec<_> = replay
+        .rows("tasks")
+        .iter()
+        .filter(|row| local_queued(row, &config))
+        .map(|row| row["id"].clone())
+        .collect();
+    let mut repins = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
             .chain(array(&r["request"]["inputs"]["owner_ids"]))
@@ -418,58 +541,83 @@ pub fn admit(
             .collect()
     };
     let mut admitted = vec![];
-    for original in ordered {
-        let row = replay.task(&original["id"])?;
-        if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) || !unstarted(&row)
-        {
+    for id in locals.iter().chain(ordered.iter().map(|row| &row["id"])) {
+        let row = replay.task(id)?;
+        if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {
             continue;
         }
         let recovery = &row["data"]["recovery"];
         if recovery["status"] == "lookup-pending"
+            || (recovery["scope"] == "observation" && recovery["status"] == "needs-operator")
             || (recovery["status"] == "retry-scheduled"
                 && recovery["next_at"].as_f64().is_some_and(|t| replay.now < t))
+            || (row["data"]["mailbox_retry"]["status"] == "scheduled"
+                && row["data"]["mailbox_retry"]["next_at"]
+                    .as_f64()
+                    .is_some_and(|t| replay.now < t))
         {
             continue;
         }
-        if short(gates.remaining_seconds()) {
-            gates.skipped(&row, "budget-reserve");
+        let local = local_queued(&row, &config);
+        let fresh = unstarted(&row);
+        if fresh && let Some(successor) = covered_answer(&row, replay.rows("tasks")) {
+            let mut data = row["data"].clone();
+            data["superseded_by"] = successor;
+            data["reason"] = string("A later task covers the same incoming message");
+            replay.update(&row, "superseded", data)?;
             continue;
         }
-        let active: Vec<_> = replay
-            .rows("tasks")
-            .iter()
-            .filter(|r| {
-                s(&r["state"])
-                    .parse::<TaskState>()
-                    .is_ok_and(TaskState::active)
-            })
-            .collect();
-        if active.len() >= limit
-            || active.iter().any(|r| !owners(r).is_disjoint(&owners(&row)))
-            || !gates.slot(&row, replay.rows("tasks"))?
+        if !fresh
+            && !crate::reviews::matches_workflow(&row, &string(workflows.current(s(&row["kind"]))?))
         {
+            let mut data = row["data"].clone();
+            data["reason"] = string(WORKFLOW_CHANGED);
+            replay.update(&row, "held", data)?;
             continue;
         }
-        let Some(prepared) = prepare(replay, &row, workflows)? else {
+        if !local {
+            if short(gates.remaining_seconds()) {
+                gates.skipped(&row, "budget-reserve");
+                continue;
+            }
+            let active: Vec<_> = replay
+                .rows("tasks")
+                .iter()
+                .filter(|r| {
+                    s(&r["state"])
+                        .parse::<TaskState>()
+                        .is_ok_and(TaskState::active)
+                })
+                .collect();
+            if active.len() >= limit
+                || active.iter().any(|r| !owners(r).is_disjoint(&owners(&row)))
+                || !gates.slot(&row, replay.rows("tasks"))?
+            {
+                continue;
+            }
+        }
+        let prepared = if local {
+            bind_queued(replay, &row, workflows, repins < WORKFLOW_REPIN_LIMIT)?
+        } else if fresh {
+            prepare(replay, &row, workflows)?
+        } else {
+            Some(row)
+        };
+        let Some(prepared) = prepared else {
             continue;
         };
-        if correspondence.contains(s(&row["id"])) {
-            correspondence.insert(s(&prepared["id"]).into());
-        }
-        let hold = crate::results::paper_contact_hold(&prepared, &replay.environment.tables)
-            .unwrap_or_else(|error| Some(crate::object([("reason", string(error.to_string()))])));
-        if let Some(hold) = hold {
-            let mut data = prepared["data"].clone();
-            for (key, value) in hold.as_object().expect("paper hold") {
-                data[key] = value.clone();
+        if prepared["id"] != *id {
+            repins += usize::from(local);
+            if correspondence.contains(s(id)) {
+                correspondence.insert(s(&prepared["id"]).into());
             }
-            replay.update(&prepared, "held", data)?;
-            continue;
+            let mut block = replay.state("credit_block");
+            if block["probe_task"] == *id {
+                block["probe_task"] = prepared["id"].clone();
+                replay.set_state("credit_block", block)?;
+            }
         }
-        if let Err(error) = gates.queued(&prepared, replay.rows("tasks")) {
-            let mut data = prepared["data"].clone();
-            data["reason"] = string(error.to_string());
-            replay.update(&prepared, "held", data)?;
+        if !passes_queued_gates(replay, &prepared, gates)? || local {
             continue;
         }
         if short(gates.remaining_seconds()) {
@@ -483,6 +631,7 @@ pub fn admit(
         })?;
         admitted.push(claimed["request"].clone());
     }
+    reconcile_local_probe(replay)?;
     Ok(admitted)
 }
 
@@ -515,6 +664,71 @@ mod paper_contact_tests {
             self.0 += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn local_prepare_repins_an_unavailable_source_without_authorizing_claim() {
+        struct MissingSource;
+        impl Workflows for MissingSource {
+            fn current(&mut self, _: &str) -> Result<String> {
+                Ok("b".repeat(64))
+            }
+            fn pinned(&mut self, request: &Value) -> Result<Option<String>> {
+                Ok((request["source_revision"] == "b".repeat(40)).then(|| "b".repeat(64)))
+            }
+            fn legacy(&mut self, _: &str, _: &str) -> Result<Option<String>> {
+                unreachable!()
+            }
+            fn binding(&mut self, _: &str) -> Result<Binding> {
+                Ok(Binding {
+                    source: "b".repeat(40),
+                    policy: None,
+                    workflow: "b".repeat(64),
+                })
+            }
+        }
+        let env = Environment {
+            config: outreach_canon::parse(
+                r#"{"kinds":{"shortnote":true},
+                "sandbox_pool":{"local_kinds":["shortnote"]}}"#,
+            )
+            .unwrap(),
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore().unwrap();
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("local-note")),
+            ("kind", string("shortnote")),
+            ("owner", string("owner-note")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            ("inputs", object([])),
+        ]);
+        replay.add_task(&request).unwrap();
+        let row = replay.task(&request["id"]).unwrap();
+        assert!(
+            prepare(&mut replay, &row, &mut MissingSource)
+                .unwrap()
+                .is_none()
+        );
+        let old = replay.task(&request["id"]).unwrap();
+        assert_eq!(old["data"]["reason"], PIN_MISMATCH);
+        let queued = replay.task(&old["data"]["successor"]).unwrap();
+        assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["request"]["source_revision"], "b".repeat(40));
+        assert!(
+            replay
+                .write_task(Edit::Claim {
+                    id: s(&queued["id"]),
+                    limit: 1,
+                    ignore: &BTreeSet::new()
+                })
+                .is_err()
+        );
+        assert_eq!(replay.task(&queued["id"]).unwrap(), queued);
     }
 
     #[test]

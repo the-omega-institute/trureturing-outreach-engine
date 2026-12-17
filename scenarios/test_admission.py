@@ -1,4 +1,5 @@
 """Python-first workflow-repin regressions. Refresh with --extract."""
+import base64
 import json
 from pathlib import Path
 import sys
@@ -7,7 +8,7 @@ import unittest
 
 import runner
 from managed.scenario_contract import dump
-from managed.tasks import Tasks
+from managed.tasks import Tasks, WORKFLOW_CHANGED
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'scenarios/cases'
@@ -25,6 +26,10 @@ def candidates():
     yield from chain_candidates()
     for name, count, limit, mismatch in [
             ('queue-300-workflow-change', 300, 12, False),
+            ('local-queue-300-workflow-change', 300, 12, False),
+            ('local-cma-restart', 1, 1, True),
+            ('local-covered-answer', 2, 0, True),
+            ('local-contact-holds', 2, 0, True),
             ('queue-300-pin-mismatch', 300, 12, True),
             ('successor-keeps-position', 3, 1, False),
             ('repeated-repins-and-recovery', 3, 1, False),
@@ -41,7 +46,17 @@ def candidates():
             # The normal coordinator has already initialized pool bookkeeping.
             for key in ('sandbox_pool', 'sandbox_pool_cleanup', 'sandbox_pool_errors'):
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (key, '[]'))
-            for index in range(count): tasks.add(request(index, workflow='b'*64 if mismatch else 'a'*64))
+            for index in range(count):
+                task = request(index, workflow='b'*64 if mismatch else 'a'*64)
+                if name == 'local-covered-answer':
+                    task.update(kind='reply', inputs=dict(user_answers=[{'answers': {'question': 'proceed'}}],
+                                latest_inbound_message_id='inbound@example.invalid'))
+                if name == 'local-contact-holds':
+                    task.update(kind='firstcontact')
+                    if not index:
+                        task['inputs']['excluded_recipients'] = [
+                            dict(contact_id='author', reason='active thread; continue as a reply')]
+                tasks.add(task)
             initial = dump(tasks)
             tasks.close()
         case = dict(schema_version=1, id='admission-'+name, stage='admission', source_test=SOURCE,
@@ -49,6 +64,24 @@ def candidates():
                     config=dict(paused=False, kinds={'shortnote': True}, max_active=limit, agent_template={}),
                     now=runner.NOW, workflow='b'*64, revision='b'*40,
                     pin_workflows={'a'*40: 'a'*64, 'b'*40: 'b'*64})
+        if name.startswith('local-'):
+            kind = initial['tasks']['rows'][0]['kind']
+            pool = dict(local_kinds=[kind], max_sandboxes=1, agents_per_sandbox=2, groups=[])
+            case['config'].update(kinds={kind: True}, sandbox_pool=pool)
+            case['pool_available'] = []
+            if mismatch:
+                case['pin_workflows']['a'*40] = 'b'*64
+            if name == 'local-contact-holds':
+                case['initial_files'] = {f'tables/{key}.json':
+                    base64.b64encode(json.dumps({key: []}).encode()).decode()
+                    for key in ('contacts', 'refusals')}
+            if name == 'local-cma-restart':
+                pool['groups'] = [dict(name='mail', kinds=['reply'], max_sandboxes=1)]
+                case['config']['kinds']['reply'] = True
+                case['steps'] = [dict(op='update', id='note-000', state='queued', data=dict(
+                    prompt='cached prompt', execution_restart='runtime-lost-1',
+                    execution_history=[dict(agent_id='agt_old', cleanup=dict(deleted=True))],
+                    recovery=dict(status='retry-scheduled', next_at=0, attempts=1)))]
         if name in {'successor-keeps-position', 'repeated-repins-and-recovery'}:
             case['steps'] = [dict(op='repin', id='note-000', workflow='b'*64, source='b'*40)]
         if name == 'repeated-repins-and-recovery':
@@ -101,11 +134,14 @@ class AdmissionTests(unittest.TestCase):
                         self.assertEqual(set(ids),{'contact','mathesis'})
                     elif name=='chain-blocked-downstream':
                         self.assertEqual(ids,['revision','new-note'])
-                    elif name=='chain-local-kinds-saved':
-                        self.assertEqual(ids,['reply','triage'])
-                        block=next(r['payload'] for r in case['expected_final_rows']['pipeline_state']['rows']
-                                   if r['key']=='credit_block')
-                        self.assertIsNone(block['probe_task'])
+                    elif name.startswith('chain-local-kinds-'):
+                        if name=='chain-local-kinds-saved':
+                            self.assertEqual(ids,['reply','triage'])
+                            block=next(r['payload'] for r in case['expected_final_rows']['pipeline_state']['rows']
+                                       if r['key']=='credit_block')
+                            self.assertIsNone(block['probe_task'])
+                        else:
+                            self.assertEqual(ids,['reply','science-a','triage','science-b'])
                         initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}
                         for row in rows:
                             if row['kind'] in case['config']['sandbox_pool']['local_kinds']:
@@ -116,6 +152,34 @@ class AdmissionTests(unittest.TestCase):
                         self.assertLess(ids.index('mathesis'),ids.index('new-note'))
                         if name=='chain-followup':
                             self.assertEqual(ids[3:6:2],['followup-note','followup-mathesis'])
+                elif name == 'local-queue-300-workflow-change':
+                    self.assertFalse(requests)
+                    self.assertEqual(len(rows), 308)
+                    by_id = {r['id']: r for r in rows}
+                    for index, original in enumerate(case['initial_rows']['tasks']['rows']):
+                        old = by_id[original['id']]
+                        if index >= 8:
+                            self.assertEqual(old, original)
+                            continue
+                        self.assertEqual(old['state'], 'superseded')
+                        self.assertEqual(old['data']['reason'], WORKFLOW_CHANGED)
+                        successor = by_id[old['data']['successor']]
+                        self.assertEqual(successor['state'], 'queued')
+                        self.assertEqual(successor['data']['queue_order'], index+1)
+                        self.assertEqual(successor['request']['workflow_hash'], case['workflow'])
+                elif name == 'local-cma-restart':
+                    self.assertEqual([r['id'] for r in requests], ['note-000'])
+                    self.assertEqual(rows[0]['state'], 'provisioning')
+                    self.assertEqual(rows[0]['data']['prompt'], 'cached prompt')
+                elif name == 'local-covered-answer':
+                    self.assertFalse(requests)
+                    self.assertEqual([r['state'] for r in rows], ['superseded', 'queued'])
+                    self.assertEqual(rows[0]['data']['superseded_by'], 'note-001')
+                elif name == 'local-contact-holds':
+                    self.assertFalse(requests)
+                    self.assertEqual([r['state'] for r in rows], ['held', 'held'])
+                    self.assertEqual(rows[0]['data']['excluded_contact_ids'], ['author'])
+                    self.assertIn('recipient_emails', rows[1]['data']['reason'])
                 elif name.startswith('queue-300'):
                     self.assertEqual([r['owner'] for r in requests], [f'owner-{i:03d}' for i in range(12)])
                     self.assertEqual(len(rows), 312)

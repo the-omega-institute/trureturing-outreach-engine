@@ -19,17 +19,42 @@ struct Fake {
 impl Exec for Fake {
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
+        // These tests supply a synthetic PID. Never send it a real signal.
+        let signals = match self.fault {
+            "race" => r#"printf '0\n' > "$lock/status"; return 1"#,
+            "deadline" => r#"printf '0\n' > "$lock/status"; return 0"#,
+            "owner" | "pgid" | "stuck" | "children" => {
+                r#"
+                if test "$1" = -0; then
+                    if test "$2" = "$pid"; then test ! -f "$lock/status"; return; fi
+                    test ! -f "$HOME/empty"; return
+                fi
+                echo "$*" >> "$HOME/signals"
+                if test "$1" = -KILL && test -f "$HOME/reap"; then touch "$HOME/empty"; fi
+            "#
+            }
+            _ => "",
+        };
+        let script = if signals.is_empty() {
+            script.to_owned()
+        } else {
+            format!(
+                "fixture_kill() {{\n{signals}\n}}\n{}",
+                script.replace("kill ", "fixture_kill ")
+            )
+        };
         let wire = Nyx {
             service: "fixture",
             principal: "operator",
         }
-        .command(script)?;
+        .command(&script)?;
         let args: Vec<_> = wire.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(args.len(), 7);
         assert_eq!(
-            &args[..5],
-            ["ssh", "exec", "fixture", "--principal", "operator"]
+            &args[..6],
+            ["ssh", "exec", "fixture", "--principal", "operator", "--"]
         );
-        assert!(args[5].len() < 65_536);
+        assert!(args[6].len() < 65_536);
         // The test sandbox disallows ps. Supply its two observations, but
         // still exercise the actual detached session, signals and cleanup.
         let shell = if Path::new("/bin/zsh").is_file() {
@@ -37,10 +62,23 @@ impl Exec for Fake {
         } else {
             "sh -c"
         };
-        let mut command = args[5]
+        let group = if self.fault == "pgid" {
+            "echo 7"
+        } else {
+            "echo \"$pid\""
+        };
+        let owner = if self.fault == "owner" {
+            "echo unrelated"
+        } else {
+            "echo worker \"$owner\""
+        };
+        let mut command = args[6]
             .replace("/bin/zsh -lc", shell)
-            .replace("ps -p \"$pid\" -o pgid=", "echo \"$pid\"")
-            .replace("ps -ww -p \"$pid\" -o command=", "echo \"$owner\"");
+            .replace("ps -p \"$pid\" -o pgid=", group)
+            .replace("ps -ww -p \"$pid\" -o command=", owner);
+        if self.fault == "oversize" && script.contains("wc -c") {
+            return Ok(format!("268435457\n{}", "0".repeat(64)));
+        }
         if self.fault == "upload" && script.contains("base64 -D") {
             command = command.replace("shasum -a 256", "echo bad");
         }
@@ -60,14 +98,18 @@ impl Exec for Fake {
             match self.fault {
                 "corrupt" => response.replace_range(..2, "AA"),
                 "truncate" => response.truncate(100),
+                "cancel-transfer" => fs::write(self.home.path().join("stop"), "")?,
                 _ => (),
             }
         }
         if self.fault == "launch" && script.contains("nohup") {
             return failure("Lost launch reply");
         }
-        if self.fault == "cancel" && script.contains("echo running") {
+        if matches!(self.fault, "cancel" | "no-logs") && script.contains("echo running") {
             fs::write(self.home.path().join("stop"), "")?;
+        }
+        if self.fault == "no-logs" && script.contains("wc -c") {
+            return failure("Unavailable logs");
         }
         if self.fault == "reserve" && script.contains("mkdir -p") {
             return failure("Lost reserve reply");
@@ -92,7 +134,7 @@ fn fake(fault: &'static str) -> Fake {
     fake
 }
 
-fn exercise(exec: &Fake, cmd: &str) -> Result<()> {
+fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
     let dir = exec.home.path();
     Run {
         exec,
@@ -101,21 +143,22 @@ fn exercise(exec: &Fake, cmd: &str) -> Result<()> {
         id: "job",
         revision: 42,
         token: "synthetic-nonce",
-        cancel: &dir.join("stop"),
+        cancel,
         interval: if exec.fault == "deadline" {
             Duration::from_secs(30)
         } else {
             Duration::from_millis(30)
         },
-        timeout: Some(Duration::from_secs(
-            if matches!(exec.fault, "timeout" | "deadline") {
-                1
-            } else {
-                15
-            },
-        )),
+        timeout: Some(match exec.fault {
+            "timeout" => Duration::from_secs(3),
+            "deadline" => Duration::from_millis(100),
+            _ => Duration::from_secs(30),
+        }),
     }
-    .execute(&["sh".into(), "-c".into(), cmd.into()])
+}
+
+fn exercise(exec: &Fake, cmd: &str) -> Result<()> {
+    runner(exec, &exec.home.path().join("stop")).execute(&["sh".into(), "-c".into(), cmd.into()])
 }
 
 fn cleaned(exec: &Fake) {
@@ -133,6 +176,8 @@ fn round_trip_large_compressed_files_and_detached_exit() {
         .read_exact(&mut payload)
         .unwrap();
     fs::write(path.join("prompt.txt"), &payload).unwrap();
+    fs::create_dir(path.join("deliverables")).unwrap();
+    fs::write(path.join("deliverables/stale"), "previous").unwrap();
     exercise(
         &exec,
         r#"
@@ -146,6 +191,11 @@ fn round_trip_large_compressed_files_and_detached_exit() {
     "#,
     )
     .unwrap();
+    assert!(!path.join("deliverables/stale").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("deliverables.superseded-synthetic-nonce/stale")).unwrap(),
+        "previous"
+    );
     assert_eq!(
         fs::read(path.join("deliverables/nested/file")).unwrap(),
         payload
@@ -174,8 +224,21 @@ fn round_trip_large_compressed_files_and_detached_exit() {
 }
 
 #[test]
+fn refuses_to_replace_a_backup_before_reserving() {
+    let exec = fake("");
+    let dir = exec.home.path();
+    fs::create_dir(dir.join("deliverables")).unwrap();
+    fs::create_dir(dir.join("deliverables.superseded-synthetic-nonce")).unwrap();
+    assert!(exercise(&exec, "exit 1").is_err());
+    assert!(dir.join("deliverables").is_dir());
+    assert!(exec.scripts.borrow().is_empty());
+}
+
+#[test]
 fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
-    for fault in ["reserve", "upload", "corrupt", "truncate", "link", "codex"] {
+    for fault in [
+        "reserve", "upload", "corrupt", "truncate", "link", "codex", "oversize",
+    ] {
         let exec = fake(fault);
         let command = match fault {
             "link" => {
@@ -186,6 +249,10 @@ fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
         };
         assert!(exercise(&exec, command).is_err(), "{fault}");
         assert!(!exec.home.path().join("result.json").exists());
+        if fault == "oversize" {
+            assert!(!exec.home.path().join("codex.jsonl").exists());
+            assert!(!exec.scripts.borrow().iter().any(|s| s.contains("dd if=")));
+        }
         if fault == "codex" {
             assert_eq!(
                 fs::read_to_string(exec.home.path().join("codex.stderr.log")).unwrap(),
@@ -198,17 +265,18 @@ fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
 
 #[test]
 fn timeout_cancellation_and_uncertain_launch_stop_only_the_recorded_group() {
-    for fault in ["timeout", "cancel", "launch"] {
+    for fault in ["timeout", "cancel", "no-logs", "launch"] {
         let exec = fake(fault);
         let error = exercise(
             &exec,
-            r#"trap 'touch "$HOME/stopped"; exit 0' TERM; sleep 30"#,
+            r#"trap 'touch "$HOME/stopped"; exit 0' TERM
+               echo started; echo diagnostic >&2; echo incomplete > result.json; sleep 30"#,
         )
         .unwrap_err();
         assert!(
             error.to_string().contains(match fault {
                 "timeout" => "timed out",
-                "cancel" => "interrupted",
+                "cancel" | "no-logs" => "interrupted",
                 _ => "Lost launch",
             }),
             "{error}"
@@ -218,19 +286,167 @@ fn timeout_cancellation_and_uncertain_launch_stop_only_the_recorded_group() {
         assert!(cleanup.contains("pid=$(cat \"$lock/pid\")"));
         assert!(cleanup.contains("kill -TERM \"-$pid\""));
         assert_eq!(scripts.iter().filter(|s| s.contains("nohup")).count(), 1);
+        if fault != "launch" {
+            assert_eq!(
+                scripts
+                    .iter()
+                    .filter(|s| s.contains("set -- codex.jsonl codex.stderr.log"))
+                    .count(),
+                1
+            );
+            assert!(!exec.home.path().join("result.json").exists());
+            if fault != "no-logs" {
+                assert!(exec.home.path().join("codex.jsonl").is_file());
+                assert!(exec.home.path().join("codex.stderr.log").is_file());
+            }
+        }
         if fault == "timeout" {
             assert!(exec.home.path().join("stopped").exists());
+            assert_eq!(
+                fs::read_to_string(exec.home.path().join("codex.stderr.log")).unwrap(),
+                "diagnostic\n"
+            );
         }
         cleaned(&exec);
     }
 }
 
 #[test]
+fn cancellation_during_transfer_recovers_only_logs() {
+    let exec = fake("cancel-transfer");
+    let error = exercise(
+        &exec,
+        "echo diagnostic >&2; mkdir deliverables; echo '{}' > result.json",
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Remote run interrupted");
+    let home = exec.home.path();
+    assert!(!home.join("result.json").exists());
+    assert!(!home.join("deliverables").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("codex.stderr.log")).unwrap(),
+        "diagnostic\n"
+    );
+    assert_eq!(
+        exec.scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("set -- codex.jsonl codex.stderr.log"))
+            .count(),
+        1
+    );
+    cleaned(&exec);
+}
+
+#[test]
+fn default_deadline_bounds_a_still_owned_worker() {
+    let exec = fake("children");
+    let cancel = exec.home.path().join("stop");
+    let mut run = runner(&exec, &cancel);
+    run.timeout = None;
+    run.reserve().unwrap();
+    fs::write(
+        exec.home.path().join("fixture root's/.job.lock/pid"),
+        "4242",
+    )
+    .unwrap();
+    let error = run.poll(4242, monotonic() - DEFAULT_TIMEOUT).unwrap_err();
+    assert_eq!(error.to_string(), "Remote Codex timed out");
+}
+
+#[test]
+fn poll_collects_a_status_written_during_the_liveness_check() {
+    let exec = fake("race");
+    let cancel = exec.home.path().join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    fs::write(
+        exec.home.path().join("fixture root's/.job.lock/pid"),
+        "4242",
+    )
+    .unwrap();
+    assert_eq!(run.poll(4242, monotonic()).unwrap(), 0);
+}
+
+#[test]
+fn reused_pid_or_wrong_group_never_receives_a_signal() {
+    for fault in ["owner", "pgid"] {
+        let exec = fake(fault);
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        run.reserve().unwrap();
+        fs::write(home.join("fixture root's/.job.lock/pid"), "4242").unwrap();
+        if fault == "owner" {
+            let error = run.poll(4242, monotonic()).unwrap_err();
+            assert!(error.to_string().contains("without a status"));
+        }
+        assert!(run.cleanup(Some(4242)).is_err());
+        assert!(!home.join("signals").exists());
+        assert!(home.join("fixture root's/job-r42").exists());
+    }
+}
+
+#[test]
+fn cleanup_requires_the_pid_record_for_a_known_launch() {
+    let exec = fake("");
+    let cancel = exec.home.path().join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    assert!(run.cleanup(Some(4242)).is_err());
+    assert!(exec.home.path().join("fixture root's/job-r42").exists());
+}
+
+#[test]
+fn completed_leader_requires_an_empty_group_before_removal() {
+    for fault in ["children", "stuck"] {
+        let exec = fake(fault);
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        run.reserve().unwrap();
+        let lock = home.join("fixture root's/.job.lock");
+        fs::write(lock.join("pid"), "4242").unwrap();
+        fs::write(lock.join("status"), "0").unwrap();
+        if fault == "children" {
+            fs::write(home.join("reap"), "").unwrap();
+            run.cleanup(Some(4242)).unwrap();
+            cleaned(&exec);
+        } else {
+            assert!(run.cleanup(Some(4242)).is_err());
+            assert!(lock.exists());
+            assert!(home.join("fixture root's/job-r42").exists());
+        }
+        let signals = fs::read_to_string(home.join("signals")).unwrap();
+        assert_eq!(
+            signals,
+            "-TERM -4242\n-KILL -4242\n".repeat(if fault == "children" { 1 } else { 3 })
+        );
+    }
+}
+
+#[test]
 fn status_written_between_polls_at_deadline_is_collected() {
     let exec = fake("deadline");
-    exercise(&exec, "sleep 0.2; echo '{}' > result.json").unwrap();
-    assert!(exec.home.path().join("result.json").is_file());
-    cleaned(&exec);
+    let cancel = exec.home.path().join("stop");
+    let run = runner(&exec, &cancel);
+    run.reserve().unwrap();
+    fs::write(
+        exec.home.path().join("fixture root's/.job.lock/pid"),
+        "4242",
+    )
+    .unwrap();
+    // The first probe reports running while committing status. The next
+    // probe must collect that status even though the interval exceeds the limit.
+    assert_eq!(run.poll(4242, monotonic()).unwrap(), 0);
+    assert_eq!(
+        exec.scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("echo running"))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -262,17 +478,7 @@ fn cleanup_does_not_delete_a_replacement_directory() {
     let root = exec.home.path().join("fixture root's");
     let directory = exec.home.path();
     let cancel = directory.join("stop");
-    let run = Run {
-        exec: &exec,
-        directory,
-        root: "~/fixture root's",
-        id: "job",
-        revision: 42,
-        token: "synthetic-nonce",
-        cancel: &cancel,
-        interval: Duration::from_secs(1),
-        timeout: None,
-    };
+    let run = runner(&exec, &cancel);
     run.reserve().unwrap();
     fs::rename(root.join("job-r42"), root.join("other")).unwrap();
     fs::create_dir(root.join("job-r42")).unwrap();
@@ -293,6 +499,9 @@ fn refuses_unowned_directory_and_traversal() {
     assert!(exercise(&exec, "exit 0").is_err());
     assert_eq!(fs::read_to_string(dir.join(".owner")).unwrap(), "elsewhere");
     assert!(!safe_id("../job"));
+    assert!(!safe_id("job-\u{ff10}"));
+    assert!(!safe_id("job-\u{00e9}"));
+    assert!(safe_id("job_1.a-2"));
     assert!(root_expression("~/a/../bad").is_err());
     assert!(root_expression("/").is_err());
 }

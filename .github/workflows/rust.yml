@@ -96,6 +96,8 @@ jobs:
         run: |
           python3 scenarios/runner.py
           python3 -m unittest discover -s managed/tests -p 'test_recording*.py'
+          python3 -m unittest discover -s managed/tests -p 'test_local_remote.py'
+          python3 -m unittest discover -s managed/tests -p 'test_local_run*.py'
       - name: Rust stage scenarios (including intake, inbound and GitHub issues)
         run: |
           python3 scenarios.py

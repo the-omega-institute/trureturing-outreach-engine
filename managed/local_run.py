@@ -38,12 +38,14 @@ GitHub connection instructions.
 REMOTE_RUNTIME = """REMOTE CODEX RUNTIME:
 Use the existing NyxID GitHub connection for all GitHub reads, including
 historical pins, Git trees, Contents API, blobs and private task Release assets.
-Use redirect-free API reads only. Follow the commit, tree, blob and integrity
+Use API reads only. Follow the commit, tree, blob and integrity
 checks below. For Contents and Releases use these additional GET requests.
 {route} "repos/$repo/contents/$path?ref=$sha"{via} --output json
 {route} "repos/$repo/releases/tags/$release_tag"{via} --output json
 Select the exact asset by name from the private repository's Release. Use its
-numeric asset_id and a new scratch file inside this workspace.
+numeric asset_id and a new scratch file inside this workspace. The proxy
+resolves the asset redirect server-side. Every asset read requires --stream.
+An asset read without --stream is invalid, even for JSON or text.
 {route} "repos/$repo/releases/assets/$asset_id"{via} -H "Accept: application/octet-stream" --stream > "$scratch"
 Verify the exact byte size and SHA-256 before use. Do not follow redirects,
 use browser download URLs or read raw credentials. If bytes are unavailable
@@ -409,6 +411,8 @@ def polish(result, directory, env, kind='reply'):
 
 def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None):
     require(row['id'] not in {'', '.', '..'} and Path(row['id']).name == row['id'], 'Unsafe local task directory')
+    if remote:
+        require(re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', row['id']), 'Invalid remote task identity')
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.lock').open('a') as lock:
@@ -449,12 +453,13 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         if not result_path.exists():
             cmd = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
                    '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true']
-            launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),))
+            launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),),
+                          start_new_session=True)
             if remote:
                 cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
                 request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout}
                 process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
-                                         capture_output=True, start_new_session=True, **launch)
+                                         capture_output=True, **launch)
                 if process.returncode == 2:
                     raise CleanupUnconfirmed('Remote cleanup unconfirmed for ' + row['id'])
                 require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
@@ -466,7 +471,10 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     try:
                         require(process.wait(timeout=timeout) == 0, 'Codex failed; inspect the private run logs')
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                         process.wait()
                         raise ValueError('Local Codex timed out') from None
         session = None
@@ -518,7 +526,7 @@ def remote_options(command):
         command.add_argument('--remote-' + flag, default=os.environ.get(key, default), help='Environment ' + key)
     command.add_argument('--timeout-seconds', '--timeout', type=int,
                          default=os.getenv('OUTREACH_CODEX_TIMEOUT_SECONDS'),
-                         help='Main Codex time limit in either lane (default unlimited)')
+                         help='Main Codex time limit (default 10800 seconds remotely, unlimited locally)')
     command.add_argument('--remote-poll-seconds', type=int, default=os.getenv('OUTREACH_REMOTE_POLL_SECONDS', '30'))
 
 
@@ -576,6 +584,27 @@ def pool_adapter(args, kinds, releases, opts):
                 'min_free_percent': args.min_free_percent}
     jobs = {}
     failed = []
+    cleanup_error = None
+
+    def collect(wait=False):
+        nonlocal cleanup_error
+        staged = 0
+        for task_id, (key, job) in list(jobs.items()):
+            if wait or job.done():
+                del jobs[task_id]
+                error = job.exception()
+                if error is None:
+                    staged += 1
+                else:
+                    failed.append(key)
+                    if isinstance(error, CleanupUnconfirmed) and cleanup_error is None:
+                        cleanup_error = error
+        return staged
+
+    def stopping():
+        return cancel.exists() or any(job.done() and isinstance(job.exception(), CleanupUnconfirmed)
+                                      for _, job in jobs.values())
+
     with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
          subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           start_new_session=True, env=env_without_review_key()) as scheduler:
@@ -585,47 +614,50 @@ def pool_adapter(args, kinds, releases, opts):
             send(settings)
             for request in scheduler.stdout:
                 require(json.loads(request) == 'snapshot', 'Unexpected pool request')
-                staged = 0
-                for task_id, job in list(jobs.items()):
-                    if job.done():
-                        del jobs[task_id]
-                        if isinstance(job.exception(), CleanupUnconfirmed):
-                            raise job.exception()
-                        if job.exception():
-                            failed.append(task_id)
-                        else:
-                            staged += 1
+                staged = collect()
+                if cleanup_error is not None:
+                    # The shared cancel file is reserved for operator interruption.
+                    collect(wait=True)
+                    send({'failed': failed, 'stop': True})
+                    break
                 with ExitStack() as stack:
-                    try:
-                        ledger, rows, created = stack.enter_context(snapshot(releases))
-                        selected = {r['id']: r for r in selection(rows, kinds, created)}
-                        config = control.load_config(control.ROOT)
-                        capacity = control.oracle_capacity_snapshot(ledger.tasks)
-                        ok = True
-                    except Exception:
-                        selected = {}
-                        ok = False
-                    send({'ordered': list(selected), 'active': list(jobs), 'staged': staged,
+                    selected = {}
+                    ok = None
+                    if len(jobs) < args.max_parallel and not stopping():
+                        try:
+                            ledger, rows, created = stack.enter_context(snapshot(releases))
+                            config = control.load_config(control.ROOT)
+                            capacity = control.oracle_capacity_snapshot(ledger.tasks)
+                            selected = {r['id']: r for r in selection(rows, kinds, created)}
+                            ok = True
+                        except Exception:
+                            ok = False
+                    ordered = [{'id': key, 'revision': row['revision']} for key, row in selected.items()]
+                    send({'ordered': ordered, 'active': list(jobs), 'staged': staged,
                           'failed': failed, 'snapshot_ok': ok})
                     failed = []
                     step = json.loads(scheduler.stdout.readline())
                     print(canonical(step['status']), flush=True)
                     for task_id in step['start']:
-                        if cancel.exists():
+                        if stopping():
                             break
+                        key = {'id': task_id, 'revision': selected[task_id]['revision']}
                         try:
                             row = prepare(selected[task_id], ledger, config)
-                            jobs[task_id] = workers.submit(execute, row, releases,
-                                                           args.workspace / 'local-runs' / task_id,
-                                                           config, capacity, **opts)
+                            if stopping():
+                                break
+                            job = workers.submit(execute, row, releases, args.workspace / 'local-runs' / task_id,
+                                                 config, capacity, **opts)
+                            jobs[task_id] = (key, job)
                         except Exception:
-                            failed.append(task_id)
+                            failed.append(key)
             require(scheduler.wait() == 0, 'Native pool scheduler failed')
         finally:
-            cancel.touch()
-    for job in jobs.values():
-        if isinstance(job.exception(), CleanupUnconfirmed):
-            raise job.exception()
+            if cleanup_error is None:
+                cancel.touch()
+    collect(wait=True)
+    if cleanup_error is not None:
+        raise cleanup_error
 
 
 def main(argv=None):

@@ -516,6 +516,8 @@ checks outputs, performs any letter polish, preserves Release artifacts and
 signs and stages the same `local-result` request. Only the coordinator can
 admit it. The usual `--task` batching, `--parallel`, revision checks and
 explicit `--takeover` for eligible failed rows still apply.
+Reply and firstcontact polishing still runs Codex on the local machine,
+even with remote execution. Install Codex locally for these tasks.
 
 ```sh
 python3 -m managed.local_run run --task "$TASK" --workspace "$WORKSPACE" \
@@ -539,12 +541,12 @@ expansion on the remote machine.
 | `--remote-reasoning-effort` | `OUTREACH_REMOTE_REASONING_EFFORT` | `high` |
 | `--remote-github-connection` | `OUTREACH_REMOTE_GITHUB_CONNECTION` | Configured GitHub service or CMA default |
 | `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
-| `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | Unlimited in both lanes, independent of letter polish |
+| `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | 10,800 seconds remotely, unlimited locally, independent of letter polish |
 
 The operator needs a logged-in NyxID CLI. The remote account needs Codex
 and Node on its login PATH, NyxID access to the selected GitHub connection,
 `/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
-`dd`. The remote prompt uses sequential, redirect-free GitHub API reads
+`dd`. The remote prompt uses sequential GitHub API reads
 through NyxID for pinned commits, trees, Contents, blobs and private task
 Releases. For example, after resolving the exact Release asset ID, use the
 selected connection and its configured user service ID when present.
@@ -556,36 +558,60 @@ nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
 ```
 
 Omit `--via-service` and its value if the connection has no selected ID.
-Verify size and SHA-256 before reading the asset. Never follow a browser
-download link or forward a credential.
+The proxy resolves GitHub's asset redirect server-side. An asset read
+without `--stream` is invalid, including for JSON and text. It can alter
+binary bytes or append a newline. Verify size and SHA-256 before using the
+asset. Never follow a browser download link or forward a credential.
 
-The native executor uses only `nyxid ssh exec`, without forwarded stdin.
-It reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
+The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
+without forwarded stdin. Before reserving a new run it moves any previous
+local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
+preserve that directory it stops before making a reservation. The executor
+reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
 root. Only `binding.json`, `context.json` and `prompt.txt` go up, in chunks
 of at most 40,000 base64 characters. The remote verifies SHA-256 before
 extraction. A detached login shell records the PID and exit status. The
 operator downloads `result.json`, `deliverables/` when present, `codex.jsonl`
 and `codex.stderr.log` in 512 KiB slices, verifies SHA-256 locally and rejects
-links and unexpected paths. A failed Codex exit returns only logs. A verified
-result can resume local staging, and `staged.json` prevents a second submission.
+links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
+extracted and 20,000 entries. The executor checks the entire archive before
+installing any files and installs `result.json` last. A failed Codex exit
+returns only logs. A verified result can resume local staging, and
+`staged.json` prevents a second submission.
 
-The pool refreshes the ordered selection every step, with mail first and
-oldest creation time first within each group. Use the same workspace and
-remote root for cooperating executors. Local locks cover execution through
-staging. A busy remote reservation cannot be taken over. The pool refills
-to the minimum when eligible work exists and adds at most one more worker
-per step when `memory_pressure` reports at least the configured percentage
-free. An unavailable reading blocks expansion. A drop in free memory leaves
-running work alone. Failed candidates wait five minutes before reconsideration.
-One JSON line per step reports counts, snapshot health and the free percentage
-when sampled. The pool stays available when the selection empties.
+The pool refreshes the ordered selection when it has open slots, with mail
+first and oldest creation time first within each group. Use the same workspace
+and remote root for cooperating executors. Local locks cover execution through
+staging. A busy remote reservation cannot be taken over. Before starting work
+the pool samples `memory_pressure`. Below the free-memory floor it starts
+nothing. An unknown reading or a reading exactly at the floor allows refills
+up to the minimum. Above the floor it can refill to the minimum, then add
+at most one worker per subsequent sample up to the maximum. Falling memory
+never stops active work. Each JSON status line reports counts, snapshot
+health (`null` when skipped) and the free percentage when sampled.
+
+Failed preparation or execution starts a five-minute cooldown for that task
+revision. The pool stops retrying after three failures, including across
+pool restarts. Each failure creates one empty marker under
+`local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
+the pool and remove only the markers for the affected revision. For example,
+for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
+directory. Leave the binding, logs, outputs and staging receipt intact.
+Other revisions have their own counts.
 
 SIGINT or SIGTERM stops admission and asks each worker to clean up. On
-timeout or interruption the executor checks the recorded PID, group and
-reservation token before signaling its own process group. Cleanup also runs
-after success and errors. If NyxID cannot confirm cleanup, reconcile the
-original task directory and lock with the recorded owner and PID before
-retrying. Never remove another run's lock or stop processes by name.
+timeout or interruption the remote executor tries once to retrieve only
+the logs before cleanup. Polling checks the worker's owner token and
+rechecks the exit status if the worker disappears. Cleanup checks a live
+leader's PID, group and owner, and signals only the recorded process group.
+Even after success it sends TERM and then KILL if needed to remaining
+members and confirms the group is empty before removing the run. A local
+Codex timeout also kills the recorded local process group.
+
+If NyxID cannot confirm cleanup, the pool stops admitting tasks and lets
+other workers finish before reporting the error. Reconcile the original
+task directory and lock with the recorded owner and PID before retrying.
+Never remove another run's lock or stop processes by name.
 
 ## Daily judgment over held replies
 

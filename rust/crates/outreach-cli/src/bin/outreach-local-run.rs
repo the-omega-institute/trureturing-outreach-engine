@@ -2,7 +2,7 @@
 //! for ordered IDs and dispatches to the very same execute() as a single run.
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
 use outreach_core::{
-    local_pool::{Pool, free_percent},
+    local_pool::{Candidate, MAX_FAILURES, Pool, free_percent},
     object, string,
 };
 use outreach_live::local_run::{Exec, Nyx, Result, Run, monotonic, safe_id, wait};
@@ -11,7 +11,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, BufRead, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -39,12 +39,62 @@ fn strings(v: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
-fn available(runs: &Path, id: &str) -> bool {
-    if !safe_id(id) {
-        return false;
+fn candidates(v: &Value) -> Result<Vec<Candidate>> {
+    v.as_array()
+        .ok_or("Expected task revisions")?
+        .iter()
+        .map(|row| {
+            Ok(Candidate {
+                id: row["id"].as_str().ok_or("Missing task ID")?.to_owned(),
+                revision: row["revision"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or("Missing revision")?,
+            })
+        })
+        .collect()
+}
+
+fn attempts(runs: &Path, task: &Candidate) -> Result<PathBuf> {
+    if !safe_id(&task.id) {
+        return Err("Invalid task ID".into());
     }
-    let dir = runs.join(id);
-    if dir.is_symlink() || dir.join("staged.json").exists() {
+    let dir = runs.join(&task.id);
+    let attempts = dir.join("attempts");
+    if dir.is_symlink() || attempts.is_symlink() {
+        return Err("Unsafe attempts directory".into());
+    }
+    Ok(attempts)
+}
+
+fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
+    dir.join(format!("r{}-{number}", task.revision))
+}
+
+fn record_failure(runs: &Path, task: &Candidate) -> Result<()> {
+    let dir = attempts(runs, task)?;
+    fs::create_dir_all(&dir)?;
+    // Exclusive creation counts concurrent reports without a read/modify/write race.
+    for number in 1..=MAX_FAILURES {
+        match File::create_new(marker(&dir, task, number)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn available(runs: &Path, task: &Candidate) -> bool {
+    let Ok(attempts) = attempts(runs, task) else {
+        return false;
+    };
+    let dir = runs.join(&task.id);
+    if dir.join("staged.json").exists()
+        || marker(&attempts, task, MAX_FAILURES)
+            .try_exists()
+            .unwrap_or(true)
+    {
         return false;
     }
     // Advisory preflight only. execute() holds the definitive flock through staging.
@@ -76,12 +126,18 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
     while !cancel.try_exists()? {
         emit(string("snapshot"))?;
         let snapshot = read()?;
+        let failed = candidates(&snapshot["failed"])?;
+        for task in &failed {
+            record_failure(&runs, task)?;
+        }
+        if snapshot["stop"] == true {
+            break;
+        }
         let active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
-        let failed = strings(&snapshot["failed"])?;
-        let ordered = strings(&snapshot["ordered"])?;
+        let ordered = candidates(&snapshot["ordered"])?;
         let step = pool.step(
             start.elapsed().as_secs(),
-            ordered.into_iter().filter(|id| available(&runs, id)),
+            ordered.into_iter().filter(|task| available(&runs, task)),
             &active,
             &failed,
             || free_percent(&exec.execute("LC_ALL=C memory_pressure").ok()?),
@@ -172,5 +228,35 @@ fn main() {
         } else {
             1
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_failures_survive_restart_and_only_block_the_failed_revision() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path().join("local-runs");
+        let mut task = Candidate {
+            id: "job".into(),
+            revision: 4,
+        };
+        for _ in 0..3 {
+            assert!(available(&runs, &task));
+            record_failure(&runs, &task).unwrap();
+        }
+        assert!(!available(&runs, &task));
+        record_failure(&runs, &task).unwrap();
+        assert_eq!(runs.join("job/attempts").read_dir().unwrap().count(), 3);
+        task.revision = 5;
+        assert!(available(&runs, &task));
+        task.revision = 4;
+        fs::remove_dir_all(runs.join("job/attempts")).unwrap();
+        assert!(available(&runs, &task));
+        task.id = "../other".into();
+        assert!(!available(&runs, &task));
+        assert!(record_failure(&runs, &task).is_err());
     }
 }

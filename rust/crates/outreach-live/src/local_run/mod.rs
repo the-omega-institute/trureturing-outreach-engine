@@ -4,8 +4,15 @@
 mod tests;
 mod transfer;
 mod transport;
-use std::{path::Path, thread, time::Duration};
+use std::{
+    fs, io,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 pub use transport::{Exec, Nyx, monotonic};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn failure<T>(reason: &'static str) -> Result<T> {
@@ -18,8 +25,10 @@ fn quote(s: &str) -> String {
 
 pub fn safe_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
-        && id.chars().count() <= 120
-        && id.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+        && id.len() <= 120
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 fn root_expression(root: &str) -> Result<String> {
@@ -60,21 +69,43 @@ impl<E: Exec> Run<'_, E> {
         }
         Ok(format!(
             r#"root={}
-run="$root/{}-r{}"
-lock="$root/.{}.lock"
+run="$root"/{}
+lock="$root"/{}
 owner={}
 test ! -L "$root"
 run_identity() {{
     test -d "$run" && test ! -L "$run" || return 1
     perl -e 'my @s = lstat($ARGV[0]); die unless @s; print "$s[0]:$s[1]"' "$run"
 }}
+owns_worker() {{
+    command=$(ps -ww -p "$pid" -o command=) || return 1
+    case "$command" in *" $owner"|"$owner") return 0;; *) return 1;; esac
+}}
 "#,
             root_expression(self.root)?,
-            self.id,
-            self.revision,
-            self.id,
+            quote(&format!("{}-r{}", self.id, self.revision)),
+            quote(&format!(".{}.lock", self.id)),
             quote(self.token)
         ))
+    }
+
+    fn supersede_deliverables(&self) -> Result<()> {
+        let current = self.directory.join("deliverables");
+        let saved = self
+            .directory
+            .join(format!("deliverables.superseded-{}", self.token));
+        // Inspect the directory entries themselves, including dangling links.
+        match current.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => (),
+        }
+        match saved.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(current, saved)?,
+            Err(e) => return Err(e.into()),
+            Ok(_) => return failure("Superseded deliverables already exist"),
+        }
+        Ok(())
     }
 
     fn reserve(&self) -> Result<()> {
@@ -114,6 +145,14 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
     fn check_cancelled(&self) -> Result<()> {
         if self.cancel.try_exists()? {
             return failure("Remote run interrupted");
+        }
+        Ok(())
+    }
+
+    fn check_active(&self, start: Instant) -> Result<()> {
+        self.check_cancelled()?;
+        if start.elapsed() >= self.timeout.unwrap_or(DEFAULT_TIMEOUT) {
+            return failure("Remote Codex timed out");
         }
         Ok(())
     }
@@ -159,17 +198,21 @@ echo "$pid"
             .ok_or_else(|| "Invalid Codex PID".into())
     }
 
-    fn poll(&self, pid: u32) -> Result<u8> {
-        let start = monotonic();
+    fn poll(&self, pid: u32, start: Instant) -> Result<u8> {
+        let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
         loop {
             self.check_cancelled()?;
+            let final_poll = start.elapsed() >= timeout;
             let response = self.call(&format!(
                 r#"
-test "$(cat "$lock/pid")" = {pid}
+pid={}
+test "$(cat "$lock/pid")" = "$pid"
 if test -f "$lock/status"; then cat "$lock/status"
-elif kill -0 {pid} 2>/dev/null; then echo running
+elif kill -0 "$pid" 2>/dev/null && owns_worker; then echo running
+elif test -f "$lock/status"; then cat "$lock/status"
 else echo lost; fi
-"#
+"#,
+                quote(&pid.to_string())
             ))?;
             if response.trim() != "running" {
                 return response
@@ -179,37 +222,50 @@ else echo lost; fi
             }
             // A short run may finish between the previous poll and the
             // deadline, especially when the interval exceeds the limit.
-            if self.timeout.is_some_and(|t| start.elapsed() >= t) {
+            if final_poll {
                 return failure("Remote Codex timed out");
             }
-            let remaining = self
-                .timeout
-                .map_or(self.interval, |t| t.saturating_sub(start.elapsed()));
+            let remaining = timeout.saturating_sub(start.elapsed());
             wait(self.cancel, self.interval.min(remaining));
         }
     }
 
     fn cleanup(&self, pid: Option<u32>) -> Result<()> {
-        let expected = pid.map_or_else(String::new, |p| format!("test \"$pid\" = {p}"));
+        let expected = quote(&pid.map(|p| p.to_string()).unwrap_or_default());
         let script = format!(
             r#"{}
+expected={expected}
+group_alive() {{
+    # Some sh builtins require the negative PID directly after the signal.
+    kill -0 -- "-$pid" 2>/dev/null || kill -0 "-$pid" 2>/dev/null
+}}
+check_leader() {{
+    if kill -0 "$pid" 2>/dev/null; then
+        group=$(ps -p "$pid" -o pgid= | tr -d ' ') || :
+        if test "$group" != "$pid" || ! owns_worker; then
+            ! kill -0 "$pid" 2>/dev/null || exit 1
+        fi
+    fi
+}}
 if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat "$lock/owner")" != "$owner"; then :; else
-    if test -f "$lock/pid" && test ! -f "$lock/status"; then
+    if test -n "$expected" || test -f "$lock/pid"; then
+        test ! -L "$lock/pid"
         pid=$(cat "$lock/pid")
         case "$pid" in ''|*[!0-9]*) exit 1;; esac
         test "$pid" -gt 1
-        {expected}
-        if kill -0 "$pid" 2>/dev/null; then
-            group=$(ps -p "$pid" -o pgid= | tr -d ' ') || :
-            command=$(ps -ww -p "$pid" -o command=) || :
-            case "$command" in
-                *"$owner"*) test "$group" = "$pid"
-                    kill -TERM "-$pid" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null || exit 1
-                    sleep 1
-                    kill -KILL "-$pid" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null || exit 1 ;;
-                *) test -f "$lock/status" || ! kill -0 "$pid" 2>/dev/null || exit 1 ;;
-            esac
+        test -z "$expected" || test "$pid" = "$expected"
+        check_leader
+        # A completed leader can leave children in its session.
+        if group_alive; then
+            kill -TERM "-$pid" 2>/dev/null || ! group_alive || exit 1
+            sleep 1
+            if group_alive; then
+                check_leader
+                kill -KILL "-$pid" 2>/dev/null || ! group_alive || exit 1
+                sleep 1
+            fi
         fi
+        ! group_alive || exit 1
     fi
     if test -e "$run" || test -L "$run"; then
         test -s "$lock/identity"
@@ -234,20 +290,30 @@ fi
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
+        let start = monotonic();
         self.check_cancelled()?;
+        self.paths()?; // Validate the token before using it in a local filename.
+        self.supersede_deliverables()?;
         let mut pid = None;
         let result = (|| {
             self.reserve()?;
-            self.upload()?;
-            self.check_cancelled()?;
+            self.upload(start)?;
+            self.check_active(start)?;
             let handle = self.launch(argv)?;
             pid = Some(handle);
-            let status = self.poll(handle)?;
-            self.download(status == 0)?;
+            let status = self.poll(handle, start).inspect_err(|_| {
+                // Preserve diagnostics before cleanup without masking the cause.
+                let _ = self.download(false);
+            })?;
             if status != 0 {
+                self.download(false)?;
                 return failure("Remote Codex failed; inspect private run logs");
             }
-            Ok(())
+            self.download(true).inspect_err(|_| {
+                if self.cancel.exists() {
+                    let _ = self.download(false);
+                }
+            })
         })();
         // An exec reply can be lost after mkdir or launch. Reconcile even an
         // uncertain attempt by its original token, never by starting it again.

@@ -5,10 +5,13 @@ import fcntl
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -301,6 +304,7 @@ class LocalRunTests(unittest.TestCase):
         def launch(command, **kwargs):
             self.assertEqual(command[:5], ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check'])
             self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+            self.assertTrue(kwargs['start_new_session'])
             self.assertEqual(kwargs['cwd'], self.directory)
             self.assertNotIn('OUTREACH_REVIEW_KEY', kwargs['env'])
             kwargs['stdout'].write(canonical({'type': 'thread.started', 'thread_id': 'fixture-session'}) + '\n')
@@ -317,6 +321,32 @@ class LocalRunTests(unittest.TestCase):
         self.assertEqual(envelope['session_id'], 'fixture-session')
         self.assertTrue(receipt['asset'].startswith('local-result-'))
         self.assertEqual(self.ledger.tasks.get(self.row['id']), self.row)
+
+    def test_local_timeout_kills_the_recorded_group_and_releases_inherited_lock(self):
+        popen = subprocess.Popen
+        def launch(command, **kwargs):
+            self.assertEqual(command[0], 'codex')
+            self.assertTrue(kwargs['start_new_session'])
+            # Start the timeout only once the child has inherited the lock.
+            kwargs['stdout'] = subprocess.PIPE
+            process = popen(['sh', '-c', 'sleep 10 & echo "$!"; wait'], **kwargs)
+            with process.stdout as ready:
+                self.assertTrue(ready.readline().strip().isdigit())
+            return process
+        with patch.object(subprocess, 'Popen', side_effect=launch), \
+             patch.object(os, 'killpg', wraps=os.killpg) as kill, self.assertRaisesRegex(ValueError, 'timed out'):
+            local_run.execute(self.row, self.remote, self.directory, {}, None, timeout=0.05)
+        kill.assert_called_once_with(int((self.directory / 'pid').read_text()), signal.SIGKILL)
+        with (self.directory / '.lock').open() as lock:
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail('Child retained the task lock')
+                    time.sleep(0.01)
 
     def test_executor_takeover_writes_failed_execution_binding(self):
         self.failed_row()

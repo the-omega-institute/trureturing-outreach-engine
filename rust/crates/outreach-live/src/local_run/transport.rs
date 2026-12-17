@@ -56,6 +56,7 @@ impl Nyx<'_> {
                 self.service,
                 "--principal",
                 self.principal,
+                "--",
                 &command,
             ])
             .stdin(Stdio::null())

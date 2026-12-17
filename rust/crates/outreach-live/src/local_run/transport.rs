@@ -2,7 +2,7 @@ use super::{Result, failure, quote};
 use outreach_canon::parse_unique;
 use regex::Regex;
 use std::{
-    cell::RefCell,
+    fmt,
     io::{self, Read},
     process::{Command, Stdio},
     sync::{LazyLock, mpsc},
@@ -13,13 +13,10 @@ use std::{
 pub trait Exec {
     fn execute(&self, script: &str) -> Result<String>;
 
-    fn free_percent(&self) -> Option<u8> {
-        outreach_core::local_pool::free_percent(&self.execute("LC_ALL=C memory_pressure").ok()?)
-    }
-
-    /// The first provider rejection since the caller last collected diagnostics.
-    fn take_rejection(&self) -> Option<NyxRejection> {
-        None
+    fn free_percent(&self) -> Result<Option<u8>> {
+        Ok(outreach_core::local_pool::free_percent(
+            &self.execute("LC_ALL=C memory_pressure")?,
+        ))
     }
 
     fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
@@ -33,7 +30,6 @@ pub trait Exec {
 pub struct Nyx<'a> {
     service: &'a str,
     principal: &'a str,
-    rejection: RefCell<Option<NyxRejection>>,
 }
 
 /// Private attempt metadata. Never forward the provider's response to stdout.
@@ -44,6 +40,14 @@ pub struct NyxRejection {
     pub message: Option<String>,
 }
 
+impl fmt::Display for NyxRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NyxID exec failed")
+    }
+}
+
+impl std::error::Error for NyxRejection {}
+
 const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
 
 fn validation_message(message: &str) -> bool {
@@ -53,53 +57,31 @@ fn validation_message(message: &str) -> bool {
             || message.starts_with("Forbidden: Command contains a blocked pattern:"))
 }
 
-fn rejection(stderr: &[u8], stdout: &str) -> Option<NyxRejection> {
+fn rejection(stderr: &[u8]) -> Option<NyxRejection> {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:HTTP(?:/[0-9.]+)?(?: error)?|status(?: code)?|API error)",
-            r"[\s:=(]*([45][0-9]{2})\b"
-        ))
-        .expect("HTTP status pattern")
+        Regex::new(r"(?m)^Error: \S+ failed \(HTTP ([45][0-9]{2})\b(.*)")
+            .expect("NyxID error prefix")
     });
-    let mut class = NyxRejection::default();
-    for text in [String::from_utf8_lossy(stderr).as_ref(), stdout] {
-        if text.len() as u64 > DIAGNOSTIC_LIMIT {
-            continue;
-        }
-        let (prefix, json) = text.split_at(text.find('{').unwrap_or(text.len()));
-        if class.http_status.is_none()
-            && let Some(captures) = STATUS.captures(prefix)
-        {
-            class.http_status = captures[1].parse().ok();
-        }
-        if let Some(end) = json.rfind('}')
-            && let Ok(value) = parse_unique(&json[..=end])
-            && value["error"].is_string()
-        {
-            class.error_code = class
-                .error_code
-                .or_else(|| value["error_code"].as_u64().and_then(|n| n.try_into().ok()));
-            class.http_status = class.http_status.or_else(|| {
-                ["http_status", "status"].into_iter().find_map(|key| {
-                    value[key]
-                        .as_u64()
-                        .filter(|n| (400..600).contains(n))
-                        .map(|n| n as u16)
-                })
-            });
+    let captures = STATUS.captures(std::str::from_utf8(stderr).ok()?)?;
+    let status = captures[1].parse().ok()?;
+    let mut class = NyxRejection {
+        http_status: Some(status),
+        ..Default::default()
+    };
+    // Do not borrow JSON from another line, even on a matching CLI error.
+    if let Some((_, body)) = captures[2].split_once("):")
+        && let Ok(value) = parse_unique(body.trim())
+        && value["error"].is_string()
+    {
+        class.error_code = value["error_code"].as_u64().and_then(|n| n.try_into().ok());
+        if matches!(status, 400 | 403) {
             class.message = value["message"]
                 .as_str()
                 .filter(|m| validation_message(m))
                 .map(str::to_owned);
         }
-        if class.http_status.is_some() && class.error_code.is_some() {
-            break;
-        }
     }
-    if !matches!(class.http_status, Some(400 | 403)) {
-        class.message = None;
-    }
-    (class != NyxRejection::default()).then_some(class)
+    Some(class)
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -152,11 +134,7 @@ pub(super) fn wrapped_command(script: &str) -> Result<String> {
 
 impl<'a> Nyx<'a> {
     pub fn new(service: &'a str, principal: &'a str) -> Self {
-        Self {
-            service,
-            principal,
-            rejection: RefCell::new(None),
-        }
+        Self { service, principal }
     }
 
     pub(super) fn command(&self, script: &str) -> Result<Command> {
@@ -186,10 +164,6 @@ impl<'a> Nyx<'a> {
 }
 
 impl Exec for Nyx<'_> {
-    fn take_rejection(&self) -> Option<NyxRejection> {
-        self.rejection.take()
-    }
-
     fn execute(&self, script: &str) -> Result<String> {
         self.execute_until(script, monotonic() + Duration::from_secs(60))
     }
@@ -234,10 +208,13 @@ impl Exec for Nyx<'_> {
         };
         let output = read_after_exit(reader, deadline);
         if !status.success() {
-            if self.rejection.borrow().is_none() {
-                let stderr = read_after_exit(errors, deadline).unwrap_or_default();
-                *self.rejection.borrow_mut() =
-                    rejection(&stderr, output.as_deref().unwrap_or_default());
+            // A failed remote command can forward both streams. Only a CLI
+            // rejection has known-empty stdout and a matching stderr line.
+            if matches!(output.as_deref(), Ok(""))
+                && let Ok(stderr) = read_after_exit(errors, deadline)
+                && let Some(class) = rejection(&stderr)
+            {
+                return Err(class.into());
             }
             return failure("NyxID exec failed");
         }
@@ -269,6 +246,20 @@ fn read_after_exit<T>(reader: mpsc::Receiver<std::io::Result<T>>, deadline: Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nyxid_accepts_8192_characters_and_refuses_8193() {
+        // Observed on 18 Dec 2026. Count the complete ASCII wire argument.
+        let overhead = wrapped_command("").unwrap().len();
+        let mut script = "x".repeat(8192 - overhead);
+        assert_eq!(wrapped_command(&script).unwrap().chars().count(), 8192);
+        script.push('x');
+        assert_eq!(overhead + script.len(), 8193);
+        assert_eq!(
+            wrapped_command(&script).unwrap_err().to_string(),
+            "NyxID exec command exceeds the limit"
+        );
+    }
 
     #[test]
     fn limit_applies_to_the_final_quoted_argument() {
@@ -315,23 +306,45 @@ mod tests {
         }
     }
 
+    fn cli_error(status: u16, body: &str) -> NyxRejection {
+        let reason = match status {
+            400 => "Bad Request",
+            403 => "Forbidden",
+            _ => "Error",
+        };
+        let stderr = format!("Error: /ssh/fixture/exec failed (HTTP {status} {reason}): {body}\n");
+        rejection(stderr.as_bytes()).unwrap()
+    }
+
     #[test]
     fn only_bounded_top_level_validation_messages_on_400_or_403_survive() {
-        for (status, message) in [
-            (400, "Validation error: command exceeds 8192 characters"),
-            (403, "Forbidden: Command contains a blocked pattern: dd if="),
+        for (status, code, message) in [
+            (
+                400,
+                1008,
+                "Validation error: command must not exceed 8192 characters",
+            ),
             (
                 403,
+                1002,
+                "Forbidden: Command contains a blocked pattern: dd if=",
+            ),
+            (
+                403,
+                1002,
                 "Forbidden: Command contains a blocked pattern: new rule",
             ),
         ] {
             let body = format!(
-                r#"{{"error":"fixture","error_code":1002,"message":"{message}","token":"private"}}"#
+                r#"{{"error":"fixture","error_code":{code},"message":"{message}","token":"private"}}"#
             );
-            let class = rejection(format!("HTTP {status}").as_bytes(), &body).unwrap();
+            let class = cli_error(status, &body);
+            assert_eq!(class.http_status, Some(status));
+            assert_eq!(class.error_code, Some(code));
             assert_eq!(class.message.as_deref(), Some(message));
-            for prefix in ["", "HTTP 401", "HTTP 429", "HTTP 500"] {
-                assert_eq!(rejection(prefix.as_bytes(), &body).unwrap().message, None);
+            assert_eq!(class.to_string(), "NyxID exec failed");
+            for other in [401, 429, 500] {
+                assert_eq!(cli_error(other, &body).message, None);
             }
         }
         for body in [
@@ -346,40 +359,46 @@ mod tests {
                 "x".repeat(512)
             ),
         ] {
-            assert_eq!(rejection(b"HTTP 403", body).unwrap().message, None);
+            assert_eq!(cli_error(403, body).message, None);
         }
     }
 
     #[test]
-    fn other_nyxid_responses_keep_only_numeric_metadata() {
-        let json = r#"{"error":"validation_error","error_code":1008,"message":"HTTP 500 secret"}"#;
-        let expected = Some(NyxRejection {
-            http_status: Some(400),
-            error_code: Some(1008),
-            message: None,
-        });
-        for prefix in [
+    fn remote_output_is_not_a_cli_rejection() {
+        for line in [
+            "exit status 404",
+            r#"{"error":"x","error_code":7}"#,
+            r#"{"error":"validation_error","status":400,"error_code":1008}"#,
             "HTTP 400",
             "HTTP/1.1 400 Bad Request",
             "API error (400)",
             "status code: 400",
+            "Error: HTTP 429 Too Many Requests",
+            "nested Error: /ssh/fixture/exec failed (HTTP 400 Bad Request)",
+            "Error: two words failed (HTTP 403 Forbidden)",
+            "Error: /ssh/fixture/exec failed (HTTP 4040)",
+            "Error: /ssh/fixture/exec failed (HTTP 403x)",
+            "Error: /ssh/fixture/exec failed (HTTP 302 Found)",
         ] {
-            assert_eq!(rejection(prefix.as_bytes(), json), expected);
-            assert_eq!(
-                rejection(format!("{prefix}: {json}").as_bytes(), ""),
-                expected
-            );
+            assert_eq!(rejection(line.as_bytes()), None, "{line}");
         }
-        assert_eq!(rejection(b"", json).unwrap().http_status, None);
-        assert_eq!(rejection(b"HTTP 429", "invalid").unwrap().error_code, None);
+    }
+
+    #[test]
+    fn only_the_matched_stderr_line_supplies_numeric_metadata() {
+        let stderr = br#"warning: exit status 404
+Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavailable","error_code":1020,"status":400}
+{"error":"x","error_code":7}"#;
         assert_eq!(
-            rejection(
-                b"",
-                r#"{"error":"validation_error","status":400,"error_code":1008}"#
-            ),
-            expected
+            rejection(stderr),
+            Some(NyxRejection {
+                http_status: Some(503),
+                error_code: Some(1020),
+                message: None,
+            })
         );
         for ignored in [
+            "\n{\"error\":\"x\",\"error_code\":7}",
             "private input: 400",
             r#"{"error":"validation_error","message":"HTTP 400","error_code":"token"}"#,
             r#"{"error":"validation_error","error_code":-1,"status":999}"#,
@@ -388,7 +407,9 @@ mod tests {
             r#"{"error":"validation_error","error_code":1008"#,
             r#"{"token":"private", "error_code":1008}"#,
         ] {
-            assert_eq!(rejection(ignored.as_bytes(), ""), None);
+            let class = cli_error(429, ignored);
+            assert_eq!(class.http_status, Some(429));
+            assert_eq!(class.error_code, None);
         }
     }
 

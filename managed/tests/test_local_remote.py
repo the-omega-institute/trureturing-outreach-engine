@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import copy
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -33,6 +34,26 @@ case "$(printf %s "$7" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
     *'dd if='*|*mkfs*|*shutdown*|*reboot*|*halt*|*'init 0'*|*'rm -rf /'*|*':(){ :|:& };:'*)
         exit 1 ;;
 esac
+unavailable() {
+    echo 'Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavailable","error_code":1020}' >&2
+    exit 1
+}
+retry=
+case "$7" in
+    *'mkdir -p "$root"'*)
+        if test -f "$HOME/remote-stderr"; then
+            cat "$HOME/remote-stdout"
+            cat "$HOME/remote-stderr" >&2
+            exit 1
+        fi ;;
+    *'part="$lock/input-'*) retry=upload ;;
+    *'echo running'*) retry=poll ;;
+    *'group_alive()'*) retry=cleanup ;;
+esac
+if test -n "$retry" && test -f "$HOME/retry-$retry"; then
+    mv "$HOME/retry-$retry" "$HOME/retried-$retry"
+    unavailable
+fi
 if test -f "$HOME/reject"; then
     case "$7" in
         *'part="$lock/input-'*)
@@ -40,18 +61,16 @@ if test -f "$HOME/reject"; then
                 cat "$HOME/reject" >&2
                 exit 1
             fi
-            echo 'HTTP 400 {"error":"validation_error","error_code":1008,"message":"private input","token":"secret"}' >&2
-            printf '\377'
+            echo 'Error: /ssh/fixture/exec failed (HTTP 400 Bad Request): {"error":"validation_error","error_code":1008,"message":"private input","token":"secret"}' >&2
             # More than a pipe buffer. It must be drained and discarded.
             head -c 262144 /dev/zero >&2
             exit 1 ;;
         *'group_alive()'*)
             if test -f "$HOME/reject-cleanup"; then
-                echo 'HTTP 503 {"error":"unavailable","error_code":1020}' >&2
-                exit 1
+                unavailable
             fi ;;
         *memory_pressure*)
-            echo 'Error: HTTP 429 Too Many Requests: {"error":"rate_limit","error_code":1012}' >&2
+            echo 'Error: /ssh/fixture/exec failed (HTTP 429 Too Many Requests): {"error":"rate_limit","error_code":1012}' >&2
             exit 1 ;;
     esac
 fi
@@ -71,6 +90,7 @@ test ! -e .lock
 printf '%s\n' "$@" > "$HOME/args"
 echo '{"type":"thread.started","thread_id":"remote-session"}'
 echo fixture-stderr >&2
+if test -f "$HOME/codex-failure"; then exit 7; fi
 if test -f "$HOME/long"; then sleep 30; fi
 mkdir deliverables
 echo fixture-output > deliverables/example.txt
@@ -232,12 +252,12 @@ esac
             self.assertEqual((self.home / 'nyxid-called').exists(), bool(healthy))
 
     def test_validation_messages_are_private_and_do_not_include_other_fields(self):
-        for status, code, reason, message in [
-            (400, 1008, 'validation_error', 'Validation error: command exceeds 8192 characters'),
-            (403, 1002, 'forbidden', 'Forbidden: Command contains a blocked pattern: dd if='),
+        for status, phrase, code, reason, message in [
+            (400, 'Bad Request', 1008, 'validation_error', 'Validation error: command must not exceed 8192 characters'),
+            (403, 'Forbidden', 1002, 'forbidden', 'Forbidden: Command contains a blocked pattern: dd if='),
         ]:
             body = dict(error=reason, error_code=code, message=message, token='secret', body='private input')
-            (self.home / 'reject').write_text(f'HTTP {status} {json.dumps(body)}\n')
+            (self.home / 'reject').write_text(f'Error: /ssh/fixture/exec failed (HTTP {status} {phrase}): {json.dumps(body)}\n')
             with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
                 local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
             self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': 'Remote execution failed'})
@@ -259,6 +279,33 @@ esac
         self.assertEqual(record.stat().st_mode & 0o077, 0)
         self.assertFalse((self.home / 'args').exists())
         self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_remote_text_clears_only_the_current_sessions_stale_diagnostic(self):
+        cancel = str(self.home / 'stop')
+        session = hashlib.sha256(os.fsencode(cancel)).hexdigest()[:16]
+        attempts = self.directory / 'attempts'
+        attempts.mkdir(parents=True)
+        stale = attempts / f'r1-nyxid-{session}'
+        other = attempts / 'r1-nyxid-0000000000000000'
+        other.write_text('other session')
+        remote = dict(service='fixture', principal='tester', root='~/outreach-runs',
+                      poll_seconds=1, reasoning_effort='high', cancel=cancel)
+        cli = b'Error: /ssh/fixture/exec failed (HTTP 403 Forbidden): {"error":"x","error_code":7}'
+        for stdout, stderr in [
+            (b'', b'exit status 404'),
+            (b'', b'{"error":"x","error_code":7}'),
+            (cli, b''),
+            (b'remote output', cli),
+            (b'\xff', cli),
+        ]:
+            with self.subTest(stdout=stdout, stderr=stderr):
+                stale.write_text('stale')
+                (self.home / 'remote-stdout').write_bytes(stdout)
+                (self.home / 'remote-stderr').write_bytes(stderr)
+                with self.assertRaisesRegex(ValueError, '^Remote execution failed$'):
+                    local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote)
+                self.assertEqual(list(attempts.iterdir()), [other])
+                self.assertEqual(other.read_text(), 'other session')
 
     def test_pool_rejections_count_only_the_failed_worker_and_preserve_probe_class(self):
         (self.home / 'reject').touch()
@@ -298,6 +345,39 @@ esac
         self.assertEqual(record.name, 'r1-1')
         self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
         self.assertTrue((self.remote / '.job-1.lock').is_dir())
+
+    def assert_plain_pool_failure(self):
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['failed'] or len(steps) >= 15:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)):
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['failed'] for s in steps), 1)
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(record.read_bytes(), b'')
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_recovered_rejections_do_not_label_a_later_python_staging_failure(self):
+        (self.home / 'retry-poll').touch()
+        (self.home / 'retry-cleanup').touch()
+        with patch.object(control, 'stage', side_effect=ValueError('staging')) as stage:
+            self.assert_plain_pool_failure()
+        stage.assert_called_once()
+        self.assertTrue((self.home / 'retried-poll').exists())
+        self.assertTrue((self.home / 'retried-cleanup').exists())
+        self.assertTrue((self.directory / 'result.json').exists())
+
+    def test_cleanup_503_does_not_label_a_codex_failure(self):
+        (self.home / 'codex-failure').touch()
+        (self.home / 'retry-cleanup').touch()
+        self.assert_plain_pool_failure()
+        self.assertTrue((self.home / 'retried-cleanup').exists())
+        self.assertEqual((self.directory / 'codex.stderr.log').read_text(), 'fixture-stderr\n')
+        self.assertFalse((self.directory / 'result.json').exists())
 
     def assert_cleanup_refused(self, fault):
         (self.home / fault).touch()
@@ -340,6 +420,7 @@ esac
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_pool_success_stages_once_and_reuses_local_result(self):
+        (self.home / 'retry-upload').touch()
         original = operator_snapshot.read
         steps = []
         def read(*params):
@@ -355,6 +436,8 @@ esac
         status = [json.loads(line) for line in log.getvalue().splitlines()]
         self.assertEqual(sum(s['starting'] for s in status), 1)
         self.assertEqual(sum(s['failed'] for s in status), 0)
+        self.assertTrue((self.home / 'retried-upload').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
         self.assertEqual(list((self.home / 'custom runs').iterdir()), [])
         self.assertIn('model_reasoning_effort=medium', (self.home / 'args').read_text())
         staged = json.loads((self.directory / 'staged.json').read_text())

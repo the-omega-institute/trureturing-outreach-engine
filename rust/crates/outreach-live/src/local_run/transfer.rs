@@ -1,7 +1,7 @@
 //! Transfer only the three prepared inputs and the four Codex outputs. Never
 //! unpack untrusted tar headers, links or file modes over the local workspace.
 use super::transport::{NYXID_COMMAND_LIMIT, first_blocked_pattern, wrapped_command};
-use super::{Exec, Result, Run, failure, monotonic, quote};
+use super::{EXEC_RETRIES, Exec, NyxRejection, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -32,13 +32,18 @@ fn inputs(directory: &Path) -> Result<Vec<u8>> {
     Ok(tar.into_inner()?.finish()?)
 }
 
-// Fixed-width offsets keep the command overhead constant and sort in byte order.
-// A replay atomically replaces the same part, even after subsequent parts arrived.
+// Reserve all 20 decimal digits even for the first offset. A lost reply
+// can be retried at that offset without appending the same bytes twice.
 fn upload_part(offset: usize, data: &str) -> String {
     format!(
         r#"part="$lock/input-{offset:020}.b64"
-printf %s {} > "$part.$$"
-mv "$part.$$" "$part""#,
+data={}
+if test -f "$part"; then
+    test "$(cat "$part")" = "$data"
+else
+    printf %s "$data" > "$part.$$"
+    mv "$part.$$" "$part"
+fi"#,
         quote(data)
     )
 }
@@ -61,10 +66,24 @@ impl<E: Exec> Run<'_, E> {
         }
         let mut offset = 0;
         while offset < encoded.len() {
-            self.check_active(start)?;
             let candidate = &encoded[offset..encoded.len().min(offset + chunk_size)];
             let part = clean_prefix(candidate);
-            self.checked(&upload_part(offset, part))?;
+            let script = self.checked_script(&upload_part(offset, part))?;
+            for attempt in 0..=EXEC_RETRIES {
+                self.check_active(start)?;
+                let Err(error) = self.exec.execute(&script) else {
+                    break;
+                };
+                // A lost reply is safe to retry. A rejected command will
+                // not improve with backoff unless the rejection is transient.
+                let retryable = error
+                    .downcast_ref::<NyxRejection>()
+                    .is_none_or(|e| matches!(e.http_status, Some(408 | 429 | 500..=599)));
+                if !retryable || attempt == EXEC_RETRIES {
+                    return Err(error);
+                }
+                self.retry_wait(start, attempt);
+            }
             offset += part.len();
         }
         Ok(())
@@ -81,8 +100,12 @@ impl<E: Exec> Run<'_, E> {
         self.checked(&format!(
             r#"
 export LC_ALL=C
+offset=0
 for part in "$lock"/input-*.b64; do
-    cat "$part"
+    test "$part" = "$(printf '%s/input-%020d.b64' "$lock" "$offset")"
+    data=$(cat "$part")
+    printf %s "$data"
+    offset=$((offset + ${{#data}}))
     rm -f "$part"
 done > "$lock/input.b64"
 if base64 -D </dev/null >/dev/null 2>&1; then decode=-D; else decode=-d; fi
@@ -345,6 +368,86 @@ mod tests {
     }
 
     #[test]
+    fn retries_only_the_affected_offset_before_and_after_a_part_lands() {
+        let exec = fake("part-retry");
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        let prompt: Vec<_> = (0_u32..1024)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .collect();
+        fs::write(home.join("prompt.txt"), &prompt).unwrap();
+        let bytes = inputs(home).unwrap();
+        let encoded = STANDARD.encode(&bytes);
+        run.reserve().unwrap();
+        run.upload_parts(&encoded, monotonic()).unwrap();
+        let scripts = exec.scripts.borrow();
+        let parts: Vec<_> = scripts
+            .iter()
+            .filter(|s| s.contains("part=\"$lock/input-"))
+            .collect();
+        assert!(parts.len() > 4);
+        assert_eq!(parts[0], parts[1]); // Rejected before the shell ran.
+        assert_ne!(parts[1], parts[2]);
+        assert_eq!(parts[2], parts[3]); // Reply lost after the write.
+        assert!(parts[3..].windows(2).all(|pair| pair[0] != pair[1]));
+        drop(scripts);
+        let joined = run.call(r#"LC_ALL=C; cat "$lock"/input-*.b64"#).unwrap();
+        assert_eq!(joined, encoded);
+        assert_eq!(
+            Sha256::digest(STANDARD.decode(joined).unwrap()),
+            Sha256::digest(&bytes)
+        );
+        run.verify_upload(&bytes).unwrap();
+        assert_eq!(
+            fs::read(home.join("fixture root's/job-r42/prompt.txt")).unwrap(),
+            prompt
+        );
+        run.cleanup(None).unwrap();
+    }
+
+    #[test]
+    fn conflicting_replay_and_noncontiguous_offsets_fail_before_extraction() {
+        let exec = fake("");
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        run.reserve().unwrap();
+        let bytes = inputs(home).unwrap();
+        let encoded = STANDARD.encode(&bytes);
+        run.upload_parts(&encoded, monotonic()).unwrap();
+        assert!(run.checked(&upload_part(0, "AAAA")).is_err());
+        let lock = home.join("fixture root's/.job.lock");
+        let first = lock.join("input-00000000000000000000.b64");
+        assert!(encoded.starts_with(&fs::read_to_string(&first).unwrap()));
+        // Keep the bytes and hash intact. Only the starting offset is wrong.
+        fs::rename(first, lock.join("input-00000000000000000001.b64")).unwrap();
+        assert!(run.verify_upload(&bytes).is_err());
+        assert!(!home.join("fixture root's/job-r42/binding.json").exists());
+        run.cleanup(None).unwrap();
+    }
+
+    #[test]
+    fn upload_retries_stop_at_the_limit_or_cancellation() {
+        for (fault, attempts) in [("part-down", 6), ("part-cancel", 1)] {
+            let exec = fake(fault);
+            let cancel = exec.home.path().join("stop");
+            let mut run = runner(&exec, &cancel);
+            run.interval = Duration::ZERO;
+            let error = run.upload_parts("AAAA", monotonic()).unwrap_err();
+            assert_eq!(exec.scripts.borrow().len(), attempts);
+            if fault == "part-down" {
+                assert_eq!(
+                    error.downcast_ref::<NyxRejection>().unwrap().http_status,
+                    Some(503)
+                );
+            } else {
+                assert_eq!(error.to_string(), "Remote run interrupted");
+            }
+        }
+    }
+
+    #[test]
     fn blocked_base64_across_boundaries_reassembles_after_replayed_parts() {
         let exec = fake("");
         let home = exec.home.path();
@@ -352,6 +455,11 @@ mod tests {
         let run = runner(&exec, &cancel);
         run.reserve().unwrap();
         let empty = run.checked_script(&upload_part(0, "")).unwrap();
+        let largest = run.checked_script(&upload_part(usize::MAX, "")).unwrap();
+        assert_eq!(
+            wrapped_command(&largest).unwrap().len(),
+            wrapped_command(&empty).unwrap().len()
+        );
         let capacity = NYXID_COMMAND_LIMIT - wrapped_command(&empty).unwrap().len();
         // The gzip extra field starts after 12 bytes (16 encoded characters).
         // Pick its bytes so the real archive has deliberate base64 substrings.
@@ -505,7 +613,7 @@ mod tests {
         );
         run.cleanup(Some(pid)).unwrap();
         run.cleanup(None).unwrap();
-        assert_eq!(exec.free_percent(), Some(95));
+        assert_eq!(exec.free_percent().unwrap(), Some(95));
         let mut pool = Pool::new(1, 2, 35).unwrap();
         let step = pool.step(
             0,
@@ -515,7 +623,7 @@ mod tests {
             }),
             &Default::default(),
             &[],
-            || exec.free_percent(),
+            || exec.free_percent().unwrap(),
         );
         assert_eq!(step.free, Some(95));
         assert_eq!(step.start, [run.id]);

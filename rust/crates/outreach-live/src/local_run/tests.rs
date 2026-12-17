@@ -29,6 +29,30 @@ impl Exec for Fake {
 
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
+        let mut lose_upload_reply = false;
+        if self.fault.starts_with("part-") && script.contains("part=\"$lock/input-") {
+            let attempt = self
+                .scripts
+                .borrow()
+                .iter()
+                .filter(|s| s.contains("part=\"$lock/input-"))
+                .count();
+            match (self.fault, attempt) {
+                ("part-retry", 1) | ("part-down", _) => {
+                    return Err(NyxRejection {
+                        http_status: Some(if attempt == 1 { 429 } else { 503 }),
+                        ..Default::default()
+                    }
+                    .into());
+                }
+                ("part-retry", 3) => lose_upload_reply = true,
+                ("part-cancel", 1) => {
+                    fs::write(self.home.path().join("stop"), "")?;
+                    return failure("Lost upload reply");
+                }
+                _ => (),
+            }
+        }
         if script.contains("echo running") && self.fault.starts_with("poll-") {
             let n = self
                 .scripts
@@ -122,6 +146,9 @@ impl Exec for Fake {
             .output()?;
         if !out.status.success() {
             return failure("Fixture shell failed");
+        }
+        if lose_upload_reply {
+            return failure("NyxID exec timed out");
         }
         assert!(out.stdout.len() < 1_048_576);
         let mut response = String::from_utf8(out.stdout)?;

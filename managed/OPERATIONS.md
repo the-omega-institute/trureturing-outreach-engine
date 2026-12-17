@@ -564,7 +564,8 @@ binary bytes or append a newline. Verify size and SHA-256 before using the
 asset. Never follow a browser download link or forward a credential.
 
 The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
-without forwarded stdin. NyxID limits the final command to 8,192 characters.
+without forwarded stdin. On 18 December 2026, NyxID accepted a final command
+of 8,192 characters and rejected 8,193 with HTTP 400 and code 1008.
 The executor counts UTF-8 bytes conservatively, including the `sh -c` wrapper,
 shell quoting, ownership checks and `OUTREACH_OK` marker. It checks launch
 and cleanup before reserving and checks every command before sending it.
@@ -588,10 +589,13 @@ reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
 root. Only `binding.json`, `context.json` and `prompt.txt` go up, in one
 compressed archive. The executor fills the remaining command budget with
 base64 data, ending a part inside the first blocked match if needed. Each
-part has a fixed-width offset so a retry replaces the same part. The remote
-joins the parts in order, decodes the complete stream and verifies the
-archive's SHA-256 before extraction. A detached login shell records the PID
-and exit status.
+part is installed atomically at a fixed-width byte offset. A transient
+failure such as HTTP 429, HTTP 503 or a timeout retries only that part,
+up to five times with backoff within the run deadline. If the write landed
+but the reply was lost, the retry checks the bytes already at that offset.
+The remote verifies consecutive offsets, joins the parts in order, decodes
+the complete stream and verifies the archive's SHA-256 before extraction.
+A detached login shell records the PID and exit status.
 
 The operator downloads `result.json`, `deliverables/` when present,
 `codex.jsonl` and `codex.stderr.log` in 512 KiB slices using `tail` and `head`,
@@ -631,10 +635,16 @@ For 400 and 403 only, the record may also include a single-line top-level
 `Forbidden: Command contains a blocked pattern:`. The executor discards
 other response fields and keeps provider messages out of public errors.
 
-The first recognized rejection for a run goes into
-`attempts/r<revision>-nyxid-<session>`. For a failed pool job, the scheduler
-moves that file into the numbered marker. The marker stays empty for other
-failures. Standalone runs and recovered retries do not spend pool attempts.
+The executor recognizes a rejection only on a failed CLI call with empty
+stdout and a stderr line such as `Error: /ssh/<service>/exec failed (HTTP
+400 Bad Request): {...}`. It clears the current session's
+`attempts/r<revision>-nyxid-<session>` before execution and writes it only
+when a rejection causes the run to fail. Recovered retries leave no record.
+If the run already failed, a later error collecting logs or cleaning up
+preserves the original failure. Unconfirmed cleanup still stops the pool.
+For a failed pool job, the scheduler moves the diagnostic into the numbered
+marker. Other failures, including Codex and local staging failures, leave
+an empty marker. Standalone runs and recovered retries do not spend pool attempts.
 The latest rejected memory probe is recorded in `<workspace>/nyxid-pool.json`.
 
 The main thread preserves inherited signal ignores, including SIGHUP under

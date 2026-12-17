@@ -15,7 +15,7 @@ pub use transport::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
-const POLL_RETRIES: u32 = 5;
+const EXEC_RETRIES: u32 = 5;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,6 +24,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Debug, Default)]
 pub struct CleanupUnconfirmed {
     detail: Option<(String, &'static str)>,
+    cause: Option<Box<dyn std::error::Error>>,
 }
 
 impl fmt::Display for CleanupUnconfirmed {
@@ -39,7 +40,11 @@ impl fmt::Display for CleanupUnconfirmed {
     }
 }
 
-impl std::error::Error for CleanupUnconfirmed {}
+impl std::error::Error for CleanupUnconfirmed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_deref()
+    }
+}
 
 fn failure<T>(reason: &'static str) -> Result<T> {
     Err(reason.into())
@@ -195,6 +200,19 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
         Ok(())
     }
 
+    fn retry_wait(&self, start: Instant, failures: u32) {
+        let remaining = self
+            .timeout
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .saturating_sub(start.elapsed());
+        wait(
+            self.cancel,
+            Duration::from_secs(1 << failures)
+                .min(self.interval)
+                .min(remaining),
+        );
+    }
+
     fn launch_script(&self, args: &[String]) -> Result<String> {
         let argv = args
             .iter()
@@ -274,15 +292,9 @@ else echo lost; fi
             // or malformed status is a definitive response.
             let response = match self.call(&probe) {
                 Ok(response) => response,
-                Err(_) if !final_poll && failures < POLL_RETRIES => {
-                    let delay = Duration::from_secs(1 << failures);
+                Err(_) if !final_poll && failures < EXEC_RETRIES => {
+                    self.retry_wait(start, failures);
                     failures += 1;
-                    wait(
-                        self.cancel,
-                        delay
-                            .min(self.interval)
-                            .min(timeout.saturating_sub(start.elapsed())),
-                    );
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -362,24 +374,26 @@ fi
 
     fn cleanup(&self, pid: Option<u32>) -> Result<()> {
         let script = self.cleanup_script(pid)?;
+        let mut unconfirmed = CleanupUnconfirmed::default();
         for attempt in 0..3 {
             if attempt > 0 {
                 thread::sleep(Duration::from_secs(1));
             }
-            if let Ok(reply) = self.exec.execute(&script) {
-                let reason = match reply.trim() {
-                    "" => return Ok(()),
-                    "missing-stop" => "Empty group without a stopping record",
-                    "unsafe-group" => "Refusing to signal unsafe process group",
-                    _ => continue,
-                };
-                return Err(CleanupUnconfirmed {
-                    detail: Some((format!("{}-r{}", self.id, self.revision), reason)),
+            let reply = self.exec.execute(&script);
+            let reason = match reply.as_deref().map(str::trim) {
+                Ok("") => return Ok(()),
+                Ok("missing-stop") => "Empty group without a stopping record",
+                Ok("unsafe-group") => "Refusing to signal unsafe process group",
+                _ => {
+                    unconfirmed.cause = reply.err();
+                    continue;
                 }
-                .into());
-            }
+            };
+            unconfirmed.detail = Some((format!("{}-r{}", self.id, self.revision), reason));
+            unconfirmed.cause = None;
+            break;
         }
-        Err(CleanupUnconfirmed::default().into())
+        Err(unconfirmed.into())
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
@@ -421,7 +435,16 @@ fi
         })();
         // An exec reply can be lost after mkdir or launch. Reconcile even an
         // uncertain attempt by its original token, never by starting it again.
-        self.cleanup(pid)?;
+        if let Err(mut cleanup) = self.cleanup(pid) {
+            // Cleanup controls the stop signal, but an earlier run failure
+            // remains the cause, even when cleanup is itself rejected.
+            if let Err(primary) = result
+                && let Some(unconfirmed) = cleanup.downcast_mut::<CleanupUnconfirmed>()
+            {
+                unconfirmed.cause = Some(primary);
+            }
+            return Err(cleanup);
+        }
         result
     }
 }

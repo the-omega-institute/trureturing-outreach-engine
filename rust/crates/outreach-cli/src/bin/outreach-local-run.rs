@@ -85,7 +85,7 @@ fn diagnostic(dir: &Path, revision: u64, cancel: &Path) -> PathBuf {
     dir.join(format!("r{revision}-nyxid-{}", &session[..16]))
 }
 
-fn write_diagnostic(path: &Path, class: NyxRejection) -> Result<()> {
+fn write_diagnostic(path: &Path, class: &NyxRejection) -> Result<()> {
     let dir = path.parent().ok_or("Missing diagnostic directory")?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -99,7 +99,7 @@ fn write_diagnostic(path: &Path, class: NyxRejection) -> Result<()> {
             class.error_code.map_or(Value::Null, Value::from),
         ),
     ]);
-    if let Some(message) = class.message {
+    if let Some(message) = &class.message {
         value["message"] = string(message);
     }
     writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
@@ -200,12 +200,16 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
             ordered.into_iter().filter(|task| available(&runs, task)),
             &active,
             &failed,
-            || exec.free_percent(),
+            || {
+                exec.free_percent().unwrap_or_else(|error| {
+                    // Probes are pool-wide and must never cost a task an attempt.
+                    if let Some(class) = error.downcast_ref::<NyxRejection>() {
+                        let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class);
+                    }
+                    None
+                })
+            },
         );
-        if let Some(class) = exec.take_rejection() {
-            // Probes are pool-wide and must never cost a task an attempt.
-            let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class);
-        }
         let ids = if cancel.try_exists()? {
             vec![]
         } else {
@@ -266,13 +270,20 @@ fn run() -> Result<()> {
         timeout: request["timeout"].as_u64().map(Duration::from_secs),
         token,
     };
+    let detail = || attempt_dir(&directory).map(|dir| diagnostic(&dir, runner.revision, cancel));
+    if let Ok(path) = detail() {
+        let _ = fs::remove_file(path);
+    }
     let result = runner.execute(&strings(&request["argv"])?);
     // Diagnostics are best effort. In particular a write failure must never
     // hide an unconfirmed cleanup or change the scheduler's stop signal.
-    if let Some(class) = exec.take_rejection()
-        && let Ok(dir) = attempt_dir(&directory)
+    if let Err(error) = &result
+        && let Some(class) = error
+            .downcast_ref::<NyxRejection>()
+            .or_else(|| error.source()?.downcast_ref())
+        && let Ok(path) = detail()
     {
-        let _ = write_diagnostic(&diagnostic(&dir, runner.revision, cancel), class);
+        let _ = write_diagnostic(&path, class);
     }
     result
 }
@@ -336,7 +347,7 @@ mod tests {
         let detail = diagnostic(&dir, task.revision, &first);
         write_diagnostic(
             &detail,
-            NyxRejection {
+            &NyxRejection {
                 http_status: Some(400),
                 error_code: Some(1008),
                 message: Some("Validation error: command too long".into()),

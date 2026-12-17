@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import copy
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -25,11 +27,63 @@ NYX = r'''#!/bin/sh
 set -e
 test "$#" = 7
 test "$1 $2 $3 $4 $5 $6" = "ssh exec fixture --principal tester --"
+test "${#7}" -le 8192
 test -z "$OUTREACH_REVIEW_KEY$OUTREACH_REVIEW_KEY_FILE"
 test ! -t 0
+touch "$HOME/nyxid-called"
+case "$(printf %s "$7" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    *'dd if='*|*mkfs*|*shutdown*|*reboot*|*halt*|*'init 0'*|*'rm -rf /'*|*':(){ :|:& };:'*)
+        exit 1 ;;
+esac
+unavailable() {
+    echo 'Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavailable","error_code":1020}' >&2
+    exit 1
+}
+retry=
+case "$7" in
+    *'mkdir -p "$root"'*)
+        if test -f "$HOME/remote-stderr"; then
+            cat "$HOME/remote-stdout"
+            cat "$HOME/remote-stderr" >&2
+            exit 1
+        fi ;;
+    *'part="$lock/input-'*) retry=upload ;;
+    *'echo running'*) retry=poll ;;
+    *'group_alive()'*) retry=cleanup ;;
+esac
+if test -n "$retry" && test -f "$HOME/retry-$retry"; then
+    mv "$HOME/retry-$retry" "$HOME/retried-$retry"
+    unavailable
+fi
+if test -f "$HOME/reject"; then
+    case "$7" in
+        *'part="$lock/input-'*)
+            if test -s "$HOME/reject"; then
+                cat "$HOME/reject" >&2
+                exit 1
+            fi
+            echo 'Error: /ssh/fixture/exec failed (HTTP 400 Bad Request): {"error":"validation_error","error_code":1008,"message":"private input","token":"secret"}' >&2
+            # More than a pipe buffer. It must be drained and discarded.
+            head -c 262144 /dev/zero >&2
+            exit 1 ;;
+        *'group_alive()'*)
+            if test -f "$HOME/reject-cleanup"; then
+                unavailable
+            fi ;;
+        *memory_pressure*)
+            echo 'Error: /ssh/fixture/exec failed (HTTP 429 Too Many Requests): {"error":"rate_limit","error_code":1012}' >&2
+            exit 1 ;;
+    esac
+fi
 shell='sh -c'
-if test -f "$HOME/start-failure"; then shell=false; fi
+case "$7" in *nohup*) if test -f "$HOME/start-failure"; then shell=false; fi ;; esac
 case "$7" in *'echo running'*) touch "$HOME/polled";; esac
+if test -f "$HOME/no-remote-cli"; then export PATH=/usr/bin:/bin; fi
+if test -f "$HOME/remote-home"; then
+    export HOME="$(cat "$HOME/remote-home")"
+    export ZDOTDIR="$HOME" FIXTURE_PATH="$PATH"
+    if test -x /bin/zsh; then shell='/bin/zsh -lc'; else export NYXID_PROFILE=fixture; fi
+fi
 cmd=$(printf %s "$7" | sed "s@/bin/zsh -lc@$shell@g")
 exec sh -c "$cmd"
 '''
@@ -43,7 +97,9 @@ test ! -e .lock
 printf '%s\n' "$@" > "$HOME/args"
 echo '{"type":"thread.started","thread_id":"remote-session"}'
 echo fixture-stderr >&2
+if test -f "$HOME/codex-failure"; then exit 7; fi
 if test -f "$HOME/long"; then sleep 30; fi
+if test -f "$HOME/hold"; then cp "$HOME/hold" result.json; exit 0; fi
 mkdir deliverables
 echo fixture-output > deliverables/example.txt
 echo '{"schema_version":1,"task_id":"job-1","outcome":"completed","report":"Checked.","artifacts":[],"packet":null}' > result.json
@@ -73,6 +129,7 @@ class RemoteTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
+        (self.home / '.nyxid').mkdir()
         self.workspace = self.home / 'operator'
         self.directory = self.workspace / 'local-runs/job-1'
         self.remote = self.home / 'outreach-runs'
@@ -86,6 +143,7 @@ class RemoteTests(unittest.TestCase):
         self.enterContext(patch.object(control, 'review_key', return_value='fixture-key'))
         self.enterContext(patch.dict(os.environ, {
             'HOME': str(self.home), 'PATH': str(self.home) + os.pathsep + os.environ['PATH'],
+            'NYXID_PROFILE': '',
             'OUTREACH_REMOTE_SERVICE': 'fixture', 'OUTREACH_REMOTE_PRINCIPAL': 'tester',
             'OUTREACH_REMOTE_POLL_SECONDS': '1', 'OUTREACH_REVIEW_KEY': 'must-not-leak',
             'OUTREACH_REVIEW_KEY_FILE': 'private', 'OUTREACH_REMOTE_GITHUB_CONNECTION': 'example-read',
@@ -133,6 +191,7 @@ esac
         self.assertEqual(args[-1], local_run.RUN_INSTRUCTION)
         self.assertIn('model_reasoning_effort=high', args)
         self.assertIn('sandbox_workspace_write.network_access=true', args)
+        self.assert_writable_root(args, self.home / '.nyxid')
         self.assertEqual((self.directory / 'deliverables/example.txt').read_text(), 'fixture-output\n')
         self.assertFalse((self.directory / 'deliverables/stale').exists())
         saved, = self.directory.glob('deliverables.superseded-*/stale')
@@ -144,6 +203,69 @@ esac
         self.assertEqual(envelope['signature'], control.sign_review(
             {k: v for k, v in envelope.items() if k != 'signature'}, 'fixture-key')['signature'])
         self.assertTrue((self.directory / 'staged.json').exists())
+
+    def assert_writable_root(self, args, expected):
+        setting, = [arg for arg in args if arg.startswith('sandbox_workspace_write.writable_roots=')]
+        self.assertEqual(args[args.index(setting) - 1], '-c')
+        self.assertEqual(tomllib.loads(setting), {'sandbox_workspace_write': {'writable_roots': [str(expected)]}})
+
+    def test_remote_profile_is_resolved_and_quoted_only_on_the_worker(self):
+        home = self.home / 'other user\'s "home" \\ $(false) \t\x7f\U00010000'
+        state = home / '.nyxid/profiles/fixture'
+        state.mkdir(parents=True)
+        (self.home / 'remote-home').write_text(str(home))
+        (home / '.zprofile').write_text('export PATH="$FIXTURE_PATH" NYXID_PROFILE=fixture\necho "Login banner"\n')
+        with redirect_stdout(io.StringIO()):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assert_writable_root((home / 'args').read_text().splitlines(), state)
+        self.assertEqual(list((home / 'outreach-runs').iterdir()), [])
+
+    def test_remote_preflight_reports_missing_cli_or_state_before_reservation(self):
+        (self.home / '.nyxid').rmdir()
+        for missing, reason in [(True, 'nyxid is missing from the remote login PATH'),
+                                (False, 'Remote NyxID state directory is missing')]:
+            with self.subTest(reason=reason):
+                if missing:
+                    (self.home / 'no-remote-cli').touch()
+                else:
+                    (self.home / 'no-remote-cli').unlink()
+                with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+                    local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+                self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': reason})
+                self.assertFalse(self.remote.exists())
+                self.assertFalse((self.home / 'args').exists())
+                self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_remote_incomplete_staging_preserves_permanent_verification_hold(self):
+        result = dict(schema_version=1, task_id='job-1', outcome='hold', packet=None,
+                      report='Source staging incomplete: blob SHA mismatch', artifacts=[])
+        (self.home / 'hold').write_text(json.dumps(result))
+        with redirect_stdout(io.StringIO()):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assertEqual(json.loads((self.directory / 'local-result.json').read_text())['result'], result)
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
+
+    def test_only_local_pinned_policy_uses_nyxid_for_github(self):
+        for split, profile in [(False, ''), (True, ''), (True, 'fixture')]:
+            row = copy.deepcopy(self.row)
+            if split:
+                row['request']['policy_revision'] = 'a' * 40
+            directory = self.home / f'local-{split}-{profile}'
+            with self.subTest(split=split, profile=profile), patch.dict(os.environ, NYXID_PROFILE=profile), \
+                 patch.object(subprocess, 'Popen', side_effect=RuntimeError('captured')) as launch, \
+                 self.assertRaisesRegex(RuntimeError, 'captured'):
+                local_run.execute(row, self.releases, directory, {}, None)
+            args = launch.call_args.args[0]
+            prompt = (directory / 'prompt.txt').read_text()
+            if split:
+                self.assertNotIn('existing gh session', prompt)
+                self.assertIn('nyxid proxy request api-github-pat', prompt)
+                state = self.home / '.nyxid'
+                self.assert_writable_root(args, state / 'profiles' / profile if profile else state)
+            else:
+                self.assertIn('existing gh session', prompt)
+                self.assertFalse(any('writable_roots' in arg for arg in args))
 
     def test_default_prompt_and_pinned_policy(self):
         for split in (False, True):
@@ -175,6 +297,161 @@ esac
             local_run.execute(self.row, self.releases, self.directory, {}, None,
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_blocked_root_is_a_local_error_before_any_nyxid_call(self):
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace),
+                            '--remote-root', "~/user's private xHaLtx runs"])
+        self.assertEqual(json.loads(log.getvalue()), {
+            'task_id': 'job-1', 'error': 'NyxID exec command contains a blocked pattern'})
+        self.assertFalse((self.home / 'nyxid-called').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
+
+    def test_pool_skips_blocked_ids_before_probing_and_preserves_other_work(self):
+        config = dict(action='pool', service='fixture', principal='tester', cancel=str(self.home / 'stop'),
+                      poll_seconds=1, workspace=str(self.workspace), min_parallel=2, max_parallel=2,
+                      min_free_percent=35, root='~/outreach-runs')
+        for healthy in [[], ['job-1']]:
+            ordered = [dict(id=task, revision=1) for task in ['job-MkFs-test', *healthy]]
+            snapshot = dict(ordered=ordered, active=['running'], failed=[], staged=0)
+            requests = [config, snapshot, dict(stop=True, failed=[])]
+            result = subprocess.run([str(local_run.NATIVE)], input=''.join(json.dumps(r) + '\n' for r in requests),
+                                    capture_output=True, env=local_run.env_without_review_key(), text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('NyxID exec command contains a blocked pattern', result.stderr)
+            self.assertNotIn('job-MkFs-test', result.stderr)
+            _, step, _ = map(json.loads, result.stdout.splitlines())
+            self.assertEqual(step['start'], healthy)
+            self.assertEqual(step['status']['active'], 1)
+            self.assertEqual((self.home / 'nyxid-called').exists(), bool(healthy))
+
+    def test_validation_messages_are_private_and_do_not_include_other_fields(self):
+        for status, phrase, code, reason, message in [
+            (400, 'Bad Request', 1008, 'validation_error', 'Validation error: command must not exceed 8192 characters'),
+            (403, 'Forbidden', 1002, 'forbidden', 'Forbidden: Command contains a blocked pattern: dd if='),
+        ]:
+            body = dict(error=reason, error_code=code, message=message, token='secret', body='private input')
+            (self.home / 'reject').write_text(f'Error: /ssh/fixture/exec failed (HTTP {status} {phrase}): {json.dumps(body)}\n')
+            with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+                local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+            self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': 'Remote execution failed'})
+            record, = (self.directory / 'attempts').iterdir()
+            self.assertEqual(json.loads(record.read_text()),
+                             {'http_status': status, 'error_code': code, 'message': message})
+            self.assertEqual(record.stat().st_mode & 0o077, 0)
+            self.assertEqual(list(self.remote.iterdir()), [])
+            record.unlink()
+
+    def test_rejected_upload_records_only_numeric_class_and_cleans_reservation(self):
+        (self.home / 'reject').touch()
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': 'Remote execution failed'})
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertTrue(record.name.startswith('r1-nyxid-'))
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertEqual(record.stat().st_mode & 0o077, 0)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_remote_text_clears_only_the_current_sessions_stale_diagnostic(self):
+        cancel = str(self.home / 'stop')
+        session = hashlib.sha256(os.fsencode(cancel)).hexdigest()[:16]
+        attempts = self.directory / 'attempts'
+        attempts.mkdir(parents=True)
+        stale = attempts / f'r1-nyxid-{session}'
+        other = attempts / 'r1-nyxid-0000000000000000'
+        other.write_text('other session')
+        remote = dict(service='fixture', principal='tester', root='~/outreach-runs',
+                      poll_seconds=1, reasoning_effort='high', cancel=cancel)
+        cli = b'Error: /ssh/fixture/exec failed (HTTP 403 Forbidden): {"error":"x","error_code":7}'
+        for stdout, stderr in [
+            (b'', b'exit status 404'),
+            (b'', b'{"error":"x","error_code":7}'),
+            (cli, b''),
+            (b'remote output', cli),
+            (b'\xff', cli),
+        ]:
+            with self.subTest(stdout=stdout, stderr=stderr):
+                stale.write_text('stale')
+                (self.home / 'remote-stdout').write_bytes(stdout)
+                (self.home / 'remote-stderr').write_bytes(stderr)
+                with self.assertRaisesRegex(ValueError, '^Remote execution failed$'):
+                    local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote)
+                self.assertEqual(list(attempts.iterdir()), [other])
+                self.assertEqual(other.read_text(), 'other session')
+
+    def test_pool_rejections_count_only_the_failed_worker_and_preserve_probe_class(self):
+        (self.home / 'reject').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['failed'] or len(steps) >= 5:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['failed'] for s in steps), 1)
+        self.assertIsNone(steps[0]['free_percent'])
+        for text in ('error_code', 'http_status', 'secret', 'private input'):
+            self.assertNotIn(text, log.getvalue())
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertEqual(json.loads((self.workspace / 'nyxid-pool.json').read_text()),
+                         {'http_status': 429, 'error_code': 1012})
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_cleanup_rejection_stops_pool_without_masking_initial_private_diagnosis(self):
+        (self.home / 'reject').touch()
+        (self.home / 'reject-cleanup').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if len(steps) >= 8:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)), self.assertRaisesRegex(
+                local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['starting'] for s in steps), 1)
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertTrue((self.remote / '.job-1.lock').is_dir())
+
+    def assert_plain_pool_failure(self):
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['failed'] or len(steps) >= 15:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)):
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['failed'] for s in steps), 1)
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(record.read_bytes(), b'')
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_recovered_rejections_do_not_label_a_later_python_staging_failure(self):
+        (self.home / 'retry-poll').touch()
+        (self.home / 'retry-cleanup').touch()
+        with patch.object(control, 'stage', side_effect=ValueError('staging')) as stage:
+            self.assert_plain_pool_failure()
+        stage.assert_called_once()
+        self.assertTrue((self.home / 'retried-poll').exists())
+        self.assertTrue((self.home / 'retried-cleanup').exists())
+        self.assertTrue((self.directory / 'result.json').exists())
+
+    def test_cleanup_503_does_not_label_a_codex_failure(self):
+        (self.home / 'codex-failure').touch()
+        (self.home / 'retry-cleanup').touch()
+        self.assert_plain_pool_failure()
+        self.assertTrue((self.home / 'retried-cleanup').exists())
+        self.assertEqual((self.directory / 'codex.stderr.log').read_text(), 'fixture-stderr\n')
+        self.assertFalse((self.directory / 'result.json').exists())
 
     def assert_cleanup_refused(self, fault):
         (self.home / fault).touch()
@@ -217,6 +494,7 @@ esac
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_pool_success_stages_once_and_reuses_local_result(self):
+        (self.home / 'retry-upload').touch()
         original = operator_snapshot.read
         steps = []
         def read(*params):
@@ -232,6 +510,8 @@ esac
         status = [json.loads(line) for line in log.getvalue().splitlines()]
         self.assertEqual(sum(s['starting'] for s in status), 1)
         self.assertEqual(sum(s['failed'] for s in status), 0)
+        self.assertTrue((self.home / 'retried-upload').exists())
+        self.assertFalse((self.directory / 'attempts').exists())
         self.assertEqual(list((self.home / 'custom runs').iterdir()), [])
         self.assertIn('model_reasoning_effort=medium', (self.home / 'args').read_text())
         staged = json.loads((self.directory / 'staged.json').read_text())

@@ -10,18 +10,42 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-pub use transport::{Exec, Nyx, monotonic};
+pub use transport::{
+    BLOCKED_COMMAND_ERROR, Exec, Nyx, NyxRejection, check_command_patterns, monotonic,
+};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
-const POLL_RETRIES: u32 = 5;
+const EXEC_RETRIES: u32 = 5;
+
+// Resolve in the remote login shell for both preflight and launch. A profile
+// selects one directory under profiles/, never an arbitrary path.
+const NYXID_STATE: &str = r#"nyxid_dir="$HOME/.nyxid"
+case "${NYXID_PROFILE:-}" in
+    "") ;;
+    .|..|*/*) nyxid_dir="" ;;
+    *) nyxid_dir="$nyxid_dir/profiles/$NYXID_PROFILE" ;;
+esac"#;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// A confirmed refusal before mkdir. Only local, fixed messages are exposed.
+#[derive(Debug)]
+pub struct RemotePreflight(&'static str);
+
+impl fmt::Display for RemotePreflight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RemotePreflight {}
 
 /// Safe to report through the adapter. Only the validated run basename
 /// may appear here, never the configured root or remote command output.
 #[derive(Debug, Default)]
 pub struct CleanupUnconfirmed {
     detail: Option<(String, &'static str)>,
+    cause: Option<Box<dyn std::error::Error>>,
 }
 
 impl fmt::Display for CleanupUnconfirmed {
@@ -37,7 +61,11 @@ impl fmt::Display for CleanupUnconfirmed {
     }
 }
 
-impl std::error::Error for CleanupUnconfirmed {}
+impl std::error::Error for CleanupUnconfirmed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_deref()
+    }
+}
 
 fn failure<T>(reason: &'static str) -> Result<T> {
     Err(reason.into())
@@ -133,28 +161,50 @@ owns_worker() {{
     }
 
     fn reserve(&self) -> Result<()> {
+        // Use the worker's login PATH. Ignore startup output and emit only
+        // known markers for checks that stopped before any reservation.
+        let preflight = format!(
+            r#"{NYXID_STATE}
+command -v nyxid || exit 41
+test -d "$nyxid_dir" || exit 42"#
+        );
         let result = self.exec.execute(&format!(
             r#"{}
+/bin/zsh -lc {} >/dev/null || {{
+    case $? in
+        41) echo missing-nyxid ;;
+        42) echo missing-state ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+}}
 mkdir -p "$root"
 if ! mkdir "$lock" 2>/dev/null; then echo busy; exit 0; fi
 printf '%s\n' "$owner" > "$lock/owner"
 if ! mkdir "$run" 2>/dev/null; then rm -f "$lock/owner"; rmdir "$lock"; echo busy; exit 0; fi
 run_identity > "$lock/identity"
 "#,
-            self.paths()?
+            self.paths()?,
+            quote(&preflight)
         ))?;
-        if !result.trim().is_empty() {
-            return failure("Remote task is already reserved");
+        match result.trim() {
+            "" => Ok(()),
+            "missing-nyxid" => {
+                Err(RemotePreflight("nyxid is missing from the remote login PATH").into())
+            }
+            "missing-state" => {
+                Err(RemotePreflight("Remote NyxID state directory is missing").into())
+            }
+            _ => failure("Remote task is already reserved"),
         }
-        Ok(())
     }
 
     fn call(&self, body: &str) -> Result<String> {
         self.call_until(body, None)
     }
 
-    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
-        let script = format!(
+    fn checked_script(&self, body: &str) -> Result<String> {
+        Ok(format!(
             r#"{}
 test ! -L "$lock" && test ! -L "$run" || exit 1
 test ! -L "$lock/owner"
@@ -163,7 +213,11 @@ test -s "$lock/identity"
 test "$(run_identity)" = "$(cat "$lock/identity")"
 {body}"#,
             self.paths()?
-        );
+        ))
+    }
+
+    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
+        let script = self.checked_script(body)?;
         match deadline {
             Some(end) => self.exec.execute_until(&script, end),
             None => self.exec.execute(&script),
@@ -189,12 +243,39 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
         Ok(())
     }
 
-    fn launch(&self, args: &[String]) -> Result<u32> {
-        let argv = args
-            .iter()
-            .map(|arg| quote(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
+    fn retry_wait(&self, start: Instant, failures: u32) {
+        let remaining = self
+            .timeout
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .saturating_sub(start.elapsed());
+        wait(
+            self.cancel,
+            Duration::from_secs(1 << failures)
+                .min(self.interval)
+                .min(remaining),
+        );
+    }
+
+    fn launch_script(&self, args: &[String]) -> Result<String> {
+        let mut argv = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>();
+        let setup = if matches!(args, [program, action, ..] if program == "codex" && action == "exec")
+        {
+            argv.insert(
+                2,
+                r#"-c "sandbox_workspace_write.writable_roots=$roots""#.into(),
+            );
+            // JSON string escapes are valid in TOML basic strings. Escape DEL
+            // as well and keep the path out of both shell and JS source.
+            format!(
+                r#"{NYXID_STATE}
+test -d "$nyxid_dir" &&
+roots=$(node -p 'JSON.stringify([process.argv[1]]).replace(/\x7f/g, "\\u007f")' "$nyxid_dir") &&
+"#
+            )
+        } else {
+            String::new()
+        };
+        let argv = argv.join(" ");
         // setsid makes the recorded child its own process group. Its last
         // argument binds this launch to the reservation even after PID reuse.
         // Keep the shell alive through status publication and TERM so cleanup
@@ -206,7 +287,7 @@ unset OUTREACH_REVIEW_KEY OUTREACH_REVIEW_KEY_FILE GITHUB_ACTIONS
 trap ':' TERM
 : > "$2/started"
 rc=0
-{argv} || rc=$?
+{setup}{argv} || rc=$?
 printf '%s\n' "$rc" > "$2/status.tmp"
 rm -f ./exit.status
 printf '%s\n' "$rc" > ./exit.status
@@ -214,7 +295,7 @@ mv "$2/status.tmp" "$2/status"
 while test -d "$2"; do sleep 5 || :; done
 "#
         );
-        let response = self.call(&format!(
+        self.checked_script(&format!(
             r#"
 cd "$run"
 nohup perl -MPOSIX=setsid -e 'defined(setsid()) or die; exec @ARGV' \
@@ -235,7 +316,11 @@ kill -0 "$pid" 2>/dev/null && owns_worker || exit 1
 echo "$pid"
 "#,
             quote(&worker)
-        ))?;
+        ))
+    }
+
+    fn launch(&self, script: &str) -> Result<u32> {
+        let response = self.exec.execute(script)?;
         response
             .trim()
             .parse::<u32>()
@@ -264,15 +349,9 @@ else echo lost; fi
             // or malformed status is a definitive response.
             let response = match self.call(&probe) {
                 Ok(response) => response,
-                Err(_) if !final_poll && failures < POLL_RETRIES => {
-                    let delay = Duration::from_secs(1 << failures);
+                Err(_) if !final_poll && failures < EXEC_RETRIES => {
+                    self.retry_wait(start, failures);
                     failures += 1;
-                    wait(
-                        self.cancel,
-                        delay
-                            .min(self.interval)
-                            .min(timeout.saturating_sub(start.elapsed())),
-                    );
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -294,9 +373,9 @@ else echo lost; fi
         }
     }
 
-    fn cleanup(&self, pid: Option<u32>) -> Result<()> {
+    fn cleanup_script(&self, pid: Option<u32>) -> Result<String> {
         let expected = quote(&pid.map(|p| p.to_string()).unwrap_or_default());
-        let script = format!(
+        Ok(format!(
             r#"{}
 expected={expected}
 group_alive() {{
@@ -347,38 +426,62 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
 fi
 "#,
             self.paths()?
-        );
+        ))
+    }
+
+    fn cleanup(&self, pid: Option<u32>) -> Result<()> {
+        let script = self.cleanup_script(pid)?;
+        let mut unconfirmed = CleanupUnconfirmed::default();
         for attempt in 0..3 {
             if attempt > 0 {
                 thread::sleep(Duration::from_secs(1));
             }
-            if let Ok(reply) = self.exec.execute(&script) {
-                let reason = match reply.trim() {
-                    "" => return Ok(()),
-                    "missing-stop" => "Empty group without a stopping record",
-                    "unsafe-group" => "Refusing to signal unsafe process group",
-                    _ => continue,
-                };
-                return Err(CleanupUnconfirmed {
-                    detail: Some((format!("{}-r{}", self.id, self.revision), reason)),
+            let reply = self.exec.execute(&script);
+            let reason = match reply.as_deref().map(str::trim) {
+                Ok("") => return Ok(()),
+                Ok("missing-stop") => "Empty group without a stopping record",
+                Ok("unsafe-group") => "Refusing to signal unsafe process group",
+                _ => {
+                    unconfirmed.cause = reply.err();
+                    continue;
                 }
-                .into());
-            }
+            };
+            unconfirmed.detail = Some((format!("{}-r{}", self.id, self.revision), reason));
+            unconfirmed.cause = None;
+            break;
         }
-        Err(CleanupUnconfirmed::default().into())
+        Err(unconfirmed.into())
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
         let start = monotonic();
         self.check_cancelled()?;
-        self.paths()?; // Validate the token before using it in a local filename.
+        // Validate raw fields before path normalization or nested shell quoting.
+        for value in [self.root, self.id, self.token]
+            .into_iter()
+            .chain(argv.iter().map(String::as_str))
+        {
+            check_command_patterns(value)?;
+        }
+        // Check the two longest fixed commands before reserving anything.
+        // In particular, even a ten-digit PID must leave room for cleanup.
+        let launch = self.launch_script(argv)?;
+        transport::wrapped_command(&launch)?;
+        transport::wrapped_command(&self.cleanup_script(Some(u32::MAX))?)?;
         self.supersede_deliverables()?;
+        let reservation = self.reserve();
+        if reservation
+            .as_ref()
+            .is_err_and(|error| error.is::<RemotePreflight>())
+        {
+            return reservation;
+        }
         let mut pid = None;
         let result = (|| {
-            self.reserve()?;
+            reservation?;
             self.upload(start)?;
             self.check_active(start)?;
-            let handle = self.launch(argv)?;
+            let handle = self.launch(&launch)?;
             pid = Some(handle);
             let status = self.poll(handle, start).inspect_err(|_| {
                 // Preserve diagnostics before cleanup without masking the cause.
@@ -396,7 +499,16 @@ fi
         })();
         // An exec reply can be lost after mkdir or launch. Reconcile even an
         // uncertain attempt by its original token, never by starting it again.
-        self.cleanup(pid)?;
+        if let Err(mut cleanup) = self.cleanup(pid) {
+            // Cleanup controls the stop signal, but an earlier run failure
+            // remains the cause, even when cleanup is itself rejected.
+            if let Err(primary) = result
+                && let Some(unconfirmed) = cleanup.downcast_mut::<CleanupUnconfirmed>()
+            {
+                unconfirmed.cause = Some(primary);
+            }
+            return Err(cleanup);
+        }
         result
     }
 }

@@ -543,10 +543,23 @@ expansion on the remote machine.
 | `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
 | `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | 10,800 seconds remotely, unlimited locally, independent of letter polish |
 
-The operator needs a logged-in NyxID CLI. The remote account needs Codex
-and Node on its login PATH, NyxID access to the selected GitHub connection,
-`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
-`dd` and `tail`. The remote prompt uses sequential GitHub API reads
+The operator needs a logged-in NyxID CLI. The remote account needs Codex,
+Node and `nyxid` on its login PATH, NyxID access to the selected GitHub connection,
+`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64`,
+`head` and `tail`. Before creating a reservation or uploading inputs, the
+executor checks for `nyxid` and its state directory in the remote login
+shell. A missing prerequisite fails the run locally. The check makes no
+GitHub request and shares the reservation call.
+
+Remote Codex keeps the `workspace-write` sandbox with network access.
+Its only added writable root is the remote account's `$HOME/.nyxid`, or
+`$HOME/.nyxid/profiles/$NYXID_PROFILE` when a profile is selected. NyxID
+needs this directory to open `.refresh.lock` and refresh its credentials.
+Same-machine tasks with a pinned `policy_revision` also use NyxID for
+GitHub reads and get the corresponding local directory. Tasks using the
+local `gh` preamble and the separate letter polish get no additional root.
+
+The remote prompt uses sequential GitHub API reads
 through NyxID for pinned commits, trees, Contents, blobs and private task
 Releases. For example, after resolving the exact Release asset ID, use the
 selected connection and its configured user service ID when present.
@@ -564,20 +577,50 @@ binary bytes or append a newline. Verify size and SHA-256 before using the
 asset. Never follow a browser download link or forward a credential.
 
 The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
-without forwarded stdin. Before reserving a new run it moves any previous
+without forwarded stdin. On 18 December 2026, NyxID accepted a final command
+of 8,192 characters and rejected 8,193 with HTTP 400 and code 1008.
+The executor counts UTF-8 bytes conservatively, including the `sh -c` wrapper,
+shell quoting, ownership checks and `OUTREACH_OK` marker. It checks launch
+and cleanup before reserving and checks every command before sending it.
+Keep the remote root short if it contains many quotes.
+
+NyxID also rejects case-insensitive substrings anywhere in that command,
+including in words, comments, quoted paths and base64 data. Spaces match
+literally. The patterns observed on 18 December 2026 were `dd if=`, `mkfs`,
+`shutdown`, `reboot`, `halt`, `init 0`, `rm -rf /` and `:(){ :|:& };:`.
+For example, a task ID containing `xHaLtx` matches `halt`. The executor rejects
+blocked IDs, remote roots and launch arguments locally before reservation.
+The pool reports and skips affected task IDs before probing memory, leaving
+other workers running. The server list can grow. Keep `BLOCKED_PATTERNS`
+in `local_run/transport.rs` in sync with
+confirmed new rules.
+
+Before reserving a new run the executor moves any previous
 local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
 preserve that directory it stops before making a reservation. The executor
 reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
-root. Only `binding.json`, `context.json` and `prompt.txt` go up, in chunks
-of at most 40,000 base64 characters. The remote verifies SHA-256 before
-extraction. A detached login shell records the PID and exit status. The
-operator downloads `result.json`, `deliverables/` when present, `codex.jsonl`
-and `codex.stderr.log` in 512 KiB slices, verifies SHA-256 locally and rejects
-links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
+root. Only `binding.json`, `context.json` and `prompt.txt` go up, in one
+compressed archive. The executor fills the remaining command budget with
+base64 data, ending a part inside the first blocked match if needed. Each
+part is installed atomically at a fixed-width byte offset. A transient
+failure such as HTTP 429, HTTP 503 or a timeout retries only that part,
+up to five times with backoff within the run deadline. If the write landed
+but the reply was lost, the retry checks the bytes already at that offset.
+The remote verifies consecutive offsets, joins the parts in order, decodes
+the complete stream and verifies the archive's SHA-256 before extraction.
+A detached login shell records the PID and exit status.
+
+The operator downloads `result.json`, `deliverables/` when present,
+`codex.jsonl` and `codex.stderr.log` in 512 KiB slices using `tail` and `head`,
+checks the exact length of each slice (including a short final slice),
+verifies SHA-256 locally and rejects links and unexpected paths.
+The limits are 256 MiB compressed, 1 GiB
 extracted and 20,000 entries. The executor checks the entire archive before
 installing any files and installs `result.json` last. A failed Codex exit
 returns only logs. A verified result can resume local staging, and
-`staged.json` prevents a second submission.
+`staged.json` prevents a second submission. A returned `Source staging incomplete:`
+hold still goes to the coordinator for operator attention. This prefix also
+covers permanent verification failures such as a mismatched blob SHA.
 
 The pool refreshes the ordered selection when it has open slots, with mail
 first and oldest creation time first within each group. Use the same workspace
@@ -592,12 +635,32 @@ health (`null` when skipped) and the free percentage when sampled.
 
 Failed preparation or execution starts a five-minute cooldown for that task
 revision. The pool stops retrying after three failures, including across
-pool restarts. Each failure creates one empty marker under
+pool restarts. Each failure creates one numbered marker under
 `local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, logs, outputs and staging receipt intact.
 Other revisions have their own counts.
+
+For a NyxID rejection, check the private attempt file for `http_status` and
+`error_code`. A missing number is `null`. HTTP 400 with code 1008 indicates
+a validation error. HTTP 403 with code 1002 can indicate a blocked pattern.
+For 400 and 403 only, the record may also include a single-line top-level
+`message` of up to 512 bytes beginning with `Validation error:` or
+`Forbidden: Command contains a blocked pattern:`. The executor discards
+other response fields and keeps provider messages out of public errors.
+
+The executor recognizes a rejection only on a failed CLI call with empty
+stdout and a stderr line such as `Error: /ssh/<service>/exec failed (HTTP
+400 Bad Request): {...}`. It clears the current session's
+`attempts/r<revision>-nyxid-<session>` before execution and writes it only
+when a rejection causes the run to fail. Recovered retries leave no record.
+If the run already failed, a later error collecting logs or cleaning up
+preserves the original failure. Unconfirmed cleanup still stops the pool.
+For a failed pool job, the scheduler moves the diagnostic into the numbered
+marker. Other failures, including Codex and local staging failures, leave
+an empty marker. Standalone runs and recovered retries do not spend pool attempts.
+The latest rejected memory probe is recorded in `<workspace>/nyxid-pool.json`.
 
 The main thread preserves inherited signal ignores, including SIGHUP under
 `nohup`. The first handled SIGINT, SIGTERM or SIGHUP stops admission and

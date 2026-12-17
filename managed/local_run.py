@@ -532,6 +532,14 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     raise CleanupUnconfirmed(message)
                 require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
             else:
+                # Only the split-policy preamble keeps CMA's NyxID GitHub reads.
+                if row['request'].get('policy_revision'):
+                    state = Path.home() / '.nyxid'
+                    if profile := os.environ.get('NYXID_PROFILE'):
+                        require(profile not in {'.', '..'} and '/' not in profile, 'Invalid NyxID profile')
+                        state = state / 'profiles' / profile
+                    roots = json.dumps([str(state)], ensure_ascii=False).replace('\x7f', r'\u007f')
+                    cmd.extend(['-c', 'sandbox_workspace_write.writable_roots=' + roots])
                 with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
                     process = subprocess.Popen(cmd + ['--json', RUN_INSTRUCTION], stdin=subprocess.DEVNULL,
                                                stdout=output, stderr=errors, **launch)

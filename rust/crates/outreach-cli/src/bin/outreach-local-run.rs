@@ -1,12 +1,13 @@
 //! Private local_run adapter. The pool asks the existing read-only operator
 //! for ordered IDs and dispatches to the very same execute() as a single run.
-use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
+use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
-    local_pool::{Candidate, MAX_FAILURES, Pool, free_percent},
+    local_pool::{Candidate, MAX_FAILURES, Pool},
     object, string,
 };
 use outreach_live::local_run::{
-    CleanupUnconfirmed, Exec, Nyx, Result, Run, monotonic, safe_id, wait,
+    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, Exec, Nyx, NyxRejection, RemotePreflight, Result,
+    Run, check_command_patterns, monotonic, safe_id, wait,
 };
 use std::{
     collections::BTreeSet,
@@ -62,7 +63,10 @@ fn attempts(runs: &Path, task: &Candidate) -> Result<PathBuf> {
     if !safe_id(&task.id) {
         return Err("Invalid task ID".into());
     }
-    let dir = runs.join(&task.id);
+    attempt_dir(&runs.join(&task.id))
+}
+
+fn attempt_dir(dir: &Path) -> Result<PathBuf> {
     let attempts = dir.join("attempts");
     if dir.is_symlink() || attempts.is_symlink() {
         return Err("Unsafe attempts directory".into());
@@ -74,13 +78,51 @@ fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
     dir.join(format!("r{}-{number}", task.revision))
 }
 
-fn record_failure(runs: &Path, task: &Candidate) -> Result<()> {
+// The adapter creates a fresh cancellation path for each invocation. Its
+// workers and scheduler share it, including when other pools use this workspace.
+fn diagnostic(dir: &Path, revision: u64, cancel: &Path) -> PathBuf {
+    let session = sha256(cancel.as_os_str().as_encoded_bytes());
+    dir.join(format!("r{revision}-nyxid-{}", &session[..16]))
+}
+
+fn write_diagnostic(path: &Path, class: &NyxRejection) -> Result<()> {
+    let dir = path.parent().ok_or("Missing diagnostic directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut value = object([
+        (
+            "http_status",
+            class.http_status.map_or(Value::Null, Value::from),
+        ),
+        (
+            "error_code",
+            class.error_code.map_or(Value::Null, Value::from),
+        ),
+    ]);
+    if let Some(message) = &class.message {
+        value["message"] = string(message);
+    }
+    writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn record_failure(runs: &Path, task: &Candidate, cancel: &Path) -> Result<()> {
     let dir = attempts(runs, task)?;
     fs::create_dir_all(&dir)?;
+    let detail = diagnostic(&dir, task.revision, cancel);
     // Exclusive creation counts concurrent reports without a read/modify/write race.
     for number in 1..=MAX_FAILURES {
-        match File::create_new(marker(&dir, task, number)) {
-            Ok(_) => break,
+        let path = marker(&dir, task, number);
+        match File::create_new(&path) {
+            Ok(_) => {
+                if detail.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    // If the move fails the marker still counts and the
+                    // original private diagnostic remains available.
+                    let _ = fs::rename(detail, path);
+                }
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -108,6 +150,11 @@ fn available(runs: &Path, task: &Candidate) -> bool {
 }
 
 fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration) -> Result<()> {
+    for key in ["root", "reasoning_effort"] {
+        if let Some(value) = config[key].as_str() {
+            check_command_patterns(value)?;
+        }
+    }
     let mut pool = Pool::new(
         config["min_parallel"]
             .as_u64()
@@ -123,27 +170,45 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
             .try_into()?,
     )
     .ok_or("Invalid pool limits")?;
-    let runs =
-        Path::new(config["workspace"].as_str().ok_or("Missing workspace")?).join("local-runs");
+    let workspace = Path::new(config["workspace"].as_str().ok_or("Missing workspace")?);
+    let runs = workspace.join("local-runs");
     let start = monotonic();
+    let mut reported_blocked = false;
     while !cancel.try_exists()? {
         emit(string("snapshot"))?;
         let snapshot = read()?;
         let failed = candidates(&snapshot["failed"])?;
         for task in &failed {
-            record_failure(&runs, task)?;
+            record_failure(&runs, task, cancel)?;
         }
         if snapshot["stop"] == true {
             break;
         }
         let active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
-        let ordered = candidates(&snapshot["ordered"])?;
+        let mut ordered = candidates(&snapshot["ordered"])?;
+        // Exclude blocked IDs before sampling memory. Stopping the scheduler
+        // for one candidate would also cancel unrelated active workers.
+        let count = ordered.len();
+        ordered.retain(|task| check_command_patterns(&task.id).is_ok());
+        let blocked = ordered.len() != count;
+        if blocked && !reported_blocked {
+            eprintln!("{BLOCKED_COMMAND_ERROR}. Skipping affected task IDs.");
+        }
+        reported_blocked = blocked;
         let step = pool.step(
             start.elapsed().as_secs(),
             ordered.into_iter().filter(|task| available(&runs, task)),
             &active,
             &failed,
-            || free_percent(&exec.execute("LC_ALL=C memory_pressure").ok()?),
+            || {
+                exec.free_percent().unwrap_or_else(|error| {
+                    // Probes are pool-wide and must never cost a task an attempt.
+                    if let Some(class) = error.downcast_ref::<NyxRejection>() {
+                        let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class);
+                    }
+                    None
+                })
+            },
         );
         let ids = if cancel.try_exists()? {
             vec![]
@@ -170,10 +235,7 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
 fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
-    let exec = Nyx {
-        service: required("service")?,
-        principal: required("principal")?,
-    };
+    let exec = Nyx::new(required("service")?, required("principal")?);
     let cancel = Path::new(required("cancel")?);
     let interval = Duration::from_secs(
         request["poll_seconds"]
@@ -208,7 +270,22 @@ fn run() -> Result<()> {
         timeout: request["timeout"].as_u64().map(Duration::from_secs),
         token,
     };
-    runner.execute(&strings(&request["argv"])?)
+    let detail = || attempt_dir(&directory).map(|dir| diagnostic(&dir, runner.revision, cancel));
+    if let Ok(path) = detail() {
+        let _ = fs::remove_file(path);
+    }
+    let result = runner.execute(&strings(&request["argv"])?);
+    // Diagnostics are best effort. In particular a write failure must never
+    // hide an unconfirmed cleanup or change the scheduler's stop signal.
+    if let Err(error) = &result
+        && let Some(class) = error
+            .downcast_ref::<NyxRejection>()
+            .or_else(|| error.source()?.downcast_ref())
+        && let Ok(path) = detail()
+    {
+        let _ = write_diagnostic(&path, class);
+    }
+    result
 }
 
 fn report(result: Result<()>) -> ExitCode {
@@ -216,6 +293,10 @@ fn report(result: Result<()>) -> ExitCode {
         if let Some(cleanup) = error.downcast_ref::<CleanupUnconfirmed>() {
             eprintln!("{cleanup}");
             return ExitCode::from(2);
+        }
+        if let Some(preflight) = error.downcast_ref::<RemotePreflight>() {
+            eprintln!("{preflight}");
+            return ExitCode::FAILURE;
         }
         // Never forward task inputs, filesystem paths or provider responses.
         let message = error.to_string();
@@ -225,6 +306,7 @@ fn report(result: Result<()>) -> ExitCode {
             | "Remote task is already reserved"
             | "Remote Codex failed; inspect private run logs"
             | "Unsafe remote root"
+            | BLOCKED_COMMAND_ERROR
             | "Codex output checksum mismatch" => &message,
             _ => "Remote execution failed",
         };
@@ -256,19 +338,51 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_only_claims_its_own_diagnostic_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path().join("local-runs");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 7,
+        };
+        let first = workspace.path().join("first/stop");
+        let other = workspace.path().join("other/stop");
+        let dir = attempts(&runs, &task).unwrap();
+        let detail = diagnostic(&dir, task.revision, &first);
+        write_diagnostic(
+            &detail,
+            &NyxRejection {
+                http_status: Some(400),
+                error_code: Some(1008),
+                message: Some("Validation error: command too long".into()),
+            },
+        )
+        .unwrap();
+        let original = fs::read(&detail).unwrap();
+        record_failure(&runs, &task, &other).unwrap();
+        assert!(fs::read(marker(&dir, &task, 1)).unwrap().is_empty());
+        record_failure(&runs, &task, &first).unwrap();
+        assert_eq!(fs::read(marker(&dir, &task, 2)).unwrap(), original);
+        assert!(!detail.exists());
+        record_failure(&runs, &task, &first).unwrap();
+        assert!(fs::read(marker(&dir, &task, 3)).unwrap().is_empty());
+    }
+
+    #[test]
     fn three_failures_survive_restart_and_only_block_the_failed_revision() {
         let workspace = tempfile::tempdir().unwrap();
         let runs = workspace.path().join("local-runs");
+        let cancel = workspace.path().join("stop");
         let mut task = Candidate {
             id: "job".into(),
             revision: 4,
         };
         for _ in 0..3 {
             assert!(available(&runs, &task));
-            record_failure(&runs, &task).unwrap();
+            record_failure(&runs, &task, &cancel).unwrap();
         }
         assert!(!available(&runs, &task));
-        record_failure(&runs, &task).unwrap();
+        record_failure(&runs, &task, &cancel).unwrap();
         assert_eq!(runs.join("job/attempts").read_dir().unwrap().count(), 3);
         task.revision = 5;
         assert!(available(&runs, &task));
@@ -277,6 +391,6 @@ mod tests {
         assert!(available(&runs, &task));
         task.id = "../other".into();
         assert!(!available(&runs, &task));
-        assert!(record_failure(&runs, &task).is_err());
+        assert!(record_failure(&runs, &task, &cancel).is_err());
     }
 }

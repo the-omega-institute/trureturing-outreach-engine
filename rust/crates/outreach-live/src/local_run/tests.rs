@@ -10,9 +10,9 @@ use tempfile::TempDir;
 
 // Run the actual wire commands against synthetic scratch directories only.
 // Use a clean shell in place of a login profile, which may not exist on CI.
-struct Fake {
-    home: TempDir,
-    scripts: RefCell<Vec<String>>,
+pub(super) struct Fake {
+    pub(super) home: TempDir,
+    pub(super) scripts: RefCell<Vec<String>>,
     deadlines: RefCell<Vec<Instant>>,
     fault: &'static str,
 }
@@ -29,6 +29,30 @@ impl Exec for Fake {
 
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
+        let mut lose_upload_reply = false;
+        if self.fault.starts_with("part-") && script.contains("part=\"$lock/input-") {
+            let attempt = self
+                .scripts
+                .borrow()
+                .iter()
+                .filter(|s| s.contains("part=\"$lock/input-"))
+                .count();
+            match (self.fault, attempt) {
+                ("part-retry", 1) | ("part-down", _) => {
+                    return Err(NyxRejection {
+                        http_status: Some(if attempt == 1 { 429 } else { 503 }),
+                        ..Default::default()
+                    }
+                    .into());
+                }
+                ("part-retry", 3) => lose_upload_reply = true,
+                ("part-cancel", 1) => {
+                    fs::write(self.home.path().join("stop"), "")?;
+                    return failure("Lost upload reply");
+                }
+                _ => (),
+            }
+        }
         if script.contains("echo running") && self.fault.starts_with("poll-") {
             let n = self
                 .scripts
@@ -72,18 +96,15 @@ impl Exec for Fake {
                     .replace("perl -e 'print getpgrp(0)'", "echo 2345")
             )
         };
-        let wire = Nyx {
-            service: "fixture",
-            principal: "operator",
-        }
-        .command(&script)?;
+        let wire = Nyx::new("fixture", "operator").command(&script)?;
         let args: Vec<_> = wire.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args.len(), 7);
         assert_eq!(
             &args[..6],
             ["ssh", "exec", "fixture", "--principal", "operator", "--"]
         );
-        assert!(args[6].len() < 65_536);
+        assert!(args[6].len() <= transport::NYXID_COMMAND_LIMIT);
+        assert!(transport::first_blocked_pattern(args[6]).is_none());
         // The test sandbox disallows ps. Supply its two observations, but
         // still exercise the actual detached session, signals and cleanup.
         let shell = if Path::new("/bin/zsh").is_file() {
@@ -121,14 +142,22 @@ impl Exec for Fake {
             .current_dir(self.home.path())
             .env("HOME", self.home.path())
             .env("ZDOTDIR", self.home.path())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.home.path().display()),
+            )
+            .env_remove("NYXID_PROFILE")
             .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return failure("Fixture shell failed");
         }
+        if lose_upload_reply {
+            return failure("NyxID exec timed out");
+        }
         assert!(out.stdout.len() < 1_048_576);
         let mut response = String::from_utf8(out.stdout)?;
-        if script.contains("dd if=") || script.contains("base64 < slice") {
+        if script.contains("tail -c +") || script.contains("base64 < slice") {
             match self.fault {
                 "corrupt" => response.replace_range(..2, "AA"),
                 "corrupt-logs" if self.deadlines.borrow().len() == 3 => {
@@ -159,7 +188,7 @@ impl Exec for Fake {
     }
 }
 
-fn fake(fault: &'static str) -> Fake {
+pub(super) fn fake(fault: &'static str) -> Fake {
     let fake = Fake {
         home: tempfile::tempdir().unwrap(),
         scripts: RefCell::new(vec![]),
@@ -169,10 +198,12 @@ fn fake(fault: &'static str) -> Fake {
     for name in ["prompt.txt", "binding.json", "context.json", "staged.json"] {
         fs::write(fake.home.path().join(name), "{}").unwrap();
     }
+    fs::create_dir(fake.home.path().join(".nyxid")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", fake.home.path().join("nyxid")).unwrap();
     fake
 }
 
-fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
+pub(super) fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
     let dir = exec.home.path();
     Run {
         exec,
@@ -253,12 +284,70 @@ fn round_trip_large_compressed_files_and_detached_exit() {
     );
     let scripts = exec.scripts.borrow();
     let count = |needle: &str| scripts.iter().filter(|s| s.contains(needle)).count();
-    assert!(count(">> \"$lock/input.b64\"") > 40);
-    assert!(count("dd if=") > 2);
+    assert!(count("part=\"$lock/input-") > 40);
+    assert!(count("tail -c +") > 2);
     assert!(count("echo running") > 1);
-    assert_eq!(count("/bin/zsh -lc"), 1);
+    assert_eq!(count("/bin/zsh -lc"), 2); // Preflight and worker.
     assert_eq!(count("nohup"), 1);
     cleaned(&exec);
+}
+
+#[test]
+fn missing_nyxid_prerequisites_stop_in_the_reservation_call_before_mkdir() {
+    for (name, message) in [
+        ("nyxid", "nyxid is missing from the remote login PATH"),
+        (".nyxid", "Remote NyxID state directory is missing"),
+    ] {
+        let exec = fake("");
+        let home = exec.home.path();
+        fs::rename(home.join(name), home.join("absent")).unwrap();
+        let error = exercise(&exec, "exit 1").unwrap_err();
+        assert!(error.is::<RemotePreflight>());
+        assert_eq!(error.to_string(), message);
+        assert_eq!(exec.scripts.borrow().len(), 1);
+        assert!(!home.join("fixture root's").exists());
+    }
+}
+
+#[test]
+fn blocked_fields_fail_before_exec_or_superseding_deliverables() {
+    let exec = fake("");
+    let dir = exec.home.path();
+    fs::create_dir(dir.join("deliverables")).unwrap();
+    let cancel = dir.join("stop");
+    for field in ["id", "root", "owner", "argv"] {
+        let mut run = runner(&exec, &cancel);
+        let mut args = vec!["codex".to_owned()];
+        match field {
+            "id" => run.id = "task-xHaLtx",
+            "root" => run.root = "~/operator's jobs/rm -rf /",
+            "owner" => run.token = "fixture-MKfs-nonce",
+            _ => args.push("read 'rebootx'".into()),
+        }
+        assert_eq!(
+            run.execute(&args).unwrap_err().to_string(),
+            BLOCKED_COMMAND_ERROR
+        );
+        assert!(dir.join("deliverables").is_dir());
+        assert!(exec.scripts.borrow().is_empty());
+    }
+}
+
+#[test]
+fn oversized_root_or_launch_is_rejected_before_reservation_or_local_changes() {
+    let exec = fake("");
+    let dir = exec.home.path();
+    fs::create_dir(dir.join("deliverables")).unwrap();
+    let cancel = dir.join("stop");
+    let mut run = runner(&exec, &cancel);
+    assert!(run.execute(&["'".repeat(512)]).is_err());
+    let cleanup = transport::wrapped_command(&run.cleanup_script(Some(u32::MAX)).unwrap()).unwrap();
+    let root = format!("{}{}", run.root, "x".repeat(8193 - cleanup.len()));
+    run.root = &root;
+    assert!(transport::wrapped_command(&run.launch_script(&["true".into()]).unwrap()).is_ok());
+    assert!(run.execute(&["true".into()]).is_err());
+    assert!(dir.join("deliverables").is_dir());
+    assert!(exec.scripts.borrow().is_empty());
 }
 
 #[test]
@@ -289,7 +378,13 @@ fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
         assert!(!exec.home.path().join("result.json").exists());
         if fault == "oversize" {
             assert!(!exec.home.path().join("codex.jsonl").exists());
-            assert!(!exec.scripts.borrow().iter().any(|s| s.contains("dd if=")));
+            assert!(
+                !exec
+                    .scripts
+                    .borrow()
+                    .iter()
+                    .any(|s| s.contains("tail -c +"))
+            );
         }
         if fault == "codex" {
             assert_eq!(
@@ -516,7 +611,9 @@ fn leader_stays_alive_after_publishing_status_until_verified_cleanup() {
     let cancel = exec.home.path().join("stop");
     let run = runner(&exec, &cancel);
     run.reserve().unwrap();
-    let pid = run.launch(&["true".into()]).unwrap();
+    let pid = run
+        .launch(&run.launch_script(&["true".into()]).unwrap())
+        .unwrap();
     assert_eq!(run.poll(pid, monotonic()).unwrap(), 0);
     thread::sleep(Duration::from_millis(100));
     run.checked(&format!("kill -0 {pid}")).unwrap();

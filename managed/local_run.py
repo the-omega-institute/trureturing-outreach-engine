@@ -1,6 +1,7 @@
 """Local Codex execution; only the coordinator admits signed results to the ledger."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
 import copy
 import fcntl
 import hashlib
@@ -8,10 +9,13 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import tempfile
 
 from . import control
+from .location import ENGINE_ROOT
 from .thread_staging import effective_inputs
 from .queue import canonical, digest, require
 from .tasks import KINDS, matches_workflow, unstarted
@@ -30,6 +34,27 @@ PREAMBLE = LOCAL_RUNTIME + """Read historical pins through the named repository'
 trees and Contents APIs, using the existing gh session. This replaces CMA's NyxID
 GitHub connection instructions.
 """ + LOCAL_OUTPUT
+
+REMOTE_RUNTIME = """REMOTE CODEX RUNTIME:
+Use the existing NyxID GitHub connection for all GitHub reads, including
+historical pins, Git trees, Contents API, blobs and private task Release assets.
+Use redirect-free API reads only. Follow the commit, tree, blob and integrity
+checks below. For Contents and Releases use these additional GET requests.
+{route} "repos/$repo/contents/$path?ref=$sha"{via} --output json
+{route} "repos/$repo/releases/tags/$release_tag"{via} --output json
+Select the exact asset by name from the private repository's Release. Use its
+numeric asset_id and a new scratch file inside this workspace.
+{route} "repos/$repo/releases/assets/$asset_id"{via} -H "Accept: application/octet-stream" --stream > "$scratch"
+Verify the exact byte size and SHA-256 before use. Do not follow redirects,
+use browser download URLs or read raw credentials. If bytes are unavailable
+apply the staging failure rules below.
+"""
+
+NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
+
+
+class CleanupUnconfirmed(RuntimeError):
+    """The remote operator must reconcile the saved run before another attempt."""
 
 
 # Local runs need network for gh/Release reads (selected attachments, pinned
@@ -151,7 +176,28 @@ def prepare(row, ledger, config, mailbox=None):
     return row
 
 
-def prompt(row, config, capacity):
+def prompt(row, config, capacity, remote=None):
+    if remote:
+        github = dict(config.get('github') or {})
+        service = remote.get('github_connection') or github.get('service')
+        if service:
+            require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', service), 'Invalid GitHub connection')
+            if github.get('service') != service:
+                # A user_service_id selects credentials for its original slug.
+                github.pop('user_service_id', None)
+            github['service'] = service
+        via = ' --via-service "$user_service_id"' if github.get('user_service_id') else ''
+        task = control.task_prompt(row, github if via else None, capacity)
+        # Reuse CMA's default connection and exact read routes. Substitute
+        # only its three command lines, never any serialized task input.
+        command = re.compile(r'^nyxid proxy request (\S+) ("repos/\$repo/(?:commits|git)/[^"]+")'
+                             r' --via-service "\$user_service_id" --output json$', re.MULTILINE)
+        default = command.search(task)
+        require(default, 'Missing CMA GitHub read route')
+        route = 'nyxid proxy request ' + (service or default.group(1))
+        task, count = command.subn(lambda m: f'{route} {m.group(2)}{via} --output json', task, count=3)
+        require(count == 3, 'Incomplete CMA GitHub read route')
+        return REMOTE_RUNTIME.format(route=route, via=via) + LOCAL_OUTPUT + task
     preamble = LOCAL_RUNTIME + LOCAL_OUTPUT if row['request'].get('policy_revision') else PREAMBLE
     return preamble + control.task_prompt(row, config.get('github'), capacity)
 
@@ -361,8 +407,8 @@ def polish(result, directory, env, kind='reply'):
     return result
 
 
-def execute(row, releases, directory, config, capacity, takeover=False):
-    require(row['id'] not in {'.', '..'}, 'Unsafe local task directory')
+def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None):
+    require(row['id'] not in {'', '.', '..'} and Path(row['id']).name == row['id'], 'Unsafe local task directory')
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.lock').open('a') as lock:
@@ -395,22 +441,34 @@ def execute(row, releases, directory, config, capacity, takeover=False):
         else:
             context_path.write_text(canonical(context))
         prompt_path = directory / 'prompt.txt'
-        if not prompt_path.exists():
-            prompt_path.write_text(prompt(row, config, capacity))
+        if not prompt_path.exists() or (not result_path.exists() and
+                                        (remote or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
+            prompt_path.write_text(prompt(row, config, capacity, remote))
         result_path = directory / 'result.json'
         events = directory / 'codex.jsonl'
         if not result_path.exists():
-            env = {k: v for k, v in os.environ.items()
-                   if k not in {'OUTREACH_REVIEW_KEY', 'OUTREACH_REVIEW_KEY_FILE', 'GITHUB_ACTIONS'}}
-            with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
-                process = subprocess.Popen(['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
-                                            '-c', 'approval_policy="never"',
-                                            '-c', 'sandbox_workspace_write.network_access=true', '--json',
-                                            RUN_INSTRUCTION],
-                                           cwd=directory, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
-                                           env=env, pass_fds=(lock.fileno(),))
-                (directory / 'pid').write_text(str(process.pid) + '\n')
-                require(process.wait() == 0, 'Codex failed; inspect the private run logs')
+            cmd = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
+                   '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true']
+            launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),))
+            if remote:
+                cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
+                request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout}
+                process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                         capture_output=True, start_new_session=True, **launch)
+                if process.returncode == 2:
+                    raise CleanupUnconfirmed('Remote cleanup unconfirmed for ' + row['id'])
+                require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
+            else:
+                with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
+                    process = subprocess.Popen(cmd + ['--json', RUN_INSTRUCTION], stdin=subprocess.DEVNULL,
+                                               stdout=output, stderr=errors, **launch)
+                    (directory / 'pid').write_text(str(process.pid) + '\n')
+                    try:
+                        require(process.wait(timeout=timeout) == 0, 'Codex failed; inspect the private run logs')
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                        raise ValueError('Local Codex timed out') from None
         session = None
         for line in events.read_text().splitlines():
             try:
@@ -424,7 +482,9 @@ def execute(row, releases, directory, config, capacity, takeover=False):
         packet = raw.get('packet')
         if isinstance(packet, dict) and set(packet) == {'artifact'}:
             # Some runs write the letter to deliverables/<file> and reference it.
-            raw['packet'] = json.loads((directory / 'deliverables' / packet['artifact']).read_text())
+            artifact = (directory / 'deliverables' / packet['artifact']).resolve()
+            require(artifact.is_relative_to(directory.resolve() / 'deliverables'), 'Packet escapes deliverables/')
+            raw['packet'] = json.loads(artifact.read_text())
         if isinstance(raw.get('packet'), dict):
             allowed = {'schema_version', 'kind', 'sender', 'to', 'cc', 'subject', 'body',
                        'problem_ids', 'attachments', 'thread_id', 'latest_inbound_message_id',
@@ -451,8 +511,124 @@ def execute(row, releases, directory, config, capacity, takeover=False):
         return receipt
 
 
-def main(argv=None):
+def remote_options(command):
+    for flag, default in (('service', None), ('principal', None), ('root', '~/outreach-runs'),
+                          ('reasoning-effort', 'high'), ('github-connection', None)):
+        key = 'OUTREACH_REMOTE_' + flag.upper().replace('-', '_')
+        command.add_argument('--remote-' + flag, default=os.environ.get(key, default), help='Environment ' + key)
+    command.add_argument('--timeout-seconds', '--timeout', type=int,
+                         default=os.getenv('OUTREACH_CODEX_TIMEOUT_SECONDS'),
+                         help='Main Codex time limit in either lane (default unlimited)')
+    command.add_argument('--remote-poll-seconds', type=int, default=os.getenv('OUTREACH_REMOTE_POLL_SECONDS', '30'))
+
+
+@contextmanager
+def options(args):
+    if args.action == 'list':
+        yield {}
+        return
+    require(args.timeout_seconds is None or args.timeout_seconds > 0, 'Invalid Codex timeout')
+    opts = {'timeout': args.timeout_seconds} if args.timeout_seconds else {}
+    if args.action == 'run' and args.remote_service is None and args.remote_principal is None:
+        yield opts
+        return
+    require(all(s and s.strip() and not s.startswith('-') for s in (args.remote_service, args.remote_principal)),
+            'Specify both remote service and principal')
+    require(args.remote_root, 'Missing remote root')
+    require(args.remote_poll_seconds > 0, 'Invalid polling interval')
+    require(re.fullmatch(r'[a-z]+', args.remote_reasoning_effort), 'Invalid remote reasoning effort')
+    require(NATIVE.is_file(), 'Build outreach-local-run with cargo build --manifest-path rust/Cargo.toml '
+                              '--release --locked --bin outreach-local-run')
+    with tempfile.TemporaryDirectory(prefix='outreach-cancel-') as folder:
+        cancel = Path(folder) / 'stop'
+        def stop(*_):
+            cancel.touch()
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            yield {**opts, 'remote': {'service': args.remote_service, 'principal': args.remote_principal,
+                                      'root': args.remote_root, 'reasoning_effort': args.remote_reasoning_effort,
+                                      'github_connection': args.remote_github_connection,
+                                      'poll_seconds': args.remote_poll_seconds, 'cancel': str(cancel)}}
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
+@contextmanager
+def snapshot(releases, probe=None):
     from .operator_snapshot import read
+    with tempfile.TemporaryDirectory(prefix='outreach-local-') as folder:
+        ledger = read(releases, folder, probe)
+        try:
+            rows = ledger.tasks.all()
+            created = dict(ledger.tasks.db.execute('SELECT id, MIN(at) FROM task_events GROUP BY id'))
+            yield ledger, rows, created
+        finally:
+            ledger.tasks.close()  # Never save, ingest or claim from this local copy.
+
+
+def pool_adapter(args, kinds, releases, opts):
+    """Serve Rust's snapshot and dispatch requests using existing local operations."""
+    remote = opts['remote']
+    cancel = Path(remote['cancel'])
+    settings = {**remote, 'action': 'pool', 'workspace': str(args.workspace),
+                'min_parallel': args.min_parallel, 'max_parallel': args.max_parallel,
+                'min_free_percent': args.min_free_percent}
+    jobs = {}
+    failed = []
+    with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
+         subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          start_new_session=True, env=env_without_review_key()) as scheduler:
+        def send(message):
+            print(canonical(message), file=scheduler.stdin, flush=True)
+        try:
+            send(settings)
+            for request in scheduler.stdout:
+                require(json.loads(request) == 'snapshot', 'Unexpected pool request')
+                staged = 0
+                for task_id, job in list(jobs.items()):
+                    if job.done():
+                        del jobs[task_id]
+                        if isinstance(job.exception(), CleanupUnconfirmed):
+                            raise job.exception()
+                        if job.exception():
+                            failed.append(task_id)
+                        else:
+                            staged += 1
+                with ExitStack() as stack:
+                    try:
+                        ledger, rows, created = stack.enter_context(snapshot(releases))
+                        selected = {r['id']: r for r in selection(rows, kinds, created)}
+                        config = control.load_config(control.ROOT)
+                        capacity = control.oracle_capacity_snapshot(ledger.tasks)
+                        ok = True
+                    except Exception:
+                        selected = {}
+                        ok = False
+                    send({'ordered': list(selected), 'active': list(jobs), 'staged': staged,
+                          'failed': failed, 'snapshot_ok': ok})
+                    failed = []
+                    step = json.loads(scheduler.stdout.readline())
+                    print(canonical(step['status']), flush=True)
+                    for task_id in step['start']:
+                        if cancel.exists():
+                            break
+                        try:
+                            row = prepare(selected[task_id], ledger, config)
+                            jobs[task_id] = workers.submit(execute, row, releases,
+                                                           args.workspace / 'local-runs' / task_id,
+                                                           config, capacity, **opts)
+                        except Exception:
+                            failed.append(task_id)
+            require(scheduler.wait() == 0, 'Native pool scheduler failed')
+        finally:
+            cancel.touch()
+    for job in jobs.values():
+        if isinstance(job.exception(), CleanupUnconfirmed):
+            raise job.exception()
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
     listing = commands.add_parser('list')
@@ -465,49 +641,62 @@ def main(argv=None):
     run.add_argument('--parallel', type=int, default=1)
     run.add_argument('--takeover', action='store_true',
                      help='Take over a failed task whose recovery suggests local-codex')
+    remote_options(run)
+    pool = commands.add_parser('pool', help='Continuously run unstarted tasks with a remote Codex pool')
+    pool.add_argument('--kinds', required=True, help='Comma-separated task kinds; mail is always first')
+    pool.add_argument('--workspace', required=True, type=Path)
+    pool.add_argument('--min-parallel', type=int, default=5)
+    pool.add_argument('--max-parallel', type=int, default=16)
+    pool.add_argument('--min-free-percent', type=int, default=35)
+    remote_options(pool)
     args = parser.parse_args(argv)
-    kinds = set(args.kinds.split(',')) if args.action == 'list' and args.kinds else None
+    kinds = set(args.kinds.split(',')) if args.action != 'run' and args.kinds else None
     require(kinds is None or kinds <= KINDS, 'Unknown task kind')
     if args.action == 'run':
         require(args.parallel > 0, '--parallel must be positive')
+    if args.action == 'pool':
+        require(kinds and 0 < args.min_parallel <= args.max_parallel, 'Invalid pool kinds or parallel limits')
+        require(0 <= args.min_free_percent <= 100, 'Invalid free memory threshold')
+    with options(args) as opts:
+        if args.action == 'pool':
+            return pool_adapter(args, kinds, control.Releases(), opts)
+        return list_or_run(args, kinds, opts)
+
+
+def list_or_run(args, kinds, opts):
     releases = control.Releases()
     failed = False
-    with tempfile.TemporaryDirectory(prefix='outreach-local-') as folder:
-        def probe(tasks):
-            rows = tasks.all()
-            for task_id in args.task:
-                target(rows, task_id, args.takeover)
-        ledger = read(releases, folder, probe if args.action == 'run' else None)
-        try:
-            rows = ledger.tasks.all()
-            created = dict(ledger.tasks.db.execute('SELECT id, MIN(at) FROM task_events GROUP BY id'))
-            if args.action == 'list':
-                if args.failed_local:
-                    for row in failed_local_selection(rows, kinds):
-                        recovery = row['data'].get('recovery') or {}
-                        print(row['id'], row['kind'], recovery.get('error_class', ''),
-                              recovery.get('reason', row['data'].get('reason', '')), sep='\t')
-                    return
-                for row in selection(rows, kinds, created):
-                    print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
+    def probe(tasks):
+        rows = tasks.all()
+        for task_id in args.task:
+            target(rows, task_id, args.takeover)
+    with snapshot(releases, probe if args.action == 'run' else None) as (ledger, rows, created):
+        if args.action == 'list':
+            if args.failed_local:
+                for row in failed_local_selection(rows, kinds):
+                    recovery = row['data'].get('recovery') or {}
+                    print(row['id'], row['kind'], recovery.get('error_class', ''),
+                          recovery.get('reason', row['data'].get('reason', '')), sep='\t')
                 return
-            config = control.load_config(control.ROOT)
-            selected = {r['id']: r for task_id in args.task
-                        for r in [target(rows, task_id, args.takeover)]}
-            capacity = control.oracle_capacity_snapshot(ledger.tasks)
-            prepared = []
-            candidates = (list(selected.values()) if args.takeover else
-                          selection(list(selected.values()), created=created))
-            for row in candidates:
-                try:
-                    prepared.append(prepare(row, ledger, config))
-                except Exception as exc:
-                    failed = True
-                    print(canonical({'task_id': row['id'], 'error': str(exc)[:300]}))
-        finally:
-            ledger.tasks.close()  # Never save, ingest or claim from this local copy.
+            for row in selection(rows, kinds, created):
+                print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
+            return
+        config = control.load_config(control.ROOT)
+        selected = {r['id']: r for task_id in args.task
+                    for r in [target(rows, task_id, args.takeover)]}
+        capacity = control.oracle_capacity_snapshot(ledger.tasks)
+        prepared = []
+        candidates = (list(selected.values()) if args.takeover else
+                      selection(list(selected.values()), created=created))
+        for row in candidates:
+            try:
+                prepared.append(prepare(row, ledger, config))
+            except Exception as exc:
+                failed = True
+                print(canonical({'task_id': row['id'], 'error': str(exc)[:300]}))
     with ThreadPoolExecutor(max_workers=args.parallel) as pool:
         execute_args = {'takeover': args.takeover} if args.takeover else {}
+        execute_args.update(opts)
         jobs = {pool.submit(execute, row, releases,
                             (args.workspace or workspace(row)) / 'local-runs' / row['id'], config, capacity,
                             **execute_args): row['id']

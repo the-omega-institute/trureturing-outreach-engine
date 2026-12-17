@@ -1,0 +1,264 @@
+//! Only the Codex invocation crosses this port. The ledger, signing key and
+//! publication clients are deliberately absent from its inputs.
+#[cfg(test)]
+mod tests;
+mod transfer;
+mod transport;
+use std::{path::Path, thread, time::Duration};
+pub use transport::{Exec, Nyx, monotonic};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn failure<T>(reason: &'static str) -> Result<T> {
+    Err(reason.into())
+}
+
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn safe_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.chars().count() <= 120
+        && id.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+}
+
+fn root_expression(root: &str) -> Result<String> {
+    let tail = root.strip_prefix("~/").unwrap_or(root);
+    let tail = tail.trim_end_matches('/');
+    if tail.is_empty()
+        || root.contains(char::is_control)
+        || root.split('/').any(|part| matches!(part, "." | ".."))
+        || root.starts_with('~') && !root.starts_with("~/")
+    {
+        return failure("Unsafe remote root");
+    }
+    Ok(if root.starts_with("~/") {
+        format!("\"$HOME\"/{}", quote(tail))
+    } else if root.starts_with('/') {
+        quote(tail)
+    } else {
+        format!("\"$PWD\"/{}", quote(tail))
+    })
+}
+
+pub struct Run<'a, E> {
+    pub exec: &'a E,
+    pub directory: &'a Path,
+    pub root: &'a str,
+    pub id: &'a str,
+    pub revision: u64,
+    pub cancel: &'a Path,
+    pub interval: Duration,
+    pub timeout: Option<Duration>,
+    pub token: &'a str,
+}
+
+impl<E: Exec> Run<'_, E> {
+    fn paths(&self) -> Result<String> {
+        if !safe_id(self.id) || !safe_id(self.token) || self.revision == 0 {
+            return failure("Invalid remote task identity");
+        }
+        Ok(format!(
+            r#"root={}
+run="$root/{}-r{}"
+lock="$root/.{}.lock"
+owner={}
+test ! -L "$root"
+run_identity() {{
+    test -d "$run" && test ! -L "$run" || return 1
+    perl -e 'my @s = lstat($ARGV[0]); die unless @s; print "$s[0]:$s[1]"' "$run"
+}}
+"#,
+            root_expression(self.root)?,
+            self.id,
+            self.revision,
+            self.id,
+            quote(self.token)
+        ))
+    }
+
+    fn reserve(&self) -> Result<()> {
+        let result = self.exec.execute(&format!(
+            r#"{}
+mkdir -p "$root"
+if ! mkdir "$lock" 2>/dev/null; then echo busy; exit 0; fi
+printf '%s\n' "$owner" > "$lock/owner"
+if ! mkdir "$run" 2>/dev/null; then rm -f "$lock/owner"; rmdir "$lock"; echo busy; exit 0; fi
+run_identity > "$lock/identity"
+"#,
+            self.paths()?
+        ))?;
+        if !result.trim().is_empty() {
+            return failure("Remote task is already reserved");
+        }
+        Ok(())
+    }
+
+    fn call(&self, body: &str) -> Result<String> {
+        self.exec.execute(&format!(
+            r#"{}
+test ! -L "$lock" && test ! -L "$run" || exit 1
+test ! -L "$lock/owner"
+test "$(cat "$lock/owner")" = "$owner"
+test -s "$lock/identity"
+test "$(run_identity)" = "$(cat "$lock/identity")"
+{body}"#,
+            self.paths()?
+        ))
+    }
+
+    fn checked(&self, body: &str) -> Result<()> {
+        self.call(body).map(drop)
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.try_exists()? {
+            return failure("Remote run interrupted");
+        }
+        Ok(())
+    }
+
+    fn launch(&self, args: &[String]) -> Result<u32> {
+        let argv = args
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // setsid makes the recorded child its own process group. Its last
+        // argument binds this launch to the reservation even after PID reuse.
+        let worker = format!(
+            r#"
+cd "$1" || exit 1
+unset OUTREACH_REVIEW_KEY OUTREACH_REVIEW_KEY_FILE GITHUB_ACTIONS
+rc=0
+{argv} || rc=$?
+printf '%s\n' "$rc" > "$2/status.tmp"
+rm -f ./exit.status
+printf '%s\n' "$rc" > ./exit.status
+mv "$2/status.tmp" "$2/status"
+"#
+        );
+        let response = self.call(&format!(
+            r#"
+cd "$run"
+nohup perl -MPOSIX=setsid -e 'defined(setsid()) or die; exec @ARGV' \
+    /bin/zsh -lc {} codex-worker "$run" "$lock" "$owner" \
+    </dev/null >"$run/codex.jsonl" 2>"$run/codex.stderr.log" &
+pid=$!
+printf '%s\n' "$pid" > "$lock/pid"
+printf '%s\n' "$pid" > "$run/pid"
+echo "$pid"
+"#,
+            quote(&worker)
+        ))?;
+        response
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p > 1)
+            .ok_or_else(|| "Invalid Codex PID".into())
+    }
+
+    fn poll(&self, pid: u32) -> Result<u8> {
+        let start = monotonic();
+        loop {
+            self.check_cancelled()?;
+            let response = self.call(&format!(
+                r#"
+test "$(cat "$lock/pid")" = {pid}
+if test -f "$lock/status"; then cat "$lock/status"
+elif kill -0 {pid} 2>/dev/null; then echo running
+else echo lost; fi
+"#
+            ))?;
+            if response.trim() != "running" {
+                return response
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|_| "Codex exited without a status".into());
+            }
+            // A short run may finish between the previous poll and the
+            // deadline, especially when the interval exceeds the limit.
+            if self.timeout.is_some_and(|t| start.elapsed() >= t) {
+                return failure("Remote Codex timed out");
+            }
+            let remaining = self
+                .timeout
+                .map_or(self.interval, |t| t.saturating_sub(start.elapsed()));
+            wait(self.cancel, self.interval.min(remaining));
+        }
+    }
+
+    fn cleanup(&self, pid: Option<u32>) -> Result<()> {
+        let expected = pid.map_or_else(String::new, |p| format!("test \"$pid\" = {p}"));
+        let script = format!(
+            r#"{}
+if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat "$lock/owner")" != "$owner"; then :; else
+    if test -f "$lock/pid" && test ! -f "$lock/status"; then
+        pid=$(cat "$lock/pid")
+        case "$pid" in ''|*[!0-9]*) exit 1;; esac
+        test "$pid" -gt 1
+        {expected}
+        if kill -0 "$pid" 2>/dev/null; then
+            group=$(ps -p "$pid" -o pgid= | tr -d ' ') || :
+            command=$(ps -ww -p "$pid" -o command=) || :
+            case "$command" in
+                *"$owner"*) test "$group" = "$pid"
+                    kill -TERM "-$pid" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null || exit 1
+                    sleep 1
+                    kill -KILL "-$pid" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null || exit 1 ;;
+                *) test -f "$lock/status" || ! kill -0 "$pid" 2>/dev/null || exit 1 ;;
+            esac
+        fi
+    fi
+    if test -e "$run" || test -L "$run"; then
+        test -s "$lock/identity"
+        test "$(run_identity)" = "$(cat "$lock/identity")"
+        rm -rf "$run"
+    fi
+    rm -rf "$lock"
+fi
+"#,
+            self.paths()?
+        );
+        for _ in 0..2 {
+            if self.exec.execute(&script).is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        self.exec
+            .execute(&script)
+            .map(drop)
+            .map_err(|_| "Remote cleanup unconfirmed".into())
+    }
+
+    pub fn execute(&self, argv: &[String]) -> Result<()> {
+        self.check_cancelled()?;
+        let mut pid = None;
+        let result = (|| {
+            self.reserve()?;
+            self.upload()?;
+            self.check_cancelled()?;
+            let handle = self.launch(argv)?;
+            pid = Some(handle);
+            let status = self.poll(handle)?;
+            self.download(status == 0)?;
+            if status != 0 {
+                return failure("Remote Codex failed; inspect private run logs");
+            }
+            Ok(())
+        })();
+        // An exec reply can be lost after mkdir or launch. Reconcile even an
+        // uncertain attempt by its original token, never by starting it again.
+        self.cleanup(pid)?;
+        result
+    }
+}
+
+pub fn wait(cancel: &Path, duration: Duration) {
+    let start = monotonic();
+    while !cancel.exists() && start.elapsed() < duration {
+        thread::sleep(Duration::from_millis(200).min(duration.saturating_sub(start.elapsed())));
+    }
+}

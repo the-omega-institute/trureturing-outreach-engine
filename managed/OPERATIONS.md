@@ -496,6 +496,97 @@ For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.
 
+## Local runs and remote Codex
+
+Use a private workspace for `local-runs/<task-id>/`. Keep the operator's
+existing data checkout, Release access and review key on the local machine.
+Build the native helpers from the engine repository root.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release \
+  --bin outreach-creation-recovery --bin outreach-local-run
+python3 -m managed.local_run list --kinds shortnote,mathesis,firstcontact
+python3 -m managed.local_run run --task "$TASK" --workspace "$WORKSPACE"
+```
+
+With no remote service or principal configured, Codex runs locally. To move
+only the main Codex invocation to an authorized remote machine, supply both.
+The operator still restores a read-only snapshot, prepares the context,
+checks outputs, performs any letter polish, preserves Release artifacts and
+signs and stages the same `local-result` request. Only the coordinator can
+admit it. The usual `--task` batching, `--parallel`, revision checks and
+explicit `--takeover` for eligible failed rows still apply.
+
+```sh
+python3 -m managed.local_run run --task "$TASK" --workspace "$WORKSPACE" \
+  --remote-service "$SERVICE" --remote-principal "$PRINCIPAL" \
+  --remote-reasoning-effort high --timeout-seconds 10800
+
+python3 -m managed.local_run pool --kinds shortnote,mathesis,firstcontact \
+  --workspace "$WORKSPACE" --remote-service "$SERVICE" \
+  --remote-principal "$PRINCIPAL" --min-parallel 5 --max-parallel 16 \
+  --min-free-percent 35
+```
+
+Flags override environment defaults. Quote a literal `'~/...'` root for
+expansion on the remote machine.
+
+| Option | Environment | Default |
+| --- | --- | --- |
+| `--remote-service` | `OUTREACH_REMOTE_SERVICE` | Unset |
+| `--remote-principal` | `OUTREACH_REMOTE_PRINCIPAL` | Unset |
+| `--remote-root` | `OUTREACH_REMOTE_ROOT` | `~/outreach-runs` |
+| `--remote-reasoning-effort` | `OUTREACH_REMOTE_REASONING_EFFORT` | `high` |
+| `--remote-github-connection` | `OUTREACH_REMOTE_GITHUB_CONNECTION` | Configured GitHub service or CMA default |
+| `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
+| `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | Unlimited in both lanes, independent of letter polish |
+
+The operator needs a logged-in NyxID CLI. The remote account needs Codex
+and Node on its login PATH, NyxID access to the selected GitHub connection,
+`/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64` and
+`dd`. The remote prompt uses sequential, redirect-free GitHub API reads
+through NyxID for pinned commits, trees, Contents, blobs and private task
+Releases. For example, after resolving the exact Release asset ID, use the
+selected connection and its configured user service ID when present.
+
+```sh
+nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
+  --via-service "$user_service_id" -H "Accept: application/octet-stream" \
+  --stream > "$scratch"
+```
+
+Omit `--via-service` and its value if the connection has no selected ID.
+Verify size and SHA-256 before reading the asset. Never follow a browser
+download link or forward a credential.
+
+The native executor uses only `nyxid ssh exec`, without forwarded stdin.
+It reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
+root. Only `binding.json`, `context.json` and `prompt.txt` go up, in chunks
+of at most 40,000 base64 characters. The remote verifies SHA-256 before
+extraction. A detached login shell records the PID and exit status. The
+operator downloads `result.json`, `deliverables/` when present, `codex.jsonl`
+and `codex.stderr.log` in 512 KiB slices, verifies SHA-256 locally and rejects
+links and unexpected paths. A failed Codex exit returns only logs. A verified
+result can resume local staging, and `staged.json` prevents a second submission.
+
+The pool refreshes the ordered selection every step, with mail first and
+oldest creation time first within each group. Use the same workspace and
+remote root for cooperating executors. Local locks cover execution through
+staging. A busy remote reservation cannot be taken over. The pool refills
+to the minimum when eligible work exists and adds at most one more worker
+per step when `memory_pressure` reports at least the configured percentage
+free. An unavailable reading blocks expansion. A drop in free memory leaves
+running work alone. Failed candidates wait five minutes before reconsideration.
+One JSON line per step reports counts, snapshot health and the free percentage
+when sampled. The pool stays available when the selection empties.
+
+SIGINT or SIGTERM stops admission and asks each worker to clean up. On
+timeout or interruption the executor checks the recorded PID, group and
+reservation token before signaling its own process group. Cleanup also runs
+after success and errors. If NyxID cannot confirm cleanup, reconcile the
+original task directory and lock with the recorded owner and PID before
+retrying. Never remove another run's lock or stop processes by name.
+
 ## Daily judgment over held replies
 
 The hosted coordinator derives the private reply holding pool once per tick,

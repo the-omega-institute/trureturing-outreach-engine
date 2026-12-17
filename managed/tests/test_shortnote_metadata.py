@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from managed import automation, control, publication
+from managed import automation, control, note_revisions, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
@@ -63,6 +63,9 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertNotIn('repair_error', row['data'])
 
     def test_blockers_go_directly_to_one_bound_revision(self):
+        instruction = note_revisions.TEMPLATE_COMMENT_INSTRUCTION
+        self.assertIn(instruction, control.task_prompt(self.row))
+        self.assertIn(instruction, note_revisions.INSTRUCTIONS)
         tex = b'Title\n% Give checked bibliographic details\nEXAMPLE_ROW & ??\n'
         cma = RepairCMA(self.result({**self.metadata, 'abstract': 'By codex-fixture'}, tex))
         cma.artifact = lambda agent, name, size, sha: self.raw[sha]
@@ -74,6 +77,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
         review = row['data']['review']
         self.assertEqual(review['reviewer'], 'shortnote-presentation-lint')
         self.assertEqual(review['verdict'], 'BOUNCE')
+        self.assertIn(instruction, review['reason'])
         for finding in ('metadata.json:', 'codex-fixture', 'note.tex:2: template instruction % Give',
                         'note.tex:3: code identifier EXAMPLE_ROW', 'note.tex:3: unresolved reference'):
             self.assertIn(finding, review['reason'])

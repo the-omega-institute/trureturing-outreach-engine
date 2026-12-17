@@ -230,7 +230,10 @@ pub(crate) fn admit(data: &mut Value, files: &Value) -> Result<&'static str> {
         (
             "reason",
             string(format!(
-                "Fix these presentation defects before independent review.\n{}",
+                "Fix these presentation defects before independent review.\n\
+                 Keep the template's typography and structure and remove its instruction comments \
+                 (% lines telling you what to write) before delivering note.tex, or the presentation \
+                 check will return it for revision.\n{}",
                 findings.blockers.join("\n")
             )),
         ),

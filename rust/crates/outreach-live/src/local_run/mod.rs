@@ -10,7 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-pub use transport::{Exec, Nyx, monotonic};
+pub use transport::{Exec, Nyx, NyxRejection, monotonic};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const POLL_RETRIES: u32 = 5;
@@ -153,8 +153,8 @@ run_identity > "$lock/identity"
         self.call_until(body, None)
     }
 
-    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
-        let script = format!(
+    fn checked_script(&self, body: &str) -> Result<String> {
+        Ok(format!(
             r#"{}
 test ! -L "$lock" && test ! -L "$run" || exit 1
 test ! -L "$lock/owner"
@@ -163,7 +163,11 @@ test -s "$lock/identity"
 test "$(run_identity)" = "$(cat "$lock/identity")"
 {body}"#,
             self.paths()?
-        );
+        ))
+    }
+
+    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
+        let script = self.checked_script(body)?;
         match deadline {
             Some(end) => self.exec.execute_until(&script, end),
             None => self.exec.execute(&script),
@@ -189,7 +193,7 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
         Ok(())
     }
 
-    fn launch(&self, args: &[String]) -> Result<u32> {
+    fn launch_script(&self, args: &[String]) -> Result<String> {
         let argv = args
             .iter()
             .map(|arg| quote(arg))
@@ -214,7 +218,7 @@ mv "$2/status.tmp" "$2/status"
 while test -d "$2"; do sleep 5 || :; done
 "#
         );
-        let response = self.call(&format!(
+        self.checked_script(&format!(
             r#"
 cd "$run"
 nohup perl -MPOSIX=setsid -e 'defined(setsid()) or die; exec @ARGV' \
@@ -235,7 +239,11 @@ kill -0 "$pid" 2>/dev/null && owns_worker || exit 1
 echo "$pid"
 "#,
             quote(&worker)
-        ))?;
+        ))
+    }
+
+    fn launch(&self, script: &str) -> Result<u32> {
+        let response = self.exec.execute(script)?;
         response
             .trim()
             .parse::<u32>()
@@ -294,9 +302,9 @@ else echo lost; fi
         }
     }
 
-    fn cleanup(&self, pid: Option<u32>) -> Result<()> {
+    fn cleanup_script(&self, pid: Option<u32>) -> Result<String> {
         let expected = quote(&pid.map(|p| p.to_string()).unwrap_or_default());
-        let script = format!(
+        Ok(format!(
             r#"{}
 expected={expected}
 group_alive() {{
@@ -347,7 +355,11 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
 fi
 "#,
             self.paths()?
-        );
+        ))
+    }
+
+    fn cleanup(&self, pid: Option<u32>) -> Result<()> {
+        let script = self.cleanup_script(pid)?;
         for attempt in 0..3 {
             if attempt > 0 {
                 thread::sleep(Duration::from_secs(1));
@@ -371,14 +383,18 @@ fi
     pub fn execute(&self, argv: &[String]) -> Result<()> {
         let start = monotonic();
         self.check_cancelled()?;
-        self.paths()?; // Validate the token before using it in a local filename.
+        // Check the two longest fixed commands before reserving anything.
+        // In particular, even a ten-digit PID must leave room for cleanup.
+        let launch = self.launch_script(argv)?;
+        transport::wrapped_command(&launch)?;
+        transport::wrapped_command(&self.cleanup_script(Some(u32::MAX))?)?;
         self.supersede_deliverables()?;
         let mut pid = None;
         let result = (|| {
             self.reserve()?;
             self.upload(start)?;
             self.check_active(start)?;
-            let handle = self.launch(argv)?;
+            let handle = self.launch(&launch)?;
             pid = Some(handle);
             let status = self.poll(handle, start).inspect_err(|_| {
                 // Preserve diagnostics before cleanup without masking the cause.

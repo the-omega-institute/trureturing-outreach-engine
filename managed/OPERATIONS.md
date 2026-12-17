@@ -564,16 +564,25 @@ binary bytes or append a newline. Verify size and SHA-256 before using the
 asset. Never follow a browser download link or forward a credential.
 
 The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
-without forwarded stdin. Before reserving a new run it moves any previous
+without forwarded stdin. NyxID limits the final command to 8,192 characters.
+The executor counts UTF-8 bytes conservatively, including the `sh -c` wrapper,
+shell quoting, ownership checks and `OUTREACH_OK` marker. It checks launch
+and cleanup before reserving and checks every command before sending it.
+Keep the remote root short if it contains many quotes.
+
+Before reserving a new run the executor moves any previous
 local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
 preserve that directory it stops before making a reservation. The executor
 reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
-root. Only `binding.json`, `context.json` and `prompt.txt` go up, in chunks
-of at most 40,000 base64 characters. The remote verifies SHA-256 before
-extraction. A detached login shell records the PID and exit status. The
-operator downloads `result.json`, `deliverables/` when present, `codex.jsonl`
-and `codex.stderr.log` in 512 KiB slices, verifies SHA-256 locally and rejects
-links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
+root. Only `binding.json`, `context.json` and `prompt.txt` go up, in one
+compressed archive. Each append fills the remaining command budget with
+complete base64 groups. The remote decodes the temporary file and verifies
+the archive's SHA-256 before extraction. A detached login shell records the
+PID and exit status.
+
+The operator downloads `result.json`, `deliverables/` when present,
+`codex.jsonl` and `codex.stderr.log` in 512 KiB slices, verifies SHA-256
+locally and rejects links and unexpected paths. The limits are 256 MiB compressed, 1 GiB
 extracted and 20,000 entries. The executor checks the entire archive before
 installing any files and installs `result.json` last. A failed Codex exit
 returns only logs. A verified result can resume local staging, and
@@ -592,12 +601,23 @@ health (`null` when skipped) and the free percentage when sampled.
 
 Failed preparation or execution starts a five-minute cooldown for that task
 revision. The pool stops retrying after three failures, including across
-pool restarts. Each failure creates one empty marker under
+pool restarts. Each failure creates one numbered marker under
 `local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, logs, outputs and staging receipt intact.
 Other revisions have their own counts.
+
+For a NyxID rejection, check the private attempt file for `http_status` and
+`error_code`. HTTP 400 with code 1008 indicates a validation error. The
+executor records only those two numbers, uses `null` for a missing field
+and discards the response text. Public errors stay generic.
+
+The first recognized rejection for a run goes into
+`attempts/r<revision>-nyxid-<session>`. For a failed pool job, the scheduler
+moves that file into the numbered marker. The marker stays empty for other
+failures. Standalone runs and recovered retries do not spend pool attempts.
+The latest rejected memory probe is recorded in `<workspace>/nyxid-pool.json`.
 
 The main thread preserves inherited signal ignores, including SIGHUP under
 `nohup`. The first handled SIGINT, SIGTERM or SIGHUP stops admission and

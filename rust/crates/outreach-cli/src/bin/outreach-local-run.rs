@@ -1,12 +1,12 @@
 //! Private local_run adapter. The pool asks the existing read-only operator
 //! for ordered IDs and dispatches to the very same execute() as a single run.
-use outreach_canon::{CanonValue, SerializeOptions, Value, dumps};
+use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
-    local_pool::{Candidate, MAX_FAILURES, Pool, free_percent},
+    local_pool::{Candidate, MAX_FAILURES, Pool},
     object, string,
 };
 use outreach_live::local_run::{
-    CleanupUnconfirmed, Exec, Nyx, Result, Run, monotonic, safe_id, wait,
+    CleanupUnconfirmed, Exec, Nyx, NyxRejection, Result, Run, monotonic, safe_id, wait,
 };
 use std::{
     collections::BTreeSet,
@@ -62,7 +62,10 @@ fn attempts(runs: &Path, task: &Candidate) -> Result<PathBuf> {
     if !safe_id(&task.id) {
         return Err("Invalid task ID".into());
     }
-    let dir = runs.join(&task.id);
+    attempt_dir(&runs.join(&task.id))
+}
+
+fn attempt_dir(dir: &Path) -> Result<PathBuf> {
     let attempts = dir.join("attempts");
     if dir.is_symlink() || attempts.is_symlink() {
         return Err("Unsafe attempts directory".into());
@@ -74,13 +77,48 @@ fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
     dir.join(format!("r{}-{number}", task.revision))
 }
 
-fn record_failure(runs: &Path, task: &Candidate) -> Result<()> {
+// The adapter creates a fresh cancellation path for each invocation. Its
+// workers and scheduler share it, including when other pools use this workspace.
+fn diagnostic(dir: &Path, revision: u64, cancel: &Path) -> PathBuf {
+    let session = sha256(cancel.as_os_str().as_encoded_bytes());
+    dir.join(format!("r{revision}-nyxid-{}", &session[..16]))
+}
+
+fn write_diagnostic(path: &Path, class: NyxRejection) -> Result<()> {
+    let dir = path.parent().ok_or("Missing diagnostic directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let value = object([
+        (
+            "http_status",
+            class.http_status.map_or(Value::Null, Value::from),
+        ),
+        (
+            "error_code",
+            class.error_code.map_or(Value::Null, Value::from),
+        ),
+    ]);
+    writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn record_failure(runs: &Path, task: &Candidate, cancel: &Path) -> Result<()> {
     let dir = attempts(runs, task)?;
     fs::create_dir_all(&dir)?;
+    let detail = diagnostic(&dir, task.revision, cancel);
     // Exclusive creation counts concurrent reports without a read/modify/write race.
     for number in 1..=MAX_FAILURES {
-        match File::create_new(marker(&dir, task, number)) {
-            Ok(_) => break,
+        let path = marker(&dir, task, number);
+        match File::create_new(&path) {
+            Ok(_) => {
+                if detail.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    // If the move fails the marker still counts and the
+                    // original private diagnostic remains available.
+                    let _ = fs::rename(detail, path);
+                }
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -123,15 +161,15 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
             .try_into()?,
     )
     .ok_or("Invalid pool limits")?;
-    let runs =
-        Path::new(config["workspace"].as_str().ok_or("Missing workspace")?).join("local-runs");
+    let workspace = Path::new(config["workspace"].as_str().ok_or("Missing workspace")?);
+    let runs = workspace.join("local-runs");
     let start = monotonic();
     while !cancel.try_exists()? {
         emit(string("snapshot"))?;
         let snapshot = read()?;
         let failed = candidates(&snapshot["failed"])?;
         for task in &failed {
-            record_failure(&runs, task)?;
+            record_failure(&runs, task, cancel)?;
         }
         if snapshot["stop"] == true {
             break;
@@ -143,8 +181,12 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
             ordered.into_iter().filter(|task| available(&runs, task)),
             &active,
             &failed,
-            || free_percent(&exec.execute("LC_ALL=C memory_pressure").ok()?),
+            || exec.free_percent(),
         );
+        if let Some(class) = exec.take_rejection() {
+            // Probes are pool-wide and must never cost a task an attempt.
+            let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class);
+        }
         let ids = if cancel.try_exists()? {
             vec![]
         } else {
@@ -170,10 +212,7 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
 fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
-    let exec = Nyx {
-        service: required("service")?,
-        principal: required("principal")?,
-    };
+    let exec = Nyx::new(required("service")?, required("principal")?);
     let cancel = Path::new(required("cancel")?);
     let interval = Duration::from_secs(
         request["poll_seconds"]
@@ -208,7 +247,15 @@ fn run() -> Result<()> {
         timeout: request["timeout"].as_u64().map(Duration::from_secs),
         token,
     };
-    runner.execute(&strings(&request["argv"])?)
+    let result = runner.execute(&strings(&request["argv"])?);
+    // Diagnostics are best effort. In particular a write failure must never
+    // hide an unconfirmed cleanup or change the scheduler's stop signal.
+    if let Some(class) = exec.take_rejection()
+        && let Ok(dir) = attempt_dir(&directory)
+    {
+        let _ = write_diagnostic(&diagnostic(&dir, runner.revision, cancel), class);
+    }
+    result
 }
 
 fn report(result: Result<()>) -> ExitCode {
@@ -256,19 +303,50 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_only_claims_its_own_diagnostic_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path().join("local-runs");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 7,
+        };
+        let first = workspace.path().join("first/stop");
+        let other = workspace.path().join("other/stop");
+        let dir = attempts(&runs, &task).unwrap();
+        let detail = diagnostic(&dir, task.revision, &first);
+        write_diagnostic(
+            &detail,
+            NyxRejection {
+                http_status: Some(400),
+                error_code: Some(1008),
+            },
+        )
+        .unwrap();
+        let original = fs::read(&detail).unwrap();
+        record_failure(&runs, &task, &other).unwrap();
+        assert!(fs::read(marker(&dir, &task, 1)).unwrap().is_empty());
+        record_failure(&runs, &task, &first).unwrap();
+        assert_eq!(fs::read(marker(&dir, &task, 2)).unwrap(), original);
+        assert!(!detail.exists());
+        record_failure(&runs, &task, &first).unwrap();
+        assert!(fs::read(marker(&dir, &task, 3)).unwrap().is_empty());
+    }
+
+    #[test]
     fn three_failures_survive_restart_and_only_block_the_failed_revision() {
         let workspace = tempfile::tempdir().unwrap();
         let runs = workspace.path().join("local-runs");
+        let cancel = workspace.path().join("stop");
         let mut task = Candidate {
             id: "job".into(),
             revision: 4,
         };
         for _ in 0..3 {
             assert!(available(&runs, &task));
-            record_failure(&runs, &task).unwrap();
+            record_failure(&runs, &task, &cancel).unwrap();
         }
         assert!(!available(&runs, &task));
-        record_failure(&runs, &task).unwrap();
+        record_failure(&runs, &task, &cancel).unwrap();
         assert_eq!(runs.join("job/attempts").read_dir().unwrap().count(), 3);
         task.revision = 5;
         assert!(available(&runs, &task));
@@ -277,6 +355,6 @@ mod tests {
         assert!(available(&runs, &task));
         task.id = "../other".into();
         assert!(!available(&runs, &task));
-        assert!(record_failure(&runs, &task).is_err());
+        assert!(record_failure(&runs, &task, &cancel).is_err());
     }
 }

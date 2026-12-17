@@ -1,5 +1,6 @@
 //! Transfer only the three prepared inputs and the four Codex outputs. Never
 //! unpack untrusted tar headers, links or file modes over the local workspace.
+use super::transport::{NYXID_COMMAND_LIMIT, wrapped_command};
 use super::{Exec, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -11,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const UPLOAD: usize = 30_000; // 40,000 base64 characters, leaving space for JSON and shell quoting.
 const SLICE: usize = 512 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const LOG_SLICE: usize = SLICE / LOGS.len();
@@ -34,13 +34,18 @@ fn inputs(directory: &Path) -> Result<Vec<u8>> {
 
 impl<E: Exec> Run<'_, E> {
     pub(super) fn upload(&self, start: Instant) -> Result<()> {
+        let append = |data: &str| format!("printf %s {} >> \"$lock/input.b64\"", quote(data));
+        // Base64 introduces no shell escapes. Fill complete quartets so only
+        // the last append can contain padding when decoded as a single stream.
+        let overhead = wrapped_command(&self.checked_script(&append(""))?)?.len();
+        let chunk_size = (NYXID_COMMAND_LIMIT - overhead) / 4 * 3;
+        if chunk_size == 0 {
+            return failure("No space for NyxID upload data");
+        }
         let bytes = inputs(self.directory)?;
-        for chunk in bytes.chunks(UPLOAD) {
+        for chunk in bytes.chunks(chunk_size) {
             self.check_active(start)?;
-            self.checked(&format!(
-                "printf %s {} >> \"$lock/input.b64\"",
-                quote(&STANDARD.encode(chunk))
-            ))?;
+            self.checked(&append(&STANDARD.encode(chunk)))?;
         }
         self.checked(&format!(
             r#"
@@ -142,6 +147,14 @@ done"#
         Ok(())
     }
 
+    fn archive_slice(&self, index: usize) -> Result<String> {
+        self.call(&format!(
+            "dd if=\"$lock/output.tgz\" bs={} skip={} count=1 2>/dev/null | base64 | tr -d '\\r\\n'",
+            quote(&SLICE.to_string()),
+            quote(&index.to_string())
+        ))
+    }
+
     pub(super) fn download(&self, success: bool) -> Result<()> {
         if !success {
             return self.download_logs();
@@ -171,11 +184,7 @@ shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
         let mut sha = Sha256::new();
         for (index, offset) in (0..size).step_by(SLICE).enumerate() {
             self.check_cancelled()?;
-            let encoded = self.call(&format!(
-                "dd if=\"$lock/output.tgz\" bs={} skip={} count=1 2>/dev/null | base64 | tr -d '\\r\\n'",
-                quote(&SLICE.to_string()),
-                quote(&index.to_string())
-            ))?;
+            let encoded = self.archive_slice(index)?;
             let bytes = STANDARD
                 .decode(encoded.trim())
                 .map_err(|_| "Malformed Codex output slice")?;
@@ -259,6 +268,109 @@ fn unpack(archive: File, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_run::Nyx;
+    use std::cell::RefCell;
+
+    #[test]
+    fn every_remote_operation_fits_with_long_quoted_paths_and_maximum_fields() {
+        // Build real wire arguments, but stop downloads after the first slice.
+        // This exercises the largest offsets without a 256 MiB archive.
+        struct Audit(RefCell<Vec<usize>>);
+        impl Exec for Audit {
+            fn execute(&self, script: &str) -> Result<String> {
+                let wire = Nyx::new("fixture", "operator").command(script)?;
+                let size = wire.get_args().last().unwrap().len();
+                assert!(size <= 8192);
+                if script.contains(">> \"$lock/input.b64\"") {
+                    self.0.borrow_mut().push(size);
+                } else if script.contains("nohup") {
+                    return Ok(i32::MAX.to_string());
+                } else if script.contains("echo running") {
+                    return Ok("0".into());
+                } else if script.contains("wc -c") {
+                    return Ok(if script.contains("output.tgz") {
+                        format!("{MAX_ARCHIVE}\n{}", "0".repeat(64))
+                    } else {
+                        format!("{MAX_LOG} {MAX_LOG}")
+                    });
+                } else if script.contains("dd if=") || script.contains("base64 < slice") {
+                    return failure("Reached slice");
+                } else if script.contains("memory_pressure") {
+                    return Ok("System-wide memory free percentage: 95%".into());
+                }
+                Ok(String::new())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["binding.json", "context.json"] {
+            fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        let mut prompt = vec![0; 90_000];
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut prompt)
+            .unwrap();
+        fs::write(dir.path().join("prompt.txt"), STANDARD.encode(prompt)).unwrap();
+        let exec = Audit(RefCell::default());
+        let run = Run {
+            exec: &exec,
+            directory: dir.path(),
+            root: &format!("~/{}", "operator's shared jobs/".repeat(32)),
+            id: &"i".repeat(120),
+            revision: u64::MAX,
+            token: &"t".repeat(120),
+            cancel: &dir.path().join("stop"),
+            interval: Duration::ZERO,
+            timeout: None,
+        };
+        let start = monotonic();
+        run.reserve().unwrap();
+        run.upload(start).unwrap();
+        let sizes = exec.0.borrow();
+        assert!(sizes.len() > 15);
+        assert!(sizes[..sizes.len() - 1].iter().all(|n| 8192 - n < 4));
+        let oversized = run
+            .launch_script(&["read 'prompt.txt' ".repeat(64)])
+            .unwrap();
+        assert!(wrapped_command(&oversized).is_err());
+        let launch = run
+            .launch_script(&[
+                "codex".into(),
+                "exec".into(),
+                "-s".into(),
+                "workspace-write".into(),
+                "--skip-git-repo-check".into(),
+                "-c".into(),
+                "approval_policy=\"never\"".into(),
+                "-c".into(),
+                "sandbox_workspace_write.network_access=true".into(),
+                "-c".into(),
+                "model_reasoning_effort=xhigh".into(),
+                "--json".into(),
+                format!(
+                    "Read 'prompt.txt' and check the result. {}",
+                    "x".repeat(1024)
+                ),
+            ])
+            .unwrap();
+        let pid = run.launch(&launch).unwrap();
+        assert_eq!(run.poll(pid, start).unwrap(), 0);
+        for success in [true, false] {
+            assert_eq!(
+                run.download(success).unwrap_err().to_string(),
+                "Reached slice"
+            );
+        }
+        assert_eq!(
+            run.archive_slice(MAX_ARCHIVE.div_ceil(SLICE) - 1)
+                .unwrap_err()
+                .to_string(),
+            "Reached slice"
+        );
+        run.cleanup(Some(pid)).unwrap();
+        run.cleanup(None).unwrap();
+        assert_eq!(exec.free_percent(), Some(95));
+    }
 
     fn header(name: &str, size: u64, kind: tar::EntryType) -> tar::Header {
         let mut header = tar::Header::new_gnu();

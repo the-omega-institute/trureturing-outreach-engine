@@ -25,8 +25,27 @@ NYX = r'''#!/bin/sh
 set -e
 test "$#" = 7
 test "$1 $2 $3 $4 $5 $6" = "ssh exec fixture --principal tester --"
+test "${#7}" -le 8192
 test -z "$OUTREACH_REVIEW_KEY$OUTREACH_REVIEW_KEY_FILE"
 test ! -t 0
+if test -f "$HOME/reject"; then
+    case "$7" in
+        *'>> "$lock/input.b64"'*)
+            echo 'HTTP 400 {"error":"validation_error","error_code":1008,"message":"private input","token":"secret"}' >&2
+            printf '\377'
+            # More than a pipe buffer. It must be drained and discarded.
+            dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null
+            exit 1 ;;
+        *'group_alive()'*)
+            if test -f "$HOME/reject-cleanup"; then
+                echo 'HTTP 503 {"error":"unavailable","error_code":1020}' >&2
+                exit 1
+            fi ;;
+        *memory_pressure*)
+            echo 'Error: HTTP 429 Too Many Requests: {"error":"rate_limit","error_code":1012}' >&2
+            exit 1 ;;
+    esac
+fi
 shell='sh -c'
 if test -f "$HOME/start-failure"; then shell=false; fi
 case "$7" in *'echo running'*) touch "$HOME/polled";; esac
@@ -175,6 +194,57 @@ esac
             local_run.execute(self.row, self.releases, self.directory, {}, None,
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_rejected_upload_records_only_numeric_class_and_cleans_reservation(self):
+        (self.home / 'reject').touch()
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        self.assertEqual(json.loads(log.getvalue()), {'task_id': 'job-1', 'error': 'Remote execution failed'})
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertTrue(record.name.startswith('r1-nyxid-'))
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertEqual(record.stat().st_mode & 0o077, 0)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_pool_rejections_count_only_the_failed_worker_and_preserve_probe_class(self):
+        (self.home / 'reject').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['failed'] or len(steps) >= 5:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['failed'] for s in steps), 1)
+        self.assertIsNone(steps[0]['free_percent'])
+        for text in ('error_code', 'http_status', 'secret', 'private input'):
+            self.assertNotIn(text, log.getvalue())
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertEqual(json.loads((self.workspace / 'nyxid-pool.json').read_text()),
+                         {'http_status': 429, 'error_code': 1012})
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_cleanup_rejection_stops_pool_without_masking_initial_private_diagnosis(self):
+        (self.home / 'reject').touch()
+        (self.home / 'reject-cleanup').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if len(steps) >= 8:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)), self.assertRaisesRegex(
+                local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['starting'] for s in steps), 1)
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assertTrue((self.remote / '.job-1.lock').is_dir())
 
     def assert_cleanup_refused(self, fault):
         (self.home / fault).touch()

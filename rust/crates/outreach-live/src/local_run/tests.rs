@@ -72,18 +72,14 @@ impl Exec for Fake {
                     .replace("perl -e 'print getpgrp(0)'", "echo 2345")
             )
         };
-        let wire = Nyx {
-            service: "fixture",
-            principal: "operator",
-        }
-        .command(&script)?;
+        let wire = Nyx::new("fixture", "operator").command(&script)?;
         let args: Vec<_> = wire.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args.len(), 7);
         assert_eq!(
             &args[..6],
             ["ssh", "exec", "fixture", "--principal", "operator", "--"]
         );
-        assert!(args[6].len() < 65_536);
+        assert!(args[6].len() <= transport::NYXID_COMMAND_LIMIT);
         // The test sandbox disallows ps. Supply its two observations, but
         // still exercise the actual detached session, signals and cleanup.
         let shell = if Path::new("/bin/zsh").is_file() {
@@ -259,6 +255,23 @@ fn round_trip_large_compressed_files_and_detached_exit() {
     assert_eq!(count("/bin/zsh -lc"), 1);
     assert_eq!(count("nohup"), 1);
     cleaned(&exec);
+}
+
+#[test]
+fn oversized_root_or_launch_is_rejected_before_reservation_or_local_changes() {
+    let exec = fake("");
+    let dir = exec.home.path();
+    fs::create_dir(dir.join("deliverables")).unwrap();
+    let cancel = dir.join("stop");
+    let mut run = runner(&exec, &cancel);
+    assert!(run.execute(&["'".repeat(512)]).is_err());
+    let cleanup = transport::wrapped_command(&run.cleanup_script(Some(u32::MAX)).unwrap()).unwrap();
+    let root = format!("{}{}", run.root, "x".repeat(8193 - cleanup.len()));
+    run.root = &root;
+    assert!(transport::wrapped_command(&run.launch_script(&["true".into()]).unwrap()).is_ok());
+    assert!(run.execute(&["true".into()]).is_err());
+    assert!(dir.join("deliverables").is_dir());
+    assert!(exec.scripts.borrow().is_empty());
 }
 
 #[test]
@@ -516,7 +529,9 @@ fn leader_stays_alive_after_publishing_status_until_verified_cleanup() {
     let cancel = exec.home.path().join("stop");
     let run = runner(&exec, &cancel);
     run.reserve().unwrap();
-    let pid = run.launch(&["true".into()]).unwrap();
+    let pid = run
+        .launch(&run.launch_script(&["true".into()]).unwrap())
+        .unwrap();
     assert_eq!(run.poll(pid, monotonic()).unwrap(), 0);
     thread::sleep(Duration::from_millis(100));
     run.checked(&format!("kill -0 {pid}")).unwrap();

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -311,6 +312,7 @@ class LocalRunTests(unittest.TestCase):
             (self.directory / 'result.json').write_text(canonical(self.result))
             return Mock(pid=12345, wait=Mock(return_value=0))
         with patch('managed.local_run.subprocess.Popen', side_effect=launch) as process, \
+             patch.object(os, 'killpg', side_effect=ProcessLookupError), \
              patch('managed.control.review_key', return_value='fixture-key'):
             receipt = local_run.execute(self.row, self.remote, self.directory, {}, None)
             self.assertEqual(local_run.execute(self.row, self.remote, self.directory, {}, None), receipt)
@@ -322,8 +324,13 @@ class LocalRunTests(unittest.TestCase):
         self.assertTrue(receipt['asset'].startswith('local-result-'))
         self.assertEqual(self.ledger.tasks.get(self.row['id']), self.row)
 
-    def test_local_timeout_kills_the_recorded_group_and_releases_inherited_lock(self):
+    def test_local_timeout_escalates_even_when_term_reports_eperm(self):
         popen = subprocess.Popen
+        killpg = os.killpg
+        def signal_group(pgid, sig):
+            killpg(pgid, sig)
+            if sig == signal.SIGTERM:
+                raise PermissionError  # macOS may signal the child and still report EPERM.
         def launch(command, **kwargs):
             self.assertEqual(command[0], 'codex')
             self.assertTrue(kwargs['start_new_session'])
@@ -334,11 +341,28 @@ class LocalRunTests(unittest.TestCase):
                 self.assertTrue(ready.readline().strip().isdigit())
             return process
         with patch.object(subprocess, 'Popen', side_effect=launch), \
-             patch.object(os, 'killpg', wraps=os.killpg) as kill, self.assertRaisesRegex(ValueError, 'timed out'):
+             patch.object(os, 'killpg', side_effect=signal_group) as kill, self.assertRaisesRegex(ValueError, 'timed out'):
             local_run.execute(self.row, self.remote, self.directory, {}, None, timeout=0.05)
         pid = int((self.directory / 'pid').read_text())
         self.assertEqual([call.args for call in kill.call_args_list],
                          [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
+        self.assert_unlocked(self.directory)
+
+    def test_normal_exit_sweeps_term_ignoring_child_before_staging(self):
+        popen = subprocess.Popen
+        def launch(command, **kwargs):
+            kwargs['stdout'].write(canonical({'type': 'thread.started', 'thread_id': 'fixture-session'}) + '\n')
+            kwargs['stdout'].flush()
+            (self.directory / 'result.json').write_text(canonical(self.result))
+            return popen(['sh', '-c', 'trap "" TERM; sleep 10 & exit 0'], **kwargs)
+        with patch.object(subprocess, 'Popen', side_effect=launch), \
+             patch.object(os, 'killpg', wraps=os.killpg) as kill, \
+             patch.object(control, 'review_key', return_value='fixture-key'):
+            local_run.execute(self.row, self.remote, self.directory, {}, None)
+        pid = int((self.directory / 'pid').read_text())
+        self.assertEqual([call.args for call in kill.call_args_list],
+                         [(pid, signal.SIGTERM), (pid, signal.SIGKILL)])
+        self.assertTrue((self.directory / 'staged.json').exists())
         self.assert_unlocked(self.directory)
 
     def assert_unlocked(self, directory):
@@ -353,6 +377,43 @@ class LocalRunTests(unittest.TestCase):
                         self.fail('Child retained the task lock')
                     time.sleep(0.01)
 
+    def test_inherited_ignored_hangup_does_not_cancel(self):
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        args = SimpleNamespace(action='run', timeout_seconds=None, remote_service=None, remote_principal=None)
+        with patch.object(signal, 'signal', wraps=signal.signal) as install:
+            with local_run.options(args) as opts:
+                self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGHUP)
+                self.assertFalse(opts['cancel'].exists())
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertFalse(any(call.args[0] == signal.SIGHUP for call in install.call_args_list))
+
+    def test_options_off_main_thread_leave_handlers_alone(self):
+        args = SimpleNamespace(action='run', timeout_seconds=None, remote_service=None, remote_principal=None)
+        def run():
+            with local_run.options(args) as opts:
+                self.assertFalse(opts['cancel'].exists())
+        with patch.object(signal, 'signal', wraps=signal.signal) as install, \
+             local_run.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(run).result(timeout=5)
+        install.assert_not_called()
+
+    def test_second_signal_interrupts_snapshot_and_restores_handler(self):
+        sig = signal.SIGTERM
+        previous = signal.getsignal(sig)
+        def snapshot(*args):
+            signal.pthread_kill(threading.main_thread().ident, sig)
+            try:
+                signal.pthread_kill(threading.main_thread().ident, sig)
+                self.fail('Second signal did not interrupt snapshot')
+            finally:
+                self.assertEqual(signal.getsignal(sig), previous)
+        with patch.object(control, 'Releases', return_value=self.remote), \
+             patch.object(local_run, 'snapshot', side_effect=snapshot), self.assertRaises(KeyboardInterrupt):
+            local_run.main(['run', '--task', 'job-1'])
+        self.assertEqual(signal.getsignal(sig), previous)
+
     def test_local_interrupt_stops_unlimited_worker_and_skips_queued_task(self):
         self.ledger.tasks.add(request('job-2', 'other'))
         snapshot = (self.ledger, self.ledger.tasks.all(), {})
@@ -366,7 +427,7 @@ class LocalRunTests(unittest.TestCase):
                 process = popen(['sh', '-c', 'sleep 10 & echo "$!"; wait'], **kwargs)
                 with process.stdout as ready:
                     self.assertTrue(ready.readline().strip().isdigit())
-                os.kill(os.getpid(), sig)
+                signal.pthread_kill(threading.main_thread().ident, sig)
                 return process
             with patch.object(control, 'Releases', return_value=self.remote), \
                  patch.object(local_run, 'snapshot', return_value=nullcontext(snapshot)), \
@@ -395,6 +456,7 @@ class LocalRunTests(unittest.TestCase):
             return Mock(pid=12346, wait=Mock(return_value=0))
 
         with patch('managed.local_run.subprocess.Popen', side_effect=launch), \
+             patch.object(os, 'killpg', side_effect=ProcessLookupError), \
              patch('managed.control.review_key', return_value='fixture-key'):
             local_run.execute(self.row, self.remote, self.directory, {}, None, takeover=True)
         envelope = json.loads((self.directory / 'local-result.json').read_text())

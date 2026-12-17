@@ -108,9 +108,7 @@ impl Exec for Nyx<'_> {
                 }
             }
         };
-        let output = reader
-            .recv_timeout(deadline.saturating_duration_since(monotonic()))
-            .map_err(|_| "NyxID response unavailable")??;
+        let output = read_after_exit(reader, deadline)?;
         if !status.success() || output.len() as u64 > OUTPUT_LIMIT {
             return failure("NyxID exec failed or exceeded the capture limit");
         }
@@ -122,5 +120,35 @@ impl Exec for Nyx<'_> {
             .strip_suffix("\nOUTREACH_OK")
             .map(str::to_owned)
             .ok_or_else(|| "Missing NyxID exec completion marker".into())
+    }
+}
+
+fn read_after_exit(
+    reader: mpsc::Receiver<std::io::Result<String>>,
+    deadline: Instant,
+) -> Result<String> {
+    // The process has exited, but the reader may still be draining the pipe.
+    let grace = deadline
+        .saturating_duration_since(monotonic())
+        .max(Duration::from_secs(1));
+    Ok(reader
+        .recv_timeout(grace)
+        .map_err(|_| "NyxID response unavailable")??)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_can_finish_after_child_exits_at_deadline() {
+        let (sender, reader) = mpsc::channel();
+        let deadline = monotonic();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            sender.send(Ok("OUTREACH_OK".into())).unwrap();
+        });
+        assert_eq!(read_after_exit(reader, deadline).unwrap(), "OUTREACH_OK");
+        writer.join().unwrap();
     }
 }

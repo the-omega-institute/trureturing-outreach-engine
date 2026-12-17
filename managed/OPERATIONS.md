@@ -599,26 +599,55 @@ for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, logs, outputs and staging receipt intact.
 Other revisions have their own counts.
 
-SIGINT, SIGTERM or SIGHUP stops admission and asks each worker to clean up.
+The main thread preserves inherited signal ignores, including SIGHUP under
+`nohup`. The first handled SIGINT, SIGTERM or SIGHUP stops admission and
+asks each worker to clean up. A second signal restores its previous handler
+and raises `KeyboardInterrupt` to interrupt a blocked snapshot read.
 Local Codex and polish workers check for cancellation every 200 ms. On
 timeout or interruption they send TERM to the recorded group, allow one
-second for shutdown, then send KILL and reap the leader.
+second for shutdown, then send KILL and reap the leader. After normal exit
+they also sweep that group for lingering children before releasing the lock.
 
 The remote executor retries a failed status request up to five times with
 backoff within the run deadline. A successful poll resets the retry count.
-The worker shell stays alive after publishing status. Cleanup checks the
+Launch confirms that the worker shell started and checks its PID and owner
+token. The shell stays alive after publishing status. Cleanup checks the
 leader's PID, group and owner token before each group signal and confirms
 the group is empty before removing the run.
 
-After failure or timeout, diagnostic recovery takes the tail of each log
-with a combined archive limit of 16 MiB and a 20-second deadline. A new
-interruption stops further slices. If already interrupted, the executor
-tries to recover just one 512 KiB slice within five seconds before cleanup.
+After failure or timeout, diagnostic recovery takes up to 2 MiB from the
+end of each log. Each slice contains up to 256 KiB per log, newest first.
+The executor verifies each slice with SHA-256 and saves the recovered tails
+in chronological order. A later timeout leaves those tails intact. Recovery
+allows 20 seconds for the snapshot and first slice plus five seconds per
+additional slice, up to 55 seconds total. A new interruption stops further
+slices. If already interrupted, the executor tries to recover just one
+slice within five seconds before cleanup.
 
 If NyxID cannot confirm cleanup, the pool stops admitting tasks and lets
 other workers finish before reporting the error. Reconcile the original
 task directory and lock with the recorded owner and PID before retrying.
 Never remove another run's lock or stop processes by name.
+
+An empty process group without a `stopping` record can follow a reboot,
+a failed shell launch or an externally killed leader. The executor cannot
+confirm who stopped the worker. It reports the run directory and retains
+the reservation even if an exit status exists. Before restarting the pool,
+perform these checks under the configured remote root.
+
+1. Pause other executors using this task. Match `<task-id>-r<revision>`
+   and its `binding.json` to the local task, revision and request hash.
+   Check that `.<task-id>.lock/identity` matches the directory's device
+   and inode, and that both `pid` files agree. Inspect the lock's `owner`
+   token and look for any remaining worker with that token or recorded
+   process group ID. Check the whole group even if the leader is gone.
+2. If any process remains, ownership is uncertain or a record disagrees,
+   leave both directories intact and reconcile with the operator who
+   launched the run. Never synthesize a `stopping` record.
+3. Once the reservation is verified and the group is empty, preserve any
+   needed private logs and check for an existing result or staging receipt.
+   Move only the verified run directory and its lock aside under private
+   storage, lock last. Correct the startup failure before retrying.
 
 ## Daily judgment over held replies
 

@@ -27,7 +27,10 @@ test "$#" = 7
 test "$1 $2 $3 $4 $5 $6" = "ssh exec fixture --principal tester --"
 test -z "$OUTREACH_REVIEW_KEY$OUTREACH_REVIEW_KEY_FILE"
 test ! -t 0
-cmd=$(printf %s "$7" | sed 's@/bin/zsh -lc@sh -c@g')
+shell='sh -c'
+if test -f "$HOME/start-failure"; then shell=false; fi
+case "$7" in *'echo running'*) touch "$HOME/polled";; esac
+cmd=$(printf %s "$7" | sed "s@/bin/zsh -lc@$shell@g")
 exec sh -c "$cmd"
 '''
 
@@ -195,6 +198,23 @@ esac
 
     def test_remote_reused_pid_preserves_worker_and_reservation(self):
         self.assert_cleanup_refused('reused')
+        self.assertFalse((self.home / 'polled').exists())
+
+    def test_failed_launch_with_empty_group_requires_manual_check(self):
+        (self.home / 'start-failure').touch()
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+        error = json.loads(log.getvalue())['error']
+        self.assertIn('Remote cleanup unconfirmed for job-1-r1', error)
+        self.assertIn('without a stopping record', error)
+        self.assertIn('Manually check', error)
+        self.assertNotIn(str(self.home), error)
+        self.assertFalse((self.home / 'polled').exists())
+        lock = self.remote / '.job-1.lock'
+        self.assertTrue((self.remote / 'job-1-r1').is_dir())
+        self.assertTrue((lock / 'pid').is_file())
+        self.assertFalse((lock / 'stopping').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_pool_success_stages_once_and_reuses_local_result(self):
         original = operator_snapshot.read

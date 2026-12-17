@@ -13,10 +13,20 @@ use tempfile::TempDir;
 struct Fake {
     home: TempDir,
     scripts: RefCell<Vec<String>>,
+    deadlines: RefCell<Vec<Instant>>,
     fault: &'static str,
 }
 
 impl Exec for Fake {
+    fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
+        self.deadlines.borrow_mut().push(deadline);
+        if self.fault == "slow-logs" && self.deadlines.borrow().len() == 3 {
+            // Snapshot and first slice succeeded, the next request timed out.
+            return failure("NyxID exec timed out");
+        }
+        self.execute(script)
+    }
+
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
         if script.contains("echo running") && self.fault.starts_with("poll-") {
@@ -115,9 +125,12 @@ impl Exec for Fake {
         }
         assert!(out.stdout.len() < 1_048_576);
         let mut response = String::from_utf8(out.stdout)?;
-        if script.contains("dd if=") {
+        if script.contains("dd if=") || script.contains("base64 < slice") {
             match self.fault {
                 "corrupt" => response.replace_range(..2, "AA"),
+                "corrupt-logs" if self.deadlines.borrow().len() == 3 => {
+                    response.replace_range(..2, "XX")
+                }
                 "truncate" => response.truncate(100),
                 "cancel-transfer" => fs::write(self.home.path().join("stop"), "")?,
                 _ => (),
@@ -129,7 +142,7 @@ impl Exec for Fake {
         if matches!(self.fault, "cancel" | "no-logs") && script.contains("echo running") {
             fs::write(self.home.path().join("stop"), "")?;
         }
-        if self.fault == "no-logs" && script.contains("wc -c") {
+        if matches!(self.fault, "no-logs" | "codex-no-logs") && script.contains("wc -c") {
             return failure("Unavailable logs");
         }
         if self.fault == "reserve" && script.contains("mkdir -p") {
@@ -147,6 +160,7 @@ fn fake(fault: &'static str) -> Fake {
     let fake = Fake {
         home: tempfile::tempdir().unwrap(),
         scripts: RefCell::new(vec![]),
+        deadlines: RefCell::new(vec![]),
         fault,
     };
     for name in ["prompt.txt", "binding.json", "context.json", "staged.json"] {
@@ -285,6 +299,18 @@ fn no_partial_result_on_transport_errors_nonzero_exit_or_unsafe_output() {
 }
 
 #[test]
+fn failed_diagnostics_do_not_mask_a_nonzero_exit() {
+    let exec = fake("codex-no-logs");
+    let error = exercise(&exec, "exit 7").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Remote Codex failed; inspect private run logs"
+    );
+    assert!(!exec.home.path().join("result.json").exists());
+    cleaned(&exec);
+}
+
+#[test]
 fn timeout_cancellation_and_uncertain_launch_stop_only_the_recorded_group() {
     for fault in ["timeout", "cancel", "no-logs", "launch"] {
         let exec = fake(fault);
@@ -361,17 +387,24 @@ fn cancellation_during_transfer_recovers_only_logs() {
 
 #[test]
 fn failure_logs_are_tailed_bounded_and_interruptible() {
-    for fault in ["cancel", "cancel-transfer", "oversize-logs", "tails"] {
+    for fault in [
+        "cancel",
+        "cancel-transfer",
+        "oversize-logs",
+        "tails",
+        "slow-logs",
+        "corrupt-logs",
+    ] {
         let exec = fake(fault);
         let home = exec.home.path();
         let cancel = home.join("stop");
         let run = runner(&exec, &cancel);
         run.reserve().unwrap();
         let dir = home.join("fixture root's/job-r42");
-        let mut payload = vec![b'x'; 9 * 1024 * 1024];
+        let mut payload = vec![0; 3 * 1024 * 1024];
         fs::File::open("/dev/urandom")
             .unwrap()
-            .read_exact(&mut payload[..1_600_000])
+            .read_exact(&mut payload)
             .unwrap();
         payload.extend_from_slice(b"last diagnostic");
         fs::write(dir.join("codex.jsonl"), &payload).unwrap();
@@ -384,7 +417,7 @@ fn failure_logs_are_tailed_bounded_and_interruptible() {
             .scripts
             .borrow()
             .iter()
-            .filter(|s| s.contains("dd if="))
+            .filter(|s| s.contains("base64 < slice"))
             .count();
         match fault {
             "oversize-logs" => {
@@ -393,25 +426,37 @@ fn failure_logs_are_tailed_bounded_and_interruptible() {
                     "Invalid Codex output metadata"
                 );
                 assert_eq!(slices, 0);
+                continue;
             }
-            "cancel-transfer" => {
-                assert_eq!(result.unwrap_err().to_string(), "Remote run interrupted");
-                assert_eq!(slices, 1);
-                assert!(!home.join("codex.jsonl").exists());
+            "cancel-transfer" | "slow-logs" | "corrupt-logs" => {
+                let reason = match fault {
+                    "slow-logs" => "NyxID exec timed out",
+                    "corrupt-logs" => "Invalid Codex log slice",
+                    _ => "Remote run interrupted",
+                };
+                assert_eq!(result.unwrap_err().to_string(), reason);
+                assert_eq!(slices, if fault == "corrupt-logs" { 2 } else { 1 });
             }
             _ => {
                 result.unwrap();
-                let log = fs::read(home.join("codex.jsonl")).unwrap();
-                assert!(payload.ends_with(&log) && log.ends_with(b"last diagnostic"));
-                assert!(log.len() < 8 * 1024 * 1024);
-                if fault == "cancel" {
-                    assert_eq!(slices, 1);
-                    assert!(log.len() < 256 * 1024);
-                } else {
-                    assert!(slices > 1);
-                }
+                assert_eq!(slices, if fault == "cancel" { 1 } else { 8 });
             }
         }
+        let log = fs::read(home.join("codex.jsonl")).unwrap();
+        assert!(payload.ends_with(&log) && log.ends_with(b"last diagnostic"));
+        assert_eq!(
+            log.len(),
+            if fault == "tails" {
+                2 * 1024 * 1024
+            } else {
+                256 * 1024
+            }
+        );
+        assert_eq!(fs::read(home.join("codex.stderr.log")).unwrap(), b"error");
+        let deadlines = exec.deadlines.borrow();
+        let extension = if fault == "cancel" { 0 } else { 35 };
+        assert_eq!(deadlines[1] - deadlines[0], Duration::from_secs(extension));
+        assert!(deadlines[1..].iter().all(|&end| end == deadlines[1]));
     }
 }
 

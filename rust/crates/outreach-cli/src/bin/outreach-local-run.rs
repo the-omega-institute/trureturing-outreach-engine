@@ -5,7 +5,9 @@ use outreach_core::{
     local_pool::{Candidate, MAX_FAILURES, Pool, free_percent},
     object, string,
 };
-use outreach_live::local_run::{Exec, Nyx, Result, Run, monotonic, safe_id, wait};
+use outreach_live::local_run::{
+    CleanupUnconfirmed, Exec, Nyx, Result, Run, monotonic, safe_id, wait,
+};
 use std::{
     collections::BTreeSet,
     env,
@@ -210,11 +212,14 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
+        if let Some(cleanup) = error.downcast_ref::<CleanupUnconfirmed>() {
+            eprintln!("{cleanup}");
+            std::process::exit(2);
+        }
         // Never forward task inputs, filesystem paths or provider responses.
         let message = error.to_string();
         let reason = match message.as_str() {
-            "Remote cleanup unconfirmed"
-            | "Remote run interrupted"
+            "Remote run interrupted"
             | "Remote Codex timed out"
             | "Remote task is already reserved"
             | "Remote Codex failed; inspect private run logs"
@@ -223,11 +228,7 @@ fn main() {
             _ => "Remote execution failed",
         };
         eprintln!("{reason}");
-        std::process::exit(if reason == "Remote cleanup unconfirmed" {
-            2
-        } else {
-            1
-        });
+        std::process::exit(1);
     }
 }
 

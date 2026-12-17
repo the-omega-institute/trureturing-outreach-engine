@@ -5,7 +5,7 @@ mod tests;
 mod transfer;
 mod transport;
 use std::{
-    fs, io,
+    fmt, fs, io,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -16,6 +16,29 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const POLL_RETRIES: u32 = 5;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Safe to report through the adapter. Only the validated run basename
+/// may appear here, never the configured root or remote command output.
+#[derive(Debug)]
+pub struct CleanupUnconfirmed {
+    missing_stop: Option<String>,
+}
+
+impl fmt::Display for CleanupUnconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Remote cleanup unconfirmed")?;
+        if let Some(run) = &self.missing_stop {
+            write!(
+                f,
+                " for {run}. Empty group without a stopping record. Manually check the reservation and process group before retrying."
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CleanupUnconfirmed {}
+
 fn failure<T>(reason: &'static str) -> Result<T> {
     Err(reason.into())
 }
@@ -181,6 +204,7 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
 cd "$1" || exit 1
 unset OUTREACH_REVIEW_KEY OUTREACH_REVIEW_KEY_FILE GITHUB_ACTIONS
 trap ':' TERM
+: > "$2/started"
 rc=0
 {argv} || rc=$?
 printf '%s\n' "$rc" > "$2/status.tmp"
@@ -199,6 +223,15 @@ nohup perl -MPOSIX=setsid -e 'defined(setsid()) or die; exec @ARGV' \
 pid=$!
 printf '%s\n' "$pid" > "$lock/pid"
 printf '%s\n' "$pid" > "$run/pid"
+# The launcher also carries the owner argument. Wait for the login shell.
+tries=0
+until test -f "$lock/started"; do
+    kill -0 "$pid" 2>/dev/null || exit 1
+    test "$tries" -lt 50 || exit 1
+    tries=$((tries + 1))
+    sleep 0.1
+done
+kill -0 "$pid" 2>/dev/null && owns_worker || exit 1
 echo "$pid"
 "#,
             quote(&worker)
@@ -295,6 +328,7 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
                 sleep 1
             fi
         else
+            if test ! -f "$lock/stopping"; then echo missing-stop; exit 0; fi
             test "$(cat "$lock/stopping")" = "$pid" || exit 1
         fi
         ! group_alive || exit 1
@@ -309,16 +343,24 @@ fi
 "#,
             self.paths()?
         );
-        for _ in 0..2 {
-            if self.exec.execute(&script).is_ok() {
-                return Ok(());
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_secs(1));
             }
-            thread::sleep(Duration::from_secs(1));
+            if let Ok(reply) = self.exec.execute(&script) {
+                match reply.trim() {
+                    "" => return Ok(()),
+                    "missing-stop" => {
+                        return Err(CleanupUnconfirmed {
+                            missing_stop: Some(format!("{}-r{}", self.id, self.revision)),
+                        }
+                        .into());
+                    }
+                    _ => (),
+                }
+            }
         }
-        self.exec
-            .execute(&script)
-            .map(drop)
-            .map_err(|_| "Remote cleanup unconfirmed".into())
+        Err(CleanupUnconfirmed { missing_stop: None }.into())
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
@@ -338,7 +380,7 @@ fi
                 let _ = self.download(false);
             })?;
             if status != 0 {
-                self.download(false)?;
+                let _ = self.download(false);
                 return failure("Remote Codex failed; inspect private run logs");
             }
             self.download(true).inspect_err(|_| {

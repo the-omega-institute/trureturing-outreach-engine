@@ -14,7 +14,8 @@ use std::{
 const UPLOAD: usize = 30_000; // 40,000 base64 characters, leaving space for JSON and shell quoting.
 const SLICE: usize = 512 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
-const MAX_LOG_ARCHIVE: usize = 16 * 1024 * 1024;
+const LOG_SLICE: usize = SLICE / LOGS.len();
+const MAX_LOG: usize = 2 * 1024 * 1024; // Per log, at most eight round trips.
 const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const LOGS: [&str; 2] = ["codex.jsonl", "codex.stderr.log"];
@@ -54,53 +55,107 @@ rm -f "$lock/input.b64" "$lock/input.tgz"
         Ok(())
     }
 
-    pub(super) fn download(&self, success: bool) -> Result<()> {
-        // A pending interrupt allows a single small diagnostic slice. A new
-        // interrupt during a longer log recovery stops the transfer.
-        let interrupted = !success && self.cancel.try_exists()?;
-        let (limit, deadline) = if success {
-            (MAX_ARCHIVE, None)
-        } else if interrupted {
-            (SLICE, Some(monotonic() + Duration::from_secs(5)))
-        } else {
-            (MAX_LOG_ARCHIVE, Some(monotonic() + Duration::from_secs(20)))
-        };
-        let check = || {
-            if !interrupted {
-                self.check_cancelled()?;
-            }
-            if deadline.is_some_and(|end| monotonic() >= end) {
-                return failure("Log recovery timed out");
-            }
-            Ok(())
-        };
-        check()?;
-        let files = if success {
-            "set -- result.json codex.jsonl codex.stderr.log\nif test -e deliverables || test -L deliverables; then set -- \"$@\" deliverables; fi".to_owned()
-        } else {
-            // Reserve room for tar headers and incompressible data.
-            let tail = (limit - 32 * 1024) / LOGS.len();
-            format!(
-                r#"set -- codex.jsonl codex.stderr.log
-mkdir "$lock/logs"
-for log do
-    test -f "$log" && test ! -L "$log" || exit 1
-    tail -c {tail} "$log" > "$lock/logs/$log"
-done
-cd "$lock/logs""#
-            )
-        };
+    fn download_logs(&self) -> Result<()> {
+        // Snapshot both tails before slicing. Fetch newest bytes first so a
+        // timeout still leaves useful diagnostics from both streams.
+        let start = monotonic();
+        let interrupted = self.cancel.try_exists()?;
+        let limit = if interrupted { LOG_SLICE } else { MAX_LOG };
+        let mut deadline = start + Duration::from_secs(if interrupted { 5 } else { 20 });
         let meta = self.call_until(
             &format!(
                 r#"
 cd "$run"
-{files}
+set -- codex.jsonl codex.stderr.log
+mkdir "$lock/logs"
+for log do
+    test -f "$log" && test ! -L "$log" || exit 1
+    tail -c {limit} "$log" > "$lock/logs/$log"
+    wc -c < "$lock/logs/$log"
+done"#
+            ),
+            Some(deadline),
+        )?;
+        let mut fields = meta.split_whitespace();
+        let mut sizes = [0; LOGS.len()];
+        for size in &mut sizes {
+            *size = fields
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n <= limit)
+                .ok_or("Invalid Codex output metadata")?;
+        }
+        if fields.next().is_some() {
+            return failure("Invalid Codex output metadata");
+        }
+        let slices = sizes
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+            .div_ceil(LOG_SLICE)
+            .max(1);
+        if !interrupted {
+            deadline += Duration::from_secs(5 * (slices - 1) as u64);
+        }
+        let mut logs = sizes.map(|size| vec![0; size]);
+        for index in 0..slices {
+            if !interrupted {
+                self.check_cancelled()?;
+            }
+            let ends = sizes.map(|size| size.saturating_sub(index * LOG_SLICE));
+            let mut script = String::from("cd \"$lock/logs\"\n: > slice\n");
+            for (name, end) in LOGS.into_iter().zip(ends) {
+                if end > 0 {
+                    script.push_str(&format!(
+                        "head -c {end} {name} | tail -c {LOG_SLICE} >> slice\n"
+                    ));
+                }
+            }
+            script.push_str(
+                "shasum -a 256 < slice | cut -d ' ' -f 1\nbase64 < slice | tr -d '\\r\\n'",
+            );
+            let response = self.call_until(&script, Some(deadline))?;
+            let (digest, body) = response
+                .split_once('\n')
+                .ok_or("Missing log slice checksum")?;
+            let bytes = STANDARD.decode(body.trim())?;
+            let lengths = ends.map(|end| end.min(LOG_SLICE));
+            if bytes.len() != lengths.iter().sum::<usize>()
+                || format!("{:x}", Sha256::digest(&bytes)) != digest
+            {
+                return failure("Invalid Codex log slice");
+            }
+            let mut offset = 0;
+            for (i, name) in LOGS.iter().enumerate() {
+                let len = lengths[i];
+                if len == 0 && index > 0 {
+                    continue;
+                }
+                let begin = ends[i] - len;
+                logs[i][begin..ends[i]].copy_from_slice(&bytes[offset..offset + len]);
+                offset += len;
+                let mut file = tempfile::NamedTempFile::new_in(self.directory)?;
+                file.write_all(&logs[i][begin..])?;
+                file.persist(self.directory.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn download(&self, success: bool) -> Result<()> {
+        if !success {
+            return self.download_logs();
+        }
+        self.check_cancelled()?;
+        let meta = self.call(
+            r#"
+cd "$run"
+set -- result.json codex.jsonl codex.stderr.log
+if test -e deliverables || test -L deliverables; then set -- "$@" deliverables; fi
 COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz" "$@"
 wc -c < "$lock/output.tgz"
 shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
-"#
-            ),
-            deadline,
+"#,
         )?;
         let mut fields = meta.split_whitespace();
         let size: usize = fields
@@ -108,19 +163,19 @@ shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
             .and_then(|s| s.parse().ok())
             .ok_or("Missing output length")?;
         let expected = fields.next().ok_or("Missing output checksum")?;
-        if !(1..=limit).contains(&size) || expected.len() != 64 || fields.next().is_some() {
+        if !(1..=MAX_ARCHIVE).contains(&size) || expected.len() != 64 || fields.next().is_some() {
             return failure("Invalid Codex output metadata");
         }
         let temp = tempfile::tempdir_in(self.directory)?;
         let mut archive = tempfile::tempfile_in(temp.path())?;
         let mut sha = Sha256::new();
         for (index, offset) in (0..size).step_by(SLICE).enumerate() {
-            check()?;
-            let encoded = self.call_until(&format!(
+            self.check_cancelled()?;
+            let encoded = self.call(&format!(
                 "dd if=\"$lock/output.tgz\" bs={} skip={} count=1 2>/dev/null | base64 | tr -d '\\r\\n'",
                 quote(&SLICE.to_string()),
                 quote(&index.to_string())
-            ), deadline)?;
+            ))?;
             let bytes = STANDARD
                 .decode(encoded.trim())
                 .map_err(|_| "Malformed Codex output slice")?;
@@ -134,37 +189,31 @@ shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
             return failure("Codex output checksum mismatch");
         }
         archive.rewind()?;
-        check()?;
-        unpack(archive, temp.path(), success)?;
-        check()?;
+        self.check_cancelled()?;
+        unpack(archive, temp.path())?;
+        self.check_cancelled()?;
         // result.json is the existing resume marker. Install it last, only
         // after the complete archive, session log and artifacts are in place.
         for name in LOGS {
             fs::rename(temp.path().join(name), self.directory.join(name))?;
         }
-        if success {
-            let outputs = temp.path().join("deliverables");
-            if outputs.exists() {
-                fs::rename(outputs, self.directory.join("deliverables"))?;
-            }
-            fs::rename(
-                temp.path().join("result.json"),
-                self.directory.join("result.json"),
-            )?;
+        let outputs = temp.path().join("deliverables");
+        if outputs.exists() {
+            fs::rename(outputs, self.directory.join("deliverables"))?;
         }
+        fs::rename(
+            temp.path().join("result.json"),
+            self.directory.join("result.json"),
+        )?;
         Ok(())
     }
 }
 
-fn unpack(archive: File, target: &Path, success: bool) -> Result<()> {
+fn unpack(archive: File, target: &Path) -> Result<()> {
     // Bound decoded tar metadata and padding as well as extracted file data.
     let decoded = GzDecoder::new(archive).take(MAX_EXTRACTED + 64 * 1024 * 1024);
     let mut tar = tar::Archive::new(decoded);
-    let mut remaining = if success {
-        MAX_EXTRACTED
-    } else {
-        MAX_LOG_ARCHIVE as u64
-    };
+    let mut remaining = MAX_EXTRACTED;
     for (index, entry) in tar.entries()?.enumerate() {
         if index >= MAX_ENTRIES {
             return failure("Too many Codex output entries");
@@ -176,9 +225,9 @@ fn unpack(archive: File, target: &Path, success: bool) -> Result<()> {
             .ok_or("Codex outputs too large")?;
         let path = entry.path()?.into_owned();
         let kind = entry.header().entry_type();
-        let output = success && path.starts_with("deliverables");
-        let single = LOGS.iter().any(|name| path == Path::new(name))
-            || (success && path == Path::new("result.json"));
+        let output = path.starts_with("deliverables");
+        let single =
+            LOGS.iter().any(|name| path == Path::new(name)) || path == Path::new("result.json");
         if !path.components().all(|p| matches!(p, Component::Normal(_)))
             || !(single || output)
             || !(kind.is_file() || output && kind.is_dir())
@@ -199,7 +248,7 @@ fn unpack(archive: File, target: &Path, success: bool) -> Result<()> {
     if tar.into_inner().limit() == 0 {
         return failure("Decoded Codex archive too large");
     }
-    for name in LOGS.into_iter().chain(success.then_some("result.json")) {
+    for name in LOGS.into_iter().chain(["result.json"]) {
         if !target.join(name).is_file() {
             return failure("Incomplete Codex outputs");
         }
@@ -235,7 +284,7 @@ mod tests {
         .unwrap();
         let mut file = tar.into_inner().unwrap().finish().unwrap();
         file.rewind().unwrap();
-        let error = unpack(file, dir.path(), true).unwrap_err();
+        let error = unpack(file, dir.path()).unwrap_err();
         assert_eq!(error.to_string(), "Codex outputs too large");
         assert!(!dir.path().join("result.json").exists());
     }
@@ -251,7 +300,7 @@ mod tests {
         }
         let mut file = tar.into_inner().unwrap().finish().unwrap();
         file.rewind().unwrap();
-        let error = unpack(file, dir.path(), true).unwrap_err();
+        let error = unpack(file, dir.path()).unwrap_err();
         assert_eq!(error.to_string(), "Too many Codex output entries");
     }
 }

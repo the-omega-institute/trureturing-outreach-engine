@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 from . import control
@@ -361,35 +362,47 @@ def check_cancelled(cancel):
         raise ValueError('Local Codex interrupted')
 
 
+def sweep_local_group(pgid, reaped):
+    # macOS can report EPERM for a zombie leader even when live descendants
+    # received TERM. Always escalate while the leader is still unreaped.
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if reaped:
+            return  # The group is gone and its ID can be reused.
+    except PermissionError:
+        pass
+    time.sleep(1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def wait_local(process, pid_file, timeout, cancel):
     deadline = None if timeout is None else time.monotonic() + timeout
+    pgid = process.pid  # start_new_session=True
     try:
-        pid_file.write_text(str(process.pid) + '\n')
+        pid_file.write_text(str(pgid) + '\n')
         while True:
             check_cancelled(cancel)
             remaining = 0.2 if deadline is None else deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(process.args, timeout)
             try:
-                return process.wait(timeout=min(0.2, remaining))
+                code = process.wait(timeout=min(0.2, remaining))
+                break
             except subprocess.TimeoutExpired:
                 continue
     except BaseException:
-        # Leave the leader unreaped through escalation. Descendants can
-        # ignore TERM and retain the inherited flock after the leader exits.
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-            time.sleep(1)
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            # macOS can report EPERM for a group containing only a zombie.
-            if process.poll() is None:
-                raise
+            sweep_local_group(pgid, reaped=False)
         finally:
             process.wait()
         raise
+    # A successful leader can leave a background child holding the flock.
+    sweep_local_group(pgid, reaped=True)
+    return code
 
 
 def polish_guard(original, polished):
@@ -501,7 +514,10 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
                                          capture_output=True, **launch)
                 if process.returncode == 2:
-                    raise CleanupUnconfirmed('Remote cleanup unconfirmed for ' + row['id'])
+                    message = (process.stderr or '').strip()
+                    if not message.startswith('Remote cleanup unconfirmed for '):
+                        message = 'Remote cleanup unconfirmed for ' + row['id']
+                    raise CleanupUnconfirmed(message)
                 require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
             else:
                 with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
@@ -576,10 +592,22 @@ def options(args):
     opts = {'timeout': args.timeout_seconds} if args.timeout_seconds else {}
     with tempfile.TemporaryDirectory(prefix='outreach-cancel-') as folder:
         cancel = Path(folder) / 'stop'
-        def stop(*_):
+        previous = {}
+        interrupted = False
+        def stop(sig, _frame):
+            nonlocal interrupted
+            if interrupted:
+                signal.signal(sig, previous.pop(sig))
+                raise KeyboardInterrupt
+            interrupted = True
             cancel.touch()
-        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    handler = signal.getsignal(sig)
+                    if handler is not signal.SIG_IGN:
+                        previous[sig] = handler
+                        signal.signal(sig, stop)
             if args.action == 'run' and args.remote_service is None and args.remote_principal is None:
                 yield {**opts, 'cancel': cancel}
                 return

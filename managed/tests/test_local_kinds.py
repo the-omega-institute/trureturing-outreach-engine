@@ -196,6 +196,32 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
                 self.assertFalse(tick.pending.get('advance'))
         self.assertEqual(visited, ['note-0', 'note-1', 'note-2', 'note-0'])
 
+    def test_removing_local_kinds_clears_the_admission_cursor(self):
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('local_admission_cursor', canonical(32)))
+        self.pool['groups'][0]['kinds'].extend(self.pool.pop('local_kinds'))
+        self.tick()
+        self.assertEqual(self.state('local_admission_cursor'), [])
+
+    def test_invalid_native_local_checks_fall_back_to_the_same_rotation(self):
+        rows = [self.queue(f'note-{i}', 'shortnote') for i in range(34)]
+        native = control.sandbox_lifecycle.native
+        for invalid in (-1, len(rows), 0, True):
+            def respond(operation, **values):
+                if operation == 'local-checks':
+                    return [*range(31), invalid]
+                return native(operation, **values)
+
+            self.ledger.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
+                                         ('local_admission_cursor', canonical(rows[30]['queue_order'])))
+            with self.subTest(index=invalid), patch.object(control.sandbox_lifecycle, 'native', respond), \
+                    patch.object(control, 'queued_gates') as gates, redirect_stderr(io.StringIO()) as log:
+                self.tick()
+                self.assertIn('Invalid native local-checks indices', log.getvalue())
+                self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
+                                 [r['id'] for r in rows[31:] + rows[:29]])
+                self.assertEqual(self.state('local_admission_cursor'), rows[28]['queue_order'])
+
     def test_queued_local_notes_do_not_keep_surplus_capacity_busy(self):
         self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))
         entries = self.seed_pool(3)
@@ -339,7 +365,7 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
 
     def test_local_repin_is_bounded_and_progresses_without_cma_capacity(self):
         self.cfg['max_active'] = 0
-        count = control.WORKFLOW_REPIN_LIMIT + 1
+        count = 40
         for index in range(count):
             self.ledger.tasks.add({**request(f'note-{index}', kind='shortnote'), 'workflow_hash': 'a'*64})
         current = control.workflow('shortnote')
@@ -351,10 +377,16 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
             return binding(kind, source, policy)
 
         with patch.object(control, 'request_binding', pinned), patch('managed.recording.admission') as decisions:
-            self.tick()
+            with redirect_stderr(io.StringIO()) as log, patch.object(
+                    control, 'workflow', wraps=control.workflow) as workflow:
+                self.tick()
+            self.assertEqual([c.args for c in workflow.call_args_list if len(c.args) == 1], [('shortnote',)])
+            self.assertIn('local-kinds queued=8 kinds=shortnote', log.getvalue())
+            self.assertIn('local-kinds waiting-repin=32 kinds=shortnote', log.getvalue())
             self.assertEqual(self.ledger.tasks.get(f'note-{count-1}')['state'], 'queued')
             self.assertEqual(len(self.ledger.tasks.all()), count + control.WORKFLOW_REPIN_LIMIT)
-            self.tick()
+            for _ in range(control.WORKFLOW_REPIN_LIMIT, count, control.WORKFLOW_REPIN_LIMIT):
+                self.tick()
             decisions.assert_not_called()
         for index in range(count):
             old = self.ledger.tasks.get(f'note-{index}')

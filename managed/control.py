@@ -10,6 +10,7 @@ from . import recording, cma_journal, inputs_bundle
 import argparse
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import hmac
 import json
@@ -51,6 +52,7 @@ TAG='outreach-control'
 MAIL_PACKET_MAX_BYTES=25*1024*1024
 RESULT_REPAIR_LIMIT=2
 WORKFLOW_REPIN_LIMIT=8
+LOCAL_CHECK_LIMIT=32
 TRANSIENT_HTTP={401,408,429,500,502,503,504}
 RESOLUTION_RETRIES=8
 RESULT_REPAIR_REASON='Completed CMA result needs repair: '
@@ -3500,6 +3502,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     pin_checks = {}
     held_repins = local_repins = 0
     waiting_repin = set()
+    # Share each local kind's current hash across this tick's checks and queue summary.
+    local_workflow = cache(workflow)
 
     current_policy = current_policy_revision()
 
@@ -3712,8 +3716,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             history_rows.append({'id':row['id']+'-history-'+str(index),
                                  'history_task':row['id'],'history_index':index})
     def local_rows():
-        if not routes:return
-        candidates = [r for r in stage_rows if local_queued(r, routes) and config['kinds'].get(r['kind'])]
+        candidates = [r for r in stage_rows if local_queued(r, routes)
+                      and config['kinds'].get(r['kind'])] if routes else []
         cursor = 'local_admission_cursor'
         saved = tasks.db.execute('SELECT payload FROM pipeline_state WHERE key=?', (cursor,)).fetchone()
         if not candidates:
@@ -3721,7 +3725,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             return
         # Use inherited queue positions so a repin cannot jump the rotation.
         keys = [r['queue_order'] for r in candidates]
-        turns = sandbox_lifecycle.native('local-checks', keys=keys, after=json.loads(saved[0]) if saved else 0)
+        after = json.loads(saved[0]) if saved else 0
+        turns = sandbox_lifecycle.native('local-checks', keys=keys, after=after)
+        if (not isinstance(turns, list) or len(turns) != min(len(keys), LOCAL_CHECK_LIMIT)
+                or any(type(i) is not int or not 0 <= i < len(keys) for i in turns)
+                or len(set(turns)) != len(turns)):
+            print('Invalid native local-checks indices. Expected unique indices in range. '
+                  'Falling back to Python checks.', file=sys.stderr, flush=True)
+            # Match Rust local_turns, including wraparound after the saved position.
+            turns = sorted(range(len(keys)), key=lambda i: (keys[i] <= after, keys[i]))[:LOCAL_CHECK_LIMIT]
         visited = 0
         for index in turns:
             if tick and tick.limit()-tick.clock() < reserve_seconds:break
@@ -3955,7 +3967,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     read_pinned_workflow(kind, source, policy, fetch=not local))
                 # Legacy review compatibility must not issue a new Agent with
                 # an old digest in its immutable request.
-                stale = row['request']['workflow_hash'] != workflow(row['kind'])
+                current_workflow = local_workflow if local else workflow
+                stale = row['request']['workflow_hash'] != current_workflow(row['kind'])
                 unavailable = mismatch is None
                 if mismatch or stale or unavailable:
                     if local and local_repins >= WORKFLOW_REPIN_LIMIT:
@@ -3969,7 +3982,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             waiting_repin.add(row['id'])
                             continue
                         raise
-                    if binding['workflow_hash'] != workflow(row['kind']):
+                    if binding['workflow_hash'] != current_workflow(row['kind']):
                         if local:
                             waiting_repin.add(row['id'])
                             continue
@@ -4002,7 +4015,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 # Every fresh Agent needs an exact, verified immutable binding.
                 # Review migration aliases cannot authorize a new execution.
                 verify_request_workflow(row['request'])
-                require(row['request']['workflow_hash'] == workflow(row['kind']),WORKFLOW_CHANGED)
+                require(row['request']['workflow_hash'] == current_workflow(row['kind']),WORKFLOW_CHANGED)
             from .firstcontact_history import paper_contact_hold
             try:
                 # Repinning can restore a continuation's parent registration;
@@ -4543,7 +4556,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         queued, waiting = Counter(), Counter()
         for row in current_rows():
             if local_queued(row, routes):
-                counts = waiting if row['id'] in waiting_repin else queued
+                stale = row['request']['workflow_hash'] != local_workflow(row['kind'])
+                counts = waiting if stale or row['id'] in waiting_repin else queued
                 counts[row['kind']] += 1
         for label, counts in [('queued', queued), ('waiting-repin', waiting)]:
             if counts:

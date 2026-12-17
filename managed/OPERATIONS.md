@@ -1093,9 +1093,27 @@ repairs stale, mismatched or unavailable workflow pins against the current
 verified binding without waiting for a slot. Up to eight local requests can
 be re-pinned per tick. Their successors inherit queue order and remain local.
 
-After these checks, the tick counts queued local work with the same
-`unstarted` test as the local runner. A sample log entry is
-`local-kinds queued=4 kinds=firstcontact,mathesis,shortnote`.
+Each unpaused tick checks up to 32 queued, unstarted rows across all enabled
+local kinds. It stops before the next row if the remaining tick budget falls
+below `sandbox_pool.admission_reserve_seconds` (150 seconds by default).
+After a partial pass, the coordinator saves the last visited queue position
+under `local_admission_cursor` in `pipeline_state`. The next tick resumes after
+that position and wraps to the start of the queue. The coordinator clears the
+cursor when it checks the entire queue or no local candidates remain, including
+when you remove `local_kinds`.
+
+The tick reports the whole queued, unstarted local backlog, including rows
+outside the 32-row window. `waiting-repin` counts every row whose workflow hash
+differs from the current hash for its kind, plus any checked rows still waiting
+for a verified binding. `queued` counts the remaining rows. The log omits zero
+counts. For example, after eight repairs in a queue of 40 stale shortnotes,
+the log shows
+
+```text
+local-kinds queued=8 kinds=shortnote
+local-kinds waiting-repin=32 kinds=shortnote
+```
+
 Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
 

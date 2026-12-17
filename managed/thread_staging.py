@@ -5,7 +5,6 @@ separately to CMA; effective_inputs is only an execution/readback view.
 """
 from . import recording
 import copy
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 

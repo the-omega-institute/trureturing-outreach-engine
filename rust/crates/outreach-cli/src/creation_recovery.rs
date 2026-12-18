@@ -19,6 +19,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == outreach_core::admission::legacy_pins::SCHEMA {
+        if request["predicate_version"] != outreach_core::admission::legacy_pins::PREDICATE_VERSION
+            || !request["successors"].is_object()
+        {
+            return Err("invalid legacy source pin predicate input".into());
+        }
+        let status = outreach_core::admission::legacy_pins::classify(
+            &request["task"],
+            request["events"].as_array().ok_or("missing events")?,
+            request["delivery_evidence"]
+                .as_bool()
+                .ok_or("missing delivery status")?,
+            &request["successors"],
+        );
+        println!(
+            "{}",
+            dumps(&outreach_core::string(status), SerializeOptions::default())?
+        );
+        return Ok(());
+    }
     if request["schema"] == outreach_core::admission::UPLIFT_SCHEMA {
         let pin = &request["binding"];
         let binding = outreach_core::admission::Binding {

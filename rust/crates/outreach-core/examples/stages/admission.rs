@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 struct Pins<'a>(&'a Value);
 impl Workflows for Pins<'_> {
+    fn single_checkout(&self) -> bool {
+        self.0["policy_revision"].is_null()
+    }
     fn current(&mut self, _: &str) -> Result<String> {
         Ok(s(&self.0["workflow"]).into())
     }
@@ -30,7 +33,7 @@ impl Workflows for Pins<'_> {
             .ok_or_else(|| Error::new("Synthetic workflow commit unavailable"))?;
         Ok(Binding {
             source: source.into(),
-            policy: None,
+            policy: self.0["policy_revision"].as_str().map(str::to_owned),
             workflow: workflow.into(),
         })
     }

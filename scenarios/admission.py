@@ -51,7 +51,7 @@ def execute(case, ledger, root):
 
     with ExitStack() as stack, patch.object(control, 'unit', unit), \
             patch.object(control, 'ROOT', root), \
-            patch.object(control, 'current_policy_revision', return_value=None), \
+            patch.object(control, 'current_policy_revision', return_value=case.get('policy_revision')), \
             patch.object(control, 'request_binding', binding), \
             patch.object(control, 'legacy_workflow', return_value=case.get('legacy_workflow')), \
             patch.object(control.CreditGate, 'allow', credit), \

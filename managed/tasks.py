@@ -22,6 +22,13 @@ STATES=ACTIVE|{'queued','awaiting-review','approved','bounced','held','failed',
               'awaiting-user','answered-by-mail','question-closed','decision-recorded','revising','no-reply','round-complete','submission-ready','superseded'}
 WORKFLOW_CHANGED='Workflow changed; stage a new request revision'
 WORKFLOW_PIN_MISMATCH='Workflow hash does not match the pinned source revision'
+LEGACY_SOURCE_PIN='Rebound legacy shortnote source pin'
+LEGACY_STAGING_REPORT='Source staging incomplete: missing required path managed/config.example.json'
+LEGACY_PIN_PREDICATE_VERSION=1
+LEGACY_PIN_STATUSES=frozenset({'eligible-queued', 'eligible-held', 'out-of-scope', 'split-binding',
+                               'already-recovered', 'delivery-evidence', 'review', 'review-staging',
+                               'other-hold', 'successor-live',
+                               'result-evidence', 'task-evidence', 'task-history'})
 POLICY_IDENTITY_MISMATCH='Policy identity mismatch'
 SOURCE_STAGING_UNAVAILABLE='Source staging unavailable:'
 EVENT_COMPACTION='compact-task-events-v1'
@@ -344,6 +351,7 @@ class Tasks:
             # Standalone snapshot copies only. Skip schema setup, triggers and migrations.
             uri = Path(path).resolve().as_uri() + '?mode=ro&immutable=1'
             self.db = sqlite3.connect(uri, uri=True)
+            self.db.execute('PRAGMA query_only=ON')
             self.db.row_factory = sqlite3.Row
             return
         self.db=sqlite3.connect(self.path,isolation_level=None,timeout=10,factory=_TaskConnection)
@@ -671,6 +679,89 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
+    def prune_legacy_pin_status(self):
+        prefix = 'legacy-pin-status:'
+        self.db.execute("""DELETE FROM pipeline_state WHERE key GLOB ? AND NOT EXISTS (
+            SELECT 1 FROM tasks WHERE id=substr(pipeline_state.key,?)
+            AND kind='shortnote' AND state IN ('queued','credit-wait','held')
+            AND json_type(request,'$.policy_revision') IS NULL)""", (prefix + '*', len(prefix) + 1))
+
+    def legacy_source_pin_status(self, row, *, cached=False, remember=False):
+        """Use the same native decision for the operator view and the locked writer."""
+        from .note_chain import call_native
+        def evidence(data):
+            # Keep key presence (including null intents), never prompts or packet bodies.
+            fields = dict.fromkeys(data)
+            for key in ('verdict', 'reason', 'executor', 'successor'):
+                if key in data:
+                    fields[key] = data[key]
+            if isinstance(data.get('review'), dict):
+                fields['review'] = {'verdict': data['review'].get('verdict')}
+            result = data.get('result')
+            if isinstance(result, dict):
+                fields['result'] = projected = dict.fromkeys(result)
+                for key in ('schema_version', 'task_id', 'outcome', 'report'):
+                    if key in result:
+                        projected[key] = result[key]
+                if result.get('packet') is not None:
+                    projected['packet'] = True
+                if result.get('artifacts') == []:
+                    projected['artifacts'] = []
+                if isinstance(result.get('headline'), str):
+                    projected['headline'] = ''
+                if isinstance(result.get('self_audit'), list):
+                    projected['self_audit'] = []
+            return fields
+
+        events = [dict(id=row['id'], state=state, revision=rev, data=json.loads(data))
+                  for state, rev, data in self.db.execute(
+                      'SELECT state,revision,data FROM task_events WHERE id=? ORDER BY seq', (row['id'],))]
+        task = {key: row[key] for key in ('id', 'kind', 'state', 'revision', 'request', 'data')}
+        def delivery(task_id):
+            item = (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
+                    and self.db.execute('SELECT 1 FROM items WHERE id=?', (task_id,)).fetchone())
+            return bool(item) or self.delivery_attempted(task_id)
+
+        successors = {}
+        for event in events:
+            successor = event['data'].get('successor')
+            if event['state'] != 'superseded' or not isinstance(successor, str) or not successor or successor in successors:
+                continue
+            target = self.db.execute('SELECT state,data FROM tasks WHERE id=?', (successor,)).fetchone()
+            linked = self.db.execute('SELECT 1 FROM pipeline_sources WHERE task_id=?', (successor,)).fetchone()
+            history = [dict(state=state, data=json.loads(data)) for state, data in self.db.execute(
+                'SELECT state,data FROM task_events WHERE id=? ORDER BY seq', (successor,))]
+            successors[successor] = dict(state=target[0] if target else None,
+                                         data=json.loads(target[1]) if target else None, events=history,
+                                         linked=bool(linked), delivery_evidence=delivery(successor))
+        payload = {'schema': 'outreach.legacy-source-pin.v3', 'predicate_version': LEGACY_PIN_PREDICATE_VERSION,
+                   'task': task, 'events': events, 'successors': successors, 'delivery_evidence': delivery(row['id'])}
+        # The coordinator alone records decisions. Local readers may reuse them.
+        # Neither operator inspection nor the writer's locked check uses this cache.
+        if cached or remember:
+            key = 'legacy-pin-status:' + row['id']
+            fingerprint = digest(payload)
+            saved = self.db.execute("""SELECT json_extract(payload,'$.status') FROM pipeline_state
+                WHERE key=? AND json_valid(payload) AND json_extract(payload,'$.hash')=?""",
+                (key, fingerprint)).fetchone()
+            if saved and saved[0] in LEGACY_PIN_STATUSES:
+                return saved[0]
+        task['request'] = {k: row['request'][k] for k in ('id', 'kind', 'policy_revision') if k in row['request']}
+        task['data'] = evidence(row['data'])
+        for event in events:
+            event['data'] = evidence(event['data'])
+        for target in successors.values():
+            if target['data'] is not None:
+                target['data'] = dict.fromkeys(target['data'])
+            for event in target['events']:
+                event['data'] = dict.fromkeys(event['data'])
+        status = call_native(payload, program='outreach-creation-recovery', label='Legacy source pin')
+        require(isinstance(status, str) and status in LEGACY_PIN_STATUSES, 'Invalid legacy source pin decision')
+        if remember:
+            self.db.execute('INSERT OR REPLACE INTO pipeline_state(key,payload) VALUES(?,?)',
+                            (key, canonical({'hash': fingerprint, 'status': status})))
+        return status
+
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
         """Atomically replace a stale request, retaining identity and dispatch order."""
         with self.tx():
@@ -682,6 +773,13 @@ class Tasks:
         require(old['revision']==expected,'Stale task writer')
         request = old['request']
         identity_hold = policy_mismatch_hold(old)
+        legacy = reason == LEGACY_SOURCE_PIN
+        if legacy:
+            require(policy_revision is not None and
+                    self.legacy_source_pin_status(old) in ('eligible-queued', 'eligible-held'),
+                    'Legacy source pin is not eligible')
+            self.db.execute('DELETE FROM pipeline_state WHERE key=?', ('legacy-pin-status:' + task_id,))
+        staging = legacy and old['state'] == 'held'
         pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
         if policy_revision is not None:
             pin['policy_revision'] = policy_revision
@@ -695,13 +793,17 @@ class Tasks:
         stale = (reason == WORKFLOW_CHANGED and unstarted(old)
                  and ((old['state'] == 'queued' and request['workflow_hash'] != workflow_hash)
                       or resumable))
-        require(mismatched or stale, 'Only workflow-stale or pin-mismatched work can be re-pinned')
+        require(mismatched or stale or legacy, 'Only workflow-stale or pin-mismatched work can be re-pinned')
         successor = {**request, **pin, 'id': old['kind']+'-'+digest({'supersedes': task_id, **pin})[:32]}
         if policy_revision is None:
             successor.pop('policy_revision', None)
         validate_request(successor)
+        if legacy:
+            require(not self.db.execute('SELECT 1 FROM tasks WHERE id=?', (successor['id'],)).fetchone(),
+                    'Legacy pin successor already exists')
         self._add(successor)
         queued=self.get(successor['id'])
+        marker = {'legacy_source_pin_recovered': True} if staging else {}
         self._update(queued['id'],queued['revision'],queued['state'],
                      {**queued['data'],'queue_order':old['queue_order']})
         if old['data'].get('credit_waiting'):
@@ -710,13 +812,13 @@ class Tasks:
                 self._update(queued['id'],queued['revision'],'queued',
                              {**queued['data'],**{k:v for k,v in old['data'].items() if k.startswith('credit_')
                                 or k in {'capacity_retries','transport_retries'}}})
-        if old['state'] == 'held' and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
+        if old['state'] == 'held' and not staging and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
             queued = self.get(successor['id'])
             self._update(queued['id'], queued['revision'], 'held', {**old['data'], **queued['data']})
         self._update(task_id,expected,'superseded',
-                     {**(old['data'] if identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
+                     {**(old['data'] if staging or identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
                                                        and old['data'].get('execution_history')) else {}),
-                      'reason':reason,'successor':successor['id']})
+                      **marker,'reason':reason,'successor':successor['id']})
         self.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
                         (successor['id'],task_id))
         # A short-note repin cannot undo an independent hold or supersession.

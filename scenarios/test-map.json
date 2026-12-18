@@ -3668,6 +3668,7 @@
     "admission-workflow-registered-uplift",
     "admission-workflow-delivery-evidence",
     "admission-workflow-recovery-limits",
+    "admission-legacy-source-pins",
     "admission-queue-300-workflow-change",
     "admission-local-queue-300-workflow-change",
     "admission-local-resume-wrap",

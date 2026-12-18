@@ -17,7 +17,7 @@ from unittest.mock import patch
 from fixture_config import use_example_config
 from managed import control
 from managed.control import Ledger, advance
-from managed.pipeline import reconcile, source_gate, status, note_coverage, ZONE
+from managed.pipeline import reconcile, source_gate, source_identity, status, note_coverage, ZONE
 from managed.queue import canonical, digest
 from test_tasks import Releases, CMA, use_fixture_workflow_revisions
 
@@ -707,6 +707,131 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('No verified author',status(self.ledger.tasks,self.root)['outreach_waits'][0]['reason'])
         self.contacts=[self.contact()];self.write_tables();self.tick()
         self.assertEqual(sum(r['kind']=='firstcontact' for r in self.ledger.tasks.all()),1)
+
+    def linked_note(self, name, **inputs):
+        from managed.pipeline import request
+        result = self.result(name)
+        self.catalog['results'].append(result)
+        link = {'scenario': 3, 'result_id': name, 'source_identity': source_identity(result)}
+        note = self.ledger.tasks.add(request('shortnote', link, 'result-'+name,
+            {'pipeline': link, 'result': result, **inputs}, 'b'*40))
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,?,?)',
+            (name, source_identity(result), canonical(result), 0, note['id']))
+        return note
+
+    def timed_notes(self, limit):
+        from managed.tick import Tick
+        visited = []
+        # Charge one second per admitted note, independent of earlier lanes.
+        tick = Tick(seconds=limit, clock=lambda: len(visited))
+        tick.bind(self.ledger)
+        allow = tick.allow
+
+        def count(lane, key):
+            admitted = allow(lane, key)
+            if admitted and lane == 'pipeline-notes':
+                visited.append(key)
+            return admitted
+
+        with patch.object(tick, 'allow', count):
+            self.tick()
+        tick.finish()
+        return visited, tick.pending['pipeline-notes']
+
+    def test_pipeline_notes_spends_first_tick_on_ready_notes_only(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds'].update(shortnote=False, mathesis=False)
+        tasks = self.ledger.tasks
+        for i in range(100):
+            old = self.linked_note(f'old-{i}', note_round='draft')
+            if i % 2:
+                tasks.update(old['id'], old['revision'], 'superseded', {})
+        draft = self.linked_note('draft', note_round='draft')
+        tasks.update(draft['id'], draft['revision'], 'approved',
+                     {'review': {'verdict': 'PASS'}, 'result': {'outcome': 'completed'}})
+        self.review_note(self.linked_note('manual', pipeline={}))
+        for name in ('unreviewed', 'question'):
+            row = self.review_note(self.linked_note(name))
+            data = row['data']
+            if name == 'unreviewed':
+                del data['review']
+            else:
+                data['result']['outcome'] = 'needs-decision'
+            tasks.update(row['id'], row['revision'], 'approved', data)
+        ready = [self.review_note(self.linked_note(name)) for name in ('one', 'two')]
+        self.contacts = [{**self.contact(name), 'problem_ids': [name]} for name in ('one', 'two')]
+        self.write_tables()
+        self.assertEqual(self.timed_notes(2), ([row['id'] for row in ready], []))
+        mail = tasks.of_kinds('firstcontact')
+        self.assertEqual(len(mail), 2)
+        for row, note, contact in zip(mail, ready, self.contacts):
+            inputs = row['request']['inputs']
+            self.assertEqual(inputs['pipeline'], {**note['request']['inputs']['pipeline'], 'scenario': 2,
+                'note_task_id': note['id'], 'note_result_hash': digest(note['data']['result']),
+                'recipient_group': 'posing-authors'})
+            self.assertEqual(inputs['recipient_emails'], [contact['email']])
+            self.assertEqual(row['owner'], contact['id'])
+
+    def test_pipeline_notes_rotates_unreachable_notes_and_replaces_held_letter(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds']['shortnote'] = False
+        notes = [self.review_note(self.linked_note(name))
+                 for name in ('unknown', 'excluded', 'unregistered', 'reachable')]
+        held = self.legacy_outreach(notes[-1], 'reachable', 'held')
+        self.contacts = [{**self.contact('excluded', sent=True), 'problem_ids': ['excluded']},
+                         {**self.contact('reachable'), 'problem_ids': ['reachable']}]
+        self.write_tables()
+
+        visits = [self.timed_notes(2)[0] for _ in range(6)]
+        self.assertEqual(visits[0][0], notes[-1]['id'])
+        self.assertCountEqual(visits[0] + visits[1], [n['id'] for n in notes])
+        tasks = self.ledger.tasks
+        self.assertCountEqual([r['request']['inputs']['pipeline']['note_task_id']
+                               for r in tasks.of_kinds('mathesis')], [n['id'] for n in notes])
+        self.assertEqual(tasks.get(held['id']), held)
+        mail = [r for r in tasks.of_kinds('firstcontact') if r['id'] != held['id']]
+        self.assertEqual(len(mail), 1)
+        link = mail[0]['request']['inputs']['pipeline']
+        self.assertEqual(link['note_task_id'], notes[-1]['id'])
+        self.assertEqual(link['recipient_group'], 'posing-authors')
+
+    def test_pipeline_notes_preserves_deferred_order_within_contact_groups(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds'].update(shortnote=False, mathesis=False)
+        notes = [self.review_note(self.linked_note(name)) for name in ('a', 'b', 'c', 'd')]
+        a, b, c, d = [note['id'] for note in notes]
+        self.legacy_outreach(notes[0], 'a')
+        self.legacy_outreach(notes[1], 'b')
+        self.legacy_outreach(notes[3], 'd', 'superseded')
+        self.contacts = [{**self.contact(name), 'problem_ids': [name]} for name in ('a', 'b', 'c', 'd')]
+        self.write_tables()
+        saved = {'units': {'pipeline-notes': ['obsolete', d, b, a]}}
+        self.ledger.tasks.db.execute("INSERT INTO pipeline_state VALUES('tick_deferred',?)", (canonical(saved),))
+        self.assertEqual(self.timed_notes(2), ([d, b], [c, a]))
+        self.assertEqual(self.timed_notes(2), ([c, a], [b, d]))
+        self.config['kinds'].update(firstcontact=False, mathesis=True)
+        self.assertEqual(self.timed_notes(2), ([b, d], [a, c]))
+        self.assertEqual([r['request']['inputs']['pipeline']['note_task_id']
+                          for r in self.ledger.tasks.of_kinds('mathesis')], [b, d])
+
+    def test_pipeline_notes_resumes_other_group_after_one_unit(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds']['shortnote'] = False
+        other = self.review_note(self.linked_note('other'))
+        self.legacy_outreach(other, 'other')
+        names = ('one', 'two', 'three')
+        ready = [self.review_note(self.linked_note(name)) for name in names]
+        self.contacts = [{**self.contact(name), 'problem_ids': [name]} for name in names]
+        self.write_tables()
+        self.assertEqual(self.timed_notes(1)[0], [ready[0]['id']])
+        self.assertEqual(self.timed_notes(1)[0], [other['id']])
+        self.assertEqual(self.timed_notes(1)[0], [ready[1]['id']])
+        self.assertIn(other['id'], [r['request']['inputs']['pipeline']['note_task_id']
+                                    for r in self.ledger.tasks.of_kinds('mathesis')])
 
     def test_creation_budget_and_explicit_backfill(self):
         self.tick();self.config['paused']=False;self.config['pipeline']['max_new_tasks_per_tick']=1

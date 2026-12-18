@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from .location import source_head
 from .queue import canonical, digest, require
-from .registry import active_thread_ids, email, people, preflight, read
+from .registry import active_thread_ids, email, gate_reads, people, preflight, read
 from .author_contacts import INSTRUCTIONS as AUTHOR_CONTACT_INSTRUCTIONS
 from .tasks import unstarted
 from . import note_chain, note_closure, note_revisions, source_notes
@@ -208,8 +208,61 @@ def source_gate(task, tasks, root):
             and parent_link.get('source_identity')==link['source_identity'], 'Wrong upstream parent')
 
 
+def _actionable_note(note):
+    # A PASS on a needs-decision/hold result confirms a question, not a finished note.
+    return (note is not None and note['state'] in {'approved', 'handoff-ready', 'verified'}
+            and note['data'].get('review', {}).get('verdict') == 'PASS'
+            and note['data'].get('result', {}).get('outcome') == 'completed'
+            and note['request']['inputs'].get('pipeline', {}).get('scenario') == 3
+            and note_closure.eligible(note))
+
+
+def _note_units(ledger, by_id, firstcontacts, contacts, root):
+    from .tick import group_turns, units
+    # Read links after source repairs. Newly created drafts cannot qualify yet.
+    awaiting, rest = [], []
+    selections = {}
+    for record in ledger.tasks.db.execute('SELECT DISTINCT task_id FROM pipeline_sources WHERE task_id IS NOT NULL'):
+        note = by_id.get(record['task_id'])
+        if not _actionable_note(note):
+            continue
+        # A grouped letter already owns this note. Only inactive per-person
+        # history can be ignored when deciding who awaits a first contact.
+        if firstcontacts is not None and all(
+                r['state'] in {'held', 'superseded'} and not r['request']['inputs']['pipeline'].get('recipient_group')
+                for r in firstcontacts.get(note['id'], ())):
+            selections[note['id']] = outreach_recipients(note, contacts, root)
+            if selections[note['id']][0]:
+                awaiting.append(note)
+                continue
+        rest.append(note)
+
+    mixed = bool(awaiting and rest)
+    if mixed:
+        # The scheduler rotates groups, preserving the order within each.
+        tick = getattr(ledger, 'tick', None)
+        previous = tick.previous.get('pipeline-notes', []) if tick else []
+        rank = {key: i for i, key in enumerate(previous)}
+        keys = []
+        for name, group in (('firstcontact', awaiting), ('other', rest)):
+            group.sort(key=lambda note: rank.get(note['id'], len(rank)))
+            keys.extend((name, rank.get(note['id'])) for note in group)
+        notes = awaiting + rest
+        notes = [notes[i] for i in group_turns(keys)]
+    else:
+        notes = awaiting or rest
+    for note in units(ledger, 'pipeline-notes', notes, preserve_order=mixed):
+        yield note, selections.get(note['id'])
+
+
 def reconcile(ledger, config, root, now=None, revision=None):
     """Observe sources while paused; enqueue bounded, restart-safe work when active."""
+    # Registry tables are read-only throughout this reconciliation.
+    with gate_reads({}):
+        return _reconcile(ledger, config, root, now, revision)
+
+
+def _reconcile(ledger, config, root, now, revision):
     settings = config.get('pipeline',{})
     if not settings.get('enabled'):
         return
@@ -380,17 +433,19 @@ def reconcile(ledger, config, root, now=None, revision=None):
         print(f'source-reconciliation skipped-stale={skipped_stale} deferred={deferred}',
               file=sys.stderr, flush=True)
 
-    for record in units(ledger,'pipeline-notes',db.execute('SELECT DISTINCT task_id FROM pipeline_sources WHERE task_id IS NOT NULL').fetchall(),
-                        key=lambda r:r['task_id']):
-        note = tasks.get(record['task_id'])
-        if note['state'] not in {'approved','handoff-ready','verified'} or note['data'].get('review',{}).get('verdict')!='PASS':
-            continue
-        if not note_closure.eligible(note):
-            continue
-        # A PASS on a needs-decision/hold result confirms a question, not a finished note.
-        if note['data'].get('result',{}).get('outcome')!='completed':
-            continue
-        if note['request']['inputs'].get('pipeline', {}).get('scenario') != 3:
+    # Each distinct parent is visited once and can only change its own contacts.
+    firstcontacts = None
+    if config['kinds'].get('firstcontact'):
+        firstcontacts = {}
+        for row in rows:
+            if row['kind'] == 'firstcontact':
+                parent = row['request']['inputs'].get('pipeline', {}).get('note_task_id')
+                if parent:
+                    firstcontacts.setdefault(parent, []).append(row)
+
+    for candidate, selection in _note_units(ledger, by_id, firstcontacts, contacts, root):
+        note = tasks.get(candidate['id'])
+        if not _actionable_note(note):
             continue
         link = {**note['request']['inputs']['pipeline'], 'note_task_id':note['id'],
                 'note_result_hash':digest(note['data']['result'])}
@@ -406,10 +461,9 @@ def reconcile(ledger, config, root, now=None, revision=None):
                 **science, 'pipeline':downstream,
                 'owner_ids':note['request']['inputs'].get('owner_ids',[]),
                 'instructions':'Adapt only the exact approved scientific note and evidence to the existing Mathesis contract. Exclude private correspondence. Prepare a handoff; submission consent, author confirmation and platform receipts remain separate.'},revision))
-        if not config['kinds'].get('firstcontact'):
+        if firstcontacts is None:
             continue
-        related = [r for r in tasks.all() if r['kind']=='firstcontact' and
-                   r['request']['inputs'].get('pipeline', {}).get('note_task_id')==note['id']]
+        related = firstcontacts.get(note['id'], [])
         grouped = next((r for r in related if r['request']['inputs']['pipeline'].get('recipient_group')), None)
         legacy = [r for r in related if not r['request']['inputs']['pipeline'].get('recipient_group')]
         # Held results remain review history. Started or delivered legacy work
@@ -418,7 +472,9 @@ def reconcile(ledger, config, root, now=None, revision=None):
                (r['state']!='queued' or not unstarted(r)) for r in legacy):
             continue
         if grouped is None:
-            recipients, excluded = outreach_recipients(note, contacts, root)
+            if selection is None or candidate['revision'] != note['revision']:
+                selection = outreach_recipients(note, contacts, root)
+            recipients, excluded = selection
             if not recipients:
                 continue
             outreach = {**link, 'scenario':2, 'recipient_group':'posing-authors'}

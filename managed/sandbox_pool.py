@@ -5,7 +5,7 @@ import math
 import os
 import time
 
-from .tick import units, unit
+from .tick import group_turns, units, unit
 from .queue import canonical, require
 from .tasks import ACTIVE, KINDS, unstarted
 from . import recording, cma_journal
@@ -175,12 +175,8 @@ def rotate_groups(rows, config, correspondence, deferred):
             keys.append([group, deferred.get(row['id'])])
     if len({key[0] for key in keys}) < 2:
         return rows
-    from .note_chain import call_native
-    order = call_native({'schema': 'outreach.admission-order.v1', 'groups': keys},
-                        program='outreach-creation-recovery', label='Admission order')
-    require(sorted(order) == list(range(len(keys))), 'Invalid native admission order')
     result = list(rows)
-    for index, source in zip(positions, order):
+    for index, source in zip(positions, group_turns(keys)):
         result[index] = rows[positions[source]]
     return result
 

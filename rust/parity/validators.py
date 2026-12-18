@@ -6,13 +6,78 @@ import random
 import subprocess
 from datetime import datetime, timedelta, timezone
 from ingestion import RUST, control, canonical
-from managed.tasks import validate_request
-from managed.queue import validate_packet
+from managed.tasks import Tasks, validate_request
+from managed.queue import digest, validate_packet
 from managed.note_closure import validate_gaps
 from managed.mailbox import instant
 from managed.reply_holding import validate_actions
 from managed.automation import parent_gate
 from types import SimpleNamespace
+
+
+def repinned_parents():
+    # Shared with the native writer test. Run both parent gates on the actual
+    # successor and the registration left behind by the Python writer.
+    for case in json.loads((RUST / 'parity/uplift_repin.json').read_text()):
+        purpose = case['purpose']
+        result = dict(outcome='completed', report='Synthetic note')
+        if purpose == 'shortnote-value-uplift':
+            result.update(value_assessment=dict(verdict='trivial'), formalization_gaps=[])
+        base = dict(schema_version=1, kind='shortnote', owner='fixture', source_revision='a'*40,
+                    workflow_hash='a'*64)
+        link = dict(task_id='parent', purpose=purpose, result_hash=digest(result))
+        inputs = dict(automation_parent=link, previous_result=result, note_round='uplift',
+                      note_value_uplifts=int(purpose == 'shortnote-value-uplift'))
+        tasks = Tasks(':memory:')
+        try:
+            note_round = 'draft' if purpose == 'shortnote-uplift' else 'uplift'
+            tasks.add(dict(base, id='parent', inputs=dict(note_round=note_round)))
+            tasks.add(dict(base, id='child', inputs=inputs))
+            before = tasks.update('parent', 1, case['state'], dict(result=result, continuation_id='child'))
+            child = tasks.repin('child', 1, 'b'*64, 'b'*40)
+            parent = tasks.get('parent')
+            if case['register']:
+                assert parent['state'] == 'revising' and parent['data']['continuation_id'] == child['id']
+            else:
+                assert parent == before
+            yield dict(request=child['request'], rows=[parent])
+        finally:
+            tasks.close()
+
+
+def uplift_parents():
+    for purpose, note_round, verdict in [
+            ('shortnote-uplift', 'draft', 'incremental'),
+            ('shortnote-closure', 'uplift', None),
+            ('shortnote-value-uplift', 'uplift', 'trivial')]:
+        result = {'outcome': 'completed', 'report': 'Synthetic note'}
+        if verdict:
+            result.update(value_assessment={'verdict': verdict}, formalization_gaps=[])
+        parent = dict(id='previous', kind='shortnote', state='revising',
+                      request=dict(id='previous', kind='shortnote', inputs=dict(note_round=note_round)),
+                      data=dict(result=result, continuation_id='successor'))
+        link = dict(task_id=parent['id'], result_hash=digest(result), purpose=purpose)
+        inputs = dict(automation_parent=link, note_round='uplift', previous_result=result,
+                      note_value_uplifts=int(verdict == 'trivial'))
+        child = dict(id='successor', kind='shortnote', inputs=inputs)
+        for state in ('round-complete', 'revising', 'held', 'superseded'):
+            yield dict(request=child, rows=[dict(parent, state=state)])
+        for change in (dict(continuation_id='elsewhere'), dict(continuation_id=None),
+                       dict(result=dict(result, report='Revised note'))):
+            yield dict(request=child, rows=[dict(parent, data={**parent['data'], **change})])
+        yield dict(request=child, rows=[dict(parent, kind='research')])
+        yield dict(request=dict(child, kind='research'), rows=[parent])
+        for change in (dict(note_value_uplifts=2), dict(note_round='draft'), dict(previous_result={}),
+                       dict(automation_parent=dict(link, result_hash='f'*64)),
+                       dict(automation_parent=dict(link, purpose='shortnote-closure' if verdict else 'shortnote-uplift'))):
+            yield dict(request=dict(child, inputs={**inputs, **change}), rows=[parent])
+        checkpoint = dict(outcome='hold', artifacts=[])
+        stopped = dict(id=child['id'], kind='shortnote', state='revising', request=child,
+                       data=dict(result=checkpoint, continuation_id='guard'))
+        guard = dict(id='guard', kind='shortnote', inputs=dict(automation_parent=dict(
+            task_id=child['id'], purpose='guard-continuation', result_hash=digest(checkpoint))))
+        yield dict(request=guard, rows=[parent, stopped])
+        yield dict(request=guard, rows=[parent, dict(stopped, state='held')])
 
 
 def main():
@@ -112,7 +177,6 @@ def main():
     frozen = {'entry_id': 'synthetic-entry', 'previous_result': {'report': 'Synthetic source'}}
     action = {'entry_id': 'synthetic-entry', 'action': 'restage', 'artifacts': [], 'instructions': 'Answer with completed work'}
     result = {'triage_actions': [action]}
-    from managed.queue import digest
     parent = {'id': 'synthetic-triage', 'kind': 'research', 'state': 'approved',
         'request': {'id': 'synthetic-triage', 'kind': 'research', 'workflow_hash': 'b'*64,
                     'inputs': {'kind_tag': 'triage', 'holding_entries': [frozen]}},
@@ -154,6 +218,8 @@ def main():
         item = copy.deepcopy(base);item['request']['inputs'][field] = value
         parent_cases.append(item)
     cases.extend(('parent', item) for item in parent_cases)
+    cases.extend(('parent', item) for item in uplift_parents())
+    cases.extend(('parent', item) for item in repinned_parents())
     expected = []
     for family, value in cases:
         if family == 'instant':

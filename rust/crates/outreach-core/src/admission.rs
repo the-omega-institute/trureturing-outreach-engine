@@ -16,6 +16,8 @@ use outreach_model::TaskState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const WORKFLOW_REPIN_LIMIT: usize = 8;
+const UPLIFT_RECOVERY_LIMIT: usize = 8;
+pub const UPLIFT_SCHEMA: &str = "outreach.uplift-recovery.v2";
 const LOCAL_CHECK_LIMIT: usize = 32;
 const LOCAL_CURSOR: &str = "local_admission_cursor";
 
@@ -53,6 +55,215 @@ pub trait Gates {
     fn slot(&mut self, row: &Value, rows: &[Value]) -> Result<bool>;
     /// Validate source, lineage and policy on the resulting immutable request.
     fn queued(&mut self, row: &Value, rows: &[Value]) -> Result<()>;
+}
+
+pub struct UpliftLedger<'a> {
+    pub parents: &'a [Value],
+    /// Child and ancestor events in ledger sequence order.
+    pub events: &'a [Value],
+    pub attempted: bool,
+}
+
+// Reproduce the adapter's refusal-only cache in native ledger replay. Project
+// just the gate's dependencies, so unrelated task updates never invalidate it.
+impl UpliftLedger<'_> {
+    fn fingerprint(
+        &self,
+        row: &Value,
+        env: &crate::Environment<'_>,
+        current: &str,
+        pinned: Option<&str>,
+        binding: &Binding,
+    ) -> Result<String> {
+        use crate::object;
+        let parents = crate::gates::parent_rows(&row["request"], self.parents, env)?;
+        let project = |task: &Value| {
+            object(
+                ["id", "kind", "state", "revision", "request", "data"]
+                    .map(|key| (key, task[key].clone())),
+            )
+        };
+        let events = self
+            .events
+            .iter()
+            .filter(|e| e["id"] == row["id"] || parents.iter().any(|p| p["id"] == e["id"]))
+            .map(|e| {
+                object([
+                    ("id", e["id"].clone()),
+                    ("state", e["state"].clone()),
+                    ("revision", e["revision"].clone()),
+                    (
+                        "data",
+                        if e["id"] == row["id"] {
+                            e["data"].clone()
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                ])
+            })
+            .collect();
+        let mut pin = object([
+            ("source_revision", string(&binding.source)),
+            ("workflow_hash", string(&binding.workflow)),
+        ]);
+        if let Some(policy) = &binding.policy {
+            pin["policy_revision"] = string(policy);
+        }
+        outreach_canon::digest(&object([
+            ("schema", string(UPLIFT_SCHEMA)),
+            ("task", project(row)),
+            (
+                "parents",
+                Value::Array(parents.into_iter().map(project).collect()),
+            ),
+            ("events", Value::Array(events)),
+            ("attempted", self.attempted.into()),
+            ("current", string(current)),
+            ("pinned", pinned.map_or(Value::Null, string)),
+            ("binding", pin),
+        ]))
+    }
+}
+
+// Consecutive repins can all write "revising". Require an unbroken suffix
+// back to the immediately preceding state, including the current revision.
+fn revising_completed_round(parent: &Value, events: &[Value]) -> bool {
+    let Some(revision) = parent["revision"].as_u64() else {
+        return false;
+    };
+    let mut expected = revision;
+    for event in events.iter().rev().filter(|e| e["id"] == parent["id"]) {
+        if expected == 0 || event["revision"].as_u64() != Some(expected) {
+            return false;
+        }
+        if event["state"] != "revising" {
+            return expected < revision && event["state"] == "round-complete";
+        }
+        expected -= 1;
+    }
+    false
+}
+
+#[test]
+fn recovery_requires_the_transition_into_the_current_revising_run() {
+    use crate::object;
+    let parent = object([("id", string("parent")), ("revision", 4.into())]);
+    let event = |id: &str, revision: u64, state: &str| {
+        object([
+            ("id", string(id)),
+            ("revision", revision.into()),
+            ("state", string(state)),
+        ])
+    };
+    for state in ["round-complete", "superseded", "held"] {
+        let mut events = vec![
+            event("parent", 1, "round-complete"),
+            event("parent", 2, state),
+            event("parent", 3, "revising"),
+            event("other", 2, "round-complete"),
+            event("parent", 4, "revising"),
+        ];
+        assert_eq!(
+            revising_completed_round(&parent, &events),
+            state == "round-complete"
+        );
+        events.remove(2);
+        assert!(!revising_completed_round(&parent, &events));
+    }
+    assert!(!revising_completed_round(&parent, &[]));
+    assert!(!revising_completed_round(
+        &parent,
+        &[event("parent", 4, "round-complete")]
+    ));
+}
+
+/// A historical gate hold can be released only on the exact registered
+/// uplift. Follow any runtime guard links back to that same completed round.
+/// The ledger host supplies verified pins and applies the normal repin edit.
+pub fn uplift_recovery(
+    row: &Value,
+    ledger: &UpliftLedger<'_>,
+    env: &crate::Environment<'_>,
+    current: &str,
+    pinned: Option<&str>,
+    binding: &Binding,
+) -> std::result::Result<Value, &'static str> {
+    let data = &row["data"];
+    let request = &row["request"];
+    if row["state"] != "held"
+        || row["kind"] != "shortnote"
+        || request["kind"] != "shortnote"
+        || row["id"] != request["id"]
+        || data["reason"] != crate::gates::UPLIFT_HOLD
+    {
+        return Err("ineligible");
+    }
+    if !unstarted(row)
+        // Only preflight metadata is safe to carry. Any execution, delivery
+        // or publication evidence (including an unknown intent) stays held.
+        || !crate::validation::keys(data, &["reason"], &["queue_order", "workflow_binding"])
+    {
+        return Err("task-evidence");
+    }
+    if ledger.attempted {
+        return Err("delivery-attempt");
+    }
+    if ledger.events.iter().any(|event| {
+        event["id"] == row["id"]
+            && (!matches!(s(&event["state"]), "queued" | "held")
+                || !crate::validation::keys(
+                    &event["data"],
+                    &[],
+                    &["reason", "queue_order", "workflow_binding"],
+                ))
+    }) {
+        return Err("task-history");
+    }
+    let rows = ledger.parents;
+    crate::gates::parent(request, rows, env).map_err(|_| "parent-gate")?;
+    let mut child = request;
+    loop {
+        let link = &child["inputs"]["automation_parent"];
+        let parent = rows
+            .iter()
+            .find(|p| p["id"] == link["task_id"])
+            .ok_or("lineage")?;
+        if parent["kind"] != "shortnote" || parent["state"] != "revising" {
+            return Err("lineage");
+        }
+        match s(&link["purpose"]) {
+            purpose if crate::gates::uplift_purpose(purpose) => {
+                if !revising_completed_round(parent, ledger.events) {
+                    return Err("parent-history");
+                }
+                break;
+            }
+            "guard-continuation" => child = &parent["request"],
+            _ => return Err("lineage"),
+        }
+    }
+    let repin = if pinned == Some(current) && request["workflow_hash"] == current {
+        Value::Null
+    } else {
+        if binding.workflow != current
+            || (request["source_revision"] == binding.source
+                && request.get("policy_revision").and_then(Value::as_str)
+                    == binding.policy.as_deref()
+                && request["workflow_hash"] == current)
+        {
+            return Err("workflow-binding");
+        }
+        string(if pinned == request["workflow_hash"].as_str() {
+            WORKFLOW_CHANGED
+        } else {
+            PIN_MISMATCH
+        })
+    };
+    Ok(crate::object([
+        ("reason", string("Recovered registered shortnote uplift")),
+        ("repin", repin),
+    ]))
 }
 
 /// Release only the reservation when the task has moved to local execution
@@ -545,6 +756,7 @@ pub fn admit(
     let turns = local_turns(&keys, after);
     let mut visited = 0;
     let mut local_repins = 0;
+    let mut uplift_recoveries = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
             .chain(array(&r["request"]["inputs"]["owner_ids"]))
@@ -568,6 +780,88 @@ pub fn admit(
             visited += 1;
         }
         let row = replay.task(id)?;
+        if row["state"] == "held"
+            && row["kind"] == "shortnote"
+            && truth(&config["kinds"]["shortnote"])
+            && row["data"]["reason"] == crate::gates::UPLIFT_HOLD
+            && unstarted(&row)
+            && uplift_recoveries < UPLIFT_RECOVERY_LIMIT
+        {
+            if gates.queued(&row, replay.rows("tasks")).is_err() {
+                gates.skipped(&row, "uplift-refused:queued-gate");
+                continue;
+            }
+            let Ok(binding) = workflows.binding("shortnote") else {
+                gates.skipped(&row, "uplift-refused:workflow-binding");
+                continue;
+            };
+            let ledger = UpliftLedger {
+                parents: replay.rows("tasks"),
+                events: replay.rows("task_events"),
+                attempted: replay
+                    .rows("attempts")
+                    .iter()
+                    .any(|attempt| attempt["item"] == *id),
+            };
+            let current = workflows.current("shortnote")?;
+            let pinned = workflows.pinned(&row["request"])?;
+            let key = format!("uplift-refusal:{}", s(id));
+            let plan = match uplift_recovery(
+                &row,
+                &ledger,
+                replay.environment,
+                &current,
+                pinned.as_deref(),
+                &binding,
+            ) {
+                Ok(plan) => plan,
+                Err(category) => {
+                    gates.skipped(&row, &format!("uplift-refused:{category}"));
+                    // If the native parent gate itself refused, there may be
+                    // no verified chain to fingerprint. Keep the hold either way.
+                    let Ok(hash) = ledger.fingerprint(
+                        &row,
+                        replay.environment,
+                        &current,
+                        pinned.as_deref(),
+                        &binding,
+                    ) else {
+                        continue;
+                    };
+                    let record =
+                        crate::object([("hash", string(hash)), ("refused", string(category))]);
+                    if replay.state(&key) != record {
+                        replay.set_state(&key, record)?;
+                    }
+                    continue;
+                }
+            };
+            let queue = |writer: &mut Replay<'_>| {
+                writer.clear_state(&key)?;
+                let mut data = row["data"].clone();
+                data.as_object_mut()
+                    .expect("held data")
+                    .shift_remove("reason");
+                writer.update_with_reason(&row, "queued", data, plan["reason"].as_str())
+            };
+            if let Some(reason) = plan["repin"].as_str() {
+                replay.write_task_after(
+                    Edit::Repin {
+                        id: s(id),
+                        expected: row["revision"].as_i64().unwrap_or(0).saturating_add(1),
+                        workflow: &binding.workflow,
+                        source: &binding.source,
+                        policy: binding.policy.as_deref(),
+                        reason,
+                    },
+                    queue,
+                )?;
+            } else {
+                replay.transaction(queue)?;
+            }
+            uplift_recoveries += 1;
+            continue;
+        }
         if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {
             continue;
         }

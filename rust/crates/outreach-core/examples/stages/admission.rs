@@ -43,7 +43,8 @@ impl Gates for Slots<'_> {
     fn slot(&mut self, row: &Value, _: &[Value]) -> Result<bool> {
         Ok(!array(&self.0["slot_blocked"]).contains(&row["id"]))
     }
-    fn queued(&mut self, row: &Value, _: &[Value]) -> Result<()> {
+    fn queued(&mut self, row: &Value, rows: &[Value]) -> Result<()> {
+        outreach_core::gates::parent(&row["request"], rows, self.1)?;
         outreach_core::results::firstcontact_gate(&row["request"], self.1)
     }
 }

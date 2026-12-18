@@ -2,6 +2,16 @@
 use crate::{validation::*, *};
 use outreach_canon::{digest, python_eq};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const UPLIFT_HOLD: &str = "Shortnote uplift needs the completed previous round";
+
+pub(crate) fn uplift_purpose(purpose: &str) -> bool {
+    matches!(
+        purpose,
+        "shortnote-uplift" | "shortnote-closure" | "shortnote-value-uplift"
+    )
+}
+
 fn get<'a>(rows: &'a [Value], id: &Value) -> Result<&'a Value> {
     rows.iter()
         .find(|r| r["id"] == *id)
@@ -120,6 +130,16 @@ pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Resul
     )
 }
 pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<()> {
+    parent_rows(request, rows, env).map(drop)
+}
+
+/// The exact ordered dependencies supplied by the coordinator's parent gate.
+pub(crate) fn parent_rows<'a>(
+    request: &Value,
+    rows: &'a [Value],
+    env: &Environment<'_>,
+) -> Result<Vec<&'a Value>> {
+    let mut parents = Vec::new();
     let by_id: BTreeMap<_, _> = rows.iter().map(|r| (s(&r["id"]), r)).collect();
     let get = |id: &Value| {
         by_id
@@ -209,6 +229,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                 )?;
                 for (n, l) in array(links).iter().enumerate() {
                     let source = get(&l["task_id"])?;
+                    parents.push(source);
                     require(
                         keys(l, &["task_id", "result_hash"], &[])
                             && l["result_hash"] == crate::note_chain::result_hash(source)?,
@@ -223,7 +244,7 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                         "Sent note merge requires a short-note base and verified replies",
                     )?;
                 }
-                return Ok(());
+                return Ok(parents);
             }
             "independent-submission" => require(
                 request["kind"] == "submission"
@@ -265,12 +286,14 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                     "Submission continuation must execute exactly the next round",
                 )?;
             }
-            "shortnote-uplift" | "shortnote-closure" | "shortnote-value-uplift" => {
+            purpose if uplift_purpose(purpose) => {
                 require(
                     request["kind"] == "shortnote"
                         && p["kind"] == "shortnote"
-                        && p["state"] == "round-complete",
-                    "Shortnote uplift needs the completed previous round",
+                        && (p["state"] == "round-complete"
+                            || (p["state"] == "revising"
+                                && p["data"]["continuation_id"] == request["id"])),
+                    UPLIFT_HOLD,
                 )?;
                 let r = &p["data"]["result"];
                 let purpose = if r["outcome"] != "completed" {
@@ -317,9 +340,10 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                 "Revision is not the registered continuation",
             )?,
         }
+        parents.push(p);
         request = &p["request"];
     }
-    Ok(())
+    Ok(parents)
 }
 pub fn owner(request: &Value, env: &Environment<'_>) -> Result<()> {
     if env.tables["decisions"].is_null() {

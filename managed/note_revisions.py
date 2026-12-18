@@ -138,13 +138,16 @@ def parent_gate(request, tasks, reply):
     links = request['inputs'].get('note_sources', [])
     require(request['kind'] == 'shortnote' and len(links) >= 2 and links[1] == binding(reply),
             'Sent note merge needs exact source note and reply bindings')
+    sources = []
     for index, link in enumerate(links):
         source = tasks.get(link['task_id'])
+        sources.append(source)
         require(link == binding(source), 'Sent note merge source version changed')
         require((index == 0 and source['kind'] == 'shortnote')
                 or (index > 0 and source['kind'] == 'reply' and source['state'] == 'verified'
                     and source['data'].get('sent_receipt')),
                 'Sent note merge requires a short-note base and verified replies')
+    return sources
 
 
 class Revisions:

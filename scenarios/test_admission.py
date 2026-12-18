@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import runner
+from managed.queue import digest
 from managed.scenario_contract import dump
 from managed.tasks import Tasks, WORKFLOW_CHANGED
 
@@ -21,10 +22,36 @@ def request(index, *, workflow='a'*64):
                 workflow_hash=workflow)
 
 
+def uplift(tasks, index, name):
+    held = name == 'uplift-recovery'
+    parent = tasks.add(dict(request(index), id=f'draft-{index}', inputs=dict(note_round='draft')))
+    result = dict(outcome='completed', report='Synthetic draft')
+    link = dict(task_id=parent['id'], purpose='shortnote-uplift', result_hash=digest(result))
+    child = request(index)
+    if held and index != 1:
+        child.update(source_revision='b'*40, workflow_hash='b'*64)
+    child['inputs'] = dict(automation_parent=link, previous_result=result, note_round='uplift')
+    tasks.add(child)
+    data = dict(result=result, continuation_id='different-child' if index == 2 else child['id'])
+    parent = tasks.update(parent['id'], parent['revision'], 'round-complete', data)
+    if name == 'uplift-blocked-repin' or (held and index >= 3):
+        state = 'superseded' if index in (0, 3) else 'held'
+        parent = tasks.update(parent['id'], parent['revision'], state,
+                              dict(data, reason='Separate operator decision'))
+    if held:
+        # Historical repins could overwrite an unrelated hold or supersession.
+        for _ in range(2):
+            parent = tasks.update(parent['id'], parent['revision'], 'revising', parent['data'])
+        tasks.update(child['id'], 1, 'held', dict(reason='Shortnote uplift needs the completed previous round'))
+
+
 def candidates():
     from chain_order import candidates as chain_candidates
     yield from chain_candidates()
     for name, count, limit, mismatch in [
+            ('uplift-repin', 1, 1, False),
+            ('uplift-blocked-repin', 2, 2, False),
+            ('uplift-recovery', 5, 0, False),
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
@@ -51,6 +78,9 @@ def candidates():
             if name == 'local-resume-wrap':
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('local_admission_cursor', '33'))
             for index in range(count):
+                if name.startswith('uplift-'):
+                    uplift(tasks, index, name)
+                    continue
                 task = request(index, workflow='b'*64 if mismatch else 'a'*64)
                 if name == 'local-covered-answer':
                     task.update(kind='reply', inputs=dict(user_answers=[{'answers': {'question': 'proceed'}}],
@@ -156,6 +186,30 @@ class AdmissionTests(unittest.TestCase):
                         self.assertLess(ids.index('mathesis'),ids.index('new-note'))
                         if name=='chain-followup':
                             self.assertEqual(ids[3:6:2],['followup-note','followup-mathesis'])
+                elif name.startswith('uplift-'):
+                    by_id = {r['id']: r for r in rows}
+                    if name == 'uplift-repin':
+                        self.assertEqual([r['id'] for r in requests], [by_id['note-000']['data']['successor']])
+                        self.assertEqual(by_id['draft-0']['data']['continuation_id'], requests[0]['id'])
+                    elif name == 'uplift-blocked-repin':
+                        self.assertFalse(requests)
+                        initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}
+                        for index in range(2):
+                            parent = f'draft-{index}'
+                            self.assertEqual(by_id[parent], initial[parent])
+                            successor = by_id[f'note-{index:03d}']['data']['successor']
+                            self.assertEqual(by_id[successor]['state'], 'held')
+                            self.assertEqual(by_id[successor]['data']['reason'],
+                                             'Shortnote uplift needs the completed previous round')
+                    else:
+                        self.assertFalse(requests)
+                        self.assertEqual(by_id['note-000']['state'], 'queued')
+                        self.assertEqual(by_id['note-001']['state'], 'superseded')
+                        successor = by_id['note-001']['data']['successor']
+                        self.assertEqual(by_id[successor]['state'], 'queued')
+                        self.assertEqual(by_id['draft-1']['data']['continuation_id'], successor)
+                        for index in (2, 3, 4):
+                            self.assertEqual(by_id[f'note-{index:03d}']['state'], 'held')
                 elif name == 'local-queue-300-workflow-change':
                     self.assertFalse(requests)
                     self.assertEqual(len(rows), 308)

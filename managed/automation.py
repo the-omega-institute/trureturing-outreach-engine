@@ -233,8 +233,13 @@ def migrate_home_recipients(tasks, config):
             break
 
 
+UPLIFT_HOLD = 'Shortnote uplift needs the completed previous round'
+
+
 def parent_gate(request, tasks):
+    """Validate the chain and return the rows needed to replay the gate."""
     seen=set()
+    parents = []
     while (link := request['inputs'].get('automation_parent')) is not None:
         require(request['id'] not in seen, 'Continuation parent cycle')
         seen.add(request['id'])
@@ -246,8 +251,9 @@ def parent_gate(request, tasks):
                 'Direct note chain owns this version; legacy packaging cannot execute')
         require(digest(parent['data'].get('result')) == link['result_hash'], 'Continuation source version changed')
         if link['purpose'] == note_revisions.PURPOSE:
-            note_revisions.parent_gate(request, tasks, parent)
-            return  # A sent reply is durable evidence, including after a workflow change.
+            # A sent reply is durable evidence, including after a workflow change.
+            return parents + note_revisions.parent_gate(request, tasks, parent)
+        parents.append(parent)
         if link['purpose'] == 'holding-restage':
             from .reply_holding import parent_gate as holding_parent_gate
             holding_parent_gate(request, parent)
@@ -264,10 +270,12 @@ def parent_gate(request, tasks):
                     'Submission round needs an auto-completed parent or the exact Claude PASS')
             require(submission_round(request['inputs']) == next_submission_round(effective_inputs(parent)),
                     'Submission continuation must execute exactly the next round')
-        elif link['purpose'] in {'shortnote-uplift', 'shortnote-closure', 'shortnote-value-uplift'}:
+        elif link['purpose'] in note_closure.UPLIFT_PURPOSES:
+            # Repinning registers the replacement on the completed round as a revision.
             require(request['kind'] == 'shortnote' and parent['kind'] == 'shortnote'
-                    and parent['state'] == 'round-complete',
-                    'Shortnote uplift needs the completed previous round')
+                    and (parent['state'] == 'round-complete' or
+                         (parent['state'] == 'revising' and parent['data'].get('continuation_id') == request['id'])),
+                    UPLIFT_HOLD)
             reason = note_closure.retry_reason({**parent, 'state': 'awaiting-review'})
             require(link['purpose'] == {'draft': 'shortnote-uplift', 'missing-closure': 'shortnote-closure',
                                         'trivial': 'shortnote-value-uplift'}.get(reason),
@@ -284,6 +292,7 @@ def parent_gate(request, tasks):
                     and parent['data'].get('continuation_id') == request['id']
                     and parent['state'] == 'revising', 'Revision is not the registered continuation')
         request=parent['request']
+    return parents
 
 
 def owner_gate(request, root, *, registry_people=None):

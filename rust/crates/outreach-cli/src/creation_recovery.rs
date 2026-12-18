@@ -19,6 +19,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
+    if request["schema"] == outreach_core::admission::UPLIFT_SCHEMA {
+        let pin = &request["binding"];
+        let binding = outreach_core::admission::Binding {
+            source: pin["source_revision"]
+                .as_str()
+                .ok_or("missing source")?
+                .into(),
+            policy: pin["policy_revision"].as_str().map(str::to_owned),
+            workflow: pin["workflow_hash"]
+                .as_str()
+                .ok_or("missing workflow")?
+                .into(),
+        };
+        let env = outreach_core::Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| {
+                Err(outreach_canon::Error::new(
+                    "No workflow lookup in parent gate",
+                ))
+            },
+        };
+        let response = outreach_core::admission::uplift_recovery(
+            &request["task"],
+            &outreach_core::admission::UpliftLedger {
+                parents: request["parents"].as_array().ok_or("missing parents")?,
+                events: request["events"].as_array().ok_or("missing events")?,
+                attempted: request["attempted"]
+                    .as_bool()
+                    .ok_or("missing attempt status")?,
+            },
+            &env,
+            request["current"]
+                .as_str()
+                .ok_or("missing current workflow")?,
+            request["pinned"].as_str(),
+            &binding,
+        );
+        let response =
+            response.unwrap_or_else(|reason| object([("refused", outreach_core::string(reason))]));
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == outreach_core::shortnote_package::presentation::SCHEMA {
         let response = outreach_core::shortnote_package::presentation::request(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

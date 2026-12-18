@@ -8,7 +8,7 @@ activated, reconciled adapter; public publication/Mathesis submission is separat
 from . import recording, cma_journal, inputs_bundle
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import cache
 import hashlib
@@ -52,6 +52,9 @@ TAG='outreach-control'
 MAIL_PACKET_MAX_BYTES=25*1024*1024
 RESULT_REPAIR_LIMIT=2
 WORKFLOW_REPIN_LIMIT=8
+UPLIFT_RECOVERY_LIMIT=8
+UPLIFT_REFUSALS=frozenset({'ineligible', 'task-evidence', 'delivery-attempt', 'task-history',
+                           'parent-gate', 'lineage', 'parent-history', 'workflow-binding'})
 LOCAL_CHECK_LIMIT=32
 TRANSIENT_HTTP={401,408,429,500,502,503,504}
 RESOLUTION_RETRIES=8
@@ -3241,11 +3244,96 @@ def queued_gates(row,tasks,revisions=None):
         require(reason is None, reason)
     source_gate(row['request'],tasks,ROOT)
     note_closure.source_gate(row['request'],tasks)
-    parent_gate(row['request'],tasks)
+    parents = parent_gate(row['request'],tasks)
     paper_gate(row['request'],ROOT)
     owner_gate(row['request'],ROOT)
     firstcontact_gate(row['request'],ROOT)
     thread_gate(row['request'],ROOT)
+    return parents
+
+
+def recover_uplift(tasks, row, revisions, revision, policy, read_pin, *, dry_run=False):
+    """Evaluate a held uplift. Only the coordinator may apply the native plan."""
+    from .note_chain import call_native
+    request = row['request']
+    try:
+        parents = queued_gates(row, tasks, revisions)
+    except (ValueError, FileNotFoundError):
+        return 'refused:queued-gate'
+    try:
+        binding = request_binding(row['kind'], revision, policy)
+    except (ValueError, FileNotFoundError):
+        return 'refused:workflow-binding'
+    pinned = read_pin(row['kind'], request['source_revision'], request.get('policy_revision'), fetch=False)
+    # Rust follows any guard continuations to the actual round. Only the
+    # child's event payloads are needed to rule out earlier execution.
+    ids = [row['id'], *(parent['id'] for parent in parents)]
+    marks = ','.join('?' for _ in ids)
+    events = [dict(id=task_id, state=state, revision=rev, data=json.loads(data) if task_id == row['id'] else None)
+              for task_id, state, rev, data in tasks.db.execute(
+                  f'SELECT id,state,revision,data FROM task_events WHERE id IN ({marks}) ORDER BY seq', ids)]
+    def project(task):
+        return {key: task[key] for key in ('id', 'kind', 'state', 'revision', 'request', 'data')}
+
+    payload = {'schema': 'outreach.uplift-recovery.v2', 'task': project(row), 'parents': [project(p) for p in parents],
+               'events': events, 'attempted': tasks.delivery_attempted(row['id']),
+               'current': workflow(row['kind']), 'pinned': pinned, 'binding': binding}
+    # The cache can only keep a row held. Always recheck the live Python gates,
+    # and never reuse an approval or write anything in an operator inspection.
+    key = 'uplift-refusal:' + row['id']
+    if not dry_run:
+        fingerprint = digest(payload)
+        cached = tasks.db.execute("""SELECT json_extract(payload,'$.refused') FROM pipeline_state
+                                     WHERE key=? AND json_valid(payload) AND json_extract(payload,'$.hash')=?""",
+                                  (key, fingerprint)).fetchone()
+        if cached and cached[0] in UPLIFT_REFUSALS:
+            return 'refused:' + cached[0]
+    plan = call_native(payload, program='outreach-creation-recovery', label='Uplift recovery')
+    if isinstance(plan, dict) and set(plan) == {'refused'}:
+        require(isinstance(plan['refused'], str) and plan['refused'] in UPLIFT_REFUSALS,
+                'Invalid uplift refusal category')
+        if not dry_run:
+            tasks.db.execute('INSERT OR REPLACE INTO pipeline_state(key,payload) VALUES(?,?)',
+                             (key, canonical({'hash': fingerprint, **plan})))
+        return 'refused:' + plan['refused']
+    require(isinstance(plan, dict) and set(plan) == {'repin', 'reason'} and
+            plan['repin'] in (None, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH) and
+            isinstance(plan['reason'], str) and plan['reason'], 'Invalid uplift recovery decision')
+    if dry_run:
+        return 'would-repin' if plan['repin'] else 'would-recover'
+    with tasks.tx():
+        tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (key,))
+        data = dict(row['data'])
+        del data['reason']
+        tasks._update(row['id'], row['revision'], 'queued', data, event_reason=plan['reason'])
+        if plan['repin']:
+            tasks._repin(row['id'], row['revision'] + 1, binding['workflow_hash'], revision,
+                         plan['repin'], policy_revision=policy)
+    return 'recovered'
+
+
+def recover_uplifts_dry_run(path):
+    """Count all exact gate holds on a standalone copy, without tick limits or effects."""
+    from collections import Counter
+    from .automation import UPLIFT_HOLD
+
+    @cache
+    def read_pin(kind, source, policy, *, fetch):
+        require(not fetch, 'Dry run cannot fetch workflow revisions')
+        try:
+            return request_binding(kind, source, policy)['workflow_hash']
+        except (ValueError, FileNotFoundError):
+            return None
+
+    counts = Counter({'would-recover': 0, 'would-repin': 0})
+    with closing(Tasks(path, read_only=True)) as tasks:
+        revision, policy = source_head(ENGINE_ROOT), current_policy_revision()
+        for (task_id,) in tasks.db.execute(
+                """SELECT id FROM tasks WHERE state='held' AND kind='shortnote'
+                   AND json_extract(data,'$.reason')=?""", (UPLIFT_HOLD,)):
+            outcome = recover_uplift(tasks, tasks.get(task_id), None, revision, policy, read_pin, dry_run=True)
+            counts[outcome] += 1
+    return counts
 
 
 def mailbox_retry_data(data, label, key, exc, now):
@@ -3355,7 +3443,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     validate_lanes(config)
     from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool, admission_reserve, rotate_groups
     from .pipeline import source_gate
-    from .automation import approved_route, mail_routing_override, parent_gate, owner_gate
+    from .automation import UPLIFT_HOLD, approved_route, mail_routing_override, parent_gate, owner_gate
     from .automation import paper_gate
     tasks=ledger.tasks;updates=[]
     suffixes=home_domains(config)
@@ -3500,7 +3588,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     fetch_revision = getattr(ledger.releases, 'fetch_workflow_revision', None)
     fetched_revisions = set()
     pin_checks = {}
-    held_repins = local_repins = 0
+    held_repins = local_repins = uplift_recoveries = 0
     waiting_repin = set()
     # Share each local kind's current hash across this tick's checks and queue summary.
     local_workflow = cache(workflow)
@@ -3918,6 +4006,18 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 ledger.save();updates.append(row['id']);continue
         elif waiting or identity_hold:
             if config['paused'] or not config['kinds'].get(row['kind'],False):continue
+            # Check the held lineage before any repin can change its registration.
+            if row['kind'] == 'shortnote' and data.get('reason') == UPLIFT_HOLD:
+                if uplift_recoveries < UPLIFT_RECOVERY_LIMIT:
+                    revision = revision or source_head(ENGINE_ROOT)
+                    outcome = recover_uplift(tasks, row, revisions, revision, current_policy, read_pinned_workflow)
+                    if outcome == 'recovered':
+                        uplift_recoveries += 1
+                        ledger.save()
+                        updates.append(row['id'])
+                    else:
+                        skips['uplift-' + outcome] += 1
+                continue
             mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
             stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS
                           and data.get('reason') == WORKFLOW_CHANGED)
@@ -4945,6 +5045,9 @@ def _main(argv=None):
                                                 help='Aggregate status without loading task payloads')
     commands.add_parser('reviews');commands.add_parser('work');commands.add_parser('tick')
     commands.add_parser('owner-draft-recovery', help='Read-only eligible held owner replies; no Graph reads or writes')
+    p=commands.add_parser('recover-uplifts', help='Count short-note recovery outcomes on a read-only ledger copy')
+    p.add_argument('--dry-run', action='store_true', required=True)
+    p.add_argument('--ledger', type=Path, required=True)
     p=commands.add_parser('review-digest',
                           description='Review inventory. A PASS on an awaiting reply or first contact may include a signed edited_body.')
     p.add_argument('--work',type=Path,required=True);p.add_argument('--format',choices=['text','json'],default='text')
@@ -4985,6 +5088,17 @@ def _main(argv=None):
     p=commands.add_parser('stage-inbound');p.add_argument('--message-id',required=True);p.add_argument('--owner');p.add_argument('--instructions',default='')
     p=commands.add_parser('stage-mathesis');p.add_argument('--task',required=True);p.add_argument('--directory',type=Path,required=True);p.add_argument('--decisions',type=Path,required=True)
     args=parser.parse_args(argv);tick=Tick() if args.action=='tick' else None
+    if args.action == 'recover-uplifts':
+        if args.output:
+            parser.error('recover-uplifts writes only to stdout')
+        try:
+            result = recover_uplifts_dry_run(args.ledger)
+        except Exception:
+            # SQLite, policy and helper diagnostics can contain private inputs.
+            print('Uplift dry run failed. Check the ledger copy, workflow checkout and release binary.', file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return
     config=load_config(ROOT)
     validate_lanes(config)
     releases=Releases();result=None
@@ -5329,7 +5443,11 @@ def _main(argv=None):
 def main(argv=None):
     from .run_log import public_run
 
-    tick = 'tick' in (argv if argv is not None else sys.argv[1:])
+    argv = list(argv if argv is not None else sys.argv[1:])
+    if argv[:1] == ['recover-uplifts']:
+        # This local inspection must never upload hosted run logs.
+        return _main(argv)
+    tick = 'tick' in argv
     return public_run(lambda: _main(argv), 'tick' if tick else 'control', tick=tick)
 
 

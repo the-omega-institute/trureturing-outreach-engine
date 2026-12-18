@@ -8,6 +8,7 @@ VALUE_VERDICTS = ('trivial', 'incremental', 'substantial')
 GAP_FIELDS = {'statement', 'note_locator', 'source_doi', 'source_arxiv',
               'source_url', 'source_locator', 'why_it_matters'}
 UPLIFT_LIMIT = 2
+UPLIFT_PURPOSES = ('shortnote-uplift', 'shortnote-closure', 'shortnote-value-uplift')
 ARCHIVE_REASON = 'trivial after uplift'
 
 

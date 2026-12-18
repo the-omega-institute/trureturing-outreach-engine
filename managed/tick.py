@@ -192,6 +192,15 @@ def allowed(ledger,lane,key):
     return tick.allow(lane,key) if tick else True
 
 
+def group_turns(keys):
+    """Alternate groups in Rust, resuming the earliest deferred group first."""
+    from .note_chain import call_native
+    order = call_native({'schema': 'outreach.admission-order.v1', 'groups': keys},
+                        program='outreach-creation-recovery', label='Admission order')
+    require(sorted(order) == list(range(len(keys))), 'Invalid native admission order')
+    return order
+
+
 def units(ledger,lane,rows,key=lambda r:r['id'],timed=True,preserve_order=False,keep_pending=False):
     """Yield the rows the budget allows; the rest become the lane's deferred work.
 

@@ -501,10 +501,13 @@ with the configured private data checkout and an authenticated GitHub CLI.
 The timed `pipeline-notes` lane derives first contacts and Mathesis handoffs
 from source-linked scenario 3 notes in `approved`, `handoff-ready` or `verified`
 state with a PASS, a completed result and an eligible final round. With
-`firstcontact` enabled, notes with no first-contact row run first. Notes with
-any existing row still run for Mathesis and legacy contact reconciliation.
-Each group visits deferred notes first in saved order. Source and recipient
-checks still apply before creation.
+`firstcontact` enabled, the first turn goes to a note with a reachable
+recipient and either no prior letter or only held or superseded per-person
+letters. The lane alternates these notes with the remaining notes, including
+those without recipients, so Mathesis and legacy letter reconciliation keep
+moving. Each group visits deferred notes in saved order. The next tick resumes
+with the first deferred group, even when only one note fit in the last tick.
+Source and recipient checks still apply before creation.
 
 From the engine root, inspect a standalone SQLite snapshot of the private ledger.
 As with the Rust snapshot reader, a `-wal` or `-journal` file makes the

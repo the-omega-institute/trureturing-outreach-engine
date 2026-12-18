@@ -217,21 +217,42 @@ def _actionable_note(note):
             and note_closure.eligible(note))
 
 
-def _note_units(ledger, by_id, firstcontacts):
-    from .tick import units
+def _note_units(ledger, by_id, firstcontacts, contacts, root):
+    from .tick import group_turns, units
     # Read links after source repairs. Newly created drafts cannot qualify yet.
-    missing, rest = [], []
+    awaiting, rest = [], []
+    selections = {}
     for record in ledger.tasks.db.execute('SELECT DISTINCT task_id FROM pipeline_sources WHERE task_id IS NOT NULL'):
         note = by_id.get(record['task_id'])
         if not _actionable_note(note):
             continue
-        if firstcontacts is not None and note['id'] not in firstcontacts:
-            missing.append(note)
-        else:
-            rest.append(note)
-    # Sort by saved deferrals within each group. Reset stale keys only on the first pass.
-    yield from units(ledger, 'pipeline-notes', missing)
-    yield from units(ledger, 'pipeline-notes', rest, keep_pending=True)
+        # A grouped letter already owns this note. Only inactive per-person
+        # history can be ignored when deciding who awaits a first contact.
+        if firstcontacts is not None and all(
+                r['state'] in {'held', 'superseded'} and not r['request']['inputs']['pipeline'].get('recipient_group')
+                for r in firstcontacts.get(note['id'], ())):
+            selections[note['id']] = outreach_recipients(note, contacts, root)
+            if selections[note['id']][0]:
+                awaiting.append(note)
+                continue
+        rest.append(note)
+
+    mixed = bool(awaiting and rest)
+    if mixed:
+        # The scheduler rotates groups, preserving the order within each.
+        tick = getattr(ledger, 'tick', None)
+        previous = tick.previous.get('pipeline-notes', []) if tick else []
+        rank = {key: i for i, key in enumerate(previous)}
+        keys = []
+        for name, group in (('firstcontact', awaiting), ('other', rest)):
+            group.sort(key=lambda note: rank.get(note['id'], len(rank)))
+            keys.extend((name, rank.get(note['id'])) for note in group)
+        notes = awaiting + rest
+        notes = [notes[i] for i in group_turns(keys)]
+    else:
+        notes = awaiting or rest
+    for note in units(ledger, 'pipeline-notes', notes, preserve_order=mixed):
+        yield note, selections.get(note['id'])
 
 
 def reconcile(ledger, config, root, now=None, revision=None):
@@ -422,7 +443,7 @@ def _reconcile(ledger, config, root, now, revision):
                 if parent:
                     firstcontacts.setdefault(parent, []).append(row)
 
-    for candidate in _note_units(ledger, by_id, firstcontacts):
+    for candidate, selection in _note_units(ledger, by_id, firstcontacts, contacts, root):
         note = tasks.get(candidate['id'])
         if not _actionable_note(note):
             continue
@@ -451,7 +472,9 @@ def _reconcile(ledger, config, root, now, revision):
                (r['state']!='queued' or not unstarted(r)) for r in legacy):
             continue
         if grouped is None:
-            recipients, excluded = outreach_recipients(note, contacts, root)
+            if selection is None or candidate['revision'] != note['revision']:
+                selection = outreach_recipients(note, contacts, root)
+            recipients, excluded = selection
             if not recipients:
                 continue
             outreach = {**link, 'scenario':2, 'recipient_group':'posing-authors'}

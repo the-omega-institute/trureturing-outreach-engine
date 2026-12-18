@@ -747,7 +747,6 @@ class PipelineTests(unittest.TestCase):
             old = self.linked_note(f'old-{i}', note_round='draft')
             if i % 2:
                 tasks.update(old['id'], old['revision'], 'superseded', {})
-        tasks.db.execute("UPDATE pipeline_sources SET task_id='missing' WHERE result_id='historical'")
         draft = self.linked_note('draft', note_round='draft')
         tasks.update(draft['id'], draft['revision'], 'approved',
                      {'review': {'verdict': 'PASS'}, 'result': {'outcome': 'completed'}})
@@ -774,23 +773,65 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(inputs['recipient_emails'], [contact['email']])
             self.assertEqual(row['owner'], contact['id'])
 
+    def test_pipeline_notes_rotates_unreachable_notes_and_replaces_held_letter(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds']['shortnote'] = False
+        notes = [self.review_note(self.linked_note(name))
+                 for name in ('unknown', 'excluded', 'unregistered', 'reachable')]
+        held = self.legacy_outreach(notes[-1], 'reachable', 'held')
+        self.contacts = [{**self.contact('excluded', sent=True), 'problem_ids': ['excluded']},
+                         {**self.contact('reachable'), 'problem_ids': ['reachable']}]
+        self.write_tables()
+
+        visits = [self.timed_notes(2)[0] for _ in range(6)]
+        self.assertEqual(visits[0][0], notes[-1]['id'])
+        self.assertCountEqual(visits[0] + visits[1], [n['id'] for n in notes])
+        tasks = self.ledger.tasks
+        self.assertCountEqual([r['request']['inputs']['pipeline']['note_task_id']
+                               for r in tasks.of_kinds('mathesis')], [n['id'] for n in notes])
+        self.assertEqual(tasks.get(held['id']), held)
+        mail = [r for r in tasks.of_kinds('firstcontact') if r['id'] != held['id']]
+        self.assertEqual(len(mail), 1)
+        link = mail[0]['request']['inputs']['pipeline']
+        self.assertEqual(link['note_task_id'], notes[-1]['id'])
+        self.assertEqual(link['recipient_group'], 'posing-authors')
+
     def test_pipeline_notes_preserves_deferred_order_within_contact_groups(self):
         self.tick()
         self.config['paused'] = False
         self.config['kinds'].update(shortnote=False, mathesis=False)
         notes = [self.review_note(self.linked_note(name)) for name in ('a', 'b', 'c', 'd')]
         a, b, c, d = [note['id'] for note in notes]
-        self.legacy_outreach(notes[0], 'a', 'held')
-        self.legacy_outreach(notes[1], 'b', 'held')
+        self.legacy_outreach(notes[0], 'a')
+        self.legacy_outreach(notes[1], 'b')
+        self.legacy_outreach(notes[3], 'd', 'superseded')
+        self.contacts = [{**self.contact(name), 'problem_ids': [name]} for name in ('a', 'b', 'c', 'd')]
         self.write_tables()
-        saved = {'units': {'pipeline-notes': ['obsolete', b, d, a]}}
+        saved = {'units': {'pipeline-notes': ['obsolete', d, b, a]}}
         self.ledger.tasks.db.execute("INSERT INTO pipeline_state VALUES('tick_deferred',?)", (canonical(saved),))
-        self.assertEqual(self.timed_notes(1), ([d], [c, b, a]))
-        self.assertEqual(self.timed_notes(2), ([c, d], [b, a]))
+        self.assertEqual(self.timed_notes(2), ([d, b], [c, a]))
+        self.assertEqual(self.timed_notes(2), ([c, a], [b, d]))
         self.config['kinds'].update(firstcontact=False, mathesis=True)
-        self.assertEqual(self.timed_notes(2), ([b, a], [c, d]))
+        self.assertEqual(self.timed_notes(2), ([b, d], [a, c]))
         self.assertEqual([r['request']['inputs']['pipeline']['note_task_id']
-                          for r in self.ledger.tasks.of_kinds('mathesis')], [b, a])
+                          for r in self.ledger.tasks.of_kinds('mathesis')], [b, d])
+
+    def test_pipeline_notes_resumes_other_group_after_one_unit(self):
+        self.tick()
+        self.config['paused'] = False
+        self.config['kinds']['shortnote'] = False
+        other = self.review_note(self.linked_note('other'))
+        self.legacy_outreach(other, 'other')
+        names = ('one', 'two', 'three')
+        ready = [self.review_note(self.linked_note(name)) for name in names]
+        self.contacts = [{**self.contact(name), 'problem_ids': [name]} for name in names]
+        self.write_tables()
+        self.assertEqual(self.timed_notes(1)[0], [ready[0]['id']])
+        self.assertEqual(self.timed_notes(1)[0], [other['id']])
+        self.assertEqual(self.timed_notes(1)[0], [ready[1]['id']])
+        self.assertIn(other['id'], [r['request']['inputs']['pipeline']['note_task_id']
+                                    for r in self.ledger.tasks.of_kinds('mathesis')])
 
     def test_creation_budget_and_explicit_backfill(self):
         self.tick();self.config['paused']=False;self.config['pipeline']['max_new_tasks_per_tick']=1

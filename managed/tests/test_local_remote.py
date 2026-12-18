@@ -1,5 +1,5 @@
 """Offline CLI, native executor and coordinator-boundary integration."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import fcntl
 import hashlib
@@ -21,6 +21,10 @@ from managed import control, local_run, operator_snapshot
 from managed.location import ENGINE_ROOT
 from test_local_run import LocalReleases
 from test_tasks import request, use_fixture_workflow_revisions
+
+
+PRIVATE = ('https://operator:synthetic-password@example.invalid/?token=ghp_must-not-leak '
+           'Authorization: Bearer must-not-leak\nprivate prompt ' + 'x' * 3000)
 
 
 NYX = r'''#!/bin/sh
@@ -111,10 +115,15 @@ class PoolLog(io.StringIO):
     def __init__(self, observe):
         super().__init__()
         self.observe = observe
+        self.failures = []
 
     def write(self, text):
         if text.strip():
-            self.observe(json.loads(text))
+            event = json.loads(text)
+            if 'stage' in event:
+                self.failures.append(event)
+            else:
+                self.observe(event)
         return super().write(text)
 
 
@@ -298,6 +307,24 @@ esac
                               remote={'reasoning_effort': 'high'})
         self.assertFalse((self.directory / 'staged.json').exists())
 
+    def test_standalone_cleanup_prints_only_a_recognized_first_line(self):
+        prefix = 'Remote cleanup unconfirmed for job-1-r1'
+        safe = prefix + '. Manually check the reservation.'
+        for message, expected in [(prefix, prefix + '\n'),
+                                  (safe + '\n' + PRIVATE, safe + '\n'),
+                                  (safe + ' ' + PRIVATE, ''),
+                                  (prefix + '. ' + 'x' * 201, ''),
+                                  ('Remote cleanup unconfirmed for ../job-r1 ' + PRIVATE, ''),
+                                  (PRIVATE, '')]:
+            with self.subTest(expected=expected), \
+                 patch.object(local_run, 'execute', side_effect=local_run.CleanupUnconfirmed(message)), \
+                 redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors, \
+                 self.assertRaises(SystemExit) as exit_status:
+                local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
+            self.assertEqual(exit_status.exception.code, 2)
+            self.assertEqual(errors.getvalue(), expected)
+            self.assertEqual(log.getvalue(), '')
+
     def test_blocked_root_is_a_local_error_before_any_nyxid_call(self):
         with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
             local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace),
@@ -395,9 +422,7 @@ esac
         self.assertIsNone(steps[0]['free_percent'])
         for text in ('error_code', 'http_status', 'secret', 'private input'):
             self.assertNotIn(text, log.getvalue())
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assert_failure(log, 'remote', 'GateError', 'Remote execution failed', http_status=400, error_code=1008)
         self.assertEqual(json.loads((self.workspace / 'nyxid-pool.json').read_text()),
                          {'http_status': 429, 'error_code': 1012})
         self.assertEqual(list(self.remote.iterdir()), [])
@@ -410,55 +435,301 @@ esac
             steps.append(status)
             if len(steps) >= 8:
                 signal.raise_signal(signal.SIGTERM)
-        with redirect_stdout(PoolLog(observe)), self.assertRaisesRegex(
+        with redirect_stdout(PoolLog(observe)) as log, self.assertRaisesRegex(
                 local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['starting'] for s in steps), 1)
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',
+                            http_status=400, error_code=1008)
         self.assertTrue((self.remote / '.job-1.lock').is_dir())
 
-    def assert_plain_pool_failure(self):
+    def assert_failure(self, log, stage, name, message, **extra):
+        event, = log.failures
+        fields = dict(stage=stage, exception_class=name)
+        if 'origin' in event:
+            origin = event['origin']
+            self.assertRegex(origin, r'^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$')
+            fields['origin'] = origin
+        self.assertEqual(event, dict(task_id=self.directory.name, revision=1, **fields))
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(record.stat().st_mode & 0o077, 0)
+        text = record.read_text()
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertEqual(json.loads(text), dict(**fields, message=message, **extra))
+        for value in ('must-not-leak', 'synthetic-password', 'ghp_', 'Bearer', 'private prompt', 'https://'):
+            self.assertNotIn(value, text + log.getvalue())
+
+    def assert_pool_failure(self, stage, name, message, kind='research'):
         steps = []
         def observe(status):
             steps.append(status)
             if status['failed'] or len(steps) >= 15:
                 signal.raise_signal(signal.SIGTERM)
-        with redirect_stdout(PoolLog(observe)):
-            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', kind, '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['failed'] for s in steps), 1)
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(record.read_bytes(), b'')
-        self.assertEqual(list(self.remote.iterdir()), [])
+        self.assert_failure(log, stage, name, message)
+        if self.remote.exists():
+            self.assertEqual(list(self.remote.iterdir()), [])
+        return log
+
+    def test_pool_preparation_error_drops_arbitrary_input(self):
+        with patch.object(local_run, 'prepare', side_effect=ValueError('Workflow changed ' + PRIVATE)):
+            self.assert_pool_failure('prepare', 'ValueError', 'Workflow changed')
+        self.assertFalse((self.directory / 'binding.json').exists())
+
+    def test_pool_reports_every_failure_in_a_batch_with_malformed_text(self):
+        original = operator_snapshot.read
+        def read(*args):
+            ledger = original(*args)
+            ledger.tasks.add(request('job-2', 'writer'))
+            return ledger
+        def prepare(row, *_):
+            if row['id'] == 'job-1':
+                raise ValueError('\udcff' + PRIVATE)
+            raise PermissionError(PRIVATE)
+        def observe(status):
+            if status['failed'] or status['starting'] == 0:
+                signal.raise_signal(signal.SIGTERM)
+        with patch.object(operator_snapshot, 'read', side_effect=read), \
+             patch.object(local_run, 'prepare', side_effect=prepare), redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '2', '--max-parallel', '2'])
+        self.assertEqual(len(log.failures), 2)
+        for task, name, message in [('job-1', 'ValueError', 'Task preparation failed'),
+                                    ('job-2', 'PermissionError', 'Permission denied')]:
+            event, = [event for event in log.failures if event['task_id'] == task]
+            self.assertRegex(event['origin'], r'^test_local_remote\.py:\d+ prepare$')
+            self.assertEqual(event, dict(task_id=task, revision=1, stage='prepare', exception_class=name,
+                                         origin=event['origin']))
+            marker = self.directory.parent / task / 'attempts/r1-1'
+            self.assertEqual(json.loads(marker.read_text()), dict(stage='prepare', exception_class=name,
+                                                                 message=message, origin=event['origin']))
+
+    def test_pool_remote_error_does_not_format_command_or_stderr(self):
+        error = subprocess.CalledProcessError(7, ['codex', PRIVATE], stderr=PRIVATE)
+        with patch.object(local_run, 'execute', side_effect=error):
+            self.assert_pool_failure('remote', 'CalledProcessError', 'Remote execution failed')
+
+    def test_pool_parse_error_keeps_location_only(self):
+        (self.home / 'hold').write_text('{\n' + PRIVATE)
+        self.assert_pool_failure('parse', 'JSONDecodeError', 'Invalid JSON at line 2 column 1')
+        self.assertFalse((self.directory / 'local-result.json').exists())
+
+    def test_pool_empty_report_names_the_failing_check(self):
+        result = dict(schema_version=1, task_id='job-1', outcome='completed', packet=None,
+                      report='', artifacts=[])
+        (self.home / 'hold').write_text(json.dumps(result))
+        log = self.assert_pool_failure('preserve', 'GateError', 'Missing research judgment')
+        self.assertRegex(log.failures[0]['origin'], r'^control\.py:\d+ validate_result$')
+
+    def test_unknown_validation_failure_keeps_only_the_managed_origin(self):
+        def validate(*args, **kwargs):
+            raise ValueError('Invalid headline ' + PRIVATE)
+        with patch.object(control, 'validate_result', side_effect=validate):
+            log = self.assert_pool_failure('preserve', 'ValueError',
+                                           'Result validation or artifact preservation failed')
+        self.assertRegex(log.failures[0]['origin'], r'^test_local_remote\.py:[0-9]+ validate$')
+
+    def test_pool_shortnote_contract_failure_after_successful_download(self):
+        self.directory = self.workspace / 'local-runs/job-2'
+        note = request('job-2', 'writer', 'shortnote')
+        note['inputs']['note_round'] = 'draft'
+        original = operator_snapshot.read
+        def read(*args):
+            ledger = original(*args)
+            ledger.tasks.add(note)
+            return ledger
+        (self.home / 'codex').write_text(CODEX.replace('job-1', 'job-2'))
+        with patch.object(operator_snapshot, 'read', side_effect=read):
+            self.assert_pool_failure('preserve', 'GateError', 'Short note needs source and PDF', 'shortnote')
+        self.assertTrue((self.directory / 'result.json').is_file())
+        self.assertTrue((self.directory / 'deliverables/example.txt').is_file())
+        self.assertFalse((self.directory / 'local-result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+
+    def retry_without_codex(self):
+        (self.home / 'args').unlink(missing_ok=True)
+        (self.home / 'codex-failure').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['staged'] or status['failed'] or len(steps) >= 8:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(log.failures, [])
+        self.assertEqual(sum(step['staged'] for step in steps), 1)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertTrue((self.directory / 'staged.json').exists())
+        envelope = json.loads((self.directory / 'local-result.json').read_text())
+        self.assertEqual(envelope['session_id'], 'remote-session')
+        self.assertEqual(envelope['request_hash'], self.row['request_hash'])
+        self.assertEqual(self.pointer, self.releases.body)
+
+    def test_preexisting_download_needs_its_binding_and_keeps_old_attempt(self):
+        attempts = self.directory / 'attempts'
+        attempts.mkdir(parents=True)
+        (attempts / 'r1-1').touch()
+        (self.directory / 'context.json').write_text('{}')
+        (self.directory / 'codex.jsonl').write_text('{"type":"thread.started","thread_id":"remote-session"}\n')
+        (self.directory / 'result.json').write_text(json.dumps(dict(schema_version=1, task_id='job-1',
+            outcome='completed', report='Checked.', artifacts=[], packet=None)))
+        with self.assertRaisesRegex(ValueError, 'binding is missing'):
+            local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+        binding = dict(task_id='job-1', task_revision=1, request_hash=self.row['request_hash'])
+        (self.directory / 'binding.json').write_text(json.dumps(binding))
+        legacy = local_run.digest(dict(**binding, session_id='remote-session', context={},
+                                      result=json.loads((self.directory / 'result.json').read_text())))
+        digest = self.directory / 'parsed.sha256'
+        digest.write_text('0' * 64)
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+        self.assertFalse((self.directory / 'parsed.json').exists())
+        digest.write_text(legacy)
+        self.retry_without_codex()
+        self.assertEqual(list(attempts.iterdir()), [attempts / 'r1-1'])
+        self.assertEqual((attempts / 'r1-1').read_bytes(), b'')
+        self.assertTrue((self.directory / 'parsed.json').is_file())
+        self.assertNotEqual(digest.read_text(), legacy)
+
+    def test_pool_preserve_retry_uses_verified_download_and_original_session(self):
+        raw = b'fixture-output\n'
+        asset = dict(name='example.txt', role='evidence', agent_path='deliverables/example.txt',
+                     release_tag='outreach-task-job-1', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        (self.home / 'codex').write_text(CODEX.replace('"artifacts":[]', '"artifacts":' + json.dumps([asset])))
+        error = RuntimeError('GitHub release operation failed: ' + PRIVATE)
+        error.github_diagnostic = 'gh release upload HTTP 503'
+        with patch.object(self.releases, 'preserve_task', side_effect=error) as upload:
+            self.assert_pool_failure('preserve', 'RuntimeError', 'gh release upload HTTP 503')
+        upload.assert_called_once()
+        self.assertFalse((self.directory / 'local-result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+        self.assertEqual((self.directory / 'parsed.sha256').stat().st_mode & 0o077, 0)
+        with patch.object(local_run, 'preserve') as preserve:
+            for filename, changed in [('codex.jsonl', dict(type='thread.started', thread_id='another-session')),
+                                      ('context.json', dict(thread_inputs={'changed': True})),
+                                      ('result.json', dict(report='changed')),
+                                      ('parsed.json', dict(report='changed'))]:
+                with self.subTest(filename=filename):
+                    path = self.directory / filename
+                    original = path.read_bytes()
+                    path.write_text(json.dumps(changed))
+                    with self.assertRaisesRegex(ValueError, 'identity changed'):
+                        local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+                    path.write_bytes(original)
+            cache = self.directory / 'parsed.json'
+            saved = cache.rename(self.directory / 'original.json')
+            cache.symlink_to(saved)
+            with self.assertRaisesRegex(ValueError, 'Unsafe result cache'):
+                local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+            cache.unlink()
+            saved.rename(cache)
+            digest = self.directory / 'parsed.sha256'
+            saved = digest.rename(self.directory / 'original.sha256')
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+            self.assertFalse(digest.exists())
+            saved.rename(digest)
+            for change in [dict(request_hash='0' * 64), dict(revision=2)]:
+                with self.assertRaisesRegex(ValueError, 'obsolete task revision'):
+                    local_run.execute({**self.row, **change}, self.releases, self.directory, {}, None,
+                                      remote={'service': 'fixture'})
+            preserve.assert_not_called()
+        self.retry_without_codex()
+        self.assertEqual(self.releases.files[asset['release_tag'], asset['name']], raw)
+
+    def test_retry_reuses_normalized_letter_without_polishing_or_looking_up_people_again(self):
+        row = copy.deepcopy(self.row)
+        row['kind'] = 'reply'
+        row['request']['inputs']['mailbox_observation'] = {'email': 'reply@example.invalid'}
+        raw = dict(outcome='completed', packet=dict(body='Original', extra='ignored'),
+                   registry_patch=dict(alias_of='other', new_contact={'name': 'Fixture'}))
+        (self.home / 'hold').write_text(json.dumps(raw))
+        remote = dict(service='fixture', principal='tester', root='~/outreach-runs',
+                      poll_seconds=1, reasoning_effort='high', cancel=str(self.home / 'stop'))
+        normalized = dict(outcome='completed', packet=dict(body='Original'),
+                          registry_patch=dict(alias_of=None, new_contact=None))
+        with patch.object(local_run, 'prompt', return_value='fixture'), \
+             patch('managed.registry.people', side_effect=[[{'emails': ['reply@example.invalid']}], []]) as people, \
+             patch.object(local_run, 'polish', side_effect=lambda value, *_: value) as polish, \
+             patch.object(local_run, 'preserve', side_effect=[TimeoutError(), normalized]) as preserve, \
+             patch.object(control, 'stage', return_value={'asset': 'fixture'}):
+            with self.assertRaises(TimeoutError):
+                local_run.execute(row, self.releases, self.directory, {}, None, remote=remote)
+            self.assertFalse((self.directory / 'polish/body.txt').exists())
+            cached = self.directory / 'parsed.json'
+            self.assertEqual(json.loads(cached.read_text()), normalized)
+            self.assertEqual(cached.stat().st_mode & 0o077, 0)
+            polish.side_effect = AssertionError('A retry must not rewrite the draft')
+            (self.home / 'codex-failure').touch()
+            local_run.execute(row, self.releases, self.directory, {}, None, remote=remote)
+        self.assertEqual([call.args[0] for call in preserve.call_args_list], [normalized, normalized])
+        polish.assert_called_once()
+        people.assert_called_once()
+
+    def test_forced_remote_rerun_supersedes_both_parsed_files(self):
+        args = ['run', '--task', 'job-1', '--workspace', str(self.workspace)]
+        with patch.object(local_run, 'preserve', side_effect=TimeoutError()), \
+             redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            local_run.main(args)
+        saved = {name: (self.directory / name).read_bytes() for name in ('parsed.json', 'parsed.sha256')}
+        (self.directory / 'parsed.json.superseded-1').write_text('prior')
+        (self.directory / 'polish').mkdir()
+        (self.directory / 'polish/body.txt').write_text('Old letter')
+        (self.directory / 'result.json').unlink()
+        (self.home / 'codex').write_text(CODEX.replace('Checked.', 'Checked again.'))
+        with redirect_stdout(io.StringIO()):
+            local_run.main(args)
+        self.assertEqual((self.directory / 'parsed.json.superseded-1').read_text(), 'prior')
+        self.assertEqual((self.directory / 'polish.superseded-2/body.txt').read_text(), 'Old letter')
+        self.assertFalse((self.directory / 'polish/body.txt').exists())
+        for name, contents in saved.items():
+            self.assertEqual((self.directory / (name + '.superseded-2')).read_bytes(), contents)
+            self.assertNotEqual((self.directory / name).read_bytes(), contents)
+        envelope = json.loads((self.directory / 'local-result.json').read_text())
+        self.assertEqual(envelope['result']['report'], 'Checked again.')
 
     def test_recovered_rejections_do_not_label_a_later_python_staging_failure(self):
         (self.home / 'retry-poll').touch()
         (self.home / 'retry-cleanup').touch()
-        with patch.object(control, 'stage', side_effect=ValueError('staging')) as stage:
-            self.assert_plain_pool_failure()
+        upload = self.releases.upload
+        def lose_reply(path):
+            upload(path)
+            raise TimeoutError(PRIVATE)
+        with patch.object(self.releases, 'upload', side_effect=lose_reply) as stage:
+            self.assert_pool_failure('stage', 'TimeoutError', 'Operation timed out')
         stage.assert_called_once()
         self.assertTrue((self.home / 'retried-poll').exists())
         self.assertTrue((self.home / 'retried-cleanup').exists())
         self.assertTrue((self.directory / 'result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+        envelope = (self.directory / 'local-result.json').read_bytes()
+        uploaded = dict(self.releases.assets)
+        self.retry_without_codex()
+        self.assertEqual((self.directory / 'local-result.json').read_bytes(), envelope)
+        self.assertEqual(self.releases.assets, uploaded)
 
     def test_cleanup_503_does_not_label_a_codex_failure(self):
         (self.home / 'codex-failure').touch()
         (self.home / 'retry-cleanup').touch()
-        self.assert_plain_pool_failure()
+        self.assert_pool_failure('remote', 'GateError', 'Remote Codex failed')
         self.assertTrue((self.home / 'retried-cleanup').exists())
         self.assertEqual((self.directory / 'codex.stderr.log').read_text(), 'fixture-stderr\n')
         self.assertFalse((self.directory / 'result.json').exists())
 
     def assert_cleanup_refused(self, fault):
         (self.home / fault).touch()
-        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as error:
+        with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors, \
+             self.assertRaises(SystemExit) as error:
             local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
-        self.assertEqual(error.exception.code, 1)
-        self.assertIn('Remote cleanup unconfirmed for job-1', log.getvalue())
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(log.getvalue(), '')
+        self.assertIn('Remote cleanup unconfirmed for job-1-r1', errors.getvalue())
         self.assertTrue((self.home / 'observed').exists())
         self.assertFalse((self.directory / 'staged.json').exists())
         self.assertEqual(self.pointer, self.releases.body)
@@ -479,9 +750,12 @@ esac
 
     def test_failed_launch_with_empty_group_requires_manual_check(self):
         (self.home / 'start-failure').touch()
-        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit):
+        with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors, \
+             self.assertRaises(SystemExit) as exit_status:
             local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace)])
-        error = json.loads(log.getvalue())['error']
+        self.assertEqual(exit_status.exception.code, 2)
+        self.assertEqual(log.getvalue(), '')
+        error = errors.getvalue()
         self.assertIn('Remote cleanup unconfirmed for job-1-r1', error)
         self.assertIn('without a stopping record', error)
         self.assertIn('Manually check', error)
@@ -537,19 +811,19 @@ esac
             started.append(row['id'])
             barrier.wait()
             if row['id'] == 'job-1':
-                raise local_run.CleanupUnconfirmed('fixture')
+                raise local_run.CleanupUnconfirmed('fixture ' + PRIVATE)
             # Keep the sibling in flight through the next scheduler poll.
             time.sleep(1.5)
             finished.append((row['id'], Path(remote['cancel']).exists()))
         with patch.object(operator_snapshot, 'read', side_effect=read) as reads, \
-             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(io.StringIO()), \
+             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(PoolLog(lambda _: None)) as log, \
              self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'fixture'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '2', '--max-parallel', '2'])
         self.assertCountEqual(started, ['job-1', 'job-2'])
         self.assertEqual(finished, [('job-2', False)])
         reads.assert_called_once()
-        self.assertTrue((self.directory / 'attempts/r1-1').is_file())
+        self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed')
 
     def test_scheduler_failure_still_reports_in_flight_cleanup_failure(self):
         scheduler = self.home / 'scheduler'
@@ -638,6 +912,25 @@ exit 1
         self.assertTrue(all(step['active'] + step['starting'] <= 2 for step in steps))
         self.assertEqual(self.pointer, self.releases.body)
 
+    def test_cancel_drops_only_interruption_and_still_records_other_failures(self):
+        args = ['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                '--min-parallel', '1', '--max-parallel', '1']
+        def execute(*args, remote, **kwargs):
+            Path(remote['cancel']).touch()
+            raise error
+        with patch.object(local_run, 'execute', side_effect=execute):
+            for number, error in enumerate([ValueError('Local Codex interrupted'),
+                                            ValueError('Local Codex interrupted later'),
+                                            local_run.CleanupUnconfirmed('Remote run interrupted')]):
+                with redirect_stdout(PoolLog(lambda _: None)) as log:
+                    if isinstance(error, local_run.CleanupUnconfirmed):
+                        with self.assertRaises(local_run.CleanupUnconfirmed):
+                            local_run.main(args)
+                    else:
+                        local_run.main(args)
+                self.assertEqual(len(log.failures), 1)
+                self.assertEqual(len(list((self.directory / 'attempts').glob('r1-*'))), number)
+
     def test_pool_respects_locked_and_staged_runs_and_drains_both_signals(self):
         self.directory.mkdir(parents=True)
         (self.home / 'long').touch()
@@ -663,7 +956,12 @@ exit 1
                         signal.raise_signal(sig)
                 with patch.object(operator_snapshot, 'read', side_effect=read), redirect_stdout(PoolLog(observe)) as log:
                     local_run.main(args)
-                steps = [json.loads(line) for line in log.getvalue().splitlines()]
+                steps = [s for line in log.getvalue().splitlines() if 'starting' in (s := json.loads(line))]
+                failure, = log.failures
+                self.assertRegex(failure['origin'], r'^local_run\.py:\d+ execute$')
+                self.assertEqual(failure, dict(task_id='job-1', revision=1, stage='remote',
+                                               exception_class='GateError', origin=failure['origin']))
+                self.assertEqual(list((self.directory / 'attempts').glob('r1-*')), [])
                 self.assertEqual([s['starting'] for s in steps[:3]], [0, 0, 1])
                 self.assertEqual(sum(s['starting'] for s in steps), 1)
                 self.assertEqual(len(seen), 3)

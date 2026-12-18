@@ -617,9 +617,29 @@ verifies SHA-256 locally and rejects links and unexpected paths.
 The limits are 256 MiB compressed, 1 GiB
 extracted and 20,000 entries. The executor checks the entire archive before
 installing any files and installs `result.json` last. A failed Codex exit
-returns only logs. A verified result can resume local staging, and
-`staged.json` prevents a second submission. A returned `Source staging incomplete:`
-hold still goes to the coordinator for operator attention. This prefix also
+returns only logs. Before preserving remote results the operator saves the
+normalized result in private `parsed.json`. The `parsed.sha256` digest binds
+it to the downloaded result, task binding, session ID and execution context.
+If preservation or staging fails, retry in the same run directory. The
+executor verifies the digest and reuses the saved result, including the
+original decision to apply or skip letter polish and any registry changes.
+It rechecks artifacts and stages the signed result under its content hash.
+A changed identity stops the retry. A `staged.json` receipt prevents a second
+submission. For older downloads without `parsed.json`, the first retry
+normalizes the download and checks any existing digest before saving the
+cache. Keep these files, `codex.jsonl`, `context.json` and `deliverables/` together.
+
+To deliberately rerun an unstaged task, stop the pool and remove
+`result.json` only after confirming that a new execution is needed. Before
+the next remote run, the executor holds the task lock and moves the previous
+`parsed.json` and `parsed.sha256` to `parsed.json.superseded-<n>` and
+`parsed.sha256.superseded-<n>` with the same unused number. It also moves
+any previous `polish/` to `polish.superseded-<n>/` so an earlier letter
+cannot replace a new draft. This does not reset attempts or override a
+staging receipt.
+
+A returned `Source staging incomplete:` hold still goes to the coordinator
+for operator attention. This prefix also
 covers permanent verification failures such as a mismatched blob SHA.
 
 The pool refreshes the ordered selection when it has open slots, with mail
@@ -639,13 +659,26 @@ pool restarts. Each failure creates one numbered marker under
 `local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
-directory. Leave the binding, logs, outputs and staging receipt intact.
-Other revisions have their own counts.
+directory. Leave the binding, digest, logs, outputs and staging receipt intact.
+Other revisions have their own counts. An older empty marker still counts.
+Operator interruption of remote or local Codex logs the event without
+spending an attempt. Other failures, including unconfirmed cleanup, still count.
+
+Each failed task also emits one local JSON line with `task_id`, `revision`,
+`stage` and `exception_class`. When available, the log line and private
+marker include the innermost location in `managed/` as `origin`, for example
+`local_run.py:555 execute`. The stage identifies preparation (`prepare`),
+remote execution or transfer (`remote`), session and result parsing (`parse`),
+validation and artifact upload or readback (`preserve`), signing and submission
+(`stage`), or unconfirmed remote cleanup (`cleanup`). The private marker
+contains the stage, exception class and a bounded one-line `message`. It keeps
+known reasons, HTTP status or a JSON error location and substitutes a fixed
+summary for unrecognized text. No exception text appears in the pool log.
 
 For a NyxID rejection, check the private attempt file for `http_status` and
 `error_code`. A missing number is `null`. HTTP 400 with code 1008 indicates
 a validation error. HTTP 403 with code 1002 can indicate a blocked pattern.
-For 400 and 403 only, the record may also include a single-line top-level
+For 400 and 403 only, a standalone run may also include a single-line top-level
 `message` of up to 512 bytes beginning with `Validation error:` or
 `Forbidden: Command contains a blocked pattern:`. The executor discards
 other response fields and keeps provider messages out of public errors.
@@ -657,9 +690,11 @@ stdout and a stderr line such as `Error: /ssh/<service>/exec failed (HTTP
 when a rejection causes the run to fail. Recovered retries leave no record.
 If the run already failed, a later error collecting logs or cleaning up
 preserves the original failure. Unconfirmed cleanup still stops the pool.
-For a failed pool job, the scheduler moves the diagnostic into the numbered
-marker. Other failures, including Codex and local staging failures, leave
-an empty marker. Standalone runs and recovered retries do not spend pool attempts.
+Standalone `run` exits with status 2 for unconfirmed cleanup and prints
+the recognized run-specific diagnostic to stderr without a traceback.
+For a failed pool job, the scheduler adds the numeric diagnosis and any
+recognized `nyxid_message` to the numbered marker. Standalone runs and
+recovered retries do not spend pool attempts.
 The latest rejected memory probe is recorded in `<workspace>/nyxid-pool.json`.
 
 The main thread preserves inherited signal ignores, including SIGHUP under

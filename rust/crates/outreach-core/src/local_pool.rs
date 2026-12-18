@@ -1,6 +1,8 @@
 //! Admission for operator-run Codex. The caller supplies an ordered, read-only
 //! selection and current worker handles. A memory sample admits at most one extra.
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub const MAX_FAILURES: u8 = 3;
 
@@ -8,6 +10,98 @@ pub const MAX_FAILURES: u8 = 3;
 pub struct Candidate {
     pub id: String,
     pub revision: u64,
+}
+
+pub fn valid_origin(origin: &str) -> bool {
+    static ORIGIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$").unwrap()
+    });
+    ORIGIN.is_match(origin)
+}
+
+/// Exception text can contain a whole prompt, a command or a signed URL.
+/// Project known reasons and bounded numeric facts, never copy an unknown tail.
+pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
+    static GITHUB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:gh api|gh release (?:create|delete-asset|download|edit|upload|view)|GitHub) (?:HTTP [1-5][0-9]{2}|already_exists|release not found|no assets match|operation failed)\b").unwrap()
+    });
+    static STATUS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bHTTP ([1-5][0-9]{2})\b").unwrap());
+    static JSON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^Invalid JSON at line [0-9]{1,9} column [0-9]{1,9}$").unwrap()
+    });
+    if class == "JSONDecodeError" && JSON.is_match(message) {
+        return message.to_owned();
+    }
+    if let Some(m) = GITHUB.find(message) {
+        return m.as_str().to_owned();
+    }
+    for reason in [
+        "Workflow changed",
+        "A local executor is already running this task",
+        "Run directory belongs to an obsolete task revision",
+        "Remote result binding is missing",
+        "Remote result identity changed",
+        "Remote cleanup unconfirmed",
+        "Remote run interrupted",
+        "Remote Codex timed out",
+        "Remote task is already reserved",
+        "Remote Codex failed",
+        "Unsafe remote root",
+        "NyxID exec command contains a blocked pattern",
+        "Codex output checksum mismatch",
+        "nyxid is missing from the remote login PATH",
+        "Remote NyxID state directory is missing",
+        "Local Codex interrupted",
+        "Missing Codex session id",
+        "Packet escapes deliverables/",
+        "Invalid CMA result contract",
+        "Wrong CMA result identity",
+        "Missing research judgment",
+        "Missing artifact list",
+        "Too many task artifacts",
+        "Invalid artifact reference",
+        "Invalid artifact identity",
+        "Artifacts must belong to this task release",
+        "Invalid artifact filename",
+        "Invalid artifact checksum",
+        "Invalid artifact size",
+        "Invalid Agent artifact path or size",
+        "Duplicate task artifact name",
+        "Short note needs source and PDF",
+        "Short-note value assessment needs a valid verdict and concrete reasons",
+        "formalization_gaps must be a list",
+        "Invalid formalization gap",
+        "Local artifact escapes deliverables/",
+        "Local artifact size mismatch",
+        "Local artifact checksum mismatch",
+        "Artifact readback failed",
+        "Existing immutable asset differs",
+        "GitHub release operation failed",
+        "Configure the local reviewer-only key file",
+    ] {
+        if message.starts_with(reason) {
+            return reason.to_owned();
+        }
+    }
+    if let Some(status) = STATUS.captures(message) {
+        return format!("HTTP {}", &status[1]);
+    }
+    match class {
+        "TimeoutError" | "TimeoutExpired" => "Operation timed out",
+        "FileNotFoundError" => "Required file missing",
+        "PermissionError" => "Permission denied",
+        "JSONDecodeError" => "Invalid JSON",
+        _ => match stage {
+            "prepare" => "Task preparation failed",
+            "parse" => "Result parsing failed",
+            "preserve" => "Result validation or artifact preservation failed",
+            "stage" => "Result signing or staging failed",
+            "cleanup" => "Remote cleanup unconfirmed",
+            _ => "Remote execution failed",
+        },
+    }
+    .to_owned()
 }
 
 pub struct Pool {
@@ -88,6 +182,61 @@ pub fn free_percent(output: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_messages_keep_only_operational_facts() {
+        let private = "https://fixture:password@example.invalid/?token=ghp_example\n\
+                       Bearer synthetic_token\rprivate prompt";
+        for (input, expected) in [
+            (
+                "Local artifact checksum mismatch",
+                "Local artifact checksum mismatch",
+            ),
+            (
+                "Invalid CMA result contract: unexpected keys",
+                "Invalid CMA result contract",
+            ),
+            ("gh release upload HTTP 503", "gh release upload HTTP 503"),
+            (
+                "GitHub release operation failed: (HTTP 429)",
+                "GitHub release operation failed",
+            ),
+            ("provider response (HTTP 429)", "HTTP 429"),
+            (
+                "Invalid CMA result contract: unexpected HTTP 404 in input",
+                "Invalid CMA result contract",
+            ),
+            ("", "Result validation or artifact preservation failed"),
+        ] {
+            let message = format!("{input} {private}{}", "a".repeat(4096));
+            let reason = failure_message("preserve", "RuntimeError", &message);
+            assert_eq!(reason, expected);
+            assert!(reason.len() <= 128);
+            assert!(!reason.contains(char::is_control));
+        }
+    }
+
+    #[test]
+    fn origin_accepts_only_bounded_source_locations() {
+        for valid in [
+            "control.py:123 validate_result",
+            &format!("{}.py:123456 _{}", "a".repeat(40), "b".repeat(63)),
+        ] {
+            assert!(valid_origin(valid));
+        }
+        for invalid in [
+            "/private/control.py:1 validate",
+            "control.py:1 validate\n",
+            "control.py:1 <lambda>",
+            "control.py:1 1validate",
+            "control.py:1234567 validate",
+            "Control.py:1 validate",
+            &format!("{}.py:1 validate", "a".repeat(41)),
+            &format!("control.py:1 {}", "b".repeat(65)),
+        ] {
+            assert!(!valid_origin(invalid));
+        }
+    }
 
     fn task(id: &str, revision: u64) -> Candidate {
         Candidate {

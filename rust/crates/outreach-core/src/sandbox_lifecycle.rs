@@ -215,7 +215,12 @@ pub fn request(input: &Value) -> Result<Value> {
                     )
                 })
                 .collect();
-            Ok(crate::admission::local_turns(&checks, input["after"].as_i64().unwrap_or(0)).into())
+            Ok(crate::admission::local_turns(
+                &checks,
+                input["after"].as_i64().unwrap_or(0),
+                input["letter_after"].as_i64().unwrap_or(0),
+            )
+            .into())
         }
         "local-probe" => {
             Ok(

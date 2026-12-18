@@ -70,6 +70,7 @@ def candidates():
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
             ('local-letters-first', 35, 0, False),
+            ('local-letters-wrap', 70, 0, False),
             ('local-budget-reserve', 1, 0, False),
             ('local-cma-restart', 1, 1, True),
             ('local-covered-answer', 2, 0, True),
@@ -92,6 +93,10 @@ def candidates():
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (key, '[]'))
             if name in {'local-resume-wrap', 'local-letters-first'}:
                 tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('local_admission_cursor', '33'))
+            if name == 'local-letters-wrap':
+                # Three full passes of 16 checks each through 20 notes and 50 letters.
+                tasks.db.executemany('INSERT INTO pipeline_state VALUES(?,?)',
+                                     [('local_admission_cursor', '8'), ('local_letter_cursor', '68')])
             if name == 'workflow-delivery-evidence':
                 Queue(None, {'reply': 'e'*64}, connection=tasks.db)
             if name == 'legacy-source-pins':
@@ -139,6 +144,8 @@ def candidates():
                                 latest_inbound_message_id='inbound@example.invalid'))
                 if name == 'local-letters-first' and 30 <= index <= 32:
                     task.update(kind=('firstcontact', 'research', 'reply')[index-30])
+                if name == 'local-letters-wrap' and index >= 20:
+                    task.update(kind='firstcontact' if index == count-1 else ('reply', 'research')[index % 2])
                 if name == 'local-contact-holds' or task['kind'] == 'firstcontact':
                     task.update(kind='firstcontact')
                     if index in (0, 30):
@@ -365,9 +372,17 @@ class AdmissionTests(unittest.TestCase):
                     self.assertFalse(requests)
                     final = case['expected_final_rows']
                     self.assertEqual([r['id'] for r in final['task_events']['rows'] if r['state'] == 'superseded'],
-                                     [f'note-{i:03d}' for i in (30, 31, 32, 33, 34, 0, 1, 2)])
+                                     [f'note-{i:03d}' for i in (30, 33, 31, 34, 32, 0, 1, 2)])
                     self.assertEqual(next(r['payload'] for r in final['pipeline_state']['rows']
                                           if r['key'] == 'local_admission_cursor'), 27)
+                elif name == 'local-letters-wrap':
+                    self.assertFalse(requests)
+                    final = case['expected_final_rows']
+                    self.assertEqual([r['id'] for r in final['task_events']['rows'] if r['state'] == 'superseded'],
+                                     [f'note-{i:03d}' for i in (68, 8, 69, 9, 20, 10, 21, 11)])
+                    state = {r['key']: r['payload'] for r in final['pipeline_state']['rows']}
+                    self.assertEqual(state['local_letter_cursor'], 34)
+                    self.assertEqual(state['local_admission_cursor'], 4)
                 elif name == 'local-cma-restart':
                     self.assertEqual([r['id'] for r in requests], ['note-000'])
                     self.assertEqual(rows[0]['state'], 'provisioning')

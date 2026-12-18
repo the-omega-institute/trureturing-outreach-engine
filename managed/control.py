@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from functools import cache
 import hashlib
 import hmac
+from itertools import zip_longest
 import json
 import math
 import os
@@ -57,7 +58,6 @@ LEGACY_SOURCE_PIN_LIMIT=8
 UPLIFT_REFUSALS=frozenset({'ineligible', 'task-evidence', 'delivery-attempt', 'task-history',
                            'parent-gate', 'lineage', 'parent-history', 'workflow-binding'})
 LOCAL_CHECK_LIMIT=32
-LOCAL_ROTATION_MIN=4
 LOCAL_LETTER_KINDS=CORRESPONDENCE_KINDS | {'firstcontact'}
 TRANSIENT_HTTP={401,408,429,500,502,503,504}
 RESOLUTION_RETRIES=8
@@ -3483,6 +3483,17 @@ def queue_result_repair(ledger,row,config,ignore=frozenset()):
     return row
 
 
+def _local_turns(keys, letters, after, letter_after):
+    """Reference order for validating and recovering invalid native local-checks results."""
+    priority = sorted((i for i in range(len(keys)) if letters[i]),
+                      key=lambda i: (keys[i] <= letter_after, keys[i]))
+    rotation = sorted((i for i in range(len(keys)) if not letters[i]),
+                      key=lambda i: (keys[i] <= after, keys[i]))
+    priority = priority[:LOCAL_CHECK_LIMIT // 2 if rotation else LOCAL_CHECK_LIMIT]
+    rotation = rotation[:LOCAL_CHECK_LIMIT - len(priority)]
+    return [i for pair in zip_longest(priority, rotation) for i in pair if i is not None]
+
+
 def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=ORACLE_CAPACITY_UNSET):
     validate_lanes(config)
     from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool, admission_reserve, rotate_groups
@@ -3894,46 +3905,37 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     def local_rows():
         candidates = [r for r in stage_rows if local_queued(r, routes)
                       and config['kinds'].get(r['kind'])] if routes else []
-        cursor = 'local_admission_cursor'
-        saved = tasks.db.execute('SELECT payload FROM pipeline_state WHERE key=?', (cursor,)).fetchone()
+        cursors = ('local_admission_cursor', 'local_letter_cursor')
+        saved = dict(tasks.db.execute('SELECT key,payload FROM pipeline_state WHERE key IN (?,?)', cursors))
         if not candidates:
-            if saved:tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (cursor,))
+            if saved:tasks.db.execute('DELETE FROM pipeline_state WHERE key IN (?,?)', cursors)
             return
         # Use inherited queue positions so a repin cannot jump the rotation.
         keys = [r['queue_order'] for r in candidates]
         kinds = [r['kind'] for r in candidates]
         letters = [kind in LOCAL_LETTER_KINDS for kind in kinds]
-        letter_total = sum(letters)
-        rotation_size = len(keys) - letter_total
-        letter_limit = LOCAL_CHECK_LIMIT - min(rotation_size, LOCAL_ROTATION_MIN)
-        letter_count = min(letter_total, letter_limit)
-        after = json.loads(saved[0]) if saved else 0
-        turns = sandbox_lifecycle.native('local-checks', keys=keys, kinds=kinds, after=after)
-        if (not isinstance(turns, list) or len(turns) != min(len(keys), LOCAL_CHECK_LIMIT)
-                or any(type(i) is not int or not 0 <= i < len(keys) for i in turns)
-                or len(set(turns)) != len(turns)
-                or any(letters[i] != (pos < letter_count) for pos, i in enumerate(turns))):
-            print('Invalid native local-checks indices. Expected unique indices in range, letters first. '
+        after, letter_after = (json.loads(saved.get(cursor, '0')) for cursor in cursors)
+        turns = sandbox_lifecycle.native('local-checks', keys=keys, kinds=kinds,
+                                         after=after, letter_after=letter_after)
+        expected = _local_turns(keys, letters, after, letter_after)
+        if turns != expected or any(type(i) is not int for i in turns):
+            print('Invalid native local-checks indices. Expected interleaved queue positions. '
                   'Falling back to Python checks.', file=sys.stderr, flush=True)
-            # Match Rust local_turns. Only non-letters wrap after the saved position.
-            priority = sorted((i for i in range(len(keys)) if letters[i]), key=keys.__getitem__)
-            rotation = sorted((i for i in range(len(keys)) if not letters[i]),
-                              key=lambda i: (keys[i] <= after, keys[i]))
-            turns = priority[:letter_count] + rotation[:LOCAL_CHECK_LIMIT-letter_count]
-        rotated = 0
+            turns = expected
+        visited = 0
         for index in turns:
             if tick and tick.limit()-tick.clock() < reserve_seconds:break
             yield candidates[index]
-            if not letters[index]:
-                rotated += 1
-                last_rotated = keys[index]
-        if not rotated:
-            return
-        if rotated < rotation_size:
-            tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
-                             (cursor, canonical(last_rotated)))
-        elif saved:
-            tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (cursor,))
+            visited += 1
+        for letter, cursor in zip((False, True), cursors):
+            positions = [keys[i] for i in turns[:visited] if letters[i] == letter]
+            if not positions:
+                continue
+            if len(positions) < letters.count(letter):
+                tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
+                                 (cursor, canonical(positions[-1])))
+            elif cursor in saved:
+                tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (cursor,))
 
     def advance_rows():
         # Local policy checks and one state update must not wait for CMA reads,

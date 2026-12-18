@@ -503,6 +503,33 @@ def snapshot_retention_vectors():
     return vectors
 
 
+def zenodo_vectors():
+    """Shared synthetic transport observations and public delivery outcomes."""
+    now = '2026-12-18T00:00:00Z'
+    base = {'schema': 'outreach.delivery-outcome.v1', 'failed': 0, 'needs_attention': 0}
+    streak = {'schema': 'outreach.zenodo-rate.v1', 'consecutive_429': 3, 'not_before': now}
+    cap = '2026-12-18T06:00:00Z'
+    cases = []
+    for headers, until, state in [
+            ({'Retry-After': '1800'}, '2026-12-18T00:30:00Z', None),
+            ({'Retry-After': 'Fri, 18 Dec 2026 02:30:00 GMT'}, '2026-12-18T02:30:00Z', None),
+            ({'X-RateLimit-Reset': '1797555600'}, '2026-12-18T01:00:00Z', None),
+            ({}, '2026-12-18T00:15:00Z', None),
+            ({'Retry-After': '60'}, '2026-12-18T02:00:00Z', streak),
+            ({'X-RateLimit-Limit': '133', 'X-RateLimit-Reset': '1797552060'}, '2026-12-18T02:00:00Z', streak),
+            ({'Retry-After': '9999999999'}, cap, None),
+            ({'Retry-After': 'Fri, 18 Dec 2026 12:00:00 GMT'}, cap, None),
+            ({'X-RateLimit-Reset': '253402300799'}, cap, None)]:
+        cases.append({'now': now, **({'state': state} if state else {}), 'status': 429, 'headers': headers,
+                      'expected': {**base, 'state': 'unresolved', 'failed': 1, 'needs_attention': 1,
+                                   'zenodo_classes': [429], 'zenodo_cooldown_until': until}})
+    cases.append({'now': now, 'state': {**streak, 'not_before': '9999-12-31T23:59:59Z'},
+                  'expected': {**base, 'state': 'unresolved', 'zenodo_cooldown_until': cap}})
+    cases.append({'now': now, 'status': 503, 'headers': {'Retry-After': '2'},
+                  'expected': {**base, 'state': 'healthy', 'zenodo_classes': [503]}})
+    return cases
+
+
 def generate():
     from unicode_vectors import vectors as unicode_vectors
     envelopes, verification = envelope_vectors()
@@ -523,6 +550,7 @@ def generate():
                 'events': event_vectors(), 'serialization': serialization_vectors(),
                 'ordered': ordered_vectors(), 'equality': equality_vectors(),
                 'snapshot_retention': snapshot_retention_vectors(),
+                'zenodo': zenodo_vectors(),
                 # Python accepts this input; the explicit Rust resource bound
                 # is a deliberate divergence, not a Python rejection oracle.
                 'depth_limits': [{'input': '[' * 513 + '0' + ']' * 513,

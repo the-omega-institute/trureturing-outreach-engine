@@ -7,9 +7,11 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 import zipfile
 
@@ -906,6 +908,423 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(public[1:], ['::warning::notes needs_attention=1'])
         self.assertEqual(s.note_status(self.catalog, 'alpha', self.gh)['requests'][0]['status'], 'failed')
 
+    def rate_state(self):
+        assets = self.gh.releases['outreach-control']
+        name, = [name for name in assets if name.startswith('zenodo-rate-')]
+        return json.loads(assets[name])
+
+    def test_zenodo_outcome_vectors_through_real_transport(self):
+        cases = w.read(s.ROOT / 'rust/vectors/zenodo.json')['vectors']
+        for index, case in enumerate(cases):
+            with self.subTest(case=index):
+                self.gh, self.pages = FakeGitHub(), FakeGitHub()
+                note = f'case-{index}'
+                self.catalog = catalog(note)
+                self.enqueue(note)
+                self.zenodo = w.Zenodo('synthetic-secret')
+                expected = case['expected']
+                fake = FakeZenodo()
+                if 'state' in case:
+                    self.gh.releases['outreach-control'] = {'zenodo-rate-00000000000000000001.json':
+                                                           w.encode(case['state'])}
+                    if 'status' not in case:
+                        with (patch.object(w, 'now', return_value=case['now']),
+                              patch.object(self.zenodo, 'request') as send):
+                            code, result, _ = self.ci()
+                        send.assert_not_called()
+                        until = expected['zenodo_cooldown_until']
+                        self.assertEqual((code, result['status'], result['zenodo_cooldown_until']),
+                                         (0, 'needs_attention', until))
+                        self.assertEqual(self.rate_state()['not_before'], until)
+                        with patch.object(w, 'now', return_value=until):
+                            self.assertFalse(s.ZenodoRun(self.gh, self.zenodo).plan['stop'])
+                        continue
+                    # Start with a GET so a successful POST cannot reset this streak.
+                    w.operate('reserve', note, 1, self.gh, fake)
+                    fake.calls.clear()
+                error = HTTPError('https://example.invalid/private', case['status'], 'private',
+                                  case['headers'], io.BytesIO())
+                def send(_, opener, req, **options):
+                    method = req.get_method()
+                    if method == 'GET' and not getattr(error, 'sent', False):
+                        error.sent = True
+                        raise error
+                    data = req.data
+                    if req.get_header('Content-type') == 'application/json':
+                        data = json.loads(data)
+                    return io.BytesIO(w.encode(fake.request(method, req.full_url, data)))
+                with (patch.object(w, 'now', return_value=case['now']),
+                      patch.object(w, 'time', wraps=w.time),
+                      patch.object(w.time, 'sleep') as sleep,
+                      patch.object(w.recording, 'open', side_effect=send)):
+                    code, result, lines = self.ci()
+                self.assertEqual(code, int(expected['state'] == 'unresolved'))
+                self.assertEqual(len(result['failed']), expected['failed'])
+                self.assertEqual(len(result['needs_attention']), expected['needs_attention'])
+                self.assertEqual(result.get('zenodo_cooldown_until'), expected.get('zenodo_cooldown_until'))
+                self.assertEqual([r['zenodo_class'] for r in result['zenodo_diagnostics']], expected['zenodo_classes'])
+                self.assertEqual(result['zenodo_diagnostics'], self.rate_state()['diagnostics'])
+                self.assertIn('method=GET endpoint=deposition-read', lines[0])
+                if case['status'] == 503:
+                    sleep.assert_called_once_with(2)
+                    self.assertEqual(result['processed'], 1)
+                else:
+                    sleep.assert_not_called()
+                    self.assertEqual(len(fake.calls), 0 if 'state' in case else 1)
+                    self.assertEqual(self.rate_state()['not_before'], expected['zenodo_cooldown_until'])
+                    self.assertEqual(self.rate_state()['consecutive_429'],
+                                     case.get('state', {}).get('consecutive_429', 0) + 1)
+
+    def test_429_stops_all_notes_and_blocks_scheduled_and_manual_recovery(self):
+        self.catalog = catalog('alpha', 'beta', 'gamma')
+        for name in ('alpha', 'beta', 'gamma'):
+            self.enqueue(name)
+        self.zenodo = w.Zenodo('synthetic-token')
+        stamp = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        self.enterContext(patch.object(w, 'now', side_effect=lambda: stamp.isoformat()))
+        error = HTTPError('https://example.invalid/private/456', 429, 'private', {
+            'retry-after': '1800', 'X-RateLimit-Limit': '133', 'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': '1797552060', 'X-Private': 'synthetic-token'}, io.BytesIO())
+        with (patch.object(w, 'time', wraps=w.time),
+              patch.object(w.recording, 'open', side_effect=error) as opened,
+              patch.object(w.time, 'sleep') as pause):
+            code, first, public = self.ci()
+            self.assertEqual((code, first['processed'], first['remaining']), (1, 0, 2))
+            self.assertEqual(len(first['failed']), 1)
+            self.assertEqual(public[0], 'notes zenodo_class=429 method=POST endpoint=deposition-create '
+                             'retry_after=1800 limit=133 remaining=0 reset=1797552060 '
+                             'zenodo_cooldown_until=2026-12-18T00:30:00Z responses=1')
+            self.assertEqual(sum('zenodo_class=' in line for line in public), 1)
+            self.assertEqual(first['zenodo_diagnostics'], self.rate_state()['diagnostics'])
+            self.assertEqual(self.rate_state()['consecutive_429'], 1)
+            for secret in ('synthetic-token', 'example.invalid', '456', 'private', 'alpha'):
+                self.assertNotIn(secret, '\n'.join(public) + json.dumps(self.rate_state()))
+            self.assertIsNone(self.state('beta'))
+            self.assertIsNone(self.state('gamma'))
+            before = copy.deepcopy((self.gh.bodies, self.gh.releases))
+            stamp += timedelta(seconds=1799)
+            for dispatch in [None, {'note_action': 'publish', 'note_id': 'beta', 'note_revision': '1'}]:
+                code, result, lines = self.ci(dispatch, RETRY_FAILED='true', ZENODO_PROBE='true')
+                self.assertEqual((code, result['status'], result['failed']), (0, 'needs_attention', []))
+                self.assertEqual(result['needs_attention'], first['needs_attention'])
+                self.assertEqual(lines[0], 'notes zenodo_cooldown_until=2026-12-18T00:30:00Z')
+                self.assertEqual(before, (self.gh.bodies, self.gh.releases))
+            opened.assert_called_once()
+            pause.assert_not_called()
+
+    def test_probe_is_a_single_get_even_on_transient_failure_then_success_clears_wait(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        self.zenodo = w.Zenodo('synthetic-token')
+        dispatch = {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1', 'zenodo_probe': 'true'}
+        def http(status):
+            return HTTPError('https://example.invalid/private', status, 'private', {}, io.BytesIO())
+        with (patch.object(w, 'time', wraps=w.time),
+              patch.object(w.recording, 'open', side_effect=[http(429), http(503), http(429),
+                                                            io.BytesIO(b'[]')]) as opened,
+              patch.object(w.time, 'sleep') as sleep):
+            for count, streak in enumerate([1, 1, 2, 0], 1):
+                code, receipt, lines = self.ci(dispatch, OUTREACH_NOTE_REQUEST='not parsed')
+                self.assertEqual(opened.call_count, count)
+                self.assertEqual(opened.call_args.args[2].get_method(), 'GET')
+                self.assertIsNone(self.state())
+                self.assertEqual(self.rate_state()['consecutive_429'], streak)
+                self.assertIn('zenodo_probe=', lines[0])
+            self.assertEqual((code, receipt['zenodo_probe']), (0, 'success'))
+            self.assertNotIn('zenodo_cooldown_until', receipt)
+            self.assertEqual(lines, ['notes zenodo_probe=success'])
+            self.assertIsNone(self.rate_state()['not_before'])
+            sleep.assert_not_called()
+
+    def test_backoff_survives_expiry_and_resets_on_first_success_even_before_a_later_429(self):
+        self.catalog = catalog('alpha', 'beta')
+        self.enqueue('alpha')
+        self.enqueue('beta')
+        stamp = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        self.enterContext(patch.object(w, 'now', side_effect=lambda: stamp.isoformat()))
+        dispatch = {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1', 'zenodo_probe': 'true'}
+        with patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('GET', 429)) as limited:
+            for attempt, minutes in enumerate([15, 30, 60, 120, 240, 360, 360], 1):
+                self.ci(dispatch)
+                self.assertEqual(limited.call_count, attempt)
+                stamp += timedelta(minutes=minutes)
+                state = self.rate_state()
+                self.assertEqual(state['consecutive_429'], attempt)
+                self.assertEqual(state['not_before'], stamp.strftime('%Y-%m-%dT%H:%M:%SZ'))
+                stamp -= timedelta(microseconds=1)
+                self.assertEqual(self.ci()[1]['status'], 'needs_attention')
+                self.assertEqual(limited.call_count, attempt)
+                stamp += timedelta(microseconds=1)
+        send = self.zenodo.request
+        def first_read_limited(method, path, *args):
+            if method == 'GET':
+                raise w.ZenodoHTTPError(method, 429)
+            return send(method, path, *args)
+        with patch.object(self.zenodo, 'request', side_effect=first_read_limited) as calls:
+            self.assertEqual(self.ci()[0], 1)
+            self.assertEqual([call.args[0] for call in calls.call_args_list], ['POST', 'GET'])
+        state = self.rate_state()
+        self.assertEqual(state['consecutive_429'], 1)
+        self.assertEqual(state['not_before'], (stamp + timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        self.assertIsNone(self.state('beta'))
+
+    def test_recovered_503_and_injected_headers_are_sanitized_before_persistence(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        self.zenodo = w.Zenodo('synthetic-token')
+        errors = [HTTPError('https://example.invalid/secret', 503, 'private', {
+            'Retry-After': '2\n::notice::secret', 'X-RateLimit-Limit': 'private',
+            'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': 'https://example.invalid/secret',
+            'Authorization': 'Bearer synthetic-token'}, io.BytesIO()) for _ in range(2)]
+        run = s.ZenodoRun(self.gh, self.zenodo)
+        lines = []
+        from managed.run_log import OUTPUT
+        token = OUTPUT.set(lines.append)
+        self.addCleanup(OUTPUT.reset, token)
+        with (patch.object(w, 'time', wraps=w.time), patch.object(w.time, 'sleep'),
+              patch.object(w.recording, 'open', side_effect=[*errors, io.BytesIO(b'[]')])):
+            self.assertEqual(run.request('GET', '/deposit/depositions?q=private'), [])
+        run.checkpoint()
+        receipt = run.receipt({})
+        self.assertEqual(lines, ['notes zenodo_class=503 method=GET endpoint=depositions-list remaining=0 responses=2'])
+        self.assertEqual(self.rate_state()['diagnostics'], receipt['zenodo_diagnostics'])
+        self.assertEqual(len(receipt['zenodo_diagnostics']), 2)
+        for private in ('secret', '::notice::', 'private', 'example.invalid', 'synthetic-token'):
+            self.assertNotIn(private, json.dumps([receipt, lines, self.rate_state()]))
+
+    def test_429_on_discovery_canary_never_reaches_fallback_or_spends_replacement(self):
+        self.publish('known')
+        self.catalog = catalog('known', 'alpha', 'beta')
+        self.enqueue('alpha')
+        self.zenodo.fail_after = ('POST', '/deposit/depositions')
+        self.assertEqual(self.ci()[0], 1)
+        self.age_creation(90000)
+        self.enqueue('beta')
+        with patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('GET', 429)) as send:
+            code, first, lines = self.ci()
+            self.assertEqual((code, len(first['failed'])), (1, 1))
+            self.assertIn('endpoint=deposition-read', lines[0])
+            send.assert_called_once_with('GET', '/deposit/depositions/1')
+            entry = self.state()['versions']['1']
+            self.assertNotIn('creation_retry_attempted_at', entry)
+            self.assertEqual(entry['discovery']['error_class'], 429)
+            self.assertEqual(entry['discovery_attempts'], 0)
+            self.assertIsNone(self.state('beta'))
+            before = copy.deepcopy(self.gh.bodies)
+            self.ci(RETRY_FAILED='true')
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(before, self.gh.bodies)
+
+    def test_unreadable_rate_inventory_defers_only_publish_and_still_syncs_pages(self):
+        state = self.publish()
+        self.catalog = catalog('alpha', 'beta')
+        self.enqueue('beta')
+        staged = copy.deepcopy(self.gh.releases[w.tag_for('beta')])
+        receipt, responses = self.collection()
+        paper = {**state['publication'], 'url': 'https://doi.org/10.1234/new-paper',
+                 'venue': 'Journal', 'status': 'published'}
+        for operation in [{'action': 'promote', 'publication': paper},
+                          {'action': 'link-mathesis', 'revision': 1, 'receipt': receipt}]:
+            s.enqueue(self.catalog, {'schema_version': 'short-note-request.v1', 'id': 'alpha', **operation}, self.gh)
+        error = HTTPError('https://example.invalid/private', 502, 'private', {}, io.BytesIO())
+        with (patch.object(self.gh, 'rate_assets', side_effect=error),
+              patch.object(s, 'public_mathesis', side_effect=responses.__getitem__),
+              patch.object(self.zenodo, 'request') as send):
+            code, result, lines = self.ci()
+        send.assert_not_called()
+        self.assertEqual((code, result['status'], result['zenodo_checkpoint']), (0, 'needs_attention', 'unreadable'))
+        self.assertEqual((result['processed'], result['failed'], result['remaining']), (2, [], 1))
+        self.assertEqual(lines[0], 'notes zenodo_checkpoint=unreadable')
+        self.assertNotIn('private', json.dumps([lines, result]))
+        self.assertEqual(self.gh.releases[w.tag_for('beta')], staged)
+        self.assertIsNone(self.state('beta'))
+        self.assertEqual(self.state()['publication'], paper)
+        self.assertEqual(self.state()['mathesis_publication']['pdf_sha256'], receipt['pdf_sha256'])
+        self.assertTrue(all(row['status'] == 'dispatched' for row in s.queue(self.catalog, self.gh)
+                            if row['id'] == 'alpha'))
+        feed = json.loads(self.pages.releases['research-updates']['research-updates.v1.json'])
+        self.assertEqual(feed['publications'][0]['url'], paper['url'])
+        self.assertIn('mathesis_url', feed['notes'][0])
+
+    def test_probe_requires_an_inventory_and_success_to_replace_corrupt_asset(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        dispatch = {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1', 'zenodo_probe': 'true'}
+        original = {'zenodo-rate-00000000000000000001.json': b'not json'}
+        self.gh.releases['outreach-control'] = original.copy()
+        with patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('GET', 503)) as send:
+            with patch.object(self.gh, 'rate_assets', side_effect=subprocess.TimeoutExpired('private', 1)):
+                _, result, lines = self.ci(dispatch)
+            self.assertEqual(result['zenodo_checkpoint'], 'unreadable')
+            self.assertIn('zenodo_checkpoint=unreadable', lines[0])
+            self.assertNotIn('private', str(lines))
+            _, result, _ = self.ci()
+            self.assertEqual(result['zenodo_checkpoint'], 'unreadable')
+            send.assert_not_called()
+            code, result, _ = self.ci(dispatch)
+            self.assertEqual((code, result['zenodo_probe']), (1, 'failed'))
+            send.assert_called_once()
+        self.assertEqual(self.gh.releases['outreach-control'], original)
+        self.assertIsNone(self.state())
+
+    def test_cooldown_without_deferred_publish_does_not_mark_drain_unresolved(self):
+        state = self.publish()
+        self.gh.releases['outreach-control'] = {'zenodo-rate-00000000000000000001.json': w.encode({
+            'schema': s.ZenodoRun.schema, 'consecutive_429': 1, 'not_before': '2026-12-18T00:15:00Z'})}
+        with (patch.object(w, 'now', return_value='2026-12-18T00:00:00Z'),
+              patch.object(self.zenodo, 'request') as send):
+            idle = s.drain(self.catalog, self.gh, self.zenodo, None)
+            self.assertEqual(idle['status'], 'idle')
+            self.assertNotIn('zenodo_cooldown_until', idle)
+            paper = {**state['publication'], 'url': 'https://doi.org/10.1234/new-paper', 'venue': 'Journal'}
+            s.enqueue(self.catalog, {'schema_version': 'short-note-request.v1', 'id': 'alpha',
+                                     'action': 'promote', 'publication': paper}, self.gh)
+            promoted = s.drain(self.catalog, self.gh, self.zenodo, self.pages)
+            self.assertEqual((promoted['status'], promoted['processed']), ('dispatch_accepted', 1))
+            self.assertNotIn('zenodo_cooldown_until', promoted)
+        send.assert_not_called()
+
+    def test_native_rate_failure_preserves_provider_error_and_clears_retry_history(self):
+        for status, failure in [(429, FileNotFoundError('private')), (503, subprocess.TimeoutExpired('private', 1))]:
+            with self.subTest(status=status):
+                client = w.Zenodo('synthetic-token')
+                run = s.ZenodoRun(self.gh, client)
+                error = w.ZenodoHTTPError('GET', status)
+                client.rate_errors.extend([w.ZenodoHTTPError('GET', 503), error])
+                with patch.object(client, 'request', side_effect=[error, []]) as send:
+                    with (patch.object(w, 'recovery_policy', side_effect=failure),
+                          self.assertRaises(w.ZenodoHTTPError) as raised):
+                        run.request('GET', '/deposit/depositions')
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(client.rate_errors, [])
+                    if status == 429:
+                        with self.assertRaises(w.ZenodoHTTPError) as repeated:
+                            run.request('GET', '/deposit/depositions/1')
+                        self.assertIs(repeated.exception, error)
+                        send.assert_called_once()
+                    else:
+                        self.assertEqual(run.request('GET', '/deposit/depositions/1'), [])
+                        self.assertEqual(send.call_count, 2)
+                self.assertEqual(run.receipt({}), {'status': 'failed', 'zenodo_checkpoint': 'failed'})
+                self.assertEqual(self.gh.rate_assets(), [])
+
+    def test_native_rate_failure_on_retry_does_not_discard_a_later_429(self):
+        client = w.Zenodo('synthetic-token')
+        run = s.ZenodoRun(self.gh, client)
+        limited = w.ZenodoHTTPError('GET', 429)
+        client.rate_errors.append(w.ZenodoHTTPError('GET', 503))
+        policy = w.recovery_policy
+
+        def observe(schema, **fields):
+            if fields['response']['status'] == 503:
+                raise RuntimeError('private')
+            return policy(schema, **fields)
+
+        with (patch.object(w, 'recovery_policy', side_effect=observe),
+              patch.object(client, 'request', side_effect=limited),
+              self.assertRaises(w.ZenodoHTTPError) as raised):
+            run.request('GET', '/deposit/depositions')
+        self.assertIs(raised.exception, limited)
+        self.assertEqual(client.rate_errors, [])
+        self.assertEqual(run.receipt({})['zenodo_checkpoint'], 'failed')
+        self.assertEqual(self.rate_state()['consecutive_429'], 1)
+
+    def test_failed_rate_checkpoint_preserves_previous_and_surfaces_uncertain_write(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        dispatch = {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1', 'zenodo_probe': 'true'}
+        with patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('GET', 429)) as send:
+            self.ci(dispatch)
+            original = self.rate_state()
+            with patch.object(self.gh, 'save_rate', side_effect=RuntimeError('private')):
+                code, result, lines = self.ci(dispatch)
+            self.assertEqual((code, result['zenodo_checkpoint']), (1, 'failed'))
+            self.assertEqual(result['zenodo_diagnostics'][0]['zenodo_class'], 429)
+            self.assertIn('zenodo_checkpoint=failed', lines[0])
+            self.assertNotIn('private', lines[0])
+            self.assertEqual(self.rate_state(), original)
+            with patch.object(self.gh, 'delete_asset', side_effect=RuntimeError('private')):
+                code, result, _ = self.ci(dispatch)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(self.gh.rate_assets()), 2)
+            deadline = result['zenodo_cooldown_until']
+            self.assertNotEqual(deadline, original['not_before'])
+            self.assertEqual(self.ci()[1]['zenodo_cooldown_until'], deadline)
+            self.assertEqual(send.call_count, 3)
+            newest = max(self.gh.rate_assets())
+            self.gh.releases['outreach-control'][newest] = b'{}'
+            code, result, lines = self.ci()
+            self.assertEqual((code, result['status'], result['zenodo_checkpoint']), (0, 'needs_attention', 'unreadable'))
+            self.assertEqual(lines[0], 'notes zenodo_checkpoint=unreadable')
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(self.gh.releases['outreach-control'][newest], b'{}')
+        with patch.object(self.zenodo, 'request', return_value=[]) as send:
+            code, result, lines = self.ci(dispatch)
+            send.assert_called_once_with('GET', '/deposit/depositions?size=1&page=1')
+            self.assertEqual((code, result['zenodo_probe']), (0, 'success'))
+            self.assertEqual(lines, ['notes zenodo_probe=success'])
+            self.assertGreater(max(self.gh.rate_assets()), newest)
+            self.assertEqual(self.rate_state()['consecutive_429'], 0)
+
+    def test_status_reserve_and_doctor_respect_account_wait_without_spending_an_attempt(self):
+        self.catalog = catalog('alpha')
+        self.enqueue()
+        with patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('POST', 429)) as send:
+            _, initial, _ = self.ci()
+            until = initial['zenodo_cooldown_until']
+            before = copy.deepcopy(self.gh.bodies)
+            for action in ('status', 'reserve', 'doctor'):
+                with self.subTest(action=action):
+                    _, result, lines = self.ci(NOTE_ACTION=action, NOTE_ID='alpha')
+                    self.assertEqual(result['zenodo_cooldown_until'], until)
+                    self.assertEqual(lines, [f'notes zenodo_cooldown_until={until}'])
+                    self.assertEqual(self.gh.bodies, before)
+                    self.assertEqual(send.call_count, 1)
+                    if action == 'doctor':
+                        self.assertTrue(result['checks']['zenodo_token_configured'])
+                        self.assertEqual(result['diagnostics']['zenodo']['status'], 'cooldown')
+
+    def test_rate_report_survives_an_unavailable_note_receipt(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.gh = FakeGitHub()
+                note = f'case-{status}'
+                self.catalog = catalog(note)
+                self.enqueue(note)
+                with (patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('POST', status)),
+                      patch.object(s, 'mark_delivery', side_effect=RuntimeError('private'))):
+                    code, _, public = self.ci()
+                self.assertEqual(code, 1)
+                self.assertEqual(len(public), 1)
+                self.assertIn(f'zenodo_class={status} method=POST endpoint=deposition-create', public[0])
+                self.assertNotIn('private', public[0])
+                self.assertEqual(self.rate_state()['consecutive_429'], int(status == 429))
+                self.assertEqual(self.rate_state()['diagnostics'][0]['zenodo_class'], status)
+
+    def test_rate_transport_paginates_and_never_edits_the_ledger_or_feed_cache(self):
+        from managed.control import TAG
+        gh = w.GitHub('synthetic/example')
+        with patch('managed.control.Releases') as store:
+            remote = store.return_value
+            remote.release.return_value = {'id': 42, 'assets': []}
+            remote.run.return_value = b'zenodo-rate-00000000000000000003.json\n'
+            with patch.object(gh, 'download') as download:
+                state = self.root / 'state.json'
+                state.write_bytes(w.encode({'schema': s.ZenodoRun.schema, 'consecutive_429': 0,
+                                            'not_before': None}))
+                download.return_value = state
+                run = s.ZenodoRun(gh, self.zenodo)
+            self.assertIn('--paginate', remote.run.call_args.args)
+            self.assertEqual(download.call_args.args[:2], (TAG, 'zenodo-rate-00000000000000000003.json'))
+            with (patch.object(self.zenodo, 'request', side_effect=w.ZenodoHTTPError('GET', 429)),
+                  patch.object(gh, 'delete_asset') as delete, self.assertRaises(w.ZenodoHTTPError)):
+                run.request('GET', '/deposit/depositions/42')
+            remote.require_private.assert_called_once()
+            remote.upload_retained.assert_called_once()
+            self.assertEqual(remote.upload_retained.call_args.args[0].name, 'zenodo-rate-00000000000000000004.json')
+            delete.assert_called_once_with(TAG, 'zenodo-rate-00000000000000000003.json')
+            remote.pointer.assert_not_called()
+
     def test_null_remote_title_records_failure_and_scheduled_drain_does_not_reupload(self):
         self.catalog = catalog('alpha')
         self.enqueue()
@@ -1114,8 +1533,13 @@ class ServiceTests(unittest.TestCase):
                 clock.now.return_value = stamp
                 code, result, public = self.ci()
                 self.assertEqual((code, result['processed']), (1, 0))
-                self.assertEqual(public, ['notes processed=0 failed=1 remaining=0 needs_attention=1',
-                                          f'notes zenodo_class={label}', '::warning::notes needs_attention=1'])
+                if label == 429:
+                    self.assertEqual(public[0], 'notes zenodo_class=429 method=PUT endpoint=files-upload '
+                                     'zenodo_cooldown_until=2026-01-01T00:15:00Z responses=1')
+                else:
+                    self.assertIn(f'notes zenodo_class={label}', public)
+                self.assertIn('notes processed=0 failed=1 remaining=0 needs_attention=1', public)
+                self.assertEqual(public[-1], '::warning::notes needs_attention=1')
                 receipt = self.state()
                 entry = receipt['versions']['1']
                 self.assertEqual((entry['record_id'], entry['phase']), (1, 'uploading'))
@@ -1217,15 +1641,23 @@ class ServiceTests(unittest.TestCase):
             return result
 
         self.zenodo.request = lost
+        stamp = datetime.now(timezone.utc)
+        self.enterContext(patch.object(w, 'now', side_effect=lambda: stamp.isoformat()))
         self.assertEqual(self.ci()[0], 1)
         self.assertEqual(self.state()['versions']['1']['phase'], 'creating')
         self.assertEqual(self.ci()[1]['processed'], 0)
         self.age_creation(90000)
+        stamp += timedelta(hours=1)
         for attempt, label in enumerate(list(failures), start=1):
             code, result, public = self.ci()
             self.assertEqual((code, result['processed']), (1, 0))
-            self.assertEqual(public, ['notes processed=0 failed=1 remaining=0 needs_attention=1',
-                                      f'notes zenodo_class={label}', '::warning::notes needs_attention=1'])
+            if label == 429:
+                self.assertTrue(public[0].startswith('notes zenodo_class=429 method=GET endpoint=depositions-list '))
+                stamp += timedelta(hours=1)
+            else:
+                self.assertIn(f'notes zenodo_class={label}', public)
+            self.assertIn('notes processed=0 failed=1 remaining=0 needs_attention=1', public)
+            self.assertEqual(public[-1], '::warning::notes needs_attention=1')
             entry = self.state()['versions']['1']
             self.assertEqual(entry['discovery_transient_failures'], attempt)
             self.assertEqual(entry['discovery_attempts'], 0)

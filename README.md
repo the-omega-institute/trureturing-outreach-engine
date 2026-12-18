@@ -17,7 +17,9 @@ During the transition, registration accepts a reviewed revision whose links exac
 Do not finalize a pending `next_problem_ids` before the new revision is public; once it is public, the operator moves `next_problem_ids` into `problem_ids` and deletes `next_problem_ids`.
 
 Scheduled delivery resumes transient Zenodo creation and upload failures after
-the recovery grace period. The eight-minute discovery limit shrinks to the
+the recovery grace period. A 429 also stops Zenodo requests across notes until
+the [account cooldown](managed/OPERATIONS.md#zenodo-rate-limits) expires.
+The eight-minute discovery limit shrinks to the
 remaining job time after reserving time for creation and its follow-up reads.
 Interruptions share the transient-failure counter and capped backoff with
 deadlines, HTTP 429 and 5xx, timeouts and resets. Every six consecutive

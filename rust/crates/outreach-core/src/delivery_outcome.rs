@@ -1,5 +1,8 @@
 //! Authoritative business outcome for a delivery adapter's private JSON receipt.
-use crate::{Result, Value, array, object, zenodo::Failure};
+use crate::{
+    Result, Value, array, object,
+    zenodo::{Failure, rate},
+};
 use outreach_canon::Error;
 
 /// Manual diagnostics do not execute a delivery. Read the event inside the
@@ -32,7 +35,12 @@ pub fn assess(value: &Value) -> Result<Value> {
         .ok_or_else(|| Error::new("delivery status is missing"))?;
     let failed = count(value, "failed")?;
     let attention = count(value, "needs_attention")?;
-    let healthy = failed == 0
+    let cooldown = value.get("zenodo_cooldown_until");
+    if cooldown.is_some_and(|t| rate::utc(t).is_none()) {
+        return Err(Error::new("Invalid Zenodo cooldown"));
+    }
+    let healthy = cooldown.is_none()
+        && failed == 0
         && attention == 0
         && value.get("ready") != Some(&Value::Bool(false))
         && matches!(
@@ -56,8 +64,14 @@ pub fn assess(value: &Value) -> Result<Value> {
         ("failed", failed.into()),
         ("needs_attention", attention.into()),
     ]);
+    if let Some(until) = cooldown {
+        result["zenodo_cooldown_until"] = until.clone();
+    }
     let mut classes = Vec::new();
-    for item in array(&value["failed"]) {
+    for item in array(&value["failed"])
+        .iter()
+        .chain(array(&value["zenodo_diagnostics"]))
+    {
         if let Some(error) = Failure::parse(&item["zenodo_class"])
             && !classes.contains(&error.class())
         {
@@ -93,6 +107,65 @@ mod tests {
             result(r#"{"status":"idle","failed":[{}]}"#)["state"],
             "unresolved"
         );
+    }
+    #[test]
+    fn cooldown_alone_is_unresolved_and_malformed_time_is_never_public() {
+        let mut receipt = object([("status", "idle".into())]);
+        receipt["zenodo_cooldown_until"] = "2026-12-18T01:00:00Z".into();
+        let blocked = assess(&receipt).unwrap();
+        assert_eq!(blocked["state"], "unresolved");
+        assert_eq!(
+            blocked["zenodo_cooldown_until"],
+            receipt["zenodo_cooldown_until"]
+        );
+        for bad in [
+            "private",
+            "2026-12-18\n01:00:00Z",
+            "2026-12-18T01:00:00Z\nprivate",
+        ] {
+            receipt["zenodo_cooldown_until"] = bad.into();
+            assert!(assess(&receipt).is_err());
+        }
+    }
+
+    #[test]
+    fn zenodo_adapter_outcome_vectors() {
+        let cases = outreach_canon::parse(include_str!("../../../vectors/zenodo.json")).unwrap();
+        for case in array(&cases["vectors"]) {
+            let mut input = object([
+                ("observed_at", case["now"].clone()),
+                ("state", case["state"].clone()),
+            ]);
+            if let Some(status) = case.get("status") {
+                let mut response = object([
+                    ("method", "GET".into()),
+                    ("path", "/deposit/depositions/123".into()),
+                    ("status", status.clone()),
+                ]);
+                for (key, raw) in case["headers"].as_object().unwrap() {
+                    response["headers"][key.to_ascii_lowercase()] = raw.clone();
+                }
+                input["response"] = response;
+            }
+            let plan = rate::request(&input).unwrap();
+            assert_eq!(
+                plan["state"]["not_before"],
+                case["expected"]["zenodo_cooldown_until"]
+            );
+            let mut receipt = object([("status", "dispatch_accepted".into())]);
+            if let Some(diagnostic) = plan.get("diagnostic") {
+                receipt["zenodo_diagnostics"] = vec![diagnostic.clone()].into();
+            }
+            if plan["stop"] == true {
+                receipt["status"] = "needs_attention".into();
+                if let Some(status) = case.get("status") {
+                    receipt["failed"] = vec![object([("zenodo_class", status.clone())])].into();
+                    receipt["needs_attention"] = vec![object([])].into();
+                }
+                receipt["zenodo_cooldown_until"] = plan["zenodo_cooldown_until"].clone();
+            }
+            assert_eq!(assess(&receipt).unwrap(), case["expected"]);
+        }
     }
     #[test]
     fn public_classes_are_rebuilt_from_a_closed_vocabulary() {

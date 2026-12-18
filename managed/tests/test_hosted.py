@@ -134,6 +134,30 @@ class HostedFeedTests(unittest.TestCase):
             self.assertEqual(os.environ['NOTE_ID'], 'beta')
             self.assertEqual(os.environ['BATCH_LIMIT'], '5')
 
+    def test_probe_requires_explicit_single_publish_and_never_comes_from_a_secret(self):
+        selection = {'note_action': 'publish', 'note_id': 'alpha', 'note_revision': '1'}
+        for choice in [True, 'true', False, 'false', 'TRUE', 1]:
+            event = self.dispatch_event(**selection, zenodo_probe=choice)
+            with self.subTest(choice=choice), patch.dict(os.environ, event), \
+                    patch.object(service, 'main', return_value=0) as main:
+                if choice == 'TRUE' or type(choice) is int:
+                    with self.assertRaises(ValueError):
+                        hosted.command('notes')
+                    main.assert_not_called()
+                else:
+                    hosted.command('notes')
+                    main.assert_called_once_with(['ci', '--zenodo-probe'] if choice in (True, 'true') else ['ci'])
+        event = self.dispatch_event(note_action='status', note_id='alpha', zenodo_probe='true')
+        with patch.dict(os.environ, event), patch.object(service, 'main') as main:
+            with self.assertRaises(ValueError):
+                hosted.command('notes')
+            main.assert_not_called()
+        with patch.dict(os.environ, {**event, 'GITHUB_EVENT_NAME': 'schedule', 'NOTE_ACTION': 'drain',
+                                     'OUTREACH_NOTE_REQUEST': '{"zenodo_probe":true}'}), \
+                patch.object(service, 'main', return_value=0) as main:
+            hosted.command('notes')
+            main.assert_called_once_with(['ci'])
+
     def test_missing_or_malformed_dispatch_event_cannot_execute_or_use_secret(self):
         event = self.dispatch_event(note_action='publish', note_id='alpha', note_revision='1')
         path = Path(event['GITHUB_EVENT_PATH'])
@@ -151,7 +175,8 @@ class HostedFeedTests(unittest.TestCase):
 
     def test_workflow_keeps_note_selection_out_of_printed_step_env_and_commands(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/outreach-control.yml').read_text()
-        for field in ('note_id', 'note_revision', 'recover_record', 'reuse_draft_from', 'note_action'):
+        self.assertIn('      zenodo_probe:', workflow)
+        for field in ('note_id', 'note_revision', 'recover_record', 'reuse_draft_from', 'note_action', 'zenodo_probe'):
             with self.subTest(field=field):
                 self.assertNotIn('inputs.' + field, workflow)
 

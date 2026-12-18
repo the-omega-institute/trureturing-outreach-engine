@@ -139,7 +139,7 @@ class LocalRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already'):
             local_run.target(rows, 'started-0')
 
-    def test_selection_puts_letters_first_and_non_draft_notes_before_drafts(self):
+    def test_selection_orders_letters_then_handoffs_then_non_draft_notes_then_drafts_and_others(self):
         def row(task_id, kind, updated, **inputs):
             return dict(id=task_id, kind=kind, updated=updated, request={'inputs': inputs},
                         state='queued', data={})
@@ -154,8 +154,18 @@ class LocalRunTests(unittest.TestCase):
                 row('research', 'research', 8),
                 row('first', 'firstcontact', 9)]
         self.assertEqual([r['id'] for r in local_run.selection(rows)],
-                         ['reply', 'research', 'first', 'closure', 'submission', 'uplift',
-                          'mathesis', 'draft', 'daily'])
+                         ['reply', 'research', 'first', 'submission', 'mathesis',
+                          'closure', 'uplift', 'draft', 'daily'])
+
+    def test_selection_puts_new_mathesis_and_submission_before_an_older_uplift_backlog(self):
+        uplifts = [f'uplift-{i}' for i in range(500)]
+        rows = [dict(self.row, id=task_id, kind='shortnote', request={'inputs': {'note_round': 'uplift'}})
+                for task_id in uplifts]
+        rows.extend(dict(self.row, id=kind, kind=kind) for kind in ('mathesis', 'submission'))
+        created = {row['id']: i for i, row in enumerate(rows)}
+
+        selected = local_run.selection(reversed(rows), created=created)
+        self.assertEqual([row['id'] for row in selected], ['mathesis', 'submission', *uplifts])
 
     def test_list_and_failed_local_use_creation_time_updated_fallback_and_id(self):
         rows = [dict(self.row, id='draft', kind='shortnote', updated=1,

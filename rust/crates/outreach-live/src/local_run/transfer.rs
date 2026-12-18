@@ -229,8 +229,8 @@ test ! -L exit.status && test "$(cat exit.status)" = 0 || exit 1
 set -- result.json codex.jsonl codex.stderr.log
 if test -e deliverables || test -L deliverables; then set -- "$@" deliverables; fi
 if ! test -f "$lock/output.tgz"; then
-    COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz.$" "$@"
-    mv "$lock/output.tgz.$" "$lock/output.tgz"
+    COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz.$$" "$@"
+    mv "$lock/output.tgz.$$" "$lock/output.tgz"
 fi
 wc -c < "$lock/output.tgz"
 shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1

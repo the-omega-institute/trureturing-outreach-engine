@@ -703,7 +703,8 @@ Each remote operation, including reservation, launch, status, transfers
 and cleanup, allows up to five retries for HTTP 408, 429, 5xx, NyxID rate
 limit code 1005, DNS and connection failures, and timeouts. The initial
 delay doubles from 0.5 to 8 seconds plus up to 50% jitter. A longer
-`Retry-After` (seconds or HTTP date) takes precedence. When it exceeds
+`Retry-After` (seconds or HTTP date) takes precedence up to one hour.
+When it exceeds
 the remaining budget the operation returns without another attempt.
 The job deadline covers pacing, backoff and calls. An individual NyxID
 call has a 60-second limit. Other 4xx responses, blocked commands and
@@ -790,9 +791,12 @@ for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, digest, logs, outputs and staging receipt intact.
 Other revisions have their own counts. An older empty marker still counts.
 Operator interruption of remote or local Codex logs the event without
-spending an attempt. Other failures, including the initial unconfirmed
-cleanup, still count. Later sweeps for that reservation do not consume
-additional attempts.
+spending an attempt. A lock-less orphan directory also costs no attempt.
+An execution with unconfirmed cleanup counts once. The reservation stores
+`failure_counted` separately from the time of the current interruption.
+An active reply resets that timer. Later sweeps, including a final remote
+failure after repeated interruptions, consume no further attempts for the
+same execution.
 
 Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. When available, the log line and private
@@ -859,10 +863,41 @@ intact and let the pool continue. Check `cleanup_pending` in the status
 lines and the private attempt marker for the affected task. The pool
 withholds that task, continues collecting and admitting other jobs, and
 checks the reservation again on later steps. Recovery respects a saved
-`Retry-After` even across a restart. If the cleanup deadline expires, the
-pool stops admission and drains active workers. On cancellation or expiry,
-unresolved reservations appear on stderr as `<task-id>-r<revision>` and
-the command exits with status 2.
+`Retry-After` even across a restart. A pending execution that may still
+be running occupies a parallel slot, including while waiting to retry.
+
+Each pending reservation gets its own cleanup grace period (default 600
+seconds per pool session). Expiry quarantines only the affected revision.
+A foreign owner, missing directory identity, dead worker without exit
+status, empty group without a stopping record or unsafe group requires
+immediate inspection. The pool skips the affected revision, keeps admitting
+other work and reports fixed reasons under `unresolved`. It writes a private
+`local-runs/<task-id>/quarantine-r<revision>.json` diagnostic with the
+run basename. If a newer revision needs the directory, the helper keeps
+the old binding, outputs and any owner record together in `obsolete-*/`
+under the same task. The numbered attempt retains the original provider diagnosis.
+Do not delete the owner record or reset attempt counts to clear quarantine.
+
+Run `python3 -m managed.local_run list-unresolved --workspace "$WORKSPACE"`
+with the pool's remote service, principal and root settings to inspect
+the workspace without a ledger read or a NyxID call. The listing also
+identifies unreadable reservations and records for another destination.
+The pool leaves those records alone. On cancellation it reports outstanding
+work on stderr and exits with status 2 if any remains.
+
+For **Remote run directory without a lock**, stop executors for that task
+and inspect the named directory under the configured remote root.
+
+1. Verify the task and revision, confirm that no worker still uses the
+   directory and check that neither `.<task-id>.lock` nor
+   `<task-id>-r<revision>/result.json` exists, including symbolic links.
+   If either exists or ownership is unclear, leave the directory intact
+   and reconcile with the original operator.
+2. Preserve any needed private logs. Recheck both paths, then remove only
+   that verified orphan run directory. Never remove a foreign lock.
+3. Restart the pool with the same workspace and destination. A fresh
+   preflight can reserve the directory again. The executor never deletes
+   a lock-less run on its own.
 
 After restoring connectivity, rerun the same pool command with the same
 workspace, service, principal and remote root. A standalone remote `run`

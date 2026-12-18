@@ -21,6 +21,10 @@ impl Exec for Fake {
     fn pause(&self, _: Duration, _: Option<&Path>) {}
 
     fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
+        if self.fault == "slow-status" && script.contains("echo running") {
+            thread::sleep(deadline.saturating_duration_since(monotonic()));
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
         if script.contains("set -- codex.jsonl") || script.contains("base64 < slice") {
             self.deadlines.borrow_mut().push(deadline);
         }
@@ -243,7 +247,7 @@ pub(super) fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
         },
         deadline: monotonic()
             + match exec.fault {
-                "timeout" => Duration::from_secs(3),
+                "timeout" | "slow-status" => Duration::from_secs(3),
                 "deadline" => Duration::from_secs(2),
                 _ => Duration::from_secs(120),
             },
@@ -591,6 +595,20 @@ fn failed_diagnostics_do_not_mask_a_nonzero_exit() {
         "Remote Codex failed; inspect private run logs"
     );
     assert!(!exec.home.path().join("result.json").exists());
+    cleaned(&exec);
+}
+
+#[test]
+fn deadline_inside_status_call_stops_the_worker_and_reports_timeout() {
+    let exec = fake("slow-status");
+    let error = exercise(
+        &exec,
+        r#"trap 'touch "$HOME/stopped"; exit 0' TERM; sleep 30"#,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Remote Codex timed out");
+    assert!(exec.home.path().join("stopped").exists());
+    assert!(Reservation::load(exec.home.path()).unwrap().is_none());
     cleaned(&exec);
 }
 
@@ -966,6 +984,62 @@ fn status_written_between_polls_at_deadline_is_collected() {
             .count(),
         2
     );
+}
+
+#[test]
+fn retried_own_partial_reservation_cleans_only_verified_state() {
+    for with_run in [false, true] {
+        let exec = fake("");
+        let root = exec.home.path().join("fixture root's");
+        let lock = root.join(".job.lock");
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(lock.join("owner"), "synthetic-nonce").unwrap();
+        if with_run {
+            fs::create_dir(root.join("job-r42")).unwrap();
+        }
+        let error = exercise(&exec, "exit 0").unwrap_err();
+        assert!(!error.is::<RemotePreflight>());
+        assert_eq!(lock.exists(), with_run);
+        assert_eq!(root.join("job-r42").exists(), with_run);
+        assert_eq!(
+            Reservation::load(exec.home.path()).unwrap().is_some(),
+            with_run
+        );
+        if with_run {
+            assert_eq!(
+                error.downcast_ref::<CleanupUnconfirmed>().unwrap().reason(),
+                permanent("missing-identity")
+            );
+        }
+    }
+}
+
+#[test]
+fn recovery_quarantines_dead_and_foreign_workers_without_cleanup() {
+    let exec = fake("missing");
+    let directory = exec.home.path();
+    let cancel = directory.join("stop");
+    let run = runner(&exec, &cancel);
+    let mut saved = Reservation::create(&run).unwrap();
+    run.reserve().unwrap();
+    run.upload().unwrap();
+    let root = directory.join("fixture root's");
+    let lock = root.join(".job.lock");
+    fs::write(lock.join("pid"), "4242").unwrap();
+    fs::write(root.join("job-r42/pid"), "4242").unwrap();
+    fs::write(directory.join("gone"), "").unwrap();
+    for marker in ["dead", "foreign"] {
+        if marker == "foreign" {
+            fs::write(lock.join("owner"), "other").unwrap();
+        }
+        let err = run.recover(&mut saved, false, false).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<CleanupUnconfirmed>().unwrap().reason(),
+            permanent(marker)
+        );
+        assert!(!directory.join("signals").exists());
+        assert!(lock.exists());
+    }
 }
 
 #[test]

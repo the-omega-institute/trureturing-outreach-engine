@@ -28,6 +28,7 @@ pub struct Reservation {
     pub pid: Option<u32>,
     pub expires: Duration,
     pub cleanup: bool,
+    pub failure_counted: bool,
     pub pending_since: Option<Duration>,
     pub retry_at: Option<Duration>,
 }
@@ -51,6 +52,7 @@ impl Reservation {
             pid: None,
             expires: wall_time() + run.deadline.saturating_duration_since(monotonic()),
             cleanup: false,
+            failure_counted: false,
             pending_since: None,
             retry_at: None,
         };
@@ -102,6 +104,11 @@ impl Reservation {
             cleanup: value["cleanup"]
                 .as_bool()
                 .ok_or("Invalid reservation phase")?,
+            // Legacy pending handles already went through failure reporting.
+            failure_counted: match value.get("failure_counted") {
+                Some(v) => v.as_bool().ok_or("Invalid reservation accounting")?,
+                None => !value["pending_ms"].is_null(),
+            },
             pending_since: if value["pending_ms"].is_null() {
                 None
             } else {
@@ -128,6 +135,7 @@ impl Reservation {
                 Value::from(u64::try_from(self.expires.as_millis())?),
             ),
             ("cleanup", Value::Bool(self.cleanup)),
+            ("failure_counted", Value::Bool(self.failure_counted)),
             (
                 "pending_ms",
                 self.pending_since
@@ -154,6 +162,12 @@ impl Reservation {
 
     pub(super) fn save(&self, directory: &Path) -> Result<()> {
         self.write(directory, false)
+    }
+
+    /// The caller holds the task flock and has installed the attempt marker.
+    pub fn mark_counted(&mut self, directory: &Path) -> Result<()> {
+        self.failure_counted = true;
+        self.save(directory)
     }
 
     pub(super) fn clear(&self, directory: &Path) -> Result<()> {
@@ -186,7 +200,9 @@ impl Reservation {
             .or_else(|| error.source()?.downcast_ref())
             .and_then(|e| e.retry_after)
         {
-            self.retry_at = self.retry_at.max(Some(wall_time().saturating_add(delay)));
+            self.retry_at = self.retry_at.max(Some(
+                wall_time() + delay.min(super::transport::MAX_RETRY_AFTER),
+            ));
         }
     }
 }
@@ -218,6 +234,15 @@ impl<E: Exec> Run<'_, E> {
             }
         }
         let outcome = self.recover_owned(record, obsolete, poll);
+        // A sweep deadline is only a probe budget. A standalone poll uses
+        // the original job deadline and owes the worker a safety stop.
+        if poll
+            && !record.cleanup
+            && outcome.is_err()
+            && let Err(expired) = self.check_active()
+        {
+            return self.finish(record, Err(expired));
+        }
         if outcome.is_err() && self.directory.join(RESERVATION).exists() {
             return outcome.map_err(|e| record.pending(self.directory, e));
         }
@@ -245,11 +270,15 @@ impl<E: Exec> Run<'_, E> {
         }
         let response = self.request(&format!(
             r#"{}
-if test ! -e "$lock" && test ! -L "$lock" && test ! -e "$run" && test ! -L "$run"; then echo absent; exit 0; fi
-test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" || exit 1
-test "$(cat "$lock/owner")" = "$owner"
-test ! -L "$lock/identity" && test -s "$lock/identity" || exit 1
-test "$(run_identity)" = "$(cat "$lock/identity")"
+if test ! -e "$lock" && test ! -L "$lock"; then
+    if test -e "$run" || test -L "$run"; then echo orphan; else echo absent; fi
+    exit 0
+fi
+test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
+    test "$(cat "$lock/owner")" = "$owner" || {{ echo foreign; exit 0; }}
+if test ! -e "$run" && test ! -L "$run"; then echo incomplete; exit 0; fi
+test ! -L "$lock/identity" && test -s "$lock/identity" &&
+    test "$(run_identity)" = "$(cat "$lock/identity")" || {{ echo missing-identity; exit 0; }}
 cd "$run"
 if test ! -f binding.json || test -L binding.json; then echo stale; exit 0; fi
 digest=$(shasum -a 256 < binding.json)
@@ -267,7 +296,7 @@ if test -f exit.status; then
     if test "$rc" = 0 && test -f result.json && test ! -L result.json; then echo "complete $pid"
     else echo "failed $pid"; fi
 elif kill -0 "$pid" 2>/dev/null && owns_worker && test "$(ps -p "$pid" -o pgid= | tr -d ' ')" = "$pid"; then echo "active $pid"
-else exit 1; fi"#,
+else echo dead; fi"#,
             self.paths()?, super::quote(&record.binding)
         ))?;
         match response.trim() {
@@ -279,7 +308,11 @@ else exit 1; fi"#,
                 self.finish(record, Ok(()))?;
                 return Ok(Recovered::Cleaned);
             }
-            _ => (),
+            marker => {
+                if let Some(reason) = super::permanent(marker) {
+                    return Err(self.unconfirmed(reason).into());
+                }
+            }
         }
         let (state, raw) = response
             .trim()

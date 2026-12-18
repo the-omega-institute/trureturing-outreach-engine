@@ -1,5 +1,7 @@
 //! Private local_run adapter. The pool asks the existing read-only operator
 //! for ordered IDs and dispatches to the very same execute() as a single run.
+#[path = "local_run/issues.rs"]
+mod issues;
 #[path = "local_run/recovery.rs"]
 mod recovery;
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
@@ -188,10 +190,55 @@ fn pool_nyx_message(message: &str) -> Option<&str> {
     }
 }
 
-fn record_failures(runs: &Path, rows: &Value, cancel: &Path) -> Result<Vec<Candidate>> {
-    let failed = candidates(rows)?;
-    for (index, task) in failed.iter().enumerate() {
-        record_failure(runs, task, cancel, &rows[index])?;
+fn task_lock(dir: &Path) -> Result<File> {
+    let path = dir.join(".lock");
+    if dir.is_symlink() || path.is_symlink() {
+        return Err("Unsafe task lock".into());
+    }
+    let lock = File::options().append(true).create(true).open(path)?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+fn record_failures(
+    runs: &Path,
+    rows: &Value,
+    cancel: &Path,
+    target: &str,
+) -> Result<Vec<Candidate>> {
+    let mut failed = Vec::new();
+    for (index, task) in candidates(rows)?.into_iter().enumerate() {
+        if rows[index]["stage"] == "cleanup" {
+            let attempts = attempts(runs, &task)?;
+            let dir = runs.join(&task.id);
+            fs::create_dir_all(&dir)?;
+            let Ok(_lock) = task_lock(&dir) else { continue };
+            let Ok(mut saved) = Reservation::load(&dir) else {
+                continue;
+            };
+            if let Some(record) = &saved {
+                if record.target != target
+                    || record.id != task.id
+                    || record.revision != task.revision
+                    || record.failure_counted
+                {
+                    continue;
+                }
+            } else if !issues::path(&dir, task.revision).exists() {
+                issues::quarantine(&dir, &task, cancel, issues::MISSING)?;
+            }
+            if issues::orphan(&dir, task.revision) {
+                let _ = fs::remove_file(diagnostic(&attempts, task.revision, cancel));
+                continue;
+            }
+            record_failure(runs, &task, cancel, &rows[index])?;
+            if let Some(record) = &mut saved {
+                record.mark_counted(&dir)?;
+            }
+        } else {
+            record_failure(runs, &task, cancel, &rows[index])?;
+        }
+        failed.push(task);
     }
     Ok(failed)
 }
@@ -334,7 +381,8 @@ fn schedule(
         while !cancel.try_exists()? {
             emit(string("snapshot"))?;
             let snapshot = read()?;
-            let mut failed = record_failures(&runs, &snapshot["failed"], cancel)?;
+            let mut failed =
+                record_failures(&runs, &snapshot["failed"], cancel, &exec.target(host.root))?;
             if snapshot["stop"] == true {
                 break;
             }
@@ -342,7 +390,6 @@ fn schedule(
             let reserved =
                 recovery.reconcile(scope, &host, &runs, &snapshot, &mut active, grace)?;
             failed.extend_from_slice(&recovery.failures);
-            let stop = recovery.expired();
             let mut ordered = candidates(&snapshot["ordered"])?;
             // Exclude blocked IDs before sampling memory. Stopping the scheduler
             // for one candidate would also cancel unrelated active workers.
@@ -353,7 +400,9 @@ fn schedule(
                 eprintln!("{BLOCKED_COMMAND_ERROR}. Skipping affected task IDs.");
             }
             reported_blocked = blocked;
-            ordered.retain(|task| !stop && !reserved.contains(&task.id));
+            ordered.retain(|task| {
+                !reserved.contains(&task.id) && !recovery.issues.blocked.contains(task)
+            });
             // A recovered result needs only local validation and staging. It
             // consumes a worker slot but never starts a new remote process.
             let room = maximum.saturating_sub(active.len());
@@ -394,14 +443,14 @@ fn schedule(
             let active_count = active.len() - resumes.len();
             let mut ids = resumes.clone();
             ids.extend(step.start);
-            let expired = recovery.expired();
-            if cancel.try_exists()? || expired {
+            if cancel.try_exists()? {
                 ids.clear();
                 resumes.clear();
             }
             let status = object([
                 ("active", Value::from(active_count)),
                 ("cleanup_pending", Value::from(recovery.pending_count())),
+                ("unresolved", Value::Array(recovery.issues.summary())),
                 ("starting", Value::from(ids.len())),
                 ("staged", snapshot["staged"].clone()),
                 ("failed", Value::from(failed.len())),
@@ -415,12 +464,7 @@ fn schedule(
                     "resume",
                     Value::Array(resumes.into_iter().map(string).collect()),
                 ),
-                ("stop", Value::Bool(expired)),
-                ("remaining", Value::Array(recovery.missing())),
             ]))?;
-            if expired {
-                break;
-            }
             wait(cancel, recovery.pause(interval));
         }
         Ok(())
@@ -438,23 +482,29 @@ fn run() -> Result<()> {
             request["parsed"].as_str(),
         );
     }
-    let cancel = Path::new(required("cancel")?);
-    if request["action"] == "record-failures" {
+    if request["action"] == "record-failures" || request["action"] == "list-unresolved" {
         let runs = Path::new(required("workspace")?).join("local-runs");
-        record_failures(&runs, &request["failed"], cancel)?;
-        if request["outstanding"] == true {
-            let exec = Nyx::new(required("service")?, required("principal")?);
-            let records = recovery::records(&runs, &exec.target(required("root")?))?;
-            emit(Value::Array(
-                records
-                    .into_iter()
-                    .filter(|r| unlocked(&runs.join(&r.id)))
-                    .map(|r| string(format!("{}-r{}", r.id, r.revision)))
-                    .collect(),
-            ))?;
+        let target = if request["action"] == "list-unresolved"
+            && (required("service")?.is_empty() || required("principal")?.is_empty())
+        {
+            String::new()
+        } else {
+            Nyx::new(required("service")?, required("principal")?).target(required("root")?)
+        };
+        if request["action"] == "record-failures" {
+            record_failures(
+                &runs,
+                &request["failed"],
+                Path::new(required("cancel")?),
+                &target,
+            )?;
+        }
+        if request["outstanding"] == true || request["action"] == "list-unresolved" {
+            emit(Value::Array(issues::scan(&runs, &target, None)?.summary()))?;
         }
         return Ok(());
     }
+    let cancel = Path::new(required("cancel")?);
     let mut exec = Nyx::new(required("service")?, required("principal")?);
     if request["action"] == "pool" || request["pool_worker"] == true {
         let spacing = request["min_interval_ms"].as_u64().unwrap_or(500);
@@ -532,8 +582,17 @@ fn run() -> Result<()> {
     let argv = strings(&request["argv"])?;
     supersede_parsed(&directory)?;
     let result = runner.execute(&argv);
+    issues::observe(
+        &directory,
+        &Candidate {
+            id: runner.id.into(),
+            revision: runner.revision,
+        },
+        cancel,
+        result.as_ref().err().map(|e| e.as_ref()),
+    );
     // Diagnostics are best effort. In particular a write failure must never
-    // hide an unconfirmed cleanup or change the scheduler's stop signal.
+    // hide an unconfirmed cleanup.
     if let Err(error) = &result
         && let Some(class) = error
             .downcast_ref::<NyxRejection>()

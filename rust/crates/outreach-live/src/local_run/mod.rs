@@ -50,6 +50,31 @@ pub struct CleanupUnconfirmed {
     cause: Option<Box<dyn std::error::Error>>,
 }
 
+pub const ORPHAN: &str = "Remote run directory without a lock";
+pub const FOREIGN: &str = "Remote task is already reserved by another owner";
+
+// These markers come only from the fixed shell probes. Never expose raw replies.
+pub const PERMANENT: &[(&str, &str)] = &[
+    ("orphan", ORPHAN),
+    ("foreign", FOREIGN),
+    ("missing-identity", "Missing or mismatched run identity"),
+    ("missing-stop", "Empty group without a stopping record"),
+    ("unsafe-group", "Refusing to signal unsafe process group"),
+    ("dead", "Remote worker exited without status"),
+];
+
+fn permanent(marker: &str) -> Option<&'static str> {
+    PERMANENT
+        .iter()
+        .find_map(|&(key, reason)| (marker == key).then_some(reason))
+}
+
+impl CleanupUnconfirmed {
+    pub fn reason(&self) -> Option<&'static str> {
+        self.detail.as_ref().map(|(_, reason)| *reason)
+    }
+}
+
 impl fmt::Display for CleanupUnconfirmed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Remote cleanup unconfirmed")?;
@@ -117,6 +142,13 @@ pub struct Run<'a, E> {
 }
 
 impl<E: Exec> Run<'_, E> {
+    fn unconfirmed(&self, reason: &'static str) -> CleanupUnconfirmed {
+        CleanupUnconfirmed {
+            detail: Some((format!("{}-r{}", self.id, self.revision), reason)),
+            cause: None,
+        }
+    }
+
     fn paths(&self) -> Result<String> {
         if !safe_id(self.id) || !safe_id(self.token) || self.revision == 0 {
             return failure("Invalid remote task identity");
@@ -183,12 +215,21 @@ test -d "$nyxid_dir" || exit 42"#
 mkdir -p "$root"
 if ! mkdir "$lock" 2>/dev/null; then
     if test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
-       test "$(cat "$lock/owner")" = "$owner" && test -s "$lock/identity" &&
-       test "$(run_identity)" = "$(cat "$lock/identity")"; then exit 0; fi
-    echo busy; exit 0
+       test "$(cat "$lock/owner")" = "$owner"; then
+        if test ! -L "$lock/identity" && test -s "$lock/identity" &&
+           test "$(run_identity)" = "$(cat "$lock/identity")"; then exit 0; fi
+        echo partial; exit 0
+    fi
+    test -e "$lock" || test -L "$lock" || exit 1
+    echo foreign; exit 0
 fi
 printf '%s\n' "$owner" > "$lock/owner"
-if ! mkdir "$run" 2>/dev/null; then rm -f "$lock/owner"; rmdir "$lock"; echo busy; exit 0; fi
+if ! mkdir "$run" 2>/dev/null; then
+    test ! -L "$lock" && test ! -L "$lock/owner" && test "$(cat "$lock/owner")" = "$owner" || exit 1
+    rm -f "$lock/owner"; rmdir "$lock"
+    test -e "$run" || test -L "$run" || exit 1
+    echo orphan; exit 0
+fi
 run_identity > "$lock/identity"
 "#,
             self.paths()?,
@@ -202,7 +243,9 @@ run_identity > "$lock/identity"
             "missing-state" => {
                 Err(RemotePreflight("Remote NyxID state directory is missing").into())
             }
-            "busy" => Err(RemotePreflight("Remote task is already reserved").into()),
+            "partial" => failure("Incomplete remote reservation"),
+            "foreign" => Err(self.unconfirmed(FOREIGN).into()),
+            "orphan" => Err(self.unconfirmed(ORPHAN).into()),
             _ => failure("Invalid remote reservation reply"),
         }
     }
@@ -377,13 +420,13 @@ check_leader() {{
     test "$group" = "$pid" && owns_worker || exit 1
 }}
 if test ! -e "$lock" && test ! -L "$lock"; then
-    test ! -e "$run" && test ! -L "$run" || exit 1
+    test ! -e "$run" && test ! -L "$run" || {{ echo orphan; exit 0; }}
 else
-    test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" || exit 1
-    test "$(cat "$lock/owner")" = "$owner"
+    test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
+        test "$(cat "$lock/owner")" = "$owner" || {{ echo foreign; exit 0; }}
     if test -e "$run" || test -L "$run"; then
-        test ! -L "$lock/identity" && test -s "$lock/identity" || exit 1
-        test "$(run_identity)" = "$(cat "$lock/identity")"
+        test ! -L "$lock/identity" && test -s "$lock/identity" &&
+            test "$(run_identity)" = "$(cat "$lock/identity")" || {{ echo missing-identity; exit 0; }}
     elif test -f "$lock/pid" && ! test -f "$lock/stopping"; then exit 1
     fi
     if test -d "$lock/launch" && ! test -s "$lock/pid"; then exit 1; fi
@@ -441,10 +484,8 @@ fi
             } else {
                 self.exec.retry(&script, self.deadline, None)
             };
-            let reason = match reply.as_deref().map(str::trim) {
+            match reply.as_deref().map(str::trim) {
                 Ok("") => return Ok(()),
-                Ok("missing-stop") => "Empty group without a stopping record",
-                Ok("unsafe-group") => "Refusing to signal unsafe process group",
                 Ok("group-alive")
                     if attempt < 2
                         && self.deadline.saturating_duration_since(monotonic())
@@ -453,14 +494,17 @@ fi
                     thread::sleep(Duration::from_secs(1));
                     continue;
                 }
+                Ok(marker) => {
+                    if let Some(reason) = permanent(marker) {
+                        return Err(self.unconfirmed(reason).into());
+                    }
+                    break;
+                }
                 _ => {
                     unconfirmed.cause = reply.err();
                     break;
                 }
-            };
-            unconfirmed.detail = Some((format!("{}-r{}", self.id, self.revision), reason));
-            unconfirmed.cause = None;
-            break;
+            }
         }
         Err(unconfirmed.into())
     }
@@ -487,7 +531,7 @@ fi
         let reservation = self.reserve();
         if reservation
             .as_ref()
-            .is_err_and(|error| error.is::<RemotePreflight>())
+            .is_err_and(|error| error.is::<RemotePreflight>() || error.is::<CleanupUnconfirmed>())
         {
             record.clear(self.directory)?;
             return reservation;
@@ -517,12 +561,19 @@ fi
         })();
         // A launch, poll or download may have succeeded remotely. Never
         // destroy the only copy of a possible result on transport exhaustion.
-        if launching
-            && result
-                .as_ref()
-                .is_err_and(|e| transport::transient(e.as_ref()))
-        {
-            return result.map_err(|e| record.pending(self.directory, e));
+        if result.is_err() {
+            // A call timeout can also be the task deadline. Check again
+            // after the call (and any best-effort diagnostic transfer).
+            if let Err(expired) = self.check_active() {
+                return self.finish(&mut record, Err(expired));
+            }
+            if launching
+                && result
+                    .as_ref()
+                    .is_err_and(|e| transport::transient(e.as_ref()))
+            {
+                return result.map_err(|e| record.pending(self.directory, e));
+            }
         }
         self.finish(&mut record, result)
     }

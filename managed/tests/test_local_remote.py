@@ -473,7 +473,7 @@ esac
         steps = []
         def observe(status):
             steps.append(status)
-            if len(steps) >= 12:
+            if status['unresolved'] or len(steps) >= 12:
                 signal.raise_signal(signal.SIGTERM)
         with redirect_stdout(PoolLog(observe)) as log, self.assertRaisesRegex(
                 local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
@@ -482,6 +482,8 @@ esac
                             '--timeout-seconds', '10'])
         self.assertEqual(sum(s['starting'] for s in steps), 1)
         self.assertGreaterEqual(sum(s['cleanup_pending'] for s in steps), 2)
+        self.assertEqual(steps[-1]['unresolved'], [
+            dict(run='job-1-r1', reason='Remote cleanup grace period expired')])
         self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',
                             http_status=400, error_code=1008)
         self.assertTrue((self.remote / '.job-1.lock').is_dir())
@@ -883,7 +885,7 @@ esac
         self.assertTrue((self.directory / 'staged.json').exists())
         self.assertEqual(list(self.remote.iterdir()), [])
 
-    def test_deadline_reports_every_outstanding_task_without_private_details(self):
+    def test_missing_handles_report_every_outstanding_task_without_private_details(self):
         original = operator_snapshot.read
         def read(*params):
             ledger = original(*params)
@@ -891,7 +893,8 @@ esac
             return ledger
         with patch.object(operator_snapshot, 'read', side_effect=read), \
              patch.object(local_run, 'execute', side_effect=local_run.CleanupUnconfirmed(PRIVATE)), \
-             redirect_stdout(PoolLog(lambda _: None)) as log, redirect_stderr(io.StringIO()) as errors, \
+             redirect_stdout(PoolLog(lambda s: signal.raise_signal(signal.SIGTERM) if s['failed'] else None)) as log, \
+             redirect_stderr(io.StringIO()) as errors, \
              self.assertRaises(SystemExit) as status:
             try:
                 local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
@@ -900,7 +903,10 @@ esac
                 local_run.exit_cleanup(exc)
         self.assertEqual(status.exception.code, 2)
         self.assertEqual(len(log.failures), 2)
-        self.assertEqual(errors.getvalue().splitlines(), [
+        summary, *messages = errors.getvalue().splitlines()
+        self.assertEqual(json.loads(summary)['unresolved'], [
+            dict(run=f'job-{n}-r1', reason='Missing local reservation') for n in [1, 2]])
+        self.assertEqual(messages, [
             'Remote cleanup unconfirmed for job-1-r1', 'Remote cleanup unconfirmed for job-2-r1'])
         self.assertNotIn('private prompt', log.getvalue())
 
@@ -935,14 +941,19 @@ esac
             local_run.main(['run', '--task', 'job-1', '--remote-service', 'fixture'])
         read.assert_not_called()
 
-    def test_cleanup_failure_blocks_only_that_task_and_drains_healthy_work(self):
+    def test_cleanup_failure_blocks_only_that_task_and_continues_healthy_work(self):
         original = operator_snapshot.read
         barrier = threading.Barrier(2, timeout=10)
-        started, finished = [], []
+        started, finished, steps = [], [], []
+        def observe(status):
+            steps.append(status)
+            if len(finished) == 2 or len(steps) >= 12:
+                signal.raise_signal(signal.SIGTERM)
         def read(*params):
             ledger = original(*params)
             for task in ('job-2', 'job-3'):
-                ledger.tasks.add(request(task, task))
+                if task not in started:
+                    ledger.tasks.add(request(task, task))
             return ledger
         def execute(row, *args, remote, **_options):
             started.append(row['id'])
@@ -957,14 +968,56 @@ esac
             time.sleep(3.5)
             finished.append((row['id'], Path(remote['cancel']).exists()))
         with patch.object(operator_snapshot, 'read', side_effect=read) as reads, \
-             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(PoolLog(lambda _: None)) as log, \
+             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(PoolLog(observe)) as log, \
              self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'job-1-r1'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '2', '--max-parallel', '2', '--remote-cleanup-seconds', '2'])
         self.assertCountEqual(started, ['job-1', 'job-2', 'job-3'])
         self.assertCountEqual(finished, [('job-2', False), ('job-3', False)])
-        self.assertEqual(reads.call_count, 2)
+        self.assertGreaterEqual(reads.call_count, 2)
+        self.assertTrue(any(s['unresolved'] and s['starting'] for s in steps))
         self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed')
+
+    def test_orphan_is_listed_without_spending_an_attempt_then_rechecked_on_restart(self):
+        orphan = self.remote / 'job-1-r1'
+        orphan.mkdir(parents=True)
+        (orphan / 'evidence').write_text(PRIVATE)
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['unresolved'] or len(steps) >= 6:
+                signal.raise_signal(signal.SIGTERM)
+        args = ['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                '--min-parallel', '1', '--max-parallel', '1']
+        with redirect_stdout(PoolLog(observe)), redirect_stderr(io.StringIO()), \
+             self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'job-1-r1'):
+            local_run.main(args)
+        reason = 'Remote run directory without a lock'
+        self.assertEqual(steps[-1]['unresolved'], [dict(run='job-1-r1', reason=reason)])
+        self.assertEqual(sum(s['failed'] for s in steps), 0)
+        self.assertEqual((orphan / 'evidence').read_text(), PRIVATE)
+        self.assertFalse((self.remote / '.job-1.lock').exists())
+        self.assertFalse((self.directory / 'attempts/r1-1').exists())
+        marker = self.directory / 'quarantine-r1.json'
+        self.assertEqual(json.loads(marker.read_text())['message'], reason)
+        self.assertEqual(marker.stat().st_mode & 0o077, 0)
+        (self.home / 'nyxid-called').unlink()
+        with patch.object(operator_snapshot, 'read') as read, redirect_stdout(io.StringIO()) as listing:
+            local_run.main(['list-unresolved', '--workspace', str(self.workspace)])
+        read.assert_not_called()
+        self.assertFalse((self.home / 'nyxid-called').exists())
+        self.assertEqual(listing.getvalue(), f'job-1-r1\t{reason}\n')
+        (orphan / 'evidence').unlink()
+        orphan.rmdir()
+        steps.clear()
+        def restart(status):
+            steps.append(status)
+            if status['staged'] or len(steps) >= 12:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(restart)):
+            local_run.main(args)
+        self.assertEqual(sum(s['staged'] for s in steps), 1)
+        self.assertFalse(marker.exists())
 
     def test_scheduler_failure_still_reports_in_flight_cleanup_failure(self):
         scheduler = self.home / 'scheduler'

@@ -552,7 +552,10 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                                        pass_fds=(lock.fileno(),), start_new_session=True,
                                        text=True, capture_output=True)
             if recovered.returncode == 2:
-                raise CleanupUnconfirmed(f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}")
+                message = (recovered.stderr or '').strip()
+                if not message.startswith('Remote cleanup unconfirmed for '):
+                    message = f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}"
+                raise CleanupUnconfirmed(message)
             require(recovered.returncode == 0, recovered.stderr.strip() or 'Remote executor failed')
             attempt['stage'] = 'prepare'
         if resume_only:
@@ -802,7 +805,6 @@ def pool_adapter(args, kinds, releases, opts):
 
     def serve(workers, scheduler):
         nonlocal failed
-        drain = False
         def send(message):
             print(canonical(message), file=scheduler.stdin, flush=True)
         try:
@@ -831,11 +833,8 @@ def pool_adapter(args, kinds, releases, opts):
                     failed = []
                     step = json.loads(scheduler.stdout.readline())
                     remaining.clear()
-                    remaining.update(step.get('remaining', []))
+                    remaining.update(item['run'] for item in step['status'].get('unresolved', []))
                     print(canonical(step['status']), flush=True)
-                    if step.get('stop'):
-                        drain = True
-                        break
                     for task_id in step['start']:
                         if cancel.exists():
                             break
@@ -853,8 +852,7 @@ def pool_adapter(args, kinds, releases, opts):
                             failure(key, exc)
             require(scheduler.wait() == 0, 'Native pool scheduler failed')
         finally:
-            if not drain:
-                cancel.touch()
+            cancel.touch()
 
     try:
         with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
@@ -871,7 +869,11 @@ def pool_adapter(args, kinds, releases, opts):
             process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
                                      capture_output=True, env=env_without_review_key())
             if process.returncode == 0:
-                remaining.update(json.loads(process.stdout))
+                unresolved = json.loads(process.stdout)
+                remaining.clear()
+                remaining.update(item['run'] for item in unresolved)
+                if unresolved:
+                    print(canonical({'unresolved': unresolved}), file=sys.stderr)
             elif not remaining:
                 require(False, 'Could not record final pool failures')
         finally:
@@ -886,6 +888,9 @@ def main(argv=None):
     listing.add_argument('--kinds', help='Comma-separated task kinds; mail is always first')
     listing.add_argument('--failed-local', action='store_true',
                          help="List failed tasks whose recovery suggests local-codex takeover")
+    unresolved = commands.add_parser('list-unresolved', help='Inspect local remote reservations without contacting the host')
+    unresolved.add_argument('--workspace', required=True, type=Path)
+    remote_options(unresolved)
     run = commands.add_parser('run')
     run.add_argument('--task', required=True, action='append', help='Task or revising parent ID; repeat for a batch')
     run.add_argument('--workspace', type=Path, help='Override the person workspace containing local-runs/')
@@ -901,6 +906,15 @@ def main(argv=None):
     pool.add_argument('--min-free-percent', type=int, default=35)
     remote_options(pool)
     args = parser.parse_args(argv)
+    if args.action == 'list-unresolved':
+        request = dict(action=args.action, workspace=str(args.workspace), service=args.remote_service or '',
+                       principal=args.remote_principal or '', root=args.remote_root)
+        process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                 capture_output=True, env=env_without_review_key())
+        require(process.returncode == 0, 'Could not list local reservations')
+        for item in json.loads(process.stdout):
+            print(item['run'], item['reason'], sep='\t')
+        return
     kinds = set(args.kinds.split(',')) if args.action != 'run' and args.kinds else None
     require(kinds is None or kinds <= KINDS, 'Unknown task kind')
     if args.action == 'run':

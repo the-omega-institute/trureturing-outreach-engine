@@ -79,6 +79,7 @@ pub struct Nyx<'a> {
 }
 
 const CALL_LIMIT: Duration = Duration::from_secs(60);
+pub(super) const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
 #[allow(clippy::disallowed_methods)]
 pub fn wall_time() -> Duration {
@@ -108,7 +109,7 @@ fn sleep(delay: Duration, cancel: Option<&Path>) {
 fn backoff(attempt: u32, hint: Option<Duration>, random: u64) -> Duration {
     let base = 500 << attempt.min(4);
     let jitter = random % (base / 2 + 1);
-    Duration::from_millis(base + jitter).max(hint.unwrap_or_default())
+    Duration::from_millis(base + jitter).max(hint.unwrap_or_default().min(MAX_RETRY_AFTER))
 }
 
 pub(super) fn transient(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -167,33 +168,30 @@ fn validation_message(message: &str) -> bool {
 fn retry_after(value: &str, now: Duration) -> Option<Duration> {
     let value = value.trim();
     if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)).min(MAX_RETRY_AFTER));
     }
     let seconds = outreach_core::zenodo::rate::http_date(value)?;
-    Some(Duration::from_secs(seconds.try_into().ok()?).saturating_sub(now))
+    Some(
+        Duration::from_secs(seconds.try_into().ok()?)
+            .saturating_sub(now)
+            .min(MAX_RETRY_AFTER),
+    )
 }
 
 fn rejection(stderr: &[u8]) -> Option<NyxRejection> {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^Error: \S+ failed \(HTTP ([45][0-9]{2})\b(.*)")
-            .expect("NyxID error prefix")
+        Regex::new(r"^Error: \S+ failed \(HTTP ([45][0-9]{2})\b(.*)").expect("NyxID error prefix")
     });
     let text = std::str::from_utf8(stderr).ok()?;
-    let (status, body) = if let Some(captures) = STATUS.captures(text) {
+    let line = text.lines().find(|s| s.starts_with("Error: "))?;
+    let (status, body) = if let Some(captures) = STATUS.captures(line) {
         (
             Some(captures[1].parse().ok()?),
             captures.get(2)?.as_str().split_once("):").map(|(_, s)| s),
         )
     } else {
         // Some CLI versions omit the HTTP status on a rate-limit response.
-        (
-            None,
-            text.lines().find_map(|line| {
-                line.strip_prefix("Error: ")?
-                    .split_once(" failed: ")
-                    .map(|(_, s)| s)
-            }),
-        )
+        (None, line.split_once(" failed: ").map(|(_, s)| s))
     };
     let now = wall_time();
     let mut class = NyxRejection {
@@ -222,7 +220,7 @@ fn rejection(stderr: &[u8]) -> Option<NyxRejection> {
         ] {
             let hint = value[key]
                 .as_u64()
-                .map(Duration::from_secs)
+                .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
                 .or_else(|| retry_after(value[key].as_str()?, now));
             class.retry_after = class.retry_after.max(hint);
         }
@@ -245,7 +243,7 @@ fn transport_error(stderr: &[u8]) -> Option<io::Error> {
     ).unwrap()
     });
     let text = std::str::from_utf8(stderr).ok()?;
-    let (_, error) = text.split_once("Error: ")?;
+    let error = text.lines().find_map(|s| s.strip_prefix("Error: "))?;
     NETWORK
         .is_match(error)
         .then(|| io::ErrorKind::NotConnected.into())
@@ -383,10 +381,16 @@ impl Nyx<'_> {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        let mut stamp = String::new();
-        file.read_to_string(&mut stamp)?;
-        if !stamp.is_empty() {
-            let last = Duration::from_micros(stamp.parse()?);
+        // A torn write must not wedge every worker sharing this clock.
+        let mut stamp = [0; 20];
+        if file.metadata()?.len() == stamp.len() as u64 {
+            file.read_exact(&mut stamp)?;
+        }
+        if let Some(micros) = std::str::from_utf8(&stamp)
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            let last = Duration::from_micros(micros);
             let delay = spacing.saturating_sub(wall_time().saturating_sub(last));
             if delay >= deadline.saturating_duration_since(monotonic()) {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
@@ -409,7 +413,8 @@ impl Nyx<'_> {
         let deadline = deadline.min(monotonic() + CALL_LIMIT);
         let mut child = command.spawn().map_err(|_| "Cannot launch NyxID")?;
         if let Some(mut file) = permit
-            && let Err(e) = write!(file, "{:020}", wall_time().as_micros())
+            && let Err(e) =
+                write!(file, "{:020}", wall_time().as_micros()).and_then(|_| file.set_len(20))
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -714,6 +719,18 @@ Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavai
             rate.retry_after
         );
         assert_eq!(retry_after("-5", Duration::ZERO), None);
+        assert_eq!(
+            retry_after("999999999999999999999", Duration::ZERO),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            retry_after("Thu, 01 Jan 1970 02:00:00 GMT", Duration::ZERO),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            cli_error(429, r#"{"error":"limit","retry_after":999999}"#).retry_after,
+            Some(MAX_RETRY_AFTER)
+        );
         assert_eq!(backoff(0, None, 0), Duration::from_millis(500));
         assert!(backoff(1, None, 1) > Duration::from_secs(1));
         assert_eq!(backoff(5, rate.retry_after, 42), Duration::from_secs(22));
@@ -746,10 +763,40 @@ Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavai
             assert!(transport_error(message.as_bytes()).is_none());
         }
         assert!(transport_error(b"Error: fixture command failed").is_none());
+        for stderr in [
+            "Error: remote exit 1\nError: connection refused",
+            "Error: remote exit 1\noperation timed out",
+            "nested Error: request timeout",
+            "Error: remote exit 1\nError: /ssh/fixture/exec failed (HTTP 503)",
+        ] {
+            assert!(transport_error(stderr.as_bytes()).is_none());
+            assert!(rejection(stderr.as_bytes()).is_none());
+        }
         assert!(transient(&io::Error::from(io::ErrorKind::TimedOut)));
         assert!(!transient(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn corrupt_clock_is_replaced_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = dir.path().join("stop");
+        let clock = cancel.with_extension("nyxid");
+        let limiter = Nyx::new("fixture", "operator").limited(&cancel, Duration::from_secs(30));
+        for bad in [vec![0xff; 20], vec![b'x'; 64], vec![b'1'; 6]] {
+            std::fs::write(&clock, bad).unwrap();
+            let mut cmd = Command::new("echo");
+            cmd.arg("OUTREACH_OK")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            limiter
+                .invoke(cmd, monotonic() + Duration::from_secs(2), None)
+                .unwrap();
+            let stamp = std::fs::read_to_string(&clock).unwrap();
+            assert_eq!(stamp.len(), 20);
+            assert!(stamp.parse::<u64>().is_ok());
+        }
     }
 
     #[test]

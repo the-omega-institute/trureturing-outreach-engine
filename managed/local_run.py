@@ -60,7 +60,7 @@ NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
 
 
 class CleanupUnconfirmed(RuntimeError):
-    """The remote operator must reconcile the saved run before another attempt."""
+    """The original reservation still needs reconciliation."""
 
 
 def exit_cleanup(error):
@@ -68,6 +68,9 @@ def exit_cleanup(error):
     line = message.splitlines()[0] if message else ''
     if re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+(?:\. [A-Za-z ,.-]{1,200})?', line):
         print(line, file=sys.stderr)
+    for remaining in error.args[1:]:
+        if isinstance(remaining, str) and re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+', remaining):
+            print(remaining, file=sys.stderr)
     raise SystemExit(2) from None
 
 
@@ -516,7 +519,7 @@ def normalize_result(raw, row, directory, cancel):
 
 
 def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None,
-            attempt=None):
+            attempt=None, resume_only=False):
     # Each pool job owns its stage until the future completes. Keep the
     # original exception (especially CleanupUnconfirmed) intact for callers.
     if attempt is None:
@@ -543,6 +546,21 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             binding.update(takeover=True, failed_execution=failed_execution_identity(row))
         path = directory / 'binding.json'
         result_path = directory / 'result.json'
+        if remote and (directory / 'remote-reservation.json').exists():
+            attempt['stage'] = 'remote'
+            recovered = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
+                                       input=canonical({**remote, 'action': 'recover', 'binding': binding}) + '\n',
+                                       pass_fds=(lock.fileno(),), start_new_session=True,
+                                       text=True, capture_output=True)
+            if recovered.returncode == 2:
+                message = (recovered.stderr or '').strip()
+                if not message.startswith('Remote cleanup unconfirmed for '):
+                    message = f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}"
+                raise CleanupUnconfirmed(message)
+            require(recovered.returncode == 0, recovered.stderr.strip() or 'Remote executor failed')
+            attempt['stage'] = 'prepare'
+        if resume_only:
+            require(result_path.is_file(), 'Remote result identity changed')
         if remote and result_path.exists():
             require(path.is_file(), 'Remote result binding is missing')
         if path.exists():
@@ -656,6 +674,8 @@ def remote_options(command):
                          default=os.getenv('OUTREACH_CODEX_TIMEOUT_SECONDS'),
                          help='Main Codex time limit (default 10800 seconds remotely, unlimited locally)')
     command.add_argument('--remote-poll-seconds', type=int, default=os.getenv('OUTREACH_REMOTE_POLL_SECONDS', '30'))
+    command.add_argument('--remote-min-interval-ms', type=int, default=os.getenv('OUTREACH_REMOTE_MIN_INTERVAL_MS', '500'))
+    command.add_argument('--remote-cleanup-seconds', type=int, default=os.getenv('OUTREACH_REMOTE_CLEANUP_SECONDS', '600'))
 
 
 @contextmanager
@@ -690,12 +710,16 @@ def options(args):
                     'Specify both remote service and principal')
             require(args.remote_root, 'Missing remote root')
             require(args.remote_poll_seconds > 0, 'Invalid polling interval')
+            require(0 < args.remote_min_interval_ms <= 60000, 'Invalid remote minimum interval')
+            require(args.remote_cleanup_seconds > 0, 'Invalid remote cleanup timeout')
             require(re.fullmatch(r'[a-z]+', args.remote_reasoning_effort), 'Invalid remote reasoning effort')
             require(NATIVE.is_file(), 'Build outreach-local-run with cargo build --manifest-path rust/Cargo.toml '
                                       '--release --locked --bin outreach-local-run')
             yield {**opts, 'remote': {'service': args.remote_service, 'principal': args.remote_principal,
                                       'root': args.remote_root, 'reasoning_effort': args.remote_reasoning_effort,
                                       'github_connection': args.remote_github_connection,
+                                      'min_interval_ms': args.remote_min_interval_ms,
+                                      'cleanup_seconds': args.remote_cleanup_seconds,
                                       'poll_seconds': args.remote_poll_seconds, 'cancel': str(cancel)}}
         finally:
             for sig, handler in previous.items():
@@ -741,7 +765,7 @@ def pool_adapter(args, kinds, releases, opts):
                 'min_free_percent': args.min_free_percent}
     jobs = {}
     failed = []
-    cleanup_error = None
+    remaining = set()
 
     def failure(key, error):
         stage = 'cleanup' if isinstance(error, CleanupUnconfirmed) else key['stage']
@@ -767,7 +791,6 @@ def pool_adapter(args, kinds, releases, opts):
         failed.append({**key, **fields, 'message': message})
 
     def collect(wait=False):
-        nonlocal cleanup_error
         staged = 0
         for task_id, (key, job) in list(jobs.items()):
             if wait or job.done():
@@ -776,14 +799,10 @@ def pool_adapter(args, kinds, releases, opts):
                 if error is None:
                     staged += 1
                 else:
-                    if isinstance(error, CleanupUnconfirmed) and cleanup_error is None:
-                        cleanup_error = error
+                    if isinstance(error, CleanupUnconfirmed):
+                        remaining.add(f"{task_id}-r{key['revision']}")
                     failure(key, error)
         return staged
-
-    def stopping():
-        return cancel.exists() or any(job.done() and isinstance(job.exception(), CleanupUnconfirmed)
-                                      for _, job in jobs.values())
 
     def serve(workers, scheduler):
         nonlocal failed
@@ -794,48 +813,47 @@ def pool_adapter(args, kinds, releases, opts):
             for request in scheduler.stdout:
                 require(json.loads(request) == 'snapshot', 'Unexpected pool request')
                 staged = collect()
-                if cleanup_error is not None:
-                    # The shared cancel file is reserved for operator interruption.
-                    collect(wait=True)
-                    send({'failed': failed, 'stop': True})
-                    failed = []
-                    break
                 with ExitStack() as stack:
                     selected = {}
+                    current = {}
                     ok = None
-                    if len(jobs) < args.max_parallel and not stopping():
+                    if len(jobs) < args.max_parallel and not cancel.exists():
                         try:
                             ledger, rows, created = stack.enter_context(snapshot(releases))
                             config = control.load_config(control.ROOT)
                             capacity = control.oracle_capacity_snapshot(ledger.tasks)
                             selected = {r['id']: r for r in selection(rows, kinds, created)}
+                            current = {r['id']: {'task_revision': r['revision'], 'request_hash': r['request_hash']}
+                                       for r in rows}
                             ok = True
                         except Exception:
                             ok = False
                     ordered = [{'id': key, 'revision': row['revision']} for key, row in selected.items()]
-                    send({'ordered': ordered, 'active': list(jobs), 'staged': staged,
+                    send({'ordered': ordered, 'current': current, 'active': list(jobs), 'staged': staged,
                           'failed': failed, 'snapshot_ok': ok})
                     failed = []
                     step = json.loads(scheduler.stdout.readline())
+                    remaining.clear()
+                    remaining.update(item['run'] for item in step['status'].get('unresolved', []))
                     print(canonical(step['status']), flush=True)
                     for task_id in step['start']:
-                        if stopping():
+                        if cancel.exists():
                             break
                         key = {'id': task_id, 'revision': selected[task_id]['revision'], 'stage': 'prepare'}
                         try:
                             row = prepare(selected[task_id], ledger, config)
-                            if stopping():
+                            if cancel.exists():
                                 break
                             key['stage'] = 'remote'
                             job = workers.submit(execute, row, releases, args.workspace / 'local-runs' / task_id,
-                                                 config, capacity, attempt=key, **opts)
+                                                 config, capacity, attempt=key,
+                                                 resume_only=task_id in step.get('resume', ()), **opts)
                             jobs[task_id] = (key, job)
                         except Exception as exc:
                             failure(key, exc)
             require(scheduler.wait() == 0, 'Native pool scheduler failed')
         finally:
-            if cleanup_error is None:
-                cancel.touch()
+            cancel.touch()
 
     try:
         with ThreadPoolExecutor(max_workers=args.max_parallel) as workers, \
@@ -846,17 +864,22 @@ def pool_adapter(args, kinds, releases, opts):
         # A scheduler or pipe failure can race a worker's cleanup response.
         collect(wait=True)
         try:
-            if failed:
-                # The scheduler can exit on cancellation before the next snapshot.
-                request = {'action': 'record-failures', 'workspace': str(args.workspace),
-                           'cancel': str(cancel), 'failed': failed}
-                process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
-                                         capture_output=True, env=env_without_review_key())
-                if cleanup_error is None:
-                    require(process.returncode == 0, 'Could not record final pool failures')
+            # Include sweeps and workers that finished after the last snapshot.
+            request = {**remote, 'action': 'record-failures', 'workspace': str(args.workspace),
+                       'outstanding': True, 'failed': failed}
+            process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                     capture_output=True, env=env_without_review_key())
+            if process.returncode == 0:
+                unresolved = json.loads(process.stdout)
+                remaining.clear()
+                remaining.update(item['run'] for item in unresolved)
+                if unresolved:
+                    print(canonical({'unresolved': unresolved}), file=sys.stderr)
+            elif not remaining:
+                require(False, 'Could not record final pool failures')
         finally:
-            if cleanup_error is not None:
-                raise cleanup_error
+            if remaining:
+                raise CleanupUnconfirmed(*(f'Remote cleanup unconfirmed for {name}' for name in sorted(remaining)))
 
 
 def main(argv=None):
@@ -869,6 +892,9 @@ def main(argv=None):
     listing.add_argument('--kinds', help=kinds_help)
     listing.add_argument('--failed-local', action='store_true',
                          help="List failed tasks whose recovery suggests local-codex takeover")
+    unresolved = commands.add_parser('list-unresolved', help='Inspect local remote reservations without contacting the host')
+    unresolved.add_argument('--workspace', required=True, type=Path)
+    remote_options(unresolved)
     run = commands.add_parser('run')
     run.add_argument('--task', required=True, action='append', help='Task or revising parent ID; repeat for a batch')
     run.add_argument('--workspace', type=Path, help='Override the person workspace containing local-runs/')
@@ -884,6 +910,15 @@ def main(argv=None):
     pool.add_argument('--min-free-percent', type=int, default=35)
     remote_options(pool)
     args = parser.parse_args(argv)
+    if args.action == 'list-unresolved':
+        request = dict(action=args.action, workspace=str(args.workspace), service=args.remote_service or '',
+                       principal=args.remote_principal or '', root=args.remote_root)
+        process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                 capture_output=True, env=env_without_review_key())
+        require(process.returncode == 0, 'Could not list local reservations')
+        for item in json.loads(process.stdout):
+            print(item['run'], item['reason'], sep='\t')
+        return
     kinds = set(args.kinds.split(',')) if args.action != 'run' and args.kinds else None
     require(kinds is None or kinds <= KINDS, 'Unknown task kind')
     if args.action == 'run':

@@ -23,7 +23,8 @@ fn number(raw: &Value) -> Option<i64> {
         .then(|| digits.parse().ok())?
 }
 
-fn http_date(raw: &str) -> Option<i64> {
+/// Parse an HTTP Retry-After date into Unix seconds.
+pub fn http_date(raw: &str) -> Option<i64> {
     // IMF-fixdate, e.g. Fri, 18 Dec 2026 03:00:00 GMT.
     let fields: Vec<_> = raw.trim_matches([' ', '\t']).split(' ').collect();
     let [weekday, day, month, year, clock, "GMT"] = fields.as_slice() else {

@@ -1,5 +1,7 @@
 //! Only the Codex invocation crosses this port. The ledger, signing key and
 //! publication clients are deliberately absent from its inputs.
+mod reservation;
+pub use reservation::{RESERVATION, Recovered, Reservation};
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -11,10 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 pub use transport::{
-    BLOCKED_COMMAND_ERROR, Exec, Nyx, NyxRejection, check_command_patterns, monotonic,
+    BLOCKED_COMMAND_ERROR, Exec, Nyx, NyxRejection, check_command_patterns, monotonic, wall_time,
 };
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const EXEC_RETRIES: u32 = 5;
 
 // Resolve in the remote login shell for both preflight and launch. A profile
@@ -46,6 +48,31 @@ impl std::error::Error for RemotePreflight {}
 pub struct CleanupUnconfirmed {
     detail: Option<(String, &'static str)>,
     cause: Option<Box<dyn std::error::Error>>,
+}
+
+pub const ORPHAN: &str = "Remote run directory without a lock";
+pub const FOREIGN: &str = "Remote task is already reserved by another owner";
+
+// These markers come only from the fixed shell probes. Never expose raw replies.
+pub const PERMANENT: &[(&str, &str)] = &[
+    ("orphan", ORPHAN),
+    ("foreign", FOREIGN),
+    ("missing-identity", "Missing or mismatched run identity"),
+    ("missing-stop", "Empty group without a stopping record"),
+    ("unsafe-group", "Refusing to signal unsafe process group"),
+    ("dead", "Remote worker exited without status"),
+];
+
+fn permanent(marker: &str) -> Option<&'static str> {
+    PERMANENT
+        .iter()
+        .find_map(|&(key, reason)| (marker == key).then_some(reason))
+}
+
+impl CleanupUnconfirmed {
+    pub fn reason(&self) -> Option<&'static str> {
+        self.detail.as_ref().map(|(_, reason)| *reason)
+    }
 }
 
 impl fmt::Display for CleanupUnconfirmed {
@@ -110,11 +137,18 @@ pub struct Run<'a, E> {
     pub revision: u64,
     pub cancel: &'a Path,
     pub interval: Duration,
-    pub timeout: Option<Duration>,
+    pub deadline: Instant,
     pub token: &'a str,
 }
 
 impl<E: Exec> Run<'_, E> {
+    fn unconfirmed(&self, reason: &'static str) -> CleanupUnconfirmed {
+        CleanupUnconfirmed {
+            detail: Some((format!("{}-r{}", self.id, self.revision), reason)),
+            cause: None,
+        }
+    }
+
     fn paths(&self) -> Result<String> {
         if !safe_id(self.id) || !safe_id(self.token) || self.revision == 0 {
             return failure("Invalid remote task identity");
@@ -131,7 +165,7 @@ run_identity() {{
 }}
 owns_worker() {{
     command=$(ps -ww -p "$pid" -o command=) || return 1
-    case "$command" in *" $owner"|"$owner") return 0;; *) return 1;; esac
+    case "$command" in *" $run $lock $owner") return 0;; *) return 1;; esac
 }}
 "#,
             root_expression(self.root)?,
@@ -168,7 +202,7 @@ owns_worker() {{
 command -v nyxid || exit 41
 test -d "$nyxid_dir" || exit 42"#
         );
-        let result = self.exec.execute(&format!(
+        let result = self.request(&format!(
             r#"{}
 /bin/zsh -lc {} >/dev/null || {{
     case $? in
@@ -179,9 +213,23 @@ test -d "$nyxid_dir" || exit 42"#
     exit 0
 }}
 mkdir -p "$root"
-if ! mkdir "$lock" 2>/dev/null; then echo busy; exit 0; fi
+if ! mkdir "$lock" 2>/dev/null; then
+    if test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
+       test "$(cat "$lock/owner")" = "$owner"; then
+        if test ! -L "$lock/identity" && test -s "$lock/identity" &&
+           test "$(run_identity)" = "$(cat "$lock/identity")"; then exit 0; fi
+        echo partial; exit 0
+    fi
+    test -e "$lock" || test -L "$lock" || exit 1
+    echo foreign; exit 0
+fi
 printf '%s\n' "$owner" > "$lock/owner"
-if ! mkdir "$run" 2>/dev/null; then rm -f "$lock/owner"; rmdir "$lock"; echo busy; exit 0; fi
+if ! mkdir "$run" 2>/dev/null; then
+    test ! -L "$lock" && test ! -L "$lock/owner" && test "$(cat "$lock/owner")" = "$owner" || exit 1
+    rm -f "$lock/owner"; rmdir "$lock"
+    test -e "$run" || test -L "$run" || exit 1
+    echo orphan; exit 0
+fi
 run_identity > "$lock/identity"
 "#,
             self.paths()?,
@@ -195,12 +243,20 @@ run_identity > "$lock/identity"
             "missing-state" => {
                 Err(RemotePreflight("Remote NyxID state directory is missing").into())
             }
-            _ => failure("Remote task is already reserved"),
+            "partial" => failure("Incomplete remote reservation"),
+            "foreign" => Err(self.unconfirmed(FOREIGN).into()),
+            "orphan" => Err(self.unconfirmed(ORPHAN).into()),
+            _ => failure("Invalid remote reservation reply"),
         }
     }
 
+    fn request(&self, script: &str) -> Result<String> {
+        self.check_active()?;
+        self.exec.retry(script, self.deadline, Some(self.cancel))
+    }
+
     fn call(&self, body: &str) -> Result<String> {
-        self.call_until(body, None)
+        self.request(&self.checked_script(body)?)
     }
 
     fn checked_script(&self, body: &str) -> Result<String> {
@@ -209,19 +265,11 @@ run_identity > "$lock/identity"
 test ! -L "$lock" && test ! -L "$run" || exit 1
 test ! -L "$lock/owner"
 test "$(cat "$lock/owner")" = "$owner"
-test -s "$lock/identity"
+test ! -L "$lock/identity" && test -s "$lock/identity" || exit 1
 test "$(run_identity)" = "$(cat "$lock/identity")"
 {body}"#,
             self.paths()?
         ))
-    }
-
-    fn call_until(&self, body: &str, deadline: Option<Instant>) -> Result<String> {
-        let script = self.checked_script(body)?;
-        match deadline {
-            Some(end) => self.exec.execute_until(&script, end),
-            None => self.exec.execute(&script),
-        }
     }
 
     fn checked(&self, body: &str) -> Result<()> {
@@ -235,25 +283,12 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
         Ok(())
     }
 
-    fn check_active(&self, start: Instant) -> Result<()> {
+    fn check_active(&self) -> Result<()> {
         self.check_cancelled()?;
-        if start.elapsed() >= self.timeout.unwrap_or(DEFAULT_TIMEOUT) {
+        if monotonic() >= self.deadline {
             return failure("Remote Codex timed out");
         }
         Ok(())
-    }
-
-    fn retry_wait(&self, start: Instant, failures: u32) {
-        let remaining = self
-            .timeout
-            .unwrap_or(DEFAULT_TIMEOUT)
-            .saturating_sub(start.elapsed());
-        wait(
-            self.cancel,
-            Duration::from_secs(1 << failures)
-                .min(self.interval)
-                .min(remaining),
-        );
     }
 
     fn launch_script(&self, args: &[String]) -> Result<String> {
@@ -298,12 +333,24 @@ while test -d "$2"; do sleep 5 || :; done
         self.checked_script(&format!(
             r#"
 cd "$run"
+# Retrying after a lost reply must only observe the original launch.
+if mkdir "$lock/launch" 2>/dev/null; then
 nohup perl -MPOSIX=setsid -e 'defined(setsid()) or die; exec @ARGV' \
     /bin/zsh -lc {} codex-worker "$run" "$lock" "$owner" \
     </dev/null >"$run/codex.jsonl" 2>"$run/codex.stderr.log" &
 pid=$!
 printf '%s\n' "$pid" > "$lock/pid"
 printf '%s\n' "$pid" > "$run/pid"
+fi
+tries=0
+until test -s "$lock/pid"; do
+    test "$tries" -lt 300 || exit 1
+    tries=$((tries + 1))
+    sleep 0.1
+done
+pid=$(cat "$lock/pid")
+case "$pid" in ''|0*|*[!0-9]*) exit 1;; esac
+test "$pid" -gt 1
 # The launcher also carries the owner argument. Wait for the login shell.
 tries=0
 until test -f "$lock/started"; do
@@ -320,7 +367,7 @@ echo "$pid"
     }
 
     fn launch(&self, script: &str) -> Result<u32> {
-        let response = self.exec.execute(script)?;
+        let response = self.request(script)?;
         response
             .trim()
             .parse::<u32>()
@@ -329,9 +376,7 @@ echo "$pid"
             .ok_or_else(|| "Invalid Codex PID".into())
     }
 
-    fn poll(&self, pid: u32, start: Instant) -> Result<u8> {
-        let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
-        let mut failures = 0;
+    fn poll(&self, pid: u32) -> Result<u8> {
         let probe = format!(
             r#"
 pid={pid}
@@ -343,33 +388,20 @@ else echo lost; fi
 "#
         );
         loop {
-            self.check_cancelled()?;
-            let final_poll = start.elapsed() >= timeout;
-            // Only retry failed read-only execs. An explicit lost worker
-            // or malformed status is a definitive response.
-            let response = match self.call(&probe) {
-                Ok(response) => response,
-                Err(_) if !final_poll && failures < EXEC_RETRIES => {
-                    self.retry_wait(start, failures);
-                    failures += 1;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            failures = 0;
+            let response = self.call(&probe)?;
             if response.trim() != "running" {
                 return response
                     .trim()
                     .parse::<u8>()
                     .map_err(|_| "Codex exited without a status".into());
             }
-            // A short run may finish between the previous poll and the
-            // deadline, especially when the interval exceeds the limit.
-            if final_poll {
-                return failure("Remote Codex timed out");
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            wait(self.cancel, self.interval.min(remaining));
+            // Leave room for a final status request inside the same budget.
+            let remaining = self.deadline.saturating_duration_since(monotonic());
+            let delay = self
+                .interval
+                .min(remaining / 2)
+                .max(Duration::from_millis(50));
+            wait(self.cancel, delay.min(remaining));
         }
     }
 
@@ -387,10 +419,21 @@ check_leader() {{
     group=$(ps -p "$pid" -o pgid= | tr -d ' ')
     test "$group" = "$pid" && owns_worker || exit 1
 }}
-if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat "$lock/owner")" != "$owner"; then :; else
+if test ! -e "$lock" && test ! -L "$lock"; then
+    test ! -e "$run" && test ! -L "$run" || {{ echo orphan; exit 0; }}
+else
+    test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
+        test "$(cat "$lock/owner")" = "$owner" || {{ echo foreign; exit 0; }}
+    if test -e "$run" || test -L "$run"; then
+        test ! -L "$lock/identity" && test -s "$lock/identity" &&
+            test "$(run_identity)" = "$(cat "$lock/identity")" || {{ echo missing-identity; exit 0; }}
+    elif test -f "$lock/pid" && ! test -f "$lock/stopping"; then exit 1
+    fi
+    if test -d "$lock/launch" && ! test -s "$lock/pid"; then exit 1; fi
     if test -n "$expected" || test -f "$lock/pid"; then
-        test ! -L "$lock/pid"
+        test ! -L "$lock/pid" && test ! -L "$lock/stopping" || exit 1
         pid=$(cat "$lock/pid")
+        if test -e "$run/pid"; then test ! -L "$run/pid" && test "$(cat "$run/pid")" = "$pid" || exit 1; fi
         # Check the remote shell's group before even probing a negative PID.
         caller_group=$(perl -e 'print getpgrp(0)')
         case "$pid" in ''|0*|*[!0-9]*) echo unsafe-group; exit 0;; esac
@@ -415,7 +458,7 @@ if test ! -d "$lock" || test -L "$lock" || test -L "$lock/owner" || test "$(cat 
             if test ! -f "$lock/stopping"; then echo missing-stop; exit 0; fi
             test "$(cat "$lock/stopping")" = "$pid" || exit 1
         fi
-        ! group_alive || exit 1
+        if group_alive; then echo group-alive; exit 0; fi
     fi
     if test -e "$run" || test -L "$run"; then
         test -s "$lock/identity"
@@ -433,29 +476,41 @@ fi
         let script = self.cleanup_script(pid)?;
         let mut unconfirmed = CleanupUnconfirmed::default();
         for attempt in 0..3 {
-            if attempt > 0 {
-                thread::sleep(Duration::from_secs(1));
-            }
-            let reply = self.exec.execute(&script);
-            let reason = match reply.as_deref().map(str::trim) {
+            // A timed-out job still gets one safety stop, without extending
+            // the job's retry budget. Later sweeps have their own deadline.
+            let reply = if monotonic() >= self.deadline || self.cancel.exists() {
+                let end = monotonic() + Duration::from_secs(30);
+                self.exec.execute_until(&script, end)
+            } else {
+                self.exec.retry(&script, self.deadline, None)
+            };
+            match reply.as_deref().map(str::trim) {
                 Ok("") => return Ok(()),
-                Ok("missing-stop") => "Empty group without a stopping record",
-                Ok("unsafe-group") => "Refusing to signal unsafe process group",
-                _ => {
-                    unconfirmed.cause = reply.err();
+                Ok("group-alive")
+                    if attempt < 2
+                        && self.deadline.saturating_duration_since(monotonic())
+                            > Duration::from_secs(1) =>
+                {
+                    thread::sleep(Duration::from_secs(1));
                     continue;
                 }
-            };
-            unconfirmed.detail = Some((format!("{}-r{}", self.id, self.revision), reason));
-            unconfirmed.cause = None;
-            break;
+                Ok(marker) => {
+                    if let Some(reason) = permanent(marker) {
+                        return Err(self.unconfirmed(reason).into());
+                    }
+                    break;
+                }
+                _ => {
+                    unconfirmed.cause = reply.err();
+                    break;
+                }
+            }
         }
         Err(unconfirmed.into())
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
-        let start = monotonic();
-        self.check_cancelled()?;
+        self.check_active()?;
         // Validate raw fields before path normalization or nested shell quoting.
         for value in [self.root, self.id, self.token]
             .into_iter()
@@ -468,22 +523,29 @@ fi
         let launch = self.launch_script(argv)?;
         transport::wrapped_command(&launch)?;
         transport::wrapped_command(&self.cleanup_script(Some(u32::MAX))?)?;
+        if Reservation::load(self.directory)?.is_some() {
+            return failure("Remote task is already reserved");
+        }
         self.supersede_deliverables()?;
+        let mut record = Reservation::create(self)?;
         let reservation = self.reserve();
         if reservation
             .as_ref()
-            .is_err_and(|error| error.is::<RemotePreflight>())
+            .is_err_and(|error| error.is::<RemotePreflight>() || error.is::<CleanupUnconfirmed>())
         {
+            record.clear(self.directory)?;
             return reservation;
         }
-        let mut pid = None;
+        let mut launching = false;
         let result = (|| {
             reservation?;
-            self.upload(start)?;
-            self.check_active(start)?;
+            self.upload()?;
+            self.check_active()?;
+            launching = true;
             let handle = self.launch(&launch)?;
-            pid = Some(handle);
-            let status = self.poll(handle, start).inspect_err(|_| {
+            record.pid = Some(handle);
+            record.save(self.directory)?;
+            let status = self.poll(handle).inspect_err(|_| {
                 // Preserve diagnostics before cleanup without masking the cause.
                 let _ = self.download(false);
             })?;
@@ -497,19 +559,23 @@ fi
                 }
             })
         })();
-        // An exec reply can be lost after mkdir or launch. Reconcile even an
-        // uncertain attempt by its original token, never by starting it again.
-        if let Err(mut cleanup) = self.cleanup(pid) {
-            // Cleanup controls the stop signal, but an earlier run failure
-            // remains the cause, even when cleanup is itself rejected.
-            if let Err(primary) = result
-                && let Some(unconfirmed) = cleanup.downcast_mut::<CleanupUnconfirmed>()
-            {
-                unconfirmed.cause = Some(primary);
+        // A launch, poll or download may have succeeded remotely. Never
+        // destroy the only copy of a possible result on transport exhaustion.
+        if result.is_err() {
+            // A call timeout can also be the task deadline. Check again
+            // after the call (and any best-effort diagnostic transfer).
+            if let Err(expired) = self.check_active() {
+                return self.finish(&mut record, Err(expired));
             }
-            return Err(cleanup);
+            if launching
+                && result
+                    .as_ref()
+                    .is_err_and(|e| transport::transient(e.as_ref()))
+            {
+                return result.map_err(|e| record.pending(self.directory, e));
+            }
         }
-        result
+        self.finish(&mut record, result)
     }
 }
 

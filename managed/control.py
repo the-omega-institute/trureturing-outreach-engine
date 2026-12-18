@@ -3566,7 +3566,23 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
+    from . import source_notes
     from collections import Counter
+    skips=Counter()  # content-free admission decisions, logged once per tick
+    resumable_holds, newer_holds = set(), {}
+
+    def hold_plan_failed():
+        # Don't pay for another timeout on every remaining hold in this pass.
+        resumable_holds.clear()
+        newer_holds.clear()
+        skips['workflow-plan-unavailable'] += 1
+
+    if not config['paused']:
+        try:
+            resumable_holds, newer_holds = source_notes.workflow_holds(tasks.db, stage_rows)
+        except source_notes.PLANNER_ERRORS:
+            hold_plan_failed()
+
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
 
@@ -3779,7 +3795,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             pending=tick.pending.setdefault('advance',[])
             if row['id'] not in pending:pending.append(row['id'])
         return ready
-    skips=Counter()  # content-free admission decisions, logged once per tick
     def short_on_time(row):
         if not tick or tick.limit()-tick.clock() >= reserve_seconds:
             return False
@@ -4018,19 +4033,44 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     else:
                         skips['uplift-' + outcome] += 1
                 continue
+            stale_hold = waiting and data.get('reason') == WORKFLOW_CHANGED
+            if data.get('reason') == WORKFLOW_CHANGED:
+                if not stale_hold or (row['id'] not in resumable_holds and row['id'] not in newer_holds):
+                    continue
+                if row['kind'] not in CORRESPONDENCE_KINDS and held_repins >= WORKFLOW_REPIN_LIMIT:
+                    continue
+                eligible, newer = resumable_holds, newer_holds
+                try:
+                    if (held_repins or uplift_recoveries) and row['kind'] in {'shortnote', 'mathesis'}:
+                        eligible, newer = source_notes.current_holds(tasks.db, row)
+                    if row['id'] in newer:
+                        source_notes.supersede(tasks, row, newer[row['id']])
+                except source_notes.WorkflowPlanUnavailable:
+                    hold_plan_failed()
+                    continue
+                if row['id'] in newer:
+                    held_repins += 1
+                    ledger.save()
+                    updates.append(row['id'])
+                    continue
+                if row['id'] not in eligible:
+                    continue
             mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
-            stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS
-                          and data.get('reason') == WORKFLOW_CHANGED)
             if mismatch or stale_hold:
-                if mismatch and held_repins >= WORKFLOW_REPIN_LIMIT:
+                bounded = mismatch or row['kind'] not in CORRESPONDENCE_KINDS
+                if bounded and held_repins >= WORKFLOW_REPIN_LIMIT:
                     continue
                 revision = revision or source_head(ENGINE_ROOT)
                 current_hash = request_binding(row['kind'], revision, current_policy)['workflow_hash']
                 if row['kind'] in CORRESPONDENCE_KINDS and supersede_if_covered(row):continue
                 reason = WORKFLOW_PIN_MISMATCH if mismatch else WORKFLOW_CHANGED
-                tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
-                            policy_revision=current_policy)
-                held_repins += int(bool(mismatch))
+                try:
+                    tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
+                                policy_revision=current_policy)
+                except source_notes.WorkflowPlanUnavailable:
+                    hold_plan_failed()
+                    continue
+                held_repins += int(bounded)
                 ledger.save();updates.append(row['id']);continue
         local = local_queued(row, routes)
         if row['state']=='queued' and not local:
@@ -5037,7 +5077,8 @@ def owner_question_health(tasks):
 def _main(argv=None):
     from .automation import submission_rounds
     from .operator_snapshot import read as operator_ledger
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__,
+        epilog='Inspect a snapshot with source-reconciliation --dry-run --ledger SNAPSHOT.')
     parser.add_argument('--output',type=Path)
     commands=parser.add_subparsers(dest='action',required=True)
     commands.add_parser('doctor')
@@ -5441,6 +5482,10 @@ def _main(argv=None):
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ['source-reconciliation']:
+        from .source_notes import command
+        return command(args[1:])
     from .run_log import public_run
 
     argv = list(argv if argv is not None else sys.argv[1:])

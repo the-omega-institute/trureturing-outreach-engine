@@ -1,10 +1,15 @@
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from datetime import datetime
 import hashlib
 import hmac
+import io
 import json
+import os
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -165,6 +170,151 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(stopped['data']['covering_note_task_id'],note['id'])
         self.assertEqual(self.ledger.tasks.db.execute(
             "SELECT task_id FROM pipeline_sources WHERE result_id='sibling'").fetchone()[0],note['id'])
+
+    def test_covered_loop_moves_pointer_before_source_apply(self):
+        note = self.review_note(self.new_note(), metadata={'id': 'fixture', 'problem_ids': ['new-result']})
+        tasks = self.ledger.tasks
+        self.tick()  # Cache reviewed coverage before the replay.
+        old = copy.deepcopy(note['request'])
+        old['inputs']['pipeline']['source_identity'] = 'f' * 64
+        draft = tasks.add({**old, 'id': 'old-draft'})
+        tasks.add({**note['request'], 'id': 'unlinked-note', 'inputs': {'result_id': 'new-result'}})
+        tasks.db.execute("UPDATE pipeline_sources SET task_id=NULL WHERE result_id='new-result'")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.tick()
+        self.assertIn('source-reconciliation skipped-stale=1', log.getvalue())
+        self.assertEqual(tasks.get('unlinked-note')['state'], 'superseded')
+        self.assertEqual(tasks.get(draft['id']), draft)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], note['id'])
+        self.tick()
+        self.assertEqual(tasks.get(draft['id'])['data']['successor'], note['id'])
+        after = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), after)
+
+    def test_stale_source_does_not_stage_request_or_spend_creation_budget(self):
+        from managed import source_notes
+        self.tick()
+        self.config['paused'] = False
+        self.config['pipeline']['max_new_tasks_per_tick'] = 1
+        self.catalog['results'].extend([self.result('first'), self.result('second')])
+        self.write_tables()
+        tasks = self.ledger.tasks
+        apply = source_notes.apply
+
+        def move(ledger, record, *args):
+            if record['result_id'] == 'first':
+                tasks.db.execute("UPDATE pipeline_sources SET identity='changed' WHERE result_id='first'")
+            return apply(ledger, record, *args)
+
+        with patch.object(source_notes, 'apply', side_effect=move):
+            self.tick()
+        self.assertEqual([r['owner'] for r in tasks.all()], ['result-second'])
+        self.assertEqual(tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0], 1)
+
+    def test_unresolved_queued_draft_still_retires_under_reviewed_family_coverage(self):
+        original = self.new_note()
+        sibling = self.sibling()
+        note = self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        self.catalog['results'].pop()
+        self.write_tables()
+        self.tick()
+        tasks = self.ledger.tasks
+        stopped = tasks.get(sibling['id'])
+        self.assertEqual(stopped['state'], 'superseded')
+        self.assertEqual(stopped['data']['covering_note_task_id'], note['id'])
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='sibling'")
+                         .fetchone()[0], note['id'])
+        after = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), after)
+
+    def test_unresolved_coverage_keeps_protected_drafts_and_their_pointer(self):
+        from managed.queue import Queue
+        original = self.new_note()
+        sibling = self.sibling()
+        tasks = self.ledger.tasks
+        self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        Queue(None, {'firstcontact': 'e' * 64}, connection=tasks.db)
+        tasks.db.execute("INSERT INTO items VALUES(?,'verified',1,'firstcontact','')", (sibling['id'],))
+        for key in ('requeued', 'held', 'unstarted'):
+            tasks.add({**sibling['request'], 'id': key})
+        tasks.update('requeued', 1, 'running', {'agent_id': 'fixture'})
+        tasks.update('requeued', 2, 'queued', {})
+        tasks.update('held', 1, 'held', {'reason': 'fixture'})
+        protected = [tasks.get(key) for key in (sibling['id'], 'requeued', 'held')]
+        self.catalog['results'][-1]['upstream_status'] = 'unresolved'
+        self.write_tables()
+        self.tick()
+        self.assertEqual(tasks.get('unstarted')['state'], 'superseded')
+        self.assertEqual([tasks.get(row['id']) for row in protected], protected)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='sibling'")
+                         .fetchone()[0], sibling['id'])
+
+    def test_unresolved_coverage_without_source_row_and_without_new_draft(self):
+        original = self.new_note()
+        sibling = self.sibling()
+        note = self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        self.catalog['results'].pop()
+        self.write_tables()
+        tasks = self.ledger.tasks
+        tasks.db.execute("DELETE FROM pipeline_sources WHERE result_id='sibling'")
+        self.tick()
+        stopped = tasks.get(sibling['id'])
+        self.assertEqual(stopped['state'], 'superseded')
+        self.assertEqual(stopped['data']['covering_note_task_id'], note['id'])
+        self.assertEqual(sum(r['kind'] == 'shortnote' for r in tasks.all()), 2)
+        self.assertIsNone(tasks.db.execute("SELECT 1 FROM pipeline_sources WHERE result_id='sibling'").fetchone())
+
+    def test_source_planner_failure_does_not_stage_work_or_log_helper_output(self):
+        self.tick()
+        self.config['paused'] = False
+        self.catalog['results'].append(self.result('new-result'))
+        self.write_tables()
+        for failure in (subprocess.TimeoutExpired('fixture-command', 1),
+                        {'plans': {}, 'covered_tasks': [], 'deferred': 'fixture-output'}):
+            with self.subTest(failure=type(failure).__name__), redirect_stderr(io.StringIO()) as log, \
+                    patch('managed.source_notes.call_native', side_effect=[failure]):
+                self.tick()
+                self.assertEqual(self.ledger.tasks.all(), [])
+                self.assertIn('source-reconciliation plan-unavailable=1', log.getvalue())
+                self.assertNotIn('fixture-', log.getvalue())
+        self.tick()
+        self.assertEqual(len(self.ledger.tasks.all()), 1)
+
+    def test_source_limit_shared_by_covered_tasks_and_grouped_retirements(self):
+        note = self.review_note(self.new_note(), metadata={'id': 'family', 'problem_ids': ['new-result']})
+        self.tick()
+        tasks = self.ledger.tasks
+        for index in range(5):
+            tasks.add({**note['request'], 'id': f'unlinked-{index}', 'inputs': {'result_id': 'new-result'}})
+            tasks.add({**note['request'], 'id': f'duplicate-{index}'})
+        with redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 8)
+        self.assertIn('deferred=2', log.getvalue())
+        self.tick()
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 10)
+
+    def test_source_limit_counts_individual_retirements_and_relinks(self):
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        for index in range(11):
+            old = copy.deepcopy(note['request'])
+            old['inputs']['pipeline']['source_identity'] = 'f' * 64
+            tasks.add({**old, 'id': f'old-{index}'})
+        tasks.db.execute("UPDATE pipeline_sources SET task_id=NULL WHERE result_id='new-result'")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.tick()
+        self.assertIn('deferred=4', log.getvalue())
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 7)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], note['id'])
+        self.tick()
+        self.assertEqual([r for r in tasks.all() if r['state'] != 'superseded'], [note])
 
     def test_started_siblings_are_only_reported_in_work(self):
         from managed.automation import work
@@ -336,6 +486,181 @@ class PipelineTests(unittest.TestCase):
         note=self.new_note();self.catalog['results'][-1]['upstream']['resolution_kind']='refuted';self.write_tables();self.tick()
         self.assertEqual(len(self.ledger.tasks.all()),2)
         with self.assertRaisesRegex(ValueError,'identity changed'):source_gate(note['request'],self.ledger.tasks,self.root)
+
+    def test_changing_declarations_leave_one_live_draft_even_on_reversion(self):
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        upstream = self.catalog['results'][-1]['upstream']
+        first = upstream['declaration_gids'][0]
+        for step, declarations in enumerate(([first, 'Fixture.second'], ['Fixture.second', first],
+                                             ['Fixture.third'], [first], ['Fixture.third'])):
+            upstream.update(commit=str(step) * 40, declaration_gids=declarations)
+            self.write_tables()
+            if step == 2:
+                note = tasks.update(note['id'], note['revision'], 'held', {'reason': 'Synthetic preflight'})
+            self.tick()
+            rows = tasks.all()
+            self.tick()
+            self.assertEqual(tasks.all(), rows)
+            current, = [r for r in rows if r['state'] != 'superseded']
+            self.assertEqual(current['state'], 'queued')
+            source_gate(current['request'], tasks, self.root)
+            self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                             .fetchone()[0], current['id'])
+            if step == 1:
+                self.assertEqual(note, current)
+            else:
+                prior = tasks.get(note['id'])
+                self.assertEqual(prior['data']['successor'], current['id'])
+                self.assertEqual(prior['request'], note['request'])
+                self.assertEqual(prior['data']['reason'], 'Superseded by the current upstream short note')
+                with self.assertRaisesRegex(ValueError, 'identity changed'):
+                    source_gate(note['request'], tasks, self.root)
+            note = current
+
+    def test_dry_run_counts_historical_siblings_and_preserves_every_byte(self):
+        from managed.tasks import WORKFLOW_CHANGED
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        for name, reason in [('old-queue', ''), ('old-hold', 'Synthetic source hold'),
+                             ('protected', WORKFLOW_CHANGED), ('current-copy', '')]:
+            value = copy.deepcopy(note['request'])
+            value['id'] = name
+            if name != 'current-copy':
+                value['inputs']['pipeline']['source_identity'] = 'd' * 64
+            tasks.add(value)
+            if reason:
+                data = {'reason': reason}
+                if name == 'protected':
+                    data['execution_history'] = [{'operation_id': 'synthetic-original'}]
+                tasks.update(name, 1, 'held', data)
+        tasks.update(note['id'], note['revision'], 'held', {'reason': WORKFLOW_CHANGED})
+        path = self.root / 'private ?snapshot.sqlite'
+        tasks.snapshot(path)
+        before = path.read_bytes()
+        command = [sys.executable, '-m', 'managed.control', 'source-reconciliation', '--dry-run', '--ledger']
+        output = subprocess.run([*command, str(path)], check=True, capture_output=True, text=True,
+                                env={**os.environ, 'OUTREACH_PUBLIC_LOG': '1'})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(output.stderr, '')
+        self.assertEqual(json.loads(output.stdout), {
+            'supersede_queued': 1, 'supersede_held': 1, 'protected_notes': 1, 'stage_current': 0,
+            'relink_current': 1, 'workflow_changed_eligible': 0, 'workflow_changed_superseded': 1,
+            'workflow_changed_superseded_by_newer': 1, 'workflow_changed_retained': 1,
+            'workflow_changed_retained_reasons': {'execution-evidence': 1}})
+        missing = self.root / 'not-a-ledger.sqlite'
+        refused = subprocess.run([*command, str(missing)], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(missing.exists())
+        self.assertNotIn(str(missing), refused.stderr)
+        for suffix in ('-wal', '-journal'):
+            sidecar = Path(str(path) + suffix)
+            sidecar.write_bytes(b'synthetic')
+            refused = subprocess.run([*command, str(path)], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, '')
+            self.assertEqual(sidecar.read_bytes(), b'synthetic')
+            sidecar.unlink()
+        self.tick()
+        for key in ('old-queue', 'old-hold'):
+            self.assertEqual(tasks.get(key)['data']['successor'], 'current-copy')
+        self.assertEqual(tasks.get('protected')['state'], 'held')
+        self.assertEqual(tasks.get(note['id'])['state'], 'held')
+        self.assertEqual(tasks.get('current-copy')['state'], 'queued')
+        advance(self.ledger, CMA(), {**self.config, 'paused': False, 'max_active': 0},
+                self.folder, revision='b' * 40)
+        self.assertEqual(tasks.get(note['id'])['state'], 'superseded')
+        self.assertEqual(tasks.get(note['id'])['data']['successor'], 'current-copy')
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], 'current-copy')
+
+    def test_workflow_mathesis_checks_exact_reviewed_sources_and_direct_ownership(self):
+        from managed import source_notes
+        from managed.tasks import WORKFLOW_CHANGED
+        tasks = self.ledger.tasks
+        note = self.review_note(self.new_note())
+        binding = {'task_id': note['id'], 'result_hash': digest(note['data']['result'])}
+        for name, link in [('valid', binding), ('wrong', {**binding, 'result_hash': 'f' * 64}),
+                           ('missing', {**binding, 'task_id': 'missing-parent'})]:
+            value = {**note['request'], 'kind': 'mathesis', 'id': name, 'owner': 'owner-' + name,
+                     'inputs': {'note_sources': [link], 'note': note['data']['result']}}
+            tasks.add(value)
+            tasks.update(name, 1, 'held', {'reason': WORKFLOW_CHANGED})
+        def decisions():
+            return source_notes.workflow_holds(tasks.db, tasks.all())
+        self.assertEqual(decisions(), ({'valid'}, {}))
+        claim = {'schema': 'outreach.note-chain.v1', 'result_hash': binding['result_hash'],
+                 'workflow_hash': note['request']['workflow_hash']}
+        owned = tasks.update(note['id'], note['revision'], note['state'], {**note['data'], 'note_chain': claim})
+        self.assertEqual(decisions(), (set(), {}))
+        with self.assertRaisesRegex(ValueError, 'Only workflow-stale'):
+            tasks.repin('valid', 2, 'c' * 64, 'c' * 40)
+        tasks.update(note['id'], owned['revision'], note['state'], note['data'])
+        child = tasks.repin('valid', 2, 'c' * 64, 'c' * 40)
+        self.assertEqual(child['state'], 'queued')
+        self.assertEqual(child['request']['inputs']['note_sources'], [binding])
+        self.assertEqual(decisions(), (set(), {}))
+
+    def test_source_change_protects_execution_history_receipts_and_lineage(self):
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        from managed.queue import Queue
+        Queue(None, {'firstcontact': 'f' * 64}, connection=tasks.db)
+        tasks.add({**note['request'], 'id': 'delivery-bound'})
+        tasks.db.execute("INSERT INTO items VALUES('delivery-bound','verified',1,'firstcontact','')")
+        for key in ('agent_id', 'prompt', 'create_key', 'operation_id', 'command_key', 'response_id',
+                    'execution_history', 'execution_restart', 'review', 'result', 'delivery_attempt',
+                    'sent_receipt', 'draft_receipt', 'note_chain', 'hosted_review'):
+            tasks.add({**note['request'], 'id': 'protected-' + key})
+            tasks.update('protected-' + key, 1, 'held', {key: None})
+        tasks.add({**note['request'], 'id': 'requeued'})
+        tasks.update('requeued', 1, 'running', {'agent_id': 'synthetic'})
+        tasks.update('requeued', 2, 'queued', {})
+        child = copy.deepcopy(note['request'])
+        child['inputs'].update(note_round='uplift', automation_parent={
+            'task_id': note['id'], 'purpose': 'shortnote-uplift', 'result_hash': 'e' * 64})
+        tasks.add({**child, 'id': 'continuation'})
+        self.review_note(note)
+        before = tasks.all()
+        self.catalog['results'][-1]['upstream']['declaration_gids'].append('Fixture.extension')
+        self.write_tables()
+        self.tick()
+        self.assertEqual([tasks.get(r['id']) for r in before], before)
+        self.assertEqual(len(tasks.all()), len(before) + 1)
+
+    def test_stale_pass_preserved_and_current_running_chain_reused(self):
+        approved = self.review_note(self.new_note(), metadata={'id': 'fixture', 'problem_ids': ['new-result']})
+        tasks = self.ledger.tasks
+        self.catalog['results'][-1]['upstream']['declaration_gids'].append('Fixture.updated')
+        self.write_tables()
+        self.tick()
+        current, = [r for r in tasks.all() if r['state'] == 'queued']
+        current = tasks.update(current['id'], 1, 'running', {'agent_id': 'synthetic'})
+        tasks.add({**approved['request'], 'id': 'replayed'})
+        tasks.db.execute("UPDATE pipeline_sources SET task_id=NULL WHERE result_id='new-result'")
+        self.tick()
+        self.tick()
+        self.assertEqual(len(tasks.all()), 3)
+        self.assertEqual(tasks.get(approved['id']), approved)
+        self.assertEqual(tasks.get(current['id']), current)
+        self.assertEqual(tasks.get('replayed')['data']['successor'], current['id'])
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], current['id'])
+
+    def test_new_draft_and_predecessor_retirement_roll_back_together(self):
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        self.catalog['results'][-1]['upstream']['declaration_gids'] = ['Fixture.changed']
+        self.write_tables()
+        tasks.db.execute("""CREATE TRIGGER reject_new_note BEFORE UPDATE OF task_id ON pipeline_sources
+            WHEN NEW.task_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture rollback'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'fixture rollback'):
+            self.tick()
+        self.assertEqual(tasks.all(), [note])
+        self.assertEqual(tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0], 1)
+        tasks.db.execute('DROP TRIGGER reject_new_note')
+        self.tick()
+        self.assertEqual(tasks.get(note['id'])['state'], 'superseded')
 
     def test_approved_note_derives_mail_and_mathesis_once_with_exact_parent(self):
         self.contacts=[self.contact()];self.write_tables()

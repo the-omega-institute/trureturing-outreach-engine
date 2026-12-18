@@ -1,6 +1,6 @@
 """Workflow changes replace only work that has never reached CMA or review."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -73,6 +73,60 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get('other')['state'],'held')
         self.assertEqual(len(self.ledger.tasks.all()),3)
 
+    def test_failed_hold_plan_is_counted_and_unrelated_admission_continues(self):
+        tasks = self.ledger.tasks
+        tasks.add(request('workflow-hold'))
+        held = tasks.update('workflow-hold', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.add({**request('ready', owner='other'), 'workflow_hash': self.current,
+                   'source_revision': 'b' * 40})
+        log = io.StringIO()
+        with patch('managed.source_notes.call_native', side_effect=subprocess.TimeoutExpired('fixture-command', 1)), \
+                redirect_stderr(log):
+            self.tick()
+        self.assertEqual(tasks.get(held['id']), held)
+        self.assertEqual(tasks.get('ready')['state'], 'running')
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertNotIn('fixture-command', log.getvalue())
+
+    def test_failed_writer_recheck_leaves_correspondence_held(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        for key in ('workflow-hold', 'later-hold'):
+            tasks.add(request(key))
+            tasks.update(key, 1, 'held', {'reason': WORKFLOW_CHANGED})
+        before = tasks.all()
+        plan = source_notes.plan(tasks.db, before, [], {})
+        log = io.StringIO()
+        with patch.object(source_notes, 'call_native', side_effect=[plan, OSError('fixture-failure')]) as native, \
+                redirect_stderr(log):
+            self.tick()
+        self.assertEqual(native.call_count, 2)
+        self.assertEqual(tasks.all(), before)
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertNotIn('fixture-failure', log.getvalue())
+        self.tick()
+        self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in before))
+
+    def test_failed_closure_recheck_does_not_redirect_pointer_or_charge_a_repin(self):
+        from managed import source_notes
+        self.cfg.update(kinds={'mathesis': True}, max_active=0)
+        tasks = self.ledger.tasks
+        task = {**request('old', kind='mathesis'), 'inputs': {'result_id': 'fixture'}}
+        tasks.add(task)
+        tasks.update('old', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.add({**task, 'id': 'new'})
+        tasks.db.execute("INSERT INTO pipeline_sources VALUES('fixture','identity','{}',0,'old')")
+        before = tasks.all()
+        plan = source_notes.plan(tasks.db, before, [], {})
+        with redirect_stderr(io.StringIO()) as log, patch.object(
+                source_notes, 'call_native', side_effect=[plan, subprocess.CalledProcessError(1, 'fixture-helper')]):
+            self.tick()
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertEqual(tasks.all(), before)
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'old')
+        self.tick()
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'new')
+
     def test_cached_prompt_from_a_restart_does_not_pin_a_workflow_hold(self):
         old = self.ledger.tasks.add(request('restart'))
         evidence = [{'agent_id': 'retired-fixture', 'cleanup': {'deleted': True}}]
@@ -86,7 +140,38 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get(old['id'])['data']['execution_history'], evidence)
         self.assertFalse(self.cma.creates)
 
-    def test_held_workflow_change_does_not_resume_non_correspondence(self):
+    def test_workflow_holds_with_delivery_evidence_never_resume(self):
+        from managed.queue import Queue
+        tasks = self.ledger.tasks
+        for field in ('sent_receipt', 'draft_receipt', 'delivery_attempt'):
+            row = tasks.add(request('retained-' + field))
+            tasks.update(row['id'], 1, 'held', {'reason': WORKFLOW_CHANGED, field: {}})
+        self.cfg['kinds']['reply'] = True
+        Queue(None, {'reply': self.current}, connection=tasks.db)
+        row = tasks.add(request('delivery-item', kind='reply'))
+        tasks.update(row['id'], 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.db.execute("INSERT INTO items VALUES('delivery-item','verified',1,'reply','')")
+        before = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), before)
+        self.assertFalse(self.cma.creates)
+
+    def test_registered_note_child_cannot_resume_through_either_held_repin_reason(self):
+        tasks = self.ledger.tasks
+        self.cfg['kinds'] = {'shortnote': True}
+        for key in ('parent', 'child'):
+            tasks.add({**request(key, kind='shortnote'), 'workflow_hash': self.committed['a' * 40]})
+        tasks.update('parent', 1, 'round-complete', {'continuation_id': 'child'})
+        child = tasks.update('child', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        before = tasks.all()
+        self.tick()
+        for reason in (WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH):
+            with self.assertRaisesRegex(GateError, 'Only workflow-stale'):
+                tasks.repin('child', child['revision'], self.current, 'b' * 40, reason)
+        self.assertEqual(tasks.all(), before)
+        self.assertFalse(self.cma.creates)
+
+    def test_unstarted_legacy_workflow_holds_repin_even_when_old_pin_is_valid(self):
         from managed.tasks import unstarted
         for kind in ('shortnote', 'mathesis', 'firstcontact', 'submission'):
             self.cfg['kinds'][kind] = True
@@ -96,8 +181,190 @@ class RepinTests(unittest.TestCase):
             self.assertFalse(unstarted({**held, 'data': {'prompt': 'Old prompt', 'execution_restart': 'retry-1'}}))
         before = self.ledger.tasks.all()
         self.tick()
-        self.assertEqual(self.ledger.tasks.all(), before)
+        for row in before:
+            successor = self.successor(row)
+            self.assertEqual(successor['state'], 'queued')
+            self.assertEqual(successor['request']['workflow_hash'], self.current)
+            self.assertEqual(successor['request']['inputs'], row['request']['inputs'])
+            self.assertEqual(self.ledger.tasks.get(row['id'])['data']['reason'], WORKFLOW_CHANGED)
         self.assertFalse(self.cma.creates)
+
+    def test_legacy_note_holds_preserve_evidence_other_reasons_and_limit(self):
+        tasks = self.ledger.tasks
+        self.cfg['kinds'] = {'shortnote': True}
+        self.cfg['max_active'] = 0
+        def held(name, **data):
+            row = tasks.add({**request(name, kind='shortnote'), 'workflow_hash': self.committed['a' * 40]})
+            return tasks.update(name, row['revision'], 'held', {'reason': WORKFLOW_CHANGED, **data})
+        protected = [held('evidence-' + key, **{key: value}) for key, value in [
+            ('execution_history', [{'operation_id': 'synthetic'}]), ('delivery_attempt', {}),
+            ('sent_receipt', {}), ('draft_receipt', {}), ('review', {}), ('result', {}),
+            ('command_key', 'synthetic'), ('reason', 'Unrelated operator hold')]]
+        protected.append(held('retired', agent_id='synthetic', cleanup={'deleted': True}))
+        waiting = [held('waiting-%02d' % i) for i in range(control.WORKFLOW_REPIN_LIMIT + 1)]
+        self.tick()
+        self.assertEqual(sum(tasks.get(r['id'])['state'] == 'superseded' for r in waiting),
+                         control.WORKFLOW_REPIN_LIMIT)
+        self.tick()
+        self.assertEqual([tasks.get(r['id']) for r in protected], protected)
+        self.assertTrue(all(self.successor(r)['state'] == 'queued' for r in waiting))
+        self.assertEqual(len(tasks.all()), len(protected) + 2 * len(waiting))
+
+    def test_workflow_counts_partition_synthetic_holds_and_match_the_tick(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        self.cfg.update(kinds={'mathesis': True, 'shortnote': True}, max_active=0)
+
+        def hold(index, *, inputs=None, previous=False, **evidence):
+            kind = 'mathesis' if index < 6 else 'shortnote'
+            value = request(f'private-task-{index}', f'private-owner-{index}', kind)
+            value['inputs'] = {'result_id': f'private-result-{index}', **(inputs or {})}
+            row = tasks.add(value)
+            if previous:
+                row = tasks.update(row['id'], 1, 'running', {'agent_id': 'private-handle'})
+            return tasks.update(row['id'], row['revision'], 'held', {'reason': WORKFLOW_CHANGED, **evidence})
+
+        newer = []
+        for index in (0, 6):
+            old = hold(index)
+            new = tasks.add({**old['request'], 'id': 'new-' + old['id']})
+            newer.append((old, new))
+        eligible = [hold(1), hold(7)]
+        protected = [
+            hold(2, prompt='private-prompt'), hold(3, result={}), hold(4, delivery_attempt={}),
+            hold(5, execution_history=[]), hold(8, previous=True), hold(9, unknown_intent=None),
+            hold(10, inputs={'note_round': 'uplift'}), hold(11, sent_receipt={}),
+            hold(12, inputs={'pipeline': {'scenario': 3, 'result_id': 'private-result-12',
+                                          'source_identity': 'unseen'}}),
+            hold(13, continuation_id='private-child'),
+        ]
+        path = self.folder / 'fixture.sqlite3'
+        tasks.snapshot(path)
+        before = path.read_bytes()
+        counts = source_notes.dry_run(path)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn('private', json.dumps(counts))
+        self.assertEqual(counts['workflow_changed_eligible'], 2)
+        self.assertEqual(counts['workflow_changed_superseded'], 2)
+        self.assertEqual(counts['workflow_changed_superseded_by_newer'], 2)
+        self.assertEqual(counts['workflow_changed_retained'], 10)
+        self.assertEqual(counts['workflow_changed_retained_reasons'], {
+            'started': 1, 'execution-evidence': 2, 'delivery-evidence': 2, 'task-history': 1,
+            'result-or-review': 1, 'parent-state': 1, 'lineage': 1, 'source-missing': 1,
+        })
+        for invalid in ({'private-id': 10}, {'started': 9}, {'started': True}):
+            with patch.object(source_notes, 'plan', return_value={'counts': {
+                    **counts, 'workflow_changed_retained_reasons': invalid}}):
+                with self.assertRaisesRegex(GateError, 'Invalid source counts'):
+                    source_notes.dry_run(path)
+        self.tick()
+        for old, new in newer:
+            self.assertEqual(self.successor(old)['id'], new['id'])
+            self.assertEqual(tasks.get(old['id'])['data']['reason'], source_notes.SUPERSEDED_BY_NEWER)
+        for row in eligible:
+            self.assertEqual(self.successor(row)['state'], 'queued')
+        self.assertEqual([tasks.get(row['id']) for row in protected], protected)
+        self.assertFalse(self.cma.creates)
+        before = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), before)
+
+    def test_workflow_successor_requires_a_later_live_exact_line_and_no_evidence(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        value = {**request('old', kind='mathesis'), 'inputs': {'result_id': 'one'}}
+        tasks.add({**value, 'id': 'earlier'})
+        tasks.add(value)
+        old = tasks.update('old', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        for name, changes in [('other-owner', {'owner': 'other'}), ('other-kind', {'kind': 'shortnote'}),
+                              ('other-result', {'inputs': {'result_id': 'two'}}),
+                              ('no-result', {'inputs': {}}),
+                              ('ambiguous', {'inputs': {'result_id': 'one', 'result': {'id': 'two'}}})]:
+            tasks.add({**value, **changes, 'id': name})
+        for state in ('superseded', 'failed', 'held'):
+            tasks.add({**value, 'id': state})
+            tasks.update(state, 1, state, {})
+        self.assertTrue(source_notes.resumable(tasks.db, old))
+        tasks.add({**value, 'id': 'new', 'inputs': {'result': {'id': 'one'}}})
+        tasks.update('new', 1, 'running', {'queue_order': 1})
+        for reason in (WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH):
+            with self.assertRaisesRegex(GateError, 'Only workflow-stale'):
+                tasks.repin('old', 2, self.current, 'b' * 40, reason)
+        tasks.update('new', 2, 'failed', {})
+        with self.assertRaisesRegex(GateError, 'Stale workflow successor'):
+            source_notes.supersede(tasks, old, 'new')
+        self.assertEqual(tasks.get('old'), old)
+        tasks.update('new', 3, 'verified', {})
+        held = tasks.update('old', 2, 'held', {**old['data'], 'review': None})
+        with self.assertRaisesRegex(GateError, 'Stale task writer'):
+            source_notes.supersede(tasks, old, 'new')
+        self.assertEqual(source_notes.workflow_holds(tasks.db, tasks.all()), (set(), {}))
+        self.assertEqual(tasks.get('old'), held)
+
+    def test_workflow_closures_and_repins_share_one_bounded_budget(self):
+        tasks = self.ledger.tasks
+        self.cfg.update(kinds={'mathesis': True}, max_active=0)
+        old = []
+        for n in range(control.WORKFLOW_REPIN_LIMIT + 2):
+            value = {**request(f'held-{n}', kind='mathesis'), 'inputs': {'result_id': f'fixture-{n}'}}
+            tasks.add(value)
+            old.append(tasks.update(value['id'], 1, 'held', {'reason': WORKFLOW_CHANGED}))
+            if n % 2:
+                tasks.add({**value, 'id': f'new-{n}'})
+        before = tasks.all()
+        self.cfg['paused'] = True
+        self.tick()
+        self.cfg.update(paused=False, kinds={'mathesis': False})
+        self.tick()
+        self.assertEqual(tasks.all(), before)
+        self.cfg['kinds']['mathesis'] = True
+        self.tick()
+        self.assertEqual(sum(tasks.get(r['id'])['state'] == 'superseded' for r in old),
+                         control.WORKFLOW_REPIN_LIMIT)
+        self.tick()
+        for n, row in enumerate(old):
+            new = self.successor(row)
+            if n % 2:
+                self.assertEqual(new['id'], f'new-{n}')
+            else:
+                self.assertEqual(new['request']['workflow_hash'], self.current)
+        self.assertFalse(self.cma.creates)
+
+    def test_two_workflow_holds_on_one_line_create_only_one_successor(self):
+        from managed.source_notes import SUPERSEDED_BY_NEWER
+        tasks = self.ledger.tasks
+        self.cfg.update(kinds={'mathesis': True}, max_active=0)
+        for name in ('first', 'second'):
+            tasks.add({**request(name, kind='mathesis'), 'inputs': {'result_id': 'one'}})
+            tasks.update(name, 1, 'held', {'reason': WORKFLOW_CHANGED})
+        self.tick()
+        self.assertEqual(len(tasks.all()), 3)
+        first, second, new = tasks.all()
+        self.assertEqual(first['data']['successor'], new['id'])
+        self.assertEqual(second['data'], {'successor': new['id'], 'reason': SUPERSEDED_BY_NEWER})
+        self.assertEqual(new['state'], 'queued')
+
+    def test_workflow_closure_rolls_back_event_and_pointer_on_failure(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        value = request('old', owner='result-fixture', kind='shortnote')
+        tasks.add(value)
+        old = tasks.update('old', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.add({**value, 'id': 'new'})
+        tasks.db.execute("INSERT INTO pipeline_sources VALUES('fixture','identity','{}',0,'old')")
+        tasks.db.execute("""CREATE TRIGGER reject_closure BEFORE UPDATE ON pipeline_sources
+                            BEGIN SELECT RAISE(ABORT,'blocked pointer'); END""")
+        before = tasks.all()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'blocked pointer'):
+            source_notes.supersede(tasks, old, 'new')
+        self.assertEqual(tasks.all(), before)
+        self.assertEqual(tasks.db.execute("SELECT count(*) FROM task_events WHERE id='old'").fetchone()[0], 2)
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'old')
+        tasks.db.execute('DROP TRIGGER reject_closure')
+        source_notes.supersede(tasks, old, 'new')
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'new')
+        event = tasks.db.execute("SELECT data FROM task_events WHERE id='old' AND revision=3").fetchone()[0]
+        self.assertEqual(json.loads(event), {'reason': source_notes.SUPERSEDED_BY_NEWER, 'successor': 'new'})
 
     def test_handles_results_reviews_and_uncertain_intents_prevent_repin(self):
         for state in ['queued','held']:

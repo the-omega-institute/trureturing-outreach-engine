@@ -84,6 +84,12 @@ pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Resul
             "An upstream result first requires a short note",
         );
     }
+    pipeline_parent(request, rows)
+}
+
+pub(crate) fn pipeline_parent(request: &Value, rows: &[Value]) -> Result<()> {
+    let link = &request["inputs"]["pipeline"];
+    let n = link["scenario"].as_i64();
     require(
         ["note_task_id", "note_result_hash"]
             .iter()
@@ -487,7 +493,7 @@ pub fn paper(request: &Value, env: &Environment<'_>) -> Result<()> {
         "Submission board changed; select the current package",
     )
 }
-fn field_ids(values: &[&Value]) -> BTreeSet<String> {
+pub(crate) fn field_ids(values: &[&Value]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for v in values {
         for k in ["result_id", "problem_id", "id", "result_ids", "problem_ids"] {

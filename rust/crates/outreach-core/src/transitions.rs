@@ -23,13 +23,16 @@ pub fn agent_hold(row: &Value) -> bool {
         && row["data"]["result"]["outcome"] == "hold"
 }
 pub fn review_current(row: &Value, hash: &Value) -> Result<bool> {
+    Ok(review_binds_request(row)
+        && row["data"]["review"]["binding"]["result_hash"] == digest(&row["data"]["result"])?
+        && crate::reviews::matches_workflow(row, hash))
+}
+fn review_binds_request(row: &Value) -> bool {
     let r = &row["data"]["review"];
     let b = &r["binding"];
-    Ok(r["verdict"] == "PASS"
+    r["verdict"] == "PASS"
         && b["task_id"] == row["id"]
         && b["workflow_hash"] == row["request"]["workflow_hash"]
-        && b["result_hash"] == digest(&row["data"]["result"])?
-        && crate::reviews::matches_workflow(row, hash))
 }
 pub fn eligible(row: &Value) -> bool {
     let r = &row["data"]["result"];
@@ -192,27 +195,44 @@ pub fn source_gate(request: &Value, result: &Value, rows: &[Value]) -> Result<()
             .iter()
             .find(|r| r["id"] == id)
             .ok_or_else(|| Error::new("Unknown task"))?;
-        let r = &parent["data"]["result"];
-        require(
-            request["kind"] != "mathesis" || !crate::note_chain::owns(parent),
-            "Direct note chain owns this version; legacy packaging cannot execute",
+        reviewed_source(
+            request,
+            parent,
+            &hash,
+            explicit,
+            &digest(&parent["data"]["result"])?,
         )?;
+    }
+    Ok(())
+}
+
+/// The workflow inventory supplies the digest of the untrimmed result.
+pub(crate) fn reviewed_source(
+    request: &Value,
+    parent: &Value,
+    expected: &Value,
+    explicit: bool,
+    actual: &str,
+) -> Result<()> {
+    let r = &parent["data"]["result"];
+    require(
+        request["kind"] != "mathesis" || !crate::note_chain::owns(parent),
+        "Direct note chain owns this version; legacy packaging cannot execute",
+    )?;
+    require(
+        eligible(parent)
+            && ["approved", "handoff-ready", "verified"].contains(&s(&parent["state"]))
+            && parent["data"]["review"]["verdict"] == "PASS"
+            && r["outcome"] == "completed"
+            && expected == actual,
+        "Source short note needs an exact PASS and a non-trivial final round",
+    )?;
+    if explicit || (r.get("formalization_gaps").is_some() && r.get("value_assessment").is_some()) {
         require(
-            eligible(parent)
-                && ["approved", "handoff-ready", "verified"].contains(&s(&parent["state"]))
-                && parent["data"]["review"]["verdict"] == "PASS"
-                && r["outcome"] == "completed"
-                && hash == digest(r)?,
-            "Source short note needs an exact PASS and a non-trivial final round",
+            review_binds_request(parent)
+                && parent["data"]["review"]["binding"]["result_hash"] == actual,
+            "Source short note PASS no longer binds the exact result",
         )?;
-        if explicit
-            || (r.get("formalization_gaps").is_some() && r.get("value_assessment").is_some())
-        {
-            require(
-                review_current(parent, &parent["request"]["workflow_hash"])?,
-                "Source short note PASS no longer binds the exact result",
-            )?;
-        }
     }
     Ok(())
 }

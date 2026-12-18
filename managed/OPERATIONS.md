@@ -738,10 +738,16 @@ A returned `Source staging incomplete:` hold still goes to the coordinator
 for operator attention. This prefix also
 covers permanent verification failures such as a mismatched blob SHA.
 
-The pool refreshes the ordered selection when it has open slots, with mail
-first and oldest creation time first within each group. Use the same workspace
-and remote root for cooperating executors. Local locks cover execution through
-staging. A busy remote reservation cannot be taken over. Before starting work
+The pool refreshes its selection when slots open. Both `pool` and `list`
+(including `list --failed-local`) put `reply`, `research` and `firstcontact`
+first. The next tier groups `mathesis` and `submission` with every `shortnote`
+whose `note_round` is missing or differs from `draft`. Short-note drafts and
+all other kinds come last. Each tier sorts by creation time, oldest first,
+using `updated` if creation time is missing. Task ID breaks ties.
+
+Use the same workspace and remote root for cooperating executors. Local locks
+cover execution through staging. A busy remote reservation cannot be taken over.
+Before starting work,
 the pool samples `memory_pressure`. Below the free-memory floor it starts
 nothing. An unknown reading or a reading exactly at the floor allows refills
 up to the minimum. Above the floor it can refill to the minimum, then add

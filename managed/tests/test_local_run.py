@@ -133,11 +133,48 @@ class LocalRunTests(unittest.TestCase):
         created = {'reply-old': 1, 'first-new': 2, 'credit-wait': 3, 'job-1': 0}
         rows = tasks.all()
         self.assertEqual([r['id'] for r in local_run.selection(rows, created=created)],
-                         ['reply-old', 'first-new', 'credit-wait', 'job-1'])
+                         ['job-1', 'reply-old', 'first-new', 'credit-wait'])
         self.assertEqual([r['id'] for r in local_run.selection(rows, {'firstcontact'})], ['first-new'])
         self.assertEqual(local_run.target(rows, 'parent')['id'], 'reply-old')
         with self.assertRaisesRegex(ValueError, 'already'):
             local_run.target(rows, 'started-0')
+
+    def test_selection_puts_letters_first_and_non_draft_notes_before_drafts(self):
+        def row(task_id, kind, updated, **inputs):
+            return dict(id=task_id, kind=kind, updated=updated, request={'inputs': inputs},
+                        state='queued', data={})
+
+        rows = [row('draft', 'shortnote', 1, note_round='draft'),
+                row('daily', 'daily', 2),
+                row('closure', 'shortnote', 3),
+                row('submission', 'submission', 4),
+                row('uplift', 'shortnote', 5, note_round='uplift'),
+                row('mathesis', 'mathesis', 6),
+                row('reply', 'reply', 7),
+                row('research', 'research', 8),
+                row('first', 'firstcontact', 9)]
+        self.assertEqual([r['id'] for r in local_run.selection(rows)],
+                         ['reply', 'research', 'first', 'closure', 'submission', 'uplift',
+                          'mathesis', 'draft', 'daily'])
+
+    def test_list_and_failed_local_use_creation_time_updated_fallback_and_id(self):
+        rows = [dict(self.row, id='draft', kind='shortnote', updated=1,
+                     request={'inputs': {'note_round': 'draft'}}),
+                dict(self.row, id='z', kind='reply', updated=9),
+                dict(self.row, id='b', kind='research', updated=8),
+                dict(self.row, id='a', kind='firstcontact', updated=3)]
+        created = {'z': 2, 'b': 3}
+        for args in (['list'], ['list', '--failed-local']):
+            if '--failed-local' in args:
+                rows = [dict(row, state='failed', data={'recovery': {'suggested_exit': 'local-codex'}})
+                        for row in rows]
+            output = io.StringIO()
+            with self.subTest(args=args), patch.object(control, 'Releases', return_value=self.remote), \
+                 patch.object(local_run, 'snapshot', return_value=nullcontext((self.ledger, rows, created))), \
+                 redirect_stdout(output):
+                local_run.main(args)
+                self.assertEqual([line.split('\t')[0] for line in output.getvalue().splitlines()],
+                                 ['z', 'a', 'b', 'draft'])
 
     def test_prompt_contains_exact_cma_prompt_including_private_context(self):
         row = copy.deepcopy(self.row)

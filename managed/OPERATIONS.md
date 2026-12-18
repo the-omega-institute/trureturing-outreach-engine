@@ -797,6 +797,11 @@ An execution with unconfirmed cleanup counts once. The reservation stores
 An active reply resets that timer. Later sweeps, including a final remote
 failure after repeated interruptions, consume no further attempts for the
 same execution.
+If the helper cannot lock the task or read its reservation, it records
+the cleanup failure and a fixed reason in the private
+`attempts/r<revision>-unaccounted-<session>` file. Check this file alongside
+the reservation and the session's NyxID diagnostic. The helper cannot
+verify the attempt count in this case and leaves numbered markers alone.
 
 Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. When available, the log line and private
@@ -863,20 +868,43 @@ intact and let the pool continue. Check `cleanup_pending` in the status
 lines and the private attempt marker for the affected task. The pool
 withholds that task, continues collecting and admitting other jobs, and
 checks the reservation again on later steps. Recovery respects a saved
-`Retry-After` even across a restart. A pending execution that may still
-be running occupies a parallel slot, including while waiting to retry.
+`Retry-After` even across a restart. A saved execution occupies a parallel
+slot until the helper confirms cleanup or absence. This includes cleanup,
+quarantine and retry waits, even when the memory probe fails. After the
+execution deadline the pool keeps sweeping the original handle, including
+quarantined runs, and attempts a verified stop at the first permitted probe.
 
 Each pending reservation gets its own cleanup grace period (default 600
-seconds per pool session). Expiry quarantines only the affected revision.
+seconds per pool session). It starts on the first failed recovery probe.
+A saved retry time defers that clock until a probe after the wait fails.
+Expiry quarantines the affected revision.
 A foreign owner, missing directory identity, dead worker without exit
 status, empty group without a stopping record or unsafe group requires
-immediate inspection. The pool skips the affected revision, keeps admitting
-other work and reports fixed reasons under `unresolved`. It writes a private
+immediate inspection. The pool reports fixed reasons under `unresolved`
+and admits other tasks within the remaining capacity. It writes a private
 `local-runs/<task-id>/quarantine-r<revision>.json` diagnostic with the
-run basename. If a newer revision needs the directory, the helper keeps
-the old binding, outputs and any owner record together in `obsolete-*/`
-under the same task. The numbered attempt retains the original provider diagnosis.
-Do not delete the owner record or reset attempt counts to clear quarantine.
+run basename. All revisions share the remote `.<task-id>.lock`. While a
+predecessor is unresolved, its `remote-reservation.json`, binding and
+outputs stay in place. The pool withholds successors without spending
+their attempts. The numbered attempt retains the original provider diagnosis.
+
+Restart with the same workspace and destination to recheck the predecessor.
+When the snapshot shows a newer revision, the helper cleans the verified
+old reservation first, then moves the unstaged inputs and outputs into
+`obsolete-*/` and permits the successor. Do not delete the owner record
+or reset attempts to clear quarantine.
+
+If automatic reconciliation cannot finish, pause all executors for this
+task. Match the owner, binding, directory identity and process group using
+the checks below. Leave uncertain or foreign state to the original operator.
+Only after verifying the entire group is empty, preserving needed results
+and logs, and confirming the old run and lock are gone (including symlinks)
+may you manually quarantine the predecessor. Prefer restarting with the
+owner record intact so the helper can confirm absence. If no usable handle
+remains, move the verified old binding, unstaged files, owner record if
+present and matching quarantine diagnostic together into a new private
+`obsolete-*/` under the task. Leave `attempts/`, `.lock` and any staging
+receipt in place. Restart the pool and check the unresolved listing.
 
 Run `python3 -m managed.local_run list-unresolved --workspace "$WORKSPACE"`
 with the pool's remote service, principal and root settings to inspect

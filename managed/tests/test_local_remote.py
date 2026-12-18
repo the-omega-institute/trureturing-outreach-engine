@@ -78,6 +78,10 @@ if test -f "$HOME/reject"; then
             exit 1 ;;
         *'group_alive()'*)
             if test -f "$HOME/reject-cleanup"; then
+                if test -s "$HOME/reject-cleanup"; then
+                    echo 'Error: /ssh/fixture/exec failed (HTTP 403 Forbidden): {"error":"forbidden"}' >&2
+                    exit 1
+                fi
                 echo 'Retry-After: 60' >&2
                 unavailable
             fi ;;
@@ -469,10 +473,21 @@ esac
 
     def test_cleanup_rejection_waits_for_deadline_without_masking_initial_private_diagnosis(self):
         (self.home / 'reject').touch()
-        (self.home / 'reject-cleanup').touch()
+        reject = self.home / 'reject-cleanup'
+        reject.touch()
         steps = []
         def observe(status):
             steps.append(status)
+            if sum(s['cleanup_pending'] for s in steps) == 4 and not reject.stat().st_size:
+                # The saved 60-second hint outlives the two-second grace.
+                # Make the next probe due and keep rejecting cleanup.
+                saved = self.directory / 'remote-reservation.json'
+                record = json.loads(saved.read_text())
+                self.assertGreater(record['retry_ms'], time.time() * 1000)
+                self.assertEqual(status['active'], 1)
+                self.assertFalse(status['unresolved'])
+                reject.write_text('permanent')
+                saved.write_text(json.dumps({**record, 'retry_ms': 1}))
             if status['unresolved'] or len(steps) >= 12:
                 signal.raise_signal(signal.SIGTERM)
         with redirect_stdout(PoolLog(observe)) as log, self.assertRaisesRegex(
@@ -481,7 +496,8 @@ esac
                             '--min-parallel', '1', '--max-parallel', '1', '--remote-cleanup-seconds', '2',
                             '--timeout-seconds', '10'])
         self.assertEqual(sum(s['starting'] for s in steps), 1)
-        self.assertGreaterEqual(sum(s['cleanup_pending'] for s in steps), 2)
+        self.assertGreaterEqual(sum(s['cleanup_pending'] for s in steps), 5)
+        self.assertEqual(steps[-1]['active'], 1)
         self.assertEqual(steps[-1]['unresolved'], [
             dict(run='job-1-r1', reason='Remote cleanup grace period expired')])
         self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',

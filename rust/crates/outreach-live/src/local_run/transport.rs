@@ -364,12 +364,15 @@ impl Nyx<'_> {
         // The scheduler and workers are distinct processes. The lock lives
         // beside the private cancellation file. Hold it through spawn
         // so a slow CLI startup cannot bunch several permits together.
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let (mut file, created) = match options.create_new(true).open(path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (options.create_new(false).open(path)?, false)
+            }
+            Err(e) => return Err(e.into()),
+        };
         loop {
             check_budget(deadline, cancel)?;
             match file.try_lock() {
@@ -381,17 +384,21 @@ impl Nyx<'_> {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        // A torn write must not wedge every worker sharing this clock.
+        // Only a newly created, still empty clock has no previous permit. A torn timestamp
+        // costs one full interval, then invoke replaces it after spawn.
         let mut stamp = [0; 20];
-        if file.metadata()?.len() == stamp.len() as u64 {
-            file.read_exact(&mut stamp)?;
-        }
-        if let Some(micros) = std::str::from_utf8(&stamp)
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            let last = Duration::from_micros(micros);
-            let delay = spacing.saturating_sub(wall_time().saturating_sub(last));
+        let len = file.metadata()?.len();
+        if !created || len != 0 {
+            if len == stamp.len() as u64 {
+                file.read_exact(&mut stamp)?;
+            }
+            let elapsed = std::str::from_utf8(&stamp)
+                .ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse().ok())
+                .map(|us| wall_time().saturating_sub(Duration::from_micros(us)))
+                .unwrap_or_default();
+            let delay = spacing.saturating_sub(elapsed);
             if delay >= deadline.saturating_duration_since(monotonic()) {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
@@ -779,20 +786,30 @@ Error: /ssh/fixture/exec failed (HTTP 503 Service Unavailable): {"error":"unavai
     }
 
     #[test]
-    fn corrupt_clock_is_replaced_on_the_next_call() {
+    fn corrupt_clock_requires_a_full_interval_before_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = dir.path().join("stop");
         let clock = cancel.with_extension("nyxid");
-        let limiter = Nyx::new("fixture", "operator").limited(&cancel, Duration::from_secs(30));
-        for bad in [vec![0xff; 20], vec![b'x'; 64], vec![b'1'; 6]] {
+        let spacing = Duration::from_millis(30);
+        let limiter = Nyx::new("fixture", "operator").limited(&cancel, spacing);
+        for bad in [
+            vec![],
+            vec![0xff; 20],
+            vec![b'x'; 64],
+            vec![b'1'; 6],
+            vec![b'9'; 20],
+        ] {
             std::fs::write(&clock, bad).unwrap();
+            assert!(limiter.acquire(monotonic() + spacing / 2, None).is_err());
             let mut cmd = Command::new("echo");
             cmd.arg("OUTREACH_OK")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            let start = monotonic();
             limiter
                 .invoke(cmd, monotonic() + Duration::from_secs(2), None)
                 .unwrap();
+            assert!(start.elapsed() >= spacing);
             let stamp = std::fs::read_to_string(&clock).unwrap();
             assert_eq!(stamp.len(), 20);
             assert!(stamp.parse::<u64>().is_ok());

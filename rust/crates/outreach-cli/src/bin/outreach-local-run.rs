@@ -91,9 +91,6 @@ fn diagnostic(dir: &Path, revision: u64, cancel: &Path) -> PathBuf {
 }
 
 fn write_diagnostic(path: &Path, class: &NyxRejection, pool: bool) -> Result<()> {
-    let dir = path.parent().ok_or("Missing diagnostic directory")?;
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let mut value = object([
         (
             "http_status",
@@ -112,7 +109,14 @@ fn write_diagnostic(path: &Path, class: &NyxRejection, pool: bool) -> Result<()>
     } {
         value["message"] = string(message);
     }
-    writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
+    write_private(path, &value)
+}
+
+fn write_private(path: &Path, value: &Value) -> Result<()> {
+    let dir = path.parent().ok_or("Missing diagnostic directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", dumps(value, SerializeOptions::default())?)?;
     file.persist(path)?;
     Ok(())
 }
@@ -212,8 +216,28 @@ fn record_failures(
             let attempts = attempts(runs, &task)?;
             let dir = runs.join(&task.id);
             fs::create_dir_all(&dir)?;
-            let Ok(_lock) = task_lock(&dir) else { continue };
+            // Without the locked owner record we cannot safely test or set
+            // failure_counted. Keep the event separate from numbered attempts.
+            let unaccounted = |reason: &str| {
+                let session = sha256(cancel.as_os_str().as_encoded_bytes());
+                let name = format!("r{}-unaccounted-{}", task.revision, &session[..16]);
+                write_private(
+                    &attempts.join(name),
+                    &object([
+                        ("stage", string("cleanup")),
+                        ("exception_class", string("CleanupUnconfirmed")),
+                        ("message", string(reason)),
+                    ]),
+                )
+            };
+            let Ok(_lock) = task_lock(&dir) else {
+                unaccounted("Task lock unavailable")?;
+                failed.push(task);
+                continue;
+            };
             let Ok(mut saved) = Reservation::load(&dir) else {
+                unaccounted("Cannot read local reservation")?;
+                failed.push(task);
                 continue;
             };
             if let Some(record) = &saved {
@@ -752,6 +776,41 @@ mod tests {
         assert!(!detail.exists());
         record_failure(&runs, &task, &first, &failure()).unwrap();
         assert_eq!(read_marker(3), failure());
+    }
+
+    #[test]
+    fn cleanup_accounting_errors_leave_private_diagnostics_without_charging_attempts() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let runs = base.path();
+        let dir = runs.join("job");
+        fs::create_dir(&dir).unwrap();
+        let rows = CanonValue::parse(
+            r#"[{"id":"job","revision":7,"stage":"cleanup","message":"secret"}]"#,
+        )
+        .unwrap()
+        .into_value();
+        let lock = task_lock(&dir).unwrap();
+        let check = |session: &str, expected: &str| {
+            let cancel = runs.join(session);
+            let failed = record_failures(runs, &rows, &cancel, "root").unwrap();
+            assert_eq!(failed, candidates(&rows).unwrap());
+            let hash = sha256(cancel.as_os_str().as_encoded_bytes());
+            let path = dir.join(format!("attempts/r7-unaccounted-{}", &hash[..16]));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            let text = fs::read_to_string(path).unwrap();
+            assert!(!text.contains("secret"));
+            assert_eq!(
+                CanonValue::parse(&text).unwrap().into_value()["message"],
+                expected
+            );
+            assert!(!dir.join("attempts/r7-1").exists());
+        };
+        check("first", "Task lock unavailable");
+        drop(lock);
+        fs::write(dir.join(RESERVATION), "secret").unwrap();
+        check("second", "Cannot read local reservation");
+        assert_eq!(fs::read_to_string(dir.join(RESERVATION)).unwrap(), "secret");
     }
 
     #[test]

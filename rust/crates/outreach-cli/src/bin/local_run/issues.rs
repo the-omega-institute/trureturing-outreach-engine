@@ -100,12 +100,12 @@ impl Inventory {
 
 // A new pool session may recheck saved ownership, or repeat preflight
 // after an operator has removed an orphan. A listing never changes files.
-pub fn scan(runs: &Path, target: &str, session: Option<&Path>) -> Result<Inventory> {
+pub fn scan(runs: &Path, target: &str, session: Option<(&Path, &Value)>) -> Result<Inventory> {
     let mut found = Inventory::default();
     if !runs.try_exists()? {
         return Ok(found);
     }
-    let session = session.map(|p| sha256(p.as_os_str().as_encoded_bytes()));
+    let session = session.map(|(p, current)| (sha256(p.as_os_str().as_encoded_bytes()), current));
     for entry in runs.read_dir()? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -154,9 +154,16 @@ pub fn scan(runs: &Path, target: &str, session: Option<&Path>) -> Result<Invento
                 continue;
             };
             let handle = saved.as_ref().is_some_and(|r| r.revision == revision);
-            let recheck =
-                handle || (matches!(reason, ORPHAN | FOREIGN) && fields["target_sha256"].is_null());
-            if !recheck || session.as_ref().is_none_or(|s| fields["session"] == *s) {
+            // Only the same revision can repeat an ownerless preflight.
+            // Its successor cannot establish what happened to the old lock.
+            let recheck = session.as_ref().is_some_and(|(s, current)| {
+                fields["session"] != *s
+                    && (handle
+                        || (matches!(reason, ORPHAN | FOREIGN)
+                            && fields["target_sha256"].is_null()
+                            && current[&id]["task_revision"] == revision))
+            });
+            if !recheck {
                 found.block(task, reason);
             }
         }

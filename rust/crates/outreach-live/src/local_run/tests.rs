@@ -78,6 +78,14 @@ impl Exec for Fake {
             }
         }
         if script.contains("echo running") && self.fault.starts_with("poll-") {
+            if self.fault == "poll-limited" {
+                return Err(NyxRejection {
+                    http_status: Some(429),
+                    retry_after: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                }
+                .into());
+            }
             let n = self
                 .scripts
                 .borrow()
@@ -808,6 +816,29 @@ fn poll_retries_transient_exec_failures_and_resets_only_after_success() {
             assert_eq!(exec.scripts.borrow().len(), 6);
         }
     }
+}
+
+#[test]
+fn long_status_retry_preserves_the_worker_then_stops_it_at_the_first_due_probe() {
+    let exec = fake("poll-limited");
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    let run = runner(&exec, &cancel);
+    let err = run.execute(&["sleep".into(), "30".into()]).unwrap_err();
+    assert!(err.is::<CleanupUnconfirmed>());
+    let mut saved = Reservation::load(home).unwrap().unwrap();
+    assert!(!saved.cleanup && saved.pid.is_some());
+    assert!(saved.retry_at.unwrap() > saved.expires + Duration::from_secs(600));
+    let calls = exec.scripts.borrow().len();
+    assert!(run.recover(&mut saved, false, false).is_err());
+    assert_eq!(exec.scripts.borrow().len(), calls);
+    // Advance the fixture past both deadlines without sleeping an hour.
+    saved.retry_at = Some(Duration::ZERO);
+    saved.expires = Duration::ZERO;
+    let err = run.recover(&mut saved, false, false).unwrap_err();
+    assert_eq!(err.to_string(), "Remote Codex timed out");
+    assert!(!home.join(RESERVATION).exists());
+    cleaned(&exec);
 }
 
 #[test]

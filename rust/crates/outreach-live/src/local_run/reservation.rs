@@ -232,6 +232,9 @@ impl<E: Exec> Run<'_, E> {
                 super::wait(self.cancel, delay);
                 self.check_active()?;
             }
+            // A failed probe saves either a new hint or no hint. A crash
+            // before that save leaves the original retry time in place.
+            record.retry_at = None;
         }
         let outcome = self.recover_owned(record, obsolete, poll);
         // A sweep deadline is only a probe budget. A standalone poll uses

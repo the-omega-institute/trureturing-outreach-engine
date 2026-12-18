@@ -33,7 +33,7 @@ from .github_diagnostics import stderr_failure as github_failure
 from .queue import canonical, digest, require
 from .mail_domains import home_domains
 from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_MISMATCH, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH, matches_workflow,
-                    LEGACY_SOURCE_PIN, SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
+                    LEGACY_SOURCE_PIN, LEGACY_STAGING_REPORT, SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
                     unstarted, validate_request, validate_review_edit, validate_review_rebind)
 from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
@@ -2986,6 +2986,7 @@ class CreditGate:
     """A durable single probe; uncertain admissions keep their original intent."""
     def __init__(self,ledger,config):
         self.ledger=ledger;self.config=config;self.stopped=False
+        self.parked = set()
         record=ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='credit_block'").fetchone()
         self.block=json.loads(record[0]) if record else None
 
@@ -3006,6 +3007,12 @@ class CreditGate:
         if self.block and self.block['probe_task']==task_id:
             self.block=None;self.save()
 
+    def park(self, task_id):
+        self.parked.add(task_id)
+        if self.block and self.block.get('probe_task') == task_id:
+            self.block['probe_task'] = None
+            self.save()
+
     def accepted(self,row,response):
         """A billing refusal arrives as a prompt failure. A probe turn still in
         progress well after admission has passed the billing check, so the
@@ -3018,10 +3025,11 @@ class CreditGate:
 
     @recording.credit_decision
     def allow(self,row,*,reserve=True):
-        if self.stopped:return False
+        if self.stopped or row['id'] in self.parked:return False
         if not self.block:return True
         if self.block['probe_task']:return self.block['probe_task']==row['id']
         waiting=[r for r in self.ledger.tasks.all() if r['state']=='credit-wait'
+                 and r['id'] not in self.parked
                  and not r['data'].get('credit_retry_exhausted')
                  and self.config['kinds'].get(r['kind'],False)]
         oldest=min(waiting,key=lambda r:r['data'].get('credit_wait_since',r['updated']),default=None)
@@ -3316,14 +3324,17 @@ def recover_uplift(tasks, row, revisions, revision, policy, read_pin, *, dry_run
 def recover_legacy_pins_dry_run(path):
     """Count the complete short-note backlog, independently of the tick budget."""
     from collections import Counter
-    counts = {'eligible-queued': 0, 'eligible-held': 0, 'retained': Counter()}
+    from .automation import UPLIFT_HOLD
+    counts = {'eligible-queued': 0, 'eligible-held': 0, 'retained': Counter(), 'other-hold-reasons': Counter()}
+    reasons = {UPLIFT_HOLD: 'uplift-gate', WORKFLOW_CHANGED: 'workflow-changed',
+               WORKFLOW_PIN_MISMATCH: 'workflow-pin-mismatch'}
     path = Path(path).resolve(strict=True)
     require(not any(path.with_name(path.name + suffix).exists() for suffix in ('-wal', '-journal')),
             'Expected a standalone ledger snapshot')
     with closing(Tasks(path, read_only=True)) as tasks:
         tasks.db.execute('BEGIN')
         for (task_id,) in tasks.db.execute(
-                "SELECT id FROM tasks WHERE kind='shortnote' AND state IN ('queued','held')"):
+                "SELECT id FROM tasks WHERE kind='shortnote' AND state IN ('queued','credit-wait','held')"):
             row = tasks.get(task_id)
             outcome = ('split-binding' if 'policy_revision' in row['request']
                        else tasks.legacy_source_pin_status(row))
@@ -3331,6 +3342,15 @@ def recover_legacy_pins_dry_run(path):
                 counts[outcome] += 1
             else:
                 counts['retained'][outcome] += 1
+                if outcome == 'other-hold':
+                    data = row['data']
+                    reason = data.get('reason')
+                    label = reasons.get(reason) if isinstance(reason, str) else None
+                    if not label:
+                        result = data.get('result')
+                        label = ('agent-hold' if isinstance(result, dict) and result.get('outcome') == 'hold'
+                                 else 'other-reason' if reason else 'no-reason')
+                    counts['other-hold-reasons'][label] += 1
     return counts
 
 
@@ -3611,8 +3631,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         result = row['data'].get('result')
         return (current_policy and row['kind'] == 'shortnote' and row['state'] == 'held'
                 and 'policy_revision' not in row['request'] and isinstance(result, dict)
-                and isinstance(result.get('report'), str)
-                and result['report'].startswith('Source staging incomplete: missing required path'))
+                and result.get('report') == LEGACY_STAGING_REPORT)
 
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row)
@@ -4049,33 +4068,33 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # Exhaustion must never let an eligible old pin fall through to claim.
         if (current_policy and not config['paused'] and config['kinds'].get('shortnote')
                 and row['kind'] == 'shortnote' and 'policy_revision' not in row['request']
-                and ((row['state'] == 'queued' and unstarted(row)) or legacy_staging(row))):
+                and ((row['state'] in {'queued', 'credit-wait'} and unstarted(row)) or legacy_staging(row))):
             old_id, state = row['id'], row['state']
-            if legacy_counts.total() >= LEGACY_SOURCE_PIN_LIMIT:
-                outcome = 'limit'
-            else:
-                outcome = tasks.legacy_source_pin_status(row)
-            if outcome == 'eligible-' + state:
-                binding = split_binding()
-                if binding:
+            outcome = tasks.legacy_source_pin_status(row, remember=True)
+            if outcome in ('eligible-queued', 'eligible-held'):
+                if legacy_counts.total() >= LEGACY_SOURCE_PIN_LIMIT:
+                    outcome = 'limit'
+                elif binding := split_binding():
                     row = tasks.repin(old_id, row['revision'], binding['workflow_hash'], revision,
                                       reason=LEGACY_SOURCE_PIN, policy_revision=current_policy)
                     if credit.block and credit.block.get('probe_task') == old_id:
                         credit.block['probe_task'] = row['id']
                         credit.save()
-                    legacy_counts[state] += 1
+                    legacy_counts['held' if state == 'held' else 'queued'] += 1
                     ledger.save()
                     updates.append(old_id)
-                    if state == 'held':
+                    if state != 'queued':
                         continue
                     data = dict(row['data'])
                 else:
                     outcome = 'workflow-binding'
             if row['id'] == old_id:
                 skips['legacy-pin-' + outcome] += 1
-                if state == 'queued':
+                if outcome in ('limit', 'workflow-binding'):
+                    credit.park(old_id)
                     waiting_repin.add(old_id)
-                    continue
+                    if state != 'held':
+                        continue
         if source_staging_hold(row) and not config['paused'] and config['kinds'].get(row['kind']):
             attempt=sandbox_lifecycle.native('source-staging-retry',task=row,now=tasks.clock())
             if attempt:

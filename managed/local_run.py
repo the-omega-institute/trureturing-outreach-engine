@@ -89,7 +89,29 @@ def executable(row):
 
 
 def legacy_shortnote(row):
-    return row['state'] == 'queued' and row['kind'] == 'shortnote' and 'policy_revision' not in row['request']
+    return (row['state'] in {'queued', 'credit-wait'} and row['kind'] == 'shortnote'
+            and 'policy_revision' not in row['request'])
+
+
+def awaiting_repin(rows, tasks):
+    legacy = [r for r in rows if legacy_shortnote(r)]
+    if not legacy:
+        return set()
+    try:
+        if not control.current_policy_revision():
+            return set()
+    except (ValueError, OSError, subprocess.SubprocessError):
+        # A missing private checkout must not invalidate the entire snapshot.
+        return {r['id'] for r in legacy}
+    waiting = set()
+    for row in legacy:
+        try:
+            # Without the ledger we cannot rule out prior execution or delivery.
+            if tasks is None or tasks.legacy_source_pin_status(row, cached=True) == 'eligible-queued':
+                waiting.add(row['id'])
+        except (ValueError, OSError, subprocess.SubprocessError):
+            waiting.add(row['id'])
+    return waiting
 
 
 def failed_local(row):
@@ -104,7 +126,7 @@ def failed_execution_identity(row):
             if key in row['data']}
 
 
-def target(rows, task_id, takeover=False):
+def target(rows, task_id, takeover=False, *, tasks=None):
     by_id = {r['id']: r for r in rows}
     require(task_id in by_id, 'Unknown task')
     row = by_id[task_id]
@@ -121,7 +143,7 @@ def target(rows, task_id, takeover=False):
         require(child in by_id, 'Revision has no queued continuation')
         row = by_id[child]
     require(executable(row), 'Task is not unstarted; CMA may already have admitted it')
-    require(not legacy_shortnote(row) or not control.current_policy_revision(),
+    require(not awaiting_repin([row], tasks),
             'Legacy shortnote source pin; wait for coordinator re-pin')
     return row
 
@@ -144,11 +166,10 @@ def _ordered(rows, kinds, created):
     return sorted((r for r in rows if kinds is None or r['kind'] in kinds), key=key)
 
 
-def selection(rows, kinds=None, created=None):
+def selection(rows, kinds=None, created=None, *, tasks=None):
     candidates = [r for r in rows if executable(r) and (kinds is None or r['kind'] in kinds)]
-    if any(map(legacy_shortnote, candidates)) and control.current_policy_revision():
-        candidates = [r for r in candidates if not legacy_shortnote(r)]
-    return _ordered(candidates, None, created)
+    waiting = awaiting_repin(candidates, tasks)
+    return _ordered((r for r in candidates if r['id'] not in waiting), None, created)
 
 
 def failed_local_selection(rows, kinds=None, created=None):
@@ -831,7 +852,7 @@ def pool_adapter(args, kinds, releases, opts):
                             ledger, rows, created = stack.enter_context(snapshot(releases))
                             config = control.load_config(control.ROOT)
                             capacity = control.oracle_capacity_snapshot(ledger.tasks)
-                            selected = {r['id']: r for r in selection(rows, kinds, created)}
+                            selected = {r['id']: r for r in selection(rows, kinds, created, tasks=ledger.tasks)}
                             current = {r['id']: {'task_revision': r['revision'], 'request_hash': r['request_hash']}
                                        for r in rows}
                             ok = True
@@ -948,7 +969,7 @@ def list_or_run(args, kinds, opts):
     def probe(tasks):
         rows = tasks.all()
         for task_id in args.task:
-            target(rows, task_id, args.takeover)
+            target(rows, task_id, args.takeover, tasks=tasks)
     with snapshot(releases, probe if args.action == 'run' else None) as (ledger, rows, created):
         if args.action == 'list':
             if args.failed_local:
@@ -957,16 +978,16 @@ def list_or_run(args, kinds, opts):
                     print(row['id'], row['kind'], recovery.get('error_class', ''),
                           recovery.get('reason', row['data'].get('reason', '')), sep='\t')
                 return
-            for row in selection(rows, kinds, created):
+            for row in selection(rows, kinds, created, tasks=ledger.tasks):
                 print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
             return
         config = control.load_config(control.ROOT)
         selected = {r['id']: r for task_id in args.task
-                    for r in [target(rows, task_id, args.takeover)]}
+                    for r in [target(rows, task_id, args.takeover, tasks=ledger.tasks)]}
         capacity = control.oracle_capacity_snapshot(ledger.tasks)
         prepared = []
         candidates = (list(selected.values()) if args.takeover else
-                      selection(list(selected.values()), created=created))
+                      selection(list(selected.values()), created=created, tasks=ledger.tasks))
         for row in candidates:
             try:
                 prepared.append(prepare(row, ledger, config))

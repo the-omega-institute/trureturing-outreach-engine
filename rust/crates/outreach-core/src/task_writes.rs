@@ -139,6 +139,7 @@ impl Replay<'_> {
                     }
                     request(&successor)?;
                     if legacy {
+                        this.clear_state(&format!("legacy-pin-status:{id}"))?;
                         require(
                             !this.rows("tasks").iter().any(|r| r["id"] == successor_id),
                             "Legacy pin successor already exists",

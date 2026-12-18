@@ -1174,12 +1174,15 @@ up to eight such requests. Queued repairs and staging recoveries share
 these eight places. The uplift recovery and workflow repin limits remain
 independent. No free Agent slot is required.
 
-* A queued short note must be unstarted. The writer checks task data,
+* A queued or credit-wait short note must be unstarted. The writer checks task data,
   event history, delivery queue items and attempts, including previous provisioning or
   execution whose handles have since been cleared.
-* A held short note needs a hold result whose report starts with
-  `Source staging incomplete: missing required path`, a null packet,
+* A held short note needs a hold result whose report is exactly
+  `Source staging incomplete: missing required path managed/config.example.json`,
+  a null packet,
   empty artifacts and no additional result, PASS or delivery evidence.
+  An executor's session and retry bookkeeping, a string headline and a
+  list of self-audit entries are compatible with this staging failure.
   The writer records `legacy_source_pin_recovered: true` on the superseded
   task and its queued successor. The old result and Agent cleanup handles
   stay on the superseded task. A second hold cannot repeat the repair.
@@ -1192,9 +1195,15 @@ and moves its source links and eligible continuation registration.
 The new request keeps its owner, all inputs and original queue position.
 Normal admission, review and publication gates still apply. A tick logs
 `legacy-source-pins queued=N held=M` with counts of successful replacements.
-Remaining eligible rows wait for another tick.
+Only eligible rows wait for another tick on `legacy-pin-limit` or
+`legacy-pin-workflow-binding`. They cannot reserve the credit probe.
+Requests with prior provisioning, retry, review or delivery evidence
+continue through the usual admission gates with their history intact.
+The local pool uses the same eligibility decision. The coordinator caches
+decisions by task, event history and delivery evidence. The writer always
+rechecks the live evidence before replacement.
 
-To count the entire queued and held short-note inventory on a checkpointed,
+To count queued, credit-wait and held short notes on a checkpointed,
 standalone ledger copy, run from the engine checkout after building the
 release helper above.
 
@@ -1207,8 +1216,13 @@ SQLite read-only and immutable with `query_only` enabled.
 It skips migrations, config loading, provider calls and uploads. The JSON
 contains `eligible-queued`, `eligible-held` and a `retained` object keyed by
 fixed reasons such as `split-binding`, `task-history`, `other-hold` and
-`delivery-evidence`. Each row counts once. This is a ledger eligibility
-count independent of the tick limit, capacity and current checkout.
+`delivery-evidence`. Eligible credit waits count toward `eligible-queued`.
+The separate `other-hold-reasons` breakdown partitions `retained.other-hold`
+into `uplift-gate`, `workflow-changed`, `workflow-pin-mismatch`, `agent-hold`,
+`other-reason` and `no-reason`. Only nonzero buckets appear. An uplift gate
+hold still needs to pass the separate uplift recovery checks. Any recovered
+uplift that retains its legacy pin gets checked again before admission.
+The counts are independent of the tick limit, capacity and current checkout.
 The coordinator verifies the destination binding before writing.
 
 ## Recover one short-note Zenodo publication

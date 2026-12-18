@@ -23,6 +23,7 @@ STATES=ACTIVE|{'queued','awaiting-review','approved','bounced','held','failed',
 WORKFLOW_CHANGED='Workflow changed; stage a new request revision'
 WORKFLOW_PIN_MISMATCH='Workflow hash does not match the pinned source revision'
 LEGACY_SOURCE_PIN='Rebound legacy shortnote source pin'
+LEGACY_STAGING_REPORT='Source staging incomplete: missing required path managed/config.example.json'
 LEGACY_PIN_STATUSES=frozenset({'eligible-queued', 'eligible-held', 'out-of-scope', 'split-binding',
                                'already-recovered', 'delivery-evidence', 'review', 'other-hold',
                                'result-evidence', 'task-evidence', 'task-history'})
@@ -676,7 +677,7 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
-    def legacy_source_pin_status(self, row):
+    def legacy_source_pin_status(self, row, *, cached=False, remember=False):
         """Use the same native decision for the operator view and the locked writer."""
         from .note_chain import call_native
         def evidence(data):
@@ -697,20 +698,39 @@ class Tasks:
                     projected['packet'] = True
                 if result.get('artifacts') == []:
                     projected['artifacts'] = []
+                if isinstance(result.get('headline'), str):
+                    projected['headline'] = ''
+                if isinstance(result.get('self_audit'), list):
+                    projected['self_audit'] = []
             return fields
 
-        events = [dict(id=row['id'], state=state, revision=rev, data=evidence(json.loads(data)))
+        events = [dict(id=row['id'], state=state, revision=rev, data=json.loads(data))
                   for state, rev, data in self.db.execute(
                       'SELECT state,revision,data FROM task_events WHERE id=? ORDER BY seq', (row['id'],))]
-        task = {key: row[key] for key in ('id', 'kind', 'state', 'revision')}
-        task['request'] = {k: row['request'][k] for k in ('id', 'kind', 'policy_revision') if k in row['request']}
-        task['data'] = evidence(row['data'])
+        task = {key: row[key] for key in ('id', 'kind', 'state', 'revision', 'request', 'data')}
         item = (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
                 and self.db.execute('SELECT 1 FROM items WHERE id=?', (row['id'],)).fetchone())
-        status = call_native({'schema': 'outreach.legacy-source-pin.v1', 'task': task,
-                              'events': events, 'delivery_evidence': bool(item) or self.delivery_attempted(row['id'])},
-                             program='outreach-creation-recovery', label='Legacy source pin')
+        payload = {'schema': 'outreach.legacy-source-pin.v1', 'task': task, 'events': events,
+                   'delivery_evidence': bool(item) or self.delivery_attempted(row['id'])}
+        # The coordinator alone records decisions. Local readers may reuse them.
+        # Neither operator inspection nor the writer's locked check uses this cache.
+        if cached or remember:
+            key = 'legacy-pin-status:' + row['id']
+            fingerprint = digest(payload)
+            saved = self.db.execute("""SELECT json_extract(payload,'$.status') FROM pipeline_state
+                WHERE key=? AND json_valid(payload) AND json_extract(payload,'$.hash')=?""",
+                (key, fingerprint)).fetchone()
+            if saved and saved[0] in LEGACY_PIN_STATUSES:
+                return saved[0]
+        task['request'] = {k: row['request'][k] for k in ('id', 'kind', 'policy_revision') if k in row['request']}
+        task['data'] = evidence(row['data'])
+        for event in events:
+            event['data'] = evidence(event['data'])
+        status = call_native(payload, program='outreach-creation-recovery', label='Legacy source pin')
         require(isinstance(status, str) and status in LEGACY_PIN_STATUSES, 'Invalid legacy source pin decision')
+        if remember:
+            self.db.execute('INSERT OR REPLACE INTO pipeline_state(key,payload) VALUES(?,?)',
+                            (key, canonical({'hash': fingerprint, 'status': status})))
         return status
 
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
@@ -726,9 +746,10 @@ class Tasks:
         identity_hold = policy_mismatch_hold(old)
         legacy = reason == LEGACY_SOURCE_PIN
         if legacy:
-            require(policy_revision is not None and old['state'] in {'queued', 'held'} and
-                    self.legacy_source_pin_status(old) == 'eligible-' + old['state'],
+            require(policy_revision is not None and
+                    self.legacy_source_pin_status(old) in ('eligible-queued', 'eligible-held'),
                     'Legacy source pin is not eligible')
+            self.db.execute('DELETE FROM pipeline_state WHERE key=?', ('legacy-pin-status:' + task_id,))
         staging = legacy and old['state'] == 'held'
         pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
         if policy_revision is not None:

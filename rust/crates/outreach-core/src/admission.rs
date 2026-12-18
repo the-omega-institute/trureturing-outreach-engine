@@ -38,6 +38,11 @@ pub struct Binding {
     pub workflow: String,
 }
 pub trait Workflows {
+    /// Hosts that know they have no separate policy checkout skip migration
+    /// even when the current workflow binding cannot be read.
+    fn single_checkout(&self) -> bool {
+        false
+    }
     /// Hash of the current checkout/overlay, independently of committed pins.
     fn current(&mut self, kind: &str) -> Result<String>;
     /// None means the original pinned source cannot be read.
@@ -583,7 +588,7 @@ pub fn prepare(
         row["state"] == "queued" && unstarted(row),
         "Task is not unstarted queued work",
     )?;
-    let Some(row) = legacy_pins::prepare(replay, row.clone(), workflows, &mut 0)? else {
+    let Some(row) = legacy_pins::prepare(replay, row.clone(), workflows, &mut 0, |_, _| {})? else {
         return Ok(None);
     };
     let prepared = bind_queued(replay, &row, workflows, true)?;
@@ -928,7 +933,11 @@ pub fn admit(
         {
             continue;
         }
-        let Some(row) = legacy_pins::prepare(replay, row, workflows, &mut legacy_repins)? else {
+        let Some(row) =
+            legacy_pins::prepare(replay, row, workflows, &mut legacy_repins, |row, reason| {
+                gates.skipped(row, reason)
+            })?
+        else {
             continue;
         };
         if row["state"] != "queued" {

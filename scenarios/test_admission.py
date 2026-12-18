@@ -58,7 +58,7 @@ def candidates():
             ('workflow-registered-uplift', 1, 0, False),
             ('workflow-delivery-evidence', 3, 0, False),
             ('workflow-recovery-limits', 9, 0, False),
-            ('legacy-source-pins', 4, 1, True),
+            ('legacy-source-pins', 4, 2, True),
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
@@ -120,9 +120,11 @@ def candidates():
                         task['policy_revision'] = 'd' * 40
                     tasks.add(task)
                     if index in (1, 2):
-                        result = dict(outcome='hold', packet=None, artifacts=[],
+                        result = dict(schema_version=1, task_id=task['id'], outcome='hold',
+                                      headline='Synthetic staging hold', packet=None, artifacts=[],
                                       report='Source staging incomplete: missing required path managed/config.example.json')
-                        tasks.update(task['id'], 1, 'held', dict(result=result))
+                        tasks.update(task['id'], 1, 'held', dict(executor='local-codex',
+                                     local_session_id='synthetic-session', result=result))
                     if index == 3:
                         tasks.update(task['id'], 1, 'provisioning', {})
                         tasks.update(task['id'], 2, 'queued', {})
@@ -277,16 +279,17 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual(by_id['note-002']['state'], 'held')
                 elif name == 'legacy-source-pins':
                     by_id = {r['id']: r for r in rows}
-                    self.assertEqual(len(requests), 1)
-                    self.assertEqual(requests[0]['id'], by_id['note-000']['data']['successor'])
+                    self.assertEqual([r['id'] for r in requests], [by_id['note-000']['data']['successor'], 'note-003'])
                     recovered = by_id[by_id['note-001']['data']['successor']]
                     self.assertTrue(recovered['data']['legacy_source_pin_recovered'])
                     self.assertEqual(recovered['state'], 'queued')
                     for req in (requests[0], recovered['request']):
                         self.assertEqual(req['policy_revision'], case['policy_revision'])
                         self.assertEqual(req['source_revision'], case['revision'])
-                    for initial in case['initial_rows']['tasks']['rows'][2:]:
-                        self.assertEqual(by_id[initial['id']], initial)
+                    initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}
+                    self.assertEqual(by_id['note-002'], initial['note-002'])
+                    self.assertEqual(by_id['note-003']['state'], 'provisioning')
+                    self.assertEqual(requests[1], initial['note-003']['request'])
                 elif name.startswith('uplift-'):
                     by_id = {r['id']: r for r in rows}
                     if name == 'uplift-repin':

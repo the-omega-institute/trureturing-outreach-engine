@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from managed import control, local_run
+from managed import control, local_run, note_chain
 from managed.queue import digest
 from managed.tasks import Tasks
 from test_tasks import CMA, Releases
@@ -79,6 +79,91 @@ class LegacySourcePinTests(unittest.TestCase):
         self.advance()
         self.assertIn(self.successor(row), local_run.selection(self.tasks.all()))
 
+    def test_requeues_keep_their_request_and_pass_both_admission_paths(self):
+        op = dict(operation_id='synthetic-op', create_key='synthetic-key')
+        cases = dict(capacity=control.requeue(op), runtime=control.runtime_requeue(op),
+                     credit=dict(credit_recovered=True, credit_recovery=op, credit_waiting=True),
+                     admission=dict(admission_rejections=1, admission_history=[op]),
+                     review=dict(review_history=[]), delivery=dict(sent_receipt={}), history={})
+        rows = []
+        for name, data in cases.items():
+            row = self.add('synthetic-' + name)
+            self.tasks.update(row['id'], 1, 'provisioning', {})
+            rows.append(self.tasks.update(row['id'], 2, 'queued', data))
+        self.assertEqual(local_run.selection(rows, tasks=self.tasks), rows)
+        for row in rows:
+            self.assertEqual(local_run.target(rows, row['id'], tasks=self.tasks), row)
+        cma, log = self.advance(slots=len(rows))
+        self.assertEqual(len(cma.creates), len(rows))
+        for category in ('task-evidence', 'task-history', 'review', 'delivery-evidence'):
+            self.assertIn('legacy-pin-' + category, log)
+        for row in rows:
+            current = self.tasks.get(row['id'])
+            self.assertEqual(current['state'], 'running')
+            self.assertEqual(current['request'], row['request'])
+
+    def test_local_policy_or_classifier_error_is_isolated(self):
+        legacy = self.add('synthetic-legacy')
+        split = self.add('synthetic-split', split=True)
+        other = self.add('synthetic-other', kind='research')
+        rows = [legacy, split, other]
+        for error in (patch.object(control, 'current_policy_revision', side_effect=ValueError('missing git')),
+                      patch.object(self.tasks, 'legacy_source_pin_status', side_effect=FileNotFoundError())):
+            with error:
+                self.assertEqual(local_run.selection(rows, tasks=self.tasks), [split, other])
+                with self.assertRaisesRegex(ValueError, 'coordinator re-pin'):
+                    local_run.target(rows, legacy['id'], tasks=self.tasks)
+
+    def test_credit_wait_and_parked_probe(self):
+        row = self.add('synthetic-wait')
+        row = self.tasks.update(row['id'], 1, 'credit-wait', dict(credit_waiting=True, credit_wait_since=1))
+        self.assertEqual(local_run.selection([row], tasks=self.tasks), [])
+        with self.assertRaisesRegex(ValueError, 'coordinator re-pin'):
+            local_run.target([row], row['id'], tasks=self.tasks)
+        block = dict(since=1, last_probe_at=2, probe_task=row['id'])
+        self.tasks.db.execute("INSERT INTO pipeline_state VALUES('credit_block',?)", (json.dumps(block),))
+        with patch.object(control, 'request_binding', side_effect=ValueError()):
+            _, log = self.advance()
+        self.assertIn('legacy-pin-workflow-binding', log)
+        self.assertEqual(self.tasks.get(row['id']), row)
+        gate = control.CreditGate(self.ledger, dict(kinds={'shortnote': True}))
+        self.assertEqual(gate.block, dict(block, probe_task=None))
+        gate.park(row['id'])
+        self.assertFalse(gate.allow(row))
+        self.assertTrue(gate.allow(self.add('synthetic-next', split=True)))
+        self.advance()
+        self.assertTrue(self.successor(row)['data']['credit_waiting'])
+
+    def test_cached_decisions_track_evidence_and_never_replace_writer_check(self):
+        row = self.add('synthetic-parked')
+        retry = self.add('synthetic-retry')
+        self.tasks.update(retry['id'], 1, 'queued', dict(capacity_retries=1))
+        self.tasks.db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY)')
+        with patch.object(note_chain, 'call_native', wraps=note_chain.call_native) as native:
+            def calls():
+                return sum(c.kwargs.get('label') == 'Legacy source pin' for c in native.call_args_list)
+            with patch.object(control, 'request_binding', side_effect=ValueError()):
+                self.advance()
+                self.assertEqual(calls(), 2)
+                self.advance()
+                self.assertEqual(local_run.selection(self.tasks.all(), tasks=self.tasks),
+                                 [self.tasks.get(retry['id'])])
+                self.assertEqual(calls(), 2)
+                self.tasks.db.execute('INSERT INTO attempts VALUES(?)', (row['id'],))
+                self.advance()
+                self.assertEqual(calls(), 3)
+                self.assertIn(row, local_run.selection(self.tasks.all(), tasks=self.tasks))
+                self.tasks.db.execute('DELETE FROM attempts')
+                self.advance()
+                self.assertEqual(calls(), 4)
+            self.advance()
+            self.assertEqual(calls(), 5)
+            self.successor(row)
+            self.tasks.db.execute("UPDATE task_events SET data=? WHERE id=? AND revision=1",
+                                  ('{"sent_receipt":{}}', retry['id']))
+            self.advance()
+            self.assertEqual(calls(), 6)
+
     def test_held_once_and_old_handles_retired_after_restore(self):
         row = self.hold(self.add('synthetic-hold'), agent_id='synthetic-agent',
                         response_id='synthetic-response', prompt='synthetic-prompt')
@@ -132,18 +217,28 @@ class LegacySourcePinTests(unittest.TestCase):
 
     def test_synthetic_legacy_backlog_drains_without_changing_split_rows(self):
         originals = [self.add(f'synthetic-legacy-{i}') for i in range(45)]
+        shapes = {c['name']: c for c in json.loads(CASES.read_text())}
         for i in range(4):
-            originals[i] = self.hold(originals[i])
+            case = shapes['local-staging' if i < 3 else 'cma-staging']
+            row = originals[i]
+            for state in case.get('history', []):
+                row = self.tasks.update(row['id'], row['revision'], state, {})
+            result = dict(schema_version=1, task_id=row['id'], outcome='hold', report=REPORT,
+                          packet=None, artifacts=[], **case['result'])
+            originals[i] = self.tasks.update(row['id'], row['revision'], 'held', dict(case['data'], result=result))
         split = [self.add(f'synthetic-split-{i}', split=True) for i in range(441)]
         path = self.root / 'synthetic-backlog.sqlite3'
         self.tasks.snapshot(path)
         self.assertEqual(control.recover_legacy_pins_dry_run(path), {
-            'eligible-queued': 41, 'eligible-held': 4, 'retained': {'split-binding': 441}})
+            'eligible-queued': 41, 'eligible-held': 4, 'retained': {'split-binding': 441}, 'other-hold-reasons': {}})
         for remaining in (37, 29, 21, 13, 5, 0):
             self.advance()
             self.assertEqual(sum(r['state'] in {'queued', 'held'} and 'policy_revision' not in r['request']
                                  for r in self.tasks.all()), remaining)
         self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in originals))
+        for row in originals[:4]:
+            self.assertTrue(self.successor(row)['data']['legacy_source_pin_recovered'])
+            self.assertEqual(self.tasks.get(row['id'])['data']['result'], row['data']['result'])
         self.assertEqual([self.tasks.get(row['id']) for row in split], split)
         before = self.tasks.all()
         self.advance()
@@ -163,6 +258,11 @@ class LegacySourcePinTests(unittest.TestCase):
             self.tasks.update(parent['id'], 2, 'revising', data)
             uplifts.append(self.tasks.update(child['id'], 1, 'held', dict(reason=UPLIFT_HOLD)))
         legacy = [self.hold(self.add(f'synthetic-staging-{i}')) for i in range(control.LEGACY_SOURCE_PIN_LIMIT)]
+        path = self.root / 'synthetic-uplifts.sqlite3'
+        self.tasks.snapshot(path)
+        counts = control.recover_legacy_pins_dry_run(path)
+        self.assertEqual(counts['other-hold-reasons'], {'uplift-gate': len(uplifts)})
+        self.assertEqual(counts['retained']['other-hold'], len(uplifts))
         self.advance()
         self.assertTrue(all(self.tasks.get(row['id'])['state'] == 'queued' for row in uplifts))
         self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in legacy))
@@ -203,6 +303,7 @@ class LegacySourcePinTests(unittest.TestCase):
 
     def test_parity_fixtures_and_read_only_counts(self):
         from collections import Counter
+        from managed.automation import UPLIFT_HOLD
         expected = Counter()
         self.tasks.db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY)')
         self.tasks.db.execute('CREATE TABLE items(id TEXT PRIMARY KEY)')
@@ -217,7 +318,7 @@ class LegacySourcePinTests(unittest.TestCase):
                         row['data']['result'].update(case['result'])
                         row = self.tasks.update(row['id'], row['revision'], 'held', row['data'])
                 elif 'data' in case:
-                    row = self.tasks.update(row['id'], row['revision'], 'queued', case['data'])
+                    row = self.tasks.update(row['id'], row['revision'], case['state'], case['data'])
                 if case.get('attempted'):
                     self.tasks.db.execute('INSERT INTO attempts VALUES(?)', (row['id'],))
                 if case.get('item'):
@@ -225,6 +326,15 @@ class LegacySourcePinTests(unittest.TestCase):
                 self.assertEqual(self.tasks.legacy_source_pin_status(row), case['expect'])
                 if row['kind'] == 'shortnote':
                     expected[case['expect']] += 1
+        reasons = {'uplift-gate': UPLIFT_HOLD, 'workflow-changed': control.WORKFLOW_CHANGED,
+                   'workflow-pin-mismatch': control.WORKFLOW_PIN_MISMATCH,
+                   'other-reason': 'Synthetic private reason', 'no-reason': None}
+        breakdown = dict.fromkeys(reasons, 1)
+        breakdown['agent-hold'] = expected['other-hold']
+        for label, reason in reasons.items():
+            row = self.add('synthetic-' + label)
+            self.tasks.update(row['id'], 1, 'held', dict(reason=reason) if reason else {})
+            expected['other-hold'] += 1
         path = self.root / 'synthetic #snapshot?.sqlite3'
         self.tasks.snapshot(path)
         before = path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())
@@ -242,7 +352,7 @@ class LegacySourcePinTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         self.assertEqual(json.loads(out.getvalue()), {
             'eligible-queued': expected.pop('eligible-queued'), 'eligible-held': expected.pop('eligible-held'),
-            'retained': dict(expected)})
+            'retained': dict(expected), 'other-hold-reasons': breakdown})
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())), before)
 
     def test_dry_run_refuses_journal_sidecars_without_touching_them(self):

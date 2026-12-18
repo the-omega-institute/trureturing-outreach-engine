@@ -471,7 +471,13 @@ def polish(result, directory, env, kind='reply', cancel=None):
     return result
 
 
-def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None):
+def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None,
+            attempt=None):
+    # Each pool job owns its stage until the future completes. Keep the
+    # original exception (especially CleanupUnconfirmed) intact for callers.
+    if attempt is None:
+        attempt = {}
+    attempt['stage'] = 'prepare'
     require(row['id'] not in {'', '.', '..'} and Path(row['id']).name == row['id'], 'Unsafe local task directory')
     if remote:
         require(re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', row['id']), 'Invalid remote task identity')
@@ -492,6 +498,9 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     'Local takeover refused while the original CMA Agent may still execute')
             binding.update(takeover=True, failed_execution=failed_execution_identity(row))
         path = directory / 'binding.json'
+        result_path = directory / 'result.json'
+        if remote and result_path.exists():
+            require(path.is_file(), 'Remote result binding is missing')
         if path.exists():
             require(json.loads(path.read_text()) == binding, 'Run directory belongs to an obsolete task revision')
         else:
@@ -501,7 +510,6 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             return json.loads(staged.read_text())
         context = {k: row['data'][k] for k in ('thread_inputs', 'mailbox_history') if k in row['data']}
         context_path = directory / 'context.json'
-        result_path = directory / 'result.json'
         if context_path.exists() and result_path.exists():
             # Resume: the draft was written against the stored context; a fresh
             # mailbox snapshot always differs in its fetch time. The coordinator's
@@ -513,9 +521,9 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         if not prompt_path.exists() or (not result_path.exists() and
                                         (remote or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
             prompt_path.write_text(prompt(row, config, capacity, remote))
-        result_path = directory / 'result.json'
         events = directory / 'codex.jsonl'
         if not result_path.exists():
+            attempt['stage'] = 'remote'
             cmd = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
                    '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true']
             launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),),
@@ -548,6 +556,7 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     except subprocess.TimeoutExpired:
                         raise ValueError('Local Codex timed out') from None
                     require(code == 0, 'Codex failed; inspect the private run logs')
+        attempt['stage'] = 'parse'
         check_cancelled(cancel)
         session = None
         for line in events.read_text().splitlines():
@@ -557,7 +566,7 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 continue
             if event.get('type') == 'thread.started':
                 session = event.get('thread_id')
-        require(bool(session), 'Missing Codex session id in private run log')
+        require(isinstance(session, str) and session.strip(), 'Missing Codex session id in private run log')
         raw = json.loads(result_path.read_text())
         packet = raw.get('packet')
         if isinstance(packet, dict) and set(packet) == {'artifact'}:
@@ -583,9 +592,18 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         if row['kind'] in {'reply', 'firstcontact'}:
             raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel)
         check_cancelled(cancel)
+        identity = {**binding, 'session_id': session, 'context': context}
+        if remote:
+            fingerprint = digest({**identity, 'result': raw})
+            checked = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
+                                     input=canonical({'action': 'bind-result', 'digest': fingerprint}) + '\n',
+                                     text=True, capture_output=True)
+            require(checked.returncode == 0, checked.stderr.strip() or 'Remote result identity changed')
+        attempt['stage'] = 'preserve'
         result = preserve(raw, row, releases, directory)
-        envelope = control.sign_review({'schema_version': 1, **binding, 'executor': 'local-codex',
-                                        'session_id': session, 'context': context, 'result': result}, control.review_key())
+        attempt['stage'] = 'stage'
+        envelope = control.sign_review({'schema_version': 1, **identity, 'executor': 'local-codex',
+                                        'result': result}, control.review_key())
         (directory / 'local-result.json').write_text(canonical(envelope))
         receipt = control.stage(envelope, 'local-result', releases, directory)
         staged.write_text(canonical(receipt))
@@ -662,7 +680,8 @@ def snapshot(releases, probe=None):
 
 def pool_adapter(args, kinds, releases, opts):
     """Serve Rust's snapshot and dispatch requests using existing local operations."""
-    remote = opts['remote']
+    remote = {**opts['remote'], 'pool_worker': True}
+    opts = {**opts, 'remote': remote}
     cancel = Path(remote['cancel'])
     settings = {**remote, 'action': 'pool', 'workspace': str(args.workspace),
                 'min_parallel': args.min_parallel, 'max_parallel': args.max_parallel,
@@ -670,6 +689,24 @@ def pool_adapter(args, kinds, releases, opts):
     jobs = {}
     failed = []
     cleanup_error = None
+
+    def failure(key, error):
+        stage = 'cleanup' if isinstance(error, CleanupUnconfirmed) else key['stage']
+        name = type(error).__name__
+        if not re.fullmatch(r'[A-Z][a-zA-Z0-9]{0,63}', name):
+            name = 'Exception'
+        # No exception formatting, subprocess argv, response bodies or
+        # tracebacks in the log. Rust projects a bounded private reason.
+        if isinstance(error, json.JSONDecodeError):
+            message = f'Invalid JSON at line {error.lineno} column {error.colno}'
+        else:
+            message = getattr(error, 'github_diagnostic', None) or (error.args[0] if error.args else '')
+        # The scheduler pipe is UTF-8. Even a surrogate-escaped filename
+        # from an exception must not break reporting for the rest of a batch.
+        message = message[:1024].encode('ascii', 'replace').decode() if isinstance(message, str) else ''
+        failed.append({**key, 'stage': stage, 'exception_class': name, 'message': message})
+        print(canonical({'task_id': key['id'], 'revision': key['revision'], 'stage': stage,
+                         'exception_class': name}), flush=True)
 
     def collect(wait=False):
         nonlocal cleanup_error
@@ -681,9 +718,9 @@ def pool_adapter(args, kinds, releases, opts):
                 if error is None:
                     staged += 1
                 else:
-                    failed.append(key)
                     if isinstance(error, CleanupUnconfirmed) and cleanup_error is None:
                         cleanup_error = error
+                    failure(key, error)
         return staged
 
     def stopping():
@@ -703,6 +740,7 @@ def pool_adapter(args, kinds, releases, opts):
                     # The shared cancel file is reserved for operator interruption.
                     collect(wait=True)
                     send({'failed': failed, 'stop': True})
+                    failed = []
                     break
                 with ExitStack() as stack:
                     selected = {}
@@ -725,16 +763,17 @@ def pool_adapter(args, kinds, releases, opts):
                     for task_id in step['start']:
                         if stopping():
                             break
-                        key = {'id': task_id, 'revision': selected[task_id]['revision']}
+                        key = {'id': task_id, 'revision': selected[task_id]['revision'], 'stage': 'prepare'}
                         try:
                             row = prepare(selected[task_id], ledger, config)
                             if stopping():
                                 break
+                            key['stage'] = 'remote'
                             job = workers.submit(execute, row, releases, args.workspace / 'local-runs' / task_id,
-                                                 config, capacity, **opts)
+                                                 config, capacity, attempt=key, **opts)
                             jobs[task_id] = (key, job)
-                        except Exception:
-                            failed.append(key)
+                        except Exception as exc:
+                            failure(key, exc)
             require(scheduler.wait() == 0, 'Native pool scheduler failed')
         finally:
             if cleanup_error is None:
@@ -748,8 +787,18 @@ def pool_adapter(args, kinds, releases, opts):
     finally:
         # A scheduler or pipe failure can race a worker's cleanup response.
         collect(wait=True)
-        if cleanup_error is not None:
-            raise cleanup_error
+        try:
+            if failed:
+                # The scheduler can exit on cancellation before the next snapshot.
+                request = {'action': 'record-failures', 'workspace': str(args.workspace),
+                           'cancel': str(cancel), 'failed': failed}
+                process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                         capture_output=True, env=env_without_review_key())
+                if cleanup_error is None:
+                    require(process.returncode == 0, 'Could not record final pool failures')
+        finally:
+            if cleanup_error is not None:
+                raise cleanup_error
 
 
 def main(argv=None):
@@ -836,4 +885,9 @@ def list_or_run(args, kinds, opts):
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except CleanupUnconfirmed:
+        # The pool already emitted a closed diagnostic. Do not echo a worker
+        # traceback or a chained exception through the command-line entry point.
+        raise SystemExit(2) from None

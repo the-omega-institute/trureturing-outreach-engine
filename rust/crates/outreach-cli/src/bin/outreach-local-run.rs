@@ -2,7 +2,7 @@
 //! for ordered IDs and dispatches to the very same execute() as a single run.
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
-    local_pool::{Candidate, MAX_FAILURES, Pool},
+    local_pool::{Candidate, MAX_FAILURES, Pool, failure_message},
     object, string,
 };
 use outreach_live::local_run::{
@@ -85,7 +85,7 @@ fn diagnostic(dir: &Path, revision: u64, cancel: &Path) -> PathBuf {
     dir.join(format!("r{revision}-nyxid-{}", &session[..16]))
 }
 
-fn write_diagnostic(path: &Path, class: &NyxRejection) -> Result<()> {
+fn write_diagnostic(path: &Path, class: &NyxRejection, pool: bool) -> Result<()> {
     let dir = path.parent().ok_or("Missing diagnostic directory")?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -99,7 +99,12 @@ fn write_diagnostic(path: &Path, class: &NyxRejection) -> Result<()> {
             class.error_code.map_or(Value::Null, Value::from),
         ),
     ]);
-    if let Some(message) = &class.message {
+    let message = class.message.as_deref();
+    if let Some(message) = if pool {
+        message.and_then(pool_nyx_message)
+    } else {
+        message
+    } {
         value["message"] = string(message);
     }
     writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
@@ -107,25 +112,102 @@ fn write_diagnostic(path: &Path, class: &NyxRejection) -> Result<()> {
     Ok(())
 }
 
-fn record_failure(runs: &Path, task: &Candidate, cancel: &Path) -> Result<()> {
+fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value) -> Result<()> {
     let dir = attempts(runs, task)?;
     fs::create_dir_all(&dir)?;
     let detail = diagnostic(&dir, task.revision, cancel);
-    // Exclusive creation counts concurrent reports without a read/modify/write race.
+    let stage = failure["stage"]
+        .as_str()
+        .filter(|s| {
+            matches!(
+                *s,
+                "prepare" | "remote" | "parse" | "preserve" | "stage" | "cleanup"
+            )
+        })
+        .unwrap_or("remote");
+    let class = failure["exception_class"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("Exception");
+    let message = failure_message(stage, class, failure["message"].as_str().unwrap_or(""));
+    let mut value = object([
+        ("stage", string(stage)),
+        ("exception_class", string(class)),
+        ("message", string(message)),
+    ]);
+    // Only the matching worker can supply a provider diagnosis. Never copy
+    // arbitrary fields from a file in a run directory into the marker.
+    let worker = matches!(stage, "remote" | "cleanup")
+        && detail
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 4096);
+    if worker
+        && let Ok(raw) = fs::read_to_string(&detail)
+        && let Ok(parsed) = CanonValue::parse(&raw)
+    {
+        let nyx = parsed.into_value();
+        for key in ["http_status", "error_code"] {
+            value[key] = nyx[key].as_u64().map_or(Value::Null, Value::from);
+        }
+        if let Some(reason) = nyx["message"].as_str().and_then(pool_nyx_message) {
+            value["nyxid_message"] = string(reason);
+        }
+    }
+    // Install complete, owner-only markers without a read/modify/write race.
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
     for number in 1..=MAX_FAILURES {
-        let path = marker(&dir, task, number);
-        match File::create_new(&path) {
+        match file.persist_noclobber(marker(&dir, task, number)) {
             Ok(_) => {
-                if detail.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    // If the move fails the marker still counts and the
-                    // original private diagnostic remains available.
-                    let _ = fs::rename(detail, path);
+                if worker {
+                    let _ = fs::remove_file(detail);
                 }
                 break;
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => file = e.file,
+            Err(e) => return Err(e.error.into()),
         }
+    }
+    Ok(())
+}
+
+fn pool_nyx_message(message: &str) -> Option<&str> {
+    match message {
+        "Validation error: command too long"
+        | "Validation error: command must not exceed 8192 characters" => Some(message),
+        s if s.starts_with("Forbidden: Command contains a blocked pattern") => {
+            Some("Forbidden: Command contains a blocked pattern")
+        }
+        _ => None,
+    }
+}
+
+fn record_failures(runs: &Path, rows: &Value, cancel: &Path) -> Result<Vec<Candidate>> {
+    let failed = candidates(rows)?;
+    for (index, task) in failed.iter().enumerate() {
+        record_failure(runs, task, cancel, &rows[index])?;
+    }
+    Ok(failed)
+}
+
+// Called under the executor's per-task flock, before the first upload.
+// A failed preserve has no signed envelope to bind the session on retry.
+fn bind_result(dir: &Path, digest: &str) -> Result<()> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid result digest".into());
+    }
+    let path = dir.join("parsed.sha256");
+    if path.is_symlink() {
+        return Err("Unsafe result digest".into());
+    }
+    if path.try_exists()? {
+        if fs::read_to_string(path)? != digest {
+            return Err("Remote result identity changed".into());
+        }
+    } else {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(digest.as_bytes())?;
+        file.persist_noclobber(path)?;
     }
     Ok(())
 }
@@ -177,10 +259,7 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
     while !cancel.try_exists()? {
         emit(string("snapshot"))?;
         let snapshot = read()?;
-        let failed = candidates(&snapshot["failed"])?;
-        for task in &failed {
-            record_failure(&runs, task, cancel)?;
-        }
+        let failed = record_failures(&runs, &snapshot["failed"], cancel)?;
         if snapshot["stop"] == true {
             break;
         }
@@ -204,7 +283,7 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
                 exec.free_percent().unwrap_or_else(|error| {
                     // Probes are pool-wide and must never cost a task an attempt.
                     if let Some(class) = error.downcast_ref::<NyxRejection>() {
-                        let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class);
+                        let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class, true);
                     }
                     None
                 })
@@ -235,8 +314,16 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
 fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
-    let exec = Nyx::new(required("service")?, required("principal")?);
+    if request["action"] == "bind-result" {
+        return bind_result(&env::current_dir()?, required("digest")?);
+    }
     let cancel = Path::new(required("cancel")?);
+    if request["action"] == "record-failures" {
+        let runs = Path::new(required("workspace")?).join("local-runs");
+        record_failures(&runs, &request["failed"], cancel)?;
+        return Ok(());
+    }
+    let exec = Nyx::new(required("service")?, required("principal")?);
     let interval = Duration::from_secs(
         request["poll_seconds"]
             .as_u64()
@@ -283,7 +370,7 @@ fn run() -> Result<()> {
             .or_else(|| error.source()?.downcast_ref())
         && let Ok(path) = detail()
     {
-        let _ = write_diagnostic(&path, class);
+        let _ = write_diagnostic(&path, class, request["pool_worker"] == true);
     }
     result
 }
@@ -305,6 +392,7 @@ fn report(result: Result<()>) -> ExitCode {
             | "Remote Codex timed out"
             | "Remote task is already reserved"
             | "Remote Codex failed; inspect private run logs"
+            | "Remote result identity changed"
             | "Unsafe remote root"
             | BLOCKED_COMMAND_ERROR
             | "Codex output checksum mismatch" => &message,
@@ -324,6 +412,14 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn failure() -> Value {
+        object([
+            ("exception_class", string("ValueError")),
+            ("stage", string("remote")),
+            ("message", string("Remote execution failed")),
+        ])
+    }
+
     #[test]
     fn only_unconfirmed_cleanup_exits_with_code_two() {
         assert_eq!(
@@ -335,6 +431,50 @@ mod tests {
             ExitCode::FAILURE
         );
         assert_eq!(report(Ok(())), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn marker_rejects_untrusted_free_text_and_preserves_existing_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let task = Candidate {
+            id: "job".into(),
+            revision: 2,
+        };
+        let cancel = runs.join("stop");
+        let dir = attempts(runs, &task).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let first = marker(&dir, &task, 1);
+        fs::write(&first, "prior").unwrap();
+        let mut bad = failure();
+        bad["exception_class"] = string("secret\nClass");
+        bad["stage"] = string("secret");
+        bad["message"] = string("secret");
+        let detail = diagnostic(&dir, task.revision, &cancel);
+        fs::write(&detail, r#"{"error_code":1008,"http_status":400,"message":"Validation error: secret","secret":"secret"}"#).unwrap();
+        record_failure(runs, &task, &cancel, &bad).unwrap();
+        let raw = fs::read_to_string(marker(&dir, &task, 2)).unwrap();
+        assert_eq!(fs::read_to_string(first).unwrap(), "prior");
+        assert!(!raw.contains("secret"));
+        let value = CanonValue::parse(&raw).unwrap().into_value();
+        assert_eq!(value["exception_class"], "Exception");
+        assert_eq!(value["stage"], "remote");
+        assert_eq!(value["http_status"], 400);
+        assert_eq!(value["error_code"], 1008);
+    }
+
+    #[test]
+    fn result_binding_is_immutable_across_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            bind_result(dir.path(), &"a".repeat(64)).unwrap();
+        }
+        assert!(bind_result(dir.path(), &"b".repeat(64)).is_err());
+        assert!(bind_result(dir.path(), "not a digest").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("parsed.sha256")).unwrap(),
+            "a".repeat(64)
+        );
     }
 
     #[test]
@@ -356,16 +496,25 @@ mod tests {
                 error_code: Some(1008),
                 message: Some("Validation error: command too long".into()),
             },
+            true,
         )
         .unwrap();
-        let original = fs::read(&detail).unwrap();
-        record_failure(&runs, &task, &other).unwrap();
-        assert!(fs::read(marker(&dir, &task, 1)).unwrap().is_empty());
-        record_failure(&runs, &task, &first).unwrap();
-        assert_eq!(fs::read(marker(&dir, &task, 2)).unwrap(), original);
+        let read_marker = |n| {
+            CanonValue::parse(&fs::read_to_string(marker(&dir, &task, n)).unwrap())
+                .unwrap()
+                .into_value()
+        };
+        record_failure(&runs, &task, &other, &failure()).unwrap();
+        assert_eq!(read_marker(1), failure());
+        record_failure(&runs, &task, &first, &failure()).unwrap();
+        let mut expected = failure();
+        expected["http_status"] = Value::from(400);
+        expected["error_code"] = Value::from(1008);
+        expected["nyxid_message"] = string("Validation error: command too long");
+        assert_eq!(read_marker(2), expected);
         assert!(!detail.exists());
-        record_failure(&runs, &task, &first).unwrap();
-        assert!(fs::read(marker(&dir, &task, 3)).unwrap().is_empty());
+        record_failure(&runs, &task, &first, &failure()).unwrap();
+        assert_eq!(read_marker(3), failure());
     }
 
     #[test]
@@ -379,10 +528,10 @@ mod tests {
         };
         for _ in 0..3 {
             assert!(available(&runs, &task));
-            record_failure(&runs, &task, &cancel).unwrap();
+            record_failure(&runs, &task, &cancel, &failure()).unwrap();
         }
         assert!(!available(&runs, &task));
-        record_failure(&runs, &task, &cancel).unwrap();
+        record_failure(&runs, &task, &cancel, &failure()).unwrap();
         assert_eq!(runs.join("job/attempts").read_dir().unwrap().count(), 3);
         task.revision = 5;
         assert!(available(&runs, &task));
@@ -391,6 +540,6 @@ mod tests {
         assert!(available(&runs, &task));
         task.id = "../other".into();
         assert!(!available(&runs, &task));
-        assert!(record_failure(&runs, &task, &cancel).is_err());
+        assert!(record_failure(&runs, &task, &cancel, &failure()).is_err());
     }
 }

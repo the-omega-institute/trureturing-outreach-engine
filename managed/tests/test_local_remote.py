@@ -23,6 +23,10 @@ from test_local_run import LocalReleases
 from test_tasks import request, use_fixture_workflow_revisions
 
 
+PRIVATE = ('https://operator:synthetic-password@example.invalid/?token=ghp_must-not-leak '
+           'Authorization: Bearer must-not-leak\nprivate prompt ' + 'x' * 3000)
+
+
 NYX = r'''#!/bin/sh
 set -e
 test "$#" = 7
@@ -111,10 +115,15 @@ class PoolLog(io.StringIO):
     def __init__(self, observe):
         super().__init__()
         self.observe = observe
+        self.failures = []
 
     def write(self, text):
         if text.strip():
-            self.observe(json.loads(text))
+            event = json.loads(text)
+            if 'stage' in event:
+                self.failures.append(event)
+            else:
+                self.observe(event)
         return super().write(text)
 
 
@@ -395,9 +404,7 @@ esac
         self.assertIsNone(steps[0]['free_percent'])
         for text in ('error_code', 'http_status', 'secret', 'private input'):
             self.assertNotIn(text, log.getvalue())
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assert_failure(log, 'remote', 'GateError', 'Remote execution failed', http_status=400, error_code=1008)
         self.assertEqual(json.loads((self.workspace / 'nyxid-pool.json').read_text()),
                          {'http_status': 429, 'error_code': 1012})
         self.assertEqual(list(self.remote.iterdir()), [])
@@ -410,45 +417,191 @@ esac
             steps.append(status)
             if len(steps) >= 8:
                 signal.raise_signal(signal.SIGTERM)
-        with redirect_stdout(PoolLog(observe)), self.assertRaisesRegex(
+        with redirect_stdout(PoolLog(observe)) as log, self.assertRaisesRegex(
                 local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['starting'] for s in steps), 1)
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(json.loads(record.read_text()), {'http_status': 400, 'error_code': 1008})
+        self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',
+                            http_status=400, error_code=1008)
         self.assertTrue((self.remote / '.job-1.lock').is_dir())
 
-    def assert_plain_pool_failure(self):
+    def assert_failure(self, log, stage, name, message, **extra):
+        self.assertEqual(log.failures, [dict(task_id=self.directory.name, revision=1, stage=stage,
+                                             exception_class=name)])
+        record, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(record.name, 'r1-1')
+        self.assertEqual(record.stat().st_mode & 0o077, 0)
+        text = record.read_text()
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertEqual(json.loads(text), dict(stage=stage, exception_class=name, message=message, **extra))
+        for value in ('must-not-leak', 'synthetic-password', 'ghp_', 'Bearer', 'private prompt', 'https://'):
+            self.assertNotIn(value, text + log.getvalue())
+
+    def assert_pool_failure(self, stage, name, message, kind='research'):
         steps = []
         def observe(status):
             steps.append(status)
             if status['failed'] or len(steps) >= 15:
                 signal.raise_signal(signal.SIGTERM)
-        with redirect_stdout(PoolLog(observe)):
-            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', kind, '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['failed'] for s in steps), 1)
-        record, = (self.directory / 'attempts').iterdir()
-        self.assertEqual(record.name, 'r1-1')
-        self.assertEqual(record.read_bytes(), b'')
-        self.assertEqual(list(self.remote.iterdir()), [])
+        self.assert_failure(log, stage, name, message)
+        if self.remote.exists():
+            self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_pool_preparation_error_drops_arbitrary_input(self):
+        with patch.object(local_run, 'prepare', side_effect=ValueError('Workflow changed ' + PRIVATE)):
+            self.assert_pool_failure('prepare', 'ValueError', 'Workflow changed')
+        self.assertFalse((self.directory / 'binding.json').exists())
+
+    def test_pool_reports_every_failure_in_a_batch_with_malformed_text(self):
+        original = operator_snapshot.read
+        def read(*args):
+            ledger = original(*args)
+            ledger.tasks.add(request('job-2', 'writer'))
+            return ledger
+        def prepare(row, *_):
+            if row['id'] == 'job-1':
+                raise ValueError('\udcff' + PRIVATE)
+            raise PermissionError(PRIVATE)
+        def observe(status):
+            if status['failed'] or status['starting'] == 0:
+                signal.raise_signal(signal.SIGTERM)
+        with patch.object(operator_snapshot, 'read', side_effect=read), \
+             patch.object(local_run, 'prepare', side_effect=prepare), redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '2', '--max-parallel', '2'])
+        self.assertEqual(len(log.failures), 2)
+        for task, name, message in [('job-1', 'ValueError', 'Task preparation failed'),
+                                    ('job-2', 'PermissionError', 'Permission denied')]:
+            self.assertIn(dict(task_id=task, revision=1, stage='prepare', exception_class=name), log.failures)
+            marker = self.directory.parent / task / 'attempts/r1-1'
+            self.assertEqual(json.loads(marker.read_text()), dict(stage='prepare', exception_class=name,
+                                                                 message=message))
+
+    def test_pool_remote_error_does_not_format_command_or_stderr(self):
+        error = subprocess.CalledProcessError(7, ['codex', PRIVATE], stderr=PRIVATE)
+        with patch.object(local_run, 'execute', side_effect=error):
+            self.assert_pool_failure('remote', 'CalledProcessError', 'Remote execution failed')
+
+    def test_pool_parse_error_keeps_location_only(self):
+        (self.home / 'hold').write_text('{\n' + PRIVATE)
+        self.assert_pool_failure('parse', 'JSONDecodeError', 'Invalid JSON at line 2 column 1')
+        self.assertFalse((self.directory / 'local-result.json').exists())
+
+    def test_pool_shortnote_contract_failure_after_successful_download(self):
+        self.directory = self.workspace / 'local-runs/job-2'
+        note = request('job-2', 'writer', 'shortnote')
+        note['inputs']['note_round'] = 'draft'
+        original = operator_snapshot.read
+        def read(*args):
+            ledger = original(*args)
+            ledger.tasks.add(note)
+            return ledger
+        (self.home / 'codex').write_text(CODEX.replace('job-1', 'job-2'))
+        with patch.object(operator_snapshot, 'read', side_effect=read):
+            self.assert_pool_failure('preserve', 'GateError', 'Short note needs source and PDF', 'shortnote')
+        self.assertTrue((self.directory / 'result.json').is_file())
+        self.assertTrue((self.directory / 'deliverables/example.txt').is_file())
+        self.assertFalse((self.directory / 'local-result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+
+    def retry_without_codex(self):
+        (self.home / 'args').unlink(missing_ok=True)
+        (self.home / 'codex-failure').touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['staged'] or status['failed'] or len(steps) >= 8:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(log.failures, [])
+        self.assertEqual(sum(step['staged'] for step in steps), 1)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertTrue((self.directory / 'staged.json').exists())
+        envelope = json.loads((self.directory / 'local-result.json').read_text())
+        self.assertEqual(envelope['session_id'], 'remote-session')
+        self.assertEqual(envelope['request_hash'], self.row['request_hash'])
+        self.assertEqual(self.pointer, self.releases.body)
+
+    def test_preexisting_download_needs_its_binding_and_keeps_old_attempt(self):
+        attempts = self.directory / 'attempts'
+        attempts.mkdir(parents=True)
+        (attempts / 'r1-1').touch()
+        (self.directory / 'context.json').write_text('{}')
+        (self.directory / 'codex.jsonl').write_text('{"type":"thread.started","thread_id":"remote-session"}\n')
+        (self.directory / 'result.json').write_text(json.dumps(dict(schema_version=1, task_id='job-1',
+            outcome='completed', report='Checked.', artifacts=[], packet=None)))
+        with self.assertRaisesRegex(ValueError, 'binding is missing'):
+            local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+        binding = dict(task_id='job-1', task_revision=1, request_hash=self.row['request_hash'])
+        (self.directory / 'binding.json').write_text(json.dumps(binding))
+        self.retry_without_codex()
+        self.assertEqual(list(attempts.iterdir()), [attempts / 'r1-1'])
+        self.assertEqual((attempts / 'r1-1').read_bytes(), b'')
+        self.assertTrue((self.directory / 'parsed.sha256').is_file())
+
+    def test_pool_preserve_retry_uses_verified_download_and_original_session(self):
+        raw = b'fixture-output\n'
+        asset = dict(name='example.txt', role='evidence', agent_path='deliverables/example.txt',
+                     release_tag='outreach-task-job-1', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        (self.home / 'codex').write_text(CODEX.replace('"artifacts":[]', '"artifacts":' + json.dumps([asset])))
+        error = RuntimeError('GitHub release operation failed: ' + PRIVATE)
+        error.github_diagnostic = 'gh release upload HTTP 503'
+        with patch.object(self.releases, 'preserve_task', side_effect=error) as upload:
+            self.assert_pool_failure('preserve', 'RuntimeError', 'gh release upload HTTP 503')
+        upload.assert_called_once()
+        self.assertFalse((self.directory / 'local-result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+        self.assertEqual((self.directory / 'parsed.sha256').stat().st_mode & 0o077, 0)
+        with patch.object(local_run, 'preserve') as preserve:
+            for filename, changed in [('codex.jsonl', dict(type='thread.started', thread_id='another-session')),
+                                      ('context.json', dict(thread_inputs={'changed': True})),
+                                      ('result.json', dict(report='changed'))]:
+                with self.subTest(filename=filename):
+                    path = self.directory / filename
+                    original = path.read_bytes()
+                    path.write_text(json.dumps(changed))
+                    with self.assertRaisesRegex(ValueError, 'identity changed'):
+                        local_run.execute(self.row, self.releases, self.directory, {}, None, remote={'service': 'fixture'})
+                    path.write_bytes(original)
+            for change in [dict(request_hash='0' * 64), dict(revision=2)]:
+                with self.assertRaisesRegex(ValueError, 'obsolete task revision'):
+                    local_run.execute({**self.row, **change}, self.releases, self.directory, {}, None,
+                                      remote={'service': 'fixture'})
+            preserve.assert_not_called()
+        self.retry_without_codex()
+        self.assertEqual(self.releases.files[asset['release_tag'], asset['name']], raw)
 
     def test_recovered_rejections_do_not_label_a_later_python_staging_failure(self):
         (self.home / 'retry-poll').touch()
         (self.home / 'retry-cleanup').touch()
-        with patch.object(control, 'stage', side_effect=ValueError('staging')) as stage:
-            self.assert_plain_pool_failure()
+        upload = self.releases.upload
+        def lose_reply(path):
+            upload(path)
+            raise TimeoutError(PRIVATE)
+        with patch.object(self.releases, 'upload', side_effect=lose_reply) as stage:
+            self.assert_pool_failure('stage', 'TimeoutError', 'Operation timed out')
         stage.assert_called_once()
         self.assertTrue((self.home / 'retried-poll').exists())
         self.assertTrue((self.home / 'retried-cleanup').exists())
         self.assertTrue((self.directory / 'result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+        envelope = (self.directory / 'local-result.json').read_bytes()
+        uploaded = dict(self.releases.assets)
+        self.retry_without_codex()
+        self.assertEqual((self.directory / 'local-result.json').read_bytes(), envelope)
+        self.assertEqual(self.releases.assets, uploaded)
 
     def test_cleanup_503_does_not_label_a_codex_failure(self):
         (self.home / 'codex-failure').touch()
         (self.home / 'retry-cleanup').touch()
-        self.assert_plain_pool_failure()
+        self.assert_pool_failure('remote', 'GateError', 'Remote Codex failed')
         self.assertTrue((self.home / 'retried-cleanup').exists())
         self.assertEqual((self.directory / 'codex.stderr.log').read_text(), 'fixture-stderr\n')
         self.assertFalse((self.directory / 'result.json').exists())
@@ -537,19 +690,19 @@ esac
             started.append(row['id'])
             barrier.wait()
             if row['id'] == 'job-1':
-                raise local_run.CleanupUnconfirmed('fixture')
+                raise local_run.CleanupUnconfirmed('fixture ' + PRIVATE)
             # Keep the sibling in flight through the next scheduler poll.
             time.sleep(1.5)
             finished.append((row['id'], Path(remote['cancel']).exists()))
         with patch.object(operator_snapshot, 'read', side_effect=read) as reads, \
-             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(io.StringIO()), \
+             patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(PoolLog(lambda _: None)) as log, \
              self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'fixture'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '2', '--max-parallel', '2'])
         self.assertCountEqual(started, ['job-1', 'job-2'])
         self.assertEqual(finished, [('job-2', False)])
         reads.assert_called_once()
-        self.assertTrue((self.directory / 'attempts/r1-1').is_file())
+        self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed')
 
     def test_scheduler_failure_still_reports_in_flight_cleanup_failure(self):
         scheduler = self.home / 'scheduler'
@@ -644,7 +797,7 @@ exit 1
         args = ['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                 '--min-parallel', '1', '--max-parallel', '1']
         original = operator_snapshot.read
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for number, sig in enumerate((signal.SIGINT, signal.SIGTERM), 1):
             previous = signal.getsignal(sig)
             with (self.directory / '.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -663,7 +816,12 @@ exit 1
                         signal.raise_signal(sig)
                 with patch.object(operator_snapshot, 'read', side_effect=read), redirect_stdout(PoolLog(observe)) as log:
                     local_run.main(args)
-                steps = [json.loads(line) for line in log.getvalue().splitlines()]
+                steps = [s for line in log.getvalue().splitlines() if 'starting' in (s := json.loads(line))]
+                self.assertEqual(log.failures, [dict(task_id='job-1', revision=1, stage='remote',
+                                                     exception_class='GateError')])
+                marker = self.directory / 'attempts' / f'r1-{number}'
+                self.assertEqual(json.loads(marker.read_text()), dict(stage='remote', exception_class='GateError',
+                                                                     message='Remote run interrupted'))
                 self.assertEqual([s['starting'] for s in steps[:3]], [0, 0, 1])
                 self.assertEqual(sum(s['starting'] for s in steps), 1)
                 self.assertEqual(len(seen), 3)

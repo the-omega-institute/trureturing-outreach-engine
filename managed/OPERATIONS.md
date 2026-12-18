@@ -749,16 +749,9 @@ at most one worker per subsequent sample up to the maximum. Falling memory
 never stops active work. Each JSON status line reports counts, snapshot
 health (`null` when skipped) and the free percentage when sampled.
 
-The list and pool check the current workflow, source, parent, owner and thread
-gates on each snapshot, including rows outside the coordinator's local check
-window. The list keeps its tabular output and reports a nonzero `skipped_gate`
-count on stderr. The pool reports `skipped_gate` and `skipped_prepare` in its
-status. A later preparation refusal (for example during mailbox hydration)
-starts a five-minute cooldown. Neither kind of skip consumes an attempt.
-
-Worker failures also start a five-minute cooldown for that task revision.
-The pool stops retrying after three worker failures, including across
-pool restarts. Each worker failure creates one numbered marker under
+Failed preparation or execution starts a five-minute cooldown for that task
+revision. The pool stops retrying after three failures, including across
+pool restarts. Each failure creates one numbered marker under
 `local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`

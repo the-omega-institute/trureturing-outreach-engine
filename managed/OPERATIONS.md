@@ -498,6 +498,14 @@ with the configured private data checkout and an authenticated GitHub CLI.
 
 ## Upstream short-note reconciliation
 
+The timed `pipeline-notes` lane derives first contacts and Mathesis handoffs
+from source-linked scenario 3 notes in `approved`, `handoff-ready` or `verified`
+state with a PASS, a completed result and an eligible final round. With
+`firstcontact` enabled, notes with no first-contact row run first. Notes with
+any existing row still run for Mathesis and legacy contact reconciliation.
+Each group visits deferred notes first in saved order. Source and recipient
+checks still apply before creation.
+
 From the engine root, inspect a standalone SQLite snapshot of the private ledger.
 As with the Rust snapshot reader, a `-wal` or `-journal` file makes the
 snapshot ineligible. Use a consistent backup and leave live files in place.

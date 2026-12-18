@@ -12,6 +12,13 @@ pub struct Candidate {
     pub revision: u64,
 }
 
+pub fn valid_origin(origin: &str) -> bool {
+    static ORIGIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$").unwrap()
+    });
+    ORIGIN.is_match(origin)
+}
+
 /// Exception text can contain a whole prompt, a command or a signed URL.
 /// Project known reasons and bounded numeric facts, never copy an unknown tail.
 pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
@@ -28,9 +35,6 @@ pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
     }
     if let Some(m) = GITHUB.find(message) {
         return m.as_str().to_owned();
-    }
-    if let Some(status) = STATUS.captures(message) {
-        return format!("HTTP {}", &status[1]);
     }
     for reason in [
         "Workflow changed",
@@ -79,6 +83,9 @@ pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
         if message.starts_with(reason) {
             return reason.to_owned();
         }
+    }
+    if let Some(status) = STATUS.captures(message) {
+        return format!("HTTP {}", &status[1]);
     }
     match class {
         "TimeoutError" | "TimeoutExpired" => "Operation timed out",
@@ -190,7 +197,15 @@ mod tests {
                 "Invalid CMA result contract",
             ),
             ("gh release upload HTTP 503", "gh release upload HTTP 503"),
-            ("GitHub release operation failed: (HTTP 429)", "HTTP 429"),
+            (
+                "GitHub release operation failed: (HTTP 429)",
+                "GitHub release operation failed",
+            ),
+            ("provider response (HTTP 429)", "HTTP 429"),
+            (
+                "Invalid CMA result contract: unexpected HTTP 404 in input",
+                "Invalid CMA result contract",
+            ),
             ("", "Result validation or artifact preservation failed"),
         ] {
             let message = format!("{input} {private}{}", "a".repeat(4096));
@@ -198,6 +213,28 @@ mod tests {
             assert_eq!(reason, expected);
             assert!(reason.len() <= 128);
             assert!(!reason.contains(char::is_control));
+        }
+    }
+
+    #[test]
+    fn origin_accepts_only_bounded_source_locations() {
+        for valid in [
+            "control.py:123 validate_result",
+            &format!("{}.py:123456 _{}", "a".repeat(40), "b".repeat(63)),
+        ] {
+            assert!(valid_origin(valid));
+        }
+        for invalid in [
+            "/private/control.py:1 validate",
+            "control.py:1 validate\n",
+            "control.py:1 <lambda>",
+            "control.py:1 1validate",
+            "control.py:1234567 validate",
+            "Control.py:1 validate",
+            &format!("{}.py:1 validate", "a".repeat(41)),
+            &format!("control.py:1 {}", "b".repeat(65)),
+        ] {
+            assert!(!valid_origin(invalid));
         }
     }
 

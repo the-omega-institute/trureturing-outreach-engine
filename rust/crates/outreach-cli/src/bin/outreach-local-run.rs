@@ -2,7 +2,7 @@
 //! for ordered IDs and dispatches to the very same execute() as a single run.
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
-    local_pool::{Candidate, MAX_FAILURES, Pool, failure_message},
+    local_pool::{Candidate, MAX_FAILURES, Pool, failure_message, valid_origin},
     object, string,
 };
 use outreach_live::local_run::{
@@ -135,6 +135,9 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
         ("exception_class", string(class)),
         ("message", string(message)),
     ]);
+    if let Some(origin) = failure["origin"].as_str().filter(|s| valid_origin(s)) {
+        value["origin"] = string(origin);
+    }
     // Only the matching worker can supply a provider diagnosis. Never copy
     // arbitrary fields from a file in a run directory into the marker.
     let worker = matches!(stage, "remote" | "cleanup")
@@ -192,22 +195,68 @@ fn record_failures(runs: &Path, rows: &Value, cancel: &Path) -> Result<Vec<Candi
 
 // Called under the executor's per-task flock, before the first upload.
 // A failed preserve has no signed envelope to bind the session on retry.
-fn bind_result(dir: &Path, digest: &str) -> Result<()> {
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn bind_result(dir: &Path, digest: &str, source: &str, parsed: Option<&str>) -> Result<()> {
+    if [digest, source]
+        .iter()
+        .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err("Invalid result digest".into());
     }
     let path = dir.join("parsed.sha256");
-    if path.is_symlink() {
-        return Err("Unsafe result digest".into());
+    let cache = dir.join("parsed.json");
+    if path.is_symlink() || cache.is_symlink() {
+        return Err("Unsafe result cache".into());
     }
-    if path.try_exists()? {
-        if fs::read_to_string(path)? != digest {
+    // Retain the original download check even when we skip normalization.
+    // Older bindings cover just identity and normalized result.
+    let bound = sha256(format!("{digest}{source}").as_bytes());
+    let saved = path
+        .try_exists()?
+        .then(|| fs::read_to_string(&path))
+        .transpose()?;
+    if cache.try_exists()? {
+        if parsed.is_some() || saved.as_deref() != Some(&bound) {
             return Err("Remote result identity changed".into());
         }
-    } else {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(digest.as_bytes())?;
-        file.persist_noclobber(path)?;
+        return Ok(());
+    }
+    let raw = parsed.ok_or("Remote result identity changed")?;
+    if saved
+        .as_deref()
+        .is_some_and(|old| old != digest && old != bound)
+    {
+        return Err("Remote result identity changed".into());
+    }
+    // Install the digest first. An interrupted write leaves a verifiable
+    // digest-only binding, never an unbound normalized result.
+    let mut result = tempfile::NamedTempFile::new_in(dir)?;
+    result.write_all(raw.as_bytes())?;
+    let mut checksum = tempfile::NamedTempFile::new_in(dir)?;
+    checksum.write_all(bound.as_bytes())?;
+    checksum.persist(path)?;
+    result.persist_noclobber(cache)?;
+    Ok(())
+}
+
+// A missing result.json starts a fresh remote execution under the adapter's
+// task lock. A previous polish/body.txt belongs to the old draft too.
+fn supersede_parsed(dir: &Path) -> Result<()> {
+    let files = ["parsed.sha256", "parsed.json", "polish"];
+    let present = |path: &Path| -> io::Result<bool> { Ok(path.is_symlink() || path.try_exists()?) };
+    'number: for n in 1.. {
+        let targets = files.map(|file| dir.join(format!("{file}.superseded-{n}")));
+        for target in &targets {
+            if present(target)? {
+                continue 'number;
+            }
+        }
+        for (file, target) in files.into_iter().zip(targets) {
+            let path = dir.join(file);
+            if present(&path)? {
+                fs::rename(path, target)?;
+            }
+        }
+        break;
     }
     Ok(())
 }
@@ -315,7 +364,12 @@ fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
     if request["action"] == "bind-result" {
-        return bind_result(&env::current_dir()?, required("digest")?);
+        return bind_result(
+            &env::current_dir()?,
+            required("digest")?,
+            required("source")?,
+            request["parsed"].as_str(),
+        );
     }
     let cancel = Path::new(required("cancel")?);
     if request["action"] == "record-failures" {
@@ -361,7 +415,9 @@ fn run() -> Result<()> {
     if let Ok(path) = detail() {
         let _ = fs::remove_file(path);
     }
-    let result = runner.execute(&strings(&request["argv"])?);
+    let argv = strings(&request["argv"])?;
+    supersede_parsed(&directory)?;
+    let result = runner.execute(&argv);
     // Diagnostics are best effort. In particular a write failure must never
     // hide an unconfirmed cleanup or change the scheduler's stop signal.
     if let Err(error) = &result
@@ -448,6 +504,7 @@ mod tests {
         fs::write(&first, "prior").unwrap();
         let mut bad = failure();
         bad["exception_class"] = string("secret\nClass");
+        bad["origin"] = string("check.py:9 validate\nsecret");
         bad["stage"] = string("secret");
         bad["message"] = string("secret");
         let detail = diagnostic(&dir, task.revision, &cancel);
@@ -458,6 +515,7 @@ mod tests {
         assert!(!raw.contains("secret"));
         let value = CanonValue::parse(&raw).unwrap().into_value();
         assert_eq!(value["exception_class"], "Exception");
+        assert!(value.get("origin").is_none());
         assert_eq!(value["stage"], "remote");
         assert_eq!(value["http_status"], 400);
         assert_eq!(value["error_code"], 1008);
@@ -466,15 +524,18 @@ mod tests {
     #[test]
     fn result_binding_is_immutable_across_retries() {
         let dir = tempfile::tempdir().unwrap();
-        for _ in 0..2 {
-            bind_result(dir.path(), &"a".repeat(64)).unwrap();
-        }
-        assert!(bind_result(dir.path(), &"b".repeat(64)).is_err());
-        assert!(bind_result(dir.path(), "not a digest").is_err());
-        assert_eq!(
-            fs::read_to_string(dir.path().join("parsed.sha256")).unwrap(),
-            "a".repeat(64)
-        );
+        let first = "a".repeat(64);
+        let source = "b".repeat(64);
+        let path = dir.path().join("parsed.sha256");
+        bind_result(dir.path(), &first, &source, Some("{}")).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        bind_result(dir.path(), &first, &source, None).unwrap();
+        assert!(bind_result(dir.path(), &source, &source, None).is_err());
+        assert!(bind_result(dir.path(), &first, &first, None).is_err());
+        assert!(bind_result(dir.path(), "not a digest", &source, None).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        fs::remove_file(path).unwrap();
+        assert!(bind_result(dir.path(), &first, &source, None).is_err());
     }
 
     #[test]
@@ -504,8 +565,10 @@ mod tests {
                 .unwrap()
                 .into_value()
         };
-        record_failure(&runs, &task, &other, &failure()).unwrap();
-        assert_eq!(read_marker(1), failure());
+        let mut located = failure();
+        located["origin"] = string("local_run.py:555 execute");
+        record_failure(&runs, &task, &other, &located).unwrap();
+        assert_eq!(read_marker(1), located);
         record_failure(&runs, &task, &first, &failure()).unwrap();
         let mut expected = failure();
         expected["http_status"] = Value::from(400);

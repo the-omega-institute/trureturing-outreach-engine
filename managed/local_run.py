@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -60,6 +61,14 @@ NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
 
 class CleanupUnconfirmed(RuntimeError):
     """The remote operator must reconcile the saved run before another attempt."""
+
+
+def exit_cleanup(error):
+    message = error.args[0] if error.args and isinstance(error.args[0], str) else ''
+    line = message.splitlines()[0] if message else ''
+    if re.match(r'^Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+\b', line):
+        print(line, file=sys.stderr)
+    raise SystemExit(2) from None
 
 
 # Local runs need network for gh/Release reads (selected attachments, pinned
@@ -471,6 +480,28 @@ def polish(result, directory, env, kind='reply', cancel=None):
     return result
 
 
+def normalize_result(raw, row, directory, cancel):
+    """Apply local decisions once per remote download, before any upload."""
+    if isinstance(raw.get('packet'), dict):
+        allowed = {'schema_version', 'kind', 'sender', 'to', 'cc', 'subject', 'body',
+                   'problem_ids', 'attachments', 'thread_id', 'latest_inbound_message_id',
+                   'user_decision_ever'}
+        raw['packet'] = {k: v for k, v in raw['packet'].items() if k in allowed}
+    # A registered sender needs no alias or new-contact proposal; the
+    # coordinator rejects either one, which used to fail the whole staging.
+    patch = raw.get('registry_patch')
+    if isinstance(patch, dict) and (patch.get('alias_of') is not None or patch.get('new_contact') is not None):
+        from .registry import people
+        observation = effective_inputs(row).get('mailbox_observation', {})
+        sender = observation.get('email') if isinstance(observation, dict) else None
+        if sender and any(sender.casefold() in p['emails'] for p in people(control.ROOT)):
+            if 'alias_of' in patch: patch['alias_of'] = None
+            patch['new_contact'] = None
+    if row['kind'] in {'reply', 'firstcontact'}:
+        raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel)
+    return raw
+
+
 def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None,
             attempt=None):
     # Each pool job owns its stage until the future completes. Keep the
@@ -574,30 +605,23 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             artifact = (directory / 'deliverables' / packet['artifact']).resolve()
             require(artifact.is_relative_to(directory.resolve() / 'deliverables'), 'Packet escapes deliverables/')
             raw['packet'] = json.loads(artifact.read_text())
-        if isinstance(raw.get('packet'), dict):
-            allowed = {'schema_version', 'kind', 'sender', 'to', 'cc', 'subject', 'body',
-                       'problem_ids', 'attachments', 'thread_id', 'latest_inbound_message_id',
-                       'user_decision_ever'}
-            raw['packet'] = {k: v for k, v in raw['packet'].items() if k in allowed}
-        # A registered sender needs no alias or new-contact proposal; the
-        # coordinator rejects either one, which used to fail the whole staging.
-        patch = raw.get('registry_patch')
-        if isinstance(patch, dict) and (patch.get('alias_of') is not None or patch.get('new_contact') is not None):
-            from .registry import people
-            observation = effective_inputs(row).get('mailbox_observation', {})
-            sender = observation.get('email') if isinstance(observation, dict) else None
-            if sender and any(sender.casefold() in p['emails'] for p in people(control.ROOT)):
-                if 'alias_of' in patch: patch['alias_of'] = None
-                patch['new_contact'] = None
-        if row['kind'] in {'reply', 'firstcontact'}:
-            raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel)
+        source = digest(raw) if remote else None
+        parsed = directory / 'parsed.json'
+        cached = remote and parsed.exists()
+        if cached:
+            require(parsed.is_file() and not parsed.is_symlink(), 'Unsafe result cache')
+            raw = json.loads(parsed.read_text())
+        else:
+            raw = normalize_result(raw, row, directory, cancel)
         check_cancelled(cancel)
         identity = {**binding, 'session_id': session, 'context': context}
         if remote:
-            fingerprint = digest({**identity, 'result': raw})
+            binding_request = {'action': 'bind-result', 'digest': digest({**identity, 'result': raw}),
+                               'source': source}
+            if not cached:
+                binding_request['parsed'] = canonical(raw)
             checked = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
-                                     input=canonical({'action': 'bind-result', 'digest': fingerprint}) + '\n',
-                                     text=True, capture_output=True)
+                                     input=canonical(binding_request) + '\n', text=True, capture_output=True)
             require(checked.returncode == 0, checked.stderr.strip() or 'Remote result identity changed')
         attempt['stage'] = 'preserve'
         result = preserve(raw, row, releases, directory)
@@ -678,6 +702,22 @@ def snapshot(releases, probe=None):
             ledger.tasks.close()  # Never save, ingest or claim from this local copy.
 
 
+def failure_origin(error):
+    """Read code metadata only, never traceback text, source lines or locals."""
+    managed = Path(__file__).parent
+    tb = error.__traceback__
+    origin = None
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        path = Path(code.co_filename)
+        if path.is_relative_to(managed):
+            origin = f'{path.name}:{tb.tb_lineno} {code.co_name}'
+        tb = tb.tb_next
+    if origin and re.fullmatch(r'[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}', origin):
+        return origin
+    return None
+
+
 def pool_adapter(args, kinds, releases, opts):
     """Serve Rust's snapshot and dispatch requests using existing local operations."""
     remote = {**opts['remote'], 'pool_worker': True}
@@ -695,6 +735,13 @@ def pool_adapter(args, kinds, releases, opts):
         name = type(error).__name__
         if not re.fullmatch(r'[A-Z][a-zA-Z0-9]{0,63}', name):
             name = 'Exception'
+        fields = {'stage': stage, 'exception_class': name}
+        if origin := failure_origin(error):
+            fields['origin'] = origin
+        print(canonical({'task_id': key['id'], 'revision': key['revision'], **fields}), flush=True)
+        if (cancel.exists() and not isinstance(error, CleanupUnconfirmed) and
+                error.args[:1] in (('Remote run interrupted',), ('Local Codex interrupted',))):
+            return
         # No exception formatting, subprocess argv, response bodies or
         # tracebacks in the log. Rust projects a bounded private reason.
         if isinstance(error, json.JSONDecodeError):
@@ -704,9 +751,7 @@ def pool_adapter(args, kinds, releases, opts):
         # The scheduler pipe is UTF-8. Even a surrogate-escaped filename
         # from an exception must not break reporting for the rest of a batch.
         message = message[:1024].encode('ascii', 'replace').decode() if isinstance(message, str) else ''
-        failed.append({**key, 'stage': stage, 'exception_class': name, 'message': message})
-        print(canonical({'task_id': key['id'], 'revision': key['revision'], 'stage': stage,
-                         'exception_class': name}), flush=True)
+        failed.append({**key, **fields, 'message': message})
 
     def collect(wait=False):
         nonlocal cleanup_error
@@ -839,6 +884,7 @@ def main(argv=None):
 def list_or_run(args, kinds, opts):
     releases = control.Releases()
     failed = False
+    cleanup_error = None
     def probe(tasks):
         rows = tasks.all()
         for task_id in args.task:
@@ -877,9 +923,13 @@ def list_or_run(args, kinds, opts):
         for job in as_completed(jobs):
             try:
                 print(canonical({'task_id': jobs[job], **job.result()}))
+            except CleanupUnconfirmed as exc:
+                cleanup_error = cleanup_error or exc
             except Exception as exc:
                 failed = True
                 print(canonical({'task_id': jobs[job], 'error': str(exc)[:300]}))
+    if cleanup_error is not None:
+        exit_cleanup(cleanup_error)
     if failed:
         raise SystemExit(1)
 
@@ -887,7 +937,5 @@ def list_or_run(args, kinds, opts):
 if __name__ == '__main__':
     try:
         main()
-    except CleanupUnconfirmed:
-        # The pool already emitted a closed diagnostic. Do not echo a worker
-        # traceback or a chained exception through the command-line entry point.
-        raise SystemExit(2) from None
+    except CleanupUnconfirmed as exc:
+        exit_cleanup(exc)

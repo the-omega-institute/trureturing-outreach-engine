@@ -740,7 +740,7 @@ covers permanent verification failures such as a mismatched blob SHA.
 
 The pool refreshes its selection when slots open. Both `pool` and `list`
 (including `list --failed-local`) put `reply`, `research` and `firstcontact`
-first. The next tier groups `mathesis` and `submission` with every `shortnote`
+first. Next come `mathesis` and `submission`, followed by every `shortnote`
 whose `note_round` is missing or differs from `draft`. Short-note drafts and
 all other kinds come last. Each tier sorts by creation time, oldest first,
 using `updated` if creation time is missing. Task ID breaks ties.

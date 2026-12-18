@@ -124,11 +124,12 @@ def _ordered(rows, kinds, created):
         kind = row['kind']
         if kind in {'reply', 'research', 'firstcontact'}:
             tier = 0
-        elif kind in {'mathesis', 'submission'} or (
-                kind == 'shortnote' and row['request']['inputs'].get('note_round') != 'draft'):
+        elif kind in {'mathesis', 'submission'}:
             tier = 1
-        else:
+        elif kind == 'shortnote' and row['request']['inputs'].get('note_round') != 'draft':
             tier = 2
+        else:
+            tier = 3
         return tier, created.get(row['id'], row['updated']), row['id']
 
     return sorted((r for r in rows if kinds is None or r['kind'] in kinds), key=key)
@@ -861,8 +862,11 @@ def pool_adapter(args, kinds, releases, opts):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
+    kinds_help = ('Comma-separated task kinds. Priority goes to reply/research/firstcontact, '
+                  'then mathesis/submission, then non-draft shortnote rounds, '
+                  'then drafts and all other kinds. Oldest first within each tier.')
     listing = commands.add_parser('list')
-    listing.add_argument('--kinds', help='Comma-separated task kinds; mail is always first')
+    listing.add_argument('--kinds', help=kinds_help)
     listing.add_argument('--failed-local', action='store_true',
                          help="List failed tasks whose recovery suggests local-codex takeover")
     run = commands.add_parser('run')
@@ -873,7 +877,7 @@ def main(argv=None):
                      help='Take over a failed task whose recovery suggests local-codex')
     remote_options(run)
     pool = commands.add_parser('pool', help='Continuously run unstarted tasks with a remote Codex pool')
-    pool.add_argument('--kinds', required=True, help='Comma-separated task kinds; mail is always first')
+    pool.add_argument('--kinds', required=True, help=kinds_help)
     pool.add_argument('--workspace', required=True, type=Path)
     pool.add_argument('--min-parallel', type=int, default=5)
     pool.add_argument('--max-parallel', type=int, default=16)

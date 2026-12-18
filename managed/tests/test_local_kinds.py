@@ -135,6 +135,19 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertFalse(self.cma.calls or self.cma.creates or self.cma.admissions)
         self.assertEqual(self.ledger.tasks.all(), rows)
 
+    def test_distant_first_contact_gets_paper_hold_on_first_local_tick(self):
+        self.contact_tables()
+        notes = [self.queue(f'note-{i}', 'shortnote') for i in range(600)]
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('local_admission_cursor', canonical(notes[79]['queue_order'])))
+        self.queue('paper', 'firstcontact', excluded_recipients=[
+            dict(contact_id='author', reason='active thread; continue as a reply')])
+        self.tick()
+        paper = self.ledger.tasks.get('paper')
+        self.assertEqual(paper['state'], 'held')
+        self.assertEqual(paper['data']['reason'], PAPER_CONTACT_REASON)
+        self.assertEqual(self.state('local_admission_cursor'), notes[110]['queue_order'])
+
     def test_large_local_queue_reads_tables_once_per_tick_and_rotates_after_restore(self):
         self.contact_tables()
         tables = self.folder / 'tables'
@@ -160,21 +173,53 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
 
         with patch.object(Path, 'read_text', count), patch.object(
                 control, 'queued_gates', wraps=control.queued_gates) as gates:
-            for start in (0, 32):
+            # Fifty letters exceed the window. Each pass still advances four notes.
+            letters = [f'local-{i*16}' for i in range(28)]
+            for start in (1, 5):
                 reads.clear()
                 gates.reset_mock()
                 self.tick()
                 self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
-                                 [f'local-{i}' for i in range(start, start+32)])
+                                 letters + [f'local-{i}' for i in range(start, start+4)])
+                self.assertEqual(self.state('local_admission_cursor'),
+                                 self.ledger.tasks.get(f'local-{start+3}')['queue_order'])
                 self.assertEqual(reads, {name+'.json': 1 for name in
                                  ('results', 'decisions', 'contacts', 'refusals', 'threads')})
-                if not start:
+                if start == 1:
                     self.restore()
                     (tables / 'results.json').write_text('{"results":[]}')
         self.assertEqual(self.ledger.tasks.get('local-1')['state'], 'queued')
-        self.assertEqual(self.ledger.tasks.get('local-33')['state'], 'held')
-        self.assertEqual(self.ledger.tasks.get('local-65')['state'], 'queued')
+        self.assertEqual(self.ledger.tasks.get('local-5')['state'], 'held')
+        self.assertEqual(self.ledger.tasks.get('local-9')['state'], 'queued')
         self.assertFalse(self.cma.calls or self.cma.creates)
+
+    def test_letters_alone_use_full_window_without_moving_cursor(self):
+        self.pool.update(local_kinds=list(self.cfg['kinds']), groups=[],
+                         prioritize_correspondence_notes=False)
+        for i in range(35):
+            self.queue(f'letter-{i}', ('research', 'firstcontact', 'reply')[i % 3])
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('local_admission_cursor', canonical(17)))
+        with patch.object(control, 'queued_gates') as gates:
+            self.tick()
+        self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
+                         [f'letter-{i}' for i in range(32)])
+        self.assertEqual(self.state('local_admission_cursor'), 17)
+
+    def test_reserve_reached_after_letter_preserves_rotation_cursor(self):
+        note = self.queue('note', 'shortnote')
+        self.queue('other', 'shortnote')
+        self.queue('letter', 'firstcontact')
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('local_admission_cursor', canonical(note['queue_order'])))
+        visited = []
+        tick = Tick(150, clock=lambda: len(visited))
+        tick.bind(self.ledger)
+        tick.current = 'advance'
+        with patch.object(control, 'queued_gates', lambda row, *args: visited.append(row['id'])):
+            self.tick()
+        self.assertEqual(visited, ['letter'])
+        self.assertEqual(self.state('local_admission_cursor'), note['queue_order'])
 
     def test_local_checks_stop_at_reserve_and_resume_with_the_next_row(self):
         for index in range(3):
@@ -205,8 +250,10 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
 
     def test_invalid_native_local_checks_fall_back_to_the_same_rotation(self):
         rows = [self.queue(f'note-{i}', 'shortnote') for i in range(34)]
+        self.queue('letter', 'firstcontact')
         native = control.sandbox_lifecycle.native
-        for invalid in (-1, len(rows), 0, True):
+        # 31 gives valid indices in the old, notes-only order.
+        for invalid in (-1, len(rows)+1, 0, True, 31):
             def respond(operation, **values):
                 if operation == 'local-checks':
                     return [*range(31), invalid]
@@ -219,8 +266,8 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
                 self.tick()
                 self.assertIn('Invalid native local-checks indices', log.getvalue())
                 self.assertEqual([c.args[0]['id'] for c in gates.call_args_list],
-                                 [r['id'] for r in rows[31:] + rows[:29]])
-                self.assertEqual(self.state('local_admission_cursor'), rows[28]['queue_order'])
+                                 ['letter'] + [r['id'] for r in rows[31:] + rows[:28]])
+                self.assertEqual(self.state('local_admission_cursor'), rows[27]['queue_order'])
 
     def test_queued_local_notes_do_not_keep_surplus_capacity_busy(self):
         self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))

@@ -205,11 +205,17 @@ pub fn request(input: &Value) -> Result<Value> {
     let now = input["now"].as_f64().unwrap_or(0.);
     match s(&input["operation"]) {
         "local-checks" => {
-            let keys: Vec<_> = crate::array(&input["keys"])
+            let checks: Vec<_> = array(&input["keys"])
                 .iter()
-                .map(|key| key.as_i64().unwrap_or(0))
+                .enumerate()
+                .map(|(i, key)| {
+                    crate::admission::LocalCheck::new(
+                        key.as_i64().unwrap_or(0),
+                        s(&input["kinds"][i]),
+                    )
+                })
                 .collect();
-            Ok(crate::admission::local_turns(&keys, input["after"].as_i64().unwrap_or(0)).into())
+            Ok(crate::admission::local_turns(&checks, input["after"].as_i64().unwrap_or(0)).into())
         }
         "local-probe" => {
             Ok(

@@ -1670,13 +1670,19 @@ verified binding without waiting for a slot. Up to eight local requests can
 be re-pinned per tick. Their successors inherit queue order and remain local.
 
 Each unpaused tick checks up to 32 queued, unstarted rows across all enabled
-local kinds. It stops before the next row if the remaining tick budget falls
+local kinds. It checks letters (`reply`, `research` and `firstcontact`) first
+in ascending `queue_order`, so a new letter's paper-contact hold can surface
+even with a large short-note backlog. Other kinds rotate through the remaining
+checks. The tick reserves four checks for that rotation, or fewer if fewer
+rows need to rotate. With only letters, all 32 checks are available to them.
+
+The coordinator stops before the next row if the remaining tick budget falls
 below `sandbox_pool.admission_reserve_seconds` (150 seconds by default).
-After a partial pass, the coordinator saves the last visited queue position
-under `local_admission_cursor` in `pipeline_state`. The next tick resumes after
-that position and wraps to the start of the queue. The coordinator clears the
-cursor when it checks the entire queue or no local candidates remain, including
-when you remove `local_kinds`.
+After a partial rotation, it saves the last rotating row's queue position
+under `local_admission_cursor` in `pipeline_state`. The next rotation resumes
+after that position and wraps to the start. Checking only letters leaves the
+cursor unchanged. The coordinator clears it after a full rotation or when no
+local candidates remain, including when you remove `local_kinds`.
 
 The tick reports the whole queued, unstarted local backlog, including rows
 outside the 32-row window. `waiting-repin` counts every row whose workflow hash

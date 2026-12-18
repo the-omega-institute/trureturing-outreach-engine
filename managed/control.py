@@ -57,6 +57,8 @@ LEGACY_SOURCE_PIN_LIMIT=8
 UPLIFT_REFUSALS=frozenset({'ineligible', 'task-evidence', 'delivery-attempt', 'task-history',
                            'parent-gate', 'lineage', 'parent-history', 'workflow-binding'})
 LOCAL_CHECK_LIMIT=32
+LOCAL_ROTATION_MIN=4
+LOCAL_LETTER_KINDS=CORRESPONDENCE_KINDS | {'firstcontact'}
 TRANSIENT_HTTP={401,408,429,500,502,503,504}
 RESOLUTION_RETRIES=8
 RESULT_REPAIR_REASON='Completed CMA result needs repair: '
@@ -3899,24 +3901,38 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             return
         # Use inherited queue positions so a repin cannot jump the rotation.
         keys = [r['queue_order'] for r in candidates]
+        kinds = [r['kind'] for r in candidates]
+        letters = [kind in LOCAL_LETTER_KINDS for kind in kinds]
+        letter_total = sum(letters)
+        rotation_size = len(keys) - letter_total
+        letter_limit = LOCAL_CHECK_LIMIT - min(rotation_size, LOCAL_ROTATION_MIN)
+        letter_count = min(letter_total, letter_limit)
         after = json.loads(saved[0]) if saved else 0
-        turns = sandbox_lifecycle.native('local-checks', keys=keys, after=after)
+        turns = sandbox_lifecycle.native('local-checks', keys=keys, kinds=kinds, after=after)
         if (not isinstance(turns, list) or len(turns) != min(len(keys), LOCAL_CHECK_LIMIT)
                 or any(type(i) is not int or not 0 <= i < len(keys) for i in turns)
-                or len(set(turns)) != len(turns)):
-            print('Invalid native local-checks indices. Expected unique indices in range. '
+                or len(set(turns)) != len(turns)
+                or any(letters[i] != (pos < letter_count) for pos, i in enumerate(turns))):
+            print('Invalid native local-checks indices. Expected unique indices in range, letters first. '
                   'Falling back to Python checks.', file=sys.stderr, flush=True)
-            # Match Rust local_turns, including wraparound after the saved position.
-            turns = sorted(range(len(keys)), key=lambda i: (keys[i] <= after, keys[i]))[:LOCAL_CHECK_LIMIT]
-        visited = 0
+            # Match Rust local_turns. Only non-letters wrap after the saved position.
+            priority = sorted((i for i in range(len(keys)) if letters[i]), key=keys.__getitem__)
+            rotation = sorted((i for i in range(len(keys)) if not letters[i]),
+                              key=lambda i: (keys[i] <= after, keys[i]))
+            turns = priority[:letter_count] + rotation[:LOCAL_CHECK_LIMIT-letter_count]
+        rotated = 0
         for index in turns:
             if tick and tick.limit()-tick.clock() < reserve_seconds:break
             yield candidates[index]
-            visited += 1
-        if 0 < visited < len(candidates):
+            if not letters[index]:
+                rotated += 1
+                last_rotated = keys[index]
+        if not rotated:
+            return
+        if rotated < rotation_size:
             tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
-                             (cursor, canonical(keys[turns[visited-1]])))
-        elif saved and visited == len(candidates):
+                             (cursor, canonical(last_rotated)))
+        elif saved:
             tasks.db.execute('DELETE FROM pipeline_state WHERE key=?', (cursor,))
 
     def advance_rows():

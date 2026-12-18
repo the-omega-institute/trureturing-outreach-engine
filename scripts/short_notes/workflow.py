@@ -385,6 +385,23 @@ class GitHub:
         self.run('release', 'create', tag, '--repo', self.repo, '--title', title,
                  '--notes', INITIAL_NOTES, '--target', DATA_BRANCH, '--latest=false')
 
+    def rate_assets(self):
+        from managed.control import Releases
+        control = Releases(self.repo)
+        release = control.release()
+        if release is None:
+            return []
+        names = control.run('api', '--paginate', f'repos/{self.repo}/releases/{release["id"]}/assets?per_page=100',
+                            '--jq', '.[]|select(.name|startswith("zenodo-rate-"))|.name')
+        return names.decode().splitlines()
+
+    def save_rate(self, path):
+        from managed.control import Releases
+        control = Releases(self.repo)
+        control.require_private()
+        control.ensure()
+        control.upload_retained(path)
+
     def save_state(self, tag, state):
         # Editing the release body is one atomic API operation. Replacing a
         # state.json asset would delete the only receipt before uploading it.
@@ -473,9 +490,12 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class ZenodoHTTPError(RuntimeError):
-    def __init__(self, method, code):
+    def __init__(self, method, code, headers=None):
         self.code = code
         self.zenodo_class = code
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()
+                        if k.lower() in ('retry-after', 'x-ratelimit-limit', 'x-ratelimit-remaining',
+                                         'x-ratelimit-reset') and isinstance(v, str) and len(v) <= 128}
         super().__init__(f'Zenodo {method} returned HTTP {code}; retained the receipt for recovery')
 
 
@@ -493,6 +513,7 @@ class DeliveryBudgetExhausted(RuntimeError):
 
 
 _discovery_deadline = ContextVar('discovery_deadline', default=None)
+_zenodo_probe = ContextVar('zenodo_probe', default=False)
 
 
 def remaining_time():
@@ -569,6 +590,7 @@ class Zenodo:
         if not token or not token.isascii() or any(ord(c) < 33 or ord(c) == 127 for c in token):
             raise ValueError('Zenodo token must be a single ASCII token without embedded whitespace')
         self.token, self.base = token, base
+        self.rate_errors = []
 
     def request(self, method, path, data=None):
         target = path if path.startswith('https:') else self.base + path
@@ -587,6 +609,7 @@ class Zenodo:
             left = remaining_time()
             plan = recovery_policy(
                 'outreach.zenodo-request.v1', method=method, failures=failures,
+                probe=_zenodo_probe.get(),
                 elapsed_ms=int((time.monotonic() - started) * 1000), retry_after=retry_after,
                 failure=zenodo_class(error) if error else None, timeout=discovery_timeout(), **left)
             if any(type(plan.get(k)) is not int or plan[k] < 0
@@ -625,9 +648,16 @@ class Zenodo:
                         raise TimeoutError()
                 return json.loads(raw) if raw else None
             except HTTPError as exc:
-                retry_after = (exc.headers or {}).get('Retry-After')
+                error = ZenodoHTTPError(method, exc.code, exc.headers)
+                retry_after = error.headers.get('retry-after')
                 exc.close()
-                error = ZenodoHTTPError(method, exc.code)
+                if error.code in (429, 503):
+                    error.observed_at = now()
+                    self.rate_errors.append(error)
+                if error.code == 429:
+                    # Never lose this observation to a discovery deadline.
+                    error.transient = True
+                    raise error from None
             except DiscoveryDeadline:
                 raise
             except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:

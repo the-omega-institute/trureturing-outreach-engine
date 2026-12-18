@@ -26,6 +26,10 @@ on:
         type: choice
         options: [status, publish]
         default: status
+      zenodo_probe:
+        description: 'For notes/publish only, bypass cooldown for one read-only Zenodo GET and stop'
+        type: boolean
+        default: false
       refresh_credentials:
         type: boolean
         default: false

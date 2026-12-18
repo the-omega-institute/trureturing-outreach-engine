@@ -273,6 +273,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.len() > 128 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
+    if request["schema"] == outreach_core::zenodo::rate::SCHEMA {
+        let response = outreach_core::zenodo::rate::request(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == outreach_core::zenodo::WINDOWS_SCHEMA {
         let response = outreach_core::zenodo::windows();
         println!("{}", dumps(&response, SerializeOptions::default())?);

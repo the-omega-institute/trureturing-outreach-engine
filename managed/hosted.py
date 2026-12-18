@@ -137,9 +137,17 @@ def command(action):
     # Actions prints step env values. Read private selection fields from the
     # event file inside the captured process instead of interpolating them in YAML.
     selection = None
+    probe = False
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
-        selection = service.workflow_selection(event.get('inputs') or {})
+        inputs = event.get('inputs') or {}
+        selection = service.workflow_selection(inputs)
+        raw_probe = inputs.get('zenodo_probe', False)
+        if type(raw_probe) is not bool and raw_probe not in ('true', 'false'):
+            raise ValueError('Invalid Zenodo probe input')
+        probe = raw_probe is True or raw_probe == 'true'
+        if probe and (not selection or selection['action'] != 'publish'):
+            raise ValueError('Zenodo probe requires an explicit single-note publish selection')
     if selection is None:
         selection = json.loads(os.environ.get('OUTREACH_NOTE_REQUEST') or '{}')
     else:
@@ -155,7 +163,7 @@ def command(action):
             value = json.dumps(selection[key]) if key == 'publication' else str(selection[key])
             os.environ[variable] = value
     with feed_cache():
-        return service.main(['ci'])
+        return service.main(['ci', '--zenodo-probe'] if probe else ['ci'])
 
 
 @contextmanager

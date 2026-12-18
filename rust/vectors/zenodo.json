@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "seed": 55345352842547491,
+  "vectors": [
+    {
+      "now": "2026-12-18T00:00:00Z",
+      "status": 429,
+      "headers": {
+        "Retry-After": "1800"
+      },
+      "expected": {
+        "schema": "outreach.delivery-outcome.v1",
+        "failed": 1,
+        "needs_attention": 1,
+        "state": "unresolved",
+        "zenodo_classes": [
+          429
+        ],
+        "zenodo_cooldown_until": "2026-12-18T00:30:00Z"
+      }
+    },
+    {
+      "now": "2026-12-18T00:00:00Z",
+      "status": 429,
+      "headers": {
+        "Retry-After": "Fri, 18 Dec 2026 02:30:00 GMT"
+      },
+      "expected": {
+        "schema": "outreach.delivery-outcome.v1",
+        "failed": 1,
+        "needs_attention": 1,
+        "state": "unresolved",
+        "zenodo_classes": [
+          429
+        ],
+        "zenodo_cooldown_until": "2026-12-18T02:30:00Z"
+      }
+    },
+    {
+      "now": "2026-12-18T00:00:00Z",
+      "status": 429,
+      "headers": {
+        "X-RateLimit-Reset": "1797555600"
+      },
+      "expected": {
+        "schema": "outreach.delivery-outcome.v1",
+        "failed": 1,
+        "needs_attention": 1,
+        "state": "unresolved",
+        "zenodo_classes": [
+          429
+        ],
+        "zenodo_cooldown_until": "2026-12-18T01:00:00Z"
+      }
+    },
+    {
+      "now": "2026-12-18T00:00:00Z",
+      "status": 429,
+      "headers": {},
+      "expected": {
+        "schema": "outreach.delivery-outcome.v1",
+        "failed": 1,
+        "needs_attention": 1,
+        "state": "unresolved",
+        "zenodo_classes": [
+          429
+        ],
+        "zenodo_cooldown_until": "2026-12-18T00:15:00Z"
+      }
+    },
+    {
+      "now": "2026-12-18T00:00:00Z",
+      "status": 503,
+      "headers": {
+        "Retry-After": "2"
+      },
+      "expected": {
+        "schema": "outreach.delivery-outcome.v1",
+        "failed": 0,
+        "needs_attention": 0,
+        "state": "healthy",
+        "zenodo_classes": [
+          503
+        ]
+      }
+    }
+  ]
+}

@@ -728,7 +728,8 @@ this branch.
 outcome in Coordinator delivery and the standalone Delivery workflow. The
 existing transport emits its result into the runner temporary directory before
 this control reads it. Public output includes aggregate counts and the
-allowlisted Zenodo classes described below. Failed items,
+allowlisted Zenodo classes and optional UTC `zenodo_cooldown_until`.
+A cooldown alone makes the outcome unresolved. Failed items,
 attention, unknown status, missing evidence and malformed evidence fail the job.
 The control never retries or creates a deposit and never sends correspondence.
 
@@ -747,7 +748,11 @@ receipts before retiring an execution path.
 policy and `creation_recovery` receipt transitions. Python supplies transport
 observations, monotonic time and private Release persistence. The GET plan
 limits three attempts and their backoff to 90 seconds, caps numeric
-`Retry-After` at 20 seconds and never replays a write. The publication
+`Retry-After` at 20 seconds and never replays a write. HTTP 429 ends
+the run's Zenodo requests immediately. `outreach.zenodo-rate.v1` selects
+the latest private checkpoint, reduces rate headers, projects safe diagnostics
+and controls admission across runs. A read-only operator probe makes at
+most one GET. The publication
 windows reserve time for each request and the reads after a POST.
 Discovery requires at least one minute after reserving the creation POST
 and up to four reconciliation reads for a new version. Discovery ends after

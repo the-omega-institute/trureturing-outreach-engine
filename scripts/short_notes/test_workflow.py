@@ -111,6 +111,13 @@ class FakeGitHub:
         self.releases[tag] = {}
         self.bodies[tag] = w.INITIAL_NOTES
 
+    def rate_assets(self):
+        return list(self.releases.get('outreach-control', {}))
+
+    def save_rate(self, path):
+        self.releases.setdefault('outreach-control', {})
+        self.upload('outreach-control', path)
+
     def save_state(self, tag, state):
         self.bodies[tag] = w.encode(state).decode()
 
@@ -2426,7 +2433,7 @@ class WorkflowTests(unittest.TestCase):
             return HTTPError('https://example.invalid/private', code, 'private',
                              {'Retry-After': hint}, io.BytesIO())
         for first, second, pauses in [
-                (http(429, '7'), http(599, '999'), [7, 20]),
+                (http(503, '7'), http(599, '999'), [7, 20]),
                 (http(501, '-4'), http(503, 'tomorrow'), [1, 2]),
                 (URLError(TimeoutError()), URLError(ConnectionResetError()), [1, 2]),
                 (TimeoutError(), ConnectionResetError(), [1, 2])]:

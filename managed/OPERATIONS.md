@@ -947,8 +947,34 @@ leaving `recover_record` empty. The scheduled drain automatically re-admits
 eligible `uploading` failures whose saved message matches the original
 Zenodo HTTP 429 or 5xx format after the grace period.
 
+### Zenodo rate limits
+
+The first HTTP 429 stops all Zenodo traffic for the run. The notes step
+saves an account-wide UTC `not_before` in the newest `zenodo-rate-*.json`
+asset on the private `outreach-control` Release. It uses the later valid
+future time from `Retry-After` (seconds or HTTP date) and `X-RateLimit-Reset`
+(Unix seconds). Without a usable hint, consecutive 429s wait 15, 30, 60,
+120, 240 and then 360 minutes. The first successful response clears the
+streak. The per-note recovery clocks still apply.
+
+During the wait, scheduled and manual publication report
+`zenodo_cooldown_until` and remain unresolved. Skipped notes keep their
+receipts and attempt budgets. For one read-only account check, dispatch
+Coordinator with `action=notes`, `note_action=publish`, an existing `note_id`
+and `note_revision`, and `zenodo_probe=true`. This issues one GET without
+retries, enqueueing or publication. Even a successful probe leaves delivery
+unresolved. Use a normal dispatch or the next scheduled run to resume.
+
+The private checkpoint and run receipt record each 429 and 503 with
+method, endpoint class and rate headers. The public line shows the last
+such response, the count, and available numeric values. `retry_after` is
+in seconds, `reset` is a Unix timestamp, and `limit` and `remaining` are
+request counts. A 503 alone does not start the account cooldown.
+
+### Request budgets and recovery
+
 Zenodo GETs have a 90-second total budget, including at most three attempts
-of up to 30 seconds each. HTTP 429, all 5xx responses, timeouts and connection
+of up to 30 seconds each. All 5xx responses, timeouts and connection
 failures qualify for retry. Delays start at one second and double. A numeric
 `Retry-After` can extend the wait to at most 20 seconds. POST, PUT and DELETE
 are issued once per operation. A lost creation response always goes through
@@ -1171,10 +1197,11 @@ the scheduling clock exception of `empty` and `too_young`; all retry guards
 still apply at the final creation decision.
 Discovery page and skip counts describe the selected inventory; validation probe
 reads are not added to those counters unless a probe is reused as the target's
-published listing. A read failure or transient ending adds only the HTTP
+published listing. A read failure or transient ending adds the HTTP
 status number, `timeout` (including deadline), `reset` or `reducer` as
-`zenodo_class` to the public counts. The native delivery outcome deduplicates
-those classes. No URL, exception text, keyword, note ID, title, credential
+`zenodo_class` to the public counts. Rate-limit diagnostics follow the rules
+above. The native delivery outcome deduplicates those classes.
+No URL, exception text, keyword, note ID, title, credential
 or query-form index is published.
 
 Two spaced inventories reduce the chance of missing delayed indexing or a row

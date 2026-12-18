@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from urllib.request import Request, urlopen
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -743,6 +743,115 @@ def delivery_deadline(budget_seconds=900):
     return deadline
 
 
+class ZenodoRun:
+    """Transport adapter for the native rate policy, shared by all notes in a run."""
+    schema = 'outreach.zenodo-rate.v1'
+
+    def __init__(self, gh, client, *, probe=False):
+        from managed.control import TAG
+        self.gh, self.tag, self.client, self.probe = gh, TAG, client, probe
+        self.base = client.base if client else None
+        self.diagnostics = []
+        self.success = False
+        self.stopped_error = None
+        self.flushed = self.write_failed = False
+        self.assets = w.recovery_policy(self.schema, assets=gh.rate_assets())
+        state = None
+        if self.assets['latest']:
+            with tempfile.TemporaryDirectory() as temp:
+                state = w.read(gh.download(TAG, self.assets['latest'], temp))
+            if not isinstance(state, dict):
+                raise ValueError('Invalid Zenodo rate checkpoint')
+            state.pop('diagnostics', None)
+        self.plan = w.recovery_policy(self.schema, state=state, observed_at=w.now(), probe=probe)
+        self.public = self.plan['public']
+
+    def request(self, method, path, *args):
+        if self.stopped_error:
+            # Discovery can catch a failed canary and try other listings.
+            raise self.stopped_error
+        if self.plan['stop']:
+            raise RuntimeError('Zenodo cooling down')
+        errors = getattr(self.client, 'rate_errors', [])
+        token = w._zenodo_probe.set(self.probe)
+        try:
+            result = self.client.request(method, path, *args)
+        except w.ZenodoHTTPError as error:
+            if error.code in (429, 503) and error not in errors:
+                errors.append(error)
+            raise
+        finally:
+            w._zenodo_probe.reset(token)
+            for error in errors:
+                if error.code == 429:
+                    self.stopped_error = error
+                self.plan = w.recovery_policy(
+                    self.schema, state=self.plan['state'], success=self.success, probe=self.probe,
+                    observed_at=getattr(error, 'observed_at', None) or w.now(),
+                    response={'method': method, 'path': urlsplit(path).path.removeprefix('/api'),
+                              'status': error.code, 'headers': error.headers})
+                self.diagnostics.append(self.plan['diagnostic'])
+                self.public = self.plan['public']
+                self.success = False
+                if self.plan['stop']:
+                    self.checkpoint()
+            errors.clear()
+        self.success = True
+        return result
+
+    def checkpoint(self):
+        # A 429 flushes immediately. Defer success until a completed POST's
+        # recovery handle is durable, before synchronizing Pages.
+        if self.flushed:
+            return
+        if self.success and self.plan['state']['consecutive_429']:
+            self.plan = w.recovery_policy(self.schema, state=self.plan['state'], success=True,
+                                          observed_at=w.now())
+        self.flushed = True
+        if self.plan['checkpoint']:
+            self._persist()
+        # A later note receipt or Pages failure must not hide a rate response.
+        self._report()
+
+    def _persist(self):
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / self.assets['next']
+                path.write_bytes(w.encode({**self.plan['state'], 'diagnostics': self.diagnostics}))
+                self.gh.save_rate(path)
+            for old in self.assets['retire']:
+                self.gh.delete_asset(self.tag, old)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            # An uncertain upload is reconciled by the next inventory. Keep
+            # the original provider error and never repeat it in this run.
+            self.write_failed = True
+
+    def _report(self):
+        from managed.run_log import OUTPUT
+        emit = OUTPUT.get()
+        if emit and (self.public or self.probe or self.write_failed):
+            fields = [self.public] if self.public else []
+            if self.diagnostics:
+                fields.append(f'responses={len(self.diagnostics)}')
+            if self.probe:
+                fields.append('zenodo_probe=' + ('success' if self.success else 'failed'))
+            if self.write_failed:
+                fields.append('zenodo_checkpoint=failed')
+            emit('notes ' + ' '.join(fields))
+
+    def receipt(self, result):
+        self.checkpoint()
+        if self.diagnostics:
+            result['zenodo_diagnostics'] = self.diagnostics
+        if until := self.plan.get('zenodo_cooldown_until'):
+            result['zenodo_cooldown_until'] = until
+            if result.get('status') != 'failed':
+                result['status'] = 'needs_attention'
+        if self.write_failed:
+            result.update(status='failed', zenodo_checkpoint='failed')
+        return result
+
+
 def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_seconds=900, submissions=None,
           *, cache=None, fetch=None, only_request=None, recovery_seconds=DEFAULT_CREATION_RECOVERY_SECONDS,
           discovery_max_pages=None):
@@ -756,47 +865,55 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
                                    recovery_seconds=recovery_seconds) if row['eligible']]
     if only_request is not None:
         planned = [row for row in planned if row['request'] == only_request]
+    run = ZenodoRun(gh, zenodo)
+    if run.plan['stop']:
+        planned = [row for row in planned if row['operation']['action'] != 'publish']
     if any(row['operation']['action'] == 'publish' for row in planned) and zenodo is None:
         raise ValueError('ZENODO_TOKEN is required before processing queued publications')
     if planned and pages is None:
         raise ValueError('PAGES_TOKEN is required before processing delivery requests')
     accepted, failed = [], []
     attempted = 0
-    for row in planned[:limit]:
-        if time.monotonic() >= deadline:
-            break
-        request = row['operation']
-        attempted += 1
-        try:
-            note = catalog_note(catalog, row['id'], require_active=True)
-            if request['action'] == 'promote':
-                check_links(note, request['publication'])
-            if request['action'] == 'publish':
-                with tempfile.TemporaryDirectory() as temp:
-                    package = w.read(gh.download(w.tag_for(row['id']), f"note-v{request['revision']}.json", temp))
-                check_links(note, package['metadata'])
-            if request['action'] == 'link-mathesis':
-                record_mathesis(catalog, row['id'], request['receipt'], gh, revision=request['revision'])
-            else:
-                w.operate(request['action'], row['id'], request.get('revision'), gh, zenodo,
-                          request.get('publication'), request.get('recover_record'),
-                          reuse_draft_from=request.get('reuse_draft_from'), discover=True,
-                          recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages,
-                          drain_deadline=deadline)
-            mark_delivery(gh, row, 'archived')
-            accepted.append(row)
-        except w.DeliveryBudgetExhausted as deferred:
-            # A failed creation or upload no longer describes the request
-            # once it has a new handle or has advanced to publication.
-            if row['status'] == 'failed' and (deferred.acquired_draft or deferred.phase == 'publishing'):
-                mark_delivery(gh, row, 'queued')
-            break
-        except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
-            receipt = mark_delivery(gh, row, 'failed', error)['deliveries'][row['request']]
-            failure = {'id': row['id'], 'request': row['request'], 'error': str(error)[:500]}
-            if 'zenodo_class' in receipt:
-                failure['zenodo_class'] = receipt['zenodo_class']
-            failed.append(failure)
+    try:
+        for row in planned[:limit]:
+            if time.monotonic() >= deadline:
+                break
+            request = row['operation']
+            if request['action'] == 'publish' and run.stopped_error:
+                continue
+            attempted += 1
+            try:
+                note = catalog_note(catalog, row['id'], require_active=True)
+                if request['action'] == 'promote':
+                    check_links(note, request['publication'])
+                if request['action'] == 'publish':
+                    with tempfile.TemporaryDirectory() as temp:
+                        package = w.read(gh.download(w.tag_for(row['id']), f"note-v{request['revision']}.json", temp))
+                    check_links(note, package['metadata'])
+                if request['action'] == 'link-mathesis':
+                    record_mathesis(catalog, row['id'], request['receipt'], gh, revision=request['revision'])
+                else:
+                    w.operate(request['action'], row['id'], request.get('revision'), gh, run,
+                              request.get('publication'), request.get('recover_record'),
+                              reuse_draft_from=request.get('reuse_draft_from'), discover=True,
+                              recovery_seconds=recovery_seconds, discovery_max_pages=discovery_max_pages,
+                              drain_deadline=deadline)
+                mark_delivery(gh, row, 'archived')
+                accepted.append(row)
+            except w.DeliveryBudgetExhausted as deferred:
+                # A failed creation or upload no longer describes the request
+                # once it has a new handle or has advanced to publication.
+                if row['status'] == 'failed' and (deferred.acquired_draft or deferred.phase == 'publishing'):
+                    mark_delivery(gh, row, 'queued')
+                break
+            except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
+                receipt = mark_delivery(gh, row, 'failed', error)['deliveries'][row['request']]
+                failure = {'id': row['id'], 'request': row['request'], 'error': str(error)[:500]}
+                if 'zenodo_class' in receipt:
+                    failure['zenodo_class'] = receipt['zenodo_class']
+                failed.append(failure)
+    finally:
+        run.checkpoint()
     projection_changed = False
     if accepted:
         try:
@@ -835,9 +952,10 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
     current = queue(catalog, gh, releases=None if attempted else releases)
     remaining = sum(row['eligible'] for row in current)
     attention = [{k: row[k] for k in ('id', 'request', 'status')} for row in current if row['status'] == 'failed']
-    return {'processed': len(accepted), 'failed': failed, 'remaining': remaining,
-            'needs_attention': attention,
-            'status': 'needs_attention' if failed or attention else 'dispatch_accepted' if accepted or projection_changed else 'idle'}
+    return run.receipt({'processed': len(accepted), 'failed': failed, 'remaining': remaining,
+                        'needs_attention': attention,
+                        'status': 'needs_attention' if failed or attention else
+                        'dispatch_accepted' if accepted or projection_changed else 'idle'})
 
 
 def handoff(catalog, gh):
@@ -1080,7 +1198,7 @@ def note_status(catalog, note_id, gh, zenodo=None):
     return result
 
 
-def doctor(catalog, gh, pages=None, zenodo=None, remote=False):
+def doctor(catalog, gh, pages=None, zenodo=None, remote=False, *, cooling_down=False):
     checks = {'catalog_valid': bool(validate_catalog(catalog)), 'github_cli_installed': shutil.which('gh') is not None,
               'zenodo_token_configured': bool(zenodo), 'pages_token_configured': bool(pages)}
     diagnostics = {}
@@ -1096,7 +1214,9 @@ def doctor(catalog, gh, pages=None, zenodo=None, remote=False):
             except (ValueError, RuntimeError, OSError, KeyError):
                 checks[name] = False
         try:
-            checks['zenodo_account_accessible'] = zenodo is not None and isinstance(
+            if cooling_down:
+                diagnostics['zenodo'] = {'status': 'cooldown'}
+            checks['zenodo_account_accessible'] = not cooling_down and zenodo is not None and isinstance(
                 zenodo.request('GET', '/deposit/depositions?size=1'), list)
         except (ValueError, RuntimeError, OSError) as error:
             checks['zenodo_account_accessible'] = False
@@ -1161,7 +1281,7 @@ def parse_args(argv=None):
     linked.add_argument('--receipt', required=True)
     health = commands.add_parser('doctor')
     health.add_argument('--remote', action='store_true')
-    commands.add_parser('ci')
+    commands.add_parser('ci').add_argument('--zenodo-probe', action='store_true')
     return parser.parse_args(argv)
 
 
@@ -1232,20 +1352,44 @@ def execute(args):
         if args.enqueue:
             result = enqueue(catalog, {'schema_version': 'short-note-request.v1', 'id': result['note_id'],
                                        'action': 'publish', 'revision': result['revision']}, gh)
-    elif args.command == 'reserve':
+    elif args.command == 'reserve' or getattr(args, 'zenodo_probe', False):
+        probe = args.command != 'reserve'
+        if probe and args.command != 'publish':
+            raise ValueError('Zenodo probe requires a publish selection')
         note = catalog_note(catalog, args.id, require_active=True)
         if zenodo is None:
-            raise ValueError('ZENODO_TOKEN is required for DOI reservation')
+            raise ValueError('ZENODO_TOKEN is required for Zenodo access')
+        deadline = delivery_deadline()
+        run = ZenodoRun(gh, zenodo, probe=probe)
         with tempfile.TemporaryDirectory() as temp:
             package = w.read(gh.download(w.tag_for(args.id), f'note-v{args.revision}.json', temp))
         check_links(note, package['metadata'])
-        state = w.operate('reserve', args.id, args.revision, gh, zenodo,
-                          recover_record=args.recover_record, reuse_draft_from=args.reuse_draft_from,
-                          drain_deadline=delivery_deadline())
+        if package['metadata']['revision'] != args.revision:
+            raise ValueError('Staged manifest revision differs from the request')
+        if run.plan['stop']:
+            return run.receipt({'status': 'needs_attention'})
+        state = None
+        try:
+            if probe:
+                # A probe never stages, creates, or advances a publication.
+                w.publication_request(run, 'GET', '/deposit/depositions?size=1&page=1', deadline=deadline)
+                result = {'status': 'needs_attention', 'zenodo_probe': 'success'}
+            else:
+                state = w.operate('reserve', args.id, args.revision, gh, run,
+                                  recover_record=args.recover_record, reuse_draft_from=args.reuse_draft_from,
+                                  drain_deadline=deadline)
+        except (ValueError, RuntimeError, OSError, KeyError) as error:
+            result = {'status': 'failed', 'error': str(error)[:500]}
+            if probe:
+                result['zenodo_probe'] = 'failed'
+        finally:
+            run.checkpoint()
+        if state is None:
+            return run.receipt(result)
         entry = state['versions'][str(args.revision)]
-        result = {'id': args.id, 'revision': args.revision, 'phase': entry['phase'],
-                  'reserved_doi': entry.get('reserved_doi'), 'published_doi': entry.get('doi'),
-                  'record_id': entry['record_id']}
+        result = run.receipt({'id': args.id, 'revision': args.revision, 'phase': entry['phase'],
+                              'reserved_doi': entry.get('reserved_doi'), 'published_doi': entry.get('doi'),
+                              'record_id': entry['record_id']})
     elif args.command in ('enqueue', 'publish', 'promote'):
         action = args.action if args.command == 'enqueue' else args.command
         request = {'schema_version': 'short-note-request.v1', 'id': args.id, 'action': action}
@@ -1286,10 +1430,19 @@ def execute(args):
                   if cache is not None else synchronize(catalog, gh, pages, submission_board))
     elif args.command == 'verify':
         result = verify_deployment(catalog, args.id, gh, args.site)
-    elif args.command == 'status':
-        result = note_status(catalog, args.id, gh, zenodo if getattr(args, 'remote', False) else None)
     else:
-        result = doctor(catalog, gh, pages, zenodo, args.remote)
+        run = ZenodoRun(gh, zenodo) if zenodo and getattr(args, 'remote', False) else None
+        blocked = bool(run and run.plan['stop'])
+        try:
+            if args.command == 'status':
+                result = note_status(catalog, args.id, gh, None if blocked else run)
+            else:
+                result = doctor(catalog, gh, pages, run or zenodo, args.remote, cooling_down=blocked)
+        finally:
+            if run:
+                run.checkpoint()
+        if run:
+            run.receipt(result)
     return result
 
 
@@ -1315,6 +1468,8 @@ def main(argv=None):
                  f"remaining={result['remaining']} needs_attention={len(result['needs_attention'])}")
             for failure in result['failed']:
                 label = failure.get('zenodo_class')
+                if label in (429, 503) and result.get('zenodo_diagnostics'):
+                    continue
                 if (type(label) is int and 100 <= label <= 599) or label in ('timeout', 'reset', 'reducer'):
                     emit(f'notes zenodo_class={label}')
             if result['needs_attention']:

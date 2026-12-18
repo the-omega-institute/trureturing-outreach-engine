@@ -3,6 +3,8 @@
 
 use crate::{Error, Result, Value, object};
 
+pub mod rate;
+
 pub const REQUEST_SCHEMA: &str = "outreach.zenodo-request.v1";
 pub const WINDOWS_SCHEMA: &str = "outreach.zenodo-windows.v1";
 const REQUEST_MS: u64 = 90_000;
@@ -86,6 +88,8 @@ fn plan(
 ) -> Option<(u64, u64)> {
     let delay = match (failures, failure) {
         (0, None) => 0,
+        // A 429 is transient for recovery, but exhausts this entire run.
+        (_, Some(Failure::Http(429))) => return None,
         (1..=2, Some(error)) if method == "GET" && error.transient() => {
             let backoff = 1u64 << (failures - 1);
             1000 * backoff.max(header.and_then(retry_after).unwrap_or(0))
@@ -122,15 +126,19 @@ pub fn request(input: &Value) -> Result<Value> {
         })
         .transpose()?;
     let failure = Failure::parse(&input["failure"]);
-    let (delay, timeout) = plan(
-        method,
-        failures,
-        failure,
-        input["retry_after"].as_str(),
-        elapsed,
-        remaining,
-    )
-    .unwrap_or_default();
+    let (delay, timeout) = if input["probe"] == true && (method != "GET" || failures > 0) {
+        (0, 0)
+    } else {
+        plan(
+            method,
+            failures,
+            failure,
+            input["retry_after"].as_str(),
+            elapsed,
+            remaining,
+        )
+        .unwrap_or_default()
+    };
     Ok(object([
         ("schema", REQUEST_SCHEMA.into()),
         ("delay_ms", delay.into()),
@@ -147,7 +155,7 @@ mod tests {
     #[test]
     fn only_get_can_replay_a_transient_request() {
         for failure in [
-            Failure::Http(429),
+            Failure::Http(503),
             Failure::Http(500),
             Failure::Http(501),
             Failure::Http(504),
@@ -169,6 +177,11 @@ mod tests {
                 assert_eq!(plan(method, 1, Some(failure), Some("1"), 0, None), None);
             }
         }
+        assert!(Failure::Http(429).transient());
+        assert_eq!(
+            plan("GET", 1, Some(Failure::Http(429)), Some("1"), 0, None),
+            None
+        );
         for failure in [Failure::Http(403), Failure::Http(404), Failure::Reducer] {
             assert!(!failure.transient());
             assert_eq!(plan("GET", 1, Some(failure), None, 0, None), None);
@@ -181,7 +194,7 @@ mod tests {
             plan(
                 "GET",
                 1,
-                Some(Failure::Http(429)),
+                Some(Failure::Http(503)),
                 Some(header),
                 elapsed,
                 left,

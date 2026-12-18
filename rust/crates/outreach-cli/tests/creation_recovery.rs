@@ -9,6 +9,7 @@ use std::{
 fn new_recovery_schemas_enforce_the_existing_input_bound() {
     for request in [
         r#"{"schema":"outreach.zenodo-windows.v1"}"#,
+        r#"{"schema":"outreach.zenodo-rate.v1","observed_at":"2026-12-18T00:00:00Z"}"#,
         r#"{"schema":"outreach.newversion-draft.v1","prior":{"id":1},"versions":{},"revision":"2","note_id":"example-note"}"#,
         r#"{"schema":"outreach.empty-creation.v1","entry":{"requested_at":"2026-01-01T00:00:00Z"},"inventory":{"complete":true,"full":true,"draft_candidates":0,"published_candidates":0,"unsubmitted_keywords":[]},"note_id":"example-note","recovery_seconds":3600,"observed_at":"2026-02-01T00:00:00Z"}"#,
     ] {

@@ -308,8 +308,12 @@ esac
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_standalone_cleanup_prints_only_a_recognized_first_line(self):
-        safe = 'Remote cleanup unconfirmed for job-1-r1. Manually check the reservation.'
-        for message, expected in [(safe + '\n' + PRIVATE, safe + '\n'),
+        prefix = 'Remote cleanup unconfirmed for job-1-r1'
+        safe = prefix + '. Manually check the reservation.'
+        for message, expected in [(prefix, prefix + '\n'),
+                                  (safe + '\n' + PRIVATE, safe + '\n'),
+                                  (safe + ' ' + PRIVATE, ''),
+                                  (prefix + '. ' + 'x' * 201, ''),
                                   ('Remote cleanup unconfirmed for ../job-r1 ' + PRIVATE, ''),
                                   (PRIVATE, '')]:
             with self.subTest(expected=expected), \
@@ -514,6 +518,13 @@ esac
         (self.home / 'hold').write_text('{\n' + PRIVATE)
         self.assert_pool_failure('parse', 'JSONDecodeError', 'Invalid JSON at line 2 column 1')
         self.assertFalse((self.directory / 'local-result.json').exists())
+
+    def test_pool_empty_report_names_the_failing_check(self):
+        result = dict(schema_version=1, task_id='job-1', outcome='completed', packet=None,
+                      report='', artifacts=[])
+        (self.home / 'hold').write_text(json.dumps(result))
+        log = self.assert_pool_failure('preserve', 'GateError', 'Missing research judgment')
+        self.assertRegex(log.failures[0]['origin'], r'^control\.py:\d+ validate_result$')
 
     def test_unknown_validation_failure_keeps_only_the_managed_origin(self):
         def validate(*args, **kwargs):
@@ -947,7 +958,7 @@ exit 1
                     local_run.main(args)
                 steps = [s for line in log.getvalue().splitlines() if 'starting' in (s := json.loads(line))]
                 failure, = log.failures
-                self.assertRegex(failure['origin'], r'^queue\.py:[0-9]+ require$')
+                self.assertRegex(failure['origin'], r'^local_run\.py:\d+ execute$')
                 self.assertEqual(failure, dict(task_id='job-1', revision=1, stage='remote',
                                                exception_class='GateError', origin=failure['origin']))
                 self.assertEqual(list((self.directory / 'attempts').glob('r1-*')), [])

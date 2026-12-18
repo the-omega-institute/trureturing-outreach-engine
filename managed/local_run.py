@@ -66,7 +66,7 @@ class CleanupUnconfirmed(RuntimeError):
 def exit_cleanup(error):
     message = error.args[0] if error.args and isinstance(error.args[0], str) else ''
     line = message.splitlines()[0] if message else ''
-    if re.match(r'^Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+\b', line):
+    if re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+(?:\. [A-Za-z ,.-]{1,200})?', line):
         print(line, file=sys.stderr)
     raise SystemExit(2) from None
 
@@ -710,7 +710,7 @@ def failure_origin(error):
     while tb is not None:
         code = tb.tb_frame.f_code
         path = Path(code.co_filename)
-        if path.is_relative_to(managed):
+        if path.is_relative_to(managed) and code is not require.__code__:
             origin = f'{path.name}:{tb.tb_lineno} {code.co_name}'
         tb = tb.tb_next
     if origin and re.fullmatch(r'[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}', origin):

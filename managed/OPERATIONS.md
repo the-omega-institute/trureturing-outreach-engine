@@ -637,6 +637,8 @@ expansion on the remote machine.
 | `--remote-reasoning-effort` | `OUTREACH_REMOTE_REASONING_EFFORT` | `high` |
 | `--remote-github-connection` | `OUTREACH_REMOTE_GITHUB_CONNECTION` | Configured GitHub service or CMA default |
 | `--remote-poll-seconds` | `OUTREACH_REMOTE_POLL_SECONDS` | 30 for status and scheduling |
+| `--remote-min-interval-ms` | `OUTREACH_REMOTE_MIN_INTERVAL_MS` | 500 between pool NyxID exec calls |
+| `--remote-cleanup-seconds` | `OUTREACH_REMOTE_CLEANUP_SECONDS` | 600 per pending reservation in a pool session |
 | `--timeout-seconds` | `OUTREACH_CODEX_TIMEOUT_SECONDS` | 10,800 seconds remotely, unlimited locally, independent of letter polish |
 
 The operator needs a logged-in NyxID CLI. The remote account needs Codex,
@@ -691,11 +693,33 @@ other workers running. The server list can grow. Keep `BLOCKED_PATTERNS`
 in `local_run/transport.rs` in sync with
 confirmed new rules.
 
+All pool workers, the scheduler's memory probe and recovery workers share
+one timing file beside the pool's private cancellation file. The interval
+is in milliseconds (1 to 60,000). At the default the pool starts at most
+two calls per second, even with ten workers. Each invocation has its own
+limit. Increase the interval if other clients also consume the service quota.
+
+Each remote operation, including reservation, launch, status, transfers
+and cleanup, allows up to five retries for HTTP 408, 429, 5xx, NyxID rate
+limit code 1005, DNS and connection failures, and timeouts. The initial
+delay doubles from 0.5 to 8 seconds plus up to 50% jitter. A longer
+`Retry-After` (seconds or HTTP date) takes precedence. When it exceeds
+the remaining budget the operation returns without another attempt.
+The job deadline covers pacing, backoff and calls. An individual NyxID
+call has a 60-second limit. Other 4xx responses, blocked commands and
+oversize commands fail immediately. Local diagnostics and a final safety
+stop remain bounded even when the main job times out.
+
 Before reserving a new run the executor moves any previous
 local `deliverables/` to `deliverables.superseded-<token>`. If it cannot
 preserve that directory it stops before making a reservation. The executor
 reserves `<root>/<task-id>-r<revision>` and a per-task lock under that
-root. Only `binding.json`, `context.json` and `prompt.txt` go up, in one
+root. Before the first reservation call, it atomically saves an owner-only
+`remote-reservation.json` under the task's private local directory. It holds
+the original random owner, destination and binding digests, revision,
+deadline and recovery state. The helper records the PID once known. Keep
+this file private. Never recreate it from a remote lock. Only
+`binding.json`, `context.json` and `prompt.txt` go up, in one
 compressed archive. The executor fills the remaining command budget with
 base64 data, ending a part inside the first blocked match if needed. Each
 part is installed atomically at a fixed-width byte offset. A transient
@@ -704,7 +728,9 @@ up to five times with backoff within the run deadline. If the write landed
 but the reply was lost, the retry checks the bytes already at that offset.
 The remote verifies consecutive offsets, joins the parts in order, decodes
 the complete stream and verifies the archive's SHA-256 before extraction.
-A detached login shell records the PID and exit status.
+A detached login shell records the PID and exit status. A lost launch
+reply reuses the original launch claim and PID. It cannot start a second
+Codex worker.
 
 The operator downloads `result.json`, `deliverables/` when present,
 `codex.jsonl` and `codex.stderr.log` in 512 KiB slices using `tail` and `head`,
@@ -764,7 +790,9 @@ for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, digest, logs, outputs and staging receipt intact.
 Other revisions have their own counts. An older empty marker still counts.
 Operator interruption of remote or local Codex logs the event without
-spending an attempt. Other failures, including unconfirmed cleanup, still count.
+spending an attempt. Other failures, including the initial unconfirmed
+cleanup, still count. Later sweeps for that reservation do not consume
+additional attempts.
 
 Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. When available, the log line and private
@@ -791,7 +819,7 @@ stdout and a stderr line such as `Error: /ssh/<service>/exec failed (HTTP
 `attempts/r<revision>-nyxid-<session>` before execution and writes it only
 when a rejection causes the run to fail. Recovered retries leave no record.
 If the run already failed, a later error collecting logs or cleaning up
-preserves the original failure. Unconfirmed cleanup still stops the pool.
+preserves the original failure.
 Standalone `run` exits with status 2 for unconfirmed cleanup and prints
 the recognized run-specific diagnostic to stderr without a traceback.
 For a failed pool job, the scheduler adds the numeric diagnosis and any
@@ -808,12 +836,12 @@ timeout or interruption they send TERM to the recorded group, allow one
 second for shutdown, then send KILL and reap the leader. After normal exit
 they also sweep that group for lingering children before releasing the lock.
 
-The remote executor retries a failed status request up to five times with
-backoff within the run deadline. A successful poll resets the retry count.
-Launch confirms that the worker shell started and checks its PID and owner
-token. The shell stays alive after publishing status. Cleanup checks the
-leader's PID, group and owner token before each group signal and confirms
-the group is empty before removing the run.
+The shell stays alive after publishing status. Cleanup verifies the
+reservation owner and the run directory's device and inode. Before each
+group signal it checks that the PID leads its own group and the command
+line ends with the expected run path, lock path and owner. It writes
+`stopping` before TERM and confirms the group is empty before removing
+the run and lock.
 
 After failure or timeout, diagnostic recovery takes up to 2 MiB from the
 end of each log. Each slice contains up to 256 KiB per log, newest first.
@@ -824,10 +852,42 @@ additional slice, up to 55 seconds total. A new interruption stops further
 slices. If already interrupted, the executor tries to recover just one
 slice within five seconds before cleanup.
 
-If NyxID cannot confirm cleanup, the pool stops admitting tasks and lets
-other workers finish before reporting the error. Reconcile the original
-task directory and lock with the recorded owner and PID before retrying.
-Never remove another run's lock or stop processes by name.
+### Recover a remote run
+
+If a download or cleanup exhausts its transport retries, leave the workspace
+intact and let the pool continue. Check `cleanup_pending` in the status
+lines and the private attempt marker for the affected task. The pool
+withholds that task, continues collecting and admitting other jobs, and
+checks the reservation again on later steps. Recovery respects a saved
+`Retry-After` even across a restart. If the cleanup deadline expires, the
+pool stops admission and drains active workers. On cancellation or expiry,
+unresolved reservations appear on stderr as `<task-id>-r<revision>` and
+the command exits with status 2.
+
+After restoring connectivity, rerun the same pool command with the same
+workspace, service, principal and remote root. A standalone remote `run`
+also checks for an existing reservation before refreshing inputs. No manual
+file transfer or remote signal is needed for a matching reservation.
+
+1. Under the task lock the helper checks the locally recorded owner,
+   directory identity, PID and binding. A running worker is polled by its
+   original handle. A missing local owner, foreign owner or changed
+   destination never authorizes adoption.
+2. For the current task and revision with exit status zero, a result and
+   byte-identical `binding.json` (verified by SHA-256), the helper uses
+   the normal checked transfer, installing `result.json` last. An existing
+   download skips that transfer. After verified cleanup the adapter reuses
+   the original context and session and performs the ordinary validation,
+   signing and staging steps. A staged receipt still suppresses submission.
+3. The helper discards no local evidence when the snapshot supersedes the
+   revision. It cleans the verified old remote reservation and moves
+   unstaged inputs and outputs aside under `obsolete-*/`. A mismatched
+   remote binding also takes the cleanup path and supplies no result.
+
+Reservations from helpers predating the local owner record require manual
+verification. If ownership cannot be established, leave the directories
+intact and contact the original operator. Never remove another run's lock
+or stop processes by name.
 
 An empty process group without a `stopping` record can follow a reboot,
 a failed shell launch or an externally killed leader. The executor cannot

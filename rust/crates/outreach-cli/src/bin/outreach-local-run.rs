@@ -1,13 +1,16 @@
 //! Private local_run adapter. The pool asks the existing read-only operator
 //! for ordered IDs and dispatches to the very same execute() as a single run.
+#[path = "local_run/recovery.rs"]
+mod recovery;
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{Candidate, MAX_FAILURES, Pool, failure_message, valid_origin},
     object, string,
 };
 use outreach_live::local_run::{
-    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, Exec, Nyx, NyxRejection, RemotePreflight, Result,
-    Run, check_command_patterns, monotonic, safe_id, wait,
+    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
+    RESERVATION, RemotePreflight, Reservation, Result, Run, check_command_patterns, monotonic,
+    safe_id, wait,
 };
 use std::{
     collections::BTreeSet,
@@ -266,35 +269,49 @@ fn available(runs: &Path, task: &Candidate) -> bool {
         return false;
     };
     let dir = runs.join(&task.id);
-    if dir.join("staged.json").exists()
+    if dir.join(RESERVATION).symlink_metadata().is_ok()
+        || dir.join("staged.json").exists()
         || marker(&attempts, task, MAX_FAILURES)
             .try_exists()
             .unwrap_or(true)
     {
         return false;
     }
-    // Advisory preflight only. execute() holds the definitive flock through staging.
+    unlocked(&dir)
+}
+
+// Advisory preflight only. execute() holds the definitive flock through staging.
+fn unlocked(dir: &Path) -> bool {
+    if dir.is_symlink() || dir.join(".lock").is_symlink() {
+        return false;
+    }
     match File::open(dir.join(".lock")) {
         Ok(lock) => lock.try_lock().is_ok(),
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
 
-fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration) -> Result<()> {
+fn schedule(
+    config: &Value,
+    exec: &(impl Exec + Sync),
+    cancel: &Path,
+    interval: Duration,
+) -> Result<()> {
     for key in ["root", "reasoning_effort"] {
         if let Some(value) = config[key].as_str() {
             check_command_patterns(value)?;
         }
     }
+    let maximum = config["max_parallel"]
+        .as_u64()
+        .ok_or("Missing maximum")?
+        .try_into()?;
     let mut pool = Pool::new(
         config["min_parallel"]
             .as_u64()
             .ok_or("Missing minimum")?
             .try_into()?,
-        config["max_parallel"]
-            .as_u64()
-            .ok_or("Missing maximum")?
-            .try_into()?,
+        maximum,
         config["min_free_percent"]
             .as_u64()
             .ok_or("Missing memory threshold")?
@@ -304,60 +321,110 @@ fn schedule(config: &Value, exec: &impl Exec, cancel: &Path, interval: Duration)
     let workspace = Path::new(config["workspace"].as_str().ok_or("Missing workspace")?);
     let runs = workspace.join("local-runs");
     let start = monotonic();
+    let grace = Duration::from_secs(config["cleanup_seconds"].as_u64().unwrap_or(600));
+    let host = recovery::Host {
+        exec,
+        root: config["root"].as_str().ok_or("Missing remote root")?,
+        cancel,
+        interval,
+    };
     let mut reported_blocked = false;
-    while !cancel.try_exists()? {
-        emit(string("snapshot"))?;
-        let snapshot = read()?;
-        let failed = record_failures(&runs, &snapshot["failed"], cancel)?;
-        if snapshot["stop"] == true {
-            break;
+    std::thread::scope(|scope| {
+        let mut recovery = recovery::Recovery::default();
+        while !cancel.try_exists()? {
+            emit(string("snapshot"))?;
+            let snapshot = read()?;
+            let mut failed = record_failures(&runs, &snapshot["failed"], cancel)?;
+            if snapshot["stop"] == true {
+                break;
+            }
+            let mut active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
+            let reserved =
+                recovery.reconcile(scope, &host, &runs, &snapshot, &mut active, grace)?;
+            failed.extend_from_slice(&recovery.failures);
+            let stop = recovery.expired();
+            let mut ordered = candidates(&snapshot["ordered"])?;
+            // Exclude blocked IDs before sampling memory. Stopping the scheduler
+            // for one candidate would also cancel unrelated active workers.
+            let count = ordered.len();
+            ordered.retain(|task| check_command_patterns(&task.id).is_ok());
+            let blocked = ordered.len() != count;
+            if blocked && !reported_blocked {
+                eprintln!("{BLOCKED_COMMAND_ERROR}. Skipping affected task IDs.");
+            }
+            reported_blocked = blocked;
+            ordered.retain(|task| !stop && !reserved.contains(&task.id));
+            // A recovered result needs only local validation and staging. It
+            // consumes a worker slot but never starts a new remote process.
+            let room = maximum.saturating_sub(active.len());
+            let mut resumes = Vec::new();
+            for task in &ordered {
+                let dir = runs.join(&task.id);
+                if resumes.len() < room
+                    && recovery.ready.contains(task)
+                    && dir.join("result.json").is_file()
+                    && !dir.join("staged.json").exists()
+                    && unlocked(&dir)
+                    && active.insert(task.id.clone())
+                {
+                    resumes.push(task.id.clone());
+                    recovery.ready.remove(task);
+                }
+            }
+            let step = pool.step(
+                start.elapsed().as_secs(),
+                ordered.into_iter().filter(|task| available(&runs, task)),
+                &active,
+                &failed,
+                || {
+                    exec.memory(Some(cancel), recovery.pause(Duration::from_secs(60)))
+                        .unwrap_or_else(|error| {
+                            // Probes are pool-wide and must never cost a task an attempt.
+                            if let Some(class) = error.downcast_ref::<NyxRejection>() {
+                                let _ = write_diagnostic(
+                                    &workspace.join("nyxid-pool.json"),
+                                    class,
+                                    true,
+                                );
+                            }
+                            None
+                        })
+                },
+            );
+            let active_count = active.len() - resumes.len();
+            let mut ids = resumes.clone();
+            ids.extend(step.start);
+            let expired = recovery.expired();
+            if cancel.try_exists()? || expired {
+                ids.clear();
+                resumes.clear();
+            }
+            let status = object([
+                ("active", Value::from(active_count)),
+                ("cleanup_pending", Value::from(recovery.pending_count())),
+                ("starting", Value::from(ids.len())),
+                ("staged", snapshot["staged"].clone()),
+                ("failed", Value::from(failed.len())),
+                ("snapshot_ok", snapshot["snapshot_ok"].clone()),
+                ("free_percent", step.free.map_or(Value::Null, Value::from)),
+            ]);
+            emit(object([
+                ("start", Value::Array(ids.into_iter().map(string).collect())),
+                ("status", status),
+                (
+                    "resume",
+                    Value::Array(resumes.into_iter().map(string).collect()),
+                ),
+                ("stop", Value::Bool(expired)),
+                ("remaining", Value::Array(recovery.missing())),
+            ]))?;
+            if expired {
+                break;
+            }
+            wait(cancel, recovery.pause(interval));
         }
-        let active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
-        let mut ordered = candidates(&snapshot["ordered"])?;
-        // Exclude blocked IDs before sampling memory. Stopping the scheduler
-        // for one candidate would also cancel unrelated active workers.
-        let count = ordered.len();
-        ordered.retain(|task| check_command_patterns(&task.id).is_ok());
-        let blocked = ordered.len() != count;
-        if blocked && !reported_blocked {
-            eprintln!("{BLOCKED_COMMAND_ERROR}. Skipping affected task IDs.");
-        }
-        reported_blocked = blocked;
-        let step = pool.step(
-            start.elapsed().as_secs(),
-            ordered.into_iter().filter(|task| available(&runs, task)),
-            &active,
-            &failed,
-            || {
-                exec.free_percent().unwrap_or_else(|error| {
-                    // Probes are pool-wide and must never cost a task an attempt.
-                    if let Some(class) = error.downcast_ref::<NyxRejection>() {
-                        let _ = write_diagnostic(&workspace.join("nyxid-pool.json"), class, true);
-                    }
-                    None
-                })
-            },
-        );
-        let ids = if cancel.try_exists()? {
-            vec![]
-        } else {
-            step.start
-        };
-        let status = object([
-            ("active", Value::from(active.len())),
-            ("starting", Value::from(ids.len())),
-            ("staged", snapshot["staged"].clone()),
-            ("failed", Value::from(failed.len())),
-            ("snapshot_ok", snapshot["snapshot_ok"].clone()),
-            ("free_percent", step.free.map_or(Value::Null, Value::from)),
-        ]);
-        emit(object([
-            ("start", Value::Array(ids.into_iter().map(string).collect())),
-            ("status", status),
-        ]))?;
-        wait(cancel, interval);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn run() -> Result<()> {
@@ -375,9 +442,24 @@ fn run() -> Result<()> {
     if request["action"] == "record-failures" {
         let runs = Path::new(required("workspace")?).join("local-runs");
         record_failures(&runs, &request["failed"], cancel)?;
+        if request["outstanding"] == true {
+            let exec = Nyx::new(required("service")?, required("principal")?);
+            let records = recovery::records(&runs, &exec.target(required("root")?))?;
+            emit(Value::Array(
+                records
+                    .into_iter()
+                    .filter(|r| unlocked(&runs.join(&r.id)))
+                    .map(|r| string(format!("{}-r{}", r.id, r.revision)))
+                    .collect(),
+            ))?;
+        }
         return Ok(());
     }
-    let exec = Nyx::new(required("service")?, required("principal")?);
+    let mut exec = Nyx::new(required("service")?, required("principal")?);
+    if request["action"] == "pool" || request["pool_worker"] == true {
+        let spacing = request["min_interval_ms"].as_u64().unwrap_or(500);
+        exec = exec.limited(cancel, Duration::from_millis(spacing));
+    }
     let interval = Duration::from_secs(
         request["poll_seconds"]
             .as_u64()
@@ -388,6 +470,31 @@ fn run() -> Result<()> {
         return schedule(&request, &exec, cancel, interval);
     }
     let directory = env::current_dir()?;
+    if request["action"] == "recover" {
+        let Some(saved) = Reservation::load(&directory)? else {
+            return Ok(());
+        };
+        if request["binding"]["task_id"] != saved.id {
+            return Err("Remote result identity changed".into());
+        }
+        let host = recovery::Host {
+            exec: &exec,
+            root: required("root")?,
+            cancel,
+            interval,
+        };
+        let remaining = saved
+            .expires
+            .saturating_sub(outreach_live::local_run::wall_time());
+        let budget = if remaining.is_zero() || saved.cleanup {
+            Duration::from_secs(60)
+        } else {
+            remaining
+        };
+        let deadline = monotonic().checked_add(budget).ok_or("Invalid timeout")?;
+        host.recover(&directory, saved, &request["binding"], true, deadline)?;
+        return Ok(());
+    }
     let binding = CanonValue::parse(&fs::read_to_string("binding.json")?)?.into_value();
     let nonce = tempfile::Builder::new()
         .prefix("run-")
@@ -408,7 +515,14 @@ fn run() -> Result<()> {
             .ok_or("Missing revision")?,
         cancel,
         interval,
-        timeout: request["timeout"].as_u64().map(Duration::from_secs),
+        deadline: monotonic()
+            .checked_add(
+                request["timeout"]
+                    .as_u64()
+                    .map(Duration::from_secs)
+                    .unwrap_or(DEFAULT_TIMEOUT),
+            )
+            .ok_or("Invalid timeout")?,
         token,
     };
     let detail = || attempt_dir(&directory).map(|dir| diagnostic(&dir, runner.revision, cancel));
@@ -556,6 +670,7 @@ mod tests {
                 http_status: Some(400),
                 error_code: Some(1008),
                 message: Some("Validation error: command too long".into()),
+                retry_after: None,
             },
             true,
         )

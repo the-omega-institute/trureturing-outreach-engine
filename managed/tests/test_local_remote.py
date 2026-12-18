@@ -45,6 +45,7 @@ unavailable() {
 }
 retry=
 case "$7" in
+    *'tail -c +'*) retry=download ;;
     *'mkdir -p "$root"'*)
         if test -f "$HOME/remote-stderr"; then
             cat "$HOME/remote-stdout"
@@ -55,6 +56,11 @@ case "$7" in
     *'echo running'*) retry=poll ;;
     *'group_alive()'*) retry=cleanup ;;
 esac
+if test -n "$retry" && test -f "$HOME/limit-$retry"; then
+    echo 'Error: /ssh/fixture/exec failed (HTTP 429 Too Many Requests): {"error":"rate_limit","error_code":1005}' >&2
+    echo 'Retry-After: 10' >&2
+    exit 1
+fi
 if test -n "$retry" && test -f "$HOME/retry-$retry"; then
     mv "$HOME/retry-$retry" "$HOME/retried-$retry"
     unavailable
@@ -72,9 +78,11 @@ if test -f "$HOME/reject"; then
             exit 1 ;;
         *'group_alive()'*)
             if test -f "$HOME/reject-cleanup"; then
+                echo 'Retry-After: 60' >&2
                 unavailable
             fi ;;
         *memory_pressure*)
+            echo 'Retry-After: 90' >&2
             echo 'Error: /ssh/fixture/exec failed (HTTP 429 Too Many Requests): {"error":"rate_limit","error_code":1012}' >&2
             exit 1 ;;
     esac
@@ -89,7 +97,9 @@ if test -f "$HOME/remote-home"; then
     if test -x /bin/zsh; then shell='/bin/zsh -lc'; else export NYXID_PROFILE=fixture; fi
 fi
 cmd=$(printf %s "$7" | sed "s@/bin/zsh -lc@$shell@g")
-exec sh -c "$cmd"
+# A real SSH transport cannot pass the operator's flock to the remote
+# detached worker. Close inherited local descriptors at this boundary.
+exec perl -MPOSIX -e 'POSIX::close($_) for 3..255; exec @ARGV' sh -c "$cmd"
 '''
 
 CODEX = r'''#!/bin/sh
@@ -155,6 +165,7 @@ class RemoteTests(unittest.TestCase):
             'NYXID_PROFILE': '',
             'OUTREACH_REMOTE_SERVICE': 'fixture', 'OUTREACH_REMOTE_PRINCIPAL': 'tester',
             'OUTREACH_REMOTE_POLL_SECONDS': '1', 'OUTREACH_REVIEW_KEY': 'must-not-leak',
+            'OUTREACH_REMOTE_MIN_INTERVAL_MS': '5',
             'OUTREACH_REVIEW_KEY_FILE': 'private', 'OUTREACH_REMOTE_GITHUB_CONNECTION': 'example-read',
         }))
         for name, script in {
@@ -168,7 +179,10 @@ case "$*" in
     if test -f "$HOME/reused"; then touch "$HOME/observed"; echo unrelated; exit 0; fi
     for lock in "$HOME"/*/.job-*.lock; do
       test -f "$lock/pid" && test "$(cat "$lock/pid")" = "$3" || continue
-      cat "$lock/owner"
+      for run in "$HOME"/*/job-*-r*; do
+        test -f "$run/pid" && test "$(cat "$run/pid")" = "$3" || continue
+        echo "worker $run $lock $(cat "$lock/owner")"
+      done
     done ;;
 esac
 ''',
@@ -334,6 +348,32 @@ esac
         self.assertFalse((self.home / 'nyxid-called').exists())
         self.assertFalse((self.directory / 'attempts').exists())
 
+    def test_ten_separate_helpers_share_the_pool_exec_interval(self):
+        # Each scheduler needs one memory probe. All share one pool session,
+        # just as the actual scheduler and its per-task processes do.
+        config = dict(action='pool', service='fixture', principal='tester', cancel=str(self.home / 'stop'),
+                      poll_seconds=1, workspace=str(self.workspace), min_parallel=1, max_parallel=1,
+                      min_free_percent=35, root='~/outreach-runs', min_interval_ms=80)
+        # Seed an occupied slot. Each helper must move the shared timestamp
+        # forward by at least one interval, independent of completion order.
+        (self.home / 'nyxid').write_text(
+            '#!/bin/sh\necho probe >> "$HOME/probes"\n'
+            'echo "System-wide memory free percentage: 50%"\necho OUTREACH_OK\n')
+        initial = time.time_ns() // 1000
+        clock = self.home / 'stop.nyxid'
+        clock.write_text(f'{initial:020d}')
+        def probe(index):
+            snapshot = dict(ordered=[dict(id=f'job-{index}', revision=1)], active=[], failed=[], staged=0)
+            requests = [config, snapshot, dict(stop=True, failed=[])]
+            result = subprocess.run([str(local_run.NATIVE)], input=''.join(json.dumps(r) + '\n' for r in requests),
+                                    capture_output=True, env=local_run.env_without_review_key(), text=True, timeout=15)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout.splitlines()[1])['status']['free_percent'], 50)
+        with local_run.ThreadPoolExecutor(max_workers=10) as workers:
+            list(workers.map(probe, range(10)))
+        self.assertEqual((self.home / 'probes').read_text().splitlines(), ['probe'] * 10)
+        self.assertGreaterEqual(int(clock.read_text()) - initial, 10 * 80_000)
+
     def test_pool_skips_blocked_ids_before_probing_and_preserves_other_work(self):
         config = dict(action='pool', service='fixture', principal='tester', cancel=str(self.home / 'stop'),
                       poll_seconds=1, workspace=str(self.workspace), min_parallel=2, max_parallel=2,
@@ -427,19 +467,21 @@ esac
                          {'http_status': 429, 'error_code': 1012})
         self.assertEqual(list(self.remote.iterdir()), [])
 
-    def test_cleanup_rejection_stops_pool_without_masking_initial_private_diagnosis(self):
+    def test_cleanup_rejection_waits_for_deadline_without_masking_initial_private_diagnosis(self):
         (self.home / 'reject').touch()
         (self.home / 'reject-cleanup').touch()
         steps = []
         def observe(status):
             steps.append(status)
-            if len(steps) >= 8:
+            if len(steps) >= 12:
                 signal.raise_signal(signal.SIGTERM)
         with redirect_stdout(PoolLog(observe)) as log, self.assertRaisesRegex(
                 local_run.CleanupUnconfirmed, '^Remote cleanup unconfirmed for job-1-r1$'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
-                            '--min-parallel', '1', '--max-parallel', '1'])
+                            '--min-parallel', '1', '--max-parallel', '1', '--remote-cleanup-seconds', '2',
+                            '--timeout-seconds', '10'])
         self.assertEqual(sum(s['starting'] for s in steps), 1)
+        self.assertGreaterEqual(sum(s['cleanup_pending'] for s in steps), 2)
         self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',
                             http_status=400, error_code=1008)
         self.assertTrue((self.remote / '.job-1.lock').is_dir())
@@ -767,6 +809,101 @@ esac
         self.assertFalse((lock / 'stopping').exists())
         self.assertFalse((self.directory / 'staged.json').exists())
 
+    def test_pool_restart_reattaches_original_success_after_rate_limited_download(self):
+        marker = self.home / 'limit-download'
+        marker.touch()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            local_run.main(['run', '--task', 'job-1', '--workspace', str(self.workspace), '--timeout', '10'])
+        self.assertEqual(error.exception.code, 2)
+        saved = self.directory / 'remote-reservation.json'
+        self.assertEqual(json.loads(saved.read_text())['owner'], (self.remote / '.job-1.lock/owner').read_text().strip())
+        self.assertFalse((self.directory / 'result.json').exists())
+        self.assertEqual((self.remote / 'job-1-r1/exit.status').read_text(), '0\n')
+        marker.unlink()
+        retry_at = json.loads(saved.read_text())['retry_ms'] / 1000
+        (self.home / 'args').unlink()
+        context = (self.directory / 'context.json').read_bytes()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if time.time() < retry_at - .05:
+                self.assertFalse((self.directory / 'result.json').exists())
+            if status['staged'] or len(steps) >= 16:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(sum(s['staged'] for s in steps), 1)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertFalse(saved.exists())
+        self.assertEqual((self.directory / 'context.json').read_bytes(), context)
+        self.assertEqual((self.directory / 'deliverables/example.txt').read_text(), 'fixture-output\n')
+        self.assertEqual(list(self.remote.iterdir()), [])
+        self.assertNotIn('error_code', log.getvalue())
+        self.assertEqual(self.pointer, self.releases.body)
+
+    def test_pool_retries_unconfirmed_cleanup_then_stages_without_new_execution(self):
+        marker = self.home / 'limit-cleanup'
+        marker.touch()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status.get('cleanup_pending') and marker.exists():
+                marker.unlink()
+                (self.home / 'args').unlink()
+            if status['staged'] or len(steps) >= 18:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1', '--timeout', '10'])
+        self.assertEqual(sum(s['staged'] for s in steps), 1)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertEqual(sum(s['failed'] for s in steps), 1)
+        self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed',
+                            http_status=429, error_code=1005)
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_standalone_recovery_precedes_refresh_and_skips_new_codex(self):
+        # The result was installed but the original cleanup could not verify
+        # the group. Restoring the probe should suffice for the next run.
+        blocker = self.home / 'wrong-group'
+        blocker.touch()
+        args = ['run', '--task', 'job-1', '--workspace', str(self.workspace)]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_status:
+            local_run.main(args)
+        self.assertEqual(exit_status.exception.code, 2)
+        self.assertTrue((self.directory / 'result.json').exists())
+        blocker.unlink()
+        (self.home / 'args').unlink()
+        with redirect_stdout(io.StringIO()):
+            local_run.main(args)
+        self.assertFalse((self.home / 'args').exists())
+        self.assertFalse((self.directory / 'remote-reservation.json').exists())
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_deadline_reports_every_outstanding_task_without_private_details(self):
+        original = operator_snapshot.read
+        def read(*params):
+            ledger = original(*params)
+            ledger.tasks.add(request('job-2', 'job-2'))
+            return ledger
+        with patch.object(operator_snapshot, 'read', side_effect=read), \
+             patch.object(local_run, 'execute', side_effect=local_run.CleanupUnconfirmed(PRIVATE)), \
+             redirect_stdout(PoolLog(lambda _: None)) as log, redirect_stderr(io.StringIO()) as errors, \
+             self.assertRaises(SystemExit) as status:
+            try:
+                local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                                '--min-parallel', '2', '--max-parallel', '2', '--remote-cleanup-seconds', '1'])
+            except local_run.CleanupUnconfirmed as exc:
+                local_run.exit_cleanup(exc)
+        self.assertEqual(status.exception.code, 2)
+        self.assertEqual(len(log.failures), 2)
+        self.assertEqual(errors.getvalue().splitlines(), [
+            'Remote cleanup unconfirmed for job-1-r1', 'Remote cleanup unconfirmed for job-2-r1'])
+        self.assertNotIn('private prompt', log.getvalue())
+
     def test_pool_success_stages_once_and_reuses_local_result(self):
         (self.home / 'retry-upload').touch()
         original = operator_snapshot.read
@@ -798,7 +935,7 @@ esac
             local_run.main(['run', '--task', 'job-1', '--remote-service', 'fixture'])
         read.assert_not_called()
 
-    def test_cleanup_failure_stops_admission_and_drains_healthy_work(self):
+    def test_cleanup_failure_blocks_only_that_task_and_drains_healthy_work(self):
         original = operator_snapshot.read
         barrier = threading.Barrier(2, timeout=10)
         started, finished = [], []
@@ -809,20 +946,24 @@ esac
             return ledger
         def execute(row, *args, remote, **_options):
             started.append(row['id'])
+            if row['id'] == 'job-3':
+                time.sleep(2.5)
+                finished.append((row['id'], Path(remote['cancel']).exists()))
+                return
             barrier.wait()
             if row['id'] == 'job-1':
                 raise local_run.CleanupUnconfirmed('fixture ' + PRIVATE)
             # Keep the sibling in flight through the next scheduler poll.
-            time.sleep(1.5)
+            time.sleep(3.5)
             finished.append((row['id'], Path(remote['cancel']).exists()))
         with patch.object(operator_snapshot, 'read', side_effect=read) as reads, \
              patch.object(local_run, 'execute', side_effect=execute), redirect_stdout(PoolLog(lambda _: None)) as log, \
-             self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'fixture'):
+             self.assertRaisesRegex(local_run.CleanupUnconfirmed, 'job-1-r1'):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
-                            '--min-parallel', '2', '--max-parallel', '2'])
-        self.assertCountEqual(started, ['job-1', 'job-2'])
-        self.assertEqual(finished, [('job-2', False)])
-        reads.assert_called_once()
+                            '--min-parallel', '2', '--max-parallel', '2', '--remote-cleanup-seconds', '2'])
+        self.assertCountEqual(started, ['job-1', 'job-2', 'job-3'])
+        self.assertCountEqual(finished, [('job-2', False), ('job-3', False)])
+        self.assertEqual(reads.call_count, 2)
         self.assert_failure(log, 'cleanup', 'CleanupUnconfirmed', 'Remote cleanup unconfirmed')
 
     def test_scheduler_failure_still_reports_in_flight_cleanup_failure(self):

@@ -1,7 +1,7 @@
 //! Transfer only the three prepared inputs and the four Codex outputs. Never
 //! unpack untrusted tar headers, links or file modes over the local workspace.
 use super::transport::{NYXID_COMMAND_LIMIT, first_blocked_pattern, wrapped_command};
-use super::{EXEC_RETRIES, Exec, NyxRejection, Result, Run, failure, monotonic, quote};
+use super::{Exec, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -9,7 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Component, Path},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const SLICE: usize = 512 * 1024;
@@ -58,7 +58,7 @@ fn clean_prefix(candidate: &str) -> &str {
 }
 
 impl<E: Exec> Run<'_, E> {
-    fn upload_parts(&self, encoded: &str, start: Instant) -> Result<()> {
+    fn upload_parts(&self, encoded: &str) -> Result<()> {
         let overhead = wrapped_command(&self.checked_script(&upload_part(0, ""))?)?.len();
         let chunk_size = NYXID_COMMAND_LIMIT - overhead;
         if chunk_size == 0 {
@@ -69,30 +69,16 @@ impl<E: Exec> Run<'_, E> {
             let candidate = &encoded[offset..encoded.len().min(offset + chunk_size)];
             let part = clean_prefix(candidate);
             let script = self.checked_script(&upload_part(offset, part))?;
-            for attempt in 0..=EXEC_RETRIES {
-                self.check_active(start)?;
-                let Err(error) = self.exec.execute(&script) else {
-                    break;
-                };
-                // A lost reply is safe to retry. A rejected command will
-                // not improve with backoff unless the rejection is transient.
-                let retryable = error
-                    .downcast_ref::<NyxRejection>()
-                    .is_none_or(|e| matches!(e.http_status, Some(408 | 429 | 500..=599)));
-                if !retryable || attempt == EXEC_RETRIES {
-                    return Err(error);
-                }
-                self.retry_wait(start, attempt);
-            }
+            self.request(&script)?;
             offset += part.len();
         }
         Ok(())
     }
 
-    pub(super) fn upload(&self, start: Instant) -> Result<()> {
+    pub(super) fn upload(&self) -> Result<()> {
         let bytes = inputs(self.directory)?;
         // Parts may split a base64 quartet. Decode only the reassembled stream.
-        self.upload_parts(&STANDARD.encode(&bytes), start)?;
+        self.upload_parts(&STANDARD.encode(&bytes))?;
         self.verify_upload(&bytes)
     }
 
@@ -106,7 +92,6 @@ for part in "$lock"/input-*.b64; do
     data=$(cat "$part")
     printf %s "$data"
     offset=$((offset + ${{#data}}))
-    rm -f "$part"
 done > "$lock/input.b64"
 if base64 -D </dev/null >/dev/null 2>&1; then decode=-D; else decode=-d; fi
 base64 "$decode" < "$lock/input.b64" > "$lock/input.tgz"
@@ -119,6 +104,20 @@ rm -f "$lock/input.b64" "$lock/input.tgz"
         Ok(())
     }
 
+    fn log_call(
+        &self,
+        body: &str,
+        deadline: std::time::Instant,
+        interrupted: bool,
+    ) -> Result<String> {
+        let script = self.checked_script(body)?;
+        if interrupted || monotonic() >= self.deadline {
+            return self.exec.execute_until(&script, deadline);
+        }
+        self.exec
+            .retry(&script, deadline.min(self.deadline), Some(self.cancel))
+    }
+
     fn download_logs(&self) -> Result<()> {
         // Snapshot both tails before slicing. Fetch newest bytes first so a
         // timeout still leaves useful diagnostics from both streams.
@@ -126,19 +125,20 @@ rm -f "$lock/input.b64" "$lock/input.tgz"
         let interrupted = self.cancel.try_exists()?;
         let limit = if interrupted { LOG_SLICE } else { MAX_LOG };
         let mut deadline = start + Duration::from_secs(if interrupted { 5 } else { 20 });
-        let meta = self.call_until(
+        let meta = self.log_call(
             &format!(
                 r#"
 cd "$run"
 set -- codex.jsonl codex.stderr.log
-mkdir "$lock/logs"
+mkdir -p "$lock/logs"
 for log do
     test -f "$log" && test ! -L "$log" || exit 1
     tail -c {limit} "$log" > "$lock/logs/$log"
     wc -c < "$lock/logs/$log"
 done"#
             ),
-            Some(deadline),
+            deadline,
+            interrupted,
         )?;
         let mut fields = meta.split_whitespace();
         let mut sizes = [0; LOGS.len()];
@@ -178,7 +178,7 @@ done"#
             script.push_str(
                 "shasum -a 256 < slice | cut -d ' ' -f 1\nbase64 < slice | tr -d '\\r\\n'",
             );
-            let response = self.call_until(&script, Some(deadline))?;
+            let response = self.log_call(&script, deadline, interrupted)?;
             let (digest, body) = response
                 .split_once('\n')
                 .ok_or("Missing log slice checksum")?;
@@ -219,16 +219,23 @@ done"#
             return self.download_logs();
         }
         self.check_cancelled()?;
-        let meta = self.call(
+        let binding = super::reservation::binding_digest(self.directory)?;
+        let meta = self.call(&format!(
             r#"
 cd "$run"
+test ! -L binding.json && test -f binding.json || exit 1
+test "$(shasum -a 256 < binding.json | cut -d ' ' -f 1)" = "{binding}"
+test ! -L exit.status && test "$(cat exit.status)" = 0 || exit 1
 set -- result.json codex.jsonl codex.stderr.log
 if test -e deliverables || test -L deliverables; then set -- "$@" deliverables; fi
-COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz" "$@"
+if ! test -f "$lock/output.tgz"; then
+    COPYFILE_DISABLE=1 tar -czf "$lock/output.tgz.$" "$@"
+    mv "$lock/output.tgz.$" "$lock/output.tgz"
+fi
 wc -c < "$lock/output.tgz"
 shasum -a 256 < "$lock/output.tgz" | cut -d ' ' -f 1
 "#,
-        )?;
+        ))?;
         let mut fields = meta.split_whitespace();
         let size: usize = fields
             .next()
@@ -328,7 +335,7 @@ fn unpack(archive: File, target: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local_run::{
-        Nyx,
+        Nyx, NyxRejection,
         tests::{fake, runner},
     };
     use outreach_core::local_pool::{Candidate, Pool};
@@ -380,7 +387,7 @@ mod tests {
         let bytes = inputs(home).unwrap();
         let encoded = STANDARD.encode(&bytes);
         run.reserve().unwrap();
-        run.upload_parts(&encoded, monotonic()).unwrap();
+        run.upload_parts(&encoded).unwrap();
         let scripts = exec.scripts.borrow();
         let parts: Vec<_> = scripts
             .iter()
@@ -415,7 +422,7 @@ mod tests {
         run.reserve().unwrap();
         let bytes = inputs(home).unwrap();
         let encoded = STANDARD.encode(&bytes);
-        run.upload_parts(&encoded, monotonic()).unwrap();
+        run.upload_parts(&encoded).unwrap();
         assert!(run.checked(&upload_part(0, "AAAA")).is_err());
         let lock = home.join("fixture root's/.job.lock");
         let first = lock.join("input-00000000000000000000.b64");
@@ -434,7 +441,7 @@ mod tests {
             let cancel = exec.home.path().join("stop");
             let mut run = runner(&exec, &cancel);
             run.interval = Duration::ZERO;
-            let error = run.upload_parts("AAAA", monotonic()).unwrap_err();
+            let error = run.upload_parts("AAAA").unwrap_err();
             assert_eq!(exec.scripts.borrow().len(), attempts);
             if fault == "part-down" {
                 assert_eq!(
@@ -483,7 +490,7 @@ mod tests {
             assert!(encoded[start..].starts_with(pattern));
         }
         assert!(encoded.contains(&adjacent));
-        run.upload_parts(&encoded, monotonic()).unwrap();
+        run.upload_parts(&encoded).unwrap();
         let parts: Vec<_> = exec
             .scripts
             .borrow()
@@ -565,11 +572,10 @@ mod tests {
             token: &"t".repeat(120),
             cancel: &dir.path().join("stop"),
             interval: Duration::ZERO,
-            timeout: None,
+            deadline: monotonic() + Duration::from_secs(60),
         };
-        let start = monotonic();
         run.reserve().unwrap();
-        run.upload(start).unwrap();
+        run.upload().unwrap();
         let sizes = exec.0.borrow();
         assert!(sizes.len() > 15);
         assert!(sizes.contains(&8192));
@@ -598,7 +604,7 @@ mod tests {
             ])
             .unwrap();
         let pid = run.launch(&launch).unwrap();
-        assert_eq!(run.poll(pid, start).unwrap(), 0);
+        assert_eq!(run.poll(pid).unwrap(), 0);
         for success in [true, false] {
             assert_eq!(
                 run.download(success).unwrap_err().to_string(),

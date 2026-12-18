@@ -18,8 +18,12 @@ pub(super) struct Fake {
 }
 
 impl Exec for Fake {
+    fn pause(&self, _: Duration, _: Option<&Path>) {}
+
     fn execute_until(&self, script: &str, deadline: Instant) -> Result<String> {
-        self.deadlines.borrow_mut().push(deadline);
+        if script.contains("set -- codex.jsonl") || script.contains("base64 < slice") {
+            self.deadlines.borrow_mut().push(deadline);
+        }
         if self.fault == "slow-logs" && self.deadlines.borrow().len() == 3 {
             // Snapshot and first slice succeeded, the next request timed out.
             return failure("NyxID exec timed out");
@@ -29,6 +33,22 @@ impl Exec for Fake {
 
     fn execute(&self, script: &str) -> Result<String> {
         self.scripts.borrow_mut().push(script.into());
+        let count = self
+            .scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.as_str() == script)
+            .count();
+        if self.fault == "bursts" && count <= 2
+            || self.fault == "exhausted" && script.contains("tail -c +") && count <= 6
+        {
+            return Err(NyxRejection {
+                http_status: Some(429),
+                error_code: Some(1005),
+                ..Default::default()
+            }
+            .into());
+        }
         let mut lose_upload_reply = false;
         if self.fault.starts_with("part-") && script.contains("part=\"$lock/input-") {
             let attempt = self
@@ -48,7 +68,7 @@ impl Exec for Fake {
                 ("part-retry", 3) => lose_upload_reply = true,
                 ("part-cancel", 1) => {
                     fs::write(self.home.path().join("stop"), "")?;
-                    return failure("Lost upload reply");
+                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
                 }
                 _ => (),
             }
@@ -67,7 +87,7 @@ impl Exec for Fake {
                     _ => (),
                 }
             }
-            return failure("Transient exec failure");
+            return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
         }
         // These tests supply a synthetic PID. Never send it a real signal.
         let signals = match self.fault {
@@ -120,9 +140,9 @@ impl Exec for Fake {
         let owner = match self.fault {
             "owner" => "echo unrelated",
             "reuse" => {
-                r#"if test -f "$HOME/signals"; then echo unrelated; else echo worker "$owner"; fi"#
+                r#"if test -f "$HOME/signals"; then echo unrelated; else echo worker "$run" "$lock" "$owner"; fi"#
             }
-            _ => "echo worker \"$owner\"",
+            _ => r#"echo worker "$run" "$lock" "$owner""#,
         };
         let mut command = args[6]
             .replace("/bin/zsh -lc", shell)
@@ -152,8 +172,11 @@ impl Exec for Fake {
         if !out.status.success() {
             return failure("Fixture shell failed");
         }
+        if self.fault == "lost-replies" && count == 1 {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
         if lose_upload_reply {
-            return failure("NyxID exec timed out");
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         assert!(out.stdout.len() < 1_048_576);
         let mut response = String::from_utf8(out.stdout)?;
@@ -218,11 +241,12 @@ pub(super) fn runner<'a>(exec: &'a Fake, cancel: &'a Path) -> Run<'a, Fake> {
         } else {
             Duration::from_millis(30)
         },
-        timeout: Some(match exec.fault {
-            "timeout" => Duration::from_secs(3),
-            "deadline" => Duration::from_millis(100),
-            _ => Duration::from_secs(30),
-        }),
+        deadline: monotonic()
+            + match exec.fault {
+                "timeout" => Duration::from_secs(3),
+                "deadline" => Duration::from_secs(2),
+                _ => Duration::from_secs(120),
+            },
     }
 }
 
@@ -233,6 +257,168 @@ fn exercise(exec: &Fake, cmd: &str) -> Result<()> {
 fn cleaned(exec: &Fake) {
     let root = exec.home.path().join("fixture root's");
     assert_eq!(root.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn rate_bursts_and_lost_replies_at_every_step_launch_once() {
+    for fault in ["bursts", "lost-replies"] {
+        let exec = fake(fault);
+        exercise(
+            &exec,
+            r#"echo one >> "$HOME/starts"; echo '{}' > result.json"#,
+        )
+        .unwrap();
+        let home = exec.home.path();
+        assert_eq!(fs::read_to_string(home.join("starts")).unwrap(), "one\n");
+        assert!(home.join("result.json").exists());
+        assert!(Reservation::load(home).unwrap().is_none());
+        let scripts = exec.scripts.borrow();
+        for command in [
+            "mkdir -p",
+            "part=",
+            "base64 -D",
+            "nohup",
+            "echo running",
+            "COPYFILE_DISABLE",
+            "tail -c +",
+            "group_alive()",
+        ] {
+            assert!(
+                scripts.iter().filter(|s| s.contains(command)).count() >= 2,
+                "{command}"
+            );
+        }
+        cleaned(&exec);
+    }
+}
+
+#[test]
+fn exhausted_download_reattaches_finished_result_and_all_outputs() {
+    use std::os::unix::fs::PermissionsExt;
+    let exec = fake("exhausted");
+    let error = exercise(&exec, "echo session; echo error >&2; mkdir deliverables; echo report > deliverables/one; echo '{}' > result.json").unwrap_err();
+    assert!(error.is::<CleanupUnconfirmed>());
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    assert!(!home.join("result.json").exists());
+    assert_eq!(
+        fs::metadata(home.join(RESERVATION))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
+    let mut saved = Reservation::load(home).unwrap().unwrap();
+    assert!(saved.pending_since.is_some() && !saved.cleanup);
+    assert_eq!(
+        runner(&exec, &cancel)
+            .recover(&mut saved, false, false)
+            .unwrap(),
+        Recovered::Collected
+    );
+    for (name, value) in [
+        ("result.json", "{}"),
+        ("codex.jsonl", "session"),
+        ("codex.stderr.log", "error"),
+        ("deliverables/one", "report"),
+    ] {
+        assert_eq!(fs::read_to_string(home.join(name)).unwrap().trim(), value);
+    }
+    assert_eq!(
+        exec.scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("nohup"))
+            .count(),
+        1
+    );
+    assert!(!home.join(RESERVATION).exists());
+    cleaned(&exec);
+}
+
+#[test]
+fn reattach_running_waits_on_original_pid_without_launching_again() {
+    let exec = fake("");
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    let run = runner(&exec, &cancel);
+    let mut saved = Reservation::create(&run).unwrap();
+    run.reserve().unwrap();
+    run.upload().unwrap();
+    let launch = run
+        .launch_script(&[
+            "sh".into(),
+            "-c".into(),
+            r#"until test -f "$HOME/finish"; do sleep 0.1; done; echo '{}' > result.json"#.into(),
+        ])
+        .unwrap();
+    let pid = run.launch(&launch).unwrap();
+    assert_eq!(
+        run.recover(&mut saved, false, false).unwrap(),
+        Recovered::Running
+    );
+    assert_eq!(saved.pid, Some(pid));
+    fs::write(home.join("finish"), "").unwrap();
+    assert_eq!(
+        run.recover(&mut saved, false, true).unwrap(),
+        Recovered::Collected
+    );
+    assert_eq!(
+        exec.scripts
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("nohup"))
+            .count(),
+        1
+    );
+    cleaned(&exec);
+}
+
+#[test]
+fn obsolete_or_byte_different_binding_only_cleans_and_foreign_owner_is_untouched() {
+    for fault in ["obsolete", "remote", "local", "foreign"] {
+        let exec = fake("");
+        let home = exec.home.path();
+        let cancel = home.join("stop");
+        let run = runner(&exec, &cancel);
+        let mut saved = Reservation::create(&run).unwrap();
+        run.reserve().unwrap();
+        run.upload().unwrap();
+        let root = home.join("fixture root's");
+        let remote = root.join("job-r42");
+        fs::write(remote.join("result.json"), "{}").unwrap();
+        fs::write(remote.join("exit.status"), "0").unwrap();
+        match fault {
+            "foreign" => fs::write(root.join(".job.lock/owner"), "other").unwrap(),
+            "remote" => fs::write(remote.join("binding.json"), "{}\n").unwrap(),
+            "local" => fs::write(home.join("binding.json"), "{}\n").unwrap(),
+            _ => (),
+        }
+        let result = run.recover(&mut saved, fault == "obsolete", false);
+        if fault == "foreign" {
+            assert!(result.unwrap_err().is::<CleanupUnconfirmed>());
+            assert!(remote.join("result.json").exists());
+            assert!(
+                !exec
+                    .scripts
+                    .borrow()
+                    .iter()
+                    .any(|s| s.contains("kill -TERM"))
+            );
+        } else {
+            assert_eq!(result.unwrap(), Recovered::Cleaned);
+            cleaned(&exec);
+        }
+        assert!(!home.join("result.json").exists());
+        assert!(
+            !exec
+                .scripts
+                .borrow()
+                .iter()
+                .any(|s| s.contains("COPYFILE_DISABLE"))
+        );
+    }
 }
 
 #[test]
@@ -563,14 +749,15 @@ fn default_deadline_bounds_a_still_owned_worker() {
     let exec = fake("children");
     let cancel = exec.home.path().join("stop");
     let mut run = runner(&exec, &cancel);
-    run.timeout = None;
+    run.deadline = monotonic() + DEFAULT_TIMEOUT;
     run.reserve().unwrap();
     fs::write(
         exec.home.path().join("fixture root's/.job.lock/pid"),
         "4242",
     )
     .unwrap();
-    let error = run.poll(4242, monotonic() - DEFAULT_TIMEOUT).unwrap_err();
+    run.deadline -= DEFAULT_TIMEOUT;
+    let error = run.poll(4242).unwrap_err();
     assert_eq!(error.to_string(), "Remote Codex timed out");
 }
 
@@ -585,7 +772,7 @@ fn poll_collects_a_status_written_during_the_liveness_check() {
         "4242",
     )
     .unwrap();
-    assert_eq!(run.poll(4242, monotonic()).unwrap(), 0);
+    assert_eq!(run.poll(4242).unwrap(), 0);
 }
 
 #[test]
@@ -594,12 +781,12 @@ fn poll_retries_transient_exec_failures_and_resets_only_after_success() {
         let exec = fake(fault);
         let cancel = exec.home.path().join("stop");
         let run = runner(&exec, &cancel);
-        let status = run.poll(4242, monotonic());
+        let status = run.poll(4242);
         if fault == "poll-recover" {
             assert_eq!(status.unwrap(), 0);
             assert_eq!(exec.scripts.borrow().len(), 12);
         } else {
-            assert_eq!(status.unwrap_err().to_string(), "Transient exec failure");
+            assert!(transport::transient(status.unwrap_err().as_ref()));
             assert_eq!(exec.scripts.borrow().len(), 6);
         }
     }
@@ -614,7 +801,7 @@ fn leader_stays_alive_after_publishing_status_until_verified_cleanup() {
     let pid = run
         .launch(&run.launch_script(&["true".into()]).unwrap())
         .unwrap();
-    assert_eq!(run.poll(pid, monotonic()).unwrap(), 0);
+    assert_eq!(run.poll(pid).unwrap(), 0);
     thread::sleep(Duration::from_millis(100));
     run.checked(&format!("kill -0 {pid}")).unwrap();
     run.cleanup(Some(pid)).unwrap();
@@ -708,7 +895,7 @@ fn reused_pid_or_wrong_group_never_receives_a_signal() {
         run.reserve().unwrap();
         fs::write(home.join("fixture root's/.job.lock/pid"), "4242").unwrap();
         if fault == "owner" {
-            let error = run.poll(4242, monotonic()).unwrap_err();
+            let error = run.poll(4242).unwrap_err();
             assert!(error.to_string().contains("without a status"));
         }
         assert!(run.cleanup(Some(4242)).is_err());
@@ -768,9 +955,9 @@ fn status_written_between_polls_at_deadline_is_collected() {
         "4242",
     )
     .unwrap();
-    // The first probe reports running while committing status. The next
-    // probe must collect that status even though the interval exceeds the limit.
-    assert_eq!(run.poll(4242, monotonic()).unwrap(), 0);
+    // The first probe reports running while committing status. Leave time
+    // for another probe even though the interval exceeds the limit.
+    assert_eq!(run.poll(4242).unwrap(), 0);
     assert_eq!(
         exec.scripts
             .borrow()

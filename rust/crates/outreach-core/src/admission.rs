@@ -22,14 +22,81 @@ const UPLIFT_RECOVERY_LIMIT: usize = 8;
 pub const UPLIFT_SCHEMA: &str = "outreach.uplift-recovery.v2";
 const LOCAL_CHECK_LIMIT: usize = 32;
 const LOCAL_CURSOR: &str = "local_admission_cursor";
+const LETTER_CURSOR: &str = "local_letter_cursor";
 
-/// Resume after the last visited arrival key, even if it was held or repinned.
-/// Return positions in the original snapshot, never a newly created successor.
-pub(crate) fn local_turns(keys: &[i64], after: i64) -> Vec<usize> {
-    let mut turns: Vec<_> = (0..keys.len()).collect();
-    turns.sort_by_key(|&i| (keys[i] <= after, keys[i]));
-    turns.truncate(LOCAL_CHECK_LIMIT);
-    turns
+pub(crate) struct LocalCheck {
+    order: i64,
+    letter: bool,
+}
+
+impl LocalCheck {
+    pub(crate) fn new(order: i64, kind: &str) -> Self {
+        Self {
+            order,
+            letter: matches!(kind, "reply" | "research" | "firstcontact"),
+        }
+    }
+}
+
+/// Each group wraps independently at its last visited arrival key. Alternate
+/// from the first pair so even a short tick can advance both cursors.
+pub(crate) fn local_turns(checks: &[LocalCheck], after: i64, letter_after: i64) -> Vec<usize> {
+    let (mut letters, mut rotation): (Vec<_>, Vec<_>) =
+        (0..checks.len()).partition(|&i| checks[i].letter);
+    letters.sort_by_key(|&i| (checks[i].order <= letter_after, checks[i].order));
+    rotation.sort_by_key(|&i| (checks[i].order <= after, checks[i].order));
+    letters.truncate(if rotation.is_empty() {
+        LOCAL_CHECK_LIMIT
+    } else {
+        LOCAL_CHECK_LIMIT / 2
+    });
+    rotation.truncate(LOCAL_CHECK_LIMIT - letters.len());
+    (0..letters.len().max(rotation.len()))
+        .flat_map(|i| [letters.get(i), rotation.get(i)])
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[test]
+fn local_checks_wrap_both_groups_and_cap_letters_in_mixed_queues() {
+    let mut checks = vec![
+        LocalCheck::new(1, "shortnote"),
+        LocalCheck::new(2, "mathesis"),
+    ];
+    checks.extend((3..=42).rev().map(|order| LocalCheck::new(order, "reply")));
+    let turns = local_turns(&checks, 1, 40);
+    assert_eq!(
+        turns,
+        [3, 1, 2, 0]
+            .into_iter()
+            .chain((28..42).rev())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn newest_first_contact_is_checked_within_one_letter_pass() {
+    let mut checks: Vec<_> = (1..=900).map(|i| LocalCheck::new(i, "shortnote")).collect();
+    checks.extend((901..950).map(|i| LocalCheck::new(i, "research")));
+    checks.push(LocalCheck::new(950, "firstcontact"));
+    let mut after = 0;
+    let mut letter_after = 0;
+    let mut seen = BTreeSet::new();
+    for _ in 0..50_usize.div_ceil(LOCAL_CHECK_LIMIT / 2) {
+        let turns = local_turns(&checks, after, letter_after);
+        assert_eq!(turns.len(), LOCAL_CHECK_LIMIT);
+        for pair in turns.chunks_exact(2) {
+            assert!(checks[pair[0]].letter);
+            assert!(!checks[pair[1]].letter);
+            seen.insert(pair[0]);
+            letter_after = checks[pair[0]].order;
+            after = checks[pair[1]].order;
+        }
+    }
+    assert!(seen.contains(&949));
+    assert_eq!(seen.len(), 50);
+    assert_eq!(after, 64);
 }
 
 pub struct Binding {
@@ -760,15 +827,21 @@ pub fn admit(
         );
     }
     let ordered = dispatch_order(&rows, &config, &correspondence, deferred, &quota_lanes);
-    let (keys, locals): (Vec<_>, Vec<_>) = replay
+    let (checks, locals): (Vec<_>, Vec<_>) = replay
         .rows("tasks")
         .iter()
         .enumerate()
         .filter(|(_, row)| local_queued(row, &config) && truth(&config["kinds"][s(&row["kind"])]))
-        .map(|(index, row)| (Replay::arrival_key(row, index), row["id"].clone()))
+        .map(|(index, row)| {
+            let check = LocalCheck::new(Replay::arrival_key(row, index), s(&row["kind"]));
+            (check, row["id"].clone())
+        })
         .unzip();
-    let after = replay.state(LOCAL_CURSOR).as_i64().unwrap_or(0);
-    let turns = local_turns(&keys, after);
+    let turns = local_turns(
+        &checks,
+        replay.state(LOCAL_CURSOR).as_i64().unwrap_or(0),
+        replay.state(LETTER_CURSOR).as_i64().unwrap_or(0),
+    );
     let mut visited = 0;
     let mut local_repins = 0;
     let mut held_repins = 0;
@@ -1018,10 +1091,21 @@ pub fn admit(
         })?;
         admitted.push(claimed["request"].clone());
     }
-    if visited > 0 && visited < locals.len() {
-        replay.set_state(LOCAL_CURSOR, keys[turns[visited - 1]].into())?;
-    } else if visited == locals.len() && after != 0 {
-        replay.clear_state(LOCAL_CURSOR)?;
+    for (letter, cursor) in [(false, LOCAL_CURSOR), (true, LETTER_CURSOR)] {
+        let mut visits = turns[..visited]
+            .iter()
+            .filter(|&&i| checks[i].letter == letter);
+        if let Some(&last) = visits.next_back() {
+            if visits.count() + 1 < checks.iter().filter(|c| c.letter == letter).count() {
+                replay.set_state(cursor, checks[last].order.into())?;
+                continue;
+            }
+        } else if !checks.is_empty() {
+            continue;
+        }
+        if !replay.state(cursor).is_null() {
+            replay.clear_state(cursor)?;
+        }
     }
     reconcile_local_probe(replay)?;
     replay.prune_legacy_pin_status()?;

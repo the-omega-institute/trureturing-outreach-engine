@@ -76,7 +76,7 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-`test_admission.py` covers 33 Python-first admission cases. Refresh them
+`test_admission.py` covers 36 Python-first admission cases. Refresh them
 with `python3.12 scenarios/test_admission.py --extract`. The adapter runs the live
 Python `control.advance` and stops at its real `Tasks.claim` boundary, before
 creation intents or external effects. Rust runs its pure admission policy against
@@ -92,9 +92,10 @@ an unstarted short note and a protected execution history in the same pass.
 Three cases check a registered uplift on a workflow hold, preserved delivery
 evidence and interleaved workflow and uplift recoveries with eight slots each.
 The local 300-note variant re-pins eight requests, preserves queue positions
-and claims none. Local checks rotate through at most 32 rows, resuming after the
-last visited queue position. Cases cover wraparound and stopping at the tick
-reserve. Other local cases cover a CMA restart with a cached prompt,
+and claims none. Local checks alternate letters with other rows for at most
+32 visits. Cases cover the tick reserve and independent cursor wraparound,
+including the newest first contact on the fourth tick through 50 letters.
+Other local cases cover a CMA restart with a cached prompt,
 supersession by a later answer and two first-contact holds before mailbox reads.
 Nine synthetic chain cases include a PASSed note's firstcontact and Mathesis
 children competing with fresh short notes and registered revisions. They check

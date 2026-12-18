@@ -1669,14 +1669,28 @@ repairs stale, mismatched or unavailable workflow pins against the current
 verified binding without waiting for a slot. Up to eight local requests can
 be re-pinned per tick. Their successors inherit queue order and remain local.
 
-Each unpaused tick checks up to 32 queued, unstarted rows across all enabled
-local kinds. It stops before the next row if the remaining tick budget falls
+Each unpaused tick checks up to 32 distinct queued, unstarted rows across all
+enabled local kinds. It alternates letters (`reply`, `research` and
+`firstcontact`) with other rows, starting with a letter. When both groups
+have work, letters get up to 16 checks and other rows get the remaining
+checks. The letter cap still applies if fewer than 16 other rows are queued,
+so some slots can go unused. Either group alone can use all 32 checks.
+
+For a stable queue of L letters and R other rows, a full pass takes at most
+`ceil(L / 16)` and `ceil(R / 16)` full ticks respectively. For example, 50
+letters take four ticks even if they all stay queued. With that load, 900
+other rows take 57 ticks, compared with 29 when no letters are queued.
+
+The coordinator stops before the next row if the remaining tick budget falls
 below `sandbox_pool.admission_reserve_seconds` (150 seconds by default).
-After a partial pass, the coordinator saves the last visited queue position
-under `local_admission_cursor` in `pipeline_state`. The next tick resumes after
-that position and wraps to the start of the queue. The coordinator clears the
-cursor when it checks the entire queue or no local candidates remain, including
-when you remove `local_kinds`.
+Shortened ticks can extend those bounds. If two checks fit, both groups
+make progress. After a partial pass through either group, the coordinator
+saves its last visited `queue_order` in `pipeline_state`, under
+`local_letter_cursor` for letters and `local_admission_cursor` for other rows.
+Each group resumes after its own position and wraps to the start. A group
+with no visits keeps its cursor. Checking every row in a group in one tick
+clears its cursor. With no local candidates, including after removal of
+`local_kinds`, the coordinator clears both cursors.
 
 The tick reports the whole queued, unstarted local backlog, including rows
 outside the 32-row window. `waiting-repin` counts every row whose workflow hash

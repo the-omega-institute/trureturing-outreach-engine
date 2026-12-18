@@ -683,7 +683,7 @@ class Tasks:
         def evidence(data):
             # Keep key presence (including null intents), never prompts or packet bodies.
             fields = dict.fromkeys(data)
-            for key in ('verdict', 'reason'):
+            for key in ('verdict', 'reason', 'executor'):
                 if key in data:
                     fields[key] = data[key]
             if isinstance(data.get('review'), dict):
@@ -710,7 +710,7 @@ class Tasks:
         task = {key: row[key] for key in ('id', 'kind', 'state', 'revision', 'request', 'data')}
         item = (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
                 and self.db.execute('SELECT 1 FROM items WHERE id=?', (row['id'],)).fetchone())
-        payload = {'schema': 'outreach.legacy-source-pin.v1', 'task': task, 'events': events,
+        payload = {'schema': 'outreach.legacy-source-pin.v2', 'task': task, 'events': events,
                    'delivery_evidence': bool(item) or self.delivery_attempted(row['id'])}
         # The coordinator alone records decisions. Local readers may reuse them.
         # Neither operator inspection nor the writer's locked check uses this cache.

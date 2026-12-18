@@ -12,12 +12,11 @@ from unittest.mock import patch
 from managed import control, local_run, note_chain
 from managed.queue import digest
 from managed.tasks import Tasks
+from managed.tests.fixture_legacy_pins import REPORT, apply_case, cases
 from test_tasks import CMA, Releases
 
 
-REPORT = 'Source staging incomplete: missing required path managed/config.example.json'
 ENGINE, POLICY, WORKFLOW = 'b' * 40, 'c' * 40, 'd' * 64
-CASES = Path(__file__).resolve().parents[2] / 'rust/parity/legacy_source_pins.json'
 
 
 class LegacySourcePinTests(unittest.TestCase):
@@ -217,15 +216,11 @@ class LegacySourcePinTests(unittest.TestCase):
 
     def test_synthetic_legacy_backlog_drains_without_changing_split_rows(self):
         originals = [self.add(f'synthetic-legacy-{i}') for i in range(45)]
-        shapes = {c['name']: c for c in json.loads(CASES.read_text())}
+        shapes = cases()
         for i in range(4):
-            case = shapes['local-staging' if i < 3 else 'cma-staging']
-            row = originals[i]
-            for state in case.get('history', []):
-                row = self.tasks.update(row['id'], row['revision'], state, {})
-            result = dict(schema_version=1, task_id=row['id'], outcome='hold', report=REPORT,
-                          packet=None, artifacts=[], **case['result'])
-            originals[i] = self.tasks.update(row['id'], row['revision'], 'held', dict(case['data'], result=result))
+            case = shapes['local-after-uplift' if i < 3 else 'local-after-cma']
+            originals[i] = apply_case(self.tasks, originals[i], case)
+        self.assertEqual([r['revision'] for r in originals[:4]], [4, 4, 4, 17])
         split = [self.add(f'synthetic-split-{i}', split=True) for i in range(441)]
         path = self.root / 'synthetic-backlog.sqlite3'
         self.tasks.snapshot(path)
@@ -270,7 +265,7 @@ class LegacySourcePinTests(unittest.TestCase):
         self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in uplifts))
 
     def test_locked_recheck_and_rollback(self):
-        row = self.hold(self.add('synthetic-race'))
+        row = apply_case(self.tasks, self.add('synthetic-race'), cases()['local-after-cma'])
         self.assertEqual(self.tasks.legacy_source_pin_status(row), 'eligible-held')
         self.tasks.db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY)')
         self.tasks.db.execute('INSERT INTO attempts VALUES(?)', (row['id'],))
@@ -285,7 +280,15 @@ class LegacySourcePinTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'rollback'):
             repin()
         self.assertEqual(self.tasks.all(), [row])
-        self.assertEqual(self.tasks.db.execute('SELECT count(*) FROM task_events').fetchone()[0], 2)
+        self.assertEqual(self.tasks.db.execute('SELECT count(*) FROM task_events').fetchone()[0], 17)
+        self.tasks.db.execute('DROP TRIGGER fail_pin')
+        pin = dict(workflow_hash=WORKFLOW, source_revision=ENGINE, policy_revision=POLICY)
+        successor = 'shortnote-' + digest(dict(supersedes=row['id'], **pin))[:32]
+        self.tasks.add(dict(row['request'], id=successor, **pin))
+        before = self.tasks.all()
+        with self.assertRaisesRegex(ValueError, 'successor already exists'):
+            repin()
+        self.assertEqual(self.tasks.all(), before)
 
     def test_dirty_or_missing_split_binding_defers_without_admission(self):
         row = self.add('synthetic-dirty')
@@ -307,18 +310,10 @@ class LegacySourcePinTests(unittest.TestCase):
         expected = Counter()
         self.tasks.db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY)')
         self.tasks.db.execute('CREATE TABLE items(id TEXT PRIMARY KEY)')
-        for case in json.loads(CASES.read_text()):
+        for case in cases().values():
             with self.subTest(name=case['name']):
                 row = self.add(case['name'], kind=case.get('kind', 'shortnote'), split=case.get('split', False))
-                for state in case.get('history', []):
-                    row = self.tasks.update(row['id'], row['revision'], state, {})
-                if case['state'] == 'held':
-                    row = self.hold(row, **case.get('data', {}))
-                    if 'result' in case:
-                        row['data']['result'].update(case['result'])
-                        row = self.tasks.update(row['id'], row['revision'], 'held', row['data'])
-                elif 'data' in case:
-                    row = self.tasks.update(row['id'], row['revision'], case['state'], case['data'])
+                row = apply_case(self.tasks, row, case)
                 if case.get('attempted'):
                     self.tasks.db.execute('INSERT INTO attempts VALUES(?)', (row['id'],))
                 if case.get('item'):

@@ -3629,9 +3629,10 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     legacy_counts = Counter()
     def legacy_staging(row):
         result = row['data'].get('result')
+        report = result.get('report') if isinstance(result, dict) else None
         return (current_policy and row['kind'] == 'shortnote' and row['state'] == 'held'
-                and 'policy_revision' not in row['request'] and isinstance(result, dict)
-                and result.get('report') == LEGACY_STAGING_REPORT)
+                and 'policy_revision' not in row['request'] and isinstance(report, str)
+                and report.startswith(LEGACY_STAGING_REPORT))
 
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row)

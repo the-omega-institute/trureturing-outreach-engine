@@ -4,18 +4,30 @@ use crate::{ingest::Replay, object, s, string, task_writes::Edit, validation::ke
 use outreach_canon::{Result, Value};
 use outreach_model::TaskState;
 
-pub const SCHEMA: &str = "outreach.legacy-source-pin.v1";
+pub const SCHEMA: &str = "outreach.legacy-source-pin.v2";
 pub const REASON: &str = "Rebound legacy shortnote source pin";
 pub const RECOVERED: &str = "legacy_source_pin_recovered";
 pub const LIMIT: usize = 8;
 const STAGING_REPORT: &str =
     "Source staging incomplete: missing required path managed/config.example.json";
 
+fn staging_report(data: &Value) -> bool {
+    let report = s(&data["result"]["report"]);
+    // Only the local executor appends an explanation. Require a sentence
+    // boundary so a different path such as config.example.json.bak never matches.
+    report == STAGING_REPORT
+        || (data["executor"] == "local-codex"
+            && report
+                .strip_prefix(STAGING_REPORT)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)))
+}
+
 pub(crate) fn candidate(row: &Value) -> bool {
     row["kind"] == "shortnote"
         && row["request"].get("policy_revision").is_none()
         && (matches!(s(&row["state"]), "queued" | "credit-wait")
-            || (row["state"] == "held" && row["data"]["result"]["report"] == STAGING_REPORT))
+            || (row["state"] == "held" && staging_report(&row["data"])))
 }
 
 impl Replay<'_> {
@@ -157,9 +169,14 @@ fn delivery(data: &Value) -> bool {
     })
 }
 
-/// Only the current staging hold may have Agent handles. A later requeue
-/// that discarded the handles cannot turn previously executed work into a
-/// fresh request. Compacted events still carry the state and revision.
+fn reviewed(data: &Value) -> bool {
+    ["review", "review_history", "verdict"]
+        .iter()
+        .any(|key| data.get(*key).is_some())
+}
+
+/// A local staging hold can follow an abandoned CMA attempt. Queued
+/// requests still need an unstarted history even when handles were cleared.
 pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'static str {
     let request = &row["request"];
     let data = &row["data"];
@@ -180,17 +197,14 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
     if delivery_evidence || delivery(data) {
         return "delivery-evidence";
     }
-    if data.get("review").is_some() && !(held && data["review"]["verdict"] == "HOLD")
-        || data.get("review_history").is_some()
-        || data["verdict"] == "PASS"
-    {
+    if reviewed(data) {
         return "review";
     }
     if held {
         let result = &data["result"];
         let report = s(&result["report"]);
         if result["outcome"] != "hold"
-            || report != STAGING_REPORT
+            || !staging_report(data)
             || data.get("reason").is_some_and(|r| r != report)
         {
             return "other-hold";
@@ -213,21 +227,29 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
     } else if !preflight(row) {
         return "task-evidence";
     }
+    let local = held && data["executor"] == "local-codex";
     let mut revision = 0;
     let mut state = "";
     for event in events.iter().filter(|e| e["id"] == row["id"]) {
         revision += 1;
+        let previous = state;
         state = s(&event["state"]);
         let summary = &event["data"];
         let allowed = matches!(state, "queued" | "held")
             || (row["state"] == "credit-wait" && state == "credit-wait")
+            || (local && state == "superseded" && previous == "queued")
             || (held && state.parse::<TaskState>().is_ok_and(TaskState::active));
+        // A historical supersession must have been undone. The local
+        // executor writes its hold directly from queued, never from CMA.
         if event["revision"].as_u64() != Some(revision)
             || (revision == 1 && state != "queued")
             || !allowed
+            || (previous == "superseded" && state != "queued")
+            || (local && state == "held" && previous != "queued")
             || (!held && !preflight(event))
-            || summary["verdict"] == "PASS"
-            || summary["review"]["verdict"] == "PASS"
+            || reviewed(summary)
+            || summary.get("result").is_some()
+            || summary.get("artifacts").is_some()
             || summary.get(RECOVERED).is_some()
             || delivery(summary)
         {
@@ -379,8 +401,10 @@ mod tests {
                 request["policy_revision"] = string("e".repeat(40));
             }
             let mut row = replay.write_task(Edit::Add(&request))?;
-            for state in array(&case["history"]) {
-                replay.update(&row, s(state), object([]))?;
+            for event in array(&case["history"]) {
+                let state = event.get("state").unwrap_or(event);
+                let data = event.get("data").cloned().unwrap_or_else(|| object([]));
+                replay.update(&row, s(state), data)?;
                 row = replay.task(&request["id"])?;
             }
             let mut data = case.get("data").cloned().unwrap_or_else(|| object([]));

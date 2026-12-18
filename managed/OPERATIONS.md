@@ -1177,10 +1177,15 @@ independent. No free Agent slot is required.
 * A queued or credit-wait short note must be unstarted. The writer checks task data,
   event history, delivery queue items and attempts, including previous provisioning or
   execution whose handles have since been cleared.
-* A held short note needs a hold result whose report is exactly
-  `Source staging incomplete: missing required path managed/config.example.json`,
-  a null packet,
-  empty artifacts and no additional result, PASS or delivery evidence.
+* A held short note needs a hold result with the exact report
+  `Source staging incomplete: missing required path managed/config.example.json`.
+  Only `local-codex` may append a period and explanatory text after
+  whitespace. A path ending in `.json.bak` does not qualify.
+  The local hold must come directly from `queued`. Earlier uplift requeues
+  and abandoned CMA attempts that returned to the queue are allowed.
+  A historical supersession must be immediately followed by a requeue.
+  The result must have a null packet and empty artifacts. Any review,
+  PASS, other result or delivery evidence rules out recovery.
   An executor's session and retry bookkeeping, a string headline and a
   list of self-audit entries are compatible with this staging failure.
   The writer records `legacy_source_pin_recovered: true` on the superseded
@@ -1197,7 +1202,7 @@ Normal admission, review and publication gates still apply. A tick logs
 `legacy-source-pins queued=N held=M` with counts of successful replacements.
 Only eligible rows wait for another tick on `legacy-pin-limit` or
 `legacy-pin-workflow-binding`. They cannot reserve the credit probe.
-Requests with prior provisioning, retry, review or delivery evidence
+Queued requests with prior provisioning, retry, review or delivery evidence
 continue through the usual admission gates with their history intact.
 The local pool uses the same eligibility decision. The coordinator caches
 decisions by task, event history and delivery evidence. The writer always
@@ -1219,7 +1224,8 @@ fixed reasons such as `split-binding`, `task-history`, `other-hold` and
 `delivery-evidence`. Eligible credit waits count toward `eligible-queued`.
 The separate `other-hold-reasons` breakdown partitions `retained.other-hold`
 into `uplift-gate`, `workflow-changed`, `workflow-pin-mismatch`, `agent-hold`,
-`other-reason` and `no-reason`. Only nonzero buckets appear. An uplift gate
+`other-reason` and `no-reason`. The `agent-hold` bucket includes local hold
+results without a recognized reason. Only nonzero buckets appear. An uplift gate
 hold still needs to pass the separate uplift recovery checks. Any recovered
 uplift that retains its legacy pin gets checked again before admission.
 The counts are independent of the tick limit, capacity and current checkout.

@@ -89,16 +89,8 @@ impl Replay<'_> {
                     let held_change =
                         old["state"] == "held" && old["data"]["reason"] == WORKFLOW_CHANGED;
                     let resumable = held_change
-                        && crate::source_notes::workflow_hold(
-                            &old,
-                            &crate::source_notes::history(
-                                this.rows("task_events"),
-                                this.rows("tasks"),
-                                this.rows("items"),
-                            ),
-                            this.rows("pipeline_sources"),
-                            this.rows("items"),
-                        );
+                        && this.workflow_inventory().decide(&old)
+                            == crate::source_notes::workflow::Decision::Repin;
                     let mismatched = reason == PIN_MISMATCH
                         && (!held_change || resumable)
                         && ["queued", "held"].contains(&s(&old["state"]))

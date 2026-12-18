@@ -3566,8 +3566,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
-    from .source_notes import workflow_holds
-    resumable_holds = workflow_holds(tasks.db, stage_rows) if not config['paused'] else set()
+    from . import source_notes
+    resumable_holds, newer_holds = (source_notes.workflow_holds(tasks.db, stage_rows)
+                                    if not config['paused'] else (set(), {}))
     from collections import Counter
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
@@ -4020,9 +4021,24 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     else:
                         skips['uplift-' + outcome] += 1
                 continue
+            stale_hold = waiting and data.get('reason') == WORKFLOW_CHANGED
+            if data.get('reason') == WORKFLOW_CHANGED:
+                if not stale_hold or (row['id'] not in resumable_holds and row['id'] not in newer_holds):
+                    continue
+                if row['kind'] not in CORRESPONDENCE_KINDS and held_repins >= WORKFLOW_REPIN_LIMIT:
+                    continue
+                eligible, newer = resumable_holds, newer_holds
+                if (held_repins or uplift_recoveries) and row['kind'] in {'shortnote', 'mathesis'}:
+                    eligible, newer = source_notes.current_holds(tasks.db, row)
+                if row['id'] in newer:
+                    source_notes.supersede(tasks, row, newer[row['id']])
+                    held_repins += 1
+                    ledger.save()
+                    updates.append(row['id'])
+                    continue
+                if row['id'] not in eligible:
+                    continue
             mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
-            stale_hold = waiting and data.get('reason') == WORKFLOW_CHANGED and row['id'] in resumable_holds
-            if data.get('reason') == WORKFLOW_CHANGED and not stale_hold:continue
             if mismatch or stale_hold:
                 bounded = mismatch or row['kind'] not in CORRESPONDENCE_KINDS
                 if bounded and held_repins >= WORKFLOW_REPIN_LIMIT:

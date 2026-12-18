@@ -8,9 +8,16 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from .note_chain import call_native
-from .queue import canonical, require
-from .tasks import CORRESPONDENCE_KINDS, WORKFLOW_CHANGED
+from .note_chain import call_native, _equality_hash
+from .queue import canonical, digest, require
+from .tasks import WORKFLOW_CHANGED
+
+
+RETAINED_REASONS = frozenset({
+    'started', 'execution-evidence', 'result-or-review', 'delivery-evidence', 'task-history',
+    'parent-state', 'lineage', 'source-missing', 'source-changed', 'kind-not-eligible',
+})
+SUPERSEDED_BY_NEWER = 'Superseded by newer work for the same owner and result'
 
 
 def _data(data):
@@ -24,49 +31,150 @@ def _data(data):
     return fields
 
 
-def _row(row):
+def _row(row, parents):
     inputs = row['request']['inputs']
-    fields = {k: inputs[k] for k in ('pipeline', 'note_round') if k in inputs}
-    fields.update({k: None for k in ('automation_parent', 'note_sources',
-                                    'sent_revision_result_id', 'previous_result') if k in inputs})
-    return {**{k: row[k] for k in ('id', 'kind', 'state', 'revision')},
-            'request': {'inputs': fields}, 'data': _data(row['data'])}
+    ids = ('id', 'result_id', 'result_ids', 'problem_id', 'problem_ids')
+    fields = {k: inputs[k] for k in (*ids, 'note_round', 'note_value_uplifts', 'automation_parent')
+              if k in inputs}
+    if 'pipeline' in inputs:
+        link = inputs['pipeline']
+        fields['pipeline'] = ({k: link[k] for k in (*ids, 'scenario', 'source_identity',
+                               'note_task_id', 'note_result_hash') if k in link} if isinstance(link, dict) else link)
+    if isinstance(inputs.get('result'), dict):
+        fields['result'] = {k: inputs['result'][k] for k in ids if k in inputs['result']}
+    fields.update({k: None for k in ('sent_revision_result_id', 'previous_result') if k in inputs})
+    if 'note_sources' in inputs:
+        fields['note_sources'] = inputs['note_sources']
+    request = {k: row['request'][k] for k in ('id', 'kind', 'workflow_hash')}
+    request['inputs'] = fields
+    if row['id'] in parents or row['data'].get('reason') == WORKFLOW_CHANGED:
+        hashes = request['_note_chain_projection'] = {}
+        if 'previous_result' in inputs:
+            hashes['previous_result_equality_hash'] = _equality_hash(inputs['previous_result'])
+        if isinstance(inputs.get('note'), dict) and 'task_id' in inputs['note']:
+            fields['note'] = {'task_id': inputs['note']['task_id']}
+            hashes['note_hash'] = digest(inputs['note'])
+    projected = {**{k: row[k] for k in ('id', 'kind', 'owner', 'state', 'revision')},
+                 'request': request, 'data': _data(row['data'])}
+    if row['id'] in parents:
+        data = row['data']
+        result = data.get('result')
+        projected['_note_chain_projection'] = {
+            'result_hash': digest(result), 'result_equality_hash': _equality_hash(result)}
+        if isinstance(result, dict):
+            trimmed = {k: result[k] for k in ('outcome',) if k in result}
+            if 'value_assessment' in result:
+                trimmed['value_assessment'] = {'verdict': (result['value_assessment'] or {}).get('verdict')}
+            if 'formalization_gaps' in result:
+                trimmed['formalization_gaps'] = None
+            projected['data']['result'] = trimmed
+        for key, keys in (('review', ('verdict',)), ('note_chain', ('schema', 'workflow_hash', 'result_hash'))):
+            if isinstance(data.get(key), dict):
+                projected['data'][key] = {k: data[key][k] for k in keys if k in data[key]}
+        if isinstance(data.get('review'), dict) and isinstance(data['review'].get('binding'), dict):
+            binding = data['review']['binding']
+            projected['data']['review']['binding'] = {
+                k: binding[k] for k in ('task_id', 'workflow_hash', 'result_hash') if k in binding}
+    return projected
+
+
+def _parents(rows):
+    # Hash untrimmed results only for dependencies of exact workflow holds.
+    by_id = {r['id']: r for r in rows}
+    pending = [r for r in rows if r['state'] == 'held' and r['data'].get('reason') == WORKFLOW_CHANGED]
+    parents = set()
+    while pending:
+        inputs = pending.pop()['request']['inputs']
+        links = [inputs.get('automation_parent'), inputs.get('note')]
+        if isinstance(inputs.get('note_sources'), list):
+            links.extend(inputs['note_sources'])
+        ids = [link.get('task_id') for link in links if isinstance(link, dict)]
+        if isinstance(inputs.get('pipeline'), dict):
+            ids.append(inputs['pipeline'].get('note_task_id'))
+        for key in ids:
+            if isinstance(key, str) and key in by_id and key not in parents:
+                parents.add(key)
+                pending.append(by_id[key])
+    return parents
 
 
 def plan(db, rows, sources, covered):
-    rows = [_row(r) for r in rows if r['kind'] == 'shortnote'
+    parents = _parents(rows)
+    rows = [_row(r, parents) for r in rows if r['kind'] in {'shortnote', 'mathesis'} or r['id'] in parents
             or r['data'].get('reason') == WORKFLOW_CHANGED or 'continuation_id' in r['data']]
-    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held') and r['revision'] > 1]
-    events = db.execute("""SELECT id,state,data FROM task_events
-        WHERE id IN (SELECT value FROM json_each(?))""", (canonical(inspect),)) if inspect else ()
-    items = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
+    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held', 'revising') and r['revision'] > 1]
+    events = db.execute("""SELECT id,state,revision,data FROM task_events
+        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     return call_native({
-        'schema': 'outreach.source-notes.v1',
+        'schema': 'outreach.source-notes.v2',
         'tasks': rows,
-        'events': [{'id': task, 'state': state, 'data': _data(json.loads(data))}
-                   for task, state, data in events],
+        'events': [{'id': task, 'state': state, 'revision': revision, 'data': _data(json.loads(data))}
+                   for task, state, revision, data in events],
         'sources': [{k: r[k] for k in ('result_id', 'identity', 'task_id')} for r in sources],
-        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if items else [],
+        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
+        'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
         'covered': {rid: [r['id'] for r in notes] for rid, notes in covered.items()},
     }, program='outreach-creation-recovery', label='Source notes')
 
 
 def workflow_holds(db, rows):
     if not any(r['state'] == 'held' and r['data'].get('reason') == WORKFLOW_CHANGED for r in rows):
-        return set()
-    relevant = [r for r in rows if 'continuation_id' in r['data']
-                or (r['state'] == 'held' and r['data'].get('reason') == WORKFLOW_CHANGED)]
+        return set(), {}
     sources = db.execute('SELECT result_id,identity,task_id FROM pipeline_sources')
-    return set(plan(db, relevant, sources, {})['workflow_holds'])
+    result = plan(db, rows, sources, {})
+    require(result['workflow_reason'] == SUPERSEDED_BY_NEWER, 'Invalid workflow closure')
+    return set(result['workflow_holds']), result['workflow_successors']
+
+
+def _inventory(db, row=None):
+    # Within a writer transaction include later siblings, all registrations
+    # and the full chain of parent references. Preserve physical arrival order.
+    sql = """SELECT id,kind,owner,state,revision,request,data FROM tasks
+             WHERE kind IN ('shortnote','mathesis') OR json_extract(data,'$.reason')=?
+                OR json_type(data,'$.continuation_id') IS NOT NULL ORDER BY rowid"""
+    params = (WORKFLOW_CHANGED,)
+    if row is not None:
+        sql = """WITH RECURSIVE parents(id) AS (
+                     SELECT ? UNION
+                     SELECT json_extract(t.request,'$.inputs.automation_parent.task_id')
+                     FROM tasks t JOIN parents p ON t.id=p.id UNION
+                     SELECT json_extract(t.request,'$.inputs.pipeline.note_task_id')
+                     FROM tasks t JOIN parents p ON t.id=p.id UNION
+                     SELECT json_extract(t.request,'$.inputs.note.task_id')
+                     FROM tasks t JOIN parents p ON t.id=p.id UNION
+                     SELECT json_extract(s.value,'$.task_id')
+                     FROM tasks t JOIN parents p ON t.id=p.id, json_each(t.request,'$.inputs.note_sources') s
+                     WHERE s.type='object')
+                 SELECT id,kind,owner,state,revision,request,data FROM tasks
+                 WHERE id IN parents OR (owner=? AND kind=?)
+                    OR json_extract(data,'$.continuation_id')=? ORDER BY rowid"""
+        params = (row['id'], row['owner'], row['kind'], row['id'])
+    return [{**dict(r), 'request': json.loads(r['request']), 'data': json.loads(r['data'])}
+            for r in db.execute(sql, params)]
+
+
+def current_holds(db, row):
+    """Refresh the affected line after another writer edit in this pass."""
+    return workflow_holds(db, _inventory(db, row))
 
 
 def resumable(db, row):
     """Recheck the single candidate inside the writer's transaction."""
-    if row['kind'] not in CORRESPONDENCE_KINDS and db.execute(
-            "SELECT 1 FROM tasks WHERE json_extract(data,'$.continuation_id')=? LIMIT 1",
-            (row['id'],)).fetchone():
-        return False
-    return row['id'] in workflow_holds(db, [row])
+    return row['id'] in current_holds(db, row)[0]
+
+
+def supersede(tasks, row, successor):
+    """Close one stale hold only while the same newer task still covers it."""
+    with tasks.tx():
+        current = tasks.get(row['id'])
+        require(current['revision'] == row['revision'], 'Stale task writer')
+        _, newer = current_holds(tasks.db, current)
+        require(newer.get(row['id']) == successor and successor, 'Stale workflow successor')
+        tasks._update(row['id'], row['revision'], 'superseded',
+                      {**current['data'], 'reason': SUPERSEDED_BY_NEWER, 'successor': successor})
+        tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
+                         (successor, row['id']))
 
 
 def apply(ledger, record, repair, request=None):
@@ -108,16 +216,20 @@ def dry_run(path):
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        rows = [{**dict(r), 'request': json.loads(r['request']), 'data': json.loads(r['data'])}
-                for r in db.execute("""SELECT id,kind,state,revision,request,data FROM tasks
-                    WHERE kind='shortnote' OR json_extract(data,'$.reason')=?
-                    OR json_type(data,'$.continuation_id') IS NOT NULL ORDER BY rowid""", (WORKFLOW_CHANGED,))]
+        rows = _inventory(db)
         sources = db.execute('SELECT result_id,identity,task_id FROM pipeline_sources').fetchall()
         counts = plan(db, rows, sources, note_coverage(rows, SimpleNamespace(db=db)))['counts']
-    require(set(counts) == {'supersede_queued', 'supersede_held', 'protected_notes', 'stage_current',
-                            'relink_current', 'workflow_changed_eligible', 'workflow_changed_superseded',
-                            'workflow_changed_retained'}
-            and all(type(n) is int and n >= 0 for n in counts.values()), 'Invalid source counts')
+    numeric = {'supersede_queued', 'supersede_held', 'protected_notes', 'stage_current',
+               'relink_current', 'workflow_changed_eligible', 'workflow_changed_superseded',
+               'workflow_changed_superseded_by_newer', 'workflow_changed_retained'}
+    reasons = counts['workflow_changed_retained_reasons']
+    require(set(counts) == numeric | {'workflow_changed_retained_reasons'}
+            and all(type(counts[k]) is int and counts[k] >= 0 for k in numeric)
+            and isinstance(reasons, dict) and reasons.keys() <= RETAINED_REASONS
+            and all(type(n) is int and n > 0 for n in reasons.values())
+            and sum(reasons.values()) == counts['workflow_changed_retained']
+            and counts['workflow_changed_superseded_by_newer'] <= counts['workflow_changed_superseded'],
+            'Invalid source counts')
     return counts
 
 

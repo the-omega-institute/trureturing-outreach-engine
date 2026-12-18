@@ -76,7 +76,7 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-`test_admission.py` covers 29 Python-first queued-admission cases. Refresh them
+`test_admission.py` covers 30 Python-first admission cases. Refresh them
 with `python3.12 scenarios/test_admission.py --extract`. The adapter runs the live
 Python `control.advance` and stops at its real `Tasks.claim` boundary, before
 creation intents or external effects. Rust runs its pure admission policy against
@@ -87,7 +87,8 @@ replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
 Three short-note cases check admission after a workflow repin, preserved
 holds and supersessions, and recovery with current and stale pins. A different
 registration or an intervening hold or supersession prevents recovery even
-after repeated repins.
+after repeated repins. The workflow-holds case checks a later Mathesis task,
+an unstarted short note and a protected execution history in the same pass.
 The local 300-note variant re-pins eight requests, preserves queue positions
 and claims none. Local checks rotate through at most 32 rows, resuming after the
 last visited queue position. Cases cover wraparound and stopping at the tick

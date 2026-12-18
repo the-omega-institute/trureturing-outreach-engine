@@ -52,6 +52,7 @@ def candidates():
             ('uplift-repin', 1, 1, False),
             ('uplift-blocked-repin', 2, 2, False),
             ('uplift-recovery', 5, 0, False),
+            ('workflow-holds', 3, 0, False),
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
@@ -82,6 +83,15 @@ def candidates():
                     uplift(tasks, index, name)
                     continue
                 task = request(index, workflow='b'*64 if mismatch else 'a'*64)
+                if name == 'workflow-holds':
+                    if index == 0:
+                        task.update(kind='mathesis', inputs={'result_id': 'fixture'})
+                    tasks.add(task)
+                    evidence = {'execution_history': []} if index == 2 else {}
+                    tasks.update(task['id'], 1, 'held', dict(reason=WORKFLOW_CHANGED, **evidence))
+                    if index == 0:
+                        tasks.add(dict(task, id='continued'))
+                    continue
                 if name == 'local-covered-answer':
                     task.update(kind='reply', inputs=dict(user_answers=[{'answers': {'question': 'proceed'}}],
                                 latest_inbound_message_id='inbound@example.invalid'))
@@ -98,6 +108,8 @@ def candidates():
                     config=dict(paused=False, kinds={'shortnote': True}, max_active=limit, agent_template={}),
                     now=runner.NOW, workflow='b'*64, revision='b'*40,
                     pin_workflows={'a'*40: 'a'*64, 'b'*40: 'b'*64})
+        if name == 'workflow-holds':
+            case['config']['kinds']['mathesis'] = True
         if name.startswith('local-'):
             kind = initial['tasks']['rows'][0]['kind']
             pool = dict(local_kinds=[kind], max_sandboxes=1, agents_per_sandbox=2, groups=[])
@@ -186,6 +198,16 @@ class AdmissionTests(unittest.TestCase):
                         self.assertLess(ids.index('mathesis'),ids.index('new-note'))
                         if name=='chain-followup':
                             self.assertEqual(ids[3:6:2],['followup-note','followup-mathesis'])
+                elif name == 'workflow-holds':
+                    self.assertFalse(requests)
+                    by_id = {r['id']: r for r in rows}
+                    self.assertEqual(by_id['note-000']['data'], {
+                        'reason': 'Superseded by newer work for the same owner and result',
+                        'successor': 'continued'})
+                    self.assertEqual(by_id['note-000']['state'], 'superseded')
+                    self.assertEqual(by_id['note-001']['state'], 'superseded')
+                    self.assertEqual(by_id[by_id['note-001']['data']['successor']]['state'], 'queued')
+                    self.assertEqual(by_id['note-002']['state'], 'held')
                 elif name.startswith('uplift-'):
                     by_id = {r['id']: r for r in rows}
                     if name == 'uplift-repin':

@@ -257,6 +257,44 @@ class NoteUpliftTests(unittest.TestCase):
         successor = tasks.repin(child['id'], child['revision'], pin * 64, pin * 40)
         return tasks.update(successor['id'], successor['revision'], 'held', {'reason': UPLIFT_HOLD})
 
+    def test_workflow_hold_requires_the_registered_completed_parent(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        good, blocked = [], []
+        for name, options in [('draft', {}), ('closure', {'closure': True}), ('value', {'trivial': True}),
+                              ('held', {}), ('superseded', {}), ('interrupted', {}), ('wrong-result', {})]:
+            child = self.continuation(name, **options)
+            if name in ('closure', 'value', 'interrupted'):
+                child = tasks.repin(child['id'], child['revision'], 'd' * 64, 'd' * 40)
+            parent = tasks.get(name)
+            if name in ('held', 'superseded'):
+                tasks.update(name, parent['revision'], name, parent['data'])
+            elif name == 'interrupted':
+                tasks.update(name, parent['revision'], 'held', parent['data'])
+                tasks.update(name, parent['revision'] + 1, 'revising', parent['data'])
+            elif name == 'wrong-result':
+                parent['data']['result']['report'] = 'Different draft'
+                tasks.update(name, parent['revision'], parent['state'], parent['data'])
+            row = tasks.update(child['id'], child['revision'], 'held', {'reason': WORKFLOW_CHANGED})
+            (good if name in ('draft', 'closure', 'value') else blocked).append((tasks.get(name), row))
+        path = self.root / 'holds.sqlite3'
+        tasks.snapshot(path)
+        counts = source_notes.dry_run(path)
+        self.assertEqual(counts['workflow_changed_retained_reasons'], {'parent-state': len(blocked)})
+        self.assertEqual(counts['workflow_changed_eligible'], len(good))
+        self.advance()
+        for parent, row in good:
+            successor = tasks.get(tasks.get(row['id'])['data']['successor'])
+            self.assertEqual(successor['state'], 'queued')
+            self.assertEqual(tasks.get(parent['id'])['data']['continuation_id'], successor['id'])
+            automation.parent_gate(successor['request'], tasks)
+        for parent, row in blocked:
+            self.assertEqual(tasks.get(parent['id']), parent)
+            self.assertEqual(tasks.get(row['id']), row)
+            for reason in (WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH):
+                with self.assertRaisesRegex(ValueError, 'Only workflow-stale'):
+                    tasks.repin(row['id'], row['revision'], 'c' * 64, 'c' * 40, reason)
+
     def test_restored_holds_recover_once_even_without_capacity(self):
         current = self.held_successor('current-parent')
         stale = self.held_successor('stale-parent', pin='d', trivial=True)

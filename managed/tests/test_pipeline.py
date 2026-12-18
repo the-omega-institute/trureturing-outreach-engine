@@ -398,9 +398,10 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(output.stderr, '')
         self.assertEqual(json.loads(output.stdout), {
-            'supersede_queued': 2, 'supersede_held': 1, 'protected_notes': 1, 'stage_current': 0,
-            'relink_current': 0, 'workflow_changed_eligible': 1, 'workflow_changed_superseded': 0,
-            'workflow_changed_retained': 1})
+            'supersede_queued': 1, 'supersede_held': 1, 'protected_notes': 1, 'stage_current': 0,
+            'relink_current': 1, 'workflow_changed_eligible': 0, 'workflow_changed_superseded': 1,
+            'workflow_changed_superseded_by_newer': 1, 'workflow_changed_retained': 1,
+            'workflow_changed_retained_reasons': {'execution-evidence': 1}})
         missing = self.root / 'not-a-ledger.sqlite'
         refused = subprocess.run([*command, str(missing)], capture_output=True, text=True)
         self.assertNotEqual(refused.returncode, 0)
@@ -415,10 +416,44 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(sidecar.read_bytes(), b'synthetic')
             sidecar.unlink()
         self.tick()
-        for key in ('old-queue', 'old-hold', 'current-copy'):
-            self.assertEqual(tasks.get(key)['data']['successor'], note['id'])
+        for key in ('old-queue', 'old-hold'):
+            self.assertEqual(tasks.get(key)['data']['successor'], 'current-copy')
         self.assertEqual(tasks.get('protected')['state'], 'held')
         self.assertEqual(tasks.get(note['id'])['state'], 'held')
+        self.assertEqual(tasks.get('current-copy')['state'], 'queued')
+        advance(self.ledger, CMA(), {**self.config, 'paused': False, 'max_active': 0},
+                self.folder, revision='b' * 40)
+        self.assertEqual(tasks.get(note['id'])['state'], 'superseded')
+        self.assertEqual(tasks.get(note['id'])['data']['successor'], 'current-copy')
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], 'current-copy')
+
+    def test_workflow_mathesis_checks_exact_reviewed_sources_and_direct_ownership(self):
+        from managed import source_notes
+        from managed.tasks import WORKFLOW_CHANGED
+        tasks = self.ledger.tasks
+        note = self.review_note(self.new_note())
+        binding = {'task_id': note['id'], 'result_hash': digest(note['data']['result'])}
+        for name, link in [('valid', binding), ('wrong', {**binding, 'result_hash': 'f' * 64}),
+                           ('missing', {**binding, 'task_id': 'missing-parent'})]:
+            value = {**note['request'], 'kind': 'mathesis', 'id': name, 'owner': 'owner-' + name,
+                     'inputs': {'note_sources': [link], 'note': note['data']['result']}}
+            tasks.add(value)
+            tasks.update(name, 1, 'held', {'reason': WORKFLOW_CHANGED})
+        def decisions():
+            return source_notes.workflow_holds(tasks.db, tasks.all())
+        self.assertEqual(decisions(), ({'valid'}, {}))
+        claim = {'schema': 'outreach.note-chain.v1', 'result_hash': binding['result_hash'],
+                 'workflow_hash': note['request']['workflow_hash']}
+        owned = tasks.update(note['id'], note['revision'], note['state'], {**note['data'], 'note_chain': claim})
+        self.assertEqual(decisions(), (set(), {}))
+        with self.assertRaisesRegex(ValueError, 'Only workflow-stale'):
+            tasks.repin('valid', 2, 'c' * 64, 'c' * 40)
+        tasks.update(note['id'], owned['revision'], note['state'], note['data'])
+        child = tasks.repin('valid', 2, 'c' * 64, 'c' * 40)
+        self.assertEqual(child['state'], 'queued')
+        self.assertEqual(child['request']['inputs']['note_sources'], [binding])
+        self.assertEqual(decisions(), (set(), {}))
 
     def test_source_change_protects_execution_history_receipts_and_lineage(self):
         note = self.new_note()

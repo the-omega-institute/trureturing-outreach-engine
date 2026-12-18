@@ -521,8 +521,27 @@ workflow availability and tick budgets.
 | `protected_notes` | Other non-superseded rows left in place because of state, evidence or lineage |
 | `stage_current`, `relink_current` | Affected results needing a new draft or a pointer to existing work |
 | `workflow_changed_eligible` | Exact workflow holds eligible for a fresh request |
-| `workflow_changed_superseded` | Exact workflow holds included in `supersede_held` |
-| `workflow_changed_retained` | Other exact workflow holds, including evidence and stale bindings |
+| `workflow_changed_superseded` | Exact holds retiring in source reconciliation or covered by later work |
+| `workflow_changed_superseded_by_newer` | Subset of those supersessions handled by the bounded workflow pass |
+| `workflow_changed_retained` | Exact holds left in place |
+| `workflow_changed_retained_reasons` | Counts by the first reason that prevents repair, omitting zeroes |
+
+Eligible, superseded and retained sum to the number of exact workflow holds.
+The reason counts sum to retained. Only the source reconciliation edits
+contribute to `supersede_held`. No task IDs, owners, result IDs, free text or
+exception messages appear in the counts.
+
+| Retained reason | Evidence |
+| --- | --- |
+| `delivery-evidence` | Delivery item, attempt, receipt or publication state |
+| `result-or-review` | A result or review field, even if empty |
+| `started` | Prompt, creation or execution handle, or uncertain intent |
+| `execution-evidence` | Execution history or other data beyond the permitted preflight fields |
+| `task-history` | Earlier events show work beyond a queue or preflight hold |
+| `parent-state` | Missing, unregistered, changed or ineligible parent or a pending continuation |
+| `lineage` | Other linked or revision work requiring a separate decision |
+| `source-missing`, `source-changed` | Absent or different upstream identity |
+| `kind-not-eligible` | Unsupported kind or incompatible pipeline scenario |
 
 The hourly sync deduplicates resolution markers by declaration GID. The digest
 sorts the GIDs and omits the snapshot commit. A first-parent comparison of
@@ -542,9 +561,21 @@ reviewed work and delivery records stay with the original tasks.
 
 Historically only replies and research resumed an exact `WORKFLOW_CHANGED`
 hold unless the hash disagreed with the task's own pinned bytes. A valid
-older pin can still be stale today. Other kinds now use the bounded held
-repair path for independent, unstarted requests with this exact reason.
-The ordinary admission and review gates still apply to the new revision.
+older pin can still be stale today. The standalone snapshot needs no current
+workflow checkout to classify a hold. The writer obtains the fresh binding
+when repinning. The ordinary admission and review gates still apply.
+
+An unstarted Mathesis or short-note hold can close when a later live task of
+the same kind and owner covers the same unambiguous result. The comparison
+uses ledger insertion order, including a repin that inherited an older queue
+position. A shared contact alone, conflicting IDs, a stale pipeline identity,
+or a held, failed or superseded sibling cannot establish continuation.
+The writer rechecks the evidence inside the transaction, records
+`Superseded by newer work for the same owner and result` and `successor`,
+and moves any remaining source pointer. The bounded pass makes no new
+request for that hold. Other eligible holds get a fresh immutable request.
+Registered uplift children require their exact completed parent. Explicit
+note sources require an exact reviewed result.
 
 ## Local runs and remote Codex
 
@@ -951,8 +982,9 @@ registered uplift and the queued policy gates before changing any pointer.
 The parent must have entered its current run of `revising` events directly
 from `round-complete`. Missing or interrupted history, changed results, other
 registrations and evidence of execution or delivery leave the hold in place.
-Each run can recover up to eight uplifts, including any required repins,
-and separately repin up to eight held requests with mismatched pins.
+Each run can recover up to eight uplifts, including any required repins.
+Held pin mismatches, non-correspondence workflow repins and newer-task
+closures share a separate limit of eight per run.
 The writer records `Recovered registered shortnote uplift` on the queued
 event and, for stale pins, supersedes that request through the usual repin
 in the same transaction. Queue order and source links follow the successor.

@@ -128,7 +128,7 @@ impl UpliftLedger<'_> {
 
 // Consecutive repins can all write "revising". Require an unbroken suffix
 // back to the immediately preceding state, including the current revision.
-fn revising_completed_round(parent: &Value, events: &[Value]) -> bool {
+pub(crate) fn revising_completed_round(parent: &Value, events: &[Value]) -> bool {
     let Some(revision) = parent["revision"].as_u64() else {
         return false;
     };
@@ -581,6 +581,19 @@ pub fn prepare(
     Ok(prepared.filter(|r| !local_queued(r, &replay.environment.config)))
 }
 
+fn pin_mismatch(row: &Value, pinned: Option<&str>, workflows: &mut impl Workflows) -> bool {
+    let request = &row["request"];
+    pinned.is_some_and(|h| request["workflow_hash"] != h)
+        && (truth(&request["policy_revision"])
+            || row["data"]["workflow_binding"]["legacy_hash"] != request["workflow_hash"]
+            || workflows
+                .legacy(s(&row["kind"]), s(&request["source_revision"]))
+                .ok()
+                .flatten()
+                .as_deref()
+                != request["workflow_hash"].as_str())
+}
+
 fn bind_queued(
     replay: &mut Replay<'_>,
     row: &Value,
@@ -594,20 +607,7 @@ fn bind_queued(
     let kind = s(&row["kind"]);
     let current = workflows.current(kind)?;
     let pinned = workflows.pinned(&row["request"])?;
-    let mut mismatch = pinned
-        .as_ref()
-        .is_some_and(|h| row["request"]["workflow_hash"] != *h);
-    if mismatch
-        && !truth(&row["request"]["policy_revision"])
-        && row["data"]["workflow_binding"]["legacy_hash"] == row["request"]["workflow_hash"]
-        && workflows
-            .legacy(kind, s(&row["request"]["source_revision"]))
-            .ok()
-            .flatten()
-            == Some(s(&row["request"]["workflow_hash"]).to_owned())
-    {
-        mismatch = false;
-    }
+    let mismatch = pin_mismatch(row, pinned.as_deref(), workflows);
     let stale = row["request"]["workflow_hash"] != current;
     let mut row = row.clone();
     if mismatch || stale || pinned.is_none() {
@@ -756,6 +756,7 @@ pub fn admit(
     let turns = local_turns(&keys, after);
     let mut visited = 0;
     let mut local_repins = 0;
+    let mut held_repins = 0;
     let mut uplift_recoveries = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
@@ -860,6 +861,44 @@ pub fn admit(
                 replay.transaction(queue)?;
             }
             uplift_recoveries += 1;
+            continue;
+        }
+        // Exact workflow holds share the held-repin budget. Uplift gate
+        // recovery above has its own budget, refusal cache and event reason.
+        if crate::source_notes::workflow::changed(&row)
+            && !matches!(s(&row["kind"]), "reply" | "research")
+            && truth(&config["kinds"][s(&row["kind"])])
+            && held_repins < WORKFLOW_REPIN_LIMIT
+        {
+            use crate::source_notes::workflow::Decision;
+            match replay.workflow_inventory().decide(&row) {
+                Decision::Retain(_) => continue,
+                Decision::Supersede(_) => replay.supersede_workflow(&row)?,
+                Decision::Repin => {
+                    let kind = s(&row["kind"]);
+                    let Ok(binding) = workflows.binding(kind) else {
+                        continue;
+                    };
+                    if binding.workflow != workflows.current(kind)? {
+                        continue;
+                    }
+                    let pinned = workflows.pinned(&row["request"])?;
+                    let mismatch = pin_mismatch(&row, pinned.as_deref(), workflows);
+                    replay.write_task(Edit::Repin {
+                        id: s(id),
+                        expected: row["revision"].as_i64().unwrap_or(0),
+                        workflow: &binding.workflow,
+                        source: &binding.source,
+                        policy: binding.policy.as_deref(),
+                        reason: if mismatch {
+                            PIN_MISMATCH
+                        } else {
+                            WORKFLOW_CHANGED
+                        },
+                    })?;
+                }
+            }
+            held_repins += 1;
             continue;
         }
         if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {

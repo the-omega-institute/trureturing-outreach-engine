@@ -86,7 +86,38 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get(old['id'])['data']['execution_history'], evidence)
         self.assertFalse(self.cma.creates)
 
-    def test_held_workflow_change_does_not_resume_non_correspondence(self):
+    def test_workflow_holds_with_delivery_evidence_never_resume(self):
+        from managed.queue import Queue
+        tasks = self.ledger.tasks
+        for field in ('sent_receipt', 'draft_receipt', 'delivery_attempt'):
+            row = tasks.add(request('retained-' + field))
+            tasks.update(row['id'], 1, 'held', {'reason': WORKFLOW_CHANGED, field: {}})
+        self.cfg['kinds']['reply'] = True
+        Queue(None, {'reply': self.current}, connection=tasks.db)
+        row = tasks.add(request('delivery-item', kind='reply'))
+        tasks.update(row['id'], 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.db.execute("INSERT INTO items VALUES('delivery-item','verified',1,'reply','')")
+        before = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), before)
+        self.assertFalse(self.cma.creates)
+
+    def test_registered_note_child_cannot_resume_through_either_held_repin_reason(self):
+        tasks = self.ledger.tasks
+        self.cfg['kinds'] = {'shortnote': True}
+        for key in ('parent', 'child'):
+            tasks.add({**request(key, kind='shortnote'), 'workflow_hash': self.committed['a' * 40]})
+        tasks.update('parent', 1, 'round-complete', {'continuation_id': 'child'})
+        child = tasks.update('child', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        before = tasks.all()
+        self.tick()
+        for reason in (WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH):
+            with self.assertRaisesRegex(GateError, 'Only workflow-stale'):
+                tasks.repin('child', child['revision'], self.current, 'b' * 40, reason)
+        self.assertEqual(tasks.all(), before)
+        self.assertFalse(self.cma.creates)
+
+    def test_unstarted_legacy_workflow_holds_repin_even_when_old_pin_is_valid(self):
         from managed.tasks import unstarted
         for kind in ('shortnote', 'mathesis', 'firstcontact', 'submission'):
             self.cfg['kinds'][kind] = True
@@ -96,8 +127,34 @@ class RepinTests(unittest.TestCase):
             self.assertFalse(unstarted({**held, 'data': {'prompt': 'Old prompt', 'execution_restart': 'retry-1'}}))
         before = self.ledger.tasks.all()
         self.tick()
-        self.assertEqual(self.ledger.tasks.all(), before)
+        for row in before:
+            successor = self.successor(row)
+            self.assertEqual(successor['state'], 'queued')
+            self.assertEqual(successor['request']['workflow_hash'], self.current)
+            self.assertEqual(successor['request']['inputs'], row['request']['inputs'])
+            self.assertEqual(self.ledger.tasks.get(row['id'])['data']['reason'], WORKFLOW_CHANGED)
         self.assertFalse(self.cma.creates)
+
+    def test_legacy_note_holds_preserve_evidence_other_reasons_and_limit(self):
+        tasks = self.ledger.tasks
+        self.cfg['kinds'] = {'shortnote': True}
+        self.cfg['max_active'] = 0
+        def held(name, **data):
+            row = tasks.add({**request(name, kind='shortnote'), 'workflow_hash': self.committed['a' * 40]})
+            return tasks.update(name, row['revision'], 'held', {'reason': WORKFLOW_CHANGED, **data})
+        protected = [held('evidence-' + key, **{key: value}) for key, value in [
+            ('execution_history', [{'operation_id': 'synthetic'}]), ('delivery_attempt', {}),
+            ('sent_receipt', {}), ('draft_receipt', {}), ('review', {}), ('result', {}),
+            ('command_key', 'synthetic'), ('reason', 'Unrelated operator hold')]]
+        protected.append(held('retired', agent_id='synthetic', cleanup={'deleted': True}))
+        waiting = [held('waiting-%02d' % i) for i in range(control.WORKFLOW_REPIN_LIMIT + 1)]
+        self.tick()
+        self.assertEqual(sum(tasks.get(r['id'])['state'] == 'superseded' for r in waiting),
+                         control.WORKFLOW_REPIN_LIMIT)
+        self.tick()
+        self.assertEqual([tasks.get(r['id']) for r in protected], protected)
+        self.assertTrue(all(self.successor(r)['state'] == 'queued' for r in waiting))
+        self.assertEqual(len(tasks.all()), len(protected) + 2 * len(waiting))
 
     def test_handles_results_reviews_and_uncertain_intents_prevent_repin(self):
         for state in ['queued','held']:

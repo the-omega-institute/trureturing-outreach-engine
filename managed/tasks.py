@@ -677,6 +677,7 @@ class Tasks:
             return self._repin(task_id, expected, workflow_hash, source_revision, reason, policy_revision=policy_revision)
 
     def _repin(self, task_id, expected, workflow_hash, source_revision, reason, *, policy_revision=None):
+        from . import source_notes
         old=self.get(task_id)
         require(old['revision']==expected,'Stale task writer')
         request = old['request']
@@ -684,14 +685,16 @@ class Tasks:
         pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
         if policy_revision is not None:
             pin['policy_revision'] = policy_revision
-        mismatched = (reason == WORKFLOW_PIN_MISMATCH and old['state'] in {'queued', 'held'}
+        changed = old['state'] == 'held' and old['data'].get('reason') == WORKFLOW_CHANGED
+        resumable = changed and source_notes.resumable(self.db, old)
+        mismatched = (reason == WORKFLOW_PIN_MISMATCH and (not changed or resumable)
+                      and old['state'] in {'queued', 'held'}
                       and (unstarted(old) or identity_hold)
                       and (request['source_revision'], request.get('policy_revision'), request['workflow_hash'])
                       != (source_revision, policy_revision, workflow_hash))
         stale = (reason == WORKFLOW_CHANGED and unstarted(old)
                  and ((old['state'] == 'queued' and request['workflow_hash'] != workflow_hash)
-                      or (old['kind'] in CORRESPONDENCE_KINDS and old['state'] == 'held'
-                          and old['data'].get('reason') == WORKFLOW_CHANGED)))
+                      or resumable))
         require(mismatched or stale, 'Only workflow-stale or pin-mismatched work can be re-pinned')
         successor = {**request, **pin, 'id': old['kind']+'-'+digest({'supersedes': task_id, **pin})[:32]}
         if policy_revision is None:

@@ -3566,6 +3566,8 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     capacity_limited=set()
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
+    from .source_notes import workflow_holds
+    resumable_holds = workflow_holds(tasks.db, stage_rows) if not config['paused'] else set()
     from collections import Counter
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
@@ -4019,10 +4021,11 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         skips['uplift-' + outcome] += 1
                 continue
             mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
-            stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS
-                          and data.get('reason') == WORKFLOW_CHANGED)
+            stale_hold = waiting and data.get('reason') == WORKFLOW_CHANGED and row['id'] in resumable_holds
+            if data.get('reason') == WORKFLOW_CHANGED and not stale_hold:continue
             if mismatch or stale_hold:
-                if mismatch and held_repins >= WORKFLOW_REPIN_LIMIT:
+                bounded = mismatch or row['kind'] not in CORRESPONDENCE_KINDS
+                if bounded and held_repins >= WORKFLOW_REPIN_LIMIT:
                     continue
                 revision = revision or source_head(ENGINE_ROOT)
                 current_hash = request_binding(row['kind'], revision, current_policy)['workflow_hash']
@@ -4030,7 +4033,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 reason = WORKFLOW_PIN_MISMATCH if mismatch else WORKFLOW_CHANGED
                 tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
                             policy_revision=current_policy)
-                held_repins += int(bool(mismatch))
+                held_repins += int(bounded)
                 ledger.save();updates.append(row['id']);continue
         local = local_queued(row, routes)
         if row['state']=='queued' and not local:
@@ -5037,7 +5040,8 @@ def owner_question_health(tasks):
 def _main(argv=None):
     from .automation import submission_rounds
     from .operator_snapshot import read as operator_ledger
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__,
+        epilog='Inspect a snapshot with source-reconciliation --dry-run --ledger SNAPSHOT.')
     parser.add_argument('--output',type=Path)
     commands=parser.add_subparsers(dest='action',required=True)
     commands.add_parser('doctor')
@@ -5441,6 +5445,10 @@ def _main(argv=None):
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ['source-reconciliation']:
+        from .source_notes import command
+        return command(args[1:])
     from .run_log import public_run
 
     argv = list(argv if argv is not None else sys.argv[1:])

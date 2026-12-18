@@ -86,7 +86,21 @@ impl Replay<'_> {
                     )?;
                     let identity_hold = identity_hold(&old);
                     let old_request = &old["request"];
+                    let held_change =
+                        old["state"] == "held" && old["data"]["reason"] == WORKFLOW_CHANGED;
+                    let resumable = held_change
+                        && crate::source_notes::workflow_hold(
+                            &old,
+                            &crate::source_notes::history(
+                                this.rows("task_events"),
+                                this.rows("tasks"),
+                                this.rows("items"),
+                            ),
+                            this.rows("pipeline_sources"),
+                            this.rows("items"),
+                        );
                     let mismatched = reason == PIN_MISMATCH
+                        && (!held_change || resumable)
                         && ["queued", "held"].contains(&s(&old["state"]))
                         && (unstarted(&old) || identity_hold)
                         && (old_request["source_revision"] != source
@@ -97,9 +111,7 @@ impl Replay<'_> {
                     let stale = reason == WORKFLOW_CHANGED
                         && unstarted(&old)
                         && ((old["state"] == "queued" && old_request["workflow_hash"] != workflow)
-                            || (correspondence
-                                && old["state"] == "held"
-                                && old["data"]["reason"] == WORKFLOW_CHANGED));
+                            || resumable);
                     require(
                         mismatched || stale,
                         "Only workflow-stale or pin-mismatched work can be re-pinned",
@@ -261,7 +273,7 @@ impl Replay<'_> {
         Ok((index + 1).into())
     }
 }
-fn preflight_reason(row: &Value) -> Option<&str> {
+pub(crate) fn preflight_reason(row: &Value) -> Option<&str> {
     if row["state"] != "held"
         || [
             "review",

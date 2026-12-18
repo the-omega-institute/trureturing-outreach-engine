@@ -496,6 +496,56 @@ For authorized local inspection, run `python3 -m managed.control status`,
 `python3 -m managed.control work`, or `python3 -m managed.control reviews`
 with the configured private data checkout and an authenticated GitHub CLI.
 
+## Upstream short-note reconciliation
+
+From the engine root, inspect a standalone SQLite snapshot of the private ledger.
+As with the Rust snapshot reader, a `-wal` or `-journal` file makes the
+snapshot ineligible. Use a consistent backup and leave live files in place.
+The command requires the release helper built from this checkout.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release --bin outreach-creation-recovery
+python3.12 -m managed.control source-reconciliation --dry-run --ledger "$SNAPSHOT"
+```
+
+The command opens SQLite read-only, skips migrations and uses the identities
+last observed in `pipeline_sources` and the ledger's cached coverage. It prints
+one JSON object of counts. It makes no network requests and needs no private
+configuration. The counts describe candidates across the snapshot. The live
+tick also checks current resolution, pause and kind flags, coverage readiness,
+workflow availability and tick budgets.
+
+| Count | Meaning |
+| --- | --- |
+| `supersede_queued`, `supersede_held` | Unstarted predecessor rows, including duplicate drafts at the current identity |
+| `protected_notes` | Other non-superseded rows left in place because of state, evidence or lineage |
+| `stage_current`, `relink_current` | Affected results needing a new draft or a pointer to existing work |
+| `workflow_changed_eligible` | Exact workflow holds eligible for a fresh request |
+| `workflow_changed_superseded` | Exact workflow holds included in `supersede_held` |
+| `workflow_changed_retained` | Other exact workflow holds, including evidence and stale bindings |
+
+The hourly sync deduplicates resolution markers by declaration GID. The digest
+sorts the GIDs and omits the snapshot commit. A first-parent comparison of
+public Blueprint markers from 1 to 16 December 2026 found one result growing
+from 1 to 31 GIDs through 29 additions and one replacement. These changes
+affect the declared proofs. Keep the complete GIDs, repository, resolution
+kind and result ID in the digest. Stripping path components could hide a
+change of declaration.
+
+Previously each change cleared the source pointer and left older drafts
+pending. The writer now reconciles linked sources too. It reuses the current
+task or stages a draft within the existing creation budget. In one transaction
+it sets the pointer and records `superseded`, a fixed reason and `successor`
+on the obsolete queued and held drafts. If the identity returns, a previously
+superseded request stays closed. Execution evidence, registered continuations,
+reviewed work and delivery records stay with the original tasks.
+
+Historically only replies and research resumed an exact `WORKFLOW_CHANGED`
+hold unless the hash disagreed with the task's own pinned bytes. A valid
+older pin can still be stale today. Other kinds now use the bounded held
+repair path for independent, unstarted requests with this exact reason.
+The ordinary admission and review gates still apply to the new revision.
+
 ## Local runs and remote Codex
 
 Use a private workspace for `local-runs/<task-id>/`. Keep the operator's
@@ -653,9 +703,16 @@ at most one worker per subsequent sample up to the maximum. Falling memory
 never stops active work. Each JSON status line reports counts, snapshot
 health (`null` when skipped) and the free percentage when sampled.
 
-Failed preparation or execution starts a five-minute cooldown for that task
-revision. The pool stops retrying after three failures, including across
-pool restarts. Each failure creates one numbered marker under
+The list and pool check the current workflow, source, parent, owner and thread
+gates on each snapshot, including rows outside the coordinator's local check
+window. The list keeps its tabular output and reports a nonzero `skipped_gate`
+count on stderr. The pool reports `skipped_gate` and `skipped_prepare` in its
+status. A later preparation refusal (for example during mailbox hydration)
+starts a five-minute cooldown. Neither kind of skip consumes an attempt.
+
+Worker failures also start a five-minute cooldown for that task revision.
+The pool stops retrying after three worker failures, including across
+pool restarts. Each worker failure creates one numbered marker under
 `local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`

@@ -465,9 +465,10 @@ from pathlib import Path
 from managed.tasks import Tasks,WORKFLOW_CHANGED,WORKFLOW_PIN_MISMATCH
 from managed.queue import canonical
 root=Path(sys.argv[1])
-for i in range(15):
+for i in range(20):
     p=Tasks(root/f'input-{i}.sqlite3',clock=lambda:1.25)
     r={'schema_version':1,'id':'task','kind':'reply','owner':'contact','source_revision':'a'*40,'workflow_hash':'b'*64,'inputs':{}}
+    if 15<=i<=18:r['kind']='shortnote'
     p.add(r)
     task_id='task'
     if i==1:p.update('task',1,'held',{'reason':WORKFLOW_CHANGED,'execution_history':[{'original':'handle'}]})
@@ -497,6 +498,15 @@ for i in range(15):
         p.db.execute('UPDATE tasks SET request=?,request_hash=? WHERE id=?',(canonical(r),digest(r),'task'))
         p.update('task',1,'held',{'reason':WORKFLOW_CHANGED,'thread_inputs':{
             'latest_inbound_message_id':'old','mailbox_observation':{'message_id':'old','at':'2026-12-02T01:00:00Z'}}})
+    if 15<=i<=18:
+        if i==18:p.update('task',1,'running',{'agent_id':'fixture'})
+        data={15:{},16:{'sent_receipt':{}},17:{'execution_history':[]},18:{}}[i]
+        p.update('task',p.get('task')['revision'],'held',{'reason':WORKFLOW_CHANGED,**data})
+    if i==19:
+        from managed.queue import Queue
+        Queue(None,{'reply':'b'*64},connection=p.db)
+        p.update('task',1,'held',{'reason':WORKFLOW_CHANGED})
+        p.db.execute("INSERT INTO items VALUES('task','verified',1,'reply','')")
     p.snapshot(root/f'oracle-{i}.sqlite3');p.close()
     q=Tasks(root/f'oracle-{i}.sqlite3',clock=lambda:1.25)
     reason=WORKFLOW_PIN_MISMATCH if i in (2,5,10,11,12,13) else WORKFLOW_CHANGED
@@ -506,7 +516,8 @@ for i in range(15):
     try:q.repin(task_id,expected,workflow,'d'*40,reason,policy_revision=policy);error=None
     except ValueError as exc:error=str(exc)
     if i==14:assert error=='Stale task writer',error
-    if i in (9,10,11,12,13):assert error is None,error
+    if i in (9,10,11,12,13,15):assert error is None,error
+    if i>=16:assert error is not None
     (root/f'edit-{i}.json').write_text(canonical({'id':task_id,'expected':expected,'workflow':workflow,'reason':reason,'policy':policy,'error':error}))
     q.close()
 "#,
@@ -519,7 +530,7 @@ for i in range(15):
         workflow: &workflow,
     };
     let resource = |_: &Value| Ok(vec![]);
-    for i in 0..15 {
+    for i in 0..20 {
         let mut writer =
             Writer::open(&temp.0.join(format!("input-{i}.sqlite3")), event_summary).unwrap();
         let edit =

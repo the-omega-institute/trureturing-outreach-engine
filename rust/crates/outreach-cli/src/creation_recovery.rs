@@ -175,6 +175,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::source_notes::SCHEMA {
+        let response = outreach_core::source_notes::plan(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.note-chain-status.v1" {
         let response = outreach_core::note_chain::refusal_counts(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

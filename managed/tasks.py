@@ -649,7 +649,7 @@ class Tasks:
         with self.tx():
             self._update(task_id,expected,state,data)
         return self.get(task_id)
-    def _update(self,task_id,expected,state,data):
+    def _update(self,task_id,expected,state,data,*,event_reason=None):
         require(state in STATES,'Unknown task state')
         old=self.get(task_id)
         require(old['revision']==expected,'Stale task writer')
@@ -660,58 +660,63 @@ class Tasks:
         self.db.execute('UPDATE tasks SET state=?,revision=revision+1,data=?,updated=? WHERE id=?',
             (state,canonical(data),self.clock(),task_id))
         summary = event_summary(data, old['data'].get('draft_receipt'))
+        if event_reason is not None:
+            summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
         """Atomically replace a stale request, retaining identity and dispatch order."""
         with self.tx():
-            old=self.get(task_id)
-            require(old['revision']==expected,'Stale task writer')
-            request = old['request']
-            identity_hold = policy_mismatch_hold(old)
-            pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
-            if policy_revision is not None:
-                pin['policy_revision'] = policy_revision
-            mismatched = (reason == WORKFLOW_PIN_MISMATCH and old['state'] in {'queued', 'held'}
-                          and (unstarted(old) or identity_hold)
-                          and (request['source_revision'], request.get('policy_revision'), request['workflow_hash'])
-                          != (source_revision, policy_revision, workflow_hash))
-            stale = (reason == WORKFLOW_CHANGED and unstarted(old)
-                     and ((old['state'] == 'queued' and request['workflow_hash'] != workflow_hash)
-                          or (old['kind'] in CORRESPONDENCE_KINDS and old['state'] == 'held'
-                              and old['data'].get('reason') == WORKFLOW_CHANGED)))
-            require(mismatched or stale, 'Only workflow-stale or pin-mismatched work can be re-pinned')
-            successor = {**request, **pin, 'id': old['kind']+'-'+digest({'supersedes': task_id, **pin})[:32]}
-            if policy_revision is None:
-                successor.pop('policy_revision', None)
-            validate_request(successor)
-            self._add(successor)
+            return self._repin(task_id, expected, workflow_hash, source_revision, reason, policy_revision=policy_revision)
+
+    def _repin(self, task_id, expected, workflow_hash, source_revision, reason, *, policy_revision=None):
+        old=self.get(task_id)
+        require(old['revision']==expected,'Stale task writer')
+        request = old['request']
+        identity_hold = policy_mismatch_hold(old)
+        pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
+        if policy_revision is not None:
+            pin['policy_revision'] = policy_revision
+        mismatched = (reason == WORKFLOW_PIN_MISMATCH and old['state'] in {'queued', 'held'}
+                      and (unstarted(old) or identity_hold)
+                      and (request['source_revision'], request.get('policy_revision'), request['workflow_hash'])
+                      != (source_revision, policy_revision, workflow_hash))
+        stale = (reason == WORKFLOW_CHANGED and unstarted(old)
+                 and ((old['state'] == 'queued' and request['workflow_hash'] != workflow_hash)
+                      or (old['kind'] in CORRESPONDENCE_KINDS and old['state'] == 'held'
+                          and old['data'].get('reason') == WORKFLOW_CHANGED)))
+        require(mismatched or stale, 'Only workflow-stale or pin-mismatched work can be re-pinned')
+        successor = {**request, **pin, 'id': old['kind']+'-'+digest({'supersedes': task_id, **pin})[:32]}
+        if policy_revision is None:
+            successor.pop('policy_revision', None)
+        validate_request(successor)
+        self._add(successor)
+        queued=self.get(successor['id'])
+        self._update(queued['id'],queued['revision'],queued['state'],
+                     {**queued['data'],'queue_order':old['queue_order']})
+        if old['data'].get('credit_waiting'):
             queued=self.get(successor['id'])
-            self._update(queued['id'],queued['revision'],queued['state'],
-                         {**queued['data'],'queue_order':old['queue_order']})
-            if old['data'].get('credit_waiting'):
-                queued=self.get(successor['id'])
-                if queued['state']=='queued' and unstarted(queued):
-                    self._update(queued['id'],queued['revision'],'queued',
-                                 {**queued['data'],**{k:v for k,v in old['data'].items() if k.startswith('credit_')
-                                    or k in {'capacity_retries','transport_retries'}}})
-            if old['state'] == 'held' and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
-                queued = self.get(successor['id'])
-                self._update(queued['id'], queued['revision'], 'held', {**old['data'], **queued['data']})
-            self._update(task_id,expected,'superseded',
-                         {**(old['data'] if identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
-                                                           and old['data'].get('execution_history')) else {}),
-                          'reason':reason,'successor':successor['id']})
-            self.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
-                            (successor['id'],task_id))
-            # Reviewed revision/user-answer parents register the executable child.
-            for parent in self.all():
-                if parent['data'].get('continuation_id')==task_id:
-                    # A newer inbound may have superseded the registration
-                    # while this child waited unstarted.  Repinning restores
-                    # the registered continuation state before admission.
-                    self._update(parent['id'],parent['revision'],'revising',
-                                 {**parent['data'],'continuation_id':successor['id']})
+            if queued['state']=='queued' and unstarted(queued):
+                self._update(queued['id'],queued['revision'],'queued',
+                             {**queued['data'],**{k:v for k,v in old['data'].items() if k.startswith('credit_')
+                                or k in {'capacity_retries','transport_retries'}}})
+        if old['state'] == 'held' and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
+            queued = self.get(successor['id'])
+            self._update(queued['id'], queued['revision'], 'held', {**old['data'], **queued['data']})
+        self._update(task_id,expected,'superseded',
+                     {**(old['data'] if identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
+                                                       and old['data'].get('execution_history')) else {}),
+                      'reason':reason,'successor':successor['id']})
+        self.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
+                        (successor['id'],task_id))
+        # Reviewed revision/user-answer parents register the executable child.
+        for parent in self.all():
+            if parent['data'].get('continuation_id')==task_id:
+                # A newer inbound may have superseded the registration
+                # while this child waited unstarted.  Repinning restores
+                # the registered continuation state before admission.
+                self._update(parent['id'],parent['revision'],'revising',
+                             {**parent['data'],'continuation_id':successor['id']})
         return self.get(successor['id'])
     def claim(self,task_id,limit,ignore=frozenset()):
         with self.tx():
@@ -736,9 +741,12 @@ class Tasks:
                 and review_current(row, row['request']['workflow_hash'])
                 and not matches_workflow(row, current_hash)):
             return False
+        return not self.delivery_attempted(row['id'])
+
+    def delivery_attempted(self, task_id):
         # The packet queue shares this database, but need not have been opened yet.
-        return (not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone()
-                or not self.db.execute('SELECT 1 FROM attempts WHERE item=?',(row['id'],)).fetchone())
+        return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone()
+                    and self.db.execute('SELECT 1 FROM attempts WHERE item=?', (task_id,)).fetchone())
 
     def review_binding(self,row):
         owner_rebind = False

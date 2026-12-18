@@ -195,6 +195,8 @@ def execute(case, *, capture=False):
                 # Delivery selects original readback handles through the pure
                 # Rust journal reducer, including on the legacy non-journal path.
                 request = json.loads(kw.get('input', '{}'))
+                if case['stage'] == 'admission' and request.get('schema') == 'outreach.uplift-recovery.v1':
+                    return native_run(args, *a, **kw)
                 if (case['stage'] in {'admission', 'collection', 'pool'}
                         and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
                         and request.get('operation') in {'group-config', 'local-probe', 'local-checks'}):

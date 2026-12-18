@@ -36,7 +36,17 @@ pub enum Edit<'a> {
 }
 impl Replay<'_> {
     pub fn write_task(&mut self, edit: Edit<'_>) -> Result<Value> {
+        self.write_task_after(edit, |_| Ok(()))
+    }
+
+    /// Keep a prerequisite ledger transition and the edit in one transaction.
+    pub(crate) fn write_task_after(
+        &mut self,
+        edit: Edit<'_>,
+        prepare: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Value> {
         self.transaction(|this| {
+            prepare(this)?;
             let id = match edit {
                 Edit::Add(value) => {
                     this.add_task(value)?;

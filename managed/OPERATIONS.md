@@ -839,6 +839,28 @@ A sender who also appears among their own recipients remains a human inbound.
 Scheduling and application remain Python-only; Rust mirrors the changed
 read/validation contracts, including review rubrics and parent authorization.
 
+## Short-note continuation recovery
+
+A completed draft, missing-closure round or trivial round normally stays
+`round-complete` while its uplift waits. A workflow repin replaces the
+immutable request and moves the parent to `revising`. In that state only the
+child named by `data.continuation_id` may use the completed result. Admission
+checks every link, including through runtime guard continuations. The task
+kinds, purpose, uplift round, value-uplift count, previous result and result
+hash must still match.
+
+With short notes enabled and the coordinator unpaused, the serialized writer
+automatically revisits unstarted short notes held for exactly
+`Shortnote uplift needs the completed previous round`. It rechecks the
+registered uplift and the queued policy gates before changing any pointer.
+Changed results, other registrations and evidence of execution or delivery
+leave the hold in place. Recovery shares the eight-per-run held repin budget.
+The writer records `Recovered registered shortnote uplift` on the queued
+event and, for stale pins, supersedes that request through the usual repin
+in the same transaction. Queue order and source links follow the successor.
+Reruns skip the recovered hold. No operator signature is needed. Normal
+execution, independent review and publication gates still apply.
+
 ## Recover one short-note Zenodo publication
 
 The maintained `tables/decisions.json` `holds` list excludes publication for

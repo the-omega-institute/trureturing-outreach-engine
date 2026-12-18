@@ -7,12 +7,47 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from ingestion import RUST, control, canonical
 from managed.tasks import validate_request
-from managed.queue import validate_packet
+from managed.queue import digest, validate_packet
 from managed.note_closure import validate_gaps
 from managed.mailbox import instant
 from managed.reply_holding import validate_actions
 from managed.automation import parent_gate
 from types import SimpleNamespace
+
+
+def uplift_parents():
+    for purpose, note_round, verdict in [
+            ('shortnote-uplift', 'draft', 'incremental'),
+            ('shortnote-closure', 'uplift', None),
+            ('shortnote-value-uplift', 'uplift', 'trivial')]:
+        result = {'outcome': 'completed', 'report': 'Synthetic note'}
+        if verdict:
+            result.update(value_assessment={'verdict': verdict}, formalization_gaps=[])
+        parent = dict(id='previous', kind='shortnote', state='revising',
+                      request=dict(id='previous', kind='shortnote', inputs=dict(note_round=note_round)),
+                      data=dict(result=result, continuation_id='successor'))
+        link = dict(task_id=parent['id'], result_hash=digest(result), purpose=purpose)
+        inputs = dict(automation_parent=link, note_round='uplift', previous_result=result,
+                      note_value_uplifts=int(verdict == 'trivial'))
+        child = dict(id='successor', kind='shortnote', inputs=inputs)
+        for state in ('round-complete', 'revising', 'held', 'superseded'):
+            yield dict(request=child, rows=[dict(parent, state=state)])
+        for change in (dict(continuation_id='elsewhere'), dict(continuation_id=None),
+                       dict(result=dict(result, report='Revised note'))):
+            yield dict(request=child, rows=[dict(parent, data={**parent['data'], **change})])
+        yield dict(request=child, rows=[dict(parent, kind='research')])
+        yield dict(request=dict(child, kind='research'), rows=[parent])
+        for change in (dict(note_value_uplifts=2), dict(note_round='draft'), dict(previous_result={}),
+                       dict(automation_parent=dict(link, result_hash='f'*64)),
+                       dict(automation_parent=dict(link, purpose='shortnote-closure' if verdict else 'shortnote-uplift'))):
+            yield dict(request=dict(child, inputs={**inputs, **change}), rows=[parent])
+        checkpoint = dict(outcome='hold', artifacts=[])
+        stopped = dict(id=child['id'], kind='shortnote', state='revising', request=child,
+                       data=dict(result=checkpoint, continuation_id='guard'))
+        guard = dict(id='guard', kind='shortnote', inputs=dict(automation_parent=dict(
+            task_id=child['id'], purpose='guard-continuation', result_hash=digest(checkpoint))))
+        yield dict(request=guard, rows=[parent, stopped])
+        yield dict(request=guard, rows=[parent, dict(stopped, state='held')])
 
 
 def main():
@@ -112,7 +147,6 @@ def main():
     frozen = {'entry_id': 'synthetic-entry', 'previous_result': {'report': 'Synthetic source'}}
     action = {'entry_id': 'synthetic-entry', 'action': 'restage', 'artifacts': [], 'instructions': 'Answer with completed work'}
     result = {'triage_actions': [action]}
-    from managed.queue import digest
     parent = {'id': 'synthetic-triage', 'kind': 'research', 'state': 'approved',
         'request': {'id': 'synthetic-triage', 'kind': 'research', 'workflow_hash': 'b'*64,
                     'inputs': {'kind_tag': 'triage', 'holding_entries': [frozen]}},
@@ -154,6 +188,7 @@ def main():
         item = copy.deepcopy(base);item['request']['inputs'][field] = value
         parent_cases.append(item)
     cases.extend(('parent', item) for item in parent_cases)
+    cases.extend(('parent', item) for item in uplift_parents())
     expected = []
     for family, value in cases:
         if family == 'instant':

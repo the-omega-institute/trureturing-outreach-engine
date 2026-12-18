@@ -55,6 +55,81 @@ pub trait Gates {
     fn queued(&mut self, row: &Value, rows: &[Value]) -> Result<()>;
 }
 
+pub struct UpliftLedger<'a> {
+    pub parents: &'a [Value],
+    pub events: &'a [Value],
+    pub attempted: bool,
+}
+
+/// A historical gate hold can be released only on the exact registered
+/// uplift. Follow any runtime guard links back to that same completed round.
+/// The ledger host supplies verified pins and applies the normal repin edit.
+pub fn uplift_recovery(
+    row: &Value,
+    ledger: UpliftLedger<'_>,
+    env: &crate::Environment<'_>,
+    current: &str,
+    pinned: Option<&str>,
+    binding: &Binding,
+) -> Option<Value> {
+    let data = &row["data"];
+    let request = &row["request"];
+    if row["state"] != "held"
+        || row["kind"] != "shortnote"
+        || request["kind"] != "shortnote"
+        || row["id"] != request["id"]
+        || data["reason"] != crate::gates::UPLIFT_HOLD
+        || !unstarted(row)
+        // Only preflight metadata is safe to carry. Any execution, delivery
+        // or publication evidence (including an unknown intent) stays held.
+        || !crate::validation::keys(data, &["reason"], &["queue_order", "workflow_binding"])
+        || ledger.attempted
+        || ledger.events.iter().any(|event| {
+            event["id"] == row["id"]
+                && (!matches!(s(&event["state"]), "queued" | "held")
+                    || !crate::validation::keys(&event["data"], &[], &["reason", "queue_order", "workflow_binding"]))
+        })
+    {
+        return None;
+    }
+    let rows = ledger.parents;
+    crate::gates::parent(request, rows, env).ok()?;
+    let mut child = request;
+    loop {
+        let link = &child["inputs"]["automation_parent"];
+        let parent = rows.iter().find(|p| p["id"] == link["task_id"])?;
+        if parent["kind"] != "shortnote" || parent["state"] != "revising" {
+            return None;
+        }
+        match s(&link["purpose"]) {
+            "shortnote-uplift" | "shortnote-closure" | "shortnote-value-uplift" => break,
+            "guard-continuation" => child = &parent["request"],
+            _ => return None,
+        }
+    }
+    let repin = if pinned == Some(current) && request["workflow_hash"] == current {
+        Value::Null
+    } else {
+        if binding.workflow != current
+            || (request["source_revision"] == binding.source
+                && request.get("policy_revision").and_then(Value::as_str)
+                    == binding.policy.as_deref()
+                && request["workflow_hash"] == current)
+        {
+            return None;
+        }
+        string(if pinned == request["workflow_hash"].as_str() {
+            WORKFLOW_CHANGED
+        } else {
+            PIN_MISMATCH
+        })
+    };
+    Some(crate::object([
+        ("reason", string("Recovered registered shortnote uplift")),
+        ("repin", repin),
+    ]))
+}
+
 /// Release only the reservation when the task has moved to local execution
 /// or been held. A queued CMA retry still needs its original probe.
 pub(crate) fn local_probe(block: &Value, row: &Value, config: &Value) -> Option<Value> {
@@ -545,6 +620,7 @@ pub fn admit(
     let turns = local_turns(&keys, after);
     let mut visited = 0;
     let mut local_repins = 0;
+    let mut held_repins = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
             .chain(array(&r["request"]["inputs"]["owner_ids"]))
@@ -568,6 +644,60 @@ pub fn admit(
             visited += 1;
         }
         let row = replay.task(id)?;
+        if row["state"] == "held"
+            && row["kind"] == "shortnote"
+            && truth(&config["kinds"]["shortnote"])
+            && row["data"]["reason"] == crate::gates::UPLIFT_HOLD
+            && held_repins < WORKFLOW_REPIN_LIMIT
+        {
+            if gates.queued(&row, replay.rows("tasks")).is_err() {
+                continue;
+            }
+            let Ok(binding) = workflows.binding("shortnote") else {
+                continue;
+            };
+            let Some(plan) = uplift_recovery(
+                &row,
+                UpliftLedger {
+                    parents: replay.rows("tasks"),
+                    events: replay.rows("task_events"),
+                    attempted: replay
+                        .rows("attempts")
+                        .iter()
+                        .any(|attempt| attempt["item"] == *id),
+                },
+                replay.environment,
+                &workflows.current("shortnote")?,
+                workflows.pinned(&row["request"])?.as_deref(),
+                &binding,
+            ) else {
+                continue;
+            };
+            let queue = |writer: &mut Replay<'_>| {
+                let mut data = row["data"].clone();
+                data.as_object_mut()
+                    .expect("held data")
+                    .shift_remove("reason");
+                writer.update_with_reason(&row, "queued", data, plan["reason"].as_str())
+            };
+            if let Some(reason) = plan["repin"].as_str() {
+                replay.write_task_after(
+                    Edit::Repin {
+                        id: s(id),
+                        expected: row["revision"].as_i64().unwrap_or(0).saturating_add(1),
+                        workflow: &binding.workflow,
+                        source: &binding.source,
+                        policy: binding.policy.as_deref(),
+                        reason,
+                    },
+                    queue,
+                )?;
+            } else {
+                replay.transaction(queue)?;
+            }
+            held_repins += 1;
+            continue;
+        }
         if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {
             continue;
         }

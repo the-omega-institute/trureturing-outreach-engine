@@ -2,6 +2,8 @@
 use crate::{validation::*, *};
 use outreach_canon::{digest, python_eq};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const UPLIFT_HOLD: &str = "Shortnote uplift needs the completed previous round";
 fn get<'a>(rows: &'a [Value], id: &Value) -> Result<&'a Value> {
     rows.iter()
         .find(|r| r["id"] == *id)
@@ -269,8 +271,10 @@ pub fn parent(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<
                 require(
                     request["kind"] == "shortnote"
                         && p["kind"] == "shortnote"
-                        && p["state"] == "round-complete",
-                    "Shortnote uplift needs the completed previous round",
+                        && (p["state"] == "round-complete"
+                            || (p["state"] == "revising"
+                                && p["data"]["continuation_id"] == request["id"])),
+                    UPLIFT_HOLD,
                 )?;
                 let r = &p["data"]["result"];
                 let purpose = if r["outcome"] != "completed" {

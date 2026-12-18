@@ -279,13 +279,25 @@ impl<'a> Replay<'a> {
             .ok_or_else(|| Error::new("Unknown task"))?;
         self.replace_row("tasks", index, c.row)
     }
-    pub(crate) fn update(&mut self, row: &Value, state: &str, mut data: Value) -> Result<()> {
+    pub(crate) fn update(&mut self, row: &Value, state: &str, data: Value) -> Result<()> {
+        self.update_with_reason(row, state, data, None)
+    }
+    pub(crate) fn update_with_reason(
+        &mut self,
+        row: &Value,
+        state: &str,
+        mut data: Value,
+        event_reason: Option<&str>,
+    ) -> Result<()> {
         let current = self.task(&row["id"])?;
         require(current["revision"] == row["revision"], "Stale task writer")?;
         if let Some(order) = current["data"].get("queue_order") {
             data["queue_order"] = order.clone();
         }
-        let summary = update_summary(&data, &current["data"]["draft_receipt"]);
+        let mut summary = update_summary(&data, &current["data"]["draft_receipt"]);
+        if let Some(reason) = event_reason {
+            summary["reason"] = string(reason);
+        }
         let mut row = current;
         row["revision"] = increment(
             row["revision"]

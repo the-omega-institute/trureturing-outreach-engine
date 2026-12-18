@@ -3241,11 +3241,43 @@ def queued_gates(row,tasks,revisions=None):
         require(reason is None, reason)
     source_gate(row['request'],tasks,ROOT)
     note_closure.source_gate(row['request'],tasks)
-    parent_gate(row['request'],tasks)
+    parents = parent_gate(row['request'],tasks)
     paper_gate(row['request'],ROOT)
     owner_gate(row['request'],ROOT)
     firstcontact_gate(row['request'],ROOT)
     thread_gate(row['request'],ROOT)
+    return parents
+
+
+def recover_uplift(tasks, row, revisions, revision, policy, read_pin):
+    """Apply one native admission decision and any ordinary repin atomically."""
+    from .note_chain import call_native
+    request = row['request']
+    try:
+        parents = queued_gates(row, tasks, revisions)
+        binding = request_binding(row['kind'], revision, policy)
+    except (ValueError, FileNotFoundError):
+        return False
+    pinned = read_pin(row['kind'], request['source_revision'], request.get('policy_revision'), fetch=False)
+    events = [{'id': row['id'], 'state': state, 'data': json.loads(data)}
+              for state, data in tasks.db.execute('SELECT state,data FROM task_events WHERE id=?', (row['id'],))]
+    plan = call_native({'schema': 'outreach.uplift-recovery.v1', 'task': row, 'parents': parents,
+                        'events': events, 'attempted': tasks.delivery_attempted(row['id']),
+                        'current': workflow(row['kind']), 'pinned': pinned, 'binding': binding},
+                       program='outreach-creation-recovery', label='Uplift recovery')
+    if plan is None:
+        return False
+    require(isinstance(plan, dict) and set(plan) == {'repin', 'reason'} and
+            plan['repin'] in (None, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH) and
+            isinstance(plan['reason'], str) and plan['reason'], 'Invalid uplift recovery decision')
+    with tasks.tx():
+        data = dict(row['data'])
+        del data['reason']
+        tasks._update(row['id'], row['revision'], 'queued', data, event_reason=plan['reason'])
+        if plan['repin']:
+            tasks._repin(row['id'], row['revision'] + 1, binding['workflow_hash'], revision,
+                         plan['repin'], policy_revision=policy)
+    return True
 
 
 def mailbox_retry_data(data, label, key, exc, now):
@@ -3355,7 +3387,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     validate_lanes(config)
     from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool, admission_reserve, rotate_groups
     from .pipeline import source_gate
-    from .automation import approved_route, mail_routing_override, parent_gate, owner_gate
+    from .automation import UPLIFT_HOLD, approved_route, mail_routing_override, parent_gate, owner_gate
     from .automation import paper_gate
     tasks=ledger.tasks;updates=[]
     suffixes=home_domains(config)
@@ -3918,6 +3950,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 ledger.save();updates.append(row['id']);continue
         elif waiting or identity_hold:
             if config['paused'] or not config['kinds'].get(row['kind'],False):continue
+            # Check the held lineage before any repin can change its registration.
+            if row['kind'] == 'shortnote' and data.get('reason') == UPLIFT_HOLD:
+                if held_repins < WORKFLOW_REPIN_LIMIT:
+                    revision = revision or source_head(ENGINE_ROOT)
+                    if recover_uplift(tasks, row, revisions, revision, current_policy, read_pinned_workflow):
+                        held_repins += 1
+                        ledger.save()
+                        updates.append(row['id'])
+                continue
             mismatch = pinned_workflow_mismatch(row, read_pinned_workflow)
             stale_hold = (waiting and row['kind'] in CORRESPONDENCE_KINDS
                           and data.get('reason') == WORKFLOW_CHANGED)

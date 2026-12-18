@@ -3567,9 +3567,22 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     # A repinned Agent hold still owns its original cleanup handles.
     stage_rows = current_rows()
     from . import source_notes
-    resumable_holds, newer_holds = (source_notes.workflow_holds(tasks.db, stage_rows)
-                                    if not config['paused'] else (set(), {}))
     from collections import Counter
+    skips=Counter()  # content-free admission decisions, logged once per tick
+    resumable_holds, newer_holds = set(), {}
+
+    def hold_plan_failed():
+        # Don't pay for another timeout on every remaining hold in this pass.
+        resumable_holds.clear()
+        newer_holds.clear()
+        skips['workflow-plan-unavailable'] += 1
+
+    if not config['paused']:
+        try:
+            resumable_holds, newer_holds = source_notes.workflow_holds(tasks.db, stage_rows)
+        except source_notes.PLANNER_ERRORS:
+            hold_plan_failed()
+
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
 
@@ -3782,7 +3795,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             pending=tick.pending.setdefault('advance',[])
             if row['id'] not in pending:pending.append(row['id'])
         return ready
-    skips=Counter()  # content-free admission decisions, logged once per tick
     def short_on_time(row):
         if not tick or tick.limit()-tick.clock() >= reserve_seconds:
             return False
@@ -4028,10 +4040,15 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 if row['kind'] not in CORRESPONDENCE_KINDS and held_repins >= WORKFLOW_REPIN_LIMIT:
                     continue
                 eligible, newer = resumable_holds, newer_holds
-                if (held_repins or uplift_recoveries) and row['kind'] in {'shortnote', 'mathesis'}:
-                    eligible, newer = source_notes.current_holds(tasks.db, row)
+                try:
+                    if (held_repins or uplift_recoveries) and row['kind'] in {'shortnote', 'mathesis'}:
+                        eligible, newer = source_notes.current_holds(tasks.db, row)
+                    if row['id'] in newer:
+                        source_notes.supersede(tasks, row, newer[row['id']])
+                except source_notes.WorkflowPlanUnavailable:
+                    hold_plan_failed()
+                    continue
                 if row['id'] in newer:
-                    source_notes.supersede(tasks, row, newer[row['id']])
                     held_repins += 1
                     ledger.save()
                     updates.append(row['id'])
@@ -4047,8 +4064,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 current_hash = request_binding(row['kind'], revision, current_policy)['workflow_hash']
                 if row['kind'] in CORRESPONDENCE_KINDS and supersede_if_covered(row):continue
                 reason = WORKFLOW_PIN_MISMATCH if mismatch else WORKFLOW_CHANGED
-                tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
-                            policy_revision=current_policy)
+                try:
+                    tasks.repin(row['id'], row['revision'], current_hash, revision, reason=reason,
+                                policy_revision=current_policy)
+                except source_notes.WorkflowPlanUnavailable:
+                    hold_plan_failed()
+                    continue
                 held_repins += int(bounded)
                 ledger.save();updates.append(row['id']);continue
         local = local_queued(row, routes)

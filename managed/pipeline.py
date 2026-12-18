@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from zoneinfo import ZoneInfo
 
@@ -266,11 +267,13 @@ def reconcile(ledger, config, root, now=None, revision=None):
 
     from .tick import units
     records = db.execute('SELECT * FROM pipeline_sources ORDER BY baseline,rowid').fetchall()
-    plans = source_notes.plan(db, rows, records, covered)['plans'] if config['kinds'].get('shortnote') else {}
+    covered_tasks = {}
     queued_notes = [r for r in rows if r['kind'] == 'shortnote' and r['state'] == 'queued']
     for old in units(ledger, 'pipeline-covered-tasks', queued_notes):
-        # Source drafts (including held siblings) are reconciled as a group below.
-        if (old['request']['inputs'].get('pipeline') or {}).get('scenario') == 3:
+        # An unresolved draft still has the ordinary coverage path, even if
+        # there is no longer a source row from which to derive a replacement.
+        link = old['request']['inputs'].get('pipeline') or {}
+        if link.get('scenario') == 3 and link.get('result_id') in resolved:
             continue
         # A sent-revision merge exists precisely because the covering note
         # omits what a correspondent saw; coverage never supersedes it.
@@ -278,13 +281,29 @@ def reconcile(ledger, config, root, now=None, revision=None):
             continue
         rid, note = covering_note(old, covered, by_id)
         if note:
-            with tasks.tx():
-                tasks._update(old['id'], old['revision'], 'superseded', {
-                    **old['data'], 'covering_note_task_id':note['id'],
-                    'reason':'Resolved result already covered by a PASSed completed short note'})
-                db.execute('UPDATE pipeline_sources SET task_id=? WHERE result_id=? AND (task_id IS NULL OR task_id=?)',
-                           (note['id'], rid, old['id']))
-            ledger.save()
+            covered_tasks[old['id']] = (rid, note['id'])
+
+    skipped_stale = deferred = 0
+    plans, selected = None, []
+    if config['kinds'].get('shortnote') or covered_tasks:
+        try:
+            result = source_notes.plan(db, rows, records, covered, resolved=resolved,
+                                       backfill=backfill, auto_backfill=auto_backfill,
+                                       covered_tasks=covered_tasks)
+            deferred, selected = result['deferred'], result['covered_tasks']
+            if config['kinds'].get('shortnote'):
+                plans = result['plans']
+        except source_notes.PLANNER_ERRORS:
+            print('source-reconciliation plan-unavailable=1', file=sys.stderr, flush=True)
+    for old in units(ledger, 'pipeline-covered-tasks', [by_id[key] for key in selected], keep_pending=True):
+        rid, successor = covered_tasks[old['id']]
+        with tasks.tx():
+            tasks._update(old['id'], old['revision'], 'superseded', {
+                **old['data'], 'covering_note_task_id':successor,
+                'reason':'Resolved result already covered by a PASSed completed short note'})
+            db.execute('UPDATE pipeline_sources SET task_id=? WHERE result_id=? AND (task_id IS NULL OR task_id=?)',
+                       (successor, rid, old['id']))
+        ledger.save()
 
     def enqueue(value):
         nonlocal budget
@@ -322,18 +341,17 @@ def reconcile(ledger, config, root, now=None, revision=None):
     for record in units(ledger,'pipeline-sources',records,
                         key=lambda r:r['result_id']):
         rid = record['result_id']
+        if plans is None:
+            continue
         repair = plans.get(rid)
-        if not config['kinds'].get('shortnote') or rid not in resolved:
+        if repair and repair.get('deferred'):
             continue
         if repair and repair['successor']:
-            source_notes.apply(ledger, record, repair)
+            if not source_notes.apply(ledger, record, repair):
+                skipped_stale += 1
             continue
-        if ((record['task_id'] and not repair)
+        if (rid not in resolved or (record['task_id'] and not repair)
                 or (record['baseline'] and rid not in backfill and not auto_backfill)):
-            continue
-        if rid in covered and not repair:
-            db.execute('UPDATE pipeline_sources SET task_id=? WHERE result_id=?', (covered[rid][0]['id'], rid))
-            ledger.save()
             continue
         if not coverage_ready or not budget:
             continue
@@ -350,11 +368,17 @@ def reconcile(ledger, config, root, now=None, revision=None):
             'note_round':'draft',
             'owner_ids':[p['id'] for p in matches],
             'instructions':'Read current holds and ownership. Reuse an existing note first. Produce a checked, rebuildable note and PDF. This is the source for author outreach and Mathesis; no sending or publication authority. '+AUTHOR_CONTACT_INSTRUCTIONS},revision)
-        source_notes.apply(ledger, record, repair, value)
+        if not source_notes.apply(ledger, record, repair, value):
+            skipped_stale += 1
+            continue
         budget -= 1
         pending_notes += 1
         if automatic_historical:
             historical_started += 1
+
+    if skipped_stale or deferred:
+        print(f'source-reconciliation skipped-stale={skipped_stale} deferred={deferred}',
+              file=sys.stderr, flush=True)
 
     for record in units(ledger,'pipeline-notes',db.execute('SELECT DISTINCT task_id FROM pipeline_sources WHERE task_id IS NOT NULL').fetchall(),
                         key=lambda r:r['task_id']):

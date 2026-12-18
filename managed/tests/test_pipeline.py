@@ -1,8 +1,9 @@
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from datetime import datetime
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -169,6 +170,151 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(stopped['data']['covering_note_task_id'],note['id'])
         self.assertEqual(self.ledger.tasks.db.execute(
             "SELECT task_id FROM pipeline_sources WHERE result_id='sibling'").fetchone()[0],note['id'])
+
+    def test_covered_loop_moves_pointer_before_source_apply(self):
+        note = self.review_note(self.new_note(), metadata={'id': 'fixture', 'problem_ids': ['new-result']})
+        tasks = self.ledger.tasks
+        self.tick()  # Cache reviewed coverage before the replay.
+        old = copy.deepcopy(note['request'])
+        old['inputs']['pipeline']['source_identity'] = 'f' * 64
+        draft = tasks.add({**old, 'id': 'old-draft'})
+        tasks.add({**note['request'], 'id': 'unlinked-note', 'inputs': {'result_id': 'new-result'}})
+        tasks.db.execute("UPDATE pipeline_sources SET task_id=NULL WHERE result_id='new-result'")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.tick()
+        self.assertIn('source-reconciliation skipped-stale=1', log.getvalue())
+        self.assertEqual(tasks.get('unlinked-note')['state'], 'superseded')
+        self.assertEqual(tasks.get(draft['id']), draft)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], note['id'])
+        self.tick()
+        self.assertEqual(tasks.get(draft['id'])['data']['successor'], note['id'])
+        after = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), after)
+
+    def test_stale_source_does_not_stage_request_or_spend_creation_budget(self):
+        from managed import source_notes
+        self.tick()
+        self.config['paused'] = False
+        self.config['pipeline']['max_new_tasks_per_tick'] = 1
+        self.catalog['results'].extend([self.result('first'), self.result('second')])
+        self.write_tables()
+        tasks = self.ledger.tasks
+        apply = source_notes.apply
+
+        def move(ledger, record, *args):
+            if record['result_id'] == 'first':
+                tasks.db.execute("UPDATE pipeline_sources SET identity='changed' WHERE result_id='first'")
+            return apply(ledger, record, *args)
+
+        with patch.object(source_notes, 'apply', side_effect=move):
+            self.tick()
+        self.assertEqual([r['owner'] for r in tasks.all()], ['result-second'])
+        self.assertEqual(tasks.db.execute('SELECT COUNT(*) FROM task_events').fetchone()[0], 1)
+
+    def test_unresolved_queued_draft_still_retires_under_reviewed_family_coverage(self):
+        original = self.new_note()
+        sibling = self.sibling()
+        note = self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        self.catalog['results'].pop()
+        self.write_tables()
+        self.tick()
+        tasks = self.ledger.tasks
+        stopped = tasks.get(sibling['id'])
+        self.assertEqual(stopped['state'], 'superseded')
+        self.assertEqual(stopped['data']['covering_note_task_id'], note['id'])
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='sibling'")
+                         .fetchone()[0], note['id'])
+        after = tasks.all()
+        self.tick()
+        self.assertEqual(tasks.all(), after)
+
+    def test_unresolved_coverage_keeps_protected_drafts_and_their_pointer(self):
+        from managed.queue import Queue
+        original = self.new_note()
+        sibling = self.sibling()
+        tasks = self.ledger.tasks
+        self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        Queue(None, {'firstcontact': 'e' * 64}, connection=tasks.db)
+        tasks.db.execute("INSERT INTO items VALUES(?,'verified',1,'firstcontact','')", (sibling['id'],))
+        for key in ('requeued', 'held', 'unstarted'):
+            tasks.add({**sibling['request'], 'id': key})
+        tasks.update('requeued', 1, 'running', {'agent_id': 'fixture'})
+        tasks.update('requeued', 2, 'queued', {})
+        tasks.update('held', 1, 'held', {'reason': 'fixture'})
+        protected = [tasks.get(key) for key in (sibling['id'], 'requeued', 'held')]
+        self.catalog['results'][-1]['upstream_status'] = 'unresolved'
+        self.write_tables()
+        self.tick()
+        self.assertEqual(tasks.get('unstarted')['state'], 'superseded')
+        self.assertEqual([tasks.get(row['id']) for row in protected], protected)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='sibling'")
+                         .fetchone()[0], sibling['id'])
+
+    def test_unresolved_coverage_without_source_row_and_without_new_draft(self):
+        original = self.new_note()
+        sibling = self.sibling()
+        note = self.review_note(original, metadata={'id': 'family', 'problem_ids': ['sibling']})
+        self.catalog['results'].pop()
+        self.write_tables()
+        tasks = self.ledger.tasks
+        tasks.db.execute("DELETE FROM pipeline_sources WHERE result_id='sibling'")
+        self.tick()
+        stopped = tasks.get(sibling['id'])
+        self.assertEqual(stopped['state'], 'superseded')
+        self.assertEqual(stopped['data']['covering_note_task_id'], note['id'])
+        self.assertEqual(sum(r['kind'] == 'shortnote' for r in tasks.all()), 2)
+        self.assertIsNone(tasks.db.execute("SELECT 1 FROM pipeline_sources WHERE result_id='sibling'").fetchone())
+
+    def test_source_planner_failure_does_not_stage_work_or_log_helper_output(self):
+        self.tick()
+        self.config['paused'] = False
+        self.catalog['results'].append(self.result('new-result'))
+        self.write_tables()
+        for failure in (subprocess.TimeoutExpired('fixture-command', 1),
+                        {'plans': {}, 'covered_tasks': [], 'deferred': 'fixture-output'}):
+            with self.subTest(failure=type(failure).__name__), redirect_stderr(io.StringIO()) as log, \
+                    patch('managed.source_notes.call_native', side_effect=[failure]):
+                self.tick()
+                self.assertEqual(self.ledger.tasks.all(), [])
+                self.assertIn('source-reconciliation plan-unavailable=1', log.getvalue())
+                self.assertNotIn('fixture-', log.getvalue())
+        self.tick()
+        self.assertEqual(len(self.ledger.tasks.all()), 1)
+
+    def test_source_limit_shared_by_covered_tasks_and_grouped_retirements(self):
+        note = self.review_note(self.new_note(), metadata={'id': 'family', 'problem_ids': ['new-result']})
+        self.tick()
+        tasks = self.ledger.tasks
+        for index in range(5):
+            tasks.add({**note['request'], 'id': f'unlinked-{index}', 'inputs': {'result_id': 'new-result'}})
+            tasks.add({**note['request'], 'id': f'duplicate-{index}'})
+        with redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 8)
+        self.assertIn('deferred=2', log.getvalue())
+        self.tick()
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 10)
+
+    def test_source_limit_counts_individual_retirements_and_relinks(self):
+        note = self.new_note()
+        tasks = self.ledger.tasks
+        for index in range(11):
+            old = copy.deepcopy(note['request'])
+            old['inputs']['pipeline']['source_identity'] = 'f' * 64
+            tasks.add({**old, 'id': f'old-{index}'})
+        tasks.db.execute("UPDATE pipeline_sources SET task_id=NULL WHERE result_id='new-result'")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.tick()
+        self.assertIn('deferred=4', log.getvalue())
+        self.assertEqual(sum(r['state'] == 'superseded' for r in tasks.all()), 7)
+        self.assertEqual(tasks.db.execute("SELECT task_id FROM pipeline_sources WHERE result_id='new-result'")
+                         .fetchone()[0], note['id'])
+        self.tick()
+        self.assertEqual([r for r in tasks.all() if r['state'] != 'superseded'], [note])
 
     def test_started_siblings_are_only_reported_in_work(self):
         from managed.automation import work

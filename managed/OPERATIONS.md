@@ -559,11 +559,26 @@ on the obsolete queued and held drafts. If the identity returns, a previously
 superseded request stays closed. Execution evidence, registered continuations,
 reviewed work and delivery records stay with the original tasks.
 
+Each tick can repair up to eight source links or predecessor rows. A changed
+pointer and each retired draft count separately. The next tick replans any
+remaining rows against the committed successor. New requests still use the
+creation budget. The `source-reconciliation` log reports remaining edits as
+`deferred` and records whose identity or pointer moved as `skipped-stale`.
+The writer checks the pointer before changing any task in that transaction.
+When a result leaves the resolved set, an independent queued draft can still
+retire under a reviewed covering note. No replacement draft is staged for it.
+
 Historically only replies and research resumed an exact `WORKFLOW_CHANGED`
 hold unless the hash disagreed with the task's own pinned bytes. A valid
 older pin can still be stale today. The standalone snapshot needs no current
 workflow checkout to classify a hold. The writer obtains the fresh binding
 when repinning. The ordinary admission and review gates still apply.
+
+For replies and research, a matching `items.id` or `attempts.item` keeps the
+workflow hold in place as `delivery-evidence`, even if the task has no receipt.
+Reconcile delivery using the original item and attempt handles before deciding
+whether further work is needed. A failed native hold check leaves affected
+holds unchanged and increments `workflow-plan-unavailable` in `admission-skips`.
 
 An unstarted Mathesis or short-note hold can close when a later live task of
 the same kind and owner covers the same unambiguous result. The comparison

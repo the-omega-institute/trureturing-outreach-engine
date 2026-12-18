@@ -8,6 +8,75 @@ use workflow::{Decision, Inventory};
 
 pub const SCHEMA: &str = "outreach.source-notes.v2";
 const SUPERSEDED: &str = "Superseded by the current upstream short note";
+const SOURCE_EDIT_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct SourceBudget {
+    used: usize,
+    deferred: usize,
+}
+
+impl SourceBudget {
+    /// A pointer and its queued coverage edit must move together. Large groups
+    /// of sibling drafts can instead retire in batches against one successor.
+    fn take(&mut self, edits: usize, atomic: bool) -> usize {
+        let available = SOURCE_EDIT_LIMIT - self.used;
+        let granted = if atomic && edits > available {
+            0
+        } else {
+            edits.min(available)
+        };
+        self.used += granted;
+        self.deferred += edits - granted;
+        granted
+    }
+
+    // The adapter checks reviewed metadata and both directions of note ancestry.
+    // A draft can outlive both its upstream result and its pipeline_sources row.
+    fn coverage(&mut self, input: &Value, safe: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let candidates = array(&input["covered_tasks"]);
+        if candidates.is_empty() {
+            return vec![];
+        }
+        let tasks: BTreeMap<_, _> = array(&input["tasks"])
+            .iter()
+            .map(|r| (s(&r["id"]), r))
+            .collect();
+        let sources: BTreeMap<_, _> = array(&input["sources"])
+            .iter()
+            .map(|r| (s(&r["result_id"]), r))
+            .collect();
+        let mut selected = Vec::new();
+        let mut linked = BTreeSet::new();
+        for candidate in candidates {
+            let id = &candidate["id"];
+            let rid = s(&candidate["result_id"]);
+            let Some(&row) = tasks.get(s(id)) else {
+                continue;
+            };
+            let source = sources.get(rid);
+            if row["kind"] != "shortnote"
+                || row["state"] != "queued"
+                || !array(&input["covered"][rid]).contains(&candidate["successor"])
+                || (link(row)["scenario"] == 3
+                    && (!safe(row)
+                        || link(row)["result_id"] != rid
+                        || source.is_some_and(|r| r["resolved"] == true)))
+            {
+                continue;
+            }
+            let relink = !linked.contains(rid)
+                && source.is_some_and(|r| r["task_id"].is_null() || r["task_id"] == *id);
+            if self.take(1 + usize::from(relink), true) != 0 {
+                selected.push(id.clone());
+                if relink {
+                    linked.insert(rid);
+                }
+            }
+        }
+        selected
+    }
+}
 
 fn preflight(row: &Value) -> bool {
     // Unknown evidence, even an empty receipt or intent, is not disposable.
@@ -76,14 +145,27 @@ pub fn plan(input: &Value) -> Result<Value> {
 
     // Never retire the live target of a pending bounded edit in the source pass.
     let safe = |row: &Value| !successors.contains(s(&row["id"])) && ledger.disposable(row);
+    let mut budget = SourceBudget::default();
+    let covered_tasks = budget.coverage(input, safe);
     let mut plans = object([]);
     let (mut queued, mut held, mut retained, mut stage, mut relink, mut replaced_holds) =
         (0, 0, 0, 0, 0, 0);
     for record in sources {
         let rid = s(&record["result_id"]);
-        let Some(rows) = groups.get(rid) else {
+        if record["resolved"] == false {
             continue;
-        };
+        }
+        let live = record["resolved"] == true;
+        let rows = groups.get(rid).map(Vec::as_slice).unwrap_or_default();
+        // An unlinked family member can reuse coverage without a draft of its own.
+        if rows.is_empty()
+            && !(live
+                && record["backfill"] == true
+                && record["task_id"].is_null()
+                && !array(&input["covered"][rid]).is_empty())
+        {
+            continue;
+        }
         let current = |row: &Value| link(row)["source_identity"] == record["identity"];
         // Prefer a live chain, including a repinned child. The source pointer
         // breaks ties, then ledger arrival order (last wins).
@@ -150,10 +232,26 @@ pub fn plan(input: &Value) -> Result<Value> {
         if retire.is_empty() && successor.is_some() && successor == record["task_id"].as_str() {
             continue;
         }
+        let move_link = successor.is_some() && successor != record["task_id"].as_str();
         if successor.is_none() {
+            if live && record["backfill"] != true {
+                continue;
+            }
             stage += 1;
-        } else if successor != record["task_id"].as_str() {
+        } else if move_link {
             relink += 1;
+        }
+        // Offline counts describe the whole snapshot. A live pass charges one
+        // edit per moved link and per predecessor, even for a single large group.
+        // A new request and its initial link use the separate creation budget.
+        if live {
+            let edits = usize::from(move_link) + retire.len();
+            let granted = budget.take(edits, false);
+            if edits != 0 && granted == 0 {
+                plans[rid] = object([("deferred", true.into())]);
+                continue;
+            }
+            retire.truncate(granted - usize::from(move_link));
         }
         plans[rid] = object([
             ("successor", successor.map_or(Value::Null, string)),
@@ -212,6 +310,8 @@ pub fn plan(input: &Value) -> Result<Value> {
     Ok(object([
         ("counts", counts),
         ("plans", plans),
+        ("covered_tasks", Value::Array(covered_tasks)),
+        ("deferred", budget.deferred.into()),
         ("workflow_holds", Value::Array(holds)),
         ("workflow_successors", newer),
         ("workflow_reason", string(workflow::COVERED)),
@@ -257,6 +357,85 @@ mod tests {
             ("events", Value::Array(vec![])),
             ("covered", object([])),
         ])
+    }
+
+    #[test]
+    fn replan_after_coverage_moves_the_pointer() -> Result<()> {
+        let mut note = draft("approved", "new");
+        note["state"] = "approved".into();
+        let mut other = draft("unlinked", "new");
+        other["request"]["inputs"] = object([("result_id", "fixture".into())]);
+        let mut input = inventory(vec![note, draft("obsolete", "old"), other]);
+        input["covered"]["fixture"] = Value::Array(vec!["approved".into()]);
+        input["covered_tasks"] = Value::Array(vec![object([
+            ("id", "unlinked".into()),
+            ("result_id", "fixture".into()),
+            ("successor", "approved".into()),
+        ])]);
+        input["sources"][0]["resolved"] = true.into();
+        for (pointer, relinks) in [(Value::Null, 1), ("approved".into(), 0)] {
+            input["sources"][0]["task_id"] = pointer;
+            let result = plan(&input)?;
+            if relinks == 1 {
+                assert_eq!(
+                    result["covered_tasks"],
+                    Value::Array(vec!["unlinked".into()])
+                );
+                input["tasks"][2]["state"] = "superseded".into();
+            } else {
+                assert!(array(&result["covered_tasks"]).is_empty());
+            }
+            let repair = &result["plans"]["fixture"];
+            assert_eq!(repair["successor"], "approved");
+            assert_eq!(array(&repair["retire"]).len(), 1);
+            assert_eq!(repair["retire"][0]["id"], "obsolete");
+            assert_eq!(result["counts"]["relink_current"], relinks);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_source_budget_counts_links_and_each_retirement() -> Result<()> {
+        let mut rows = vec![draft("current", "new")];
+        rows.extend((0..11).map(|i| draft(&format!("old-{i}"), "old")));
+        let mut input = inventory(rows);
+        let full = plan(&input)?;
+        assert_eq!(full["counts"]["supersede_queued"], 11);
+        assert_eq!(array(&full["plans"]["fixture"]["retire"]).len(), 11);
+        input["sources"][0]["resolved"] = true.into();
+        let live = plan(&input)?;
+        assert_eq!(live["deferred"], 4);
+        assert_eq!(array(&live["plans"]["fixture"]["retire"]).len(), 7);
+        input["sources"][0]["task_id"] = "current".into();
+        let linked = plan(&input)?;
+        assert_eq!(linked["deferred"], 3);
+        assert_eq!(array(&linked["plans"]["fixture"]["retire"]).len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn live_family_links_share_a_limit_and_respect_backfill() -> Result<()> {
+        let mut input = inventory(vec![]);
+        let mut sources = vec![];
+        for i in 0..12 {
+            let id = format!("result-{i}");
+            input["covered"][&id] = Value::Array(vec!["family".into()]);
+            sources.push(object([
+                ("result_id", string(id)),
+                ("identity", "current".into()),
+                ("task_id", Value::Null),
+                ("resolved", (i != 0).into()),
+                ("backfill", (i != 1).into()),
+            ]));
+        }
+        input["sources"] = Value::Array(sources);
+        let result = plan(&input)?;
+        assert_eq!(result["deferred"], 2);
+        assert!(result["plans"]["result-0"].is_null());
+        assert!(result["plans"]["result-1"].is_null());
+        assert_eq!(result["plans"]["result-9"]["successor"], "family");
+        assert_eq!(result["plans"]["result-10"]["deferred"], true);
+        Ok(())
     }
 
     #[test]

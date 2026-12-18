@@ -18,6 +18,11 @@ RETAINED_REASONS = frozenset({
     'parent-state', 'lineage', 'source-missing', 'source-changed', 'kind-not-eligible',
 })
 SUPERSEDED_BY_NEWER = 'Superseded by newer work for the same owner and result'
+PLANNER_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError)
+
+
+class WorkflowPlanUnavailable(Exception):
+    """A hold recheck failed before the writer could authorize an edit."""
 
 
 def _data(data):
@@ -98,7 +103,8 @@ def _parents(rows):
     return parents
 
 
-def plan(db, rows, sources, covered):
+def plan(db, rows, sources, covered, *, resolved=None, backfill=(), auto_backfill=False,
+         covered_tasks=None):
     parents = _parents(rows)
     rows = [_row(r, parents) for r in rows if r['kind'] in {'shortnote', 'mathesis'} or r['id'] in parents
             or r['data'].get('reason') == WORKFLOW_CHANGED or 'continuation_id' in r['data']]
@@ -106,16 +112,32 @@ def plan(db, rows, sources, covered):
     events = db.execute("""SELECT id,state,revision,data FROM task_events
         WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    return call_native({
+    records = []
+    for row in sources:
+        record = {k: row[k] for k in ('result_id', 'identity', 'task_id')}
+        if resolved is not None:
+            record.update(resolved=row['result_id'] in resolved,
+                          backfill=not row['baseline'] or auto_backfill or row['result_id'] in backfill)
+        records.append(record)
+    result = call_native({
         'schema': 'outreach.source-notes.v2',
         'tasks': rows,
         'events': [{'id': task, 'state': state, 'revision': revision, 'data': _data(json.loads(data))}
                    for task, state, revision, data in events],
-        'sources': [{k: r[k] for k in ('result_id', 'identity', 'task_id')} for r in sources],
+        'sources': records,
+        'covered_tasks': [{'id': key, 'result_id': rid, 'successor': successor}
+                          for key, (rid, successor) in (covered_tasks or {}).items()],
         'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
         'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
         'covered': {rid: [r['id'] for r in notes] for rid, notes in covered.items()},
     }, program='outreach-creation-recovery', label='Source notes')
+    if resolved is not None:
+        selected = result['covered_tasks']
+        require(type(result['deferred']) is int and result['deferred'] >= 0
+                and isinstance(result['plans'], dict) and isinstance(selected, list)
+                and len(set(selected)) == len(selected)
+                and all(key in covered_tasks for key in selected), 'Invalid source plan')
+    return result
 
 
 def workflow_holds(db, rows):
@@ -123,8 +145,12 @@ def workflow_holds(db, rows):
         return set(), {}
     sources = db.execute('SELECT result_id,identity,task_id FROM pipeline_sources')
     result = plan(db, rows, sources, {})
-    require(result['workflow_reason'] == SUPERSEDED_BY_NEWER, 'Invalid workflow closure')
-    return set(result['workflow_holds']), result['workflow_successors']
+    eligible, newer = result['workflow_holds'], result['workflow_successors']
+    require(result['workflow_reason'] == SUPERSEDED_BY_NEWER
+            and isinstance(eligible, list) and all(isinstance(k, str) for k in eligible)
+            and isinstance(newer, dict) and all(isinstance(v, str) and v for v in newer.values())
+            and not set(eligible).intersection(newer), 'Invalid workflow closure')
+    return set(eligible), newer
 
 
 def _inventory(db, row=None):
@@ -156,7 +182,10 @@ def _inventory(db, row=None):
 
 def current_holds(db, row):
     """Refresh the affected line after another writer edit in this pass."""
-    return workflow_holds(db, _inventory(db, row))
+    try:
+        return workflow_holds(db, _inventory(db, row))
+    except PLANNER_ERRORS:
+        raise WorkflowPlanUnavailable from None
 
 
 def resumable(db, row):
@@ -178,8 +207,14 @@ def supersede(tasks, row, successor):
 
 
 def apply(ledger, record, repair, request=None):
+    """Return False without side effects if the snapshot no longer owns this link."""
     tasks = ledger.tasks
     with tasks.tx():
+        # BEGIN IMMEDIATE keeps the observation valid through every task edit.
+        current = tasks.db.execute('SELECT identity,task_id FROM pipeline_sources WHERE result_id=?',
+                                   (record['result_id'],)).fetchone()
+        if current is None or tuple(current) != (record['identity'], record['task_id']):
+            return False
         if request is not None:
             tasks._add(request)
         successor = tasks.get(request['id'] if request is not None else repair['successor'])
@@ -198,11 +233,11 @@ def apply(ledger, record, repair, request=None):
             if repair['covered']:
                 data['covering_note_task_id'] = successor['id']
             tasks._update(old['id'], edit['revision'], 'superseded', data)
-        updated = tasks.db.execute("""UPDATE pipeline_sources SET task_id=?
-            WHERE result_id=? AND identity=? AND task_id IS ?""",
-            (successor['id'], record['result_id'], record['identity'], record['task_id']))
-        require(updated.rowcount == 1, 'Stale source writer')
+        if successor['id'] != record['task_id']:
+            tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE result_id=?',
+                             (successor['id'], record['result_id']))
     ledger.save()
+    return True
 
 
 def dry_run(path):

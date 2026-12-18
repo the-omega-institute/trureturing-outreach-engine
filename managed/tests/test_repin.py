@@ -1,6 +1,6 @@
 """Workflow changes replace only work that has never reached CMA or review."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -72,6 +72,60 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get('legacy')['state'],'superseded')
         self.assertEqual(self.ledger.tasks.get('other')['state'],'held')
         self.assertEqual(len(self.ledger.tasks.all()),3)
+
+    def test_failed_hold_plan_is_counted_and_unrelated_admission_continues(self):
+        tasks = self.ledger.tasks
+        tasks.add(request('workflow-hold'))
+        held = tasks.update('workflow-hold', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.add({**request('ready', owner='other'), 'workflow_hash': self.current,
+                   'source_revision': 'b' * 40})
+        log = io.StringIO()
+        with patch('managed.source_notes.call_native', side_effect=subprocess.TimeoutExpired('fixture-command', 1)), \
+                redirect_stderr(log):
+            self.tick()
+        self.assertEqual(tasks.get(held['id']), held)
+        self.assertEqual(tasks.get('ready')['state'], 'running')
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertNotIn('fixture-command', log.getvalue())
+
+    def test_failed_writer_recheck_leaves_correspondence_held(self):
+        from managed import source_notes
+        tasks = self.ledger.tasks
+        for key in ('workflow-hold', 'later-hold'):
+            tasks.add(request(key))
+            tasks.update(key, 1, 'held', {'reason': WORKFLOW_CHANGED})
+        before = tasks.all()
+        plan = source_notes.plan(tasks.db, before, [], {})
+        log = io.StringIO()
+        with patch.object(source_notes, 'call_native', side_effect=[plan, OSError('fixture-failure')]) as native, \
+                redirect_stderr(log):
+            self.tick()
+        self.assertEqual(native.call_count, 2)
+        self.assertEqual(tasks.all(), before)
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertNotIn('fixture-failure', log.getvalue())
+        self.tick()
+        self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in before))
+
+    def test_failed_closure_recheck_does_not_redirect_pointer_or_charge_a_repin(self):
+        from managed import source_notes
+        self.cfg.update(kinds={'mathesis': True}, max_active=0)
+        tasks = self.ledger.tasks
+        task = {**request('old', kind='mathesis'), 'inputs': {'result_id': 'fixture'}}
+        tasks.add(task)
+        tasks.update('old', 1, 'held', {'reason': WORKFLOW_CHANGED})
+        tasks.add({**task, 'id': 'new'})
+        tasks.db.execute("INSERT INTO pipeline_sources VALUES('fixture','identity','{}',0,'old')")
+        before = tasks.all()
+        plan = source_notes.plan(tasks.db, before, [], {})
+        with redirect_stderr(io.StringIO()) as log, patch.object(
+                source_notes, 'call_native', side_effect=[plan, subprocess.CalledProcessError(1, 'fixture-helper')]):
+            self.tick()
+        self.assertIn('"workflow-plan-unavailable": 1', log.getvalue())
+        self.assertEqual(tasks.all(), before)
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'old')
+        self.tick()
+        self.assertEqual(tasks.db.execute('SELECT task_id FROM pipeline_sources').fetchone()[0], 'new')
 
     def test_cached_prompt_from_a_restart_does_not_pin_a_workflow_hold(self):
         old = self.ledger.tasks.add(request('restart'))

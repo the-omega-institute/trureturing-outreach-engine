@@ -12,6 +12,8 @@ def cases():
 
 
 def apply_case(tasks, row, case):
+    if successor := case.get('live_successor'):
+        tasks.add(dict(row['request'], id=successor, policy_revision='c' * 40))
     for event in case.get('history', []):
         if isinstance(event, str):
             event = {'state': event}

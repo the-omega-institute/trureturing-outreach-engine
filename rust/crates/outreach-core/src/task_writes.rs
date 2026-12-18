@@ -149,9 +149,6 @@ impl Replay<'_> {
                     let queued = this.task(&string(&successor_id))?;
                     let mut queued_data = queued["data"].clone();
                     queued_data["queue_order"] = this.queue_order(&old)?;
-                    if staging {
-                        queued_data[legacy_pins::RECOVERED] = true.into();
-                    }
                     this.update(&queued, s(&queued["state"]), queued_data)?;
                     if truth(&old["data"]["credit_waiting"]) {
                         let queued = this.task(&string(&successor_id))?;

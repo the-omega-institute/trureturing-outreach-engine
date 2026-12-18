@@ -3630,9 +3630,17 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     def legacy_staging(row):
         result = row['data'].get('result')
         report = result.get('report') if isinstance(result, dict) else None
-        return (current_policy and row['kind'] == 'shortnote' and row['state'] == 'held'
-                and 'policy_revision' not in row['request'] and isinstance(report, str)
-                and report.startswith(LEGACY_STAGING_REPORT))
+        if (not current_policy or row['kind'] != 'shortnote' or row['state'] != 'held'
+                or 'policy_revision' in row['request'] or not isinstance(report, str)):
+            return False
+        if report == LEGACY_STAGING_REPORT:
+            return True
+        prefix = LEGACY_STAGING_REPORT + '.'
+        if row['data'].get('executor') != 'local-codex' or not report.startswith(prefix):
+            return False
+        # Rust char::is_whitespace excludes the four extra Python C0 separators.
+        rest = report[len(prefix):]
+        return not rest or (rest[0].isspace() and rest[0] not in '\x1c\x1d\x1e\x1f')
 
     def local_hold(row):
         return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row)
@@ -4091,7 +4099,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     outcome = 'workflow-binding'
             if row['id'] == old_id:
                 skips['legacy-pin-' + outcome] += 1
-                if outcome in ('limit', 'workflow-binding'):
+                if outcome in ('limit', 'workflow-binding', 'task-history', 'successor-live'):
                     credit.park(old_id)
                     waiting_repin.add(old_id)
                     if state != 'held':
@@ -4784,6 +4792,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             state={'provisioning':'provision-unknown','admitting':'admission-unknown'}.get(current['state'],current['state'])
             tasks.update(row['id'],current['revision'],state,data);ledger.save()
         updates.append(row['id'])
+    tasks.prune_legacy_pin_status()
     if recording.enabled():recording.emit({'event': 'admission', 'gate': 'coordinator', 'decisions': dict(sorted(skips.items()))})
     reconcile_local_probe()
     if routes:

@@ -107,7 +107,8 @@ def awaiting_repin(rows, tasks):
     for row in legacy:
         try:
             # Without the ledger we cannot rule out prior execution or delivery.
-            if tasks is None or tasks.legacy_source_pin_status(row, cached=True) == 'eligible-queued':
+            if tasks is None or tasks.legacy_source_pin_status(row, cached=True) in (
+                    'eligible-queued', 'task-history', 'successor-live'):
                 waiting.add(row['id'])
         except (ValueError, OSError, subprocess.SubprocessError):
             waiting.add(row['id'])

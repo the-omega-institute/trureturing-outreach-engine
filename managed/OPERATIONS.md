@@ -1174,23 +1174,28 @@ up to eight such requests. Queued repairs and staging recoveries share
 these eight places. The uplift recovery and workflow repin limits remain
 independent. No free Agent slot is required.
 
-* A queued or credit-wait short note must be unstarted. The writer checks task data,
-  event history, delivery queue items and attempts, including previous provisioning or
-  execution whose handles have since been cleared.
+* A queued or credit-wait short note must be unstarted. A queued request
+  can have an earlier provisioning claim with an empty event summary.
+  The writer checks task data, event history, delivery queue items and attempts.
 * A held short note needs a hold result with the exact report
   `Source staging incomplete: missing required path managed/config.example.json`.
   Only `local-codex` may append a period and explanatory text after
   whitespace. A path ending in `.json.bak` does not qualify.
   The local hold must come directly from `queued`. Earlier uplift requeues
   and abandoned CMA attempts that returned to the queue are allowed.
+  Event summaries omit result bodies. Each intermediate hold must follow
+  `queued` and have the uplift, workflow-change or workflow-pin-mismatch
+  gate reason. Only the final hold may follow active execution.
   A historical supersession must be immediately followed by a requeue.
+  Its named successor must be absent, superseded or failed without
+  evidence, with no source link, delivery item or attempt.
   The result must have a null packet and empty artifacts. Any review,
   PASS, other result or delivery evidence rules out recovery.
   An executor's session and retry bookkeeping, a string headline and a
   list of self-audit entries are compatible with this staging failure.
   The writer records `legacy_source_pin_recovered: true` on the superseded
-  task and its queued successor. The old result and Agent cleanup handles
-  stay on the superseded task. A second hold cannot repeat the repair.
+  task along with the old result and Agent cleanup handles. The successor
+  starts with a split binding and no recovery marker.
 
 The replacement uses the current engine and policy commits only when
 their committed workflow digest matches the active workflow. The writer
@@ -1202,10 +1207,11 @@ Normal admission, review and publication gates still apply. A tick logs
 `legacy-source-pins queued=N held=M` with counts of successful replacements.
 Only eligible rows wait for another tick on `legacy-pin-limit` or
 `legacy-pin-workflow-binding`. They cannot reserve the credit probe.
-Queued requests with prior provisioning, retry, review or delivery evidence
-continue through the usual admission gates with their history intact.
+Rows retained for `task-history` or `successor-live` cannot launch on
+the legacy pin. Existing retry, review and delivery records remain intact.
 The local pool uses the same eligibility decision. The coordinator caches
-decisions by task, event history and delivery evidence. The writer always
+decisions by predicate version, task, event history, historical successors,
+source links and delivery evidence. The writer always
 rechecks the live evidence before replacement.
 
 To count queued, credit-wait and held short notes on a checkpointed,
@@ -1221,7 +1227,8 @@ SQLite read-only and immutable with `query_only` enabled.
 It skips migrations, config loading, provider calls and uploads. The JSON
 contains `eligible-queued`, `eligible-held` and a `retained` object keyed by
 fixed reasons such as `split-binding`, `task-history`, `other-hold` and
-`delivery-evidence`. Eligible credit waits count toward `eligible-queued`.
+`delivery-evidence`. Reviewed staging holds count under `review-staging`
+and other reviewed rows under `review`. Eligible credit waits count toward `eligible-queued`.
 The separate `other-hold-reasons` breakdown partitions `retained.other-hold`
 into `uplift-gate`, `workflow-changed`, `workflow-pin-mismatch`, `agent-hold`,
 `other-reason` and `no-reason`. The `agent-hold` bucket includes local hold

@@ -15,6 +15,12 @@ from managed.tests.fixture_legacy_pins import apply_case, cases as legacy_cases
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'scenarios/cases'
 SOURCE = 'test_admission.AdmissionTests.test_python_first_cases'
+LEGACY_SHAPES = (
+    'matching-digest', 'local-after-uplift', 'split-local', 'prior-provisioning',
+    'local-after-cma', 'cma-hidden-result', 'local-hidden-result', 'local-path-suffix',
+    'cma-explanation', 'missing-executor', 'active-gate-hold', 'local-live-successor',
+    'prior-execution',
+)
 
 
 def request(index, *, workflow='a'*64):
@@ -59,7 +65,7 @@ def candidates():
             ('workflow-registered-uplift', 1, 0, False),
             ('workflow-delivery-evidence', 3, 0, False),
             ('workflow-recovery-limits', 9, 0, False),
-            ('legacy-source-pins', 5, 2, True),
+            ('legacy-source-pins', len(LEGACY_SHAPES), 3, True),
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
@@ -89,6 +95,9 @@ def candidates():
                 Queue(None, {'reply': 'e'*64}, connection=tasks.db)
             if name == 'legacy-source-pins':
                 shapes = legacy_cases()
+                for stale in ('note-002', 'deleted'):
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('legacy-pin-status:' + stale, '{}'))
             for index in range(count):
                 if name.startswith('uplift-') or name == 'workflow-registered-uplift':
                     uplift(tasks, index, name)
@@ -119,14 +128,10 @@ def candidates():
                         tasks.add(dict(task, id='continued'))
                     continue
                 if name == 'legacy-source-pins':
-                    if index == 2:
+                    shape = shapes[LEGACY_SHAPES[index]]
+                    if shape.get('split'):
                         task['policy_revision'] = 'd' * 40
-                    row = tasks.add(task)
-                    if index in (1, 2, 4):
-                        apply_case(tasks, row, shapes['local-after-cma' if index == 4 else 'local-after-uplift'])
-                    elif index == 3:
-                        tasks.update(task['id'], 1, 'provisioning', {})
-                        tasks.update(task['id'], 2, 'queued', {})
+                    apply_case(tasks, tasks.add(task), shape)
                     continue
                 if name == 'local-covered-answer':
                     task.update(kind='reply', inputs=dict(user_answers=[{'answers': {'question': 'proceed'}}],
@@ -278,9 +283,12 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual(by_id['note-002']['state'], 'held')
                 elif name == 'legacy-source-pins':
                     by_id = {r['id']: r for r in rows}
-                    self.assertEqual([r['id'] for r in requests], [by_id['note-000']['data']['successor'], 'note-003'])
+                    self.assertEqual([r['id'] for r in requests],
+                                     [by_id['note-000']['data']['successor'], by_id['note-003']['data']['successor'],
+                                      'synthetic-live-successor'])
                     initial = {r['id']: r for r in case['initial_rows']['tasks']['rows']}
-                    repaired = [requests[0]]
+                    self.assertEqual(requests[2], initial['synthetic-live-successor']['request'])
+                    repaired = requests[:2]
                     for task_id, revision in [('note-001', 4), ('note-004', 17)]:
                         self.assertEqual(initial[task_id]['revision'], revision)
                         old = by_id[task_id]
@@ -288,15 +296,21 @@ class AdmissionTests(unittest.TestCase):
                         self.assertTrue(old['data']['legacy_source_pin_recovered'])
                         self.assertEqual(old['data']['result'], initial[task_id]['data']['result'])
                         recovered = by_id[old['data']['successor']]
-                        self.assertTrue(recovered['data']['legacy_source_pin_recovered'])
+                        self.assertNotIn('legacy_source_pin_recovered', recovered['data'])
                         self.assertEqual(recovered['state'], 'queued')
                         repaired.append(recovered['request'])
                     for req in repaired:
                         self.assertEqual(req['policy_revision'], case['policy_revision'])
                         self.assertEqual(req['source_revision'], case['revision'])
-                    self.assertEqual(by_id['note-002'], initial['note-002'])
-                    self.assertEqual(by_id['note-003']['state'], 'provisioning')
-                    self.assertEqual(requests[1], initial['note-003']['request'])
+                    for index in (2, *range(5, len(LEGACY_SHAPES))):
+                        task_id = f'note-{index:03d}'
+                        self.assertEqual(by_id[task_id], initial[task_id], LEGACY_SHAPES[index])
+                    cached = {r['key']: r['payload']['status']
+                              for r in case['expected_final_rows']['pipeline_state']['rows']
+                              if r['key'].startswith('legacy-pin-status:')}
+                    self.assertEqual(cached, {f'legacy-pin-status:note-{i:03d}':
+                                              'successor-live' if i == 11 else 'task-history'
+                                              for i in (5, 6, 10, 11, 12)})
                 elif name.startswith('uplift-'):
                     by_id = {r['id']: r for r in rows}
                     if name == 'uplift-repin':

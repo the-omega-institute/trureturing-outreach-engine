@@ -69,7 +69,7 @@ class LegacySourcePinTests(unittest.TestCase):
         row = self.add('synthetic-legacy')
         split = self.add('synthetic-split', split=True)
         other = self.add('synthetic-other', kind='research')
-        self.assertEqual(local_run.selection(self.tasks.all()), [split, other])
+        self.assertEqual(local_run.selection(self.tasks.all()), [other, split])
         with self.assertRaisesRegex(ValueError, 'coordinator re-pin'):
             local_run.target(self.tasks.all(), row['id'])
         with patch.object(control, 'current_policy_revision', return_value=None):
@@ -83,7 +83,7 @@ class LegacySourcePinTests(unittest.TestCase):
         cases = dict(capacity=control.requeue(op), runtime=control.runtime_requeue(op),
                      credit=dict(credit_recovered=True, credit_recovery=op, credit_waiting=True),
                      admission=dict(admission_rejections=1, admission_history=[op]),
-                     review=dict(review_history=[]), delivery=dict(sent_receipt={}), history={})
+                     review=dict(review_history=[]), delivery=dict(sent_receipt={}))
         rows = []
         for name, data in cases.items():
             row = self.add('synthetic-' + name)
@@ -94,12 +94,84 @@ class LegacySourcePinTests(unittest.TestCase):
             self.assertEqual(local_run.target(rows, row['id'], tasks=self.tasks), row)
         cma, log = self.advance(slots=len(rows))
         self.assertEqual(len(cma.creates), len(rows))
-        for category in ('task-evidence', 'task-history', 'review', 'delivery-evidence'):
+        for category in ('task-evidence', 'review', 'delivery-evidence'):
             self.assertIn('legacy-pin-' + category, log)
         for row in rows:
             current = self.tasks.get(row['id'])
             self.assertEqual(current['state'], 'running')
             self.assertEqual(current['request'], row['request'])
+
+    def test_clean_claim_rebinds_but_ambiguous_history_cannot_launch(self):
+        shapes = cases()
+        rows = [apply_case(self.tasks, self.add(name), shapes[name])
+                for name in ('prior-provisioning', 'prior-execution', 'unexplained-requeue')]
+        self.assertEqual(local_run.selection(rows, tasks=self.tasks), [])
+        for row in rows:
+            with self.assertRaisesRegex(ValueError, 'coordinator re-pin'):
+                local_run.target(rows, row['id'], tasks=self.tasks)
+        cma, log = self.advance(slots=3)
+        self.assertEqual(len(cma.creates), 1)
+        self.assertIn('legacy-pin-task-history', log)
+        self.assertEqual(self.successor(rows[0])['state'], 'running')
+        for row in rows[1:]:
+            self.assertEqual(self.tasks.get(row['id']), row)
+
+    def test_compacted_prior_results_and_non_staging_prefixes_stay_held(self):
+        shapes = cases()
+        names = ('cma-hidden-result', 'local-hidden-result', 'active-gate-hold',
+                 'local-path-suffix', 'cma-explanation', 'missing-executor')
+        rows = [apply_case(self.tasks, self.add(name), shapes[name]) for name in names]
+        for char in '\x1c\x1d\x1e\x1f':
+            shape = dict(shapes['local-staging'], result={'report': REPORT + '.' + char + 'Synthetic detail'})
+            rows.append(apply_case(self.tasks, self.add(f'separator-{ord(char)}'), shape))
+        for row in rows[:2]:
+            summary, = self.tasks.db.execute(
+                "SELECT data FROM task_events WHERE id=? AND state='held' ORDER BY seq LIMIT 1",
+                (row['id'],)).fetchone()
+            self.assertEqual(json.loads(summary), {})
+        _, log = self.advance(slots=6)
+        self.assertEqual(self.tasks.all(), rows)
+        self.assertNotIn('legacy-pin-other-hold', log)
+        self.assertEqual({key for key, in self.tasks.db.execute(
+            "SELECT key FROM pipeline_state WHERE key GLOB 'legacy-pin-status:*'")},
+            {'legacy-pin-status:' + name for name in names[:3]})
+
+    def test_undone_supersession_rechecks_target_links_and_evidence(self):
+        row = apply_case(self.tasks, self.add('original'), cases()['local-after-cma'])
+        status = self.tasks.legacy_source_pin_status
+        self.assertEqual(status(row, remember=True), 'eligible-held')
+        target = self.add('synthetic-former-successor', split=True)
+        self.assertEqual(status(row, cached=True), 'successor-live')
+        with self.assertRaisesRegex(ValueError, 'not eligible'):
+            self.tasks.repin(row['id'], row['revision'], WORKFLOW, ENGINE,
+                             reason=control.LEGACY_SOURCE_PIN, policy_revision=POLICY)
+        self.advance()
+        self.assertEqual(self.tasks.get(row['id']), row)
+        for state, data, expected in [('failed', {}, 'eligible-held'),
+                                      ('failed', {'result': {}}, 'successor-live'),
+                                      ('superseded', {}, 'eligible-held')]:
+            target = self.tasks.update(target['id'], target['revision'], state, data)
+            self.assertEqual(status(row, remember=True), expected)
+            self.tasks.db.execute("INSERT INTO pipeline_sources VALUES('synthetic','fixture','{}',0,?)",
+                                  (target['id'],))
+            self.assertEqual(status(row, cached=True), 'successor-live')
+            self.tasks.db.execute('DELETE FROM pipeline_sources')
+        self.advance()
+        self.successor(row)
+
+    def test_predicate_version_and_stale_cache_keys(self):
+        row = self.add('legacy')
+        self.add('split', split=True)
+        with patch('managed.tasks.LEGACY_PIN_PREDICATE_VERSION', 0), \
+                patch.object(note_chain, 'call_native', return_value='task-history'):
+            self.tasks.legacy_source_pin_status(row, remember=True)
+        self.assertEqual(self.tasks.legacy_source_pin_status(row, cached=True), 'eligible-queued')
+        for name in ('split', 'deleted'):
+            self.tasks.db.execute("INSERT INTO pipeline_state VALUES(?, '{}')", ('legacy-pin-status:' + name,))
+        self.advance()
+        self.successor(row)
+        self.assertFalse(self.tasks.db.execute(
+            "SELECT key FROM pipeline_state WHERE key GLOB 'legacy-pin-status:*'").fetchall())
 
     def test_local_policy_or_classifier_error_is_isolated(self):
         legacy = self.add('synthetic-legacy')
@@ -109,7 +181,7 @@ class LegacySourcePinTests(unittest.TestCase):
         for error in (patch.object(control, 'current_policy_revision', side_effect=ValueError('missing git')),
                       patch.object(self.tasks, 'legacy_source_pin_status', side_effect=FileNotFoundError())):
             with error:
-                self.assertEqual(local_run.selection(rows, tasks=self.tasks), [split, other])
+                self.assertEqual(local_run.selection(rows, tasks=self.tasks), [other, split])
                 with self.assertRaisesRegex(ValueError, 'coordinator re-pin'):
                     local_run.target(rows, legacy['id'], tasks=self.tasks)
 
@@ -170,7 +242,7 @@ class LegacySourcePinTests(unittest.TestCase):
         self.assertIn('legacy-source-pins queued=0 held=1', log)
         new = self.successor(row)
         self.assertEqual(new['state'], 'queued')
-        self.assertEqual(new['data'], dict(queue_order=row['queue_order'], legacy_source_pin_recovered=True))
+        self.assertEqual(new['data'], dict(queue_order=row['queue_order']))
         old = self.tasks.get(row['id'])
         self.assertTrue(old['data']['legacy_source_pin_recovered'])
         self.assertEqual(old['data']['result'], row['data']['result'])
@@ -232,7 +304,8 @@ class LegacySourcePinTests(unittest.TestCase):
                                  for r in self.tasks.all()), remaining)
         self.assertTrue(all(self.successor(row)['state'] == 'queued' for row in originals))
         for row in originals[:4]:
-            self.assertTrue(self.successor(row)['data']['legacy_source_pin_recovered'])
+            self.assertNotIn('legacy_source_pin_recovered', self.successor(row)['data'])
+            self.assertTrue(self.tasks.get(row['id'])['data']['legacy_source_pin_recovered'])
             self.assertEqual(self.tasks.get(row['id'])['data']['result'], row['data']['result'])
         self.assertEqual([self.tasks.get(row['id']) for row in split], split)
         before = self.tasks.all()
@@ -314,6 +387,8 @@ class LegacySourcePinTests(unittest.TestCase):
             with self.subTest(name=case['name']):
                 row = self.add(case['name'], kind=case.get('kind', 'shortnote'), split=case.get('split', False))
                 row = apply_case(self.tasks, row, case)
+                if case.get('live_successor'):
+                    expected['split-binding'] += 1
                 if case.get('attempted'):
                     self.tasks.db.execute('INSERT INTO attempts VALUES(?)', (row['id'],))
                 if case.get('item'):

@@ -1,10 +1,17 @@
 //! One-way migration from single-repository short notes to split source pins.
 use super::Workflows;
-use crate::{ingest::Replay, object, s, string, task_writes::Edit, validation::keys};
+use crate::{
+    gates::UPLIFT_HOLD,
+    ingest::Replay,
+    object, s, string,
+    task_writes::{Edit, PIN_MISMATCH, WORKFLOW_CHANGED},
+    validation::keys,
+};
 use outreach_canon::{Result, Value};
 use outreach_model::TaskState;
 
-pub const SCHEMA: &str = "outreach.legacy-source-pin.v2";
+pub const SCHEMA: &str = "outreach.legacy-source-pin.v3";
+pub const PREDICATE_VERSION: u64 = 1;
 pub const REASON: &str = "Rebound legacy shortnote source pin";
 pub const RECOVERED: &str = "legacy_source_pin_recovered";
 pub const LIMIT: usize = 8;
@@ -31,13 +38,72 @@ pub(crate) fn candidate(row: &Value) -> bool {
 }
 
 impl Replay<'_> {
-    fn legacy_delivery(&self, row: &Value) -> bool {
-        self.rows("items").iter().any(|i| i["id"] == row["id"])
-            || self.rows("attempts").iter().any(|a| a["item"] == row["id"])
+    pub(super) fn prune_legacy_pin_status(&mut self) -> Result<()> {
+        let mut stale = vec![];
+        for entry in self.rows("pipeline_state") {
+            let key = s(&entry["key"]);
+            if let Some(id) = key.strip_prefix("legacy-pin-status:")
+                && !self.rows("tasks").iter().any(|row| {
+                    row["id"] == id
+                        && row["kind"] == "shortnote"
+                        && row["request"].get("policy_revision").is_none()
+                        && matches!(s(&row["state"]), "queued" | "credit-wait" | "held")
+                })
+            {
+                stale.push(key.to_owned());
+            }
+        }
+        for key in stale {
+            self.clear_state(&key)?;
+        }
+        Ok(())
+    }
+
+    fn legacy_delivery(&self, id: &Value) -> bool {
+        self.rows("items").iter().any(|i| i["id"] == *id)
+            || self.rows("attempts").iter().any(|a| a["item"] == *id)
+    }
+
+    fn legacy_successors(&self, row: &Value) -> Value {
+        let mut successors = object([]);
+        for event in self
+            .rows("task_events")
+            .iter()
+            .filter(|e| e["id"] == row["id"] && e["state"] == "superseded")
+        {
+            let id = &event["data"]["successor"];
+            if s(id).is_empty() || successors.get(s(id)).is_some() {
+                continue;
+            }
+            let task = self.rows("tasks").iter().find(|r| r["id"] == *id);
+            let linked = self
+                .rows("pipeline_sources")
+                .iter()
+                .any(|r| r["task_id"] == *id);
+            let events = self
+                .rows("task_events")
+                .iter()
+                .filter(|e| e["id"] == *id)
+                .map(|e| object([("state", e["state"].clone()), ("data", e["data"].clone())]))
+                .collect();
+            successors[s(id)] = object([
+                ("state", task.map_or(Value::Null, |r| r["state"].clone())),
+                ("data", task.map_or(Value::Null, |r| r["data"].clone())),
+                ("events", Value::Array(events)),
+                ("linked", linked.into()),
+                ("delivery_evidence", self.legacy_delivery(id).into()),
+            ]);
+        }
+        successors
     }
 
     pub(crate) fn legacy_source_pin_status(&self, row: &Value) -> &'static str {
-        classify(row, self.rows("task_events"), self.legacy_delivery(row))
+        classify(
+            row,
+            self.rows("task_events"),
+            self.legacy_delivery(&row["id"]),
+            &self.legacy_successors(row),
+        )
     }
 
     // Mirror the adapter's fingerprint for unchanged refusals and deferrals.
@@ -55,9 +121,11 @@ impl Replay<'_> {
             .collect();
         let hash = outreach_canon::digest(&object([
             ("schema", string(SCHEMA)),
+            ("predicate_version", PREDICATE_VERSION.into()),
             ("task", task),
             ("events", Value::Array(events)),
-            ("delivery_evidence", self.legacy_delivery(row).into()),
+            ("delivery_evidence", self.legacy_delivery(&row["id"]).into()),
+            ("successors", self.legacy_successors(row)),
         ]))?;
         let key = format!("legacy-pin-status:{}", s(&row["id"]));
         let record = object([("hash", string(hash)), ("status", string(status))]);
@@ -83,7 +151,10 @@ pub(super) fn prepare(
         return Ok(Some(row));
     }
     let status = replay.legacy_source_pin_status(&row);
-    if !matches!(status, "eligible-queued" | "eligible-held") {
+    if !matches!(
+        status,
+        "eligible-queued" | "eligible-held" | "task-history" | "successor-live"
+    ) {
         replay.remember_legacy_status(&row, status)?;
         skipped(&row, &format!("legacy-pin-{status}"));
         return Ok(Some(row));
@@ -98,6 +169,9 @@ pub(super) fn prepare(
         }
         Ok(None)
     };
+    if matches!(status, "task-history" | "successor-live") {
+        return park(&format!("legacy-pin-{status}"));
+    }
     if *repaired >= LIMIT {
         return park("legacy-pin-limit");
     }
@@ -175,9 +249,44 @@ fn reviewed(data: &Value) -> bool {
         .any(|key| data.get(*key).is_some())
 }
 
-/// A local staging hold can follow an abandoned CMA attempt. Queued
-/// requests still need an unstarted history even when handles were cleared.
-pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'static str {
+// A missing lookup is not proof that the successor is absent. The adapter
+// records an explicit null state for an absent task.
+fn successor_retired(successor: &Value) -> bool {
+    if successor["linked"] != false || successor["delivery_evidence"] != false {
+        return false;
+    }
+    if successor["state"] == "superseded" {
+        return true;
+    }
+    if successor.get("state").is_some_and(Value::is_null) {
+        return true;
+    }
+    // Failed is the only terminal short-note state that can be empty.
+    // A prior held event may conceal output lost from the current row.
+    let empty = |data: &Value| {
+        data.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "reason" | "queue_order" | "workflow_binding"))
+        })
+    };
+    successor["state"] == "failed"
+        && empty(&successor["data"])
+        && successor["events"].as_array().is_some_and(|events| {
+            events.iter().all(|e| {
+                matches!(s(&e["state"]), "queued" | "provisioning" | "failed") && empty(&e["data"])
+            })
+        })
+}
+
+/// A local staging hold can follow an abandoned CMA attempt. A clean
+/// provisioning claim alone can also return to the queue before execution.
+pub fn classify(
+    row: &Value,
+    events: &[Value],
+    delivery_evidence: bool,
+    successors: &Value,
+) -> &'static str {
     let request = &row["request"];
     let data = &row["data"];
     let held = row["state"] == "held";
@@ -198,7 +307,11 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
         return "delivery-evidence";
     }
     if reviewed(data) {
-        return "review";
+        return if held && staging_report(data) {
+            "review-staging"
+        } else {
+            "review"
+        };
     }
     if held {
         let result = &data["result"];
@@ -235,6 +348,21 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
         let previous = state;
         state = s(&event["state"]);
         let summary = &event["data"];
+        let claim = row["state"] == "queued"
+            && state == "provisioning"
+            && summary.as_object().is_some_and(|m| m.is_empty());
+        // Event summaries omit packets and results. Only a known gate
+        // reached before execution can explain a non-final hold.
+        let earlier_hold = state == "held" && row["revision"].as_u64() != Some(revision);
+        if earlier_hold
+            && (previous != "queued"
+                || !matches!(
+                    s(&summary["reason"]),
+                    UPLIFT_HOLD | WORKFLOW_CHANGED | PIN_MISMATCH
+                ))
+        {
+            return "task-history";
+        }
         let allowed = matches!(state, "queued" | "held")
             || (row["state"] == "credit-wait" && state == "credit-wait")
             || (local && state == "superseded" && previous == "queued")
@@ -243,10 +371,10 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
         // executor writes its hold directly from queued, never from CMA.
         if event["revision"].as_u64() != Some(revision)
             || (revision == 1 && state != "queued")
-            || !allowed
+            || (!allowed && !claim)
             || (previous == "superseded" && state != "queued")
             || (local && state == "held" && previous != "queued")
-            || (!held && !preflight(event))
+            || (!held && !claim && !preflight(event))
             || reviewed(summary)
             || summary.get("result").is_some()
             || summary.get("artifacts").is_some()
@@ -254,6 +382,15 @@ pub fn classify(row: &Value, events: &[Value], delivery_evidence: bool) -> &'sta
             || delivery(summary)
         {
             return "task-history";
+        }
+        if state == "superseded" {
+            let id = s(&summary["successor"]);
+            if id.is_empty() {
+                return "task-history";
+            }
+            if !successor_retired(&successors[id]) {
+                return "successor-live";
+            }
         }
     }
     if row["revision"].as_u64() != Some(revision) || row["state"] != state {
@@ -401,6 +538,12 @@ mod tests {
                 request["policy_revision"] = string("e".repeat(40));
             }
             let mut row = replay.write_task(Edit::Add(&request))?;
+            if let Some(id) = case.get("live_successor") {
+                let mut live = request.clone();
+                live["id"] = id.clone();
+                live["policy_revision"] = string("c".repeat(40));
+                replay.write_task(Edit::Add(&live))?;
+            }
             for event in array(&case["history"]) {
                 let state = event.get("state").unwrap_or(event);
                 let data = event.get("data").cloned().unwrap_or_else(|| object([]));
@@ -470,11 +613,11 @@ mod tests {
             reason: REASON,
         };
         assert_eq!(
-            classify(&held, replay.rows("task_events"), false),
+            classify(&held, replay.rows("task_events"), false, &object([])),
             "eligible-held"
         );
         assert_eq!(
-            classify(&held, &replay.rows("task_events")[1..], false),
+            classify(&held, &replay.rows("task_events")[1..], false, &object([])),
             "task-history"
         );
         let attempt = object([("item", request["id"].clone())]);
@@ -491,7 +634,8 @@ mod tests {
         assert_eq!(replay.rows("attempts"), [other]);
         let new = replay.write_task(edit())?;
         assert_eq!(new["state"], "queued");
-        assert_eq!(new["data"][RECOVERED], true);
+        assert!(new["data"].get(RECOVERED).is_none());
+        assert!(crate::source_notes::preflight(&new));
         assert!(new["data"].get("agent_id").is_none());
         let old = replay.task(&request["id"])?;
         assert_eq!(old["data"][RECOVERED], true);

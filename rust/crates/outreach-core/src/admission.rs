@@ -731,6 +731,7 @@ pub fn admit(
     let config = replay.environment.config.clone();
     reconcile_local_probe(replay)?;
     if truth(&config["paused"]) {
+        replay.prune_legacy_pin_status()?;
         return Ok(vec![]);
     }
     let limit = config["max_active"].as_u64().unwrap_or(0) as usize;
@@ -1023,6 +1024,7 @@ pub fn admit(
         replay.clear_state(LOCAL_CURSOR)?;
     }
     reconcile_local_probe(replay)?;
+    replay.prune_legacy_pin_status()?;
     Ok(admitted)
 }
 

@@ -772,9 +772,11 @@ any previous `polish/` to `polish.superseded-<n>/` so an earlier letter
 cannot replace a new draft. This does not reset attempts or override a
 staging receipt.
 
-A returned `Source staging incomplete:` hold still goes to the coordinator
-for operator attention. This prefix also
-covers permanent verification failures such as a mismatched blob SHA.
+The coordinator retains `Source staging incomplete:` holds for operator
+attention, including verification failures such as a mismatched blob SHA.
+The [legacy short-note pin repair](#legacy-short-note-source-pins) below
+covers one missing-path case. In a split checkout the local pool waits for
+the coordinator to replace a queued legacy short-note request before launch.
 
 The pool refreshes its selection when slots open. Both `pool` and `list`
 (including `list --failed-local`) put `reply`, `research` and `firstcontact`
@@ -1160,6 +1162,54 @@ all exact uplift holds, independent of tick capacity, pause and per-run limits.
 `would-repin` counts those requiring a replacement. Each `refused:<category>`
 counts holds that would remain, including `refused:parent-history` for missing
 or ineligible transitions. No IDs, task content or exception text are printed.
+
+## Legacy short-note source pins
+
+Before the engine and policy repositories split, a request's
+`source_revision` named the policy repository and `policy_revision` was
+absent. Even a matching workflow digest can leave an old request pointing
+to a tree without `managed/config.example.json`. With a split checkout,
+short notes enabled and the coordinator unpaused, each tick can replace
+up to eight such requests. Queued repairs and staging recoveries share
+these eight places. The uplift recovery and workflow repin limits remain
+independent. No free Agent slot is required.
+
+* A queued short note must be unstarted. The writer checks task data,
+  event history, delivery queue items and attempts, including previous provisioning or
+  execution whose handles have since been cleared.
+* A held short note needs a hold result whose report starts with
+  `Source staging incomplete: missing required path`, a null packet,
+  empty artifacts and no additional result, PASS or delivery evidence.
+  The writer records `legacy_source_pin_recovered: true` on the superseded
+  task and its queued successor. The old result and Agent cleanup handles
+  stay on the superseded task. A second hold cannot repeat the repair.
+
+The replacement uses the current engine and policy commits only when
+their committed workflow digest matches the active workflow. The writer
+rechecks eligibility in the transaction that records
+`Rebound legacy shortnote source pin`, supersedes the immutable request
+and moves its source links and eligible continuation registration.
+The new request keeps its owner, all inputs and original queue position.
+Normal admission, review and publication gates still apply. A tick logs
+`legacy-source-pins queued=N held=M` with counts of successful replacements.
+Remaining eligible rows wait for another tick.
+
+To count the entire queued and held short-note inventory on a checkpointed,
+standalone ledger copy, run from the engine checkout after building the
+release helper above.
+
+```sh
+python3 -m managed.control recover-legacy-pins --dry-run --ledger /path/to/state.sqlite3
+```
+
+The command rejects copies with `-wal` or `-journal` sidecars and opens
+SQLite read-only and immutable with `query_only` enabled.
+It skips migrations, config loading, provider calls and uploads. The JSON
+contains `eligible-queued`, `eligible-held` and a `retained` object keyed by
+fixed reasons such as `split-binding`, `task-history`, `other-hold` and
+`delivery-evidence`. Each row counts once. This is a ledger eligibility
+count independent of the tick limit, capacity and current checkout.
+The coordinator verifies the destination binding before writing.
 
 ## Recover one short-note Zenodo publication
 

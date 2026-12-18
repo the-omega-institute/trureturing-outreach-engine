@@ -78,7 +78,7 @@ impl SourceBudget {
     }
 }
 
-fn preflight(row: &Value) -> bool {
+pub(crate) fn preflight(row: &Value) -> bool {
     // Unknown evidence, even an empty receipt or intent, is not disposable.
     matches!(s(&row["state"]), "queued" | "held")
         && row["data"].as_object().is_some_and(|data| {

@@ -58,6 +58,7 @@ def candidates():
             ('workflow-registered-uplift', 1, 0, False),
             ('workflow-delivery-evidence', 3, 0, False),
             ('workflow-recovery-limits', 9, 0, False),
+            ('legacy-source-pins', 4, 1, True),
             ('queue-300-workflow-change', 300, 12, False),
             ('local-queue-300-workflow-change', 300, 12, False),
             ('local-resume-wrap', 35, 0, False),
@@ -114,6 +115,18 @@ def candidates():
                     if index == 0:
                         tasks.add(dict(task, id='continued'))
                     continue
+                if name == 'legacy-source-pins':
+                    if index == 2:
+                        task['policy_revision'] = 'd' * 40
+                    tasks.add(task)
+                    if index in (1, 2):
+                        result = dict(outcome='hold', packet=None, artifacts=[],
+                                      report='Source staging incomplete: missing required path managed/config.example.json')
+                        tasks.update(task['id'], 1, 'held', dict(result=result))
+                    if index == 3:
+                        tasks.update(task['id'], 1, 'provisioning', {})
+                        tasks.update(task['id'], 2, 'queued', {})
+                    continue
                 if name == 'local-covered-answer':
                     task.update(kind='reply', inputs=dict(user_answers=[{'answers': {'question': 'proceed'}}],
                                 latest_inbound_message_id='inbound@example.invalid'))
@@ -134,6 +147,9 @@ def candidates():
             case['config']['kinds']['mathesis'] = True
         if name == 'workflow-delivery-evidence':
             case['config']['kinds'].update(reply=True, research=True)
+        if name == 'legacy-source-pins':
+            case['policy_revision'] = 'c' * 40
+            case['pin_workflows']['a'*40] = case['workflow']
         if name.startswith('local-'):
             kind = initial['tasks']['rows'][0]['kind']
             pool = dict(local_kinds=[kind], max_sandboxes=1, agents_per_sandbox=2, groups=[])
@@ -259,6 +275,18 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual(by_id['note-001']['state'], 'superseded')
                     self.assertEqual(by_id[by_id['note-001']['data']['successor']]['state'], 'queued')
                     self.assertEqual(by_id['note-002']['state'], 'held')
+                elif name == 'legacy-source-pins':
+                    by_id = {r['id']: r for r in rows}
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(requests[0]['id'], by_id['note-000']['data']['successor'])
+                    recovered = by_id[by_id['note-001']['data']['successor']]
+                    self.assertTrue(recovered['data']['legacy_source_pin_recovered'])
+                    self.assertEqual(recovered['state'], 'queued')
+                    for req in (requests[0], recovered['request']):
+                        self.assertEqual(req['policy_revision'], case['policy_revision'])
+                        self.assertEqual(req['source_revision'], case['revision'])
+                    for initial in case['initial_rows']['tasks']['rows'][2:]:
+                        self.assertEqual(by_id[initial['id']], initial)
                 elif name.startswith('uplift-'):
                     by_id = {r['id']: r for r in rows}
                     if name == 'uplift-repin':

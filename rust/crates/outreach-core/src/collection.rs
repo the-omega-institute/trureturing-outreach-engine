@@ -1550,7 +1550,8 @@ pub fn advance(
         .iter()
         .filter(|row| {
             (row["state"] != "superseded"
-                || row["data"]["reason"] == crate::task_writes::PIN_MISMATCH)
+                || row["data"]["reason"] == crate::task_writes::PIN_MISMATCH
+                || row["data"]["reason"] == crate::admission::legacy_pins::REASON)
                 && advance_needed(r, row)
                 && !crate::sandbox_pool::local_queued(row, &r.environment.config)
                 && (active(&row["state"])
@@ -1740,6 +1741,7 @@ pub fn advance(
                 let mut row = r.task(&original["id"])?;
                 if row["state"] == "superseded"
                     && row["data"]["reason"] != crate::task_writes::PIN_MISMATCH
+                    && row["data"]["reason"] != crate::admission::legacy_pins::REASON
                 {
                     return Ok(());
                 }

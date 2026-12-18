@@ -1,6 +1,7 @@
 //! Tasks.add/update/repin/claim policy (managed/tasks.py:499-675). SQLite applies
 //! the resulting model atomically; no second task policy lives in the adapter.
 use crate::{
+    admission::legacy_pins,
     array,
     ingest::{Replay, unstarted},
     object, s, string, truth,
@@ -91,6 +92,13 @@ impl Replay<'_> {
                     let resumable = held_change
                         && this.workflow_inventory().decide(&old)
                             == crate::source_notes::workflow::Decision::Repin;
+                    let legacy = reason == legacy_pins::REASON
+                        && policy.is_some()
+                        && matches!(
+                            this.legacy_source_pin_status(&old),
+                            "eligible-queued" | "eligible-held"
+                        );
+                    let staging = legacy && old["state"] == "held";
                     let mismatched = reason == PIN_MISMATCH
                         && (!held_change || resumable)
                         && ["queued", "held"].contains(&s(&old["state"]))
@@ -105,7 +113,7 @@ impl Replay<'_> {
                         && ((old["state"] == "queued" && old_request["workflow_hash"] != workflow)
                             || resumable);
                     require(
-                        mismatched || stale,
+                        mismatched || stale || legacy,
                         "Only workflow-stale or pin-mismatched work can be re-pinned",
                     )?;
                     let mut pin = object([
@@ -130,10 +138,19 @@ impl Replay<'_> {
                             .shift_remove("policy_revision");
                     }
                     request(&successor)?;
+                    if legacy {
+                        require(
+                            !this.rows("tasks").iter().any(|r| r["id"] == successor_id),
+                            "Legacy pin successor already exists",
+                        )?;
+                    }
                     this.add_task(&successor)?;
                     let queued = this.task(&string(&successor_id))?;
                     let mut queued_data = queued["data"].clone();
                     queued_data["queue_order"] = this.queue_order(&old)?;
+                    if staging {
+                        queued_data[legacy_pins::RECOVERED] = true.into();
+                    }
                     this.update(&queued, s(&queued["state"]), queued_data)?;
                     if truth(&old["data"]["credit_waiting"]) {
                         let queued = this.task(&string(&successor_id))?;
@@ -153,6 +170,7 @@ impl Replay<'_> {
                         }
                     }
                     if old["state"] == "held"
+                        && !staging
                         && !identity_hold
                         && old["data"]["reason"] != WORKFLOW_CHANGED
                     {
@@ -163,7 +181,8 @@ impl Replay<'_> {
                         }
                         this.update(&queued, "held", data)?;
                     }
-                    let mut data = if identity_hold
+                    let mut data = if staging
+                        || identity_hold
                         || (correspondence && truth(&old["data"]["execution_history"]))
                     {
                         old["data"].clone()
@@ -172,6 +191,9 @@ impl Replay<'_> {
                     };
                     data["reason"] = string(reason);
                     data["successor"] = string(&successor_id);
+                    if staging {
+                        data[legacy_pins::RECOVERED] = true.into();
+                    }
                     this.update(&old, "superseded", data)?;
                     for (index, mut row) in this
                         .rows("pipeline_sources")

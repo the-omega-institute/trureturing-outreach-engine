@@ -22,6 +22,10 @@ STATES=ACTIVE|{'queued','awaiting-review','approved','bounced','held','failed',
               'awaiting-user','answered-by-mail','question-closed','decision-recorded','revising','no-reply','round-complete','submission-ready','superseded'}
 WORKFLOW_CHANGED='Workflow changed; stage a new request revision'
 WORKFLOW_PIN_MISMATCH='Workflow hash does not match the pinned source revision'
+LEGACY_SOURCE_PIN='Rebound legacy shortnote source pin'
+LEGACY_PIN_STATUSES=frozenset({'eligible-queued', 'eligible-held', 'out-of-scope', 'split-binding',
+                               'already-recovered', 'delivery-evidence', 'review', 'other-hold',
+                               'result-evidence', 'task-evidence', 'task-history'})
 POLICY_IDENTITY_MISMATCH='Policy identity mismatch'
 SOURCE_STAGING_UNAVAILABLE='Source staging unavailable:'
 EVENT_COMPACTION='compact-task-events-v1'
@@ -344,6 +348,7 @@ class Tasks:
             # Standalone snapshot copies only. Skip schema setup, triggers and migrations.
             uri = Path(path).resolve().as_uri() + '?mode=ro&immutable=1'
             self.db = sqlite3.connect(uri, uri=True)
+            self.db.execute('PRAGMA query_only=ON')
             self.db.row_factory = sqlite3.Row
             return
         self.db=sqlite3.connect(self.path,isolation_level=None,timeout=10,factory=_TaskConnection)
@@ -671,6 +676,43 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
+    def legacy_source_pin_status(self, row):
+        """Use the same native decision for the operator view and the locked writer."""
+        from .note_chain import call_native
+        def evidence(data):
+            # Keep key presence (including null intents), never prompts or packet bodies.
+            fields = dict.fromkeys(data)
+            for key in ('verdict', 'reason'):
+                if key in data:
+                    fields[key] = data[key]
+            if isinstance(data.get('review'), dict):
+                fields['review'] = {'verdict': data['review'].get('verdict')}
+            result = data.get('result')
+            if isinstance(result, dict):
+                fields['result'] = projected = dict.fromkeys(result)
+                for key in ('schema_version', 'task_id', 'outcome', 'report'):
+                    if key in result:
+                        projected[key] = result[key]
+                if result.get('packet') is not None:
+                    projected['packet'] = True
+                if result.get('artifacts') == []:
+                    projected['artifacts'] = []
+            return fields
+
+        events = [dict(id=row['id'], state=state, revision=rev, data=evidence(json.loads(data)))
+                  for state, rev, data in self.db.execute(
+                      'SELECT state,revision,data FROM task_events WHERE id=? ORDER BY seq', (row['id'],))]
+        task = {key: row[key] for key in ('id', 'kind', 'state', 'revision')}
+        task['request'] = {k: row['request'][k] for k in ('id', 'kind', 'policy_revision') if k in row['request']}
+        task['data'] = evidence(row['data'])
+        item = (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
+                and self.db.execute('SELECT 1 FROM items WHERE id=?', (row['id'],)).fetchone())
+        status = call_native({'schema': 'outreach.legacy-source-pin.v1', 'task': task,
+                              'events': events, 'delivery_evidence': bool(item) or self.delivery_attempted(row['id'])},
+                             program='outreach-creation-recovery', label='Legacy source pin')
+        require(isinstance(status, str) and status in LEGACY_PIN_STATUSES, 'Invalid legacy source pin decision')
+        return status
+
     def repin(self,task_id,expected,workflow_hash,source_revision,reason=WORKFLOW_CHANGED,*,policy_revision=None):
         """Atomically replace a stale request, retaining identity and dispatch order."""
         with self.tx():
@@ -682,6 +724,12 @@ class Tasks:
         require(old['revision']==expected,'Stale task writer')
         request = old['request']
         identity_hold = policy_mismatch_hold(old)
+        legacy = reason == LEGACY_SOURCE_PIN
+        if legacy:
+            require(policy_revision is not None and old['state'] in {'queued', 'held'} and
+                    self.legacy_source_pin_status(old) == 'eligible-' + old['state'],
+                    'Legacy source pin is not eligible')
+        staging = legacy and old['state'] == 'held'
         pin = {'source_revision': source_revision, 'workflow_hash': workflow_hash}
         if policy_revision is not None:
             pin['policy_revision'] = policy_revision
@@ -695,28 +743,32 @@ class Tasks:
         stale = (reason == WORKFLOW_CHANGED and unstarted(old)
                  and ((old['state'] == 'queued' and request['workflow_hash'] != workflow_hash)
                       or resumable))
-        require(mismatched or stale, 'Only workflow-stale or pin-mismatched work can be re-pinned')
+        require(mismatched or stale or legacy, 'Only workflow-stale or pin-mismatched work can be re-pinned')
         successor = {**request, **pin, 'id': old['kind']+'-'+digest({'supersedes': task_id, **pin})[:32]}
         if policy_revision is None:
             successor.pop('policy_revision', None)
         validate_request(successor)
+        if legacy:
+            require(not self.db.execute('SELECT 1 FROM tasks WHERE id=?', (successor['id'],)).fetchone(),
+                    'Legacy pin successor already exists')
         self._add(successor)
         queued=self.get(successor['id'])
+        marker = {'legacy_source_pin_recovered': True} if staging else {}
         self._update(queued['id'],queued['revision'],queued['state'],
-                     {**queued['data'],'queue_order':old['queue_order']})
+                     {**queued['data'],'queue_order':old['queue_order'], **marker})
         if old['data'].get('credit_waiting'):
             queued=self.get(successor['id'])
             if queued['state']=='queued' and unstarted(queued):
                 self._update(queued['id'],queued['revision'],'queued',
                              {**queued['data'],**{k:v for k,v in old['data'].items() if k.startswith('credit_')
                                 or k in {'capacity_retries','transport_retries'}}})
-        if old['state'] == 'held' and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
+        if old['state'] == 'held' and not staging and not identity_hold and old['data'].get('reason') != WORKFLOW_CHANGED:
             queued = self.get(successor['id'])
             self._update(queued['id'], queued['revision'], 'held', {**old['data'], **queued['data']})
         self._update(task_id,expected,'superseded',
-                     {**(old['data'] if identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
+                     {**(old['data'] if staging or identity_hold or (old['kind'] in CORRESPONDENCE_KINDS
                                                        and old['data'].get('execution_history')) else {}),
-                      'reason':reason,'successor':successor['id']})
+                      **marker,'reason':reason,'successor':successor['id']})
         self.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
                         (successor['id'],task_id))
         # A short-note repin cannot undo an independent hold or supersession.

@@ -88,6 +88,10 @@ def executable(row):
     return row['state'] in {'queued', 'credit-wait'} and unstarted(row)
 
 
+def legacy_shortnote(row):
+    return row['state'] == 'queued' and row['kind'] == 'shortnote' and 'policy_revision' not in row['request']
+
+
 def failed_local(row):
     recovery = row.get('data', {}).get('recovery') or {}
     return row['state'] == 'failed' and recovery.get('suggested_exit') == 'local-codex'
@@ -117,6 +121,8 @@ def target(rows, task_id, takeover=False):
         require(child in by_id, 'Revision has no queued continuation')
         row = by_id[child]
     require(executable(row), 'Task is not unstarted; CMA may already have admitted it')
+    require(not legacy_shortnote(row) or not control.current_policy_revision(),
+            'Legacy shortnote source pin; wait for coordinator re-pin')
     return row
 
 
@@ -139,7 +145,10 @@ def _ordered(rows, kinds, created):
 
 
 def selection(rows, kinds=None, created=None):
-    return _ordered(filter(executable, rows), kinds, created)
+    candidates = [r for r in rows if executable(r) and (kinds is None or r['kind'] in kinds)]
+    if any(map(legacy_shortnote, candidates)) and control.current_policy_revision():
+        candidates = [r for r in candidates if not legacy_shortnote(r)]
+    return _ordered(candidates, None, created)
 
 
 def failed_local_selection(rows, kinds=None, created=None):

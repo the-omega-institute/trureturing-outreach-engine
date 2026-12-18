@@ -30,7 +30,7 @@ impl Workflows for Pins<'_> {
             .ok_or_else(|| Error::new("Synthetic workflow commit unavailable"))?;
         Ok(Binding {
             source: source.into(),
-            policy: None,
+            policy: self.0["policy_revision"].as_str().map(str::to_owned),
             workflow: workflow.into(),
         })
     }

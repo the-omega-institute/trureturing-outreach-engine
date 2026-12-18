@@ -1,6 +1,8 @@
 //! Queued admission policy. The host supplies capacity/credit/pool gates and
 //! verified workflow observations; this module performs no I/O or Agent writes.
 //! Active execution/recovery remains a separate coordinator responsibility.
+pub mod legacy_pins;
+
 use crate::{
     array,
     ingest::{Replay, unstarted},
@@ -577,7 +579,14 @@ pub fn prepare(
     row: &Value,
     workflows: &mut impl Workflows,
 ) -> Result<Option<Value>> {
-    let prepared = bind_queued(replay, row, workflows, true)?;
+    require(
+        row["state"] == "queued" && unstarted(row),
+        "Task is not unstarted queued work",
+    )?;
+    let Some(row) = legacy_pins::prepare(replay, row.clone(), workflows, &mut 0)? else {
+        return Ok(None);
+    };
+    let prepared = bind_queued(replay, &row, workflows, true)?;
     Ok(prepared.filter(|r| !local_queued(r, &replay.environment.config)))
 }
 
@@ -758,6 +767,7 @@ pub fn admit(
     let mut local_repins = 0;
     let mut held_repins = 0;
     let mut uplift_recoveries = 0;
+    let mut legacy_repins = 0;
     let owners = |r: &Value| -> BTreeSet<String> {
         std::iter::once(&r["owner"])
             .chain(array(&r["request"]["inputs"]["owner_ids"]))
@@ -901,7 +911,9 @@ pub fn admit(
             held_repins += 1;
             continue;
         }
-        if row["state"] != "queued" || !truth(&config["kinds"][s(&row["kind"])]) {
+        if !truth(&config["kinds"][s(&row["kind"])])
+            || (row["state"] != "queued" && !legacy_pins::candidate(&row))
+        {
             continue;
         }
         let recovery = &row["data"]["recovery"];
@@ -916,6 +928,13 @@ pub fn admit(
         {
             continue;
         }
+        let Some(row) = legacy_pins::prepare(replay, row, workflows, &mut legacy_repins)? else {
+            continue;
+        };
+        if row["state"] != "queued" {
+            continue;
+        }
+        let legacy_rebound = row["id"] != *id;
         let local = local_queued(&row, &config);
         let fresh = unstarted(&row);
         if fresh && let Some(successor) = covered_answer(&row, replay.rows("tasks")) {
@@ -957,14 +976,14 @@ pub fn admit(
         let prepared = if local {
             bind_queued(replay, &row, workflows, local_repins < WORKFLOW_REPIN_LIMIT)?
         } else if fresh {
-            prepare(replay, &row, workflows)?
+            bind_queued(replay, &row, workflows, true)?
         } else {
             Some(row)
         };
         let Some(prepared) = prepared else {
             continue;
         };
-        if prepared["id"] != *id {
+        if !legacy_rebound && prepared["id"] != *id {
             local_repins += usize::from(local);
             if correspondence.contains(s(id)) {
                 correspondence.insert(s(&prepared["id"]).into());

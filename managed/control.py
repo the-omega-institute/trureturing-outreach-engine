@@ -33,7 +33,7 @@ from .github_diagnostics import stderr_failure as github_failure
 from .queue import canonical, digest, require
 from .mail_domains import home_domains
 from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_MISMATCH, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH, matches_workflow,
-                    SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
+                    LEGACY_SOURCE_PIN, SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
                     unstarted, validate_request, validate_review_edit, validate_review_rebind)
 from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
@@ -53,6 +53,7 @@ MAIL_PACKET_MAX_BYTES=25*1024*1024
 RESULT_REPAIR_LIMIT=2
 WORKFLOW_REPIN_LIMIT=8
 UPLIFT_RECOVERY_LIMIT=8
+LEGACY_SOURCE_PIN_LIMIT=8
 UPLIFT_REFUSALS=frozenset({'ineligible', 'task-evidence', 'delivery-attempt', 'task-history',
                            'parent-gate', 'lineage', 'parent-history', 'workflow-binding'})
 LOCAL_CHECK_LIMIT=32
@@ -3312,6 +3313,27 @@ def recover_uplift(tasks, row, revisions, revision, policy, read_pin, *, dry_run
     return 'recovered'
 
 
+def recover_legacy_pins_dry_run(path):
+    """Count the complete short-note backlog, independently of the tick budget."""
+    from collections import Counter
+    counts = {'eligible-queued': 0, 'eligible-held': 0, 'retained': Counter()}
+    path = Path(path).resolve(strict=True)
+    require(not any(path.with_name(path.name + suffix).exists() for suffix in ('-wal', '-journal')),
+            'Expected a standalone ledger snapshot')
+    with closing(Tasks(path, read_only=True)) as tasks:
+        tasks.db.execute('BEGIN')
+        for (task_id,) in tasks.db.execute(
+                "SELECT id FROM tasks WHERE kind='shortnote' AND state IN ('queued','held')"):
+            row = tasks.get(task_id)
+            outcome = ('split-binding' if 'policy_revision' in row['request']
+                       else tasks.legacy_source_pin_status(row))
+            if outcome in ('eligible-queued', 'eligible-held'):
+                counts[outcome] += 1
+            else:
+                counts['retained'][outcome] += 1
+    return counts
+
+
 def recover_uplifts_dry_run(path):
     """Count all exact gate holds on a standalone copy, without tick limits or effects."""
     from collections import Counter
@@ -3583,8 +3605,18 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         except source_notes.PLANNER_ERRORS:
             hold_plan_failed()
 
+    current_policy = current_policy_revision()
+    legacy_counts = Counter()
+    def legacy_staging(row):
+        result = row['data'].get('result')
+        return (current_policy and row['kind'] == 'shortnote' and row['state'] == 'held'
+                and 'policy_revision' not in row['request'] and isinstance(result, dict)
+                and isinstance(result.get('report'), str)
+                and result['report'].startswith('Source staging incomplete: missing required path'))
+
     def local_hold(row):
-        return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row))
+        return row['state']=='held' and (unstarted(row) or policy_mismatch_hold(row) or source_staging_hold(row)
+                                        or legacy_staging(row))
 
     def advance_needed(row):
         if local_queued(row, routes):return False
@@ -3597,7 +3629,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         if data.get('pool_sandbox_id'):owned=None
         return not cleanup.get('deleted') or bool(owned and not cleanup.get('sandbox_retired'))
     rows=[r for r in stage_rows if (r['state']!='superseded' or
-          r['data'].get('reason')==WORKFLOW_PIN_MISMATCH) and
+          r['data'].get('reason') in (WORKFLOW_PIN_MISMATCH, LEGACY_SOURCE_PIN)) and
           (r['state'] in ACTIVE|{'queued','approved'} or r['data'].get('agent_id') or
            r['data'].get('operation_id') or local_hold(r))
           and advance_needed(r)]
@@ -3609,7 +3641,18 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     # Share each local kind's current hash across this tick's checks and queue summary.
     local_workflow = cache(workflow)
 
-    current_policy = current_policy_revision()
+    @cache
+    def split_binding():
+        nonlocal revision
+        try:
+            revision = revision or source_head(ENGINE_ROOT)
+            binding = request_binding('shortnote', revision, current_policy)
+            if binding == dict(source_revision=revision, policy_revision=current_policy,
+                               workflow_hash=local_workflow('shortnote')):
+                return binding
+        except (ValueError, FileNotFoundError):
+            pass
+        return None
 
     def read_pinned_workflow(kind, source, policy=None, *, fetch=True):
         key = (kind, source, policy, fetch)
@@ -3678,9 +3721,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         # deletion confirmations stay at the end. With the retirement share
         # enabled, spare group capacity lets admissions precede cleanup.
         def first(r):
-            # Live work plus failed provisioning rechecks (no Agent yet), which
-            # decide capacity for this tick's admissions.
-            return r['state']!='queued' and (r['state'] in ACTIVE or
+            # Live work, failed provisioning and legacy staging holds get a
+            # turn before new admissions can spend the source-pin budget.
+            return r['state']!='queued' and (r['state'] in ACTIVE or legacy_staging(r) or
                 (r['state']=='failed' and not r['data'].get('agent_id')))
         def holds_slot(r):
             # Finished work whose Agent stop is not yet accepted still reserves a
@@ -3940,7 +3983,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
             continue
         row=tasks.get(original['id']);data=dict(row['data'])
-        if row['state']=='superseded' and data.get('reason') != WORKFLOW_PIN_MISMATCH:continue
+        if row['state']=='superseded' and data.get('reason') not in (WORKFLOW_PIN_MISMATCH, LEGACY_SOURCE_PIN):continue
         group=pool.group(row) if grouped else None
         capacity_group=pool.sandbox_group(row) if grouped else None
         if (pool and row['state'] in ACTIVE and data.get('pool_create') and
@@ -4002,6 +4045,37 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             else:
                 tasks.update(row['id'],row['revision'],'failed',{**data,'capacity_checked':True});ledger.save()
             continue
+        # Repair a single-repository request even when its digest is current.
+        # Exhaustion must never let an eligible old pin fall through to claim.
+        if (current_policy and not config['paused'] and config['kinds'].get('shortnote')
+                and row['kind'] == 'shortnote' and 'policy_revision' not in row['request']
+                and ((row['state'] == 'queued' and unstarted(row)) or legacy_staging(row))):
+            old_id, state = row['id'], row['state']
+            if legacy_counts.total() >= LEGACY_SOURCE_PIN_LIMIT:
+                outcome = 'limit'
+            else:
+                outcome = tasks.legacy_source_pin_status(row)
+            if outcome == 'eligible-' + state:
+                binding = split_binding()
+                if binding:
+                    row = tasks.repin(old_id, row['revision'], binding['workflow_hash'], revision,
+                                      reason=LEGACY_SOURCE_PIN, policy_revision=current_policy)
+                    if credit.block and credit.block.get('probe_task') == old_id:
+                        credit.block['probe_task'] = row['id']
+                        credit.save()
+                    legacy_counts[state] += 1
+                    ledger.save()
+                    updates.append(old_id)
+                    if state == 'held':
+                        continue
+                    data = dict(row['data'])
+                else:
+                    outcome = 'workflow-binding'
+            if row['id'] == old_id:
+                skips['legacy-pin-' + outcome] += 1
+                if state == 'queued':
+                    waiting_repin.add(old_id)
+                    continue
         if source_staging_hold(row) and not config['paused'] and config['kinds'].get(row['kind']):
             attempt=sandbox_lifecycle.native('source-staging-retry',task=row,now=tasks.clock())
             if attempt:
@@ -4041,7 +4115,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     continue
                 eligible, newer = resumable_holds, newer_holds
                 try:
-                    if (held_repins or uplift_recoveries) and row['kind'] in {'shortnote', 'mathesis'}:
+                    if (held_repins or uplift_recoveries or legacy_counts) and row['kind'] in {'shortnote', 'mathesis'}:
                         eligible, newer = source_notes.current_holds(tasks.db, row)
                     if row['id'] in newer:
                         source_notes.supersede(tasks, row, newer[row['id']])
@@ -4703,6 +4777,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if counts:
                 print(f"local-kinds {label}={counts.total()} kinds={','.join(sorted(counts))}",
                       file=sys.stderr, flush=True)
+    if current_policy and config['kinds'].get('shortnote'):
+        print(f"legacy-source-pins queued={legacy_counts['queued']} held={legacy_counts['held']}",
+              file=sys.stderr, flush=True)
     if skips:print('admission-skips '+json.dumps(dict(sorted(skips.items()))),file=sys.stderr,flush=True)
     if pool:pool.report_agents(current_rows())
     if pool and pool.memory and not tick:pool.memory.report(current_rows())
@@ -5089,6 +5166,9 @@ def _main(argv=None):
     p=commands.add_parser('recover-uplifts', help='Count short-note recovery outcomes on a read-only ledger copy')
     p.add_argument('--dry-run', action='store_true', required=True)
     p.add_argument('--ledger', type=Path, required=True)
+    p=commands.add_parser('recover-legacy-pins', help='Count legacy short-note source pins on a read-only ledger copy')
+    p.add_argument('--dry-run', action='store_true', required=True)
+    p.add_argument('--ledger', type=Path, required=True)
     p=commands.add_parser('review-digest',
                           description='Review inventory. A PASS on an awaiting reply or first contact may include a signed edited_body.')
     p.add_argument('--work',type=Path,required=True);p.add_argument('--format',choices=['text','json'],default='text')
@@ -5129,14 +5209,16 @@ def _main(argv=None):
     p=commands.add_parser('stage-inbound');p.add_argument('--message-id',required=True);p.add_argument('--owner');p.add_argument('--instructions',default='')
     p=commands.add_parser('stage-mathesis');p.add_argument('--task',required=True);p.add_argument('--directory',type=Path,required=True);p.add_argument('--decisions',type=Path,required=True)
     args=parser.parse_args(argv);tick=Tick() if args.action=='tick' else None
-    if args.action == 'recover-uplifts':
+    if args.action in ('recover-uplifts', 'recover-legacy-pins'):
         if args.output:
-            parser.error('recover-uplifts writes only to stdout')
+            parser.error(args.action + ' writes only to stdout')
         try:
-            result = recover_uplifts_dry_run(args.ledger)
+            result = (recover_uplifts_dry_run(args.ledger) if args.action == 'recover-uplifts'
+                      else recover_legacy_pins_dry_run(args.ledger))
         except Exception:
             # SQLite, policy and helper diagnostics can contain private inputs.
-            print('Uplift dry run failed. Check the ledger copy, workflow checkout and release binary.', file=sys.stderr)
+            label = 'Uplift' if args.action == 'recover-uplifts' else 'Legacy source pin'
+            print(label + ' dry run failed. Check the ledger copy, workflow checkout and release binary.', file=sys.stderr)
             return 1
         print(json.dumps(result, sort_keys=True))
         return
@@ -5489,7 +5571,7 @@ def main(argv=None):
     from .run_log import public_run
 
     argv = list(argv if argv is not None else sys.argv[1:])
-    if argv[:1] == ['recover-uplifts']:
+    if argv[:1] in (['recover-uplifts'], ['recover-legacy-pins']):
         # This local inspection must never upload hosted run logs.
         return _main(argv)
     tick = 'tick' in argv

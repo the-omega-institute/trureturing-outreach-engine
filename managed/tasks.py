@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import time
+from pathlib import Path
 
 from .queue import canonical, digest, require, validate_packet
 from . import note_closure
@@ -337,8 +338,14 @@ class _TaskConnection(sqlite3.Connection):
 
 
 class Tasks:
-    def __init__(self,path,clock=time.time):
+    def __init__(self,path,clock=time.time,*,read_only=False):
         self.path=str(path);self.clock=clock
+        if read_only:
+            # Standalone snapshot copies only. Skip schema setup, triggers and migrations.
+            uri = Path(path).resolve().as_uri() + '?mode=ro&immutable=1'
+            self.db = sqlite3.connect(uri, uri=True)
+            self.db.row_factory = sqlite3.Row
+            return
         self.db=sqlite3.connect(self.path,isolation_level=None,timeout=10,factory=_TaskConnection)
         self.db.row_factory=sqlite3.Row
         self.db.execute('PRAGMA synchronous=FULL')
@@ -709,12 +716,12 @@ class Tasks:
                       'reason':reason,'successor':successor['id']})
         self.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?',
                         (successor['id'],task_id))
-        # Reviewed revision/user-answer parents register the executable child.
+        # A short-note repin cannot undo an independent hold or supersession.
+        link = request['inputs'].get('automation_parent')
+        uplift = isinstance(link, dict) and link.get('purpose') in note_closure.UPLIFT_PURPOSES
         for parent in self.all():
-            if parent['data'].get('continuation_id')==task_id:
-                # A newer inbound may have superseded the registration
-                # while this child waited unstarted.  Repinning restores
-                # the registered continuation state before admission.
+            if (parent['data'].get('continuation_id') == task_id
+                    and (not uplift or parent['state'] in {'round-complete', 'revising'})):
                 self._update(parent['id'],parent['revision'],'revising',
                              {**parent['data'],'continuation_id':successor['id']})
         return self.get(successor['id'])

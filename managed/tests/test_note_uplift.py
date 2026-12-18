@@ -1,8 +1,11 @@
 """Acceptance tests for the shortnote draft -> uplift review rounds."""
 import copy
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import hmac
+import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,7 +15,7 @@ from unittest.mock import patch
 from managed import automation, control, note_closure
 from managed.control import Ledger, task_prompt, validate_result, workflow
 from managed.queue import canonical, digest
-from managed.tasks import WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH
+from managed.tasks import Tasks, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH
 from test_tasks import CMA, Releases, use_fixture_workflow_revisions
 
 UPLIFT_HOLD = 'Shortnote uplift needs the completed previous round'
@@ -107,6 +110,95 @@ class NoteUpliftTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'completed previous round'):
             automation.parent_gate(child['request'], tasks)
 
+    def test_queued_repin_does_not_revive_superseded_or_held_rounds(self):
+        tasks = self.ledger.tasks
+        pairs = []
+        for state in ('superseded', 'held'):
+            for label, options in [('draft', {}), ('closure', {'closure': True}), ('value', {'trivial': True})]:
+                name = f'{label}-{state}'
+                child = self.continuation(name, **options)
+                parent = tasks.get(name)
+                parent = tasks.update(name, parent['revision'], state,
+                                      {**parent['data'], 'reason': 'Separate operator decision'})
+                pairs.append((parent, child))
+        cma = self.advance(slots=len(pairs))
+        for parent, child in pairs:
+            with self.subTest(parent=parent['id']):
+                old = tasks.get(child['id'])
+                self.assertEqual(old['state'], 'superseded')
+                successor = tasks.get(old['data']['successor'])
+                self.assertEqual(successor['state'], 'held')
+                self.assertEqual(successor['data']['reason'], UPLIFT_HOLD)
+                self.assertEqual(tasks.get(parent['id']), parent)
+        self.assertFalse(cma.creates)
+        before = tasks.all()
+        self.assertFalse(self.advance(slots=len(pairs)).creates)
+        self.assertEqual(tasks.all(), before)
+
+    def test_recovery_requires_a_completed_round_before_the_current_revision_chain(self):
+        tasks = self.ledger.tasks
+        for state in ('superseded', 'held'):
+            child = self.held_successor('legacy-' + state, pin='d')
+            parent = tasks.get('legacy-' + state)
+            # Old writers restored a registration even after a separate decision.
+            for transition in (state, 'revising', 'revising'):
+                parent = tasks.update(parent['id'], parent['revision'], transition, parent['data'])
+            automation.parent_gate(child['request'], tasks)
+        self.held_successor('no-history')
+        tasks.db.execute("DELETE FROM task_events WHERE id='no-history'")
+        before = tasks.all()
+        self.assertFalse(self.advance(slots=3).creates)
+        self.assertEqual(tasks.all(), before)
+
+    def test_recovery_after_repeated_repins_uses_the_last_distinct_parent_state(self):
+        tasks = self.ledger.tasks
+        child = self.continuation('repeated-parent')
+        for pin in 'dc':
+            child = tasks.repin(child['id'], child['revision'], pin * 64, pin * 40)
+        tasks.update(child['id'], child['revision'], 'held', {'reason': UPLIFT_HOLD})
+        self.advance()
+        self.assertEqual(tasks.get(child['id'])['state'], 'queued')
+
+    def test_native_refusal_is_counted_and_reused_only_for_identical_inputs(self):
+        from managed import note_chain
+        tasks = self.ledger.tasks
+        child = self.held_successor('private-parent')
+        parent = tasks.get('private-parent')
+        # Simulate an old writer repinning a parent directly out of a hold.
+        tasks.db.execute("UPDATE task_events SET state='held' WHERE id=? AND state='round-complete'",
+                         (parent['id'],))
+        with patch.object(note_chain, 'call_native', wraps=note_chain.call_native) as native:
+            def calls():
+                return sum(c.args[0]['schema'] == 'outreach.uplift-recovery.v2' for c in native.call_args_list)
+
+            def refused():
+                stream = io.StringIO()
+                with redirect_stderr(stream):
+                    self.assertFalse(self.advance().creates)
+                lines = [s for s in stream.getvalue().splitlines() if s.startswith('admission-skips ')]
+                self.assertEqual(lines, ['admission-skips {"uplift-refused:parent-history": 1}'])
+                self.assertEqual(self.ledger.tasks.get(child['id']), child)
+
+            refused()
+            self.assertEqual(calls(), 1)
+            self.ledger.save(force=True)
+            tasks.close()
+            folder = self.root / 'cache-restored'
+            folder.mkdir()
+            self.ledger = Ledger(self.ledger.releases, folder)
+            tasks = self.ledger.tasks
+            refused()
+            self.assertEqual(calls(), 1)
+            tasks.update(parent['id'], parent['revision'], 'revising', parent['data'])
+            refused()
+            self.assertEqual(calls(), 2)
+            tasks.db.execute("UPDATE task_events SET state='round-complete' WHERE id=? AND state='held'",
+                             (parent['id'],))
+            self.advance()
+            self.assertEqual(calls(), 3)
+            self.assertEqual(tasks.get(child['id'])['state'], 'queued')
+            self.assertIsNone(tasks.db.execute("SELECT 1 FROM pipeline_state WHERE key LIKE 'uplift-refusal:%'").fetchone())
+
     def test_repin_of_value_and_closure_rounds_preserves_exact_inputs(self):
         tasks = self.ledger.tasks
         for purpose, count, options in [('shortnote-value-uplift', 1, {'trivial': True}),
@@ -148,6 +240,12 @@ class NoteUpliftTests(unittest.TestCase):
         self.advance(current='d' * 64)
         self.assertEqual(tasks.get(successor['id'])['state'], 'queued')
         parent = tasks.get('guard-parent')
+        # Recovery must check the underlying draft, not the guard's immediate parent.
+        for state in ('superseded', 'revising'):
+            parent = tasks.update(parent['id'], parent['revision'], state, parent['data'])
+        held = tasks.update(successor['id'], tasks.get(successor['id'])['revision'], 'held', {'reason': UPLIFT_HOLD})
+        self.advance(current='d' * 64)
+        self.assertEqual(tasks.get(held['id']), held)
         tasks.update(parent['id'], parent['revision'], 'revising',
                      {**parent['data'], 'continuation_id': 'other-uplift'})
         with self.assertRaisesRegex(ValueError, 'completed previous round'):
@@ -298,12 +396,70 @@ class NoteUpliftTests(unittest.TestCase):
     def test_recovery_limit_makes_progress(self):
         tasks = self.ledger.tasks
         children = [self.held_successor('batch-' + str(index))
-                    for index in range(control.WORKFLOW_REPIN_LIMIT + 1)]
+                    for index in range(control.UPLIFT_RECOVERY_LIMIT + 1)]
+        unrelated = []
+        for index in range(control.WORKFLOW_REPIN_LIMIT + 1):
+            row = tasks.add(self.request('unrelated-' + str(index)))
+            unrelated.append(tasks.update(row['id'], row['revision'], 'held', {'reason': 'Independent hold'}))
         self.advance()
         self.assertEqual(sum(tasks.get(r['id'])['state'] == 'queued' for r in children),
+                         control.UPLIFT_RECOVERY_LIMIT)
+        self.assertEqual(sum(tasks.get(r['id'])['state'] == 'superseded' for r in unrelated),
                          control.WORKFLOW_REPIN_LIMIT)
         self.advance()
         self.assertTrue(all(tasks.get(r['id'])['state'] == 'queued' for r in children))
+        for row in unrelated:
+            successor = tasks.get(tasks.get(row['id'])['data']['successor'])
+            self.assertEqual(successor['state'], 'held')
+            self.assertEqual(successor['data']['reason'], 'Independent hold')
+
+    def test_dry_run_counts_all_holds_without_writes_or_private_output(self):
+        tasks = self.ledger.tasks
+        for index in range(control.UPLIFT_RECOVERY_LIMIT + 1):
+            self.held_successor(f'private-current-{index}')
+        self.held_successor('private-stale', pin='d', closure=True)
+        self.held_successor('private-missing-history')
+        tasks.db.execute("DELETE FROM task_events WHERE id='private-missing-history'")
+        self.held_successor('private-gate')
+        gate = tasks.get('private-gate')
+        tasks.update(gate['id'], gate['revision'], 'held', {**gate['data'], 'reason': 'Private decision'})
+        prior = self.held_successor('private-attempt')
+        tasks.db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY)')
+        tasks.db.execute('INSERT INTO attempts VALUES(?)', (prior['id'],))
+        ignored = tasks.add(self.request('private-unrelated'))
+        tasks.update(ignored['id'], ignored['revision'], 'held', {'reason': 'Private hold'})
+        path = self.root / 'private #copy?.sqlite3'
+        tasks.snapshot(path)
+        before = path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(control, 'source_head', return_value='c'*40), \
+                patch.object(control, 'current_policy_revision', return_value=None), \
+                patch.object(control, 'workflow', return_value='c'*64), \
+                patch.object(control, 'Releases') as releases, \
+                patch.dict(os.environ, OUTREACH_PUBLIC_LOG='1'), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertIsNone(control.main(['recover-uplifts', '--dry-run', '--ledger', str(path)]))
+        releases.assert_not_called()
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(json.loads(stdout.getvalue()), {
+            'would-recover': control.UPLIFT_RECOVERY_LIMIT + 1, 'would-repin': 1,
+            'refused:parent-history': 1, 'refused:queued-gate': 1, 'refused:delivery-attempt': 1})
+        reader = Tasks(path, read_only=True)
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
+                reader.db.execute('DELETE FROM tasks')
+        finally:
+            reader.close()
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())), before)
+
+    def test_dry_run_cannot_create_a_missing_ledger_or_echo_its_path(self):
+        path = self.root / 'private-missing.sqlite3'
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(control.main(['recover-uplifts', '--dry-run', '--ledger', str(path)]), 1)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertNotIn('private', stderr.getvalue())
+        self.assertFalse(path.exists())
 
     def sign(self, row, verdict):
         return self.ledger.tasks.verdict(self.signed(self.ledger.tasks.review_binding(row), verdict), 'secret')

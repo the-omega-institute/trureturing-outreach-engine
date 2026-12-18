@@ -76,7 +76,7 @@ python3.12 rust/scenarios.py
 python3.12 -m unittest discover -s scenarios -p 'test_*.py'
 ```
 
-`test_admission.py` covers 28 Python-first queued-admission cases. Refresh them
+`test_admission.py` covers 29 Python-first queued-admission cases. Refresh them
 with `python3.12 scenarios/test_admission.py --extract`. The adapter runs the live
 Python `control.advance` and stops at its real `Tasks.claim` boundary, before
 creation intents or external effects. Rust runs its pure admission policy against
@@ -84,8 +84,10 @@ the same workflow and slot observations, comparing claimed requests and complete
 logical tables. The cases cover 300-note queues (12 immediate admissions in
 original order), successors behind later physical rows, repeated repins and data
 replacement, untouched capacity/credit refusals, and unavailable or dirty pins.
-Two short-note cases check admission after a workflow repin and recovery of
-registered holds with current and stale pins while a different child stays held.
+Three short-note cases check admission after a workflow repin, preserved
+holds and supersessions, and recovery with current and stale pins. A different
+registration or an intervening hold or supersession prevents recovery even
+after repeated repins.
 The local 300-note variant re-pins eight requests, preserves queue positions
 and claims none. Local checks rotate through at most 32 rows, resuming after the
 last visited queue position. Cases cover wraparound and stopping at the tick
@@ -118,10 +120,10 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,278 scenarios**, including 28 admission cases, 214 collection
+There are **3,279 scenarios**, including 29 admission cases, 214 collection
 cases and 245 pure mail presentation cases in `mail-html.json`. The Python
 runner also checks 95 native note-chain contracts and 23 bridge sequences,
-for **3,396 checks** in total. Refresh the mail presentation cases with
+for **3,397 checks** in total. Refresh the mail presentation cases with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
 `mail_html_scenarios` example without changing the core dependency graph. The

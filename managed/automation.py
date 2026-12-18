@@ -270,7 +270,7 @@ def parent_gate(request, tasks):
                     'Submission round needs an auto-completed parent or the exact Claude PASS')
             require(submission_round(request['inputs']) == next_submission_round(effective_inputs(parent)),
                     'Submission continuation must execute exactly the next round')
-        elif link['purpose'] in {'shortnote-uplift', 'shortnote-closure', 'shortnote-value-uplift'}:
+        elif link['purpose'] in note_closure.UPLIFT_PURPOSES:
             # Repinning registers the replacement on the completed round as a revision.
             require(request['kind'] == 'shortnote' and parent['kind'] == 'shortnote'
                     and (parent['state'] == 'round-complete' or

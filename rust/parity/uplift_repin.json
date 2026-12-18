@@ -1,0 +1,12 @@
+[
+  {"purpose":"shortnote-uplift", "state":"superseded", "register":false},
+  {"purpose":"shortnote-uplift", "state":"held", "register":false},
+  {"purpose":"shortnote-closure", "state":"superseded", "register":false},
+  {"purpose":"shortnote-closure", "state":"held", "register":false},
+  {"purpose":"shortnote-value-uplift", "state":"superseded", "register":false},
+  {"purpose":"shortnote-value-uplift", "state":"held", "register":false},
+  {"purpose":"shortnote-uplift", "state":"round-complete", "register":true},
+  {"purpose":"shortnote-closure", "state":"revising", "register":true},
+  {"purpose":"shortnote-value-uplift", "state":"revising", "register":true},
+  {"purpose":"guard-continuation", "state":"held", "register":true}
+]

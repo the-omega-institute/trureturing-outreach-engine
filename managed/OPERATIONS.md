@@ -843,8 +843,11 @@ read/validation contracts, including review rubrics and parent authorization.
 
 A completed draft, missing-closure round or trivial round normally stays
 `round-complete` while its uplift waits. A workflow repin replaces the
-immutable request and moves the parent to `revising`. In that state only the
-child named by `data.continuation_id` may use the completed result. Admission
+immutable request. For uplift, closure and value-uplift children, it updates
+the registration only if the parent still names the old child and is
+`round-complete` or `revising`. A separate hold or supersession survives the
+repin. In `revising` only the child named by `data.continuation_id` may use the
+completed result. Admission
 checks every link, including through runtime guard continuations. The task
 kinds, purpose, uplift round, value-uplift count, previous result and result
 hash must still match.
@@ -853,13 +856,38 @@ With short notes enabled and the coordinator unpaused, the serialized writer
 automatically revisits unstarted short notes held for exactly
 `Shortnote uplift needs the completed previous round`. It rechecks the
 registered uplift and the queued policy gates before changing any pointer.
-Changed results, other registrations and evidence of execution or delivery
-leave the hold in place. Recovery shares the eight-per-run held repin budget.
+The parent must have entered its current run of `revising` events directly
+from `round-complete`. Missing or interrupted history, changed results, other
+registrations and evidence of execution or delivery leave the hold in place.
+Each run can recover up to eight uplifts, including any required repins,
+and separately repin up to eight held requests with mismatched pins.
 The writer records `Recovered registered shortnote uplift` on the queued
 event and, for stale pins, supersedes that request through the usual repin
 in the same transaction. Queue order and source links follow the successor.
 Reruns skip the recovered hold. No operator signature is needed. Normal
 execution, independent review and publication gates still apply.
+
+The `admission-skips` summary counts `uplift-refused:<category>`. The private
+ledger caches only a digest and category per native refusal. Unchanged inputs
+skip the helper after the queued gates pass. Recovery clears the entry.
+
+To inspect a standalone SQLite snapshot, build the release helper and run
+the following from the engine checkout with the intended policy checkout
+configured as for the coordinator.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release --bin outreach-creation-recovery
+python3 -m managed.control recover-uplifts --dry-run --ledger /path/to/state.sqlite3
+```
+
+Use a complete, inactive copy with all transactions checkpointed. The command
+opens it read-only and immutable, skips migrations and cached decisions, and
+uses only locally available workflow revisions. It prints JSON counts for
+all exact uplift holds, independent of tick capacity, pause and per-run limits.
+`would-recover` counts requests that can return to the queue unchanged.
+`would-repin` counts those requiring a replacement. Each `refused:<category>`
+counts holds that would remain, including `refused:parent-history` for missing
+or ineligible transitions. No IDs, task content or exception text are printed.
 
 ## Recover one short-note Zenodo publication
 

@@ -19,7 +19,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("recovery input exceeds bound".into());
     }
     let request = CanonValue::parse(&raw)?.into_value();
-    if request["schema"] == "outreach.uplift-recovery.v1" {
+    if request["schema"] == outreach_core::admission::UPLIFT_SCHEMA {
         let pin = &request["binding"];
         let binding = outreach_core::admission::Binding {
             source: pin["source_revision"]
@@ -43,7 +43,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let response = outreach_core::admission::uplift_recovery(
             &request["task"],
-            outreach_core::admission::UpliftLedger {
+            &outreach_core::admission::UpliftLedger {
                 parents: request["parents"].as_array().ok_or("missing parents")?,
                 events: request["events"].as_array().ok_or("missing events")?,
                 attempted: request["attempted"]
@@ -57,13 +57,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             request["pinned"].as_str(),
             &binding,
         );
-        println!(
-            "{}",
-            dumps(
-                &response.unwrap_or(Value::Null),
-                SerializeOptions::default()
-            )?
-        );
+        let response =
+            response.unwrap_or_else(|reason| object([("refused", outreach_core::string(reason))]));
+        println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
     if request["schema"] == outreach_core::shortnote_package::presentation::SCHEMA {

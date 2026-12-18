@@ -6,13 +6,43 @@ import random
 import subprocess
 from datetime import datetime, timedelta, timezone
 from ingestion import RUST, control, canonical
-from managed.tasks import validate_request
+from managed.tasks import Tasks, validate_request
 from managed.queue import digest, validate_packet
 from managed.note_closure import validate_gaps
 from managed.mailbox import instant
 from managed.reply_holding import validate_actions
 from managed.automation import parent_gate
 from types import SimpleNamespace
+
+
+def repinned_parents():
+    # Shared with the native writer test. Run both parent gates on the actual
+    # successor and the registration left behind by the Python writer.
+    for case in json.loads((RUST / 'parity/uplift_repin.json').read_text()):
+        purpose = case['purpose']
+        result = dict(outcome='completed', report='Synthetic note')
+        if purpose == 'shortnote-value-uplift':
+            result.update(value_assessment=dict(verdict='trivial'), formalization_gaps=[])
+        base = dict(schema_version=1, kind='shortnote', owner='fixture', source_revision='a'*40,
+                    workflow_hash='a'*64)
+        link = dict(task_id='parent', purpose=purpose, result_hash=digest(result))
+        inputs = dict(automation_parent=link, previous_result=result, note_round='uplift',
+                      note_value_uplifts=int(purpose == 'shortnote-value-uplift'))
+        tasks = Tasks(':memory:')
+        try:
+            note_round = 'draft' if purpose == 'shortnote-uplift' else 'uplift'
+            tasks.add(dict(base, id='parent', inputs=dict(note_round=note_round)))
+            tasks.add(dict(base, id='child', inputs=inputs))
+            before = tasks.update('parent', 1, case['state'], dict(result=result, continuation_id='child'))
+            child = tasks.repin('child', 1, 'b'*64, 'b'*40)
+            parent = tasks.get('parent')
+            if case['register']:
+                assert parent['state'] == 'revising' and parent['data']['continuation_id'] == child['id']
+            else:
+                assert parent == before
+            yield dict(request=child['request'], rows=[parent])
+        finally:
+            tasks.close()
 
 
 def uplift_parents():
@@ -189,6 +219,7 @@ def main():
         parent_cases.append(item)
     cases.extend(('parent', item) for item in parent_cases)
     cases.extend(('parent', item) for item in uplift_parents())
+    cases.extend(('parent', item) for item in repinned_parents())
     expected = []
     for family, value in cases:
         if family == 'instant':

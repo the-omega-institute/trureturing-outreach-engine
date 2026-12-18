@@ -3662,6 +3662,7 @@
     "admission-chain-local-kinds-saved",
     "admission-chain-local-kinds-two-groups",
     "admission-uplift-repin",
+    "admission-uplift-blocked-repin",
     "admission-uplift-recovery",
     "admission-queue-300-workflow-change",
     "admission-local-queue-300-workflow-change",

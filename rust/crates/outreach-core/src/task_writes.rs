@@ -180,8 +180,14 @@ impl Replay<'_> {
                             this.replace_row("pipeline_sources", index, row)?;
                         }
                     }
+                    let uplift = crate::gates::uplift_purpose(s(
+                        &old_request["inputs"]["automation_parent"]["purpose"],
+                    ));
                     for parent in this.rows("tasks").to_vec() {
-                        if parent["data"]["continuation_id"] == id {
+                        if parent["data"]["continuation_id"] == id
+                            && (!uplift
+                                || matches!(s(&parent["state"]), "round-complete" | "revising"))
+                        {
                             let mut data = parent["data"].clone();
                             data["continuation_id"] = string(&successor_id);
                             this.update(&parent, "revising", data)?;
@@ -323,6 +329,62 @@ pub(crate) fn source_staging_retry(row: &Value, now: f64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repin_preserves_unrelated_holds_and_supersessions() -> Result<()> {
+        let cases = outreach_canon::parse(include_str!("../../../parity/uplift_repin.json"))?;
+        let env = crate::Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        for case in array(&cases) {
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+            replay.restore()?;
+            let mut request = object([
+                ("schema_version", 1.into()),
+                ("id", string("parent")),
+                ("kind", string("shortnote")),
+                ("owner", string("fixture")),
+                ("source_revision", string("a".repeat(40))),
+                ("workflow_hash", string("a".repeat(64))),
+                ("inputs", object([])),
+            ]);
+            let parent = replay.write_task(Edit::Add(&request))?;
+            let data = object([("continuation_id", string("child"))]);
+            replay.update(&parent, "round-complete", data.clone())?;
+            request["id"] = string("child");
+            request["inputs"]["automation_parent"] = object([
+                ("purpose", case["purpose"].clone()),
+                ("task_id", parent["id"].clone()),
+                ("result_hash", string("a".repeat(64))),
+            ]);
+            replay.write_task(Edit::Add(&request))?;
+            if case["state"] != "round-complete" {
+                replay.update(&replay.task(&parent["id"])?, s(&case["state"]), data)?;
+            }
+            let before = replay.task(&parent["id"])?;
+            let successor = replay.write_task(Edit::Repin {
+                id: "child",
+                expected: 1,
+                source: &"b".repeat(40),
+                workflow: &"b".repeat(64),
+                policy: None,
+                reason: WORKFLOW_CHANGED,
+            })?;
+            let after = replay.task(&parent["id"])?;
+            if case["register"] == true {
+                assert_eq!(after["state"], "revising", "{case:?}");
+                assert_eq!(
+                    after["data"]["continuation_id"], successor["id"],
+                    "{case:?}"
+                );
+            } else {
+                assert_eq!(after, before, "{case:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_unavailable_staging_restarts_after_cooldown() {

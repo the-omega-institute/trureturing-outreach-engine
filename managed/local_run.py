@@ -117,17 +117,29 @@ def target(rows, task_id, takeover=False):
     return row
 
 
-def selection(rows, kinds=None, created=None):
+def _ordered(rows, kinds, created):
     created = created or {}
-    return sorted((r for r in rows if executable(r) and (kinds is None or r['kind'] in kinds)),
-                  key=lambda r: (r['kind'] not in {'reply', 'firstcontact'},
-                                 created.get(r['id'], r['updated']), r['id']))
+
+    def key(row):
+        kind = row['kind']
+        if kind in {'reply', 'research', 'firstcontact'}:
+            tier = 0
+        elif kind in {'mathesis', 'submission'} or (
+                kind == 'shortnote' and row['request']['inputs'].get('note_round') != 'draft'):
+            tier = 1
+        else:
+            tier = 2
+        return tier, created.get(row['id'], row['updated']), row['id']
+
+    return sorted((r for r in rows if kinds is None or r['kind'] in kinds), key=key)
 
 
-def failed_local_selection(rows, kinds=None):
-    return sorted((r for r in rows if failed_local(r) and
-                   (kinds is None or r['kind'] in kinds)),
-                  key=lambda r: (r['updated'], r['id']))
+def selection(rows, kinds=None, created=None):
+    return _ordered(filter(executable, rows), kinds, created)
+
+
+def failed_local_selection(rows, kinds=None, created=None):
+    return _ordered(filter(failed_local, rows), kinds, created)
 
 
 def workspace(row, root=control.ROOT):
@@ -892,7 +904,7 @@ def list_or_run(args, kinds, opts):
     with snapshot(releases, probe if args.action == 'run' else None) as (ledger, rows, created):
         if args.action == 'list':
             if args.failed_local:
-                for row in failed_local_selection(rows, kinds):
+                for row in failed_local_selection(rows, kinds, created):
                     recovery = row['data'].get('recovery') or {}
                     print(row['id'], row['kind'], recovery.get('error_class', ''),
                           recovery.get('reason', row['data'].get('reason', '')), sep='\t')

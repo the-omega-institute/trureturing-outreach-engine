@@ -746,6 +746,7 @@ def delivery_deadline(budget_seconds=900):
 class ZenodoRun:
     """Transport adapter for the native rate policy, shared by all notes in a run."""
     schema = 'outreach.zenodo-rate.v1'
+    checkpoint_errors = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
     def __init__(self, gh, client, *, probe=False):
         from managed.control import TAG
@@ -754,17 +755,31 @@ class ZenodoRun:
         self.diagnostics = []
         self.success = False
         self.stopped_error = None
-        self.flushed = self.write_failed = False
-        self.assets = w.recovery_policy(self.schema, assets=gh.rate_assets())
-        state = None
+        self.flushed = self.write_failed = self.unreadable = False
+        try:
+            self.assets = w.recovery_policy(self.schema, assets=gh.rate_assets())
+            self.plan = self._load()
+        except self.checkpoint_errors:
+            self.unreadable = True
+            self.plan = {'stop': True, 'checkpoint': False, 'public': ''}
+        self.public = self.plan['public']
+
+    def _load(self):
         if self.assets['latest']:
             with tempfile.TemporaryDirectory() as temp:
-                state = w.read(gh.download(TAG, self.assets['latest'], temp))
-            if not isinstance(state, dict):
-                raise ValueError('Invalid Zenodo rate checkpoint')
-            state.pop('diagnostics', None)
-        self.plan = w.recovery_policy(self.schema, state=state, observed_at=w.now(), probe=probe)
-        self.public = self.plan['public']
+                path = self.gh.download(self.tag, self.assets['latest'], temp)
+                try:
+                    state = w.read(path)
+                    if not isinstance(state, dict):
+                        raise ValueError('Invalid Zenodo rate checkpoint')
+                    state.pop('diagnostics', None)
+                    return w.recovery_policy(self.schema, state=state, observed_at=w.now(), probe=self.probe)
+                except (RuntimeError, ValueError):
+                    # Only a manual probe with a known inventory can repair a bad asset.
+                    if not self.probe:
+                        raise
+                    self.unreadable = True
+        return w.recovery_policy(self.schema, state=None, observed_at=w.now(), probe=self.probe)
 
     def request(self, method, path, *args):
         if self.stopped_error:
@@ -782,33 +797,49 @@ class ZenodoRun:
             raise
         finally:
             w._zenodo_probe.reset(token)
-            for error in errors:
-                if error.code == 429:
-                    self.stopped_error = error
-                self.plan = w.recovery_policy(
-                    self.schema, state=self.plan['state'], success=self.success, probe=self.probe,
-                    observed_at=getattr(error, 'observed_at', None) or w.now(),
-                    response={'method': method, 'path': urlsplit(path).path.removeprefix('/api'),
-                              'status': error.code, 'headers': error.headers})
-                self.diagnostics.append(self.plan['diagnostic'])
-                self.public = self.plan['public']
-                self.success = False
-                if self.plan['stop']:
+            try:
+                for error in errors:
+                    if error.code == 429:
+                        self.stopped_error = error
+                    self._observe(getattr(error, 'observed_at', None) or w.now(),
+                                  {'method': method, 'path': urlsplit(path).path.removeprefix('/api'),
+                                   'status': error.code, 'headers': error.headers})
+                    self.success = False
+                if self.stopped_error:
                     self.checkpoint()
-            errors.clear()
+            finally:
+                errors.clear()
         self.success = True
         return result
+
+    def _observe(self, observed_at, response=None):
+        try:
+            self.plan = w.recovery_policy(
+                self.schema, state=self.plan['state'], success=self.success, probe=self.probe,
+                observed_at=observed_at, response=response)
+        except self.checkpoint_errors:
+            # Keep the provider exception. A later observation can still
+            # produce a valid checkpoint, but never flush this stale plan.
+            self.write_failed = True
+            self.plan['checkpoint'] = False
+            return
+        self.public = self.plan['public']
+        if response is not None:
+            self.diagnostics.append(self.plan['diagnostic'])
 
     def checkpoint(self):
         # A 429 flushes immediately. Defer success until a completed POST's
         # recovery handle is durable, before synchronizing Pages.
         if self.flushed:
             return
-        if self.success and self.plan['state']['consecutive_429']:
-            self.plan = w.recovery_policy(self.schema, state=self.plan['state'], success=True,
-                                          observed_at=w.now())
         self.flushed = True
-        if self.plan['checkpoint']:
+        if self.success and self.plan['state']['consecutive_429']:
+            self._observe(w.now())
+        if self.unreadable:
+            if self.success:
+                self._persist()
+                self.unreadable = False
+        elif self.plan['checkpoint']:
             self._persist()
         # A later note receipt or Pages failure must not hide a rate response.
         self._report()
@@ -821,7 +852,7 @@ class ZenodoRun:
                 self.gh.save_rate(path)
             for old in self.assets['retire']:
                 self.gh.delete_asset(self.tag, old)
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        except self.checkpoint_errors:
             # An uncertain upload is reconciled by the next inventory. Keep
             # the original provider error and never repeat it in this run.
             self.write_failed = True
@@ -829,7 +860,7 @@ class ZenodoRun:
     def _report(self):
         from managed.run_log import OUTPUT
         emit = OUTPUT.get()
-        if emit and (self.public or self.probe or self.write_failed):
+        if emit and (self.public or self.probe or self.write_failed or self.unreadable):
             fields = [self.public] if self.public else []
             if self.diagnostics:
                 fields.append(f'responses={len(self.diagnostics)}')
@@ -837,16 +868,20 @@ class ZenodoRun:
                 fields.append('zenodo_probe=' + ('success' if self.success else 'failed'))
             if self.write_failed:
                 fields.append('zenodo_checkpoint=failed')
+            elif self.unreadable:
+                fields.append('zenodo_checkpoint=unreadable')
             emit('notes ' + ' '.join(fields))
 
-    def receipt(self, result):
+    def receipt(self, result, *, include_cooldown=True):
         self.checkpoint()
         if self.diagnostics:
             result['zenodo_diagnostics'] = self.diagnostics
-        if until := self.plan.get('zenodo_cooldown_until'):
+        if include_cooldown and (until := self.plan.get('zenodo_cooldown_until')):
             result['zenodo_cooldown_until'] = until
-            if result.get('status') != 'failed':
-                result['status'] = 'needs_attention'
+        if self.unreadable:
+            result['zenodo_checkpoint'] = 'unreadable'
+        if (self.unreadable or 'zenodo_cooldown_until' in result) and result.get('status') != 'failed':
+            result['status'] = 'needs_attention'
         if self.write_failed:
             result.update(status='failed', zenodo_checkpoint='failed')
         return result
@@ -866,9 +901,10 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
     if only_request is not None:
         planned = [row for row in planned if row['request'] == only_request]
     run = ZenodoRun(gh, zenodo)
+    has_publish = any(row['operation']['action'] == 'publish' for row in planned)
     if run.plan['stop']:
         planned = [row for row in planned if row['operation']['action'] != 'publish']
-    if any(row['operation']['action'] == 'publish' for row in planned) and zenodo is None:
+    elif has_publish and zenodo is None:
         raise ValueError('ZENODO_TOKEN is required before processing queued publications')
     if planned and pages is None:
         raise ValueError('PAGES_TOKEN is required before processing delivery requests')
@@ -955,7 +991,8 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
     return run.receipt({'processed': len(accepted), 'failed': failed, 'remaining': remaining,
                         'needs_attention': attention,
                         'status': 'needs_attention' if failed or attention else
-                        'dispatch_accepted' if accepted or projection_changed else 'idle'})
+                        'dispatch_accepted' if accepted or projection_changed else 'idle'},
+                       include_cooldown=has_publish)
 
 
 def handoff(catalog, gh):

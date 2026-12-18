@@ -132,30 +132,36 @@ mod tests {
     fn zenodo_adapter_outcome_vectors() {
         let cases = outreach_canon::parse(include_str!("../../../vectors/zenodo.json")).unwrap();
         for case in array(&cases["vectors"]) {
-            let mut response = object([
-                ("method", "GET".into()),
-                ("path", "/deposit/depositions/123".into()),
-                ("status", case["status"].clone()),
-            ]);
-            for (key, raw) in case["headers"].as_object().unwrap() {
-                response["headers"][key.to_ascii_lowercase()] = raw.clone();
-            }
-            let plan = rate::request(&object([
+            let mut input = object([
                 ("observed_at", case["now"].clone()),
-                ("response", response),
-            ]))
-            .unwrap();
-            let mut receipt = object([
-                ("status", "dispatch_accepted".into()),
-                (
-                    "zenodo_diagnostics",
-                    vec![plan["diagnostic"].clone()].into(),
-                ),
+                ("state", case["state"].clone()),
             ]);
+            if let Some(status) = case.get("status") {
+                let mut response = object([
+                    ("method", "GET".into()),
+                    ("path", "/deposit/depositions/123".into()),
+                    ("status", status.clone()),
+                ]);
+                for (key, raw) in case["headers"].as_object().unwrap() {
+                    response["headers"][key.to_ascii_lowercase()] = raw.clone();
+                }
+                input["response"] = response;
+            }
+            let plan = rate::request(&input).unwrap();
+            assert_eq!(
+                plan["state"]["not_before"],
+                case["expected"]["zenodo_cooldown_until"]
+            );
+            let mut receipt = object([("status", "dispatch_accepted".into())]);
+            if let Some(diagnostic) = plan.get("diagnostic") {
+                receipt["zenodo_diagnostics"] = vec![diagnostic.clone()].into();
+            }
             if plan["stop"] == true {
                 receipt["status"] = "needs_attention".into();
-                receipt["failed"] = vec![object([("zenodo_class", case["status"].clone())])].into();
-                receipt["needs_attention"] = vec![object([])].into();
+                if let Some(status) = case.get("status") {
+                    receipt["failed"] = vec![object([("zenodo_class", status.clone())])].into();
+                    receipt["needs_attention"] = vec![object([])].into();
+                }
                 receipt["zenodo_cooldown_until"] = plan["zenodo_cooldown_until"].clone();
             }
             assert_eq!(assess(&receipt).unwrap(), case["expected"]);

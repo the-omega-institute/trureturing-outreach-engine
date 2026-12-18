@@ -181,11 +181,18 @@ pub fn request(input: &Value) -> Result<Value> {
         result["diagnostic"] = diagnostic;
         if event["status"] == 429 {
             stop = true;
-            let fallback = ((15 * 60_i64) << consecutive.min(5)).min(MAX_WAIT);
-            // A failed early probe cannot shorten a provider's existing wait.
-            until = until.max(Some(hint.unwrap_or(now + fallback * SECOND)));
+            let backoff = now + ((15 * 60_i64) << consecutive.min(5)) * SECOND;
+            // Neither a short reset window nor an early probe can shorten the wait.
+            until = until.max(hint).max(Some(backoff));
             consecutive = consecutive.saturating_add(1);
         }
+    }
+    // Bound both provider hints and previously saved deadlines. Persist the
+    // correction so a legacy outlier cannot start another six hours on each load.
+    let latest = now + MAX_WAIT * SECOND;
+    if until.is_some_and(|t| t > latest) {
+        until = Some(latest);
+        result["checkpoint"] = true.into();
     }
     let deadline = until.map(utc_stamp_micros);
     result["state"] = object([
@@ -255,9 +262,35 @@ mod tests {
         assert_eq!(next["state"]["consecutive_429"], 2);
         assert_eq!(next["stop"], true);
         let late = request(&limited("36000", "1797555600")).unwrap();
-        assert_eq!(late["state"]["not_before"], "2026-12-18T10:00:00.250000Z");
+        assert_eq!(late["state"]["not_before"], "2026-12-18T06:00:00.250000Z");
+        assert_eq!(late["diagnostic"]["retry_after"], 36000);
         assert!(!s(&late["public"]).contains("secret"));
         assert_eq!(late["diagnostic"]["endpoint"], "files-delete");
+    }
+
+    #[test]
+    fn a_repaired_deadline_is_saved_once_and_expires() {
+        let mut input = limited("60", "1797552060");
+        let first = request(&input).unwrap();
+        assert_eq!(first["state"]["not_before"], "2026-12-18T00:15:00.250000Z");
+        input["response"] = Value::Null;
+        input["state"] = first["state"].clone();
+        input["state"]["not_before"] = "9999-12-31T23:59:59Z".into();
+        let repaired = request(&input).unwrap();
+        assert_eq!(repaired["checkpoint"], true);
+        assert_eq!(
+            repaired["state"]["not_before"],
+            "2026-12-18T06:00:00.250000Z"
+        );
+        input["state"] = repaired["state"].clone();
+        input["observed_at"] = "2026-12-18T06:00:00.249999Z".into();
+        let waiting = request(&input).unwrap();
+        assert_eq!(waiting["stop"], true);
+        assert_eq!(waiting["checkpoint"], false);
+        input["observed_at"] = repaired["state"]["not_before"].clone();
+        let ready = request(&input).unwrap();
+        assert_eq!(ready["stop"], false);
+        assert_eq!(ready["state"]["consecutive_429"], 1);
     }
 
     #[test]

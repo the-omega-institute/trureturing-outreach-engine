@@ -951,19 +951,33 @@ Zenodo HTTP 429 or 5xx format after the grace period.
 
 The first HTTP 429 stops all Zenodo traffic for the run. The notes step
 saves an account-wide UTC `not_before` in the newest `zenodo-rate-*.json`
-asset on the private `outreach-control` Release. It uses the later valid
-future time from `Retry-After` (seconds or HTTP date) and `X-RateLimit-Reset`
-(Unix seconds). Without a usable hint, consecutive 429s wait 15, 30, 60,
-120, 240 and then 360 minutes. The first successful response clears the
-streak. The per-note recovery clocks still apply.
+asset on the private `outreach-control` Release. Consecutive 429s wait at
+least 15, 30, 60, 120, 240 and then 360 minutes. A later `Retry-After`
+(seconds or HTTP date) or `X-RateLimit-Reset` (Unix seconds) can extend
+the wait up to six hours. A failed early probe cannot shorten an existing
+wait. If a saved deadline exceeds six hours from the current observation,
+the coordinator saves the corrected deadline once so it can expire.
+The first successful response clears the streak. The per-note recovery
+clocks still apply.
 
-During the wait, scheduled and manual publication report
-`zenodo_cooldown_until` and remain unresolved. Skipped notes keep their
-receipts and attempt budgets. For one read-only account check, dispatch
+During the wait, a drain that defers publication reports
+`zenodo_cooldown_until` and remains unresolved. Skipped notes keep their
+receipts and attempt budgets. The wait alone leaves an idle drain healthy.
+Promotions, Mathesis links and Pages synchronization continue.
+
+For one read-only account check, dispatch
 Coordinator with `action=notes`, `note_action=publish`, an existing `note_id`
 and `note_revision`, and `zenodo_probe=true`. This issues one GET without
 retries, enqueueing or publication. Even a successful probe leaves delivery
 unresolved. Use a normal dispatch or the next scheduled run to resume.
+
+If the receipt and public log show `zenodo_checkpoint=unreadable`, the
+drain defers publication and records `needs_attention`. Other work continues.
+Retry after a GitHub or native helper outage. If the inventory is readable
+but the newest rate asset is corrupt, a successful explicit probe can write
+a fresh generation. Alternatively, delete only the confirmed corrupt
+`zenodo-rate-*.json` asset from the private Release while the writer is
+idle. The next run reads the newest remaining generation, if any.
 
 The private checkpoint and run receipt record each 429 and 503 with
 method, endpoint class and rate headers. The public line shows the last

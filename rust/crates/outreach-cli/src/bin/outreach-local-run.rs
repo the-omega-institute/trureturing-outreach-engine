@@ -7,7 +7,8 @@ mod recovery;
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{
-        Candidate, MAX_FAILURES, Pool, credential_unavailable, failure_message, valid_origin,
+        Candidate, MAX_FAILURES, Pool, credential_unavailable, failure_message,
+        graph_access_origin, transient_marker, valid_msal_error, valid_origin,
     },
     object, string,
 };
@@ -23,7 +24,7 @@ use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn read() -> Result<Value> {
@@ -94,6 +95,16 @@ enum Attempt {
     Expired,
 }
 
+fn cooling_down(modified: io::Result<SystemTime>, now: Duration) -> bool {
+    let Some(at) = modified
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    else {
+        return false;
+    };
+    at <= now.saturating_add(CREDENTIAL_COOLDOWN) && now.saturating_sub(at) < CREDENTIAL_COOLDOWN
+}
+
 fn attempt(path: &Path) -> Attempt {
     let metadata = match path.symlink_metadata() {
         Ok(m) if m.is_file() && m.len() <= 4096 => m,
@@ -108,20 +119,13 @@ fn attempt(path: &Path) -> Attempt {
     else {
         return Attempt::Permanent;
     };
-    let transient = match value.get("transient") {
-        Some(flag) => flag == true,
-        None => credential_unavailable(&value),
-    };
-    if !transient {
+    if !transient_marker(&value) {
         return Attempt::Permanent;
     }
-    if let Ok(modified) = metadata.modified()
-        && let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH)
-        && wall_time().saturating_sub(since_epoch) >= CREDENTIAL_COOLDOWN
-    {
-        Attempt::Expired
-    } else {
+    if cooling_down(metadata.modified(), wall_time()) {
         Attempt::CoolingDown
+    } else {
+        Attempt::Expired
     }
 }
 
@@ -189,13 +193,23 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     if let Some(origin) = failure["origin"].as_str().filter(|s| valid_origin(s)) {
         value["origin"] = string(origin);
     }
-    if credential_unavailable(failure) {
-        value["transient"] = Value::Bool(true);
-        if class == "KeychainError"
+    let transient = credential_unavailable(failure);
+    if value["origin"].as_str().is_some_and(graph_access_origin) {
+        value["transient"] = Value::Bool(transient);
+        if transient
+            && class == "KeychainError"
             && let Some(status) = failure["keychain_status"].as_i64()
             && i32::try_from(status).is_ok()
         {
             value["keychain_status"] = Value::from(status);
+        }
+        if stage == "prepare"
+            && class == "GateError"
+            && let Some(code) = failure["msal_error"]
+                .as_str()
+                .filter(|s| valid_msal_error(s))
+        {
+            value["msal_error"] = string(code);
         }
     }
     // Only the matching worker can supply a provider diagnosis. Never copy
@@ -216,31 +230,48 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
             value["nyxid_message"] = string(reason);
         }
     }
-    // Serialize slot reuse across pools, including recovery writers that
-    // already hold the task lock. Readers see only complete private files.
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
-    let lock = File::open(&dir)?;
+    if install_failure(&dir, task, file, transient)? && worker {
+        let _ = fs::remove_file(detail);
+    }
+    Ok(())
+}
+
+fn install_failure(
+    dir: &Path,
+    task: &Candidate,
+    mut file: tempfile::NamedTempFile,
+    transient: bool,
+) -> Result<bool> {
+    // Serialize slot reuse across pools, including recovery writers that
+    // already hold the task lock. Readers see only complete private files.
+    let lock = File::open(dir)?;
     lock.lock()?;
+    let mut cooling = None;
     for number in 1..=MAX_FAILURES {
-        let path = marker(&dir, task, number);
+        let path = marker(dir, task, number);
         let installed = match attempt(&path) {
             Attempt::Expired => file.persist(path),
             Attempt::Missing => file.persist_noclobber(path),
+            Attempt::CoolingDown if !transient => {
+                cooling = Some(path);
+                continue;
+            }
             _ => continue,
         };
         match installed {
-            Ok(_) => {
-                if worker {
-                    let _ = fs::remove_file(detail);
-                }
-                break;
-            }
+            Ok(_) => return Ok(true),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => file = e.file,
             Err(e) => return Err(e.error.into()),
         }
     }
-    Ok(())
+    // A concurrent ordinary failure counts even if a cooldown took the last slot.
+    if let Some(path) = cooling {
+        file.persist(path)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn pool_nyx_message(message: &str) -> Option<&str> {
@@ -885,6 +916,89 @@ mod tests {
             .unwrap()
             .set_modified(modified - CREDENTIAL_COOLDOWN)
             .unwrap();
+    }
+
+    #[test]
+    fn cooldown_expires_on_invalid_or_stale_mtime() {
+        let now = Duration::from_secs(10_000);
+        let current = UNIX_EPOCH + now;
+        let tick = Duration::from_nanos(1);
+        assert!(!cooling_down(Err(io::ErrorKind::Unsupported.into()), now));
+        assert!(!cooling_down(Ok(UNIX_EPOCH - tick), now));
+        assert!(!cooling_down(Ok(current - CREDENTIAL_COOLDOWN), now));
+        assert!(cooling_down(Ok(current - CREDENTIAL_COOLDOWN + tick), now));
+        assert!(cooling_down(Ok(current + CREDENTIAL_COOLDOWN), now));
+        assert!(!cooling_down(Ok(current + CREDENTIAL_COOLDOWN + tick), now));
+    }
+
+    #[test]
+    fn ordinary_graph_failures_cannot_be_reclassified_as_legacy_sign_in() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let cancel = runs.join("stop");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        let mut gate = object([
+            ("stage", string("prepare")),
+            ("exception_class", string("GateError")),
+            ("origin", string("credentials.py:215 graph_access")),
+            (
+                "message",
+                string("Microsoft authenticated a different mailbox"),
+            ),
+            ("msal_error", string("invalid_grant\nprivate")),
+        ]);
+        for n in 1..=MAX_FAILURES {
+            record_failure(runs, &task, &cancel, &gate).unwrap();
+            let path = marker(&dir, &task, n);
+            let raw = fs::read_to_string(&path).unwrap();
+            let value = CanonValue::parse(&raw).unwrap().into_value();
+            assert_eq!(value["transient"], false);
+            assert!(value.get("msal_error").is_none());
+            expire(&path);
+            assert!(matches!(attempt(&path), Attempt::Permanent));
+            gate["message"] = string("Task preparation failed");
+        }
+        assert!(!available(runs, &task));
+    }
+
+    #[test]
+    fn only_an_ordinary_failure_can_replace_a_cooling_slot_when_full() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let cancel = runs.join("stop");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        let cooling = marker(&dir, &task, 2);
+        let mut outage = object([
+            ("stage", string("prepare")),
+            ("exception_class", string("ConnectTimeout")),
+            ("origin", string("credentials.py:225 graph_access")),
+        ]);
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        record_failure(runs, &task, &cancel, &outage).unwrap();
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        assert!(matches!(attempt(&cooling), Attempt::CoolingDown));
+        outage["exception_class"] = string("ReadTimeout");
+        record_failure(runs, &task, &cancel, &outage).unwrap();
+        assert!(
+            fs::read_to_string(&cooling)
+                .unwrap()
+                .contains("ConnectTimeout")
+        );
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        expire(&cooling);
+        assert!(!available(runs, &task));
+        for n in 1..=MAX_FAILURES {
+            let raw = fs::read_to_string(marker(&dir, &task, n)).unwrap();
+            assert_eq!(CanonValue::parse(&raw).unwrap().into_value(), failure());
+        }
     }
 
     #[test]

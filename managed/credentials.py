@@ -11,13 +11,14 @@ from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .cma import NoRedirect
-from .queue import require
+from .queue import GateError, require
 
 from .location import ENGINE_REPO, settings
 from .run_log import register_secret
@@ -40,6 +41,8 @@ def claims(token, allow_expired=False):
 TRANSIENT_STATUS = {502, 503, 504}
 RETRY_ATTEMPTS = 3
 RETRY_DELAYS = (2, 5)
+TRANSIENT_SIGN_IN = 'Microsoft requires interactive sign-in; no mailbox operation was attempted'
+RENEW_SIGN_IN = 'Microsoft sign-in must be renewed; no mailbox operation was attempted'
 
 
 def mask(value):
@@ -209,6 +212,9 @@ def _retryable_graph_error(error):
     if type(error).__module__ == 'requests.exceptions':
         from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
         return isinstance(error, (RequestsConnectionError, Timeout))
+    if type(error).__module__ == 'urllib3.exceptions':
+        from urllib3.exceptions import ProtocolError, TimeoutError as UrllibTimeout
+        return isinstance(error, (ProtocolError, UrllibTimeout))
     return isinstance(error, (OSError, IncompleteRead)) or type(error).__name__ == 'KeychainError'
 
 
@@ -218,29 +224,37 @@ def graph_access(cache, interactive=False, force_refresh=False):
     address = settings('mailbox')['account'].casefold()
     # The hosted SerializableTokenCache keeps its single attempt. Only retry
     # silent acquisition, never an interactive prompt or mailbox verification.
-    delays = RETRY_DELAYS if getattr(cache, '_outreach_keychain', False) is True else ()
+    local = getattr(cache, '_outreach_keychain', False) is True
+    delays = RETRY_DELAYS if local else ()
+    options = {'timeout': 30} if local else {}
     app = None
     for delay in (*delays, None):
         try:
             if app is None:
-                app = msal.PublicClientApplication(config['graph_client'],
-                                                  authority='https://login.microsoftonline.com/' + config['graph_tenant'],
-                                                  token_cache=cache)
+                app = msal.PublicClientApplication(
+                    config['graph_client'], authority='https://login.microsoftonline.com/' + config['graph_tenant'],
+                    token_cache=cache, **options)
             accounts = app.get_accounts(username=address)
-            result = app.acquire_token_silent(SCOPES, account=accounts[0],
-                                              force_refresh=force_refresh) if accounts else None
+            result = app.acquire_token_silent_with_error(
+                SCOPES, account=accounts[0], force_refresh=force_refresh) if accounts else None
         except Exception as exc:
             if delay is None or not _retryable_graph_error(exc):
                 raise
         else:
-            if delay is None or (result is not None and result.get('error') not in
-                                 ('temporarily_unavailable', 'server_error')):
+            transient = bool(accounts) and (
+                result is None or result.get('error') in ('temporarily_unavailable', 'server_error'))
+            if delay is None or not transient:
                 break
         time.sleep(delay)
-    if not result and interactive:
+    if interactive and (not result or 'access_token' not in result):
         result = app.acquire_token_interactive(SCOPES, login_hint=address, timeout=300)
-    require(result is not None and 'access_token' in result,
-            'Microsoft requires interactive sign-in; no mailbox operation was attempted')
+        transient = False
+    if not result or 'access_token' not in result:
+        failure = GateError(TRANSIENT_SIGN_IN if transient else RENEW_SIGN_IN)
+        code = result.get('error') if result else None
+        if isinstance(code, str) and re.fullmatch(r'[a-z_]{1,64}', code):
+            failure.msal_error = code
+        raise failure
     token = result['access_token']
     mask(token)
     from .mailbox import Graph

@@ -811,6 +811,10 @@ def pool_adapter(args, kinds, releases, opts):
             status = getattr(error, 'exit_status', None)
             if type(status) is int and -(2**31) <= status < 2**31:
                 fields['keychain_status'] = status
+        if graph_access and name == 'GateError':
+            code = getattr(error, 'msal_error', None)
+            if isinstance(code, str) and re.fullmatch(r'[a-z_]{1,64}', code):
+                fields['msal_error'] = code
         print(canonical({'task_id': key['id'], 'revision': key['revision'], **fields}), flush=True)
         if (cancel.exists() and not isinstance(error, CleanupUnconfirmed) and
                 error.args[:1] in (('Remote run interrupted',), ('Local Codex interrupted',))):

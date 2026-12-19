@@ -1147,18 +1147,37 @@ pub fn acknowledge(r: &mut Replay<'_>, value: &Value, secret: &[u8]) -> outreach
         r.control(value)
     })
 }
+fn historical_agent<'a>(data: &Value, entry: &'a Value) -> Option<&'a str> {
+    entry["agent_id"].as_str().filter(|agent| {
+        !agent.is_empty()
+            && entry["agent_id"] != data["agent_id"]
+            && !truth(&entry["cleanup"]["deleted"])
+            && entry
+                .get("cleanup_errors")
+                .is_none_or(|count| count.as_i64().is_some_and(|value| value < RETIRE_LIMIT))
+    })
+}
+
+fn history_position(row: &Value, agent: &str) -> Option<usize> {
+    if active(&row["state"]) {
+        return None;
+    }
+    let data = &row["data"];
+    let history = array(&data["execution_history"]);
+    let index = history
+        .iter()
+        .position(|entry| entry["agent_id"] == agent)?;
+    historical_agent(data, &history[index]).map(|_| index)
+}
+
 fn history_retire(
     r: &mut Replay<'_>,
     agents: &mut impl Agents,
     p: &mut impl DeliveryPorts,
-    original: &Value,
+    mut row: Value,
+    index: usize,
     permit: Persisted<RetireIntent>,
 ) -> StageResult<()> {
-    let mut row = r.task(&original["history_task"])?;
-    if active(&row["state"]) {
-        return Ok(());
-    }
-    let index = original["history_index"].as_u64().unwrap_or(0) as usize;
     let mut d = row["data"].clone();
     let mut entry = d["execution_history"][index].clone();
     match agents.retire(permit) {
@@ -1511,16 +1530,12 @@ pub fn advance(
             continue;
         }
         for (index, entry) in array(&row["data"]["execution_history"]).iter().enumerate() {
-            if !truth(&entry["agent_id"])
-                || entry["agent_id"] == row["data"]["agent_id"]
-                || truth(&entry["cleanup"]["deleted"])
-                || n(&entry["cleanup_errors"]) >= 3
-            {
+            let Some(agent) = historical_agent(&row["data"], entry) else {
                 continue;
-            }
+            };
             let id = format!("{}-history-{index}", s(&row["id"]));
             let intent = RetireIntent {
-                agent: s(&entry["agent_id"]).into(),
+                agent: agent.into(),
                 key: format!(
                     "outreach-retire-history-{}-{index}",
                     s(&row["request_hash"])
@@ -1531,11 +1546,11 @@ pub fn advance(
                 previous: entry.get("cleanup").cloned().unwrap_or(Value::Null),
                 now: r.clock_value.clone(),
             };
-            historical.insert(id.clone(), Persisted::saved(intent, p, &r.tables)?);
+            // Bind to the saved input now, but handle a failed permit in its own unit.
+            historical.insert(id.clone(), Persisted::saved(intent, p, &r.tables));
             rows.push(object([
                 ("id", string(id)),
                 ("history_task", row["id"].clone()),
-                ("history_index", index.into()),
             ]));
         }
     }
@@ -1710,9 +1725,15 @@ pub fn advance(
                     runtime.defer(key);
                     return Ok(());
                 }
-                if active(&r.task(&original["history_task"])?["state"]) {
+                let Some(permit) = historical.remove(key) else {
                     return Ok(());
-                }
+                };
+                let permit = permit?;
+                let row = r.task(&original["history_task"])?;
+                // A repin can replace the task data after the permit was saved.
+                let Some(index) = history_position(&row, &permit.intent().agent) else {
+                    return Ok(());
+                };
                 if !retirement_budget.allow(r, pool.as_ref()) {
                     return Ok(());
                 }
@@ -1721,15 +1742,12 @@ pub fn advance(
                     return Ok(());
                 }
                 retired += 1;
-                if let Some(permit) = historical.remove(key) {
-                    let started = retirement_budget.limit.map(|_| runtime.now());
-                    let outcome = history_retire(r, agents, p, original, permit);
-                    if let Some(started) = started {
-                        retirement_budget.elapsed += (runtime.now() - started).max(0.);
-                    }
-                    outcome?;
+                let started = retirement_budget.limit.map(|_| runtime.now());
+                let outcome = history_retire(r, agents, p, row, index, permit);
+                if let Some(started) = started {
+                    retirement_budget.elapsed += (runtime.now() - started).max(0.);
                 }
-                return Ok(());
+                return outcome;
             }
             if !p.allow("advance", s(&original["id"]))
                 || (runtime.tick() && runtime.now() >= runtime.limit())
@@ -1963,7 +1981,40 @@ pub fn advance(
         if runtime.end_task(&mut r.tables, &unit_outcome) {
             retired = retired_before;
         }
-        unit_outcome?;
+        if let Err(e) = unit_outcome {
+            if original.get("history_task").is_none() || !ordinary(&e) {
+                return Err(e);
+            }
+            eprintln!(
+                "history-retire {:.128} {:.80}",
+                s(&original["id"]),
+                s(&e.summary["type"])
+            );
+        }
     }
     Ok(())
+}
+
+#[test]
+fn history_rechecks_the_saved_agent_after_queue_changes() {
+    let mut row = outreach_canon::decode_json(
+        r#"{"state":"queued","data":{"execution_history":[
+            {"agent_id":"agt_gone"},{"agent_id":"agt_live"},
+            {"agent_id":"agt_deleted"},{"agent_id":"agt_moved"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(history_position(&row, "agt_moved"), Some(3));
+    let history = row["data"]["execution_history"].as_array_mut().unwrap();
+    history.remove(0);
+    history.swap(0, 2);
+    history[1]["cleanup"] = object([("deleted", true.into())]);
+    row["data"]["agent_id"] = string("agt_live");
+    assert_eq!(history_position(&row, "agt_gone"), None);
+    assert_eq!(history_position(&row, "agt_live"), None);
+    assert_eq!(history_position(&row, "agt_deleted"), None);
+    assert_eq!(history_position(&row, "agt_moved"), Some(0));
+    row["data"]["execution_history"][0]["cleanup_errors"] = string("invalid");
+    assert_eq!(history_position(&row, "agt_moved"), None);
+    row["data"] = object([]);
+    assert_eq!(history_position(&row, "agt_moved"), None);
 }

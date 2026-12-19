@@ -3894,15 +3894,33 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     # Historical Agent cleanup joins the same fair work queue. Keeping a
     # separate trailing pass left it permanently behind live work as well.
     history_rows=[];history_retired=0
+    def history_error(key,exc):
+        if hasattr(ledger,'connector_errors'):
+            ledger.connector_errors.append({'connector':'history-retire','task_id':key,
+                                            'error':type(exc).__name__+': '+str(exc)[:300]})
+        else:
+            print('history-retire',key[:128],type(exc).__name__[:80],file=sys.stderr)
+    def historical_agent(data,entry):
+        agent=entry.get('agent_id')
+        return (isinstance(agent,str) and agent and agent!=data.get('agent_id') and
+                not (entry.get('cleanup') or {}).get('deleted') and entry.get('cleanup_errors',0)<3)
     for row in stage_rows:
         if row['state'] in ACTIVE:continue
         data=row['data']
-        for index,entry in enumerate(data.get('execution_history',[])):
-            if (not entry.get('agent_id') or entry['agent_id']==data.get('agent_id') or
-                    (entry.get('cleanup') or {}).get('deleted') or
-                    entry.get('cleanup_errors',0)>=3):continue
-            history_rows.append({'id':row['id']+'-history-'+str(index),
-                                 'history_task':row['id'],'history_index':index})
+        history=data.get('execution_history',[])
+        if not isinstance(history,list):
+            history_error(row['id'],TypeError('Invalid execution history'))
+            continue
+        for index,entry in enumerate(history):
+            key=row['id']+'-history-'+str(index)
+            try:
+                if not historical_agent(data,entry):continue
+            except Exception as exc:
+                history_error(key,exc)
+                continue
+            history_rows.append({'id':key,
+                                 'history_task':row['id'],'history_agent':entry['agent_id'],
+                                 'history_key':'outreach-retire-history-'+row['request_hash']+'-'+str(index)})
     def local_rows():
         candidates = [r for r in stage_rows if local_queued(r, routes)
                       and config['kinds'].get(r['kind'])] if routes else []
@@ -3978,36 +3996,41 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         updates.append(row['id'])
         return True
 
-    for original in advance_rows():
-        if 'history_task' in original:
+    def retire_history(original):
+        nonlocal history_retired
+        try:
             if history_retired>=RETIRE_HISTORY_PER_TICK:
                 if tick:tick.pending.setdefault('advance',[]).append(original['id'])
-                continue
+                return
             row=tasks.get(original['history_task']);data=dict(row['data'])
-            if row['state'] in ACTIVE:continue
-            if not retirement_ready():continue
-            history=list(data.get('execution_history',[]));index=original['history_index'];entry=dict(history[index])
+            if row['state'] in ACTIVE:return
+            # Local workflow repinning can replace the staged task's data.
+            history=list(data.get('execution_history',[]))
+            index=next((i for i,item in enumerate(history)
+                        if isinstance(item,dict) and item.get('agent_id')==original['history_agent']),None)
+            if index is None or not historical_agent(data,history[index]) or not retirement_ready():return
+            entry=dict(history[index])
             retry_sandbox=retire_sandbox(entry)
             cleanup=entry.get('cleanup') or {}
             # A row that is not due keeps its revision: no bookkeeping write.
-            if retry_sandbox and tasks.clock()<cleanup.get('next_at',0):continue
+            if retry_sandbox and tasks.clock()<cleanup.get('next_at',0):return
             if retry_sandbox in deferred_sandboxes:
                 retry_at=max(cleanup.get('next_at',0),deferred_sandboxes[retry_sandbox])
                 entry['cleanup']={**cleanup,'next_at':retry_at}
                 history[index]=entry;data['execution_history']=history
                 tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
                 retire_deferred(original['id'],retry_sandbox,retry_at)
-                continue
+                return
             history_retired+=1
             with retirement_time():
-                key='outreach-retire-history-'+row['request_hash']+'-'+str(index)
+                key=original['history_key']
                 if isinstance(getattr(ledger,'_cma_journal',None),cma_journal.Journal):
                     try:cma_journal.checkpoint(ledger,'history-retire',key,row)
                     except Exception as exc:
                         # No CMA attempt occurred. Leave the entry due for the next tick.
-                        print('history-retire checkpoint failed '+type(exc).__name__,file=sys.stderr)
+                        history_error(original['id'],exc)
                         if tick:tick.pending.setdefault('advance',[]).append(original['id'])
-                        continue
+                        return
                 inputs_bundle.delete_bundle(cma,entry,task=row['id'],tick=tick)
                 retire_started=advance_clock();retire_timed_out=False
                 try:
@@ -4028,6 +4051,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                     retire_deferred(original['id'],retry_sandbox,entry['cleanup']['next_at'])
             history[index]=entry;data['execution_history']=history
             tasks.update(row['id'],row['revision'],row['state'],data);ledger.save()
+        except Exception as exc:
+            history_error(original['id'],exc)
+
+    for original in advance_rows():
+        if 'history_task' in original:
+            retire_history(original)
             continue
         row=tasks.get(original['id']);data=dict(row['data'])
         if row['state']=='superseded' and data.get('reason') not in (WORKFLOW_PIN_MISMATCH, LEGACY_SOURCE_PIN):continue

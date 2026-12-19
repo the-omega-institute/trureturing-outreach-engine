@@ -1,11 +1,13 @@
 """Retire replaced attempts without touching current or active execution."""
 import unittest
+from unittest.mock import patch
 
 from managed import control
 from managed.tasks import ACTIVE
 from managed.tick import Tick
 from test_sandbox_pool import PoolFixture
 from test_cma_agent_cleanup import LifecycleCMA
+from test_tasks import request
 
 
 class HistoryRetirementTests(PoolFixture, unittest.TestCase):
@@ -50,6 +52,57 @@ class HistoryRetirementTests(PoolFixture, unittest.TestCase):
         self.history_row('deleted', [{'agent_id': 'agt_deleted', 'cleanup': {'deleted': True}}, {}])
         self.tick()
         self.assertEqual(self.cma.retire_calls, [])
+
+    def test_local_repin_drops_requeued_note_history_before_retirement(self):
+        self.cfg.update(paused=False, kinds={'shortnote': True})
+        self.cfg['sandbox_pool'].update(local_kinds=['shortnote'], groups=[])
+        tasks = self.ledger.tasks
+        row = tasks.add({**request('retry', kind='shortnote'), 'workflow_hash': 'a'*64})
+        # The queued shape produced by requeue-failed, with no live handles.
+        tasks.update(row['id'], row['revision'], 'queued', {
+            'execution_restart': 'operator-synthetic', 'execution_history': [{'agent_id': 'agt_prior'}]})
+        self.tick()
+        old = tasks.get(row['id'])
+        self.assertEqual(old['state'], 'superseded')
+        self.assertNotIn('execution_history', old['data'])
+        self.assertEqual(tasks.get(old['data']['successor'])['state'], 'queued')
+        self.assertFalse(self.cma.retire_calls)
+        self.assertFalse(self.ledger.connector_errors)
+
+    def test_recheck_identity_and_eligibility_before_retiring_moved_entry(self):
+        row = self.history_row('changed', [{'agent_id': 'agt_'+name}
+                                           for name in ('gone', 'live', 'deleted', 'moved')])
+        current = [{'agent_id': 'agt_moved'}, {'agent_id': 'agt_live'},
+                   {'agent_id': 'agt_deleted', 'cleanup': {'deleted': True}}, {'agent_id': 'agt_new'}]
+        units = control.units
+        def changed(ledger, lane, rows, **kwargs):
+            if lane == 'advance':
+                ledger.tasks.update(row['id'], row['revision'], row['state'],
+                                    {'execution_history': current, 'agent_id': 'agt_live'})
+            yield from units(ledger, lane, rows, **kwargs)
+        with patch.object(control, 'units', changed):
+            self.tick()
+        self.assertEqual(self.cma.retire_calls, [('agt_moved',
+            'outreach-retire-history-'+row['request_hash']+'-3', None)])
+        history = self.ledger.tasks.get(row['id'])['data']['execution_history']
+        self.assertTrue(history[0]['cleanup']['deleted'])
+        self.assertEqual(history[1:], current[1:])
+        self.assertFalse(self.ledger.connector_errors)
+
+    def test_bundle_error_is_bounded_and_later_retirement_runs(self):
+        row = self.history_row('bundle', [{'agent_id': 'agt_bad'}, {'agent_id': 'agt_good'}])
+        with patch.object(control.inputs_bundle, 'delete_bundle', side_effect=[ValueError('x'*400), None]):
+            self.tick()
+        self.assertEqual(self.ledger.connector_errors, [{
+            'connector': 'history-retire', 'task_id': row['id']+'-history-0', 'error': 'ValueError: '+'x'*300}])
+        self.assertEqual([call[0] for call in self.cma.retire_calls], ['agt_good'])
+
+    def test_bad_history_entry_does_not_block_staging_its_neighbor(self):
+        self.history_row('malformed', [{'agent_id': 'agt_bad', 'cleanup_errors': 'invalid'},
+                                       {'agent_id': 'agt_good'}])
+        self.tick()
+        self.assertEqual(self.ledger.connector_errors[0]['task_id'], 'malformed-history-0')
+        self.assertEqual([call[0] for call in self.cma.retire_calls], ['agt_good'])
 
     def test_exception_is_bounded_and_does_not_stop_later_entries_or_rows(self):
         row = self.history_row('failure', [{'agent_id': 'agt_bad'}, {'agent_id': 'agt_good'}])

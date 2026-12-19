@@ -171,7 +171,10 @@ fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
 // A submission receipt alone can be private. Only the public readback and
 // publication fields can supply a citable identifier, never the envelope.
 fn public_id(record: &Value) -> Option<String> {
-    if let Some(id) = record["id"].as_str().filter(|id| !id.trim().is_empty()) {
+    if let Some(id) = record["id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && !id.contains("://"))
+    {
         return Some(id.to_owned());
     }
     let doi = s(&record["doi"]);
@@ -179,7 +182,31 @@ fn public_id(record: &Value) -> Option<String> {
         return Some(format!("https://doi.org/{doi}"));
     }
     let url = crate::prior_work_evidence::public_url(&record["url"], "");
-    (!url.is_empty() && !url.contains(['?', '#'])).then_some(url)
+    let authority = url.split_once("://")?.1.split('/').next()?;
+    let host = authority
+        .split(':')
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!url.contains(['?', '#', '\\'])
+        && !authority.contains('%')
+        && host != "github.com"
+        && !host.ends_with(".github.com"))
+    .then_some(url)
+}
+
+fn receipt_id(delivery: &Value) -> Option<String> {
+    let publication = &delivery["publication"];
+    if publication["public"] != true
+        || delivery["version"].as_u64().unwrap_or(0) == 0
+        || publication["version"] != delivery["version"]
+        || publication
+            .get("state")
+            .is_some_and(|state| state != "published")
+    {
+        return None;
+    }
+    public_id(publication)
 }
 
 pub fn resolve(input: &Value) -> Result<Value> {
@@ -191,11 +218,27 @@ pub fn resolve(input: &Value) -> Result<Value> {
     let drafts = super::Drafts::new(input);
     // Even a disposable duplicate cannot release a result owned by a live chain.
     // Check the entire ledger before filtering by source, lineage or display cap.
-    let protected: BTreeSet<_> = rows
-        .iter()
-        .filter(|row| row["kind"] == "shortnote" && drafts.active(row) && !drafts.disposable(row))
-        .map(result_id)
-        .collect();
+    let mut protected = BTreeSet::new();
+    let mut requested = BTreeMap::new();
+    for row in rows {
+        if row["kind"] != "shortnote"
+            || !drafts.active(row)
+            || (row["minimal"] != true && drafts.disposable(row))
+        {
+            continue;
+        }
+        let inputs = &row["request"]["inputs"];
+        let mut problems = field_ids(&[inputs, &inputs["pipeline"], &inputs["result"]]);
+        let rid = result_id(row);
+        if !rid.is_empty() {
+            protected.insert(rid.to_owned());
+            problems.remove(rid); // Already displayed as result_id.
+        }
+        if !problems.is_empty() {
+            protected.extend(problems.iter().cloned());
+            requested.insert(s(&row["id"]), problems);
+        }
+    }
     let own = lineage(rows, current);
     let source = keys(current, &input["posing"]);
     let i = &current["request"]["inputs"];
@@ -224,6 +267,9 @@ pub fn resolve(input: &Value) -> Result<Value> {
             if !result_id(row).is_empty() {
                 ids.insert(result_id(row).to_owned());
             }
+            if let Some(problems) = requested.get(s(&row["id"])) {
+                ids.extend(problems.iter().cloned());
+            }
             ids.extend(
                 array(&row["reviewed"])
                     .iter()
@@ -233,6 +279,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
         }
     }
     let mut entries = Vec::new();
+    let mut skipped = input["skipped"].as_u64().unwrap_or_default();
     for row in rows {
         let id = s(&row["id"]);
         if own.contains(id) || row["state"] == "superseded" {
@@ -249,10 +296,9 @@ pub fn resolve(input: &Value) -> Result<Value> {
             if covered.is_empty() {
                 covered = field_ids(&[publication]);
             }
-            public = public_id(&delivery["collected_paper"])
-                .or_else(|| public_id(&delivery["publication"]));
+            public = public_id(&delivery["collected_paper"]).or_else(|| receipt_id(delivery));
         }
-        if matches!(s(&publication["phase"]), "published" | "delivered") {
+        if publication["phase"] == "published" {
             covered.extend(field_ids(&[publication]));
             public = public.or_else(|| public_id(publication));
         }
@@ -266,8 +312,14 @@ pub fn resolve(input: &Value) -> Result<Value> {
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         );
+        if let Some(problems) = requested.get(id) {
+            covered.extend(problems.iter().cloned());
+        }
         covered.retain(|p| !own_ids.contains(p) && (siblings.contains(id) || ids.contains(p)));
         if !sibling && covered.is_empty() {
+            if row["minimal"] == true {
+                skipped = skipped.saturating_add(1);
+            }
             continue;
         }
         let mut entry = object([
@@ -313,8 +365,8 @@ pub fn resolve(input: &Value) -> Result<Value> {
         entries.push(((priority, rid, id), entry));
     }
     entries.sort_by_key(|(key, _)| *key);
-    let omitted = entries.len().saturating_sub(LIMIT);
-    Ok(object([
+    let omitted = skipped.saturating_add(entries.len().saturating_sub(LIMIT) as u64);
+    let mut inventory = object([
         (
             "scope",
             string(if source.is_empty() {
@@ -328,7 +380,11 @@ pub fn resolve(input: &Value) -> Result<Value> {
             Value::Array(entries.into_iter().take(LIMIT).map(|(_, e)| e).collect()),
         ),
         ("omitted", omitted.into()),
-    ]))
+    ]);
+    if skipped > 0 {
+        inventory["skipped"] = skipped.into();
+    }
+    Ok(inventory)
 }
 
 #[cfg(test)]
@@ -386,6 +442,72 @@ mod tests {
         assert_eq!(ids(&uplift), ["Y", "R"]);
         assert_eq!(ids(&inventory("X", rows)?), ["Y"]);
         Ok(())
+    }
+
+    #[test]
+    fn incomplete_evidence_and_display_limit_both_count_as_omissions() -> Result<()> {
+        let mut rows = vec![note("mine", &[])];
+        for n in 0..=LIMIT {
+            rows.push(note(&format!("draft-{n}"), &[]));
+        }
+        let mut partial = note("unknown", &[]);
+        partial["kind"] = "mathesis".into();
+        partial["minimal"] = true.into();
+        rows.push(partial);
+        let inv = resolve(&object([
+            ("task_id", "mine".into()),
+            ("tasks", Value::Array(rows)),
+            ("skipped", 2.into()),
+        ]))?;
+        assert_eq!(array(&inv["entries"]).len(), LIMIT);
+        assert_eq!(inv["skipped"], 3);
+        assert_eq!(inv["omitted"], 4);
+        Ok(())
+    }
+
+    #[test]
+    fn active_requests_protect_every_problem_before_filtering() -> Result<()> {
+        let mut runner = note("runner", &[]);
+        runner["state"] = "running".into();
+        let inputs = &mut runner["request"]["inputs"];
+        inputs["problem_ids"] = Value::Array(vec!["q".into(), "runner".into()]);
+        inputs["pipeline"] = object([("problem_id", "r".into())]);
+        inputs["result"] = object([("result_ids", Value::Array(vec!["s".into()]))]);
+        let mut gone = note("gone", &[]);
+        gone["state"] = "superseded".into();
+        gone["request"]["inputs"]["problem_id"] = "free".into();
+        let mut rows = vec![note("mine", &[]), runner, gone];
+        for id in ["q", "r", "s", "free"] {
+            let mut draft = note(id, &[]);
+            draft["replaceable"] = true.into();
+            rows.push(draft);
+        }
+        let inv = inventory("mine", rows)?;
+        let entries = array(&inv["entries"]);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0]["result_id"], "runner");
+        assert_eq!(array(&entries[0]["problem_ids"]), ["q", "r", "s"]);
+        for entry in entries {
+            assert_eq!(entry["replaceable"], entry["result_id"] == "free");
+            assert!(entry.get("published").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_release_urls_are_never_public_identifiers() {
+        for host in [
+            "github.com",
+            "GitHub.COM.:443",
+            "api.github.com",
+            "%67ithub.com",
+        ] {
+            let url = string(format!(
+                "https://{host}/owner/private/releases/download/v1/note.pdf"
+            ));
+            assert_eq!(public_id(&object([("url", url.clone())])), None);
+            assert_eq!(public_id(&object([("id", url)])), None);
+        }
     }
 
     #[test]

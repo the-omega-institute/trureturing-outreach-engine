@@ -1255,6 +1255,8 @@ def task_prompt(row,github=None,oracle_capacity=None,*,context=None):
                 'including the explicit --via-service user_service_id; never read a raw token:\n'
                 +canonical(github)+'\n') if github else ''
     capacity_line=oracle_capacity_line(oracle_capacity)
+    instructions = row['request'].get('inputs', {}).get('instructions')
+    has_inventory_rule = isinstance(instructions, str) and note_revisions.SIBLING_INVENTORY_MARKER in instructions
     policy_revision = row['request'].get('policy_revision')
     if policy_revision:
         staging = f"""Stage engine source from https://github.com/{ENGINE_REPO} at source_revision
@@ -1564,8 +1566,7 @@ Fetch and verify that exact template; record its provenance in private evidence.
 ''' + note_revisions.LOCATOR_INSTRUCTION + '''
 ''' + note_revisions.ATTRIBUTION_INSTRUCTION + '''
 ''' + note_revisions.PROBLEM_STATEMENT_INSTRUCTION + '''
-''' + ('' if row['request'].get('inputs', {}).get('instructions') == note_revisions.INSTRUCTIONS
-       else note_revisions.SIBLING_INVENTORY_INSTRUCTION) + '''
+''' + ('' if has_inventory_rule else note_revisions.SIBLING_INVENTORY_INSTRUCTION) + '''
 Use research-paper-writing-rigor for a note. If it is not preinstalled, read the published skill
 (guid a22344ff-4cf3-4ea7-a22e-2f0f98792c10) and its reference files through the CMA ornn-api
 service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local install alone

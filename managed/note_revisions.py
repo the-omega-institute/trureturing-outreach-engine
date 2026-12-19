@@ -46,8 +46,9 @@ PROBLEM_STATEMENT_INSTRUCTION = (
     "Every theorem, proposition and corollary statement must be readable on its own: define each "
     "notation, set and quantity it uses, and never refer to a part only by its letter."
 )
+SIBLING_INVENTORY_MARKER = "For short notes, check the sibling inventory."
 SIBLING_INVENTORY_INSTRUCTION = (
-    "For short notes, check the sibling inventory. The problems listed in this task's own request "
+    f"{SIBLING_INVENTORY_MARKER} The problems listed in this task's own request "
     "always belong to this task, even when listed with own_problem=true. Keep them in problem_ids. "
     "If scope is not 'same source and input IDs' or omitted > 0, treat unlisted same-source problems "
     "as owned by another note. This includes 'input IDs only' and 'unavailable'. "

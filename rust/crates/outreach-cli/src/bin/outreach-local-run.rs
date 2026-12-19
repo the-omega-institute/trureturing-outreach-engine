@@ -6,13 +6,15 @@ mod issues;
 mod recovery;
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
-    local_pool::{Candidate, MAX_FAILURES, Pool, failure_message, valid_origin},
+    local_pool::{
+        Candidate, MAX_FAILURES, Pool, credential_unavailable, failure_message, valid_origin,
+    },
     object, string,
 };
 use outreach_live::local_run::{
     BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
     RESERVATION, RemotePreflight, Reservation, Result, Run, check_command_patterns, monotonic,
-    safe_id, wait,
+    safe_id, wait, wall_time,
 };
 use std::{
     collections::BTreeSet,
@@ -21,7 +23,7 @@ use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 fn read() -> Result<Value> {
@@ -81,6 +83,46 @@ fn attempt_dir(dir: &Path) -> Result<PathBuf> {
 
 fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
     dir.join(format!("r{}-{number}", task.revision))
+}
+
+const CREDENTIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+enum Attempt {
+    Missing,
+    Permanent,
+    CoolingDown,
+    Expired,
+}
+
+fn attempt(path: &Path) -> Attempt {
+    let metadata = match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() <= 4096 => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Attempt::Missing,
+        _ => return Attempt::Permanent,
+    };
+    // Empty, malformed and unreadable markers still consume a slot.
+    let Some(value) = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| CanonValue::parse(&raw).ok())
+        .map(CanonValue::into_value)
+    else {
+        return Attempt::Permanent;
+    };
+    let transient = match value.get("transient") {
+        Some(flag) => flag == true,
+        None => credential_unavailable(&value),
+    };
+    if !transient {
+        return Attempt::Permanent;
+    }
+    if let Ok(modified) = metadata.modified()
+        && let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH)
+        && wall_time().saturating_sub(since_epoch) >= CREDENTIAL_COOLDOWN
+    {
+        Attempt::Expired
+    } else {
+        Attempt::CoolingDown
+    }
 }
 
 // The adapter creates a fresh cancellation path for each invocation. Its
@@ -147,6 +189,15 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     if let Some(origin) = failure["origin"].as_str().filter(|s| valid_origin(s)) {
         value["origin"] = string(origin);
     }
+    if credential_unavailable(failure) {
+        value["transient"] = Value::Bool(true);
+        if class == "KeychainError"
+            && let Some(status) = failure["keychain_status"].as_i64()
+            && i32::try_from(status).is_ok()
+        {
+            value["keychain_status"] = Value::from(status);
+        }
+    }
     // Only the matching worker can supply a provider diagnosis. Never copy
     // arbitrary fields from a file in a run directory into the marker.
     let worker = matches!(stage, "remote" | "cleanup")
@@ -165,11 +216,20 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
             value["nyxid_message"] = string(reason);
         }
     }
-    // Install complete, owner-only markers without a read/modify/write race.
+    // Serialize slot reuse across pools, including recovery writers that
+    // already hold the task lock. Readers see only complete private files.
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     writeln!(file, "{}", dumps(&value, SerializeOptions::default())?)?;
+    let lock = File::open(&dir)?;
+    lock.lock()?;
     for number in 1..=MAX_FAILURES {
-        match file.persist_noclobber(marker(&dir, task, number)) {
+        let path = marker(&dir, task, number);
+        let installed = match attempt(&path) {
+            Attempt::Expired => file.persist(path),
+            Attempt::Missing => file.persist_noclobber(path),
+            _ => continue,
+        };
+        match installed {
             Ok(_) => {
                 if worker {
                     let _ = fs::remove_file(detail);
@@ -340,13 +400,17 @@ fn available(runs: &Path, task: &Candidate) -> bool {
         return false;
     };
     let dir = runs.join(&task.id);
-    if dir.join(RESERVATION).symlink_metadata().is_ok()
-        || dir.join("staged.json").exists()
-        || marker(&attempts, task, MAX_FAILURES)
-            .try_exists()
-            .unwrap_or(true)
-    {
+    if dir.join(RESERVATION).symlink_metadata().is_ok() || dir.join("staged.json").exists() {
         return false;
+    }
+    let mut expired = false;
+    for number in 1..=MAX_FAILURES {
+        match attempt(&marker(&attempts, task, number)) {
+            Attempt::CoolingDown => return false,
+            Attempt::Expired => expired = true,
+            Attempt::Permanent if number == MAX_FAILURES && !expired => return false,
+            _ => {}
+        }
     }
     unlocked(&dir)
 }
@@ -811,6 +875,127 @@ mod tests {
         fs::write(dir.join(RESERVATION), "secret").unwrap();
         check("second", "Cannot read local reservation");
         assert_eq!(fs::read_to_string(dir.join(RESERVATION)).unwrap(), "secret");
+    }
+
+    fn expire(path: &Path) {
+        let modified = path.metadata().unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified - CREDENTIAL_COOLDOWN)
+            .unwrap();
+    }
+
+    #[test]
+    fn credential_cooldown_survives_restart_and_reuses_only_expired_slots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let cancel = runs.join("stop");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        let path = marker(&dir, &task, 2);
+        let mut credentials = object([
+            ("stage", string("prepare")),
+            ("exception_class", string("KeychainError")),
+            ("origin", string("credentials.py:211 graph_access")),
+            ("keychain_status", Value::from(-25308)),
+            ("message", string("private")),
+        ]);
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        record_failure(runs, &task, &cancel, &credentials).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let value = CanonValue::parse(&raw).unwrap().into_value();
+        assert_eq!(value["transient"], true);
+        assert_eq!(value["keychain_status"], -25308);
+        assert!(!raw.contains("private"));
+        assert!(!available(runs, &task));
+
+        // Another worker's ordinary failure can occupy the final slot.
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        expire(&path);
+        assert!(available(runs, &task));
+        credentials["exception_class"] = string("GateError");
+        credentials["message"] =
+            string("Microsoft requires interactive sign-in; no mailbox operation was attempted");
+        record_failure(runs, &task, &cancel, &credentials).unwrap();
+        assert!(!available(runs, &task));
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("keychain_status")
+        );
+        expire(&path);
+        assert!(available(runs, &task));
+        record_failure(runs, &task, &cancel, &failure()).unwrap();
+        assert!(!available(runs, &task));
+        for n in 1..=MAX_FAILURES {
+            let raw = fs::read_to_string(marker(&dir, &task, n)).unwrap();
+            assert_eq!(CanonValue::parse(&raw).unwrap().into_value(), failure());
+        }
+    }
+
+    #[test]
+    fn only_known_legacy_credentials_can_expire() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for n in 1..=MAX_FAILURES {
+            fs::write(marker(&dir, &task, n), "").unwrap();
+        }
+        assert!(!available(runs, &task));
+        let path = marker(&dir, &task, 3);
+        for (stage, class, origin, retry) in [
+            (
+                "prepare",
+                "GateError",
+                "credentials.py:215 graph_access",
+                true,
+            ),
+            (
+                "prepare",
+                "KeychainError",
+                "credentials.py:211 graph_access",
+                true,
+            ),
+            (
+                "prepare",
+                "GateError",
+                "credentials.py:221 graph_access",
+                false,
+            ),
+            (
+                "prepare",
+                "KeychainError",
+                "other.py:211 graph_access",
+                false,
+            ),
+            (
+                "remote",
+                "KeychainError",
+                "credentials.py:211 graph_access",
+                false,
+            ),
+        ] {
+            let old = object([
+                ("stage", string(stage)),
+                ("exception_class", string(class)),
+                ("origin", string(origin)),
+                ("message", string("Task preparation failed")),
+            ]);
+            write_private(&path, &old).unwrap();
+            assert!(!available(runs, &task));
+            expire(&path);
+            assert_eq!(available(runs, &task), retry);
+        }
     }
 
     #[test]

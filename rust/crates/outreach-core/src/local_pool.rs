@@ -1,5 +1,6 @@
 //! Admission for operator-run Codex. The caller supplies an ordered, read-only
 //! selection and current worker handles. A memory sample admits at most one extra.
+use outreach_canon::Value;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -17,6 +18,31 @@ pub fn valid_origin(origin: &str) -> bool {
         Regex::new(r"^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$").unwrap()
     });
     ORIGIN.is_match(origin)
+}
+
+/// Match only credential acquisition. The mailbox identity gate is permanent.
+pub fn credential_unavailable(failure: &Value) -> bool {
+    let Some(origin) = failure["origin"].as_str() else {
+        return false;
+    };
+    if failure["stage"] != "prepare"
+        || !valid_origin(origin)
+        || !origin.starts_with("credentials.py:")
+        || !origin.ends_with(" graph_access")
+    {
+        return false;
+    }
+    match failure["exception_class"].as_str() {
+        Some("KeychainError") => true,
+        Some("GateError") => {
+            failure["message"] == "Microsoft requires interactive sign-in; no mailbox operation was attempted"
+                // Before transient markers the two gates had the same projected
+                // message. Only this old location identifies the sign-in gate.
+                || (origin == "credentials.py:215 graph_access"
+                    && failure["message"] == "Task preparation failed")
+        }
+        _ => false,
+    }
 }
 
 /// Exception text can contain a whole prompt, a command or a signed URL.

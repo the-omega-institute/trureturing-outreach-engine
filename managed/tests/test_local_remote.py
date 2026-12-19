@@ -9,16 +9,19 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fixture_config import use_cli_config
-from managed import control, local_run, operator_snapshot
+from managed import control, credentials, local_run, operator_snapshot
 from managed.location import ENGINE_ROOT
+from managed.tests.fixture_clock import patch_sleep
+from test_credentials_retry import KeychainError
 from test_local_run import LocalReleases
 from test_tasks import request, use_fixture_workflow_revisions
 
@@ -507,6 +510,8 @@ esac
     def assert_failure(self, log, stage, name, message, **extra):
         event, = log.failures
         fields = dict(stage=stage, exception_class=name)
+        if 'keychain_status' in extra:
+            fields['keychain_status'] = extra.pop('keychain_status')
         if 'origin' in event:
             origin = event['origin']
             self.assertRegex(origin, r'^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$')
@@ -521,7 +526,7 @@ esac
         for value in ('must-not-leak', 'synthetic-password', 'ghp_', 'Bearer', 'private prompt', 'https://'):
             self.assertNotIn(value, text + log.getvalue())
 
-    def assert_pool_failure(self, stage, name, message, kind='research'):
+    def assert_pool_failure(self, stage, name, message, kind='research', **extra):
         steps = []
         def observe(status):
             steps.append(status)
@@ -531,7 +536,7 @@ esac
             local_run.main(['pool', '--kinds', kind, '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['failed'] for s in steps), 1)
-        self.assert_failure(log, stage, name, message)
+        self.assert_failure(log, stage, name, message, **extra)
         if self.remote.exists():
             self.assertEqual(list(self.remote.iterdir()), [])
         return log
@@ -540,6 +545,17 @@ esac
         with patch.object(local_run, 'prepare', side_effect=ValueError('Workflow changed ' + PRIVATE)):
             self.assert_pool_failure('prepare', 'ValueError', 'Workflow changed')
         self.assertFalse((self.directory / 'binding.json').exists())
+
+    def test_pool_records_only_bounded_keychain_status_after_retries(self):
+        msal = Mock()
+        app = msal.PublicClientApplication.return_value
+        app.get_accounts.side_effect = KeychainError(PRIVATE)
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(local_run, 'prepare', lambda *_: credentials.graph_access(Mock(_outreach_keychain=True))):
+            log = self.assert_pool_failure('prepare', 'KeychainError', 'Task preparation failed',
+                                           keychain_status=-25308, transient=True)
+        self.assertEqual(app.get_accounts.call_count, 3)
+        self.assertRegex(log.failures[0]['origin'], r'^credentials\.py:\d+ graph_access$')
 
     def test_pool_reports_every_failure_in_a_batch_with_malformed_text(self):
         original = operator_snapshot.read

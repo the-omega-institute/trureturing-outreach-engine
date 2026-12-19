@@ -795,10 +795,20 @@ at most one worker per subsequent sample up to the maximum. Falling memory
 never stops active work. Each JSON status line reports counts, snapshot
 health (`null` when skipped) and the free percentage when sampled.
 
-Failed preparation or execution starts a five-minute cooldown for that task
-revision. The pool stops retrying after three failures, including across
-pool restarts. Each failure creates one numbered marker under
-`local-runs/<task-id>/attempts/`. To reset after correcting the cause, stop
+Failed preparation or execution normally starts a five-minute cooldown for
+that task revision. Three ordinary failures stop retries across pool restarts.
+The pool records failures in numbered markers under `local-runs/<task-id>/attempts/`.
+
+Local Graph access retries transient cache and silent sign-in failures after
+2 and 5 seconds. If preparation still raises a Keychain error or requires
+interactive sign-in, the pool writes `"transient": true`. This marker blocks
+the revision for 15 minutes from its modification time, even across restarts.
+After that, the pool ignores the marker and can reuse its slot. Earlier
+ordinary failures still count. Older Graph Keychain markers and the previous
+sign-in gate at `credentials.py:215 graph_access` also expire. A different
+authenticated mailbox remains an ordinary failure.
+
+To reset ordinary failures after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
 directory. Leave the binding, digest, logs, outputs and staging receipt intact.
@@ -819,7 +829,8 @@ verify the attempt count in this case and leaves numbered markers alone.
 Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. When available, the log line and private
 marker include the innermost location in `managed/` as `origin`, for example
-`local_run.py:555 execute`. The stage identifies preparation (`prepare`),
+`local_run.py:555 execute`. Graph Keychain failures also include the signed
+macOS OSStatus as `keychain_status` when available. The stage identifies preparation (`prepare`),
 remote execution or transfer (`remote`), session and result parsing (`parse`),
 validation and artifact upload or readback (`preserve`), signing and submission
 (`stage`), or unconfirmed remote cleanup (`cleanup`). The private marker

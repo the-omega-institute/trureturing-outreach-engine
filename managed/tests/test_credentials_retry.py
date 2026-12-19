@@ -1,19 +1,107 @@
 """Only idempotent credential requests retry transient failures."""
 from http.client import IncompleteRead, RemoteDisconnected
 import io
+import sys
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 
 from fixture_config import test_config
 from fixture_config import use_example_config
-from managed import credentials
+from managed import credentials, mailbox
+from managed.queue import GateError
 from managed.tests.fixture_clock import patch_sleep
 
 
 class FakeResponse(io.BytesIO):
     def __enter__(self):return self
     def __exit__(self,*a):return False
+
+
+class KeychainError(Exception):
+    exit_status = -25308
+
+
+class GraphAccessTests(unittest.TestCase):
+    def setUp(self):
+        msal = Mock()
+        self.enterContext(patch.dict(sys.modules, msal=msal, msal_extensions=Mock()))
+        self.app = msal.PublicClientApplication.return_value
+        self.app.get_accounts.return_value = [{}]
+        with patch.object(credentials.Path, 'home'):
+            self.cache = credentials.local_graph_cache()
+        self.sleep = self.enterContext(patch_sleep('managed.credentials.time')).sleep
+        self.mask = self.enterContext(patch.object(credentials, 'mask'))
+        self.graph = self.enterContext(patch.object(mailbox, 'Graph'))
+        self.graph.return_value.request.return_value = {'mail': test_config()['mailbox']['account']}
+
+    def test_keychain_and_cache_read_errors_retry_then_succeed(self):
+        self.app.get_accounts.side_effect = [KeychainError(), OSError(), [{}]]
+        self.app.acquire_token_silent.return_value = {'access_token': 'synthetic'}
+        self.assertEqual(credentials.graph_access(self.cache, force_refresh=True), 'synthetic')
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.app.acquire_token_silent.assert_called_once_with(credentials.SCOPES, account={}, force_refresh=True)
+        self.app.acquire_token_interactive.assert_not_called()
+        self.mask.assert_called_once_with('synthetic')
+        self.graph.return_value.request.assert_called_once()
+
+    def test_transient_silent_failures_retry_then_succeed(self):
+        for first in (None, TimeoutError(), ConnectionError(), {'error': 'temporarily_unavailable'}):
+            with self.subTest(first=first):
+                self.sleep.reset_mock()
+                self.app.acquire_token_silent.side_effect = [first, {'error': 'server_error'},
+                                                            {'access_token': 'synthetic'}]
+                self.assertEqual(credentials.graph_access(self.cache), 'synthetic')
+                self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.app.acquire_token_interactive.assert_not_called()
+
+    def test_silent_miss_preserves_gate_after_retries(self):
+        self.app.acquire_token_silent.return_value = None
+        with self.assertRaises(GateError) as raised:
+            credentials.graph_access(self.cache)
+        self.assertEqual(str(raised.exception), 'Microsoft requires interactive sign-in; no mailbox operation was attempted')
+        self.assertEqual(self.app.acquire_token_silent.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.app.acquire_token_interactive.assert_not_called()
+        self.graph.assert_not_called()
+
+    def test_final_keychain_exception_is_preserved(self):
+        last = KeychainError('synthetic')
+        self.app.get_accounts.side_effect = [OSError(), KeychainError(), last]
+        with self.assertRaises(KeychainError) as raised:
+            credentials.graph_access(self.cache)
+        self.assertIs(raised.exception, last)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+
+    def test_requests_timeout_retries_but_permanent_error_does_not(self):
+        module = 'requests.exceptions'
+        timeout = type('Timeout', (OSError,), {'__module__': module})
+        invalid = type('InvalidURL', (OSError,), {'__module__': module})()
+        self.app.acquire_token_silent.side_effect = [timeout(), invalid]
+        with patch.dict(sys.modules, {module: Mock(Timeout=timeout, ConnectionError=ConnectionError)}):
+            with self.assertRaises(OSError) as raised:
+                credentials.graph_access(self.cache)
+        self.assertIs(raised.exception, invalid)
+        self.sleep.assert_called_once_with(2)
+
+    def test_permanent_error_and_hosted_miss_do_not_retry(self):
+        for cache, result in [(self.cache, {'error': 'invalid_client', 'error_description': 'private'}),
+                              (object(), None)]:
+            with self.subTest(result=result):
+                self.app.reset_mock()
+                self.app.acquire_token_silent.return_value = result
+                with self.assertRaises(GateError) as raised:
+                    credentials.graph_access(cache)
+                self.assertNotIn('private', str(raised.exception))
+                self.app.acquire_token_silent.assert_called_once()
+                self.app.acquire_token_interactive.assert_not_called()
+                self.sleep.assert_not_called()
+
+    def test_interactive_is_only_attempted_once_when_requested(self):
+        self.app.get_accounts.return_value = []
+        self.app.acquire_token_interactive.return_value = {'access_token': 'synthetic'}
+        self.assertEqual(credentials.graph_access(self.cache, interactive=True), 'synthetic')
+        self.app.acquire_token_interactive.assert_called_once()
 
 
 def opener(outcomes, calls):

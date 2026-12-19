@@ -198,18 +198,45 @@ def local_graph_cache():
     persistence = msal_extensions.KeychainPersistence(str(folder / 'cache-signal'),
                                                      service_name='trureturing-outreach-graph',
                                                      account_name=settings('mailbox')['account'])
-    return msal_extensions.PersistedTokenCache(persistence)
+    cache = msal_extensions.PersistedTokenCache(persistence)
+    cache._outreach_keychain = True
+    return cache
+
+
+def _retryable_graph_error(error):
+    # All Requests exceptions inherit OSError, including invalid URLs and
+    # rejected HTTP requests. MSAL loads Requests only on the Graph path.
+    if type(error).__module__ == 'requests.exceptions':
+        from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
+        return isinstance(error, (RequestsConnectionError, Timeout))
+    return isinstance(error, (OSError, IncompleteRead)) or type(error).__name__ == 'KeychainError'
 
 
 def graph_access(cache, interactive=False, force_refresh=False):
     import msal
     config = settings('credentials')
     address = settings('mailbox')['account'].casefold()
-    app = msal.PublicClientApplication(config['graph_client'],
-                                      authority='https://login.microsoftonline.com/' + config['graph_tenant'],
-                                      token_cache=cache)
-    accounts = app.get_accounts(username=address)
-    result = app.acquire_token_silent(SCOPES, account=accounts[0], force_refresh=force_refresh) if accounts else None
+    # The hosted SerializableTokenCache keeps its single attempt. Only retry
+    # silent acquisition, never an interactive prompt or mailbox verification.
+    delays = RETRY_DELAYS if getattr(cache, '_outreach_keychain', False) is True else ()
+    app = None
+    for delay in (*delays, None):
+        try:
+            if app is None:
+                app = msal.PublicClientApplication(config['graph_client'],
+                                                  authority='https://login.microsoftonline.com/' + config['graph_tenant'],
+                                                  token_cache=cache)
+            accounts = app.get_accounts(username=address)
+            result = app.acquire_token_silent(SCOPES, account=accounts[0],
+                                              force_refresh=force_refresh) if accounts else None
+        except Exception as exc:
+            if delay is None or not _retryable_graph_error(exc):
+                raise
+        else:
+            if delay is None or (result is not None and result.get('error') not in
+                                 ('temporarily_unavailable', 'server_error')):
+                break
+        time.sleep(delay)
     if not result and interactive:
         result = app.acquire_token_interactive(SCOPES, login_hint=address, timeout=300)
     require(result is not None and 'access_token' in result,

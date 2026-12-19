@@ -41,9 +41,10 @@ ATTRIBUTION_INSTRUCTION = (
 )
 PROBLEM_STATEMENT_INSTRUCTION = (
     "Before answering each problem listed in metadata.json problem_ids, state it in the note: "
-    "quote the source's wording with its locator, including each lettered part the note answers. "
-    "Every theorem and corollary statement must be readable on its own: define each notation, "
-    "set and quantity it uses, and never refer to a part only by its letter."
+    "quote the public source's wording with its locator, including each lettered part the note answers. "
+    "Use only a short quotation from the source that posed the problem, never private correspondence. "
+    "Every theorem, proposition and corollary statement must be readable on its own: define each "
+    "notation, set and quantity it uses, and never refer to a part only by its letter."
 )
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '

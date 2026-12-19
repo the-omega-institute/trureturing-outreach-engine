@@ -29,6 +29,16 @@ LOCATOR_INSTRUCTION = (
     "Cite theorem, lemma, remark, figure, equation and page numbers as printed in the PDF of the "
     "cited version; arXiv's HTML rendering numbers proofs and equations differently."
 )
+ATTRIBUTION_INSTRUCTION = (
+    "Credit each result, formula, construction and lemma the note does not prove itself to its "
+    "original source at the place where the note uses it; standard textbook facts need no "
+    "attribution. When a cited paper restates an earlier result with a citation, also cite the "
+    "original after checking its bibliographic details. Cite our own earlier public notes and "
+    "other public project documents the same way, never internal issues, pull requests or "
+    "provenance pages. The title, abstract and metadata.json summary must not present earlier "
+    "results as the note's own. Copy source titles exactly, and describe an untitled document "
+    "without inventing a title."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
@@ -36,6 +46,7 @@ INSTRUCTIONS = (
     'Keep the stable note ID and use a revision greater than both inputs and any existing public revision. '
     f'{TEMPLATE_COMMENT_INSTRUCTION} '
     f'{LOCATOR_INSTRUCTION} '
+    f'{ATTRIBUTION_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

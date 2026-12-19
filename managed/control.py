@@ -1562,6 +1562,7 @@ short_note.manuscript_template when present in this task's pinned research/workf
 Fetch and verify that exact template; record its provenance in private evidence.
 ''' + note_revisions.TEMPLATE_COMMENT_INSTRUCTION + '''
 ''' + note_revisions.LOCATOR_INSTRUCTION + '''
+''' + note_revisions.ATTRIBUTION_INSTRUCTION + '''
 Use research-paper-writing-rigor for a note. If it is not preinstalled, read the published skill
 (guid a22344ff-4cf3-4ea7-a22e-2f0f98792c10) and its reference files through the CMA ornn-api
 service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local install alone

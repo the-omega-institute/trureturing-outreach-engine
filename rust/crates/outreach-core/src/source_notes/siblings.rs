@@ -15,13 +15,27 @@ fn coordinate(raw: &str) -> Option<String> {
         return None;
     }
     static ARXIV: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/)?([0-9]{4}\.[0-9]{4,5}|[a-z][a-z.-]*/[0-9]{7})(?:v[1-9][0-9]*)?(?:\.pdf)?$").unwrap()
+        Regex::new(concat!(
+            r"^(?:arxiv:\s*|(?:https?://)?(?:(?:www|export)\.)?arxiv\.org/(?:abs|pdf)/)?",
+            r"([0-9]{4}\.[0-9]{4,5}|[a-z][a-z.-]*/[0-9]{7})(?:v[1-9][0-9]*)?",
+            r"(?:\.pdf)?/?(?:\s+\[[a-z][a-z.-]*\])?$",
+        ))
+        .unwrap()
     });
     static DOI: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)$").unwrap()
     });
     let raw = raw.trim().to_ascii_lowercase();
-    let raw = if raw.starts_with("https://") || raw.starts_with("http://") {
+    let raw = if [
+        "https://",
+        "http://",
+        "arxiv.org/",
+        "www.arxiv.org/",
+        "export.arxiv.org/",
+    ]
+    .iter()
+    .any(|prefix| raw.starts_with(prefix))
+    {
         raw.split(['?', '#']).next()?
     } else {
         &raw
@@ -65,7 +79,11 @@ fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
             }
             for field in ["paper_id", "posing_source_id"] {
                 if let Some(id) = source[field].as_str().filter(|id| !id.trim().is_empty()) {
-                    keys.insert(format!("{field}:{id}"));
+                    if field == "paper_id" {
+                        keys.insert(format!("paper_id:{}", id.trim().to_lowercase()));
+                    } else {
+                        keys.insert(format!("{field}:{id}"));
+                    }
                 }
             }
         }
@@ -111,8 +129,9 @@ fn result_id(row: &Value) -> &str {
 }
 
 fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
-    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut pending = vec![s(&current["id"])];
+    let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut own = BTreeSet::new();
     let rid = result_id(current);
     let notes: BTreeSet<_> = rows
         .iter()
@@ -122,31 +141,35 @@ fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
     for row in rows {
         let id = s(&row["id"]);
         if !rid.is_empty() && result_id(row) == rid {
-            pending.push(id);
+            own.insert(id);
         }
-        for link in array(&row["parents"])
-            .iter()
-            .chain([&row["continuation_id"]])
+        for link in array(&row["parents"]) {
+            if let Some(parent) = link.as_str().filter(|v| notes.contains(v)) {
+                parents.entry(id).or_default().push(parent);
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        if row["kind"] == "shortnote"
+            && let Some(child) = row["continuation_id"]
+                .as_str()
+                .filter(|v| notes.contains(v))
         {
-            if let Some(other) = link.as_str().filter(|v| notes.contains(v)) {
-                // A publication can refer to multiple notes. It is a child,
-                // never an ancestor through which two note lines are joined.
-                if row["kind"] == "shortnote" {
-                    edges.entry(id).or_default().push(other);
-                }
-                edges.entry(other).or_default().push(id);
+            parents.entry(child).or_default().push(id);
+            children.entry(id).or_default().push(child);
+        }
+    }
+    // As in covering_note, walk each direction independently. Sharing an
+    // ancestor or a multi-source descendant does not join two note lines.
+    for mut edges in [parents, children] {
+        let mut pending = vec![s(&current["id"])];
+        while let Some(id) = pending.pop() {
+            own.insert(id);
+            if let Some(next) = edges.remove(id) {
+                pending.extend(next);
             }
         }
     }
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id)
-            && let Some(next) = edges.remove(id)
-        {
-            pending.extend(next);
-        }
-    }
-    seen
+    own
 }
 
 pub fn resolve(input: &Value) -> Result<Value> {
@@ -158,16 +181,19 @@ pub fn resolve(input: &Value) -> Result<Value> {
     let own = lineage(rows, current);
     let source = keys(current, &input["sources"]);
     let i = &current["inputs"];
-    let mut ids = field_ids(&[
+    let mut own_ids = field_ids(&[
         i,
         &i["pipeline"],
         &i["result"],
         &i["problem"],
         &i["result_problem"],
     ]);
-    if !result_id(current).is_empty() {
-        ids.insert(result_id(current).to_owned());
+    for id in [result_id(current), s(&i["sent_revision_result_id"])] {
+        if !id.is_empty() {
+            own_ids.insert(id.to_owned());
+        }
     }
+    let mut ids = own_ids.clone();
     let mut siblings = BTreeSet::new();
     for row in rows {
         if row["kind"] == "shortnote"
@@ -215,9 +241,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         );
-        if !siblings.contains(id) {
-            covered.retain(|p| ids.contains(p));
-        }
+        covered.retain(|p| !own_ids.contains(p) && (siblings.contains(id) || ids.contains(p)));
         if !sibling && covered.is_empty() {
             continue;
         }
@@ -228,6 +252,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
             ),
             ("result_id", string(rid)),
             ("state", row["state"].clone()),
+            ("replaceable", (row["replaceable"] == true).into()),
         ]);
         if !covered.is_empty() {
             entry["problem_ids"] = Value::Array(covered.iter().map(string).collect());
@@ -274,4 +299,134 @@ pub fn resolve(input: &Value) -> Result<Value> {
         ),
         ("omitted", omitted.into()),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(id: &str, parents: &[&str]) -> Value {
+        object([
+            ("id", string(id)),
+            ("kind", "shortnote".into()),
+            ("state", "queued".into()),
+            (
+                "parents",
+                Value::Array(parents.iter().copied().map(string).collect()),
+            ),
+            (
+                "inputs",
+                object([("result_id", string(id)), ("paper_id", "fixture".into())]),
+            ),
+        ])
+    }
+
+    fn inventory(current: &str, rows: Vec<Value>) -> Result<Value> {
+        resolve(&object([
+            ("task_id", string(current)),
+            ("tasks", Value::Array(rows)),
+        ]))
+    }
+
+    #[test]
+    fn lineage_does_not_turn_at_a_parent_or_child() -> Result<()> {
+        let mut x = note("X", &[]);
+        x["continuation_id"] = "uplift".into();
+        let mut y = note("Y", &[]);
+        y["state"] = "awaiting-review".into();
+        let rows = vec![
+            x,
+            y,
+            note("R", &["X", "Y"]),
+            note("uplift", &["X"]),
+            note("next", &["uplift"]),
+            note("last", &["next"]),
+        ];
+        let uplift = inventory("uplift", rows.clone())?;
+        let ids = |v: &Value| {
+            array(&v["entries"])
+                .iter()
+                .map(|e| e["result_id"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&uplift), ["Y", "R"]);
+        assert_eq!(ids(&inventory("X", rows)?), ["Y"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_keeps_its_own_problems_even_when_covered() -> Result<()> {
+        let mut merge = note("merge", &["H"]);
+        merge["inputs"] = object([
+            ("sent_revision_result_id", "P".into()),
+            ("problem_ids", Value::Array(vec!["P".into(), "P2".into()])),
+            ("paper_id", "fixture".into()),
+        ]);
+        let mut other = note("C", &[]);
+        other["inputs"]["result_id"] = "Q".into();
+        other["state"] = "handoff-ready".into();
+        other["reviewed"] = Value::Array(vec!["P".into(), "P2".into(), "Q".into()]);
+        let mut public = note("published", &[]);
+        public["kind"] = "mathesis".into();
+        public["publication"] = object([
+            ("phase", "published".into()),
+            ("problem_ids", other["reviewed"].clone()),
+        ]);
+        let inv = inventory("merge", vec![merge, note("H", &[]), other, public])?;
+        assert_eq!(array(&inv["entries"]).len(), 2);
+        for entry in array(&inv["entries"]) {
+            assert_eq!(entry["problem_ids"], Value::Array(vec!["Q".into()]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_whole_paper_keys() {
+        for raw in [
+            "arXiv:2601.00001 [math.CO]",
+            "https://arxiv.org/abs/2601.00001/",
+            "arxiv.org/abs/2601.00001v2",
+            "https://export.arxiv.org/pdf/2601.00001.pdf#page=2",
+            "export.arxiv.org/abs/2601.00001?fixture=1",
+            "doi:10.48550/arXiv.2601.00001",
+        ] {
+            assert_eq!(
+                coordinate(raw).as_deref(),
+                Some("arxiv:2601.00001"),
+                "{raw}"
+            );
+        }
+        assert_eq!(coordinate("see arXiv:2601.00001 [math.CO]"), None);
+        assert_eq!(
+            coordinate("https://example.invalid/arxiv.org/abs/2601.00001"),
+            None
+        );
+        let mut other = note("other", &[]);
+        other["inputs"]["paper_id"] = " FiXtUrE ".into();
+        assert_eq!(
+            keys(&note("mine", &[]), &Value::Null),
+            keys(&other, &Value::Null)
+        );
+    }
+
+    #[test]
+    fn cap_counts_only_eligible_entries_and_keeps_coverage_first() -> Result<()> {
+        let mut rows: Vec<_> = (0..27)
+            .rev()
+            .map(|n| note(&format!("n{n:02}"), &[]))
+            .collect();
+        rows.push(note("mine", &[]));
+        rows.push(note("child", &["mine"]));
+        let mut covered = note("z", &[]);
+        covered["state"] = "verified".into();
+        covered["reviewed"] = Value::Array(vec!["z".into()]);
+        rows.push(covered);
+        let inv = inventory("mine", rows)?;
+        let entries = array(&inv["entries"]);
+        assert_eq!(entries.len(), 24);
+        assert_eq!(inv["omitted"], 4);
+        assert_eq!(entries[0]["result_id"], "z");
+        assert_eq!(entries[23]["result_id"], "n22");
+        Ok(())
+    }
 }

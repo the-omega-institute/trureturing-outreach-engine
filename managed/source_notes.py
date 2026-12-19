@@ -19,6 +19,7 @@ RETAINED_REASONS = frozenset({
 })
 SUPERSEDED_BY_NEWER = 'Superseded by newer work for the same owner and result'
 PLANNER_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError)
+INVENTORY_ERRORS = PLANNER_ERRORS + (AttributeError, sqlite3.Error, RecursionError, OverflowError)
 
 
 class WorkflowPlanUnavailable(Exception):
@@ -26,8 +27,22 @@ class WorkflowPlanUnavailable(Exception):
 
 
 def sibling_inventory(tasks, task_id):
+    """Optional context for both dispatch paths, including after Agent creation."""
+    try:
+        inventory = _sibling_inventory(tasks, task_id)
+        require(isinstance(inventory, dict) and isinstance(inventory.get('scope'), str)
+                and isinstance(inventory.get('entries'), list) and type(inventory.get('omitted')) is int
+                and all(isinstance(e, dict) and type(e.get('replaceable')) is bool
+                        for e in inventory['entries']), 'Invalid sibling inventory')
+        return inventory
+    except INVENTORY_ERRORS:
+        print('sibling-inventory unavailable=1', file=sys.stderr, flush=True)
+        return {'scope': 'unavailable', 'entries': [], 'omitted': 0}
+
+
+def _sibling_inventory(tasks, task_id):
     """Read ledger evidence only. Never populate the coverage cache during dispatch."""
-    from .pipeline import note_coverage
+    from .pipeline import note_coverage, replaceable_note
     from .note_revisions import source_links
 
     def fields(value, keys):
@@ -49,32 +64,29 @@ def sibling_inventory(tasks, task_id):
         return {**fields(value, ('result_id', 'problem_id', 'id', 'result_ids', 'problem_ids')),
                 **coordinates(value)}
 
-    # Skip command history, prompts and attachment bytes. Preserve the exact
-    # result for the same PASS and metadata hash checks used by reconciliation.
-    rows = []
-    for item in tasks.db.execute("""
-            SELECT id, kind, owner, state, request,
-                   data -> '$.result' AS result, data -> '$.review' AS review,
-                   data -> '$.publication_loop' AS publication_loop,
-                   data -> '$.mathesis_delivery' AS mathesis_delivery,
-                   data -> '$.continuation_id' AS continuation_id
-            FROM tasks WHERE kind IN ('shortnote','mathesis')"""):
-        rows.append({**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': json.loads(item['request']),
-                     'data': {key: json.loads(item[key]) for key in
-                              ('result', 'review', 'publication_loop', 'mathesis_delivery', 'continuation_id')
-                              if item[key] and item[key] != 'null'}})
-    covered = {}
-    for problem, owners in note_coverage(rows, tasks).items():
-        for owner in owners:
-            covered.setdefault(owner['id'], []).append(problem)
-    projected = []
-    for row in rows:
-        inputs, data = row['request']['inputs'], row['data']
-        result = inputs.get('result') or {}
-        delivery = data.get('mathesis_delivery') or {}
-        metadata = (delivery.get('collection_envelope') or delivery.get('envelope') or {}).get('metadata', {})
-        projected.append({
+    def project(item):
+        request = json.loads(item['request'])
+        if not isinstance(request, dict) or not isinstance(request.get('inputs'), dict):
+            return None
+        inputs = request['inputs']
+        result = inputs.get('result', {})
+        data = {key: json.loads(item[key]) for key in
+                ('result', 'review', 'publication_loop', 'mathesis_delivery', 'continuation_id')
+                if item[key] and item[key] != 'null'}
+        if not isinstance(result, dict) or any(not isinstance(data.get(k, {}), dict)
+                for k in ('result', 'review', 'publication_loop', 'mathesis_delivery')):
+            return None
+        delivery = data.get('mathesis_delivery', {})
+        envelope = delivery.get('collection_envelope') or delivery.get('envelope') or {}
+        if not isinstance(envelope, dict) or not isinstance(envelope.get('metadata', {}), dict):
+            return None
+        metadata = envelope.get('metadata', {})
+        row = {**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': request, 'data': data}
+        # unstarted() needs every handle key, even null intents, but no prompt bodies.
+        handles = dict.fromkeys(json.loads(item['data_keys']))
+        return {
             **fields(row, ('id', 'kind', 'state', 'owner')),
+            'replaceable': replaceable_note({**row, 'data': handles}),
             'inputs': {**record(inputs), **fields(inputs, ('sent_revision_result_id',)),
                        'pipeline': record(inputs.get('pipeline')), 'result': record(result),
                        'problem': record(inputs.get('problem')),
@@ -82,15 +94,36 @@ def sibling_inventory(tasks, task_id):
                        'upstream': coordinates(result.get('upstream'))},
             'parents': [link['task_id'] for link in source_links(row)],
             'continuation_id': data.get('continuation_id'),
-            'reviewed': covered.get(row['id'], []),
+            'reviewed': list(note_coverage([row], tasks)),
             'publication': fields(data.get('publication_loop'), ('phase', 'note_id', 'problem_ids')),
             'delivery': {'phase': delivery.get('phase'), 'work_id': metadata.get('work_id'),
                          'origin': fields(metadata.get('origin'), ('problem_ids',)),
                          'record': fields((metadata.get('review') or {}).get('record'), ('problem_ids',))},
-        })
+        }
+
+    projected = []
+    for item in tasks.db.execute("""
+            SELECT id, kind, owner, state, request,
+                   (SELECT json_group_array(key) FROM json_each(t.data)) AS data_keys,
+                   data -> '$.result' AS result, data -> '$.review' AS review,
+                   data -> '$.publication_loop' AS publication_loop,
+                   data -> '$.mathesis_delivery' AS mathesis_delivery,
+                   data -> '$.continuation_id' AS continuation_id
+            FROM tasks t WHERE kind IN ('shortnote','mathesis') AND json_valid(data)"""):
+        try:
+            if (row := project(item)) is not None:
+                projected.append(row)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # Bad historical links or coverage metadata affect only this row.
+            continue
     sources = {}
     for rid, payload in tasks.db.execute('SELECT result_id,payload FROM pipeline_sources'):
-        source = json.loads(payload)
+        try:
+            source = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(source, dict):
+            continue
         sources[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
     return call_native({'schema': 'outreach.sibling-inventory.v1', 'task_id': task_id,
                         'tasks': projected, 'sources': sources}, program='outreach-creation-recovery',

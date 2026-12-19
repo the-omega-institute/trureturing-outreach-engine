@@ -47,11 +47,14 @@ PROBLEM_STATEMENT_INSTRUCTION = (
     "notation, set and quantity it uses, and never refer to a part only by its letter."
 )
 SIBLING_INVENTORY_INSTRUCTION = (
-    "For short notes, check the sibling inventory. A problem belongs to another note if its task "
-    "has started (awaiting-review, revising, round-complete or later) or a reviewed or published "
-    "note already covers it. You may mention and cite it, but do not list its ID in metadata.json "
-    "problem_ids or present its answer as this note's result, even as a corollary. You may still "
-    "answer and list uncovered problems whose tasks are queued or that have no task."
+    "For short notes, check the sibling inventory. The problems listed in this task's own request "
+    "always belong to this task; keep them in problem_ids. A sibling problem belongs to another "
+    "note unless its task is replaceable (replaceable=true) or it has no task. Only then may you "
+    "answer it and list its ID in metadata.json problem_ids, provided no other note already covers it. "
+    "If omitted > 0, treat unlisted same-source sibling problems as owned by another note. "
+    "If the inventory is unavailable, stick to this task's own problems. Never claim another note's "
+    "answer as your result, even as a corollary. Cite another note only through its public published "
+    "link. Never write inventory task IDs or ledger states into note.tex, metadata.json or any public file."
 )
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '

@@ -1,3 +1,6 @@
+from contextlib import redirect_stderr
+from io import StringIO
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,10 +8,27 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fixture_config import use_example_config
+from test_sandbox_groups import GroupFixture
 from managed import control, local_run, note_revisions
 from managed.queue import canonical, digest
 from managed.source_notes import sibling_inventory
 from managed.tasks import Tasks
+
+UNAVAILABLE = {'scope': 'unavailable', 'entries': [], 'omitted': 0}
+
+
+class ProvisionTests(GroupFixture, unittest.TestCase):
+    def test_native_timeout_after_agent_creation_still_prepares_prompt(self):
+        self.queue('fixture', 'shortnote')
+        error = subprocess.TimeoutExpired('synthetic-command', 1)
+        with patch('managed.source_notes.call_native', side_effect=error), redirect_stderr(StringIO()) as log:
+            self.tick()
+        row = self.ledger.tasks.get('fixture')
+        self.assertEqual(len(self.cma.creates), 1)
+        self.assertNotEqual(row['state'], 'provision-unknown')
+        self.assertIn(canonical(UNAVAILABLE), row['data']['prompt'])
+        self.assertEqual(log.getvalue().count('sibling-inventory unavailable=1'), 1)
+        self.assertNotIn('synthetic-command', log.getvalue())
 
 
 class SiblingTests(unittest.TestCase):
@@ -29,6 +49,50 @@ class SiblingTests(unittest.TestCase):
 
     def inventory(self):
         return sibling_inventory(self.tasks, 'current')
+
+    def test_local_native_failure_is_advisory_and_count_only(self):
+        self.add('current')
+        row = self.tasks.get('current')
+        for error in (subprocess.CalledProcessError(1, 'synthetic-command'), OSError(),
+                      AttributeError(), ValueError(), TypeError(), KeyError()):
+            with self.subTest(error=type(error)), patch.object(local_run, 'gates'), \
+                    patch('managed.source_notes.call_native', side_effect=error), redirect_stderr(StringIO()) as log:
+                prepared = local_run.prepare(row, SimpleNamespace(tasks=self.tasks), {})
+                self.assertEqual(prepared['data']['sibling_inventory'], UNAVAILABLE)
+                self.assertIn(canonical(UNAVAILABLE), local_run.prompt(prepared, {}, None))
+                self.assertEqual(log.getvalue(), 'sibling-inventory unavailable=1\n')
+                self.assertEqual(self.tasks.get('current'), row)
+
+    def test_bad_history_does_not_hide_valid_siblings(self):
+        self.add('current', paper_id='fixture')
+        self.add('bad-result', result='invalid', paper_id='fixture')
+        self.add('bad-envelope', data={'mathesis_delivery': {'envelope': {'metadata': None}}},
+                 paper_id='fixture')
+        self.add('bad-link', note_sources=[None], paper_id='fixture')
+        self.add('bad-review', 'verified', data={'review': 'invalid'}, paper_id='fixture')
+        self.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,0,NULL)', ('broken', 'fixture', '[]'))
+        self.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,0,NULL)',
+                        ('ok', 'synthetic', canonical({'paper_id': 'FIXTURE'})))
+        self.add('ok')
+        self.passed('ready', ['ok'], paper_id='fixture')
+        entries = self.inventory()['entries']
+        self.assertEqual([r['result_id'] for r in entries], ['ready', 'ok'])
+        self.assertEqual(entries[0]['problem_ids'], ['ok'])
+
+    def test_only_unstarted_queued_non_merge_notes_are_replaceable(self):
+        source = {'paper_id': 'fixture'}
+        self.add('current', **source)
+        self.add('available', data={'queue_order': 1}, **source)
+        self.add('merge', sent_revision_result_id='merge', **source)
+        self.add('intent', data={'create_key': None}, **source)
+        self.add('restart', data={'execution_restart': True, 'prompt': 'cached'}, **source)
+        for state in ('running', 'provisioning', 'admitting', 'credit-wait', 'held', 'failed',
+                      'provision-unknown', 'admission-unknown', 'awaiting-review', 'revising'):
+            self.add(state, state, **source)
+        entries = self.inventory()['entries']
+        self.assertEqual(len(entries), 14)
+        self.assertTrue(all(type(row['replaceable']) is bool for row in entries))
+        self.assertEqual([row['result_id'] for row in entries if row['replaceable']], ['available'])
 
     def test_exact_source_and_lineage(self):
         self.add('current', source_arxiv='2601.00001v1', automation_parent={'task_id': 'parent',
@@ -104,7 +168,7 @@ class SiblingTests(unittest.TestCase):
         rows = {r['result_id']: r.get('problem_ids') for r in self.inventory()['entries']}
         self.assertEqual(rows, dict(ready=['a', 'z'], legacy=['z'], stale=None, draft=None, early=None))
 
-    def test_missing_key_only_shows_ownership_of_input_ids(self):
+    def test_missing_key_does_not_assign_own_input_ids_to_other_notes(self):
         self.add('current', problem_ids=['extra'], result={'upstream': {'declaration_gids': ['Group.proof']}})
         self.add('current-2', 'revising', result={'upstream': {'declaration_gids': ['Group.proof']}})
         self.add('extra', 'awaiting-review')
@@ -112,7 +176,17 @@ class SiblingTests(unittest.TestCase):
         self.passed('independent', ['unknown'])
         self.assertEqual(self.inventory()['scope'], 'input IDs only')
         self.assertEqual([(r['result_id'], r.get('problem_ids')) for r in self.inventory()['entries']],
-                         [('cover', ['extra']), ('extra', None)])
+                         [('extra', None)])
+
+    def test_merge_keeps_own_problem_even_when_another_note_covers_it(self):
+        self.add('current', rid='P', sent_revision_result_id='P', problem_ids=['P'],
+                 note_sources=[{'task_id': 'H'}], paper_id='fixture')
+        self.add('H', 'handoff-ready', paper_id='fixture')
+        self.passed('C', ['P', 'Q'], rid='Q', paper_id='fixture')
+        self.assertEqual(self.inventory()['entries'], [
+            dict(task_id_prefix='C', result_id='Q', state='handoff-ready', problem_ids=['Q'], replaceable=False)])
+        self.assertIn("The problems listed in this task's own request always belong to this task; "
+                      "keep them in problem_ids.", note_revisions.INSTRUCTIONS)
 
     def test_bounded_deterministic_and_queued_last(self):
         self.add('current', paper_id='fixture')
@@ -121,6 +195,8 @@ class SiblingTests(unittest.TestCase):
         self.add('z', 'awaiting-review', paper_id='fixture')
         inv = self.inventory()
         self.assertEqual(inv['omitted'], 4)
+        self.assertIn('If omitted > 0, treat unlisted same-source sibling problems as owned by another note',
+                      note_revisions.SIBLING_INVENTORY_INSTRUCTION)
         self.assertEqual([r['result_id'] for r in inv['entries']], ['z', *(f'job-{n:02}' for n in range(23))])
 
     def test_prompt_is_fresh_read_only_and_shared(self):

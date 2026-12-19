@@ -54,6 +54,13 @@ def note_coverage(rows, tasks):
     return covered
 
 
+def replaceable_note(row):
+    # A sent-revision merge preserves what a correspondent saw, even if
+    # another note already covers the same problem.
+    return (row['kind'] == 'shortnote' and row['state'] == 'queued'
+            and unstarted(row) and not note_revisions.Revisions.is_merge(row))
+
+
 def covering_note(row, covered, by_id):
     """A note's own uplift/revision lineage is not duplicate sibling work."""
     inputs = row['request']['inputs']
@@ -328,9 +335,7 @@ def _reconcile(ledger, config, root, now, revision):
         link = old['request']['inputs'].get('pipeline') or {}
         if link.get('scenario') == 3 and link.get('result_id') in resolved:
             continue
-        # A sent-revision merge exists precisely because the covering note
-        # omits what a correspondent saw; coverage never supersedes it.
-        if not unstarted(old) or note_revisions.Revisions.is_merge(old):
+        if not replaceable_note(old):
             continue
         rid, note = covering_note(old, covered, by_id)
         if note:

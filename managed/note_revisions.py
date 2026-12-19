@@ -46,6 +46,13 @@ PROBLEM_STATEMENT_INSTRUCTION = (
     "Every theorem, proposition and corollary statement must be readable on its own: define each "
     "notation, set and quantity it uses, and never refer to a part only by its letter."
 )
+SIBLING_INVENTORY_INSTRUCTION = (
+    "For short notes, check the sibling inventory. A problem belongs to another note if its task "
+    "has started (awaiting-review, revising, round-complete or later) or a reviewed or published "
+    "note already covers it. You may mention and cite it, but do not list its ID in metadata.json "
+    "problem_ids or present its answer as this note's result, even as a corollary. You may still "
+    "answer and list uncovered problems whose tasks are queued or that have no task."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
@@ -55,6 +62,7 @@ INSTRUCTIONS = (
     f'{LOCATOR_INSTRUCTION} '
     f'{ATTRIBUTION_INSTRUCTION} '
     f'{PROBLEM_STATEMENT_INSTRUCTION} '
+    f'{SIBLING_INVENTORY_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

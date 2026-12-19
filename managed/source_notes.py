@@ -25,6 +25,78 @@ class WorkflowPlanUnavailable(Exception):
     """A hold recheck failed before the writer could authorize an edit."""
 
 
+def sibling_inventory(tasks, task_id):
+    """Read ledger evidence only. Never populate the coverage cache during dispatch."""
+    from .pipeline import note_coverage
+    from .note_revisions import source_links
+
+    def fields(value, keys):
+        return {k: value[k] for k in keys if k in value} if isinstance(value, dict) else {}
+
+    def coordinates(value):
+        keys = ('arxiv', 'arxiv_id', 'source_arxiv', 'doi', 'source_doi', 'posing_source_url',
+                'source_url', 'paper_id', 'posing_source_id')
+        result = fields(value, keys)
+        for name in ('source', 'posing_source'):
+            source = value.get(name) if isinstance(value, dict) else None
+            if isinstance(source, str):
+                result[name] = source
+            elif isinstance(source, dict):
+                result[name] = fields(source, (*keys, 'url', 'id'))
+        return result
+
+    def record(value):
+        return {**fields(value, ('result_id', 'problem_id', 'id', 'result_ids', 'problem_ids')),
+                **coordinates(value)}
+
+    # Skip command history, prompts and attachment bytes. Preserve the exact
+    # result for the same PASS and metadata hash checks used by reconciliation.
+    rows = []
+    for item in tasks.db.execute("""
+            SELECT id, kind, owner, state, request,
+                   data -> '$.result' AS result, data -> '$.review' AS review,
+                   data -> '$.publication_loop' AS publication_loop,
+                   data -> '$.mathesis_delivery' AS mathesis_delivery,
+                   data -> '$.continuation_id' AS continuation_id
+            FROM tasks WHERE kind IN ('shortnote','mathesis')"""):
+        rows.append({**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': json.loads(item['request']),
+                     'data': {key: json.loads(item[key]) for key in
+                              ('result', 'review', 'publication_loop', 'mathesis_delivery', 'continuation_id')
+                              if item[key] and item[key] != 'null'}})
+    covered = {}
+    for problem, owners in note_coverage(rows, tasks).items():
+        for owner in owners:
+            covered.setdefault(owner['id'], []).append(problem)
+    projected = []
+    for row in rows:
+        inputs, data = row['request']['inputs'], row['data']
+        result = inputs.get('result') or {}
+        delivery = data.get('mathesis_delivery') or {}
+        metadata = (delivery.get('collection_envelope') or delivery.get('envelope') or {}).get('metadata', {})
+        projected.append({
+            **fields(row, ('id', 'kind', 'state', 'owner')),
+            'inputs': {**record(inputs), **fields(inputs, ('sent_revision_result_id',)),
+                       'pipeline': record(inputs.get('pipeline')), 'result': record(result),
+                       'problem': record(inputs.get('problem')),
+                       'result_problem': record(result.get('problem')),
+                       'upstream': coordinates(result.get('upstream'))},
+            'parents': [link['task_id'] for link in source_links(row)],
+            'continuation_id': data.get('continuation_id'),
+            'reviewed': covered.get(row['id'], []),
+            'publication': fields(data.get('publication_loop'), ('phase', 'note_id', 'problem_ids')),
+            'delivery': {'phase': delivery.get('phase'), 'work_id': metadata.get('work_id'),
+                         'origin': fields(metadata.get('origin'), ('problem_ids',)),
+                         'record': fields((metadata.get('review') or {}).get('record'), ('problem_ids',))},
+        })
+    sources = {}
+    for rid, payload in tasks.db.execute('SELECT result_id,payload FROM pipeline_sources'):
+        source = json.loads(payload)
+        sources[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
+    return call_native({'schema': 'outreach.sibling-inventory.v1', 'task_id': task_id,
+                        'tasks': projected, 'sources': sources}, program='outreach-creation-recovery',
+                       label='Sibling inventory')
+
+
 def _data(data):
     # Preserve key presence even for null intents. No private bodies cross the port.
     fields = dict.fromkeys(data)

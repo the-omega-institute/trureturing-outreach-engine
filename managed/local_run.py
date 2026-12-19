@@ -234,6 +234,9 @@ def prepare(row, ledger, config, mailbox=None):
             resolver = firstcontact_history.resolve_reply if row['kind'] == 'reply' else firstcontact_history.resolve
             resolver(row, mailbox, ledger, control.ROOT, data['mailbox_history'])
     gates(row, ledger.tasks)
+    if row['kind'] == 'shortnote':
+        from .source_notes import sibling_inventory
+        data['sibling_inventory'] = sibling_inventory(ledger.tasks, row['id'])
     return row
 
 
@@ -612,7 +615,8 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             context_path.write_text(canonical(context))
         prompt_path = directory / 'prompt.txt'
         if not prompt_path.exists() or (not result_path.exists() and
-                                        (remote or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
+                                        (remote or row['kind'] == 'shortnote'
+                                         or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
             prompt_path.write_text(prompt(row, config, capacity, remote))
         events = directory / 'codex.jsonl'
         if not result_path.exists():

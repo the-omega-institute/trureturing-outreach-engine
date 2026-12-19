@@ -3,6 +3,7 @@
 use crate::{array, object, s, string, task_writes::WORKFLOW_CHANGED, validation::require};
 use outreach_canon::{Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod siblings;
 pub(crate) mod workflow;
 use workflow::{Decision, Inventory};
 

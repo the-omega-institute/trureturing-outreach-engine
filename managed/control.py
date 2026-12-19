@@ -1178,7 +1178,7 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
         obj=projected
         for key in root:obj=obj.get(key,{})
         for key,value in obj.items():
-            if key in {'previous_result','thread','thread_inputs','mailbox_history','prior_context',
+            if key in {'previous_result','thread','thread_inputs','sibling_inventory','mailbox_history','prior_context',
                        'previous_review','review','review_feedback','review_artifacts','artifacts','feedback',
                        'checkpoint_artifacts','holding_entries'}:
                 # Size the entire inline field, including latest_sent and drafts
@@ -1564,6 +1564,7 @@ Fetch and verify that exact template; record its provenance in private evidence.
 ''' + note_revisions.LOCATOR_INSTRUCTION + '''
 ''' + note_revisions.ATTRIBUTION_INSTRUCTION + '''
 ''' + note_revisions.PROBLEM_STATEMENT_INSTRUCTION + '''
+''' + note_revisions.SIBLING_INVENTORY_INSTRUCTION + '''
 Use research-paper-writing-rigor for a note. If it is not preinstalled, read the published skill
 (guid a22344ff-4cf3-4ea7-a22e-2f0f98792c10) and its reference files through the CMA ornn-api
 service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local install alone
@@ -1742,6 +1743,8 @@ mailbox observation follow the same registry_patch contract.
 ''' if row['kind']=='reply' or (row['kind']=='research' and effective_inputs(context).get('mailbox_observation')) else '')+(
         '\n'+capacity_line+'\n' if capacity_line else '')+'''TASK:
 '''+connection+canonical(row['request'])+(
+        '\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n'
+        +canonical(row['data']['sibling_inventory']) if row['kind']=='shortnote' and 'sibling_inventory' in row.get('data',{}) else '')+(
         '\nCOORDINATOR-RESOLVED THREAD INPUTS (verified Graph read; request remains immutable):\n'
         +canonical(row['data']['thread_inputs']) if row.get('data',{}).get('thread_inputs') else '')+(
         ('''\nCOORDINATOR MAILBOX HISTORY (fresh Graph snapshot; request remains immutable):
@@ -4553,6 +4556,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                         elif not data['create_body'].get('workspace_id') and not data['create_body'].get('sandbox_id'):
                             data['owned_sandbox_id']=cma.sandbox_of(data['agent_id'])
                         with measure(ledger,'provision-prompt'):
+                            if row['kind']=='shortnote':
+                                from .source_notes import sibling_inventory
+                                row['data']['sibling_inventory']=sibling_inventory(tasks,row['id'])
                             prompt=prepare_task_prompt(row,ledger.releases,folder,config,oracle_capacity)
                         if row['data'].get('prompt_offload'):data['prompt_offload']=row['data']['prompt_offload']
                         data.update(prompt=prompt,command_key='outreach-command-'+row['request_hash'],

@@ -30,12 +30,14 @@ LOCATOR_INSTRUCTION = (
     "cited version; arXiv's HTML rendering numbers proofs and equations differently."
 )
 ATTRIBUTION_INSTRUCTION = (
-    "Credit every result, formula, construction and lemma to the work that first proved it, "
-    "at the place where the note uses it. When a cited paper restates an earlier result with "
-    "a citation, cite the original source as well. Cite our own earlier public notes and "
-    "project documents the same way. The title, abstract and metadata.json summary must not "
-    "present earlier results as the note's own. Copy source titles exactly, and describe an "
-    "untitled document without inventing a title."
+    "Credit each result, formula, construction and lemma the note does not prove itself to its "
+    "original source at the place where the note uses it; standard textbook facts need no "
+    "attribution. When a cited paper restates an earlier result with a citation, also cite the "
+    "original after checking its bibliographic details. Cite our own earlier public notes and "
+    "other public project documents the same way, never internal issues, pull requests or "
+    "provenance pages. The title, abstract and metadata.json summary must not present earlier "
+    "results as the note's own. Copy source titles exactly, and describe an untitled document "
+    "without inventing a title."
 )
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '

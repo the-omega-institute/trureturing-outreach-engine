@@ -19,10 +19,165 @@ RETAINED_REASONS = frozenset({
 })
 SUPERSEDED_BY_NEWER = 'Superseded by newer work for the same owner and result'
 PLANNER_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError)
+INVENTORY_ERRORS = PLANNER_ERRORS + (AttributeError, sqlite3.Error, RecursionError, OverflowError)
 
 
 class WorkflowPlanUnavailable(Exception):
     """A hold recheck failed before the writer could authorize an edit."""
+
+
+def sibling_inventory(tasks, task_id):
+    """Optional context for both dispatch paths, including after Agent creation."""
+    try:
+        inventory = _sibling_inventory(tasks, task_id)
+        require(isinstance(inventory, dict) and isinstance(inventory.get('scope'), str)
+                and isinstance(inventory.get('entries'), list) and type(inventory.get('omitted')) is int
+                and all(isinstance(e, dict) and type(e.get('replaceable')) is bool
+                        for e in inventory['entries']), 'Invalid sibling inventory')
+        # Check the exact prompt encoding here, including non-finite JSON numbers.
+        canonical(inventory).encode()
+        return inventory
+    except INVENTORY_ERRORS:
+        print('sibling-inventory unavailable=1', file=sys.stderr, flush=True)
+        return {'scope': 'unavailable', 'entries': [], 'omitted': 0}
+
+
+def _sibling_inventory(tasks, task_id):
+    """Read ledger evidence only. Never populate the coverage cache during dispatch."""
+    from .pipeline import note_coverage, replaceable_note
+    from .note_revisions import source_links
+
+    def fields(value, keys):
+        return {k: value[k] for k in keys if k in value} if isinstance(value, dict) else {}
+
+    def coordinates(value):
+        keys = ('arxiv', 'arxiv_id', 'source_arxiv', 'doi', 'source_doi', 'posing_source_url',
+                'source_url', 'paper_id', 'posing_source_id')
+        result = fields(value, keys)
+        for name in ('source', 'posing_source'):
+            source = value.get(name) if isinstance(value, dict) else None
+            if isinstance(source, str):
+                result[name] = source
+            elif isinstance(source, dict):
+                result[name] = fields(source, (*keys, 'url', 'id'))
+        return result
+
+    def record(value):
+        return {**fields(value, ('result_id', 'problem_id', 'id', 'result_ids', 'problem_ids')),
+                **coordinates(value)}
+
+    def details(item, request, handles):
+        inputs = request['inputs']
+        data = {key: json.loads(item[key]) for key in
+                ('result', 'review', 'publication_loop', 'mathesis_delivery') if item[key] is not None}
+        if (not isinstance(inputs.get('result', {}), dict)
+                or not isinstance(inputs.get('pipeline', {}), dict)
+                or not isinstance(inputs.get('automation_parent', {}), dict)
+                or not isinstance(inputs.get('note_sources', []), list)
+                or any(not isinstance(value, dict) for value in data.values())):
+            raise ValueError('Malformed sibling evidence')
+        delivery = data.get('mathesis_delivery', {})
+        envelope = delivery.get('collection_envelope', delivery.get('envelope', {}))
+        metadata = envelope.get('metadata', {})
+        if not isinstance(metadata, dict) or (envelope and not metadata):
+            raise ValueError('Malformed sibling metadata')
+        row = {**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': request, 'data': data}
+        receipt = delivery.get('receipt') or {}
+        publication = receipt.get('publication')
+        return {
+            'replaceable': replaceable_note({**row, 'data': handles}),
+            'parents': [link['task_id'] for link in source_links(row)],
+            'reviewed': list(note_coverage([row], tasks)),
+            'publication': fields(data.get('publication_loop'), ('phase', 'problem_ids', 'doi', 'url')),
+            'delivery': {'phase': delivery.get('phase'),
+                         'version': receipt.get('version'),
+                         'publication': fields(publication, ('id', 'doi', 'url', 'public', 'version', 'state')),
+                         'collected_paper': fields(delivery.get('collected_paper'), ('id',)),
+                         'origin': fields(metadata.get('origin'), ('problem_ids',)),
+                         'record': fields((metadata.get('review') or {}).get('record'), ('problem_ids',))},
+        }
+
+    malformed = (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError)
+
+    def project(item):
+        row = {key: item[key] for key in ('id', 'kind', 'state', 'revision')}
+        if item['kind'] not in ('shortnote', 'mathesis'):
+            # A continuation can be registered by a different task kind.
+            return {**row, 'data': {'continuation_id': json.loads(item['continuation_id'])}}
+        request = json.loads(item['request'])
+        inputs = request['inputs']
+        if not isinstance(inputs, dict):
+            raise ValueError('Missing sibling inputs')
+        # Keep key presence, even null intents, without projecting private bodies.
+        handles = dict.fromkeys(json.loads(item['data_keys']))
+        if item['workflow_changed']:
+            handles['reason'] = WORKFLOW_CHANGED
+        if item['continuation_id'] is not None:
+            handles['continuation_id'] = json.loads(item['continuation_id'])
+        result = inputs.get('result')
+        if not isinstance(result, dict):
+            result = {}
+        link = inputs.get('pipeline')
+        projected = {**record(inputs), **fields(inputs, ('sent_revision_result_id', 'note_round')),
+                     **{k: None for k in ('previous_result', 'note_sources', 'automation_parent') if k in inputs},
+                     'result': record(result), 'problem': record(inputs.get('problem')),
+                     'result_problem': record(result.get('problem')), 'upstream': coordinates(result.get('upstream'))}
+        if isinstance(link, dict):
+            projected['pipeline'] = {**record(link), **fields(link, ('scenario', 'source_identity'))}
+        row.update(owner=item['owner'], request={'inputs': projected}, data=handles)
+        try:
+            row.update(details(item, request, handles))
+        except malformed:
+            # Keep the recoverable IDs and source coordinates, never infer a PASS.
+            row.update(replaceable=False, minimal=True)
+        return row
+
+    projected = []
+    skipped = 0
+    for item in tasks.db.execute("""
+            WITH ledger AS (
+                SELECT rowid AS seq, id, kind, owner, state, revision, request,
+                       CASE WHEN json_valid(data) THEN data END AS data FROM tasks)
+            SELECT id, kind, owner, state, revision, request, json_type(data) AS data_type,
+                   json_extract(data,'$.reason') = ? AS workflow_changed,
+                   (SELECT json_group_array(key) FROM json_each(t.data)) AS data_keys,
+                   data -> '$.result' AS result, data -> '$.review' AS review,
+                   data -> '$.publication_loop' AS publication_loop,
+                   data -> '$.mathesis_delivery' AS mathesis_delivery,
+                   data -> '$.continuation_id' AS continuation_id
+            FROM ledger t WHERE data IS NULL OR kind IN ('shortnote','mathesis')
+                OR json_type(data,'$.continuation_id') = 'text' ORDER BY seq""", (WORKFLOW_CHANGED,)):
+        if item['data_type'] is None:
+            # Invalid JSON may also hide a continuation registered by another kind.
+            skipped += 1
+            continue
+        try:
+            if item['data_type'] != 'object':
+                raise ValueError('Malformed sibling data')
+            projected.append(project(item))
+        except malformed:
+            if item['state'] != 'superseded':
+                skipped += 1
+    sources, posing = [], {}
+    for rid, identity, payload in tasks.db.execute('SELECT result_id,identity,payload FROM pipeline_sources'):
+        if not rid:
+            continue
+        sources.append({'result_id': rid, 'identity': identity})
+        try:
+            source = json.loads(payload)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(source, dict):
+            continue
+        posing[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
+    inventory = call_native({'schema': 'outreach.sibling-inventory.v1', 'task_id': task_id,
+                             'tasks': projected, 'sources': sources, 'posing': posing, 'skipped': skipped,
+                             **_evidence(tasks.db, projected, advisory=True)}, program='outreach-creation-recovery',
+                            label='Sibling inventory')
+    skipped = inventory.pop('skipped', 0)
+    if skipped:
+        print(f'sibling-inventory skipped={skipped}', file=sys.stderr, flush=True)
+    return inventory
 
 
 def _data(data):
@@ -103,15 +258,33 @@ def _parents(rows):
     return parents
 
 
+def _evidence(db, rows, *, advisory=False):
+    def event_data(raw):
+        try:
+            return _data(json.loads(raw))
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            if not advisory:
+                raise
+            # A non-object fails Rust preflight for this task alone.
+            return None
+
+    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held', 'revising') and r['revision'] > 1]
+    events = db.execute("""SELECT id,state,revision,data FROM task_events
+        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return {
+        'events': [{'id': task, 'state': state, 'revision': revision, 'data': event_data(data)}
+                   for task, state, revision, data in events],
+        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
+        'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
+    }
+
+
 def plan(db, rows, sources, covered, *, resolved=None, backfill=(), auto_backfill=False,
          covered_tasks=None):
     parents = _parents(rows)
     rows = [_row(r, parents) for r in rows if r['kind'] in {'shortnote', 'mathesis'} or r['id'] in parents
             or r['data'].get('reason') == WORKFLOW_CHANGED or 'continuation_id' in r['data']]
-    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held', 'revising') and r['revision'] > 1]
-    events = db.execute("""SELECT id,state,revision,data FROM task_events
-        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
-    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     records = []
     for row in sources:
         record = {k: row[k] for k in ('result_id', 'identity', 'task_id')}
@@ -122,13 +295,10 @@ def plan(db, rows, sources, covered, *, resolved=None, backfill=(), auto_backfil
     result = call_native({
         'schema': 'outreach.source-notes.v2',
         'tasks': rows,
-        'events': [{'id': task, 'state': state, 'revision': revision, 'data': _data(json.loads(data))}
-                   for task, state, revision, data in events],
+        **_evidence(db, rows),
         'sources': records,
         'covered_tasks': [{'id': key, 'result_id': rid, 'successor': successor}
                           for key, (rid, successor) in (covered_tasks or {}).items()],
-        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
-        'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
         'covered': {rid: [r['id'] for r in notes] for rid, notes in covered.items()},
     }, program='outreach-creation-recovery', label='Source notes')
     if resolved is not None:

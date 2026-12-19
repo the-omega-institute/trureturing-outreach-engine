@@ -46,6 +46,19 @@ PROBLEM_STATEMENT_INSTRUCTION = (
     "Every theorem, proposition and corollary statement must be readable on its own: define each "
     "notation, set and quantity it uses, and never refer to a part only by its letter."
 )
+SIBLING_INVENTORY_MARKER = "For short notes, check the sibling inventory."
+SIBLING_INVENTORY_INSTRUCTION = (
+    f"{SIBLING_INVENTORY_MARKER} The problems listed in this task's own request "
+    "always belong to this task, even when listed with own_problem=true. Keep them in problem_ids. "
+    "If scope is not 'same source and input IDs' or omitted > 0, treat unlisted same-source problems "
+    "as owned by another note. This includes 'input IDs only' and 'unavailable'. "
+    "You may answer an additional sibling problem and list it in metadata.json problem_ids only if "
+    "no other note covers it and every task for it is replaceable (replaceable=true), or if it has "
+    "no task or coverage in a complete same-source inventory. "
+    "If the inventory is unavailable, stick to this task's own problems. Never claim another note's "
+    "answer as your result, even as a corollary. Cite another note only through its public published "
+    "link. Never write inventory task IDs or ledger states into note.tex, metadata.json or any public file."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
@@ -55,6 +68,7 @@ INSTRUCTIONS = (
     f'{LOCATOR_INSTRUCTION} '
     f'{ATTRIBUTION_INSTRUCTION} '
     f'{PROBLEM_STATEMENT_INSTRUCTION} '
+    f'{SIBLING_INVENTORY_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

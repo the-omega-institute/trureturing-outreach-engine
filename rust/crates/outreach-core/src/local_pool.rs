@@ -1,10 +1,13 @@
 //! Admission for operator-run Codex. The caller supplies an ordered, read-only
 //! selection and current worker handles. A memory sample admits at most one extra.
+use outreach_canon::Value;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub const MAX_FAILURES: u8 = 3;
+const TRANSIENT_SIGN_IN: &str =
+    "Microsoft requires interactive sign-in; no mailbox operation was attempted";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Candidate {
@@ -17,6 +20,48 @@ pub fn valid_origin(origin: &str) -> bool {
         Regex::new(r"^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$").unwrap()
     });
     ORIGIN.is_match(origin)
+}
+
+pub fn graph_access_origin(origin: &str) -> bool {
+    valid_origin(origin)
+        && origin.starts_with("credentials.py:")
+        && origin.ends_with(" graph_access")
+}
+
+pub fn valid_msal_error(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// Match only credential acquisition. Renewal and mailbox identity gates are ordinary failures.
+pub fn credential_unavailable(failure: &Value) -> bool {
+    if failure["stage"] != "prepare" || !failure["origin"].as_str().is_some_and(graph_access_origin)
+    {
+        return false;
+    }
+    match failure["exception_class"].as_str() {
+        Some("GateError") => failure["message"] == TRANSIENT_SIGN_IN,
+        Some(
+            "KeychainError" | "ConnectionError" | "ConnectTimeout" | "ReadTimeout" | "Timeout"
+            // urllib3's ConnectionError aliases ProtocolError. NewConnectionError
+            // and NameResolutionError are subclasses of ConnectTimeoutError.
+            | "ProtocolError" | "TimeoutError" | "ConnectTimeoutError" | "ReadTimeoutError"
+            | "NewConnectionError" | "NameResolutionError",
+        ) => true,
+        _ => false,
+    }
+}
+
+pub fn transient_marker(marker: &Value) -> bool {
+    if let Some(flag) = marker.get("transient") {
+        return flag == true;
+    }
+    // Earlier markers projected both gates to the same message. Only this
+    // source location identified the old sign-in gate.
+    credential_unavailable(marker)
+        || (marker["stage"] == "prepare"
+            && marker["exception_class"] == "GateError"
+            && marker["origin"] == "credentials.py:215 graph_access"
+            && marker["message"] == "Task preparation failed")
 }
 
 /// Exception text can contain a whole prompt, a command or a signed URL.
@@ -182,6 +227,53 @@ pub fn free_percent(output: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{object, string};
+
+    #[test]
+    fn transient_sign_in_matches_python() {
+        let source = include_str!("../../../../managed/credentials.py");
+        let definition = format!("TRANSIENT_SIGN_IN = '{TRANSIENT_SIGN_IN}'");
+        assert!(source.lines().any(|line| line == definition));
+    }
+
+    #[test]
+    fn network_cooldown_is_specific_to_graph_preparation() {
+        for class in [
+            "ConnectionError",
+            "ConnectTimeout",
+            "ReadTimeout",
+            "Timeout",
+            "ProtocolError",
+            "TimeoutError",
+            "ConnectTimeoutError",
+            "ReadTimeoutError",
+            "NewConnectionError",
+            "NameResolutionError",
+        ] {
+            let mut failure = object([
+                ("stage", string("prepare")),
+                ("origin", string("credentials.py:234 graph_access")),
+                ("exception_class", string(class)),
+            ]);
+            assert!(credential_unavailable(&failure), "{class}");
+            failure["stage"] = string("remote");
+            assert!(!credential_unavailable(&failure), "{class}");
+            failure["stage"] = string("prepare");
+            for origin in ["credentials.py:234 request", "other.py:234 graph_access"] {
+                failure["origin"] = string(origin);
+                assert!(!credential_unavailable(&failure), "{class}");
+            }
+        }
+    }
+
+    #[test]
+    fn msal_codes_are_bounded_ascii_only() {
+        assert!(valid_msal_error("_"));
+        assert!(valid_msal_error(&"a".repeat(64)));
+        for invalid in ["", "a\n", "a0", "A", "a-b", "a b", &"a".repeat(65)] {
+            assert!(!valid_msal_error(invalid));
+        }
+    }
 
     #[test]
     fn failure_messages_keep_only_operational_facts() {

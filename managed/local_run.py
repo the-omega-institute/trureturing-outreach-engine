@@ -806,13 +806,24 @@ def pool_adapter(args, kinds, releases, opts):
         fields = {'stage': stage, 'exception_class': name}
         if origin := failure_origin(error):
             fields['origin'] = origin
+        graph_access = origin and re.fullmatch(r'credentials\.py:[0-9]+ graph_access', origin)
+        if graph_access and name == 'KeychainError':
+            status = getattr(error, 'exit_status', None)
+            if type(status) is int and -(2**31) <= status < 2**31:
+                fields['keychain_status'] = status
+        if graph_access and name == 'GateError':
+            code = getattr(error, 'msal_error', None)
+            if isinstance(code, str) and re.fullmatch(r'[a-z_]{1,64}', code):
+                fields['msal_error'] = code
         print(canonical({'task_id': key['id'], 'revision': key['revision'], **fields}), flush=True)
         if (cancel.exists() and not isinstance(error, CleanupUnconfirmed) and
                 error.args[:1] in (('Remote run interrupted',), ('Local Codex interrupted',))):
             return
         # No exception formatting, subprocess argv, response bodies or
         # tracebacks in the log. Rust projects a bounded private reason.
-        if isinstance(error, json.JSONDecodeError):
+        if graph_access and name != 'GateError':
+            message = ''
+        elif isinstance(error, json.JSONDecodeError):
             message = f'Invalid JSON at line {error.lineno} column {error.colno}'
         else:
             message = getattr(error, 'github_diagnostic', None) or (error.args[0] if error.args else '')

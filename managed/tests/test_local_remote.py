@@ -9,16 +9,19 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fixture_config import use_cli_config
-from managed import control, local_run, operator_snapshot
+from managed import control, credentials, local_run, operator_snapshot
 from managed.location import ENGINE_ROOT
+from managed.tests.fixture_clock import patch_sleep
+from test_credentials_retry import KeychainError
 from test_local_run import LocalReleases
 from test_tasks import request, use_fixture_workflow_revisions
 
@@ -507,6 +510,9 @@ esac
     def assert_failure(self, log, stage, name, message, **extra):
         event, = log.failures
         fields = dict(stage=stage, exception_class=name)
+        for field in ('keychain_status', 'msal_error'):
+            if field in extra:
+                fields[field] = extra.pop(field)
         if 'origin' in event:
             origin = event['origin']
             self.assertRegex(origin, r'^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$')
@@ -521,7 +527,7 @@ esac
         for value in ('must-not-leak', 'synthetic-password', 'ghp_', 'Bearer', 'private prompt', 'https://'):
             self.assertNotIn(value, text + log.getvalue())
 
-    def assert_pool_failure(self, stage, name, message, kind='research'):
+    def assert_pool_failure(self, stage, name, message, kind='research', **extra):
         steps = []
         def observe(status):
             steps.append(status)
@@ -531,7 +537,7 @@ esac
             local_run.main(['pool', '--kinds', kind, '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(sum(s['failed'] for s in steps), 1)
-        self.assert_failure(log, stage, name, message)
+        self.assert_failure(log, stage, name, message, **extra)
         if self.remote.exists():
             self.assertEqual(list(self.remote.iterdir()), [])
         return log
@@ -540,6 +546,44 @@ esac
         with patch.object(local_run, 'prepare', side_effect=ValueError('Workflow changed ' + PRIVATE)):
             self.assert_pool_failure('prepare', 'ValueError', 'Workflow changed')
         self.assertFalse((self.directory / 'binding.json').exists())
+
+    def test_pool_records_only_bounded_keychain_status_after_retries(self):
+        msal = Mock()
+        app = msal.PublicClientApplication.return_value
+        app.get_accounts.side_effect = KeychainError(PRIVATE)
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(local_run, 'prepare', lambda *_: credentials.graph_access(Mock(_outreach_keychain=True))):
+            log = self.assert_pool_failure('prepare', 'KeychainError', 'Task preparation failed',
+                                           keychain_status=-25308, transient=True)
+        self.assertEqual(app.get_accounts.call_count, 3)
+        self.assertRegex(log.failures[0]['origin'], r'^credentials\.py:\d+ graph_access$')
+
+    def assert_graph_failure(self, result, name, attempts, **extra):
+        msal = Mock()
+        app = msal.PublicClientApplication.return_value
+        app.get_accounts.return_value = [{}]
+        app.acquire_token_silent.return_value = None
+        app.acquire_token_silent_with_error.side_effect = [result] * attempts
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(local_run, 'prepare', lambda *_: credentials.graph_access(Mock(_outreach_keychain=True))):
+            self.assert_pool_failure('prepare', name, 'Task preparation failed', **extra)
+        self.assertEqual(app.acquire_token_silent_with_error.call_count, attempts)
+        app.acquire_token_silent.assert_not_called()
+
+    def test_revoked_consent_counts_and_records_only_the_code(self):
+        self.assert_graph_failure({'error': 'invalid_grant', 'error_description': PRIVATE},
+                                  'GateError', 1, msal_error='invalid_grant', transient=False)
+
+    def test_invalid_msal_code_is_discarded(self):
+        self.assert_graph_failure({'error': 'invalid_grant\n' + PRIVATE, 'error_description': PRIVATE},
+                                  'GateError', 1, transient=False)
+
+    def test_server_error_cools_down_and_records_only_the_code(self):
+        self.assert_graph_failure({'error': 'server_error', 'error_description': PRIVATE},
+                                  'GateError', 3, msal_error='server_error', transient=True)
+
+    def test_exhausted_graph_network_outage_cools_down(self):
+        self.assert_graph_failure(ConnectionError(PRIVATE), 'ConnectionError', 3, transient=True)
 
     def test_pool_reports_every_failure_in_a_batch_with_malformed_text(self):
         original = operator_snapshot.read

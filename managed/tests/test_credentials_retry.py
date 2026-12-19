@@ -1,19 +1,167 @@
 """Only idempotent credential requests retry transient failures."""
 from http.client import IncompleteRead, RemoteDisconnected
 import io
+import sys
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 
 from fixture_config import test_config
 from fixture_config import use_example_config
-from managed import credentials
+from managed import credentials, mailbox
+from managed.queue import GateError
 from managed.tests.fixture_clock import patch_sleep
 
 
 class FakeResponse(io.BytesIO):
     def __enter__(self):return self
     def __exit__(self,*a):return False
+
+
+class KeychainError(Exception):
+    exit_status = -25308
+
+
+class GraphAccessTests(unittest.TestCase):
+    def setUp(self):
+        msal = Mock()
+        self.enterContext(patch.dict(sys.modules, msal=msal, msal_extensions=Mock()))
+        self.client = msal.PublicClientApplication
+        self.app = self.client.return_value
+        self.app.get_accounts.return_value = [{}]
+        # MSAL suppresses refresh errors on acquire_token_silent.
+        self.app.acquire_token_silent.return_value = None
+        self.silent = self.app.acquire_token_silent_with_error
+        self.silent.return_value = None
+        with patch.object(credentials.Path, 'home'):
+            self.cache = credentials.local_graph_cache()
+        self.sleep = self.enterContext(patch_sleep('managed.credentials.time')).sleep
+        self.mask = self.enterContext(patch.object(credentials, 'mask'))
+        self.graph = self.enterContext(patch.object(mailbox, 'Graph'))
+        self.graph.return_value.request.return_value = {'mail': test_config()['mailbox']['account']}
+
+    def test_keychain_and_cache_read_errors_retry_then_succeed(self):
+        self.app.get_accounts.side_effect = [KeychainError(), OSError(), [{}]]
+        self.silent.return_value = {'access_token': 'synthetic'}
+        self.assertEqual(credentials.graph_access(self.cache, force_refresh=True), 'synthetic')
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.silent.assert_called_once_with(credentials.SCOPES, account={}, force_refresh=True)
+        self.assertEqual(self.client.call_args.kwargs['timeout'], 30)
+        self.app.acquire_token_interactive.assert_not_called()
+        self.mask.assert_called_once_with('synthetic')
+        self.graph.return_value.request.assert_called_once()
+
+    def test_transient_silent_failures_retry_then_succeed(self):
+        for first in (None, TimeoutError(), ConnectionError(), {'error': 'temporarily_unavailable'}):
+            with self.subTest(first=first):
+                self.sleep.reset_mock()
+                self.silent.side_effect = [first, {'error': 'server_error'}, {'access_token': 'synthetic'}]
+                self.assertEqual(credentials.graph_access(self.cache), 'synthetic')
+                self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.app.acquire_token_interactive.assert_not_called()
+
+    def test_only_exhausted_transient_results_get_the_retry_gate(self):
+        for code in (None, 'server_error', 'temporarily_unavailable'):
+            with self.subTest(code=code):
+                self.sleep.reset_mock()
+                self.silent.reset_mock()
+                self.silent.return_value = {'error': code, 'error_description': 'private'} if code else None
+                with self.assertRaises(GateError) as raised:
+                    credentials.graph_access(self.cache)
+                self.assertEqual(str(raised.exception), credentials.TRANSIENT_SIGN_IN)
+                self.assertEqual(getattr(raised.exception, 'msal_error', None), code)
+                self.assertEqual(self.silent.call_count, 3)
+                self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.app.acquire_token_interactive.assert_not_called()
+        self.graph.assert_not_called()
+
+    def test_final_keychain_exception_is_preserved(self):
+        last = KeychainError('synthetic')
+        self.app.get_accounts.side_effect = [OSError(), KeychainError(), last]
+        with self.assertRaises(KeychainError) as raised:
+            credentials.graph_access(self.cache)
+        self.assertIs(raised.exception, last)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+
+    def test_requests_timeout_retries_but_permanent_error_does_not(self):
+        module = 'requests.exceptions'
+        timeout = type('Timeout', (OSError,), {'__module__': module})
+        invalid = type('InvalidURL', (OSError,), {'__module__': module})()
+        self.silent.side_effect = [timeout(), invalid]
+        with patch.dict(sys.modules, {module: Mock(Timeout=timeout, ConnectionError=ConnectionError)}):
+            with self.assertRaises(OSError) as raised:
+                credentials.graph_access(self.cache)
+        self.assertIs(raised.exception, invalid)
+        self.sleep.assert_called_once_with(2)
+
+    def test_urllib3_connection_and_timeout_errors_retry(self):
+        module = 'urllib3.exceptions'
+        protocol = type('ProtocolError', (Exception,), {'__module__': module})
+        timeout = type('TimeoutError', (Exception,), {'__module__': module})
+        read = type('ReadTimeoutError', (timeout,), {'__module__': module})
+        connect = type('NewConnectionError', (timeout,), {'__module__': module})
+        self.silent.side_effect = [protocol(), read(), connect()]
+        with patch.dict(sys.modules, {module: Mock(ProtocolError=protocol, TimeoutError=timeout)}):
+            with self.assertRaises(connect):
+                credentials.graph_access(self.cache)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+
+    def test_permanent_error_ends_an_in_progress_retry(self):
+        self.silent.side_effect = [{'error': 'server_error'}, {'error': 'invalid_grant'}]
+        with self.assertRaises(GateError) as raised:
+            credentials.graph_access(self.cache)
+        self.assertEqual(str(raised.exception), credentials.RENEW_SIGN_IN)
+        self.assertEqual(raised.exception.msal_error, 'invalid_grant')
+        self.sleep.assert_called_once_with(2)
+
+    def test_permanent_errors_require_renewal_without_retry(self):
+        valid = ('invalid_grant', 'interaction_required', 'invalid_client', 'unknown_error', 'a' * 64)
+        for code in (*valid, 'a' * 65, 'private\n', 'Bad-1', '', 123):
+            with self.subTest(code=code):
+                self.silent.reset_mock()
+                self.silent.return_value = {'error': code, 'error_description': 'private'}
+                with self.assertRaises(GateError) as raised:
+                    credentials.graph_access(self.cache)
+                self.assertEqual(str(raised.exception), credentials.RENEW_SIGN_IN)
+                expected = code if code in valid else None
+                self.assertEqual(getattr(raised.exception, 'msal_error', None), expected)
+                self.silent.assert_called_once()
+        self.app.acquire_token_silent.assert_not_called()
+        self.app.acquire_token_interactive.assert_not_called()
+        self.sleep.assert_not_called()
+        self.graph.assert_not_called()
+
+    def test_no_accounts_require_renewal_without_retry(self):
+        self.app.get_accounts.return_value = []
+        with self.assertRaises(GateError) as raised:
+            credentials.graph_access(self.cache)
+        self.assertEqual(str(raised.exception), credentials.RENEW_SIGN_IN)
+        self.app.get_accounts.assert_called_once()
+        self.silent.assert_not_called()
+        self.sleep.assert_not_called()
+        self.graph.assert_not_called()
+
+    def test_hosted_miss_keeps_single_attempt_and_client_defaults(self):
+        with self.assertRaises(GateError):
+            credentials.graph_access(object())
+        self.silent.assert_called_once()
+        self.assertNotIn('timeout', self.client.call_args.kwargs)
+        self.sleep.assert_not_called()
+        self.app.acquire_token_interactive.assert_not_called()
+
+    def test_interactive_is_only_attempted_once_when_requested(self):
+        self.app.get_accounts.return_value = []
+        self.app.acquire_token_interactive.return_value = {'access_token': 'synthetic'}
+        self.assertEqual(credentials.graph_access(self.cache, interactive=True), 'synthetic')
+        self.app.acquire_token_interactive.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_explicit_login_can_renew_revoked_consent(self):
+        self.silent.return_value = {'error': 'invalid_grant'}
+        self.app.acquire_token_interactive.return_value = {'access_token': 'synthetic'}
+        self.assertEqual(credentials.graph_access(self.cache, interactive=True), 'synthetic')
+        self.app.acquire_token_interactive.assert_called_once()
+        self.sleep.assert_not_called()
 
 
 def opener(outcomes, calls):

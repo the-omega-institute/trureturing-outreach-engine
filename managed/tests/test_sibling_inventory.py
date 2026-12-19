@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fixture_config import use_example_config
 from test_sandbox_groups import GroupFixture
-from managed import control, local_run, note_revisions
+from managed import control, local_run, note_revisions, pipeline, source_notes
 from managed.queue import canonical, digest
 from managed.source_notes import sibling_inventory
 from managed.tasks import Tasks
@@ -71,6 +71,11 @@ class SiblingTests(unittest.TestCase):
         self.add('bad-link', note_sources=[None], paper_id='fixture')
         self.add('bad-review', 'verified', data={'review': 'invalid'}, paper_id='fixture')
         self.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,0,NULL)', ('broken', 'fixture', '[]'))
+        self.db.execute("INSERT INTO pipeline_sources VALUES(NULL,'fixture','{}',0,NULL)")
+        deep = '[' * 2000 + '0' + ']' * 2000
+        self.add('recursive')
+        self.db.execute("UPDATE tasks SET request=? WHERE id='recursive'", (deep,))
+        self.db.execute("INSERT INTO pipeline_sources VALUES('deep','fixture',?,0,NULL)", (deep,))
         self.db.execute('INSERT INTO pipeline_sources VALUES(?,?,?,0,NULL)',
                         ('ok', 'synthetic', canonical({'paper_id': 'FIXTURE'})))
         self.add('ok')
@@ -78,6 +83,69 @@ class SiblingTests(unittest.TestCase):
         entries = self.inventory()['entries']
         self.assertEqual([r['result_id'] for r in entries], ['ready', 'ok'])
         self.assertEqual(entries[0]['problem_ids'], ['ok'])
+
+    def test_nonfinite_native_output_falls_back_before_rendering(self):
+        self.add('current')
+        row = self.tasks.get('current')
+        for token in ('NaN', 'Infinity', '-Infinity', '1e999'):
+            stdout = '{"scope":"input IDs only","omitted":0,"entries":[{"replaceable":false,"extra":' + token + '}]}'
+            with self.subTest(token=token), redirect_stderr(StringIO()) as log, \
+                    patch('managed.note_chain.subprocess.run', return_value=SimpleNamespace(stdout=stdout)):
+                row['data']['sibling_inventory'] = self.inventory()
+                self.assertIn(canonical(UNAVAILABLE), control.prepare_task_prompt(row, None, None, {}))
+                self.assertEqual(log.getvalue(), 'sibling-inventory unavailable=1\n')
+
+    def test_replaceable_matches_resolved_source_retirement_after_pass(self):
+        for rid, name in zip('ABCDE', ('current', 'B-draft', 'C-draft', 'D-uplift', 'E-draft')):
+            link = dict(scenario=3, result_id=rid, source_identity='source-' + rid)
+            inputs = {'automation_parent': {'task_id': 'D-parent', 'result_hash': 'd' * 64}} if rid == 'D' else {}
+            self.add(name, 'provisioning' if rid == 'A' else 'queued', rid=rid, pipeline=link,
+                     note_round='uplift' if rid in 'AD' else 'draft', source_arxiv='2601.00001',
+                     data={'admission_rejections': 1} if rid == 'E' else {}, **inputs)
+            self.db.execute("INSERT INTO pipeline_sources VALUES(?,?,'{}',0,?)", (rid, link['source_identity'], name))
+        row = self.tasks.update('B-draft', 1, 'provisioning', {'create_key': 'k', 'operation_id': 'op'})
+        self.tasks.update('B-draft', row['revision'], 'queued', control.requeue(row['data']))
+        entries = self.inventory()['entries']
+        self.assertEqual({e['result_id']: e['replaceable'] for e in entries}, dict(B=False, C=True, D=False, E=False))
+
+        result = {'outcome': 'completed'}
+        binding = dict(task_id='current', workflow_hash='b' * 64, result_hash=digest(result))
+        self.tasks.update('current', 1, 'handoff-ready', dict(result=result, review=dict(verdict='PASS', binding=binding)))
+        metadata = dict(result_hash=digest(result), problem_ids=list('ABCDE'))
+        self.db.execute("INSERT INTO pipeline_state VALUES('note-coverage:current',?)", (canonical(metadata),))
+        rows = self.tasks.all()
+        covered = pipeline.note_coverage(rows, self.tasks)
+        self.assertEqual(set(covered), set('ABCDE'))
+        sources = self.db.execute('SELECT * FROM pipeline_sources ORDER BY baseline,rowid')
+        plan = source_notes.plan(self.db, rows, sources, covered, resolved=covered, covered_tasks={})
+        self.assertEqual(plan['counts']['supersede_queued'], 1)
+        self.assertEqual(plan['plans']['C']['successor'], 'current')
+        self.assertEqual([r['id'] for p in plan['plans'].values() for r in p['retire']],
+                         [e['task_id_prefix'] for e in entries if e['replaceable']])
+
+    def test_history_registration_delivery_and_active_result_owner(self):
+        self.db.execute('CREATE TABLE items (id TEXT)')
+        self.db.execute('CREATE TABLE attempts (item TEXT)')
+        self.db.execute("INSERT INTO items VALUES('item')")
+        self.db.execute("INSERT INTO attempts VALUES('attempt')")
+        for name in ('current', 'history', 'registered', 'item', 'attempt', 'fresh', 'duplicate'):
+            self.add(name, posing_source_id='Paper-X')
+        self.add('live', 'running', rid='duplicate', posing_source_id=' paper-x ')
+        self.add('old', 'superseded', rid='fresh')
+        self.add('parent', 'revising', kind='reply', data={'continuation_id': 'registered'})
+        self.tasks.update('history', 1, 'provisioning', {})
+        self.tasks.update('history', 2, 'queued', {})
+        entries = self.inventory()['entries']
+        self.assertEqual(len(entries), 7)
+        self.assertEqual([e['task_id_prefix'] for e in entries if e['replaceable']], ['fresh'])
+
+    def test_corrupt_event_protects_only_its_task(self):
+        for name in ('current', 'fresh', 'unknown'):
+            self.add(name, paper_id='fixture')
+        self.tasks.update('unknown', 1, 'queued', {})
+        self.db.execute("UPDATE task_events SET data='invalid' WHERE id='unknown'")
+        self.assertEqual({r['result_id']: r['replaceable'] for r in self.inventory()['entries']},
+                         {'fresh': True, 'unknown': False})
 
     def test_only_unstarted_queued_non_merge_notes_are_replaceable(self):
         source = {'paper_id': 'fixture'}
@@ -119,15 +187,28 @@ class SiblingTests(unittest.TestCase):
         self.add('other')
         for phase in ('pending', 'delivered'):
             self.add(phase, 'verified', kind='mathesis', data={'mathesis_delivery': {
-                'phase': phase, 'collection_envelope': {'metadata': {'work_id': 'public-note',
+                'phase': phase, 'receipt': {'publication': None, 'submission': 'private-submission'},
+                'collection_envelope': {'metadata': {'work_id': 'private-work',
                     'origin': {'problem_ids': ['other', 'unrelated']}}}}})
         self.add('unrelated', 'verified', kind='mathesis', data={'publication_loop': {
             'phase': 'published', 'note_id': 'elsewhere', 'problem_ids': ['elsewhere']}})
-        publication, queued = self.inventory()['entries']
+        private, queued = self.inventory()['entries']
         self.assertEqual(queued['result_id'], 'other')
-        self.assertTrue(publication['published'])
-        self.assertEqual(publication['note_id'], 'public-note')
-        self.assertEqual(publication['problem_ids'], ['other'])
+        self.assertEqual(private, dict(state='verified', problem_ids=['other'], replaceable=False))
+
+    def test_public_identifiers_come_from_public_readback(self):
+        self.add('current', paper_id='fixture')
+        self.add('other', paper_id='fixture')
+        for name, proof in [('a', {'collected_paper': {'id': 'published-note'}}),
+                            ('b', {'receipt': {'publication': {'doi': '10.9999/fixture'}}}),
+                            ('c', {'receipt': {'publication': {'url': 'https://example.org/paper'}}})]:
+            self.add(name, 'verified', kind='mathesis', data={'mathesis_delivery': {
+                'phase': 'delivered', 'envelope': {'metadata': {'work_id': 'private-work',
+                    'origin': {'problem_ids': ['other']}}}, **proof}})
+        entries = self.inventory()['entries']
+        self.assertEqual([e['note_id'] for e in entries if e.get('published')],
+                         ['published-note', 'https://doi.org/10.9999/fixture', 'https://example.org/paper'])
+        self.assertNotIn('private-work', canonical(entries))
 
     def test_alias_shared_reply_and_publication_lineage(self):
         link = {'task_id': 'shared-reply', 'result_hash': 'c' * 64}
@@ -141,7 +222,7 @@ class SiblingTests(unittest.TestCase):
         self.add('public', 'verified', kind='mathesis', data=data)
         self.add('pending', 'verified', kind='mathesis', data={'publication_loop': data['publication_loop']})
         publication, sibling = self.inventory()['entries']
-        self.assertEqual(publication['task_id_prefix'], 'public')
+        self.assertNotIn('note_id', publication)
         self.assertEqual(publication['problem_ids'], ['second'])
         self.assertEqual(sibling['result_id'], 'second')
 
@@ -175,18 +256,20 @@ class SiblingTests(unittest.TestCase):
         self.passed('cover', ['extra', 'unknown'])
         self.passed('independent', ['unknown'])
         self.assertEqual(self.inventory()['scope'], 'input IDs only')
-        self.assertEqual([(r['result_id'], r.get('problem_ids')) for r in self.inventory()['entries']],
-                         [('extra', None)])
+        self.assertEqual([(r['result_id'], r.get('problem_ids'), r['own_problem']) for r in self.inventory()['entries']],
+                         [('extra', None, True)])
 
     def test_merge_keeps_own_problem_even_when_another_note_covers_it(self):
-        self.add('current', rid='P', sent_revision_result_id='P', problem_ids=['P'],
+        self.add('current', rid='P', sent_revision_result_id='P', problem_ids=['P', 'P2'],
                  note_sources=[{'task_id': 'H'}], paper_id='fixture')
         self.add('H', 'handoff-ready', paper_id='fixture')
+        self.add('S', 'running', rid='P2', paper_id='fixture')
         self.passed('C', ['P', 'Q'], rid='Q', paper_id='fixture')
         self.assertEqual(self.inventory()['entries'], [
-            dict(task_id_prefix='C', result_id='Q', state='handoff-ready', problem_ids=['Q'], replaceable=False)])
-        self.assertIn("The problems listed in this task's own request always belong to this task; "
-                      "keep them in problem_ids.", note_revisions.INSTRUCTIONS)
+            dict(task_id_prefix='C', result_id='Q', state='handoff-ready', problem_ids=['Q'], replaceable=False),
+            dict(task_id_prefix='S', result_id='P2', state='running', own_problem=True, replaceable=False)])
+        self.assertIn("The problems listed in this task's own request always belong to this task",
+                      note_revisions.INSTRUCTIONS)
 
     def test_bounded_deterministic_and_queued_last(self):
         self.add('current', paper_id='fixture')
@@ -195,9 +278,25 @@ class SiblingTests(unittest.TestCase):
         self.add('z', 'awaiting-review', paper_id='fixture')
         inv = self.inventory()
         self.assertEqual(inv['omitted'], 4)
-        self.assertIn('If omitted > 0, treat unlisted same-source sibling problems as owned by another note',
+        self.assertIn('omitted > 0, treat unlisted same-source problems as owned by another note',
                       note_revisions.SIBLING_INVENTORY_INSTRUCTION)
         self.assertEqual([r['result_id'] for r in inv['entries']], ['z', *(f'job-{n:02}' for n in range(23))])
+
+    def test_rendered_scope_rule_and_merge_instruction(self):
+        self.add('current')
+        self.add('merge', sent_revision_result_id='P', instructions=note_revisions.INSTRUCTIONS)
+        for name in ('current', 'merge'):
+            row = self.tasks.get(name)
+            for scope in ('same source and input IDs', 'input IDs only', 'unavailable'):
+                with self.subTest(name=name, scope=scope):
+                    snapshot = dict(scope=scope, omitted=0, entries=[])
+                    row['data']['sibling_inventory'] = snapshot
+                    for prompt in (local_run.prompt(row, {}, None), control.prepare_task_prompt(row, None, None, {})):
+                        self.assertEqual(prompt.count(note_revisions.SIBLING_INVENTORY_INSTRUCTION), 1)
+                        self.assertIn("If scope is not 'same source and input IDs' or omitted > 0, "
+                                      "treat unlisted same-source problems as owned by another note.", prompt)
+                        self.assertIn(canonical(snapshot), prompt)
+                        self.assertIn(canonical(row['request']), prompt)
 
     def test_prompt_is_fresh_read_only_and_shared(self):
         self.add('current', source_arxiv='2601.00001')

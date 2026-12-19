@@ -34,6 +34,8 @@ def sibling_inventory(tasks, task_id):
                 and isinstance(inventory.get('entries'), list) and type(inventory.get('omitted')) is int
                 and all(isinstance(e, dict) and type(e.get('replaceable')) is bool
                         for e in inventory['entries']), 'Invalid sibling inventory')
+        # Check the exact prompt encoding here, including non-finite JSON numbers.
+        canonical(inventory).encode()
         return inventory
     except INVENTORY_ERRORS:
         print('sibling-inventory unavailable=1', file=sys.stderr, flush=True)
@@ -65,6 +67,10 @@ def _sibling_inventory(tasks, task_id):
                 **coordinates(value)}
 
     def project(item):
+        if item['kind'] not in ('shortnote', 'mathesis'):
+            # A continuation can be registered by a different task kind.
+            return {'id': item['id'], 'kind': item['kind'], 'state': item['state'],
+                    'revision': item['revision'], 'data': {'continuation_id': json.loads(item['continuation_id'])}}
         request = json.loads(item['request'])
         if not isinstance(request, dict) or not isinstance(request.get('inputs'), dict):
             return None
@@ -82,51 +88,67 @@ def _sibling_inventory(tasks, task_id):
             return None
         metadata = envelope.get('metadata', {})
         row = {**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': request, 'data': data}
-        # unstarted() needs every handle key, even null intents, but no prompt bodies.
+        # Keep key presence, even null intents, without projecting private bodies.
         handles = dict.fromkeys(json.loads(item['data_keys']))
+        if item['workflow_changed']:
+            handles['reason'] = WORKFLOW_CHANGED
+        if 'continuation_id' in data:
+            handles['continuation_id'] = data['continuation_id']
+        link = inputs.get('pipeline')
+        projected = {**record(inputs), **fields(inputs, ('sent_revision_result_id', 'note_round')),
+                     **{k: None for k in ('previous_result', 'note_sources', 'automation_parent') if k in inputs},
+                     'result': record(result), 'problem': record(inputs.get('problem')),
+                     'result_problem': record(result.get('problem')), 'upstream': coordinates(result.get('upstream'))}
+        if isinstance(link, dict):
+            projected['pipeline'] = {**record(link), **fields(link, ('scenario', 'source_identity'))}
+        receipt = delivery.get('receipt') or {}
+        publication = receipt.get('publication') if isinstance(receipt, dict) else None
         return {
-            **fields(row, ('id', 'kind', 'state', 'owner')),
+            **fields(row, ('id', 'kind', 'state', 'owner')), 'revision': item['revision'],
             'replaceable': replaceable_note({**row, 'data': handles}),
-            'inputs': {**record(inputs), **fields(inputs, ('sent_revision_result_id',)),
-                       'pipeline': record(inputs.get('pipeline')), 'result': record(result),
-                       'problem': record(inputs.get('problem')),
-                       'result_problem': record(result.get('problem')),
-                       'upstream': coordinates(result.get('upstream'))},
+            'request': {'inputs': projected}, 'data': handles,
             'parents': [link['task_id'] for link in source_links(row)],
-            'continuation_id': data.get('continuation_id'),
             'reviewed': list(note_coverage([row], tasks)),
-            'publication': fields(data.get('publication_loop'), ('phase', 'note_id', 'problem_ids')),
-            'delivery': {'phase': delivery.get('phase'), 'work_id': metadata.get('work_id'),
+            'publication': fields(data.get('publication_loop'), ('phase', 'problem_ids', 'doi', 'url')),
+            'delivery': {'phase': delivery.get('phase'),
+                         'publication': fields(publication, ('id', 'doi', 'url')),
+                         'collected_paper': fields(delivery.get('collected_paper'), ('id',)),
                          'origin': fields(metadata.get('origin'), ('problem_ids',)),
                          'record': fields((metadata.get('review') or {}).get('record'), ('problem_ids',))},
         }
 
     projected = []
     for item in tasks.db.execute("""
-            SELECT id, kind, owner, state, request,
+            SELECT id, kind, owner, state, revision, request,
+                   json_extract(data,'$.reason') = ? AS workflow_changed,
                    (SELECT json_group_array(key) FROM json_each(t.data)) AS data_keys,
                    data -> '$.result' AS result, data -> '$.review' AS review,
                    data -> '$.publication_loop' AS publication_loop,
                    data -> '$.mathesis_delivery' AS mathesis_delivery,
                    data -> '$.continuation_id' AS continuation_id
-            FROM tasks t WHERE kind IN ('shortnote','mathesis') AND json_valid(data)"""):
+            FROM tasks t WHERE json_valid(data) AND (kind IN ('shortnote','mathesis')
+                OR json_type(data,'$.continuation_id') = 'text') ORDER BY rowid""", (WORKFLOW_CHANGED,)):
         try:
             if (row := project(item)) is not None:
                 projected.append(row)
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
             # Bad historical links or coverage metadata affect only this row.
             continue
-    sources = {}
-    for rid, payload in tasks.db.execute('SELECT result_id,payload FROM pipeline_sources'):
+    sources, posing = [], {}
+    for rid, identity, payload in tasks.db.execute('SELECT result_id,identity,payload FROM pipeline_sources'):
+        if not rid:
+            continue
+        sources.append({'result_id': rid, 'identity': identity})
         try:
             source = json.loads(payload)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue
         if not isinstance(source, dict):
             continue
-        sources[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
+        posing[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
     return call_native({'schema': 'outreach.sibling-inventory.v1', 'task_id': task_id,
-                        'tasks': projected, 'sources': sources}, program='outreach-creation-recovery',
+                        'tasks': projected, 'sources': sources, 'posing': posing,
+                        **_evidence(tasks.db, projected, advisory=True)}, program='outreach-creation-recovery',
                        label='Sibling inventory')
 
 
@@ -208,15 +230,33 @@ def _parents(rows):
     return parents
 
 
+def _evidence(db, rows, *, advisory=False):
+    def event_data(raw):
+        try:
+            return _data(json.loads(raw))
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            if not advisory:
+                raise
+            # A non-object fails Rust preflight for this task alone.
+            return None
+
+    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held', 'revising') and r['revision'] > 1]
+    events = db.execute("""SELECT id,state,revision,data FROM task_events
+        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return {
+        'events': [{'id': task, 'state': state, 'revision': revision, 'data': event_data(data)}
+                   for task, state, revision, data in events],
+        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
+        'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
+    }
+
+
 def plan(db, rows, sources, covered, *, resolved=None, backfill=(), auto_backfill=False,
          covered_tasks=None):
     parents = _parents(rows)
     rows = [_row(r, parents) for r in rows if r['kind'] in {'shortnote', 'mathesis'} or r['id'] in parents
             or r['data'].get('reason') == WORKFLOW_CHANGED or 'continuation_id' in r['data']]
-    inspect = [r['id'] for r in rows if r['state'] in ('queued', 'held', 'revising') and r['revision'] > 1]
-    events = db.execute("""SELECT id,state,revision,data FROM task_events
-        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq""", (canonical(inspect),)) if inspect else ()
-    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     records = []
     for row in sources:
         record = {k: row[k] for k in ('result_id', 'identity', 'task_id')}
@@ -227,13 +267,10 @@ def plan(db, rows, sources, covered, *, resolved=None, backfill=(), auto_backfil
     result = call_native({
         'schema': 'outreach.source-notes.v2',
         'tasks': rows,
-        'events': [{'id': task, 'state': state, 'revision': revision, 'data': _data(json.loads(data))}
-                   for task, state, revision, data in events],
+        **_evidence(db, rows),
         'sources': records,
         'covered_tasks': [{'id': key, 'result_id': rid, 'successor': successor}
                           for key, (rid, successor) in (covered_tasks or {}).items()],
-        'items': [dict(r) for r in db.execute('SELECT id FROM items')] if 'items' in tables else [],
-        'attempts': [dict(r) for r in db.execute('SELECT DISTINCT item FROM attempts')] if 'attempts' in tables else [],
         'covered': {rid: [r['id'] for r in notes] for rid, notes in covered.items()},
     }, program='outreach-creation-recovery', label='Source notes')
     if resolved is not None:

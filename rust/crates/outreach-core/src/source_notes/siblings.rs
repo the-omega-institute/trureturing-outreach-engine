@@ -16,7 +16,7 @@ fn coordinate(raw: &str) -> Option<String> {
     }
     static ARXIV: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:arxiv:\s*|(?:https?://)?(?:(?:www|export)\.)?arxiv\.org/(?:abs|pdf)/)?",
+            r"^(?:arxiv:\s*|(?:https?://)?(?:(?:www|export)\.)?arxiv\.org/(?:abs|pdf|html)/)?",
             r"([0-9]{4}\.[0-9]{4,5}|[a-z][a-z.-]*/[0-9]{7})(?:v[1-9][0-9]*)?",
             r"(?:\.pdf)?/?(?:\s+\[[a-z][a-z.-]*\])?$",
         ))
@@ -53,7 +53,7 @@ fn coordinate(raw: &str) -> Option<String> {
 }
 
 fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
-    let i = &row["inputs"];
+    let i = &row["request"]["inputs"];
     let mut keys = BTreeSet::new();
     fn collect(keys: &mut BTreeSet<String>, record: &Value) {
         for source in [record, &record["source"], &record["posing_source"]] {
@@ -79,11 +79,7 @@ fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
             }
             for field in ["paper_id", "posing_source_id"] {
                 if let Some(id) = source[field].as_str().filter(|id| !id.trim().is_empty()) {
-                    if field == "paper_id" {
-                        keys.insert(format!("paper_id:{}", id.trim().to_lowercase()));
-                    } else {
-                        keys.insert(format!("{field}:{id}"));
-                    }
+                    keys.insert(format!("{field}:{}", id.trim().to_lowercase()));
                 }
             }
         }
@@ -107,7 +103,7 @@ fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
 }
 
 fn result_id(row: &Value) -> &str {
-    let i = &row["inputs"];
+    let i = &row["request"]["inputs"];
     [
         &i["pipeline"]["result_id"],
         &i["result_id"],
@@ -150,7 +146,7 @@ fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
             }
         }
         if row["kind"] == "shortnote"
-            && let Some(child) = row["continuation_id"]
+            && let Some(child) = row["data"]["continuation_id"]
                 .as_str()
                 .filter(|v| notes.contains(v))
         {
@@ -172,15 +168,37 @@ fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
     own
 }
 
+// A submission receipt alone can be private. Only the public readback and
+// publication fields can supply a citable identifier, never the envelope.
+fn public_id(record: &Value) -> Option<String> {
+    if let Some(id) = record["id"].as_str().filter(|id| !id.trim().is_empty()) {
+        return Some(id.to_owned());
+    }
+    let doi = s(&record["doi"]);
+    if doi.starts_with("10.") && coordinate(doi).is_some() {
+        return Some(format!("https://doi.org/{doi}"));
+    }
+    let url = crate::prior_work_evidence::public_url(&record["url"], "");
+    (!url.is_empty() && !url.contains(['?', '#'])).then_some(url)
+}
+
 pub fn resolve(input: &Value) -> Result<Value> {
     let rows = array(&input["tasks"]);
     let current = rows
         .iter()
         .find(|r| r["id"] == input["task_id"] && r["kind"] == "shortnote")
         .ok_or_else(|| Error::new("Missing inventory task"))?;
+    let drafts = super::Drafts::new(input);
+    // Even a disposable duplicate cannot release a result owned by a live chain.
+    // Check the entire ledger before filtering by source, lineage or display cap.
+    let protected: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "shortnote" && drafts.active(row) && !drafts.disposable(row))
+        .map(result_id)
+        .collect();
     let own = lineage(rows, current);
-    let source = keys(current, &input["sources"]);
-    let i = &current["inputs"];
+    let source = keys(current, &input["posing"]);
+    let i = &current["request"]["inputs"];
     let mut own_ids = field_ids(&[
         i,
         &i["pipeline"],
@@ -200,7 +218,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
             && row["state"] != "superseded"
             && !own.contains(s(&row["id"]))
             && !source.is_empty()
-            && !source.is_disjoint(&keys(row, &input["sources"]))
+            && !source.is_disjoint(&keys(row, &input["posing"]))
         {
             siblings.insert(s(&row["id"]));
             if !result_id(row).is_empty() {
@@ -224,17 +242,24 @@ pub fn resolve(input: &Value) -> Result<Value> {
         let sibling = siblings.contains(id) || (row["kind"] == "shortnote" && ids.contains(rid));
         let publication = &row["publication"];
         let delivery = &row["delivery"];
-        let mut published = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        let mut public = None;
         if delivery["phase"] == "delivered" {
-            published = field_ids(&[&delivery["origin"], &delivery["record"]]);
-            if published.is_empty() {
-                published = field_ids(&[publication]);
+            covered = field_ids(&[&delivery["origin"], &delivery["record"]]);
+            if covered.is_empty() {
+                covered = field_ids(&[publication]);
             }
+            public = public_id(&delivery["collected_paper"])
+                .or_else(|| public_id(&delivery["publication"]));
         }
         if matches!(s(&publication["phase"]), "published" | "delivered") {
-            published.extend(field_ids(&[publication]));
+            covered.extend(field_ids(&[publication]));
+            public = public.or_else(|| public_id(publication));
         }
-        let mut covered = published.clone();
+        let mut published = covered.clone();
+        if public.is_none() {
+            published.clear();
+        }
         covered.extend(
             array(&row["reviewed"])
                 .iter()
@@ -246,20 +271,25 @@ pub fn resolve(input: &Value) -> Result<Value> {
             continue;
         }
         let mut entry = object([
-            (
-                "task_id_prefix",
-                string(id.chars().take(20).collect::<String>()),
-            ),
-            ("result_id", string(rid)),
             ("state", row["state"].clone()),
-            ("replaceable", (row["replaceable"] == true).into()),
+            (
+                "replaceable",
+                (row["replaceable"] == true && drafts.disposable(row) && !protected.contains(rid))
+                    .into(),
+            ),
         ]);
+        if sibling {
+            entry["task_id_prefix"] = string(id.chars().take(20).collect::<String>());
+            entry["result_id"] = string(rid);
+        }
+        if own_ids.contains(rid) {
+            entry["own_problem"] = true.into();
+        }
         if !covered.is_empty() {
             entry["problem_ids"] = Value::Array(covered.iter().map(string).collect());
-            if !covered.is_disjoint(&published) {
+            if let Some(public) = public.filter(|_| !covered.is_disjoint(&published)) {
                 entry["published"] = true.into();
-                entry["note_id"] =
-                    crate::fallback(&[&delivery["work_id"], &publication["note_id"]]).clone();
+                entry["note_id"] = string(public);
             }
         }
         let priority = if !covered.is_empty() {
@@ -315,9 +345,13 @@ mod tests {
                 Value::Array(parents.iter().copied().map(string).collect()),
             ),
             (
-                "inputs",
-                object([("result_id", string(id)), ("paper_id", "fixture".into())]),
+                "request",
+                object([(
+                    "inputs",
+                    object([("result_id", string(id)), ("paper_id", "fixture".into())]),
+                )]),
             ),
+            ("data", object([])),
         ])
     }
 
@@ -331,7 +365,7 @@ mod tests {
     #[test]
     fn lineage_does_not_turn_at_a_parent_or_child() -> Result<()> {
         let mut x = note("X", &[]);
-        x["continuation_id"] = "uplift".into();
+        x["data"]["continuation_id"] = "uplift".into();
         let mut y = note("Y", &[]);
         y["state"] = "awaiting-review".into();
         let rows = vec![
@@ -357,13 +391,13 @@ mod tests {
     #[test]
     fn merge_keeps_its_own_problems_even_when_covered() -> Result<()> {
         let mut merge = note("merge", &["H"]);
-        merge["inputs"] = object([
+        merge["request"]["inputs"] = object([
             ("sent_revision_result_id", "P".into()),
             ("problem_ids", Value::Array(vec!["P".into(), "P2".into()])),
             ("paper_id", "fixture".into()),
         ]);
         let mut other = note("C", &[]);
-        other["inputs"]["result_id"] = "Q".into();
+        other["request"]["inputs"]["result_id"] = "Q".into();
         other["state"] = "handoff-ready".into();
         other["reviewed"] = Value::Array(vec!["P".into(), "P2".into(), "Q".into()]);
         let mut public = note("published", &[]);
@@ -385,6 +419,7 @@ mod tests {
         for raw in [
             "arXiv:2601.00001 [math.CO]",
             "https://arxiv.org/abs/2601.00001/",
+            "https://arxiv.org/html/2601.00001v3#S2",
             "arxiv.org/abs/2601.00001v2",
             "https://export.arxiv.org/pdf/2601.00001.pdf#page=2",
             "export.arxiv.org/abs/2601.00001?fixture=1",
@@ -402,7 +437,7 @@ mod tests {
             None
         );
         let mut other = note("other", &[]);
-        other["inputs"]["paper_id"] = " FiXtUrE ".into();
+        other["request"]["inputs"]["paper_id"] = " FiXtUrE ".into();
         assert_eq!(
             keys(&note("mine", &[]), &Value::Null),
             keys(&other, &Value::Null)

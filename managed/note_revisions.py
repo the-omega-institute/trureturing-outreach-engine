@@ -39,6 +39,12 @@ ATTRIBUTION_INSTRUCTION = (
     "results as the note's own. Copy source titles exactly, and describe an untitled document "
     "without inventing a title."
 )
+PROBLEM_STATEMENT_INSTRUCTION = (
+    "Before answering each problem listed in metadata.json problem_ids, state it in the note: "
+    "quote the source's wording with its locator, including each lettered part the note answers. "
+    "Every theorem and corollary statement must be readable on its own: define each notation, "
+    "set and quantity it uses, and never refer to a part only by its letter."
+)
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '
@@ -47,6 +53,7 @@ INSTRUCTIONS = (
     f'{TEMPLATE_COMMENT_INSTRUCTION} '
     f'{LOCATOR_INSTRUCTION} '
     f'{ATTRIBUTION_INSTRUCTION} '
+    f'{PROBLEM_STATEMENT_INSTRUCTION} '
     'Return the complete rebuilt PDF and source, with a list in the private evidence of differences '
     'resolved and where each change appears. Carry forward the prior-work evidence and keep private '
     'correspondence and the difference list out of the public files. If the base has no prior-work '

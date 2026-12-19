@@ -66,8 +66,9 @@ class MetadataAcceptanceTests(unittest.TestCase):
         instruction = note_revisions.TEMPLATE_COMMENT_INSTRUCTION
         locator = note_revisions.LOCATOR_INSTRUCTION
         attribution = note_revisions.ATTRIBUTION_INSTRUCTION
-        self.assertIn(f'{instruction}\n{locator}\n{attribution}', control.task_prompt(self.row))
-        self.assertIn(f'{instruction} {locator} {attribution}', note_revisions.INSTRUCTIONS)
+        problem_statement = note_revisions.PROBLEM_STATEMENT_INSTRUCTION
+        self.assertIn(f'{instruction}\n{locator}\n{attribution}\n{problem_statement}', control.task_prompt(self.row))
+        self.assertIn(f'{instruction} {locator} {attribution} {problem_statement}', note_revisions.INSTRUCTIONS)
         tex = b'Title\n% Give checked bibliographic details\nEXAMPLE_ROW & ??\n'
         cma = RepairCMA(self.result({**self.metadata, 'abstract': 'By codex-fixture'}, tex))
         cma.artifact = lambda agent, name, size, sha: self.raw[sha]

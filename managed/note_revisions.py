@@ -50,6 +50,9 @@ SIBLING_INVENTORY_MARKER = "For short notes, check the sibling inventory."
 SIBLING_INVENTORY_INSTRUCTION = (
     f"{SIBLING_INVENTORY_MARKER} The problems listed in this task's own request "
     "always belong to this task, even when listed with own_problem=true. Keep them in problem_ids. "
+    "inputs.sibling_notes lists other note lines working on overlapping problems, so for any additional "
+    "problem whose ID is another line's result ID, credit and cite that note without listing the ID "
+    "in problem_ids or copying ledger states or line IDs into public files. "
     "If scope is not 'same source and input IDs' or omitted > 0, treat unlisted same-source problems "
     "as owned by another note. This includes 'input IDs only' and 'unavailable'. "
     "You may answer an additional sibling problem and list it in metadata.json problem_ids only if "
@@ -485,7 +488,7 @@ def stage(ledger, revisions, revision, budget):
                      note_sources=identity['sources'],
                      selected_inputs=selected, previous_result=result(head), note_round='uplift',
                      instructions=INSTRUCTIONS)
-        ledger.tasks.add(request('shortnote', identity, head['owner'], merge, revision))
+        ledger.tasks.add(request('shortnote', identity, head['owner'], merge, revision, tasks=ledger.tasks))
         staged[sources_key(head, replies)] = task_id
         ledger.save()
     return budget

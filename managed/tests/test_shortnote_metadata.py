@@ -1,12 +1,15 @@
 """Legacy metadata admission uses preserved bytes and the agent repair flow."""
+from contextlib import redirect_stderr
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from managed import automation, control, note_revisions, publication
+from managed import automation, control, note_revisions, pipeline, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
@@ -21,7 +24,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.remote = PacketReleases()
         self.ledger = control.Ledger(self.remote, self.root)
         self.addCleanup(self.ledger.tasks.close)
-        self.row = self.ledger.tasks.add(request('note-1', kind='shortnote'))
+        self.row = self.ledger.tasks.add({**request('note-1', kind='shortnote'), 'inputs': {'result_id': 'alpha'}})
         self.metadata = {'id': 'alpha', 'revision': 1, 'problem_ids': ['alpha'], 'topic': 'Question',
                          'title': '  A theorem: α e\u0301  ', 'creators': [{'name': 'Example Author'}],
                          'abstract': 'Line one.\nLine two.  ', 'summary': 'Checked result.',
@@ -52,6 +55,154 @@ class MetadataAcceptanceTests(unittest.TestCase):
     def tick(self, cma):
         control.advance(self.ledger, cma, self.cfg, self.root)
         return self.ledger.tasks.get('note-1')
+
+    def sibling(self, task_id, result_id, state, *, problem_ids=None, **data):
+        tasks = self.ledger.tasks
+        inputs = {'pipeline': {'result_id': result_id}, 'problem_ids': problem_ids or []}
+        row = tasks.add({**request(task_id, kind='shortnote'), 'inputs': inputs})
+        if state != 'queued':
+            data.setdefault('result', {'outcome': 'completed', 'artifacts': [], 'packet': None})
+            row = tasks.update(row['id'], row['revision'], state, data)
+        return row
+
+    def test_sibling_owned_ids_bounce_and_reach_the_revision_request(self):
+        self.sibling('sibling-fixture-a', 'beta', 'awaiting-review', result={'headline': 'Beta theorem'})
+        self.sibling('sibling-fixture-b', 'gamma', 'verified', result={'headline': 'Gamma theorem'})
+        row = self.tick(self.agent({**self.metadata, 'problem_ids': ['gamma', 'alpha', 'beta']}))
+        self.assertEqual(row['state'], 'bounced')
+        self.assertEqual(row['data']['shortnote_problem_ids'], ['alpha', 'beta', 'gamma'])
+        review = row['data']['review']
+        self.assertEqual(review['reviewer'], 'shortnote-sibling-ownership')
+        self.assertEqual(review['verdict'], 'BOUNCE')
+        for problem, headline in (('beta', 'Beta theorem'), ('gamma', 'Gamma theorem')):
+            self.assertIn(f'Problem ID `{problem}` is owned by the sibling note line “{headline}”',
+                          review['reason'])
+            self.assertIn(f'Remove `{problem}` from problem_ids', review['reason'])
+        self.assertIn('a credited mention', review['reason'])
+        self.assertFalse(any(r['binding']['task_id'] == row['id'] for r in self.ledger.tasks.reviews()))
+
+        self.cfg['automation'] = {'enabled': True}
+        automation.reconcile(self.ledger, self.cfg, self.root, 'a' * 40)
+        parent = self.ledger.tasks.get(row['id'])
+        self.assertEqual(parent['state'], 'revising')
+        inputs = self.ledger.tasks.get(parent['data']['continuation_id'])['request']['inputs']
+        self.assertEqual(inputs['review_feedback'], review)
+        self.assertEqual({entry['result_id'] for entry in inputs['sibling_notes']}, {'beta', 'gamma'})
+
+    def test_own_line_and_queued_or_superseded_siblings_can_enter_review(self):
+        self.sibling('earlier-fixture', 'alpha', 'round-complete')
+        self.sibling('queued-fixture', 'beta', 'queued')
+        self.sibling('superseded-fixture', 'gamma', 'superseded')
+        row = self.tick(self.agent({**self.metadata, 'problem_ids': ['alpha', 'beta', 'gamma']}))
+        self.assertEqual(row['state'], 'awaiting-review')
+        self.assertNotIn('review', row['data'])
+
+    def test_merge_request_keeps_its_own_problem_ids(self):
+        ids = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta']
+        for problem in ids[1:]:
+            self.sibling('sibling-' + problem, problem, 'handoff-ready')
+        row = {**self.row, 'request': {**self.row['request'], 'inputs': {
+            'pipeline': {'result_id': 'alpha'}, 'sent_revision_result_id': 'beta',
+            'problem_ids': ['alpha', 'beta', 'gamma'], 'result_ids': ['delta'],
+            'result_problem': {'id': 'epsilon'}, 'result': {'problem': {'id': 'zeta'}}}}}
+        metadata = {**self.metadata, 'problem_ids': ids}
+        data = {'result': self.result(metadata)}
+        presentation = {'metadata.json': json.dumps(metadata), 'note.tex': 'Synthetic source'}
+        self.assertEqual(control.collected_state(data, presentation, self.ledger.tasks, row), 'awaiting-review')
+        self.assertEqual(data['shortnote_problem_ids'], sorted(ids))
+
+    def test_sibling_started_states_use_the_held_result_outcome(self):
+        tasks = self.ledger.tasks
+        sibling = self.sibling('sibling-fixture', 'beta', 'queued')
+        metadata = {**self.metadata, 'problem_ids': ['alpha', 'beta']}
+        presentation = {'metadata.json': json.dumps(metadata), 'note.tex': 'Synthetic source'}
+        for state, evidence, expected in (
+                ('held', {}, 'awaiting-review'),
+                ('held', {'result': {'outcome': 'completed'}}, 'bounced'),
+                ('approved', {}, 'bounced'),
+                ('awaiting-user', {}, 'bounced')):
+            with self.subTest(state=state, evidence=evidence):
+                sibling = tasks.update(sibling['id'], sibling['revision'], state, evidence)
+                data = {'result': self.result(metadata)}
+                self.assertEqual(control.collected_state(data, presentation, tasks, self.row), expected)
+
+    def test_collection_enters_review_when_ownership_is_unavailable(self):
+        tasks = self.ledger.tasks
+        sibling = self.sibling('sibling-fixture', 'beta', 'approved')
+        metadata = {**self.metadata, 'problem_ids': ['alpha', 'beta']}
+        presentation = {'metadata.json': json.dumps(metadata), 'note.tex': 'Synthetic source'}
+
+        tasks.db.execute("UPDATE tasks SET request='invalid JSON' WHERE id=?", (sibling['id'],))
+        data = {'result': self.result(metadata)}
+        self.assertEqual(control.collected_state(data, presentation, tasks, self.row), 'awaiting-review')
+        self.assertIn('ownership check unavailable (OperationalError)', data['result']['report'])
+        self.assertEqual(data['shortnote_problem_ids'], ['alpha', 'beta'])
+        self.assertNotIn('review', data)
+
+        data = {'result': self.result(metadata)}
+        presentation['note.tex'] = 'EXAMPLE_ROW & ??\n'
+        self.assertEqual(control.collected_state(data, presentation, tasks, self.row), 'bounced')
+        self.assertEqual(data['review']['reviewer'], 'shortnote-presentation-lint')
+        self.assertIn('ownership check unavailable (OperationalError)', data['result']['report'])
+
+    def test_collection_propagates_presentation_failure(self):
+        data = {'result': self.result(self.metadata)}
+        presentation = {'metadata.json': json.dumps(self.metadata), 'note.tex': 'Synthetic source'}
+        with patch.object(control, 'presentation_native', side_effect=OSError('synthetic detail')):
+            with self.assertRaisesRegex(OSError, 'synthetic detail'):
+                control.collected_state(data, presentation, self.ledger.tasks, self.row)
+
+    def test_request_snapshots_only_matching_siblings_and_keeps_the_newest_thirty(self):
+        tasks = self.ledger.tasks
+        extra_ids = [f'problem-{i:02}' for i in range(25)]
+        for i in range(34):
+            sibling = self.sibling(f'sibling-fixture-{i}', f'fixture-{i}', 'awaiting-review',
+                                   problem_ids=['alpha', *(extra_ids if i == 33 else [])],
+                                   result={'headline': 'é' * 220},
+                                   shortnote_problem_ids=['checked-fixture'])
+            tasks.db.execute('UPDATE tasks SET updated=? WHERE id=?', (i, sibling['id']))
+        self.sibling('same-line-fixture', 'alpha', 'awaiting-review')
+        self.sibling('superseded-fixture', 'superseded', 'superseded', problem_ids=['alpha'])
+        self.sibling('unrelated-fixture', 'unrelated', 'awaiting-review')
+        identity = {'fixture': 'new-note'}
+        def build():
+            return pipeline.request('shortnote', identity, 'fixture', {'result_id': 'alpha'}, 'a' * 40,
+                                    tasks=tasks)
+
+        value = build()
+        entries = value['inputs']['sibling_notes']
+        self.assertEqual([entry['result_id'] for entry in entries], [f'fixture-{i}' for i in range(33, 3, -1)])
+        self.assertEqual(entries[0], {'result_id': 'fixture-33', 'state': 'awaiting-review',
+                                      'problem_ids': ['alpha', 'checked-fixture', *extra_ids[:18]],
+                                      'headline': 'é' * 200})
+        bound = tasks.add(value)
+        self.sibling('newer-fixture', 'newer', 'awaiting-review', problem_ids=['alpha'])
+        self.assertEqual(tasks.add(build())['request_hash'], bound['request_hash'])
+
+        legacy = pipeline.request('shortnote', 'legacy-fixture', 'fixture', {'result_id': 'alpha'}, 'a' * 40)
+        queued = tasks.add(legacy)
+        rebuilt = pipeline.request('shortnote', 'legacy-fixture', 'fixture', legacy['inputs'], 'a' * 40, tasks=tasks)
+        self.assertEqual(tasks.add(rebuilt), queued)
+        self.assertNotIn('sibling_notes', rebuilt['inputs'])
+
+    def test_request_snapshot_failure_omits_context(self):
+        tasks = self.ledger.tasks
+        def build():
+            return pipeline.request('shortnote', 'snapshot-fixture', 'fixture', {'result_id': 'alpha'},
+                                    'a' * 40, tasks=tasks)
+
+        with patch('managed.source_notes.call_native', side_effect=OSError('synthetic detail')), \
+                redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(build()['inputs'], {'result_id': 'alpha'})
+        self.assertIn('shortnote-siblings unavailable=1', log.getvalue())
+        self.assertNotIn('synthetic detail', log.getvalue())
+
+        sibling = self.sibling('old-fixture', 'beta', 'awaiting-review', result={'headline': 1})
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(build()['inputs'], {'result_id': 'alpha'})
+        tasks.update(sibling['id'], sibling['revision'], 'awaiting-review', {'result': {'note_sources': {}}})
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(build()['inputs'], {'result_id': 'alpha'})
 
     def test_allowlisted_metadata_enters_review_without_changing_reviewed_bytes(self):
         metadata = {**self.metadata, **{key: ['synthetic evidence']
@@ -119,7 +270,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertTrue(control.verify_artifacts(result, self.remote, self.root, progress=progress,
                                                  shortnote=True, presentation=presentation))
         data = {'result': result}
-        self.assertEqual(control.collected_state(data, presentation), 'bounced')
+        self.assertEqual(control.collected_state(data, presentation, self.ledger.tasks, self.row), 'bounced')
         self.assertIn('note.tex:2: code identifier SAMPLE_TOKEN', data['review']['reason'])
 
     def check_repair(self, metadata, reason):

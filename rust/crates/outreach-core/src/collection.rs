@@ -671,7 +671,12 @@ fn collect(
                 ],
             );
             d["result"] = result;
-            let state = crate::shortnote_package::presentation::admit(&mut d, &presentation)?;
+            let state = crate::shortnote_package::presentation::admit(
+                &mut d,
+                &presentation,
+                &row,
+                r.rows("tasks"),
+            )?;
             if state == "held"
                 && s(&d["result"]["report"])
                     .starts_with(crate::task_writes::SOURCE_STAGING_UNAVAILABLE)

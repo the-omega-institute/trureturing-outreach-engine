@@ -195,7 +195,12 @@ impl Findings {
     }
 }
 
-pub(crate) fn admit(data: &mut Value, files: &Value) -> Result<&'static str> {
+pub(crate) fn admit(
+    data: &mut Value,
+    files: &Value,
+    row: &Value,
+    tasks: &[Value],
+) -> Result<&'static str> {
     if data["result"]["outcome"] == "hold" {
         return Ok("held");
     }
@@ -212,6 +217,34 @@ pub(crate) fn admit(data: &mut Value, files: &Value) -> Result<&'static str> {
             .ok_or_else(|| outreach_canon::Error::new("Missing presentation readback"))?;
         findings.scan(name, text)?;
     }
+    let mut ownership = Vec::new();
+    if let Some(text) = files["metadata.json"].as_str()
+        && let Ok(metadata) = outreach_canon::parse_unique(text)
+        && let Some(ids) = metadata["problem_ids"].as_array()
+    {
+        let ids: BTreeSet<_> = ids.iter().filter_map(Value::as_str).collect();
+        data["shortnote_problem_ids"] = Value::Array(ids.iter().copied().map(string).collect());
+        let owners = crate::source_notes::siblings::started_owners(row, tasks);
+        ownership.extend(
+            ids.iter()
+                .filter_map(|id| owners.get(*id).map(|headline| (id, headline)))
+                .enumerate()
+                .map(|(i, (id, headline))| {
+                    let line = if headline.trim().is_empty() {
+                        "an untitled sibling note line".to_owned()
+                    } else {
+                        let headline: String = headline.trim().chars().take(200).collect();
+                        format!("the sibling note line “{headline}”")
+                    };
+                    format!(
+                        "{}. Problem ID `{id}` is owned by {line}. \
+                         Remove `{id}` from problem_ids and present that question only as a credited mention \
+                         of the sibling note. Keep only results that the sibling note has yet to cover.",
+                        i + 1
+                    )
+                }),
+        );
+    }
     if !findings.warnings.is_empty() {
         let report = s(&data["result"]["report"]);
         data["result"]["report"] = string(format!(
@@ -219,24 +252,34 @@ pub(crate) fn admit(data: &mut Value, files: &Value) -> Result<&'static str> {
             findings.warnings.join("\n")
         ));
     }
-    if findings.blockers.is_empty() {
+    if findings.blockers.is_empty() && ownership.is_empty() {
         return Ok("awaiting-review");
+    }
+    let mut reason = String::new();
+    let reviewer = if findings.blockers.is_empty() {
+        "shortnote-sibling-ownership"
+    } else {
+        reason = format!(
+            "Fix these presentation defects before independent review.\n\
+             Keep the template's typography and structure and remove its instruction comments \
+             (% lines telling you what to write) before delivering note.tex, or the presentation \
+             check will return it for revision.\n{}",
+            findings.blockers.join("\n")
+        );
+        "shortnote-presentation-lint"
+    };
+    if !ownership.is_empty() {
+        if !reason.is_empty() {
+            reason.push_str("\n\n");
+        }
+        reason.push_str(&ownership.join("\n"));
     }
     // This is revision feedback only. No independent signature, review
     // history entry or PASS authority is created.
     data["review"] = object([
         ("verdict", string("BOUNCE")),
-        ("reviewer", string("shortnote-presentation-lint")),
-        (
-            "reason",
-            string(format!(
-                "Fix these presentation defects before independent review.\n\
-                 Keep the template's typography and structure and remove its instruction comments \
-                 (% lines telling you what to write) before delivering note.tex, or the presentation \
-                 check will return it for revision.\n{}",
-                findings.blockers.join("\n")
-            )),
-        ),
+        ("reviewer", string(reviewer)),
+        ("reason", string(reason)),
     ]);
     Ok("bounced")
 }
@@ -249,11 +292,17 @@ pub fn request(request: &Value) -> Result<Value> {
             *slot = readbacks[name].clone();
         }
         let mut data = object([("result", request["result"].clone())]);
-        let state = admit(&mut data, &files)?;
+        let state = admit(
+            &mut data,
+            &files,
+            &request["task"],
+            array(&request["tasks"]),
+        )?;
         return Ok(object([
             ("state", string(state)),
             ("report", data["result"]["report"].clone()),
             ("review", data["review"].clone()),
+            ("problem_ids", data["shortnote_problem_ids"].clone()),
         ]));
     }
     Ok(files)
@@ -425,12 +474,100 @@ $A_B + X_1 + GL_N$ \[A_123\] \begin{align*} Q_12 &= T_N \end{align*}",
             "note.log":null,"handoff.json":null,"note-v2.json":null}"#
             )?
         );
-        assert!(admit(&mut object([("result", result.clone())]), &files).is_err());
+        assert!(
+            admit(
+                &mut object([("result", result.clone())]),
+                &files,
+                &Value::Null,
+                &[]
+            )
+            .is_err()
+        );
         result["outcome"] = string("hold");
         assert_eq!(inputs("shortnote", &result)?, object([]));
         assert_eq!(
-            admit(&mut object([("result", result)]), &object([]))?,
+            admit(
+                &mut object([("result", result)]),
+                &object([]),
+                &Value::Null,
+                &[]
+            )?,
             "held"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_checks_preserved_ids_against_started_sibling_lines() -> Result<()> {
+        let current = outreach_canon::parse(
+            r#"{"id":"current","request":{"inputs":{"pipeline":{"result_id":"alpha"}}}}"#,
+        )?;
+        let mut owner = outreach_canon::parse(
+            r#"{"id":"other","kind":"shortnote","request":{"inputs":{"pipeline":{"result_id":"beta"}}}}"#,
+        )?;
+        let files = object([(
+            "metadata.json",
+            string(r#"{"problem_ids":["alpha","beta"]}"#),
+        )]);
+        for (state, expected) in [
+            ("awaiting-review", "bounced"),
+            ("approved", "bounced"),
+            ("bounced", "bounced"),
+            ("revising", "bounced"),
+            ("round-complete", "bounced"),
+            ("handoff-ready", "bounced"),
+            ("verified", "bounced"),
+            ("awaiting-user", "bounced"),
+            ("decision-recorded", "bounced"),
+            ("held", "awaiting-review"),
+            ("queued", "awaiting-review"),
+            ("superseded", "awaiting-review"),
+        ] {
+            owner["state"] = string(state);
+            let mut data = object([("result", object([("outcome", string("completed"))]))]);
+            assert_eq!(
+                admit(&mut data, &files, &current, std::slice::from_ref(&owner))?,
+                expected,
+                "{state}"
+            );
+        }
+        owner["state"] = string("held");
+        owner["data"] = outreach_canon::parse(r#"{"result":{"outcome":"completed"}}"#)?;
+        let mut data = object([("result", object([("outcome", string("completed"))]))]);
+        assert_eq!(
+            admit(&mut data, &files, &current, std::slice::from_ref(&owner))?,
+            "bounced"
+        );
+        owner["state"] = string("round-complete");
+        owner["request"]["inputs"]["pipeline"]["result_id"] = string("alpha");
+        let mut data = object([("result", object([("outcome", string("completed"))]))]);
+        assert_eq!(
+            admit(&mut data, &files, &current, &[owner])?,
+            "awaiting-review"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_exempts_the_problems_named_in_a_merge_request() -> Result<()> {
+        let current = outreach_canon::parse(
+            r#"{"id":"merge","request":{"inputs":{"pipeline":{"result_id":"alpha"},
+            "sent_revision_result_id":"beta","problem_ids":["alpha","beta","gamma"]}}}"#,
+        )?;
+        let owners = outreach_canon::parse(
+            r#"[{"id":"sibling-b","kind":"shortnote","state":"handoff-ready",
+            "request":{"inputs":{"pipeline":{"result_id":"beta"}}}},
+            {"id":"sibling-c","kind":"shortnote","state":"handoff-ready",
+            "request":{"inputs":{"pipeline":{"result_id":"gamma"}}}}]"#,
+        )?;
+        let files = object([(
+            "metadata.json",
+            string(r#"{"problem_ids":["alpha","beta","gamma"]}"#),
+        )]);
+        let mut data = object([("result", object([("outcome", string("completed"))]))]);
+        assert_eq!(
+            admit(&mut data, &files, &current, array(&owners))?,
+            "awaiting-review"
         );
         Ok(())
     }

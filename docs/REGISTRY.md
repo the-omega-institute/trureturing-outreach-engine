@@ -6,6 +6,12 @@ and its evidence before regenerating views with `python3 -m managed.registry ren
 Use the data checkout for local reconciliation and the configured branch for
 persistence.
 
+Once both addresses have separate registered contact rows, use
+`python3 -m managed.registry mark-superseded --email OLD --current NEW --evidence URL`
+with an HTTP(S) source for rows with matching normalized names or an existing shared person group.
+Both IDs are preserved, cycles are rejected, and repeating a pair keeps its first evidence URL.
+First contacts try reviewed addresses in order before the recorded current address and remaining aliases.
+
 Tables 4 and 5 track citation requests, published citations, and joint work:
 `tables/citations.json` / `tables/CITATIONS.md` and
 `tables/collaborations.json` / `tables/COLLABORATIONS.md`. Each JSON envelope has

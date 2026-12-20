@@ -175,6 +175,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
+    if request["schema"] == "outreach.firstcontact-rederive.v1" {
+        let response = outreach_core::ingest::firstcontact_rederive(
+            &request["row"],
+            &request["envelope"],
+            outreach_core::s(&request["key"]).as_bytes(),
+            request["seen"] == true,
+            request["delivery_attempted"]
+                .as_bool()
+                .ok_or("Missing delivery attempt flag")?,
+        )
+        .unwrap_or_else(|e| outreach_core::object([("error", e.to_string().into())]));
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.supersessions.v1" {
+        let response = outreach_core::check_supersessions(&request["links"])?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
+    if request["schema"] == "outreach.firstcontact-alternates.v1" {
+        let response = outreach_core::firstcontact_alternates(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.automation-order.v1" {
         let response = outreach_core::automation::request(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

@@ -2161,6 +2161,14 @@ and verifies a later message from the owner in Sent Items with a shared
 conversation or recipient. It records `superseded` in the ledger only.
 Mailbox read failures leave the request pending for retry.
 
+## Re-derive a held first contact
+
+When a grouped first-contact task is held because its address is outdated, use
+`python3 -m managed.control firstcontact-rederive TASK_ID --reason 'Registry address superseded'`.
+The coordinator accepts only a held grouped first-contact task, records the
+reason on its superseded history, and lets the next pipeline reconciliation
+derive a replacement from the current registry.
+
 ## Close an owner question
 
 To close reviewed reply or research questions without requesting another CMA

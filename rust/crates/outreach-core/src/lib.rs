@@ -52,7 +52,10 @@ use outreach_canon::{Error, Result, Value};
 pub use reviews::{reviewable, reviews};
 pub use status::{StatusDetails, StatusInput, status};
 pub const OWNER_QUESTION_AGE: f64 = 2.0 * 86400.0;
-pub use registry::{people as registry_people, reply_refusal as registry_reply_refusal};
+pub use registry::{
+    check_supersessions, firstcontact_alternates, people as registry_people,
+    reply_refusal as registry_reply_refusal,
+};
 pub use text::{casefold, lower, py_str, truth};
 
 pub fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {

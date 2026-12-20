@@ -86,6 +86,7 @@ pub enum EnvelopeKind {
     PoolAdopt,
     FailedRequeue,
     OwnerDraftClose,
+    FirstContactRederive,
     DraftRevision,
     SubmissionReview,
     MathesisDelivery,
@@ -139,6 +140,15 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
             "request_hash",
             "revision",
             "superseded_by",
+            "reason",
+            "signature",
+        ],
+        EnvelopeKind::FirstContactRederive => &[
+            "schema_version",
+            "action",
+            "task_id",
+            "request_hash",
+            "revision",
             "reason",
             "signature",
         ],
@@ -206,7 +216,16 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
     if fields.len() != expected.len() || expected.iter().any(|k| !fields.contains_key(*k)) {
         return Ok(false);
     }
-    if matches!(kind, EnvelopeKind::OwnerDraftClose) && signed["schema_version"] != 1 {
+    if matches!(kind, EnvelopeKind::FirstContactRederive)
+        && signed["action"] != "firstcontact-rederive"
+    {
+        return Ok(false);
+    }
+    if matches!(
+        kind,
+        EnvelopeKind::OwnerDraftClose | EnvelopeKind::FirstContactRederive
+    ) && signed["schema_version"] != 1
+    {
         return Ok(false);
     }
     // These two recovery paths and submission-review check schema before HMAC.

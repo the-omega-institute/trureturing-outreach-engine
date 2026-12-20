@@ -52,6 +52,13 @@
       "event_digest": "ec6c46e22f279e1bcf64456197a3af9025be1cb1a5c0cbed10ef8e018424841a"
     },
     {
+      "family": "firstcontact-rederive",
+      "key": "synthetic-test-key-only-\u03c0",
+      "unsigned": "{\"schema_version\":1,\"action\":\"firstcontact-rederive\",\"task_id\":\"synthetic-task-0\",\"request_hash\":\"104f15049712d10cb250af4dc4139c97d00f3c95eabd253f1403b2f6ea9ccc1d\",\"revision\":1,\"reason\":\"Checked synthetic evidence 0: \\u03a9 \\u4e2d \\ud83d\\ude00\\n\"}",
+      "signed": "{\"action\":\"firstcontact-rederive\",\"reason\":\"Checked synthetic evidence 0: \u03a9 \u4e2d \ud83d\ude00\\n\",\"request_hash\":\"104f15049712d10cb250af4dc4139c97d00f3c95eabd253f1403b2f6ea9ccc1d\",\"revision\":1,\"schema_version\":1,\"signature\":\"a65ce81bf76c2f60cc10fa3e36540b4080a1b114fa7a710b2069da805a2b0b55\",\"task_id\":\"synthetic-task-0\"}",
+      "event_digest": "3569b3c0f9d62e560ccba452c74c7586e14f90f88eeeb174921779f1dd11f7ec"
+    },
+    {
       "family": "review",
       "key": "synthetic-test-key-only-\u03c0",
       "unsigned": "{\"binding\":{\"task_id\":\"synthetic-task-1\",\"task_revision\":2,\"result_hash\":\"157090f8f27ec42ada52b28e70be0b07f81235e39290af6c5904020a994593d1\",\"workflow_hash\":\"eb146641f24783ee74d39bd867d9b6eecb7fbc2138e3cf5928aa17b8819f8e54\"},\"reviewer\":\"local-claude-loop\",\"verdict\":\"BOUNCE\",\"reason\":\"Checked synthetic evidence 1: \\u03a9 \\u4e2d \\ud83d\\ude00\\n\",\"evidence_ref\":\"fixture:review\"}",

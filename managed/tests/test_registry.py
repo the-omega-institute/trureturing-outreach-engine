@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from fixture_config import use_example_config
-from managed import automation, control, registry as r
+from managed import automation, control, pipeline, registry as r
 from managed.queue import GateError, canonical
 from test_tasks import CMA, Releases, request
 
@@ -95,6 +95,162 @@ class RegistryTests(unittest.TestCase):
         data = r.read(self.root, 'contacts')['contacts']
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]['hub']['workspace_paths'], ['../mail/scholar-a'])
+
+    def recipients(self, *addresses):
+        note = {'request': {'inputs': {'pipeline': {'result_id': 'result'}}},
+                'data': {'result': {'author_contacts': [{'emails': [{'email': a}]} for a in addresses]}}}
+        return pipeline.outreach_recipients(note, r.read(self.root, 'contacts')['contacts'], self.root)
+
+    def test_superseded_proposal_uses_current_address_and_preserves_both_ids(self):
+        old, new, url = 'a@example.invalid', 'z@example.invalid', 'https://example.invalid/profile'
+        first = self.register(old, problem_ids=['result'], evidence=url)
+        second = self.register(new, problem_ids=['result'], evidence=url)
+        self.assertEqual(self.recipients(old), ([{'contact_id': first['id'], 'email': old}], []))
+        args = ['mark-superseded', '--email', old.upper(), '--current', new, '--evidence', url]
+        with patch.object(r, 'ROOT', self.root), patch('builtins.print'):
+            r.main(args)
+            r.main(args)
+        r.validate(self.root)
+        person, = r.people(self.root)
+        self.assertEqual({row['id'] for row in person['records']}, {first['id'], second['id']})
+        self.assertEqual(person['records'][0]['hub']['superseded_addresses'],
+                         [{'email': old, 'current': new, 'evidence': url}])
+        self.assertTrue(r.preflight(old, root=self.root, new_outreach=False)['allowed'])
+        self.assertEqual(self.recipients(old), ([{'contact_id': person['id'], 'email': new}],
+                         [{'contact_id': person['id'], 'email': old, 'reason': 'superseded-address', 'thread_ids': []}]))
+        other = self.register('b@example.invalid', 'Scholar B', problem_ids=['result'], evidence=url)
+        self.register('unlinked@example.invalid', 'Scholar C')
+        selected, _ = self.recipients(old, other['email'], new, 'unlinked@example.invalid')
+        self.assertEqual([row['email'] for row in selected], [new, other['email']])
+
+    def test_refusal_on_either_address_blocks_superseded_person(self):
+        old, new = 'a@example.invalid', 'z@example.invalid'
+        self.register(old, problem_ids=['result'], evidence='source')
+        self.register(new)
+        r.mark_superseded(old, new, 'https://example.invalid/profile', self.root)
+        for address in (old, new):
+            with self.subTest(address=address):
+                r.write(self.root, 'refusals', {'refusals': [{'id': 'stop', 'active': True,
+                        'name': 'Other display name', 'emails': [address]}]})
+                selected, excluded = self.recipients(old, new)
+                self.assertEqual(selected, [])
+                self.assertIn('table-3-refusal-or-stop-boundary', excluded[0]['reason'])
+
+    def test_undeliverable_proposal_uses_registered_primary_before_other_aliases(self):
+        old, new = 'a@example.invalid', 'z@example.invalid'
+        self.register(old, problem_ids=['result'], evidence='source')
+        self.register(new)
+        data = r.read(self.root, 'contacts')
+        data['contacts'][0]['relationship'] = {'aliases': ['b@example.invalid'], 'canonical_email': new}
+        r.write(self.root, 'contacts', data)
+        r.mark_undeliverable(old, 'synthetic NDR', self.root)
+        selected, excluded = self.recipients(old)
+        self.assertEqual([row['email'] for row in selected], [new])
+        self.assertEqual(excluded[0]['reason'], 'undeliverable-address')
+        self.assertEqual(self.recipients()[0], [])  # No proposals still uses only linked rows.
+
+    def test_superseded_requires_registered_contacts_and_url_evidence(self):
+        old, new = 'a@example.invalid', 'z@example.invalid'
+        self.register(old)
+        with self.assertRaises(GateError):
+            r.mark_superseded(old, new, 'https://example.invalid/profile', self.root)
+        self.register(new)
+        data = r.read(self.root, 'contacts')
+        for evidence in ('', 'ftp://example.invalid'):
+            with self.assertRaises(GateError):
+                r.mark_superseded(old, new, evidence, self.root)
+        self.assertEqual(r.read(self.root, 'contacts'), data)
+        data['contacts'][0]['hub']['superseded_addresses'] = [{'email': old, 'current': new}]
+        r.write(self.root, 'contacts', data)
+        with self.assertRaisesRegex(GateError, 'evidence'):
+            r.validate(self.root)
+
+    def test_reviewed_second_address_beats_unreviewed_aliases(self):
+        for address in ('a@example.invalid', 'c@example.invalid', 'b@campus.foreign.example.invalid'):
+            self.register(address, problem_ids=['result'], evidence='source')
+        data = r.read(self.root, 'contacts')
+        data['contacts'][0]['relationship'] = {'aliases': ['c@example.invalid', 'b@campus.foreign.example.invalid']}
+        r.write(self.root, 'contacts', data)
+        r.write(self.root, 'decisions', {'firstcontact_excluded_regions': {
+            'domain_suffixes': ['.foreign.example.invalid'], 'affiliation_pattern': 'Excluded Institute'}})
+        r.mark_undeliverable('a@example.invalid', 'synthetic NDR', self.root)
+        note = {
+            'request': {'inputs': {'pipeline': {'result_id': 'result'}}},
+            'data': {'result': {'author_contacts': [{'emails': [
+                {'email': 'a@example.invalid'}, {'email': 'c@example.invalid'}]}]}}
+        }
+        selected, excluded = pipeline.outreach_recipients(note, r.read(self.root, 'contacts')['contacts'], self.root)
+        self.assertEqual([item['email'] for item in selected], ['c@example.invalid'])
+        self.assertEqual([item['email'] for item in excluded], ['a@example.invalid'])
+        selected, excluded = self.recipients('a@example.invalid')
+        self.assertEqual([item['email'] for item in selected], ['c@example.invalid'])
+        self.assertEqual([item['reason'] for item in excluded],
+                         ['undeliverable-address', 'excluded-region-mainland-china'])
+        self.assertFalse(self.recipients('b@campus.foreign.example.invalid')[0])
+        data = r.read(self.root, 'contacts')
+        data['contacts'][1]['affiliation'] = 'Excluded Institute'
+        r.write(self.root, 'contacts', data)
+        selected, excluded = self.recipients('a@example.invalid')
+        self.assertEqual(selected, [])
+        self.assertEqual([item['email'] for item in excluded], ['a@example.invalid'])
+
+    def test_reviewed_second_address_beats_registry_primary(self):
+        for address in ('a0@example.invalid', 'a1@example.invalid', 'a2@example.invalid'):
+            self.register(address, problem_ids=['result'], evidence='source')
+        data = r.read(self.root, 'contacts')
+        start = next(row for row in data['contacts'] if row['email'] == 'a0@example.invalid')
+        start['relationship'] = {'aliases': ['a1@example.invalid', 'a2@example.invalid'],
+                                 'canonical_email': 'a0@example.invalid'}
+        r.write(self.root, 'contacts', data)
+        r.mark_undeliverable('a1@example.invalid', 'synthetic NDR', self.root)
+        selected, _ = self.recipients('a1@example.invalid', 'a2@example.invalid')
+        self.assertEqual([item['email'] for item in selected], ['a2@example.invalid'])
+
+    def test_supersession_refuses_different_people_and_cycles(self):
+        self.register('old@example.invalid', 'Scholar A')
+        self.register('new@example.invalid', 'Scholar B')
+        with self.assertRaisesRegex(GateError, 'same person'):
+            r.mark_superseded('old@example.invalid', 'new@example.invalid', 'https://example.invalid/a', self.root)
+        self.register('alias@example.invalid', 'Different display name')
+        data = r.read(self.root, 'contacts')
+        data['contacts'][0]['relationship'] = {'aliases': ['old@example.invalid']}
+        r.write(self.root, 'contacts', data)
+        r.mark_superseded('old@example.invalid', 'alias@example.invalid', 'https://example.invalid/a', self.root)
+        with self.assertRaisesRegex(GateError, 'cycle'):
+            r.mark_superseded('alias@example.invalid', 'old@example.invalid', 'https://example.invalid/b', self.root)
+
+    def test_validate_requires_group_and_rejects_duplicate_pairs_and_cycles(self):
+        old, new = 'a@example.invalid', 'z@example.invalid'
+        self.register(old)
+        self.register(new, '  SCHOLAR   A ')
+        link = r.mark_superseded(old, new, 'https://example.invalid/profile', self.root)
+        data = r.read(self.root, 'contacts')
+        first, last = data['contacts']
+        first['relationship']['aliases'] = []
+        r.write(self.root, 'contacts', data)
+        with self.assertRaisesRegex(GateError, 'same person group'):
+            r.validate(self.root)
+        first['relationship']['aliases'] = [new]
+        first['hub']['superseded_addresses'].append({**link, 'evidence': 'https://example.invalid/other'})
+        r.write(self.root, 'contacts', data)
+        with self.assertRaisesRegex(GateError, 'Duplicate'):
+            r.validate(self.root)
+        first['hub']['superseded_addresses'].pop()
+        last['hub']['superseded_addresses'] = [{**link, 'email': new, 'current': old}]
+        r.write(self.root, 'contacts', data)
+        with self.assertRaisesRegex(GateError, 'cycle'):
+            r.validate(self.root)
+
+    def test_repeated_supersession_keeps_first_evidence(self):
+        self.register('old@example.invalid', 'Scholar A')
+        self.register('new@example.invalid', 'Scholar A')
+        first = r.mark_superseded('old@example.invalid', 'new@example.invalid',
+                                  'https://example.invalid/first', self.root)
+        second = r.mark_superseded('old@example.invalid', 'new@example.invalid',
+                                   'https://example.invalid/second', self.root)
+        self.assertEqual(second, first)
+        old = next(row for row in r.read(self.root, 'contacts')['contacts'] if row['email'] == first['email'])
+        self.assertEqual(old['hub']['superseded_addresses'], [first])
 
     def incoming_name_work(self, name, address='z@example.invalid'):
         message = {'id': 'incoming-1', 'internetMessageId': '<incoming@example.invalid>',

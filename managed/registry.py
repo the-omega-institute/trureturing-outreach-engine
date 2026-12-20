@@ -292,6 +292,9 @@ def refusal_blocks_replies(item):
     return item.get('allows_replies') is not True
 
 
+ADDRESS_EXCLUSIONS = {'undeliverable-address', 'superseded-address'}
+
+
 def preflight(address, name='', root=ROOT, new_outreach=True):
     address = email(address)
     persons = people(root)
@@ -306,6 +309,9 @@ def preflight(address, name='', root=ROOT, new_outreach=True):
     if matches: reasons.append('table-3-refusal-or-stop-boundary')
     if new_outreach and person and address in undeliverable_addresses(person):
         reasons.append('undeliverable-address')
+    if new_outreach and person and any(email(item['email']) == address for row in person['records']
+                                       for item in row.get('hub', {}).get('superseded_addresses', [])):
+        reasons.append('superseded-address')
     if new_outreach and person and (activity(person)['last_out'] or activity(person)['last_in']):
         reasons.append('already-contacted-use-the-existing-thread')
     if new_outreach and excluded_region(address, person, root):
@@ -472,6 +478,44 @@ def mark_undeliverable(address, evidence, root=ROOT):
     if entry not in history:
         history.append(entry)
         write(root, 'contacts', data)
+    return entry
+
+
+def _check_supersessions(contacts, pending=None):
+    from .note_chain import call_native
+    links = [item for row in contacts for item in (row.get('hub') or {}).get('superseded_addresses', [])]
+    if pending:
+        links.append(pending)
+    if links:
+        result = call_native({'schema': 'outreach.supersessions.v1', 'links': links},
+                             program='outreach-creation-recovery', label='Address supersessions')
+        require(result is True, result)
+
+
+def mark_superseded(address, current, evidence, root=ROOT):
+    """Link two registered rows without losing either contact's history."""
+    from .author_contacts import url
+    address, current = email(address), email(current)
+    entry = {'email': address, 'current': current, 'evidence': url(evidence)}
+    data = read(root, 'contacts')
+    rows = {email(row['email']): row for row in data['contacts']}
+    require(address != current and address in rows and current in rows,
+            'Register two distinct contacts before marking an address superseded')
+    row = rows[address]
+    name = name_key(row['name'])
+    require((name and name == name_key(rows[current]['name']))
+            or any(address in p['emails'] and current in p['emails'] for p in people(root)),
+            'Supersession must link rows for the same person')
+    history = row.setdefault('hub', {}).setdefault('superseded_addresses', [])
+    for item in history:
+        if (email(item['email']), email(item['current'])) == (address, current):
+            return item
+    _check_supersessions(data['contacts'], entry)
+    history.append(entry)
+    rel = row.get('relationship') or {}
+    rel['aliases'] = sorted(set(rel.get('aliases') or []) | {current})
+    row['relationship'] = rel
+    write(root, 'contacts', data)
     return entry
 
 
@@ -1258,9 +1302,10 @@ def render(root=ROOT, check=False, paths=None):
 def validate(root=ROOT):
     contacts = read(root, 'contacts')['contacts']
     ids = {r['id'] for r in contacts}
+    addresses = {email(r['email']) for r in contacts}
+    person_by_address = {a: p for p in people(root) for a in p['emails']}
     require(len(ids) == len(contacts), 'Duplicate contact ID')
     for row in contacts:
-        email(row['email'])
         from .author_contacts import validate as validate_authors, url
         require(isinstance(row.get('problem_ids', []), list)
                 and all(isinstance(p, str) and p.strip() for p in row.get('problem_ids', []))
@@ -1294,6 +1339,17 @@ def validate(root=ROOT):
                     and isinstance(item['evidence'], str) and item['evidence'].strip(),
                     'An undeliverable address needs NDR evidence')
             email(item['email'])
+        superseded = hub.get('superseded_addresses', [])
+        require(isinstance(superseded, list), 'Invalid superseded-address history')
+        for item in superseded:
+            require(isinstance(item, dict) and set(item) == {'email', 'current', 'evidence'},
+                    'A superseded address needs a current address and URL evidence')
+            old, current = email(item['email']), email(item['current'])
+            require(old == email(row['email']) and old != current and current in addresses,
+                    'Supersession must link two distinct registered contacts on the old row')
+            require(person_by_address[old] is person_by_address[current],
+                    'Supersession addresses must be in the same person group')
+            url(item['evidence'])
         require(all(workspace_path(p) for p in hub.get('workspace_paths', [])), 'Use relative mail workspace pointers')
         events = hub.get('events', [])
         require(len({e['id'] for e in events}) == len(events), 'Duplicate contact event')
@@ -1304,6 +1360,7 @@ def validate(root=ROOT):
             email(receipt.get('correspondent_email'))
             event_date(receipt.get('date'))
             require(receipt.get('rowid') and receipt.get('message_id') and receipt.get('source'), 'Incomplete historical inbound evidence')
+    _check_supersessions(contacts)
     for table, key in [('refusals', 'refusals'), ('positive', 'entries')]:
         data = read(root, table)
         if table == 'positive': validate_historical_positives(data)
@@ -1358,6 +1415,9 @@ def main(argv=None):
     p.add_argument('--apply', action='store_true')
     p = commands.add_parser('record-event'); p.add_argument('--email', required=True); p.add_argument('--kind', choices=['sent', 'reply', 'status'], required=True); p.add_argument('--at', required=True); p.add_argument('--summary', required=True); p.add_argument('--evidence', required=True)
     p = commands.add_parser('mark-undeliverable'); p.add_argument('--email', required=True); p.add_argument('--evidence', required=True)
+    p = commands.add_parser('mark-superseded')
+    for field in ('email', 'current', 'evidence'):
+        p.add_argument('--' + field, required=True)
     p = commands.add_parser('praise'); p.add_argument('--email', required=True); p.add_argument('--at', required=True); p.add_argument('--quote', required=True); p.add_argument('--context', required=True); p.add_argument('--story', required=True); p.add_argument('--evidence', required=True)
     p = commands.add_parser('refuse'); p.add_argument('--email', required=True); p.add_argument('--at', required=True); p.add_argument('--reason', required=True); p.add_argument('--quote', default=''); p.add_argument('--evidence', required=True)
     args = vars(parser.parse_args(argv)); action = args.pop('action')
@@ -1394,7 +1454,9 @@ def main(argv=None):
         address = args.pop('email')
         if action == 'preflight': result = preflight(address, root=ROOT, **args)
         else:
-            function = {'register': register, 'link-problem': link_problem, 'record-event': record_event, 'mark-undeliverable': mark_undeliverable, 'praise': add_praise, 'refuse': add_refusal}[action]
+            function = {'register': register, 'link-problem': link_problem, 'record-event': record_event,
+                        'mark-undeliverable': mark_undeliverable, 'mark-superseded': mark_superseded,
+                        'praise': add_praise, 'refuse': add_refusal}[action]
             result = function(address, root=ROOT, **args); render(ROOT)
     if action == 'reconcile':
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))

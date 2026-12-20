@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from .location import source_head
 from .queue import canonical, digest, require
-from .registry import active_thread_ids, email, gate_reads, people, preflight, read
+from .registry import ADDRESS_EXCLUSIONS, active_thread_ids, email, gate_reads, people, preflight, read
 from .author_contacts import INSTRUCTIONS as AUTHOR_CONTACT_INSTRUCTIONS
 from .tasks import unstarted
 from . import note_chain, note_closure, note_revisions, source_notes
@@ -153,6 +153,21 @@ def request(kind, identity, owner, inputs, revision):
             **request_binding(kind, revision, current_policy_revision())}
 
 
+def _recipient_addresses(proposed, person, reviewed):
+    yield proposed
+    if reviewed and len(person['emails']) > 1:
+        alternates = note_chain.call_native({
+            'schema': 'outreach.firstcontact-alternates.v1', 'proposed': proposed,
+            'primary': person['email'], 'emails': person['emails'],
+            'reviewed': reviewed,
+            'superseded': [item for row in person['records']
+                           for item in row.get('hub', {}).get('superseded_addresses', [])],
+        }, program='outreach-creation-recovery', label='First-contact alternates')
+        require(isinstance(alternates, list) and set(alternates) <= set(person['emails']) - {proposed},
+                'Invalid first-contact alternates')
+        yield from alternates
+
+
 def outreach_recipients(note, contacts, root):
     """Use the reviewed posing-author order and one verified address per person."""
     rid = note['request']['inputs']['pipeline']['result_id']
@@ -161,24 +176,32 @@ def outreach_recipients(note, contacts, root):
     proposals = note['data']['result'].get('author_contacts') or []
     candidates = ([email(a['email']) for author in proposals for a in author['emails']]
                   if proposals else [email(p['email']) for p in contacts if rid in p.get('problem_ids', [])])
+    by_address = {a: p for p in persons for a in p['emails']}
     selected, excluded, seen = [], [], set()
-    for candidate in candidates:
-        person = next((p for p in persons if candidate in p['emails']), None)
+    for proposed in candidates:
+        person = by_address.get(proposed)
         if person is None or person['id'] not in linked or person['id'] in seen:
             continue
-        check = preflight(candidate, person['name'], root)
         active = active_thread_ids(person, root)
-        if not check['allowed'] or active:
+        reviewed = [a for a in candidates if by_address.get(a) is person] if proposals else []
+        for candidate in _recipient_addresses(proposed, person, reviewed):
+            check = preflight(candidate, person['name'], root)
+            if check['allowed'] and not active:
+                selected.append({'contact_id': person['id'], 'email': candidate})
+                break
             excluded.append({'contact_id': person['id'], 'email': candidate,
                              'reason': ', '.join(check['reasons']) if not active else 'active thread; continue as a reply',
                              'thread_ids': list(dict.fromkeys(active))})
-            # An address failure does not rule out another verified address for
-            # the same author. Refusals/history/active threads apply to the person.
-            if active or set(check['reasons']) != {'undeliverable-address'}:
-                seen.add(person['id'])
-            continue
+            stops = set(check['reasons']) - ADDRESS_EXCLUSIONS
+            # An excluded affiliation would already have stopped the proposed address.
+            if reviewed and candidate not in reviewed:
+                stops.discard('excluded-region-mainland-china')
+            if active or stops:
+                break
+        else:
+            if not proposals:  # Another linked row may follow in the legacy list.
+                continue
         seen.add(person['id'])
-        selected.append({'contact_id': person['id'], 'email': candidate})
     return selected, excluded
 
 
@@ -440,6 +463,7 @@ def _reconcile(ledger, config, root, now, revision):
 
     # Each distinct parent is visited once and can only change its own contacts.
     firstcontacts = None
+    rederive = {}
     if config['kinds'].get('firstcontact'):
         firstcontacts = {}
         for row in rows:
@@ -447,6 +471,14 @@ def _reconcile(ledger, config, root, now, revision):
                 parent = row['request']['inputs'].get('pipeline', {}).get('note_task_id')
                 if parent:
                     firstcontacts.setdefault(parent, []).append(row)
+        # Tasks arrive in ledger order. Only an explicit operator action on
+        # the last group releases the note, including after workflow repins.
+        for parent, related in firstcontacts.items():
+            groups = [r for r in related if r['request']['inputs']['pipeline'].get('recipient_group')]
+            if groups and groups[-1]['data'].get('firstcontact_rederive') and all(
+                    r['state'] == 'superseded' for r in groups):
+                rederive[parent] = groups[-1]['id']
+                firstcontacts[parent] = [r for r in related if not r['request']['inputs']['pipeline'].get('recipient_group')]
 
     for candidate, selection in _note_units(ledger, by_id, firstcontacts, contacts, root):
         note = tasks.get(candidate['id'])
@@ -469,7 +501,8 @@ def _reconcile(ledger, config, root, now, revision):
         if firstcontacts is None:
             continue
         related = firstcontacts.get(note['id'], [])
-        grouped = next((r for r in related if r['request']['inputs']['pipeline'].get('recipient_group')), None)
+        groups = [r for r in related if r['request']['inputs']['pipeline'].get('recipient_group')]
+        grouped = next((r for r in reversed(groups) if r['state'] != 'superseded'), groups[-1] if groups else None)
         legacy = [r for r in related if not r['request']['inputs']['pipeline'].get('recipient_group')]
         # Held results remain review history. Started or delivered legacy work
         # must be reconciled before creating another potentially overlapping letter.
@@ -483,6 +516,8 @@ def _reconcile(ledger, config, root, now, revision):
             if not recipients:
                 continue
             outreach = {**link, 'scenario':2, 'recipient_group':'posing-authors'}
+            if note['id'] in rederive:
+                outreach['rederived_from'] = rederive[note['id']]
             addresses = [p['email'] for p in recipients]
             value = request('firstcontact',outreach,recipients[0]['contact_id'],{
                 **science, 'automation_contract':1, 'pipeline':outreach, 'recipient_emails':addresses,

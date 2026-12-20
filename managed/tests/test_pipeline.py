@@ -952,6 +952,43 @@ class PipelineTests(unittest.TestCase):
         self.contacts.reverse(); self.contacts.append(self.contact('later')); self.write_tables(); self.tick()
         self.assertEqual(len([r for r in self.ledger.tasks.all() if r['kind']=='firstcontact']), 1)
 
+    def test_rederive_held_group_uses_new_registry_address_once(self):
+        from managed import registry
+        from test_author_contacts import proposal
+        old = self.contact()
+        self.contacts = [old]
+        self.write_tables()
+        note = self.review_note(self.new_note(), authors=[proposal(old['name'], old['email'])])
+        self.tick()
+        tasks = self.ledger.tasks
+        group = next(r for r in tasks.all() if r['kind'] == 'firstcontact')
+        pinned = tasks.repin(group['id'], group['revision'], 'c'*64, 'd'*40)
+        held = tasks.update(pinned['id'], pinned['revision'], 'held', {'reason': 'Old address'})
+        new = {**self.contact('current'), 'name': old['name'], 'problem_ids': []}
+        self.contacts.append(new)
+        self.write_tables()
+        registry.mark_superseded(old['email'], new['email'], 'https://example.invalid/profile', self.root)
+        self.tick()
+        self.assertEqual(tasks.get(held['id']), held)
+        envelope = {'schema_version': 1, 'action': 'firstcontact-rederive',
+            'task_id': held['id'], 'request_hash': held['request_hash'], 'revision': held['revision'],
+            'reason': 'Updated registry'}
+        envelope['signature'] = hmac.new(b'secret', canonical(envelope).encode(), hashlib.sha256).hexdigest()
+        control.rederive_firstcontact(tasks, envelope, 'secret')
+        self.tick()
+        self.tick()
+        self.assertEqual(tasks.get(held['id'])['state'], 'superseded')
+        fresh, = [r for r in tasks.all() if r['kind'] == 'firstcontact' and r['state'] != 'superseded']
+        self.assertEqual(fresh['state'], 'queued')
+        inputs = fresh['request']['inputs']
+        self.assertEqual(inputs['recipient_emails'], [new['email']])
+        self.assertEqual(inputs['pipeline']['rederived_from'], held['id'])
+        self.assertEqual(inputs['excluded_recipients'][0]['reason'], 'superseded-address')
+        source_gate(fresh['request'], tasks, self.root)
+        late = self.legacy_outreach(note, 'current')
+        self.tick()
+        self.assertEqual(tasks.get(late['id'])['data']['successor'], fresh['id'])
+
     def test_active_coauthor_thread_is_excluded_and_reported(self):
         self.grouped_note()
         (self.root/'tables/threads.json').write_text(json.dumps({'lines':[

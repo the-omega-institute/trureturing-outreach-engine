@@ -13,6 +13,7 @@ use crate::{
     *,
 };
 use outreach_canon::digest;
+pub(crate) use queue::journal_entries;
 use std::collections::BTreeSet;
 
 pub const SEND_GUARD_REASON: &str =

@@ -864,6 +864,20 @@
       "typed_valid": false
     },
     {
+      "family": "firstcontact-rederive",
+      "key": "synthetic-test-key-only-\u03c0",
+      "signed": "{\"schema_version\":1,\"action\":\"firstcontact-rederive\",\"task_id\":\"synthetic-task-0\",\"request_hash\":\"104f15049712d10cb250af4dc4139c97d00f3c95eabd253f1403b2f6ea9ccc1d\",\"revision\":1,\"reason\":\"Checked synthetic evidence 0: \\u03a9 \\u4e2d \\ud83d\\ude00\\n\",\"signature\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+      "raw_valid": false,
+      "typed_valid": false
+    },
+    {
+      "family": "firstcontact-rederive",
+      "key": "synthetic-test-key-only-\u03c0",
+      "signed": "{\"schema_version\":1,\"action\":\"firstcontact-rederive\",\"task_id\":\"synthetic-task-0\",\"request_hash\":\"104f15049712d10cb250af4dc4139c97d00f3c95eabd253f1403b2f6ea9ccc1d\",\"revision\":1,\"reason\":\"Checked synthetic evidence 0: \\u03a9 \\u4e2d \\ud83d\\ude00\\n\",\"signature\":\"A65CE81BF76C2F60CC10FA3E36540B4080A1B114FA7A710B2069DA805A2B0B55\"}",
+      "raw_valid": false,
+      "typed_valid": false
+    },
+    {
       "family": "review",
       "key": "synthetic-test-key-only-\u03c0",
       "signed": "{\"binding\":{\"task_id\":\"synthetic-task-1\",\"task_revision\":2,\"result_hash\":\"157090f8f27ec42ada52b28e70be0b07f81235e39290af6c5904020a994593d1\",\"workflow_hash\":\"eb146641f24783ee74d39bd867d9b6eecb7fbc2138e3cf5928aa17b8819f8e54\"},\"reviewer\":\"local-claude-loop\",\"verdict\":\"BOUNCE\",\"reason\":\"Checked synthetic evidence 1: \\u03a9 \\u4e2d \\ud83d\\ude00\\n\",\"evidence_ref\":\"fixture:review\",\"signature\":\"618104dc13ad388515a759fbb62ddcedfb1eeb8dba4d2b0fb2e51507408cba2f\"}",

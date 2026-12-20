@@ -982,6 +982,7 @@ const INPUT_PREFIXES: &[&str] = &[
     "prompt-requeue-",
     "failed-requeue-",
     "owner-draft-close-",
+    "firstcontact-rederive-",
     "pool-adopt-",
     "pool-clear-check-",
     "task-clear-check-",

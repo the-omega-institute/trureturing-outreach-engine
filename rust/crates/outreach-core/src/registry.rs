@@ -308,6 +308,65 @@ pub fn reply_refusal(email: &str, name: &str, tables: &Value, persons: &[Value])
     }))
 }
 
+pub fn check_supersessions(links: &Value) -> Result<Value> {
+    let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
+    for link in array(links) {
+        let targets = edges.entry(email(&link["email"])?).or_default();
+        if !targets.insert(email(&link["current"])?) {
+            return Ok(string("Duplicate supersession pair"));
+        }
+    }
+    // Remove terminal addresses until either the graph is empty or a cycle remains.
+    while !edges.is_empty() {
+        let old: BTreeSet<_> = edges.keys().cloned().collect();
+        edges.retain(|_, targets| targets.iter().any(|a| old.contains(a)));
+        if old.len() == edges.len() {
+            return Ok(string("Supersession records contain a cycle"));
+        }
+    }
+    Ok(true.into())
+}
+
+/// Exhaust reviewed addresses before current replacements, primary and sorted aliases.
+pub fn firstcontact_alternates(request: &Value) -> Result<Value> {
+    let proposed = email(&request["proposed"])?;
+    let primary = email(&request["primary"])?;
+    let mut addresses = array(&request["emails"])
+        .iter()
+        .map(email)
+        .collect::<Result<BTreeSet<_>>>()?;
+    addresses.remove(&proposed);
+    let mut ordered = Vec::new();
+    for value in array(&request["reviewed"]) {
+        let value = email(value)?;
+        if addresses.remove(&value) {
+            ordered.push(value);
+        }
+    }
+    let mut old = BTreeSet::new();
+    let mut current = BTreeSet::new();
+    let mut direct = BTreeSet::new();
+    for entry in array(&request["superseded"]) {
+        let source = email(&entry["email"])?;
+        let target = email(&entry["current"])?;
+        if source == proposed {
+            direct.insert(target.clone());
+        }
+        old.insert(source);
+        current.insert(target);
+    }
+    let mut remaining: Vec<_> = addresses.into_iter().collect();
+    remaining.sort_by_key(|a| {
+        (
+            !current.contains(a) || old.contains(a),
+            !direct.contains(a),
+            a != &primary,
+        )
+    });
+    ordered.extend(remaining);
+    Ok(Value::Array(ordered.into_iter().map(string).collect()))
+}
+
 pub fn preflight(
     email: &str,
     name: &str,
@@ -330,12 +389,17 @@ pub fn preflight(
         reasons.push("table-3-refusal-or-stop-boundary".into());
     }
     if let Some(p) = person {
-        if array(&p["records"])
-            .iter()
-            .flat_map(|r| array(&r["hub"]["undeliverable_addresses"]))
-            .any(|r| address(&r["email"]) == email)
-        {
-            reasons.push("undeliverable-address".into());
+        for (field, reason) in [
+            ("undeliverable_addresses", "undeliverable-address"),
+            ("superseded_addresses", "superseded-address"),
+        ] {
+            if array(&p["records"])
+                .iter()
+                .flat_map(|r| array(&r["hub"][field]))
+                .any(|r| address(&r["email"]) == email)
+            {
+                reasons.push(reason.into());
+            }
         }
         if contacted(p) {
             reasons.push("already-contacted-use-the-existing-thread".into());
@@ -367,8 +431,58 @@ pub fn preflight(
 }
 
 #[cfg(test)]
-mod reply_refusal_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn supersession_is_address_specific_and_current_precedes_primary() {
+        let tables = outreach_canon::parse(
+            r#"{
+            "contacts":{"contacts":[
+                {"id":"1","name":"A","email":"old@example.invalid",
+                 "relationship":{"aliases":["z@example.invalid","b@example.invalid","alias@example.invalid"]},
+                 "hub":{"superseded_addresses":[{"email":"old@example.invalid",
+                    "current":"z@example.invalid","evidence":"https://example.invalid/profile"}]}},
+                {"id":"2","name":"A","email":"z@example.invalid"},
+                {"id":"3","name":"A","email":"b@example.invalid",
+                 "relationship":{"canonical_email":"b@example.invalid"}}
+            ]},"refusals":{"refusals":[]}
+        }"#,
+        )
+        .unwrap();
+        let persons = people(&tables).unwrap();
+        assert_eq!(persons.len(), 1);
+        let old = "old@example.invalid";
+        let new = "z@example.invalid";
+        assert_eq!(
+            preflight(old, "", &tables, &persons).unwrap(),
+            ["superseded-address"]
+        );
+        assert!(preflight(new, "", &tables, &persons).unwrap().is_empty());
+        let person = &persons[0];
+        let mut request = object([
+            ("proposed", string(old)),
+            ("primary", person["email"].clone()),
+            ("emails", person["emails"].clone()),
+            (
+                "superseded",
+                tables["contacts"]["contacts"][0]["hub"]["superseded_addresses"].clone(),
+            ),
+        ]);
+        assert_eq!(
+            array(&firstcontact_alternates(&request).unwrap()),
+            [new, "b@example.invalid", "alias@example.invalid"]
+        );
+        request["proposed"] = string("alias@example.invalid");
+        assert_eq!(firstcontact_alternates(&request).unwrap()[0], new);
+        request["reviewed"] =
+            Value::Array(vec![string(old), string("b@example.invalid"), string(old)]);
+        assert_eq!(
+            array(&firstcontact_alternates(&request).unwrap()),
+            [old, "b@example.invalid", new]
+        );
+    }
+
     fn tables(item_fields: &str) -> Value {
         outreach_canon::parse(&format!(
             r#"{{"refusals": {{"refusals": [{{"id": "r", "active": true, "name": "Professor Example",

@@ -94,4 +94,5 @@ pub mod note_chain;
 mod note_chain_persistence;
 pub mod prior_work_evidence;
 pub mod prior_work_issues;
+pub mod shortnote_reopen;
 pub mod source_notes;

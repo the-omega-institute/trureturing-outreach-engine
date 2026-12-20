@@ -4,7 +4,7 @@
 mod drafts;
 pub mod mathesis;
 pub mod owner_drafts;
-mod queue;
+pub(crate) mod queue;
 use crate::sandbox_pool::{error_text, remove};
 use crate::{
     ingest::Replay,

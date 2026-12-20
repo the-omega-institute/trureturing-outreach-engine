@@ -400,24 +400,28 @@ pub fn verdict(row: &Value, envelope: &Value, secret: &[u8], ctx: &Context<'_>) 
             data["formalization_requests"] = requests;
         }
     }
+    let mut c = review_change(row, data, &event, rebind, ctx.now)?;
+    c.preserved = preserved;
+    Ok(c)
+}
+
+pub(crate) fn review_change(
+    row: &Value,
+    data: Value,
+    event: &str,
+    rebind: bool,
+    now: f64,
+) -> Result<Change> {
     let state = if rebind {
         s(&row["state"])
     } else {
-        match s(&envelope["verdict"]) {
+        match s(&data["review"]["verdict"]) {
             "PASS" => "approved",
             "BOUNCE" => "bounced",
             _ => "held",
         }
     };
-    let mut c = change(
-        row,
-        state,
-        data,
-        object([("review", string(event))]),
-        ctx.now,
-    )?;
-    c.preserved = preserved;
-    Ok(c)
+    change(row, state, data, object([("review", string(event))]), now)
 }
 pub fn decision(row: &Value, envelope: &Value, secret: &[u8], now: f64) -> Result<Change> {
     validate_decision(envelope, secret)?;

@@ -1,5 +1,5 @@
 import copy
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime
 import hashlib
 import hmac
@@ -676,6 +676,70 @@ class PipelineTests(unittest.TestCase):
         changed=copy.deepcopy(note['data']);changed['result']['report']='Revised result'
         self.ledger.tasks.update(note['id'],note['revision'],'approved',changed)
         with self.assertRaisesRegex(ValueError,'version changed'):source_gate(mail['request'],self.ledger.tasks,self.root)
+
+    def test_operator_reopen_revises_and_derives_fresh_handoff(self):
+        from managed import automation, note_closure
+        from fixture_config import test_config
+
+        self.contacts = [self.contact('invented-author')]
+        self.contacts[0]['email'] = 'invented-author@example.org'
+        self.write_tables()
+        tasks = self.ledger.tasks
+        note = self.new_note()
+        original = copy.deepcopy(note['request'])
+        original['inputs']['review_revisions'] = 1
+        tasks.db.execute('UPDATE tasks SET request=?,request_hash=? WHERE id=?',
+                         (canonical(original), digest(original), note['id']))
+        note = self.review_note(tasks.get(note['id']))
+        note = tasks.update(note['id'], note['revision'], 'handoff-ready', note['data'])
+        self.tick()
+        old_handoff, = tasks.of_kinds('mathesis')
+        old_mail, = tasks.of_kinds('firstcontact')
+        self.ledger.save(force=True)
+        self.remote.ensure = lambda: None
+        reason = '1. Credit the invented lemma at first use and in the abstract.'
+        with patch.object(control, 'Releases', return_value=self.remote), \
+             patch.object(control, 'load_config', return_value=test_config()), \
+             patch.object(control, 'review_key', return_value='secret'), redirect_stdout(io.StringIO()) as output:
+            control.main(['shortnote-reopen', '--task', note['id'], '--reason', reason])
+        asset = json.loads(output.getvalue())['asset']
+        envelope = json.loads(self.remote.assets[asset])
+        self.assertEqual(asset, 'shortnote-reopen-' + digest(envelope) + '.json')
+        self.assertEqual(tasks.get(note['id']), note)
+        self.assertEqual(self.ledger.ingest('secret'), [])
+        reopened = tasks.get(note['id'])
+        self.assertEqual(reopened['state'], 'bounced')
+        self.assertEqual(reopened['data']['review']['verdict'], 'BOUNCE')
+        self.assertEqual(reopened['data']['review']['operator_reopen'], digest(envelope))
+        self.assertEqual(tasks.get(old_handoff['id'])['state'], 'superseded')
+        self.assertEqual(tasks.get(old_handoff['id'])['data']['reason'], reason)
+        with self.assertRaisesRegex(ValueError, 'exact PASS'):
+            note_closure.source_gate(old_mail['request'], tasks)
+
+        self.config['automation'] = {'enabled': True, 'max_revisions': 1}
+        for _ in range(2):
+            automation.reconcile(self.ledger, self.config, self.root, revision='b' * 40)
+            self.tick()
+        revision, = [row for row in tasks.of_kinds('shortnote') if row['id'] != note['id']]
+        self.assertEqual(revision['request']['inputs']['review_feedback']['reason'], reason)
+        self.assertEqual(revision['request']['inputs']['review_revisions'], 2)
+        self.assertEqual(tasks.get(note['id'])['data']['continuation_id'], revision['id'])
+        self.assertEqual(tasks.of_kinds('mathesis'), [tasks.get(old_handoff['id'])])
+        self.review_note(revision)
+        self.tick()
+        self.tick()
+        handoff, = [row for row in tasks.of_kinds('mathesis') if row['state'] != 'superseded']
+        self.assertEqual(handoff['request']['inputs']['pipeline']['note_task_id'], revision['id'])
+        self.assertEqual(len(tasks.of_kinds('mathesis')), 2)
+        new_mail, = [row for row in tasks.of_kinds('firstcontact') if row['id'] != old_mail['id']]
+        note_closure.source_gate(new_mail['request'], tasks)
+        with self.assertRaisesRegex(ValueError, 'exact PASS'):
+            note_closure.source_gate(old_mail['request'], tasks)
+
+        before = tasks.all()
+        self.remote.assets['shortnote-reopen-invented-replay.json'] = self.remote.assets[asset]
+        self.assertEqual(self.ledger.ingest('secret'), [])
+        self.assertEqual(tasks.all(), before)
 
     def test_pass_on_a_needs_decision_note_derives_nothing(self):
         self.contacts=[self.contact()];self.write_tables()

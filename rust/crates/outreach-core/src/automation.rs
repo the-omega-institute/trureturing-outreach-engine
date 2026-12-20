@@ -106,8 +106,10 @@ pub fn branch(row: &Value, rounds: &[Value], max_revisions: u8) -> Option<Branch
         };
         // Match inputs.get('review_revisions', 0) + int(state == 'bounced').
         // Unsupported types stay included for the original branch to reject.
-        if count
-            .is_none_or(|n| n + f64::from(u8::from(state == "bounced")) <= f64::from(max_revisions))
+        if truth(&data["review"]["operator_reopen"])
+            || count.is_none_or(|n| {
+                n + f64::from(u8::from(state == "bounced")) <= f64::from(max_revisions)
+            })
         {
             return Some(Branch::Revision);
         }

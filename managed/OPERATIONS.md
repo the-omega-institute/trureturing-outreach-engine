@@ -451,6 +451,25 @@ class names. It continues after upload errors and exits nonzero after printing
 the JSON if any upload failed or no request was staged. Check the receipts
 and reconcile uncertain uploads before retrying.
 
+Return a PASSed short note for revision before its handoff is submitted or its
+version is sent or published.
+
+```sh
+python3 -m managed.control shortnote-reopen --task shortnote-invented-id \
+  --reason "Credit the cited lemma at its first use and fix the abstract."
+```
+
+Supply the blocking items and fixes in at most 300 characters. The command
+stages a signed request for the exact task revision and result. At ingest the
+coordinator checks that the note is still the PASSed, handoff-ready head and
+that no Mathesis submission, publication request, DOI, or sent letter locks
+that version. Reconcile an outstanding mail attempt or saved owner draft
+before reopening. A successful reopen records an operator BOUNCE, queues
+one revision through the regular continuation path, and supersedes the old
+unsent Mathesis tasks. The replacement PASS can derive a fresh handoff and
+grouped first contact. A letter pinned to the old version remains blocked
+until it is restaged with the new PASS. Replaying the same request is a no-op.
+
 To keep slow finished-Agent cleanup from consuming admission capacity, configure
 `"advance": {"retire_budget_fraction": 0.5}` in the private data config. An empty
 `advance` object uses the same 0.5 default; omitting the section retains the legacy

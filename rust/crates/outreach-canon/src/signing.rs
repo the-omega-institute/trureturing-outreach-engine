@@ -87,6 +87,7 @@ pub enum EnvelopeKind {
     FailedRequeue,
     OwnerDraftClose,
     FirstContactRederive,
+    ShortnoteReopen,
     DraftRevision,
     SubmissionReview,
     MathesisDelivery,
@@ -149,6 +150,16 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
             "task_id",
             "request_hash",
             "revision",
+            "reason",
+            "signature",
+        ],
+        EnvelopeKind::ShortnoteReopen => &[
+            "schema_version",
+            "action",
+            "task_id",
+            "request_hash",
+            "revision",
+            "result_hash",
             "reason",
             "signature",
         ],
@@ -218,6 +229,13 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
     }
     if matches!(kind, EnvelopeKind::FirstContactRederive)
         && signed["action"] != "firstcontact-rederive"
+    {
+        return Ok(false);
+    }
+    if matches!(kind, EnvelopeKind::ShortnoteReopen)
+        && (signed["action"] != "shortnote-reopen"
+            || signed["schema_version"] != 1
+            || !signed["task_id"].is_string())
     {
         return Ok(false);
     }

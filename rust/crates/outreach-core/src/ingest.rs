@@ -12,7 +12,7 @@ use outreach_canon::{
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 16] = [
+pub const INPUT_PREFIXES: [&str; 17] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -23,6 +23,7 @@ pub const INPUT_PREFIXES: [&str; 16] = [
     "prompt-requeue-",
     "failed-requeue-",
     "owner-draft-close-",
+    "shortnote-reopen-",
     "firstcontact-rederive-",
     "pool-adopt-",
     "independent-review-reset-",
@@ -86,6 +87,8 @@ pub struct InputAsset {
 }
 const CLOSE_UNAVAILABLE: &str = "Owner-draft mailbox read failed";
 pub type CloseObservation<'a> = dyn Fn(&str, &str) -> Option<Value> + 'a;
+pub type NoteReleaseRead<'a> = dyn Fn(&str) -> Result<Value> + 'a;
+pub type PendingMailJournal<'a> = dyn Fn(&BTreeSet<String>) -> Result<bool> + 'a;
 pub struct Replay<'a> {
     pub tables: Value,
     undo: Option<Vec<Undo>>,
@@ -101,6 +104,8 @@ pub struct Replay<'a> {
     pub resource: &'a dyn Fn(&Value) -> Result<Vec<u8>>,
     /// Recorded mailbox observations by saved draft ID and Sent Internet Message-ID.
     pub close_observation: Option<&'a CloseObservation<'a>>,
+    pub note_release: Option<&'a NoteReleaseRead<'a>>,
+    pub pending_mail_journal: Option<&'a PendingMailJournal<'a>>,
 }
 enum Undo {
     Append(&'static str, usize),
@@ -123,6 +128,8 @@ impl<'a> Replay<'a> {
             environment,
             resource,
             close_observation: None,
+            note_release: None,
+            pending_mail_journal: None,
             undo: None,
             stage_update_times: std::collections::VecDeque::new(),
             queue_event_times: std::collections::VecDeque::new(),
@@ -454,6 +461,7 @@ impl<'a> Replay<'a> {
             "submission-review-" => self.submission_review(v, secret),
             "prompt-requeue-" => self.prompt_requeue(v),
             "failed-requeue-" => self.failed_requeue(v, secret),
+            "shortnote-reopen-" => self.shortnote_reopen(v, secret),
             "firstcontact-rederive-" => {
                 let row = self.task(&v["task_id"])?;
                 let entries = crate::delivery::journal_entries(self);
@@ -508,6 +516,65 @@ impl<'a> Replay<'a> {
             "mathesis-" => self.mathesis(v, secret),
             _ => Err(Error::new("Unknown input family")),
         }
+    }
+
+    fn shortnote_reopen(&mut self, envelope: &Value, key: &[u8]) -> Result<()> {
+        use crate::shortnote_reopen::{self, Evidence};
+        let event = shortnote_reopen::authorize(envelope, key)?;
+        if self.seen(&event) {
+            return Ok(());
+        }
+        let row = self.task(&envelope["task_id"])?;
+        let plan = shortnote_reopen::plan(
+            &row,
+            envelope,
+            &event,
+            Evidence {
+                rows: self.rows("tasks"),
+                states: self.rows("pipeline_state"),
+                attempts: self.rows("attempts"),
+                items: self.rows("items"),
+                journals: &crate::delivery::queue::journal_entries(self),
+            },
+        )?;
+        if plan.mail_linked
+            && let Some(read) = self.pending_mail_journal
+        {
+            let mut known: BTreeSet<_> = self
+                .rows("input_asset_receipts")
+                .iter()
+                .filter_map(|r| r["identity"].as_str().map(str::to_owned))
+                .collect();
+            for row in self.rows("pipeline_state") {
+                if s(&row["key"]).starts_with("send-journal-resolved:")
+                    && row["payload"]["resolution"] == "retired"
+                {
+                    known.insert(input_identity(&row["payload"]["asset"])?);
+                }
+            }
+            require(
+                !read(&known)?,
+                "Mail delivery journal needs reconciliation before reopening",
+            )?;
+        }
+        shortnote_reopen::check_publication(&row, self.resource, self.note_release)?;
+        let mut data = row["data"].clone();
+        data["review"] = plan.review;
+        self.apply_change(transitions::review_change(
+            &row, data, &event, false, self.now,
+        )?)?;
+        for id in plan.mathesis {
+            let child = self.task(&id)?;
+            let data = shortnote_reopen::supersede(&child, envelope)?;
+            self.update(&child, "superseded", data)?;
+        }
+        for id in plan.mail {
+            let mail = self.task(&id)?;
+            let mut data = mail["data"].clone();
+            data["reason"] = string(shortnote_reopen::MAIL_HOLD);
+            self.update(&mail, "held", data)?;
+        }
+        self.control(envelope)
     }
     fn journal_resolution(&mut self, v: &Value, key: &[u8]) -> Result<()> {
         crate::send_journal::authorize_resolution(v, std::str::from_utf8(key).unwrap_or(""))?;
@@ -1473,6 +1540,7 @@ impl<'a> Replay<'a> {
                         "prompt-requeue-",
                         "failed-requeue-",
                         "owner-draft-close-",
+                        "shortnote-reopen-",
                         "firstcontact-rederive-",
                         "pool-adopt-",
                         "independent-review-reset-",
@@ -1803,6 +1871,80 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 mod revision_tests {
     use super::*;
     const REDERIVE_KEY: &[u8] = b"synthetic-key";
+
+    #[test]
+    fn operator_reopens_exact_note_and_replays_atomically() -> Result<()> {
+        use outreach_canon::{parse, sign_envelope};
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut tables = parse(
+            r#"{"tasks":{"rows":[
+            {"id":"shortnote-invented","kind":"shortnote","state":"handoff-ready","revision":4,
+             "request_hash":"invented-request","request":{"inputs":{}},
+             "data":{"result":{"outcome":"completed"},"review":{"verdict":"PASS"}}},
+            {"id":"mathesis-invented","kind":"mathesis","state":"awaiting-review","revision":2,
+             "request":{"inputs":{"pipeline":{"note_task_id":"shortnote-invented"}}},"data":{}},
+            {"id":"reply-invented","kind":"reply","state":"awaiting-mailbox","revision":2,
+             "request":{"kind":"reply","inputs":{"note_sources":[]}},"data":{}}
+        ]}}"#,
+        )?;
+        let rows = tables["tasks"]["rows"].as_array_mut().unwrap();
+        let hash = digest(&rows[0]["data"]["result"])?;
+        rows[2]["request"]["inputs"]["note_sources"] = Value::Array(vec![object([
+            ("task_id", string("shortnote-invented")),
+            ("result_hash", string(&hash)),
+        ])]);
+        let envelope = sign_envelope(
+            &object([
+                ("schema_version", 1.into()),
+                ("action", string("shortnote-reopen")),
+                ("task_id", string("shortnote-invented")),
+                ("revision", 4.into()),
+                ("request_hash", string("invented-request")),
+                ("result_hash", string(&hash)),
+                ("reason", string("Credit the invented lemma.")),
+            ]),
+            REDERIVE_KEY,
+        )?;
+
+        let mut refused = tables.clone();
+        refused["tasks"]["rows"].as_array_mut().unwrap()[2]["data"]["sent_receipt"] =
+            object([("remote_id", string("invented-sent"))]);
+        let resource = |_: &Value| Ok(vec![]);
+        let mut replay = Replay::new(refused, 0, 1.0, &env, &resource);
+        replay.restore()?;
+        let before = replay.tables.clone();
+        let err = replay
+            .apply("shortnote-reopen-", &envelope, REDERIVE_KEY)
+            .unwrap_err();
+        assert!(err.to_string().contains("Mail already sent"));
+        assert_eq!(replay.tables, before);
+
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &resource);
+        replay.restore()?;
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        let rows = replay.rows("tasks");
+        assert_eq!(rows[0]["state"], "bounced");
+        assert_eq!(
+            rows[0]["data"]["review"]["operator_reopen"],
+            digest(&envelope)?
+        );
+        assert_eq!(rows[1]["state"], "superseded");
+        assert_eq!(rows[1]["data"]["reason"], envelope["reason"]);
+        assert!(
+            transitions::source_gate(&rows[2]["request"], &Value::Null, rows)
+                .unwrap_err()
+                .to_string()
+                .contains("exact PASS")
+        );
+        let before = replay.tables.clone();
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.tables, before);
+        Ok(())
+    }
 
     fn rederive_fixture() -> Result<(Environment<'static>, Value, Value)> {
         use outreach_canon::{parse, sign_envelope};

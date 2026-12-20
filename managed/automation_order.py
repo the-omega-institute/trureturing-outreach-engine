@@ -25,7 +25,7 @@ _FIELDS = {
     'data': {
         **dict.fromkeys(('submission_review_requested', 'continuation_id', 'response_id', 'agent_id')),
         'thread_inputs': dict.fromkeys(INPUT_KEYS),
-        'review': {'verdict': None},
+        'review': {'verdict': None, 'operator_reopen': 'truth'},
         'result': {
             'outcome': None, 'formalization_gaps': 'presence',
             'value_assessment': {'verdict': None},

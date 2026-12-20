@@ -1,0 +1,437 @@
+//! Policy for an operator's signed return of an exact short note to its writer.
+use crate::{array, gates, object, s, string, truth, validation::require};
+use outreach_canon::{
+    EnvelopeKind, Result, SerializeOptions, Value, digest, dumps, parse_unique, sha256,
+    verify_typed_envelope,
+};
+
+pub const SCHEMA: &str = "outreach.shortnote-reopen.v1";
+pub const MAIL_HOLD: &str = "Attached short note was reopened and needs a fresh PASS";
+const REASON_LIMIT: usize = 300;
+
+pub fn reason(value: &Value) -> Result<()> {
+    require(
+        value.as_str().is_some_and(|reason| {
+            !reason.trim().is_empty() && reason.chars().count() <= REASON_LIMIT
+        }),
+        "Short-note reopen needs a reason of 1 to 300 characters",
+    )
+}
+
+pub fn target(row: &Value) -> Result<()> {
+    require(
+        row["kind"] == "shortnote"
+            && row["state"] == "handoff-ready"
+            && row["data"]["review"]["verdict"] == "PASS",
+        "Short-note reopen requires a handoff-ready short note with PASS",
+    )
+}
+
+pub(crate) fn authorize(envelope: &Value, key: &[u8]) -> Result<String> {
+    require(!key.is_empty(), "Review key is not configured")?;
+    require(
+        verify_typed_envelope(envelope, key, EnvelopeKind::ShortnoteReopen)?,
+        "Invalid short-note reopen request or signature",
+    )?;
+    reason(&envelope["reason"])?;
+    digest(envelope)
+}
+
+fn linked(row: &Value, note: &Value, hash: &str, mathesis: bool) -> Result<bool> {
+    let inputs = &row["request"]["inputs"];
+    let pipeline = &inputs["pipeline"];
+    let matches = |id: &Value, bound: &Value| {
+        id == &note["id"] && (mathesis || bound.is_null() || bound == hash)
+    };
+    Ok(
+        matches(&pipeline["note_task_id"], &pipeline["note_result_hash"])
+            || matches(
+                &inputs["automation_parent"]["task_id"],
+                &inputs["automation_parent"]["result_hash"],
+            )
+            || inputs["note"]["task_id"] == note["id"]
+            || (inputs["note"].is_object()
+                && match row["_embedded_note_hash"].as_str() {
+                    Some(projected) => projected == hash,
+                    None => digest(&inputs["note"])? == hash,
+                })
+            || [
+                &inputs["note_sources"],
+                &row["data"]["result"]["note_sources"],
+            ]
+            .into_iter()
+            .flat_map(array)
+            .any(|link| matches(&link["task_id"], &link["result_hash"])),
+    )
+}
+
+fn attachment_link(row: &Value, note: &Value) -> Result<bool> {
+    let data = &row["data"];
+    let packet = data
+        .get("packet_override")
+        .filter(|p| truth(p))
+        .unwrap_or(&data["result"]["packet"]);
+    let artifacts = array(&note["data"]["result"]["artifacts"]);
+    if artifacts.is_empty() {
+        return Ok(false);
+    }
+    for attachment in array(&packet["attachments"]) {
+        let hash = gates::attachment_hash(attachment)?;
+        if artifacts.iter().any(|artifact| artifact["sha256"] == hash) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_delivery(row: &Value) -> Result<()> {
+    let data = &row["data"];
+    let delivery = &data["mathesis_delivery"];
+    let has_publication = [
+        &data["doi"],
+        &data["public_record"],
+        &data["publication_receipt"],
+        &data["publication_loop"]["doi"],
+        &data["result"]["doi"],
+        &data["result"]["public_record"],
+        &delivery["public_link"],
+        &delivery["envelope"]["metadata"]["doi"],
+        &delivery["collection_envelope"]["metadata"]["doi"],
+    ]
+    .into_iter()
+    .any(truth);
+    require(
+        !has_publication,
+        "Short-note version already has a public record or DOI",
+    )?;
+    let publication = &data["publication_loop"];
+    require(
+        publication["phase"] != "queued" && !truth(&publication["request"]),
+        "Short-note publication has already been queued",
+    )?;
+    require(
+        row["state"] != "verified"
+            && (!truth(delivery) || delivery["phase"] == "ready")
+            && !truth(&delivery["request_hash"])
+            && !truth(&delivery["receipt"])
+            && !truth(&data["note_chain"]),
+        "Mathesis delivery has already started",
+    )
+}
+
+pub(crate) struct Plan {
+    pub review: Value,
+    pub mathesis: Vec<Value>,
+    pub mail: Vec<Value>,
+    pub mail_linked: bool,
+}
+
+pub(crate) fn publication_artifact(row: &Value) -> Option<&Value> {
+    let artifacts = array(&row["data"]["result"]["artifacts"]);
+    artifacts
+        .iter()
+        .find(|a| {
+            let name = s(&a["name"]);
+            name.starts_with("note-v") && name.ends_with(".json")
+        })
+        .or_else(|| artifacts.iter().find(|a| a["name"] == "metadata.json"))
+}
+
+fn publication_metadata(artifact: &Value, raw: &str) -> Result<Value> {
+    require(
+        artifact["sha256"] == sha256(raw.as_bytes())
+            && artifact["bytes"].as_u64() == Some(raw.len() as u64),
+        "Short-note publication identity differs from the reviewed artifact",
+    )?;
+    let value = parse_unique(raw)?;
+    let metadata = value.get("metadata").unwrap_or(&value);
+    let id = s(&metadata["id"]);
+    require(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && metadata["revision"].as_u64().is_some_and(|n| n > 0),
+        "Invalid short-note publication identity",
+    )?;
+    Ok(metadata.clone())
+}
+
+pub(crate) fn check_public_release(metadata: &Value, release: &Value) -> Result<()> {
+    if release.is_null() {
+        return Ok(());
+    }
+    let body = s(&release["body"]).trim();
+    if body != "Versioned short-note artifacts and publication receipts." {
+        let state = parse_unique(body)?;
+        require(
+            state["schema_version"] == "short-note-state.v1"
+                && state["id"] == metadata["id"]
+                && state["versions"].is_object(),
+            "Private release receipt identity mismatch",
+        )?;
+        let version = crate::py_str(&metadata["revision"]);
+        let entry = &state["versions"][version.as_str()];
+        require(
+            !truth(&entry["publication"]) && !truth(&entry["doi"]),
+            "Short-note version already has a public record or DOI",
+        )?;
+    }
+    let request = object([
+        ("schema_version", string("short-note-request.v1")),
+        ("id", metadata["id"].clone()),
+        ("action", string("publish")),
+        ("revision", metadata["revision"].clone()),
+    ]);
+    let raw = dumps(
+        &request,
+        SerializeOptions {
+            sort_keys: true,
+            indent: Some("  "),
+            ..SerializeOptions::default()
+        },
+    )? + "\n";
+    let name = format!("request-{}.json", &sha256(raw.as_bytes())[..24]);
+    require(
+        release["assets"].is_array(),
+        "Short-note release inventory is unavailable",
+    )?;
+    require(
+        !array(&release["assets"])
+            .iter()
+            .any(|asset| asset["name"] == name),
+        "Short-note publication has already been queued",
+    )
+}
+
+pub(crate) fn check_publication(
+    row: &Value,
+    resource: &dyn Fn(&Value) -> Result<Vec<u8>>,
+    release: Option<&crate::ingest::NoteReleaseRead<'_>>,
+) -> Result<()> {
+    if let Some(artifact) = publication_artifact(row) {
+        let raw = resource(artifact)?;
+        let metadata = publication_metadata(
+            artifact,
+            std::str::from_utf8(&raw)
+                .map_err(|_| outreach_canon::Error::new("Invalid reviewed publication identity"))?,
+        )?;
+        let tag = format!("short-note-{}", s(&metadata["id"]));
+        let read = release.ok_or_else(|| {
+            outreach_canon::Error::new("Short-note release inventory is unavailable")
+        })?;
+        check_public_release(&metadata, &read(&tag)?)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct Evidence<'a> {
+    pub rows: &'a [Value],
+    pub states: &'a [Value],
+    pub attempts: &'a [Value],
+    pub items: &'a [Value],
+    pub journals: &'a [Value],
+}
+
+pub(crate) fn supersede(row: &Value, envelope: &Value) -> Result<Value> {
+    let mut data = row["data"].clone();
+    let fields = data
+        .as_object_mut()
+        .ok_or_else(|| outreach_canon::Error::new("Invalid Mathesis task data"))?;
+    if let Some(delivery) = fields.shift_remove("mathesis_delivery") {
+        data["superseded_mathesis_delivery"] = delivery;
+    }
+    for (key, value) in supersede_fields(row, envelope).as_object().unwrap() {
+        data[key] = value.clone();
+    }
+    Ok(data)
+}
+
+fn supersede_fields(row: &Value, envelope: &Value) -> Value {
+    let mut data = object([
+        ("reason", envelope["reason"].clone()),
+        ("reopened_note_task_id", envelope["task_id"].clone()),
+    ]);
+    if let Some(delivery) = row["data"].get("mathesis_delivery") {
+        data["superseded_mathesis_delivery"] = delivery.clone();
+    }
+    data
+}
+
+pub(crate) fn plan(
+    row: &Value,
+    envelope: &Value,
+    event: &str,
+    evidence: Evidence<'_>,
+) -> Result<Plan> {
+    target(row)?;
+    let data = &row["data"];
+    let hash = crate::note_chain::result_hash(row)?;
+    require(
+        row["revision"].is_i64()
+            && row["revision"] == envelope["revision"]
+            && row["request_hash"] == envelope["request_hash"]
+            && envelope["result_hash"] == hash,
+        "Short-note request, revision or result changed",
+    )?;
+    require(
+        !truth(&data["continuation_id"]) && !truth(&data["successor"]),
+        "Short note is no longer the head of its result line",
+    )?;
+    check_delivery(row)?;
+    let ids = gates::problem_ids(row);
+    let mut later = false;
+    let mut plan = Plan {
+        review: object([
+            ("verdict", string("BOUNCE")),
+            ("reason", envelope["reason"].clone()),
+            ("reviewer", string("operator")),
+            ("binding", data["review"]["binding"].clone()),
+            ("operator_reopen", string(event)),
+        ]),
+        mathesis: vec![],
+        mail: vec![],
+        mail_linked: false,
+    };
+    let barrier = crate::send_journal::barrier(evidence.journals, false);
+    for other in evidence.rows {
+        if other["id"] == row["id"] {
+            later = true;
+            continue;
+        }
+        match s(&other["kind"]) {
+            "shortnote" => require(
+                !linked(other, row, &hash, true)?
+                    && (!later || ids.is_disjoint(&gates::problem_ids(other))),
+                "Short note is no longer the head of its result line",
+            )?,
+            "mathesis" if linked(other, row, &hash, true)? => {
+                check_delivery(other)?;
+                if other["state"] != "superseded" {
+                    plan.mathesis.push(other["id"].clone());
+                }
+            }
+            "reply" | "firstcontact" => {
+                let declared = linked(other, row, &hash, false)?;
+                let attached = !declared && attachment_link(other, row)?;
+                if !declared && !attached {
+                    continue;
+                }
+                plan.mail_linked = true;
+                let id = &other["id"];
+                let mail = &other["data"];
+                require(
+                    other["state"] != "verified"
+                        && !truth(&mail["sent_receipt"])
+                        && !evidence
+                            .items
+                            .iter()
+                            .any(|item| item["id"] == *id && item["state"] == "verified"),
+                    "Mail already sent this short-note version",
+                )?;
+                require(
+                    !truth(&mail["draft_intent"])
+                        && !truth(&mail["draft_receipt"])
+                        && !evidence.attempts.iter().any(|attempt| {
+                            attempt["item"] == *id
+                                && !["rejected", "not-sent"].contains(&s(&attempt["status"]))
+                        })
+                        && barrier["block_all"] != true
+                        && !array(&barrier["blocked_tasks"]).contains(id),
+                    "Mail delivery or an owner draft needs reconciliation before reopening",
+                )?;
+                // Declared sources already wait at the exact-PASS source gate.
+                // Legacy attachment-only mail needs an explicit hold.
+                if attached
+                    && [
+                        "awaiting-mailbox",
+                        "owner-draft",
+                        "approved",
+                        "awaiting-review",
+                    ]
+                    .contains(&s(&other["state"]))
+                {
+                    plan.mail.push(id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for state in evidence.states {
+        let selection = &state["payload"];
+        if s(&state["key"]).starts_with("publication-selection:")
+            && truth(&selection["decisions"]["doi"])
+            && array(&data["result"]["artifacts"])
+                .iter()
+                .any(|a| a["sha256"] == selection["package_id"])
+        {
+            return Err(outreach_canon::Error::new(
+                "Short-note version already has a public record or DOI",
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+pub fn request(input: &Value) -> Result<Value> {
+    if input["operation"] == "reason" {
+        reason(&input["reason"])?;
+        return Ok(Value::Null);
+    }
+    if input["operation"] == "target" {
+        target(&input["row"])?;
+        return Ok(Value::Null);
+    }
+    if input["operation"] == "publication-identity" {
+        let metadata = publication_metadata(&input["artifact"], s(&input["raw"]))?;
+        return Ok(metadata);
+    }
+    if input["operation"] == "public-release" {
+        check_public_release(&input["metadata"], &input["release"])?;
+        return Ok(Value::Null);
+    }
+    let envelope = &input["envelope"];
+    let event = authorize(envelope, s(&input["key"]).as_bytes())?;
+    if input["seen"] == true {
+        return Ok(object([("replay", true.into())]));
+    }
+    let plan = plan(
+        &input["row"],
+        envelope,
+        &event,
+        Evidence {
+            rows: array(&input["rows"]),
+            states: array(&input["states"]),
+            attempts: array(&input["attempts"]),
+            items: array(&input["items"]),
+            journals: array(&input["journals"]),
+        },
+    )?;
+    let mathesis = plan
+        .mathesis
+        .iter()
+        .map(|id| {
+            let row = array(&input["rows"])
+                .iter()
+                .find(|r| r["id"] == *id)
+                .ok_or_else(|| outreach_canon::Error::new("Unknown Mathesis task"))?;
+            Ok(object([
+                ("id", id.clone()),
+                ("data", supersede_fields(row, envelope)),
+            ]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(object([
+        ("review", plan.review),
+        ("mathesis", Value::Array(mathesis)),
+        ("mail", Value::Array(plan.mail)),
+        ("mail_linked", plan.mail_linked.into()),
+        ("mail_hold", string(MAIL_HOLD)),
+        (
+            "publication_artifact",
+            publication_artifact(&input["row"])
+                .cloned()
+                .unwrap_or(Value::Null),
+        ),
+    ]))
+}

@@ -282,7 +282,21 @@ class LocalArtifacts:
 def preserve(result, row, releases, directory):
     result = copy.deepcopy(result)
     control.validate_result(result, row)
-    control.verify_artifacts(result, releases, directory, LocalArtifacts(directory), 'local-codex',
+    # Check the same legacy metadata as verify_artifacts before any selected
+    # bytes can occupy immutable Release names.
+    from .publication import uses_legacy_metadata, reviewed_json, reviewed_metadata
+    local = LocalArtifacts(directory)
+    if row['kind'] == 'shortnote' and result['outcome'] == 'completed' and uses_legacy_metadata(result):
+        for artifact in result['artifacts']:
+            if artifact['name'] == 'metadata.json':
+                if 'agent_path' in artifact:
+                    raw = local.artifact('local-codex', artifact['agent_path'],
+                                         artifact['bytes'], artifact['sha256'])
+                else:
+                    with tempfile.TemporaryDirectory(prefix='metadata-', dir=directory) as temp:
+                        raw = control.read_release_artifact(releases, artifact, temp)
+                reviewed_metadata(reviewed_json(raw))
+    control.verify_artifacts(result, releases, directory, local, 'local-codex',
                              shortnote=row['kind']=='shortnote')
     control.validate_result(result, row, allow_packet_artifact=False)
     return result
@@ -552,6 +566,54 @@ def normalize_result(raw, row, directory, cancel):
     return raw
 
 
+def native_package(directory, action, **fields):
+    response = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
+                              input=canonical({'action': action, **fields}) + '\n', text=True, capture_output=True)
+    require(response.returncode == 0, 'Package repair preparation failed')
+    return json.loads(response.stdout)
+
+
+def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repair_seed=None,
+                 session=None, repair=None):
+    attempt['stage'] = 'remote'
+    check_cancelled(cancel)
+    events = directory / 'codex.jsonl'
+    cmd = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
+           '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true']
+    launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),),
+                  start_new_session=True)
+    if remote:
+        cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
+        request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout, 'repair_seed': repair_seed}
+        process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
+                                 capture_output=True, **launch)
+        if process.returncode == 2:
+            message = (process.stderr or '').strip()
+            if not message.startswith('Remote cleanup unconfirmed for '):
+                message = f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}"
+            raise CleanupUnconfirmed(message)
+        require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
+    else:
+        # Only the split-policy preamble keeps CMA's NyxID GitHub reads.
+        if row['request'].get('policy_revision'):
+            state = Path.home() / '.nyxid'
+            if profile := os.environ.get('NYXID_PROFILE'):
+                require(profile not in {'.', '..'} and '/' not in profile, 'Invalid NyxID profile')
+                state = state / 'profiles' / profile
+            roots = json.dumps([str(state)], ensure_ascii=False).replace('\x7f', r'\u007f')
+            cmd.extend(['-c', 'sandbox_workspace_write.writable_roots=' + roots])
+        with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
+            argv = cmd + ['--json', RUN_INSTRUCTION] if repair is None else (
+                cmd + ['resume', '--json', '--skip-git-repo-check', '--', session, repair])
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=errors, **launch)
+            try:
+                code = wait_local(process, directory / 'pid', timeout, cancel)
+            except subprocess.TimeoutExpired:
+                raise ValueError('Local Codex timed out') from None
+            require(code == 0, 'Codex failed; inspect the private run logs')
+
+
 def execute(row, releases, directory, config, capacity, takeover=False, remote=None, timeout=None, cancel=None,
             attempt=None, resume_only=False):
     # Each pool job owns its stage until the future completes. Keep the
@@ -604,9 +666,12 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         staged = directory / 'staged.json'
         if staged.exists():
             return json.loads(staged.read_text())
+        retry = (native_package(directory, 'package-retry')
+                 if remote and row['kind'] == 'shortnote' and not resume_only
+                 and (directory / 'attempts').exists() else None)
         context = {k: row['data'][k] for k in ('thread_inputs', 'mailbox_history') if k in row['data']}
         context_path = directory / 'context.json'
-        if context_path.exists() and result_path.exists():
+        if context_path.exists() and (result_path.exists() or retry):
             # Resume: the draft was written against the stored context; a fresh
             # mailbox snapshot always differs in its fetch time. The coordinator's
             # save-time preflight still rejects a draft overtaken by newer mail.
@@ -614,83 +679,72 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         else:
             context_path.write_text(canonical(context))
         prompt_path = directory / 'prompt.txt'
-        if not prompt_path.exists() or (not result_path.exists() and
+        if retry or not prompt_path.exists() or (not result_path.exists() and
                                         (remote or row['kind'] == 'shortnote'
                                          or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
-            prompt_path.write_text(prompt(row, config, capacity, remote))
+            text = prompt(row, config, capacity, remote)
+            if retry:
+                text += '\n\n' + retry['prompt'] + '\n'
+            prompt_path.write_text(text)
         events = directory / 'codex.jsonl'
-        if not result_path.exists():
-            attempt['stage'] = 'remote'
-            cmd = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check',
-                   '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true']
-            launch = dict(cwd=directory, env=env_without_review_key(), pass_fds=(lock.fileno(),),
-                          start_new_session=True)
-            if remote:
-                cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
-                request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout}
-                process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
-                                         capture_output=True, **launch)
-                if process.returncode == 2:
-                    message = (process.stderr or '').strip()
-                    if not message.startswith('Remote cleanup unconfirmed for '):
-                        message = f"Remote cleanup unconfirmed for {row['id']}-r{row['revision']}"
-                    raise CleanupUnconfirmed(message)
-                require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
+        deadline = time.monotonic() + timeout if not remote and timeout is not None else None
+        if retry or not result_path.exists():
+            launch_codex(row, directory, remote, timeout, cancel, lock, attempt,
+                         repair_seed=retry['seed'] if retry else None)
+        from .publication import InvalidPackage
+        repaired = False
+        while True:
+            attempt['stage'] = 'parse'
+            check_cancelled(cancel)
+            session = None
+            for line in events.read_text().splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get('type') == 'thread.started':
+                    session = event.get('thread_id')
+            require(isinstance(session, str) and session.strip(), 'Missing Codex session id in private run log')
+            raw = json.loads(result_path.read_text())
+            packet = raw.get('packet')
+            if isinstance(packet, dict) and set(packet) == {'artifact'}:
+                # Some runs write the letter to deliverables/<file> and reference it.
+                artifact = (directory / 'deliverables' / packet['artifact']).resolve()
+                require(artifact.is_relative_to(directory.resolve() / 'deliverables'), 'Packet escapes deliverables/')
+                raw['packet'] = json.loads(artifact.read_text())
+            source = digest(raw) if remote else None
+            parsed = directory / 'parsed.json'
+            cached = remote and parsed.exists()
+            if cached:
+                require(parsed.is_file() and not parsed.is_symlink(), 'Unsafe result cache')
+                raw = json.loads(parsed.read_text())
             else:
-                # Only the split-policy preamble keeps CMA's NyxID GitHub reads.
-                if row['request'].get('policy_revision'):
-                    state = Path.home() / '.nyxid'
-                    if profile := os.environ.get('NYXID_PROFILE'):
-                        require(profile not in {'.', '..'} and '/' not in profile, 'Invalid NyxID profile')
-                        state = state / 'profiles' / profile
-                    roots = json.dumps([str(state)], ensure_ascii=False).replace('\x7f', r'\u007f')
-                    cmd.extend(['-c', 'sandbox_workspace_write.writable_roots=' + roots])
-                with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
-                    process = subprocess.Popen(cmd + ['--json', RUN_INSTRUCTION], stdin=subprocess.DEVNULL,
-                                               stdout=output, stderr=errors, **launch)
-                    try:
-                        code = wait_local(process, directory / 'pid', timeout, cancel)
-                    except subprocess.TimeoutExpired:
-                        raise ValueError('Local Codex timed out') from None
-                    require(code == 0, 'Codex failed; inspect the private run logs')
-        attempt['stage'] = 'parse'
-        check_cancelled(cancel)
-        session = None
-        for line in events.read_text().splitlines():
+                raw = normalize_result(raw, row, directory, cancel)
+            check_cancelled(cancel)
+            identity = {**binding, 'session_id': session, 'context': context}
+            if remote:
+                binding_request = {'action': 'bind-result', 'digest': digest({**identity, 'result': raw}),
+                                   'source': source}
+                if not cached:
+                    binding_request['parsed'] = canonical(raw)
+                checked = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
+                                         input=canonical(binding_request) + '\n', text=True, capture_output=True)
+                require(checked.returncode == 0, checked.stderr.strip() or 'Remote result identity changed')
+            attempt['stage'] = 'preserve'
             try:
-                event = json.loads(line)
-            except ValueError:
+                result = preserve(raw, row, releases, directory)
+            except InvalidPackage as error:
+                if remote or repaired or not NATIVE.is_file():
+                    raise
+                message = str(error)[:1024].encode('ascii', 'replace').decode()
+                repair = native_package(directory, 'package-repair-prompt', message=message)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                require(remaining is None or remaining > 0, 'Local Codex timed out')
+                repaired = True
+                launch_codex(row, directory, remote, remaining, cancel, lock, attempt,
+                             session=session, repair=repair)
                 continue
-            if event.get('type') == 'thread.started':
-                session = event.get('thread_id')
-        require(isinstance(session, str) and session.strip(), 'Missing Codex session id in private run log')
-        raw = json.loads(result_path.read_text())
-        packet = raw.get('packet')
-        if isinstance(packet, dict) and set(packet) == {'artifact'}:
-            # Some runs write the letter to deliverables/<file> and reference it.
-            artifact = (directory / 'deliverables' / packet['artifact']).resolve()
-            require(artifact.is_relative_to(directory.resolve() / 'deliverables'), 'Packet escapes deliverables/')
-            raw['packet'] = json.loads(artifact.read_text())
-        source = digest(raw) if remote else None
-        parsed = directory / 'parsed.json'
-        cached = remote and parsed.exists()
-        if cached:
-            require(parsed.is_file() and not parsed.is_symlink(), 'Unsafe result cache')
-            raw = json.loads(parsed.read_text())
-        else:
-            raw = normalize_result(raw, row, directory, cancel)
-        check_cancelled(cancel)
-        identity = {**binding, 'session_id': session, 'context': context}
-        if remote:
-            binding_request = {'action': 'bind-result', 'digest': digest({**identity, 'result': raw}),
-                               'source': source}
-            if not cached:
-                binding_request['parsed'] = canonical(raw)
-            checked = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
-                                     input=canonical(binding_request) + '\n', text=True, capture_output=True)
-            require(checked.returncode == 0, checked.stderr.strip() or 'Remote result identity changed')
-        attempt['stage'] = 'preserve'
-        result = preserve(raw, row, releases, directory)
+            break
         attempt['stage'] = 'stage'
         envelope = control.sign_review({'schema_version': 1, **identity, 'executor': 'local-codex',
                                         'result': result}, control.review_key())
@@ -819,9 +873,9 @@ def pool_adapter(args, kinds, releases, opts):
             code = getattr(error, 'msal_error', None)
             if isinstance(code, str) and re.fullmatch(r'[a-z_]{1,64}', code):
                 fields['msal_error'] = code
-        print(canonical({'task_id': key['id'], 'revision': key['revision'], **fields}), flush=True)
         if (cancel.exists() and not isinstance(error, CleanupUnconfirmed) and
                 error.args[:1] in (('Remote run interrupted',), ('Local Codex interrupted',))):
+            print(canonical({'task_id': key['id'], 'revision': key['revision'], **fields}), flush=True)
             return
         # No exception formatting, subprocess argv, response bodies or
         # tracebacks in the log. Rust projects a bounded private reason.
@@ -835,6 +889,10 @@ def pool_adapter(args, kinds, releases, opts):
         # from an exception must not break reporting for the rest of a batch.
         message = message[:1024].encode('ascii', 'replace').decode() if isinstance(message, str) else ''
         failed.append({**key, **fields, 'message': message})
+        log = {'task_id': key['id'], 'revision': key['revision'], **fields}
+        if stage == 'preserve' and name == 'InvalidPackage':
+            log['message'] = 'Short-note package validation failed'
+        print(canonical(log), flush=True)
 
     def collect(wait=False):
         staged = 0

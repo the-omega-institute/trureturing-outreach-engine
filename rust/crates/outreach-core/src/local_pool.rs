@@ -8,6 +8,53 @@ use std::sync::LazyLock;
 pub const MAX_FAILURES: u8 = 3;
 const TRANSIENT_SIGN_IN: &str =
     "Microsoft requires interactive sign-in; no mailbox operation was attempted";
+const PRESERVE_FAILURE: &str = "Result validation or artifact preservation failed";
+
+/// Only complete diagnostics from reviewed_json and reviewed_metadata in
+/// publication.py and the legacy metadata validator they call.
+fn package_reason(message: &str) -> Option<&str> {
+    static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
+        let key = r"[a-z][a-z0-9_]{0,39}";
+        let keys = format!(r"\[(?:'{key}'(?:, '{key}')*)?\]");
+        Regex::new(&format!(
+            r"\A(?:metadata\.json: missing fields {keys}; unknown fields {keys}|Duplicate JSON key: {key}|Invalid JSON constant: (?:NaN|Infinity|-Infinity))\z"
+        )).unwrap()
+    });
+    if message.len() > 128 || message.contains(char::is_control) {
+        return None;
+    }
+    if matches!(
+        message,
+        "metadata.json must contain an object"
+            | "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic"
+            | "Unexpected or missing fields: expected name"
+            | "Revision must be a positive integer"
+            | "Expected a stable lowercase problem/note ID"
+            | "Expected distinct explicit problem IDs"
+            | "A conjecture note needs an explicit problem ID"
+            | "Expected nonempty text"
+            | "Expected a public HTTPS URL without whitespace or controls"
+            | "Expected a public HTTPS URL without credentials"
+            | "Invalid public HTTPS hostname"
+            | "Provide the actual manuscript authors"
+    ) || STRUCTURE.is_match(message)
+    {
+        return Some(message);
+    }
+    None
+}
+
+pub fn package_repair_prompt(message: &str) -> String {
+    let reason = package_reason(message).unwrap_or(PRESERVE_FAILURE);
+    format!(
+        "Package repair required (InvalidPackage): {reason}. Fix only the package and reuse existing deliverables wherever they are otherwise complete. If previous-result.json is present, use it as the prior result. For metadata.json, use exactly the fields of scripts/short_notes/metadata.example.json; put any other information in evidence.md. Update result.json and the selected artifact references, sizes and SHA-256 hashes to match the repaired files."
+    )
+}
+
+pub fn package_retry_prompt(marker: &Value) -> Option<String> {
+    (marker["stage"] == "preserve" && marker["exception_class"] == "InvalidPackage")
+        .then(|| package_repair_prompt(marker["message"].as_str().unwrap_or("")))
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Candidate {
@@ -67,6 +114,11 @@ pub fn transient_marker(marker: &Value) -> bool {
 /// Exception text can contain a whole prompt, a command or a signed URL.
 /// Project known reasons and bounded numeric facts, never copy an unknown tail.
 pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
+    if stage == "preserve" && class == "InvalidPackage" {
+        return package_reason(message)
+            .unwrap_or(PRESERVE_FAILURE)
+            .to_owned();
+    }
     static GITHUB: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:gh api|gh release (?:create|delete-asset|download|edit|upload|view)|GitHub) (?:HTTP [1-5][0-9]{2}|already_exists|release not found|no assets match|operation failed)\b").unwrap()
     });
@@ -140,7 +192,7 @@ pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
         _ => match stage {
             "prepare" => "Task preparation failed",
             "parse" => "Result parsing failed",
-            "preserve" => "Result validation or artifact preservation failed",
+            "preserve" => PRESERVE_FAILURE,
             "stage" => "Result signing or staging failed",
             "cleanup" => "Remote cleanup unconfirmed",
             _ => "Remote execution failed",
@@ -306,6 +358,87 @@ mod tests {
             assert!(reason.len() <= 128);
             assert!(!reason.contains(char::is_control));
         }
+    }
+
+    #[test]
+    fn package_failure_messages_keep_complete_structural_reasons() {
+        for reason in [
+            "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']",
+            "metadata.json: missing fields ['title']; unknown fields []",
+            "metadata.json must contain an object",
+            "Duplicate JSON key: invented_field",
+            "Invalid JSON constant: NaN",
+            "Revision must be a positive integer",
+        ] {
+            assert_eq!(
+                failure_message("preserve", "InvalidPackage", reason),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn package_failure_messages_reject_private_or_unbounded_text() {
+        let long = format!(
+            "metadata.json: missing fields []; unknown fields ['{}', '{}', '{}']",
+            "a".repeat(39),
+            "b".repeat(39),
+            "c".repeat(39)
+        );
+        for reason in [
+            "metadata.json: missing fields []; unknown fields ['invented@example.org']",
+            "metadata.json: missing fields []; unknown fields ['https://example.org']",
+            "metadata.json: missing fields []; unknown fields ['invented private note text']",
+            "metadata.json: missing fields []; unknown fields ['x']\n",
+            "metadata.json: missing fields []; unknown fields ['x']\u{7f}",
+            "metadata.json must contain an object (HTTP 503)",
+            "Duplicate JSON key: invented@example.org",
+            "metadata.json: missing fields []; unknown fields ['Invented_Name']",
+            "metadata.json: missing fields []; unknown fields ['x0000-0002-1825-0097']",
+            "Duplicate JSON key: Invented_Name",
+            "Duplicate JSON key: x0000-0002-1825-0097",
+            "handoff.json: missing note-pdf member invented-note.pdf",
+            "The reviewed note package differs: sha256 mismatch for member invented-name.md",
+            "note-v2.json must include metadata and files",
+            "Select a safe reviewed artifact name",
+            "Corrupt source archive",
+            "handoff.json: missing note-pdf member /invented-note.pdf",
+            "handoff.json: missing note-pdf member example.org",
+            "Invalid reviewed note manifest\rprivate text",
+            "Invalid JSON at line 1 column 1",
+            &long,
+        ] {
+            assert_eq!(
+                failure_message("preserve", "InvalidPackage", reason),
+                PRESERVE_FAILURE
+            );
+        }
+    }
+
+    #[test]
+    fn only_preserve_package_failures_supply_repair_prompts() {
+        let reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']";
+        let mut marker = object([
+            ("stage", string("preserve")),
+            ("exception_class", string("InvalidPackage")),
+            ("message", string(reason)),
+        ]);
+        let repair = package_retry_prompt(&marker).unwrap();
+        assert_eq!(repair.matches(reason).count(), 1);
+        assert!(repair.contains("scripts/short_notes/metadata.example.json"));
+        assert!(repair.contains("evidence.md"));
+        assert!(repair.contains("reuse existing deliverables"));
+        marker["message"] = string("https://example.org/private-note");
+        assert!(!package_retry_prompt(&marker).unwrap().contains("https://"));
+        assert_eq!(
+            failure_message("prepare", "InvalidPackage", reason),
+            "Task preparation failed"
+        );
+        marker["stage"] = string("prepare");
+        assert!(package_retry_prompt(&marker).is_none());
+        marker["stage"] = string("preserve");
+        marker["exception_class"] = string("ValueError");
+        assert!(package_retry_prompt(&marker).is_none());
     }
 
     #[test]

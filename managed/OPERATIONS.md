@@ -799,6 +799,28 @@ Failed preparation or execution normally starts a five-minute cooldown for
 that task revision. Three ordinary failures stop retries across pool restarts.
 The pool records failures in numbered markers under `local-runs/<task-id>/attempts/`.
 
+Before preserving a completed legacy short note, the executor validates its
+`metadata.json` from local outputs or a referenced Release with the same
+validator used during artifact preservation. This check precedes uploads, so
+a metadata error cannot leave other selected files occupying immutable Release
+names.
+
+A preserve-stage `InvalidPackage` failure includes a package repair paragraph
+in the next attempt's prompt for the same revision. It directs Codex to reuse
+the completed deliverables, repair the package, use exactly the fields in
+`scripts/short_notes/metadata.example.json`, and put additional information in
+`evidence.md`. The remote runner cleans up its session after transferring
+outputs. On retry it supplies `previous-result.json` and the deliverables
+selected by that result, up to 3 MiB total, from a private
+`package-repair-r<revision>-<attempt>-<timestamp>/` directory. Uploading a full
+3 MiB seed that compresses poorly takes about 584 NyxID exec calls, occupying
+at least about five minutes of the shared channel at the default 500 ms
+spacing. A larger package or a missing or invalid selected file starts a
+fresh execution with the repair paragraph. The direct local runner
+can give the original Codex session one repair turn within the remaining
+attempt timeout, followed by normal validation.
+The ordinary three-failure limit still applies to pool attempts.
+
 Local Graph access retries transient cache, network and silent sign-in
 failures after 2 and 5 seconds. If preparation still fails with a Keychain
 error, a connection or timeout error, a silent miss with a cached account,
@@ -816,7 +838,8 @@ Microsoft sign-in, run `python -m managed.credentials login-graph`.
 To reset ordinary failures after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
-directory. Leave the binding, digest, logs, outputs and staging receipt intact.
+directory. Leave the binding, digest, logs, outputs, staging receipt and
+`package-repair-*/previous-result.json` intact.
 Other revisions have their own counts. An older empty marker still counts.
 Operator interruption of remote or local Codex logs the event without
 spending an attempt. A lock-less orphan directory also costs no attempt.
@@ -832,18 +855,24 @@ the reservation and the session's NyxID diagnostic. The helper cannot
 verify the attempt count in this case and leaves numbered markers alone.
 
 Each failed task also emits one local JSON line with `task_id`, `revision`,
-`stage` and `exception_class`. When available, the log line and private
+`stage` and `exception_class`. For preserve-stage `InvalidPackage`, the line
+carries one extra fixed `message` field. When available, the log line and private
 marker include the innermost location in `managed/` as `origin`, for example
 `local_run.py:555 execute`. Graph Keychain failures also include the signed
 macOS OSStatus as `keychain_status` when available. Microsoft sign-in failures
-include the validated `msal_error` code when available. The error description
-is never recorded. The stage identifies preparation (`prepare`),
+include the validated `msal_error` code when available. The stage identifies preparation (`prepare`),
 remote execution or transfer (`remote`), session and result parsing (`parse`),
 validation and artifact upload or readback (`preserve`), signing and submission
 (`stage`), or unconfirmed remote cleanup (`cleanup`). The private marker
 contains the stage, exception class and a bounded one-line `message`. It keeps
 known reasons, HTTP status or a JSON error location and substitutes a fixed
-summary for unrecognized text. No exception text appears in the pool log.
+summary for unrecognized text. For `InvalidPackage`, the private attempt
+marker and repair prompt keep complete allowlisted messages of at most 128
+characters, including metadata field lists and fixed structural messages.
+Messages with control characters, arbitrary values, addresses, URLs or
+unrecognized forms use the fixed summary. The pool log writes only
+`Short-note package validation failed` in the `message` field.
+No exception text appears in the pool log.
 
 For a NyxID rejection, check the private attempt file for `http_status` and
 `error_code`. A missing number is `null`. HTTP 400 with code 1008 indicates

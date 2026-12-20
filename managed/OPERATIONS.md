@@ -800,20 +800,22 @@ that task revision. Three ordinary failures stop retries across pool restarts.
 The pool records failures in numbered markers under `local-runs/<task-id>/attempts/`.
 
 Before preserving a completed legacy short note, the executor validates its
-local `metadata.json` with the same package validator used during artifact
-preservation. This check precedes uploads, so a metadata error cannot leave
-other selected files occupying immutable Release names.
+`metadata.json` from local outputs or a referenced Release with the same
+validator used during artifact preservation. This check precedes uploads, so
+a metadata error cannot leave other selected files occupying immutable Release
+names.
 
 A preserve-stage `InvalidPackage` failure includes a package repair paragraph
 in the next attempt's prompt for the same revision. It directs Codex to reuse
 the completed deliverables, repair the package, use exactly the fields in
 `scripts/short_notes/metadata.example.json`, and put additional information in
 `evidence.md`. The remote runner cleans up its session after transferring
-outputs. On retry it saves the previous result and deliverables in a private
-`package-repair-r<revision>-<attempt>-<timestamp>/` directory and supplies
-them to the new execution. The previous result is available as
-`previous-result.json`. The direct local runner can give the original Codex
-session one repair turn using the native helper, followed by normal validation.
+outputs. On retry it supplies `previous-result.json` and the deliverables
+selected by that result, up to 3 MiB total, from a private
+`package-repair-r<revision>-<attempt>-<timestamp>/` directory. A larger package
+starts a fresh execution with the repair paragraph. The direct local runner
+can give the original Codex session one repair turn within the remaining
+attempt timeout, followed by normal validation.
 The ordinary three-failure limit still applies to pool attempts.
 
 Local Graph access retries transient cache, network and silent sign-in
@@ -833,7 +835,8 @@ Microsoft sign-in, run `python -m managed.credentials login-graph`.
 To reset ordinary failures after correcting the cause, stop
 the pool and remove only the markers for the affected revision. For example,
 for revision 7 remove `r7-1`, `r7-2` and `r7-3` from that task's `attempts/`
-directory. Leave the binding, digest, logs, outputs and staging receipt intact.
+directory. Leave the binding, digest, logs, outputs, staging receipt and
+`package-repair-*/previous-result.json` intact.
 Other revisions have their own counts. An older empty marker still counts.
 Operator interruption of remote or local Codex logs the event without
 spending an attempt. A lock-less orphan directory also costs no attempt.

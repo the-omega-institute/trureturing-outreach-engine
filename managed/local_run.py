@@ -285,13 +285,18 @@ def preserve(result, row, releases, directory):
     # Check the same legacy metadata as verify_artifacts before any selected
     # bytes can occupy immutable Release names.
     from .publication import uses_legacy_metadata, reviewed_json, reviewed_metadata
+    local = LocalArtifacts(directory)
     if row['kind'] == 'shortnote' and result['outcome'] == 'completed' and uses_legacy_metadata(result):
         for artifact in result['artifacts']:
-            if artifact['name'] == 'metadata.json' and 'agent_path' in artifact:
-                raw = LocalArtifacts(directory).artifact('local-codex', artifact['agent_path'],
-                                                         artifact['bytes'], artifact['sha256'])
+            if artifact['name'] == 'metadata.json':
+                if 'agent_path' in artifact:
+                    raw = local.artifact('local-codex', artifact['agent_path'],
+                                         artifact['bytes'], artifact['sha256'])
+                else:
+                    with tempfile.TemporaryDirectory(prefix='metadata-', dir=directory) as temp:
+                        raw = control.read_release_artifact(releases, artifact, temp)
                 reviewed_metadata(reviewed_json(raw))
-    control.verify_artifacts(result, releases, directory, LocalArtifacts(directory), 'local-codex',
+    control.verify_artifacts(result, releases, directory, local, 'local-codex',
                              shortnote=row['kind']=='shortnote')
     control.validate_result(result, row, allow_packet_artifact=False)
     return result
@@ -662,7 +667,8 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         if staged.exists():
             return json.loads(staged.read_text())
         retry = (native_package(directory, 'package-retry')
-                 if remote and not resume_only and (directory / 'attempts').exists() else None)
+                 if remote and row['kind'] == 'shortnote' and not resume_only
+                 and (directory / 'attempts').exists() else None)
         context = {k: row['data'][k] for k in ('thread_inputs', 'mailbox_history') if k in row['data']}
         context_path = directory / 'context.json'
         if context_path.exists() and (result_path.exists() or retry):
@@ -681,7 +687,8 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 text += '\n\n' + retry['prompt'] + '\n'
             prompt_path.write_text(text)
         events = directory / 'codex.jsonl'
-        if not result_path.exists():
+        deadline = time.monotonic() + timeout if not remote and timeout is not None else None
+        if retry or not result_path.exists():
             launch_codex(row, directory, remote, timeout, cancel, lock, attempt,
                          repair_seed=retry['seed'] if retry else None)
         from .publication import InvalidPackage
@@ -731,8 +738,10 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     raise
                 message = str(error)[:1024].encode('ascii', 'replace').decode()
                 repair = native_package(directory, 'package-repair-prompt', message=message)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                require(remaining is None or remaining > 0, 'Local Codex timed out')
                 repaired = True
-                launch_codex(row, directory, remote, timeout, cancel, lock, attempt,
+                launch_codex(row, directory, remote, remaining, cancel, lock, attempt,
                              session=session, repair=repair)
                 continue
             break
@@ -881,11 +890,8 @@ def pool_adapter(args, kinds, releases, opts):
         message = message[:1024].encode('ascii', 'replace').decode() if isinstance(message, str) else ''
         failed.append({**key, **fields, 'message': message})
         log = {'task_id': key['id'], 'revision': key['revision'], **fields}
-        if name == 'InvalidPackage':
-            try:
-                log['message'] = native_package(ENGINE_ROOT, 'package-failure-message', message=message)
-            except (OSError, ValueError):
-                pass  # The scheduler still receives and projects the failure.
+        if stage == 'preserve' and name == 'InvalidPackage':
+            log['message'] = 'Short-note package validation failed'
         print(canonical(log), flush=True)
 
     def collect(wait=False):

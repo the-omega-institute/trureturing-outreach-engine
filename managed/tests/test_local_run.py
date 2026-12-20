@@ -320,6 +320,26 @@ class LocalRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'readback'):
             local_run.preserve({**self.result, 'artifacts': [artifact]}, self.row, self.remote, self.directory)
 
+    def test_invalid_referenced_metadata_is_rejected_before_any_local_upload(self):
+        from managed.publication import InvalidPackage
+
+        tag = 'outreach-task-job-1'
+        (self.directory / 'deliverables').mkdir()
+        artifacts = []
+        for name, role in [('invented.tex', 'note-tex'), ('invented.pdf', 'note-pdf')]:
+            path = self.directory / 'deliverables' / name
+            path.write_bytes(b'fixture')
+            artifacts.append(dict(name=name, role=role, release_tag=tag, agent_path=f'deliverables/{name}',
+                                  bytes=7, sha256=hashlib.sha256(b'fixture').hexdigest()))
+        raw = b'[]'
+        self.remote.files[tag, 'metadata.json'] = raw
+        artifacts.append(dict(name='metadata.json', role='evidence', release_tag=tag,
+                              bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()))
+        row = {**self.row, 'kind': 'shortnote', 'request': {'inputs': {'note_round': 'draft'}}}
+        with self.assertRaisesRegex(InvalidPackage, 'metadata.json must contain an object'):
+            local_run.preserve({**self.result, 'artifacts': artifacts}, row, self.remote, self.directory)
+        self.assertEqual(self.remote.files, {(tag, 'metadata.json'): raw})
+
     def test_symlink_cannot_export_outside_deliverables(self):
         artifact = self.artifact()
         outside = self.directory / 'outside.txt'

@@ -381,6 +381,25 @@ esac
         self.assertEqual((self.home / 'probes').read_text().splitlines(), ['probe'] * 10)
         self.assertGreaterEqual(int(clock.read_text()) - initial, 10 * 80_000)
 
+    def test_run_rejects_malformed_and_wrong_revision_repair_seeds(self):
+        self.directory.mkdir(parents=True)
+        (self.directory / 'binding.json').write_text(json.dumps(dict(task_id='job-1', task_revision=1)))
+        parsed = self.directory / 'parsed.json'
+        parsed.write_text('{}')
+        for seed in [[], '../package-repair-r1-1-42', 'package-repair-r1-1-+42',
+                     'package-repair-r2-1-42']:
+            with self.subTest(seed=seed):
+                request = dict(action='run', service='fixture', principal='tester',
+                               cancel=str(self.home / 'stop'), poll_seconds=1, root='~/outreach-runs',
+                               argv=['codex'], repair_seed=seed)
+                result = subprocess.run([str(local_run.NATIVE)], cwd=self.directory,
+                                        input=json.dumps(request) + '\n', text=True, capture_output=True,
+                                        env=local_run.env_without_review_key(), timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), 'Invalid package repair seed')
+                self.assertFalse((self.home / 'nyxid-called').exists())
+                self.assertTrue(parsed.is_file())
+
     def test_pool_skips_blocked_ids_before_probing_and_preserves_other_work(self):
         config = dict(action='pool', service='fixture', principal='tester', cancel=str(self.home / 'stop'),
                       poll_seconds=1, workspace=str(self.workspace), min_parallel=2, max_parallel=2,
@@ -517,7 +536,8 @@ esac
             origin = event['origin']
             self.assertRegex(origin, r'^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$')
             fields['origin'] = origin
-        log_fields = {'message': message} if name == 'InvalidPackage' else {}
+        log_fields = ({'message': 'Short-note package validation failed'}
+                      if stage == 'preserve' and name == 'InvalidPackage' else {})
         self.assertEqual(event, dict(task_id=self.directory.name, revision=1, **fields, **log_fields))
         record, = (self.directory / 'attempts').iterdir()
         self.assertEqual(record.name, 'r1-1')
@@ -657,6 +677,12 @@ esac
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_pool_repairs_invalid_metadata_on_retry_with_previous_outputs(self):
+        self.check_pool_package_retry(oversized=False)
+
+    def test_pool_restarts_an_oversized_package_with_only_the_repair_prompt(self):
+        self.check_pool_package_retry(oversized=True)
+
+    def check_pool_package_retry(self, oversized):
         self.directory = self.workspace / 'local-runs/job-invented-note'
         note = request('job-invented-note', 'invented-writer', 'shortnote')
         note['inputs']['note_round'] = 'draft'
@@ -669,7 +695,12 @@ esac
 
         metadata = json.loads((ENGINE_ROOT / 'scripts/short_notes/metadata.example.json').read_text())
         (self.home / 'metadata').write_text(json.dumps(metadata))
-        reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']"
+        if oversized:
+            (self.home / 'oversized').touch()
+        if oversized:
+            logged_reason = 'Result validation or artifact preservation failed'
+        else:
+            logged_reason = "metadata.json: missing fields []; unknown fields ['invented_reviewer', 'source_url']"
         script = """#!/usr/bin/env python3.12
 import hashlib, json, os
 from pathlib import Path
@@ -677,11 +708,17 @@ home = Path(os.environ['HOME'])
 deliverables = Path('deliverables')
 metadata = json.loads((home / 'metadata').read_text())
 previous = Path('previous-result.json')
+fresh_retry = (home / 'fresh-retry').exists()
+if fresh_retry:
+    assert not previous.exists()
+    assert not deliverables.exists()
+    assert Path('prompt.txt').read_text().count(REASON) == 1
 if previous.exists():
     prompt = Path('prompt.txt').read_text()
     assert prompt.count(REASON) == 1
     assert 'scripts/short_notes/metadata.example.json' in prompt
     assert 'evidence.md' in prompt
+    assert not (deliverables / 'invented-unused.txt').exists()
     assert (deliverables / 'invented-note.pdf').read_bytes() == b'fixture-pdf'
     assert (deliverables / 'invented-note.tex').read_bytes() == b'fixture-tex'
     result = json.loads(previous.read_text())
@@ -689,7 +726,14 @@ else:
     deliverables.mkdir()
     (deliverables / 'invented-note.pdf').write_bytes(b'fixture-pdf')
     (deliverables / 'invented-note.tex').write_bytes(b'fixture-tex')
-    metadata.update(coverage='invented', source_url='https://example.org')
+    if not fresh_retry:
+        (deliverables / 'invented-unused.txt').write_text('unselected fixture')
+        if (home / 'oversized').exists():
+            metadata.update({'Invented_Name': 'invented', 'x0000-0002-1825-0097': 'invented'})
+            with (deliverables / 'invented-note.pdf').open('ab') as pdf:
+                pdf.write(b'x' * (4 * 1024 * 1024))
+        else:
+            metadata.update(invented_reviewer='invented', source_url='https://example.org')
     result = dict(schema_version=1, task_id='job-invented-note', outcome='completed',
                   report='Checked the example.', packet=None)
 (deliverables / 'metadata.json').write_text(json.dumps(metadata))
@@ -703,13 +747,16 @@ for name, role in [('invented-note.pdf', 'note-pdf'), ('invented-note.tex', 'not
 result['artifacts'] = artifacts
 Path('result.json').write_text(json.dumps(result))
 print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
-""".replace('REASON', repr(reason))
+""".replace('REASON', repr(logged_reason))
         (self.home / 'codex').write_text(script)
         with patch.object(operator_snapshot, 'read', side_effect=read):
-            self.assert_pool_failure('preserve', 'InvalidPackage', reason, 'shortnote')
+            log = self.assert_pool_failure('preserve', 'InvalidPackage', logged_reason, 'shortnote')
+            self.assertNotRegex(log.getvalue(), r'invented_reviewer|Invented_Name|x0000-0002-1825-0097')
             self.assertEqual(self.releases.files, {})
             self.assertTrue((self.directory / 'result.json').is_file())
             self.assertFalse((self.directory / 'staged.json').exists())
+            if oversized:
+                (self.home / 'fresh-retry').touch()
             steps = []
 
             def observe(status):
@@ -723,6 +770,9 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
         self.assertEqual(log.failures, [])
         self.assertEqual(sum(step['staged'] for step in steps), 1)
         self.assertTrue((self.directory / 'staged.json').exists())
+        if oversized:
+            self.assertEqual(list(self.directory.glob('package-repair-*')), [])
+            self.assertTrue((self.directory / 'result.json.superseded-1').is_file())
         self.assertEqual(json.loads(self.releases.files['outreach-task-job-invented-note', 'metadata.json']),
                          metadata)
 
@@ -738,16 +788,42 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
             (self.directory / 'result.json').write_text(json.dumps(result))
 
         with patch.object(local_run, 'launch_codex', side_effect=launch) as codex, \
+             patch.object(local_run.time, 'monotonic', side_effect=[100, 107]), \
              patch.object(local_run, 'preserve', side_effect=[InvalidPackage(reason),
                                                              InvalidPackage(reason)]) as preserve:
             with self.assertRaisesRegex(InvalidPackage, 'unknown fields'):
-                local_run.execute(self.row, self.releases, self.directory, {}, None)
+                local_run.execute(self.row, self.releases, self.directory, {}, None, timeout=10)
         self.assertEqual(preserve.call_count, 2)
         self.assertEqual(codex.call_count, 2)
+        self.assertEqual([call.args[3] for call in codex.call_args_list], [10, 3])
         repair = codex.call_args.kwargs
         self.assertEqual(repair['session'], 'invented-session')
         self.assertIn(reason, repair['repair'])
         self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_non_allowlisted_package_errors_pass_only_fixed_summary_to_codex(self):
+        from managed.publication import InvalidPackage
+        result = dict(schema_version=1, task_id='job-1', outcome='completed',
+                      report='Checked the example.', packet=None, artifacts=[])
+        (self.home / 'codex').write_text('''#!/bin/sh
+printf '%s\\n' "$@" > "$HOME/args"
+cp "$HOME/result" result.json
+echo '{"type":"thread.started","thread_id":"invented-session"}'
+''')
+        (self.home / 'result').write_text(json.dumps(result))
+        messages = ["metadata.json: missing fields []; unknown fields ['Invented_Name']",
+                    "metadata.json: missing fields []; unknown fields ['x0000-0002-1825-0097']",
+                    'handoff.json: missing note-pdf member invented-private.md']
+        for message in messages:
+            with self.subTest(message=message), \
+                 patch.object(local_run, 'preserve', side_effect=InvalidPackage(message)), \
+                 self.assertRaises(InvalidPackage):
+                local_run.execute(self.row, self.releases, self.directory, {}, None)
+            args = (self.home / 'args').read_text().splitlines()
+            self.assertEqual(args[-2], 'invented-session')
+            self.assertIn('InvalidPackage): Result validation or artifact preservation failed.', args[-1])
+            self.assertNotIn(message, args[-1])
+            self.assertNotRegex(args[-1], r'Invented_Name|x0000-0002-1825-0097|invented-private')
 
     def retry_without_codex(self):
         (self.home / 'args').unlink(missing_ok=True)
@@ -757,7 +833,8 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
             steps.append(status)
             if status['staged'] or status['failed'] or len(steps) >= 8:
                 signal.raise_signal(signal.SIGTERM)
-        with redirect_stdout(PoolLog(observe)) as log:
+        with redirect_stdout(PoolLog(observe)) as log, \
+             patch.object(local_run, 'native_package', side_effect=ValueError('Unsupported native action')):
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1'])
         self.assertEqual(log.failures, [])

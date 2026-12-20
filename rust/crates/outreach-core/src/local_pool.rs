@@ -10,18 +10,14 @@ const TRANSIENT_SIGN_IN: &str =
     "Microsoft requires interactive sign-in; no mailbox operation was attempted";
 const PRESERVE_FAILURE: &str = "Result validation or artifact preservation failed";
 
-/// Only complete structural diagnostics from publication.py and its metadata
-/// validator are eligible. Interpolated keys are simple identifiers and
-/// members are basenames with package extensions, never paths or URLs.
+/// Only complete diagnostics from reviewed_json and reviewed_metadata in
+/// publication.py and the legacy metadata validator they call.
 fn package_reason(message: &str) -> Option<&str> {
     static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
-        let key = r"[A-Za-z_][A-Za-z0-9_-]{0,39}";
-        let member = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.(?:json|pdf|zip|tex|lean|md|txt|bib)";
-        let list = |item: &str| format!(r"\[(?:'{item}'(?:, '{item}')*)?\]");
-        let keys = list(key);
-        let members = list(member);
+        let key = r"[a-z][a-z0-9_]{0,39}";
+        let keys = format!(r"\[(?:'{key}'(?:, '{key}')*)?\]");
         Regex::new(&format!(
-            r"\A(?:metadata\.json: missing fields {keys}; unknown fields {keys}|Duplicate JSON key: {key}|Invalid JSON constant: (?:NaN|Infinity|-Infinity)|handoff\.json: expected exactly one (?:note-pdf|source-archive) artifact; found {members}|handoff\.json: (?:note-pdf|source-archive) member {member} must be \.(?:pdf|zip)|handoff\.json: missing (?:note-pdf|source-archive) member {member}|note-v[1-9][0-9]*\.json (?:must contain an object|must include metadata and files|files must contain a member/hash object)|(?:note-v[0-9]+\.pdf|source-v[0-9]+\.zip) does not match metadata revision [0-9]+|The (?:handoff|reviewed note) package differs: sha256 mismatch for member {member})\z"
+            r"\A(?:metadata\.json: missing fields {keys}; unknown fields {keys}|Duplicate JSON key: {key}|Invalid JSON constant: (?:NaN|Infinity|-Infinity))\z"
         )).unwrap()
     });
     if message.len() > 128 || message.contains(char::is_control) {
@@ -30,17 +26,6 @@ fn package_reason(message: &str) -> Option<&str> {
     if matches!(
         message,
         "metadata.json must contain an object"
-            | "handoff.json must contain an object"
-            | "handoff.json files must contain a member/hash object"
-            | "Select a safe reviewed artifact name"
-            | "The package file is not an unambiguous reviewed artifact"
-            | "Preserve the task source identity"
-            | "Invalid scientific artifact size"
-            | "Select a scientific-only handoff"
-            | "Select exactly one reviewed note revision"
-            | "Invalid reviewed note manifest"
-            | "Await the reviewed PDF/source ZIP package"
-            | "Await the canonical reviewed PDF/source ZIP package"
             | "Unexpected or missing fields: expected abstract, creators, evidence_url, id, license, problem_ids, revision, summary, title, topic"
             | "Unexpected or missing fields: expected name"
             | "Revision must be a positive integer"
@@ -52,14 +37,6 @@ fn package_reason(message: &str) -> Option<&str> {
             | "Expected a public HTTPS URL without credentials"
             | "Invalid public HTTPS hostname"
             | "Provide the actual manuscript authors"
-            | "Unsafe or duplicate source archive path"
-            | "Source archive contains private mail or build state"
-            | "Source archive contains mail, logs or binary working data"
-            | "Source archive contains internal correspondence records"
-            | "Source archive needs LaTeX and must expand to at most 64 MiB"
-            | "Corrupt source archive"
-            | "Each selected file must exist and be at most 30 MiB"
-            | "The note must be a compiled PDF"
     ) || STRUCTURE.is_match(message)
     {
         return Some(message);
@@ -137,7 +114,7 @@ pub fn transient_marker(marker: &Value) -> bool {
 /// Exception text can contain a whole prompt, a command or a signed URL.
 /// Project known reasons and bounded numeric facts, never copy an unknown tail.
 pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
-    if class == "InvalidPackage" {
+    if stage == "preserve" && class == "InvalidPackage" {
         return package_reason(message)
             .unwrap_or(PRESERVE_FAILURE)
             .to_owned();
@@ -390,13 +367,8 @@ mod tests {
             "metadata.json: missing fields ['title']; unknown fields []",
             "metadata.json must contain an object",
             "Duplicate JSON key: invented_field",
-            "handoff.json: expected exactly one note-pdf artifact; found ['invented-note.pdf']",
-            "handoff.json: missing source-archive member invented-source.zip",
-            "handoff.json: note-pdf member invented-source.zip must be .pdf",
-            "note-v2.json must include metadata and files",
-            "note-v2.pdf does not match metadata revision 1",
-            "The reviewed note package differs: sha256 mismatch for member invented-note.pdf",
-            "Invalid reviewed note manifest",
+            "Invalid JSON constant: NaN",
+            "Revision must be a positive integer",
         ] {
             assert_eq!(
                 failure_message("preserve", "InvalidPackage", reason),
@@ -421,6 +393,15 @@ mod tests {
             "metadata.json: missing fields []; unknown fields ['x']\u{7f}",
             "metadata.json must contain an object (HTTP 503)",
             "Duplicate JSON key: invented@example.org",
+            "metadata.json: missing fields []; unknown fields ['Invented_Name']",
+            "metadata.json: missing fields []; unknown fields ['x0000-0002-1825-0097']",
+            "Duplicate JSON key: Invented_Name",
+            "Duplicate JSON key: x0000-0002-1825-0097",
+            "handoff.json: missing note-pdf member invented-note.pdf",
+            "The reviewed note package differs: sha256 mismatch for member invented-name.md",
+            "note-v2.json must include metadata and files",
+            "Select a safe reviewed artifact name",
+            "Corrupt source archive",
             "handoff.json: missing note-pdf member /invented-note.pdf",
             "handoff.json: missing note-pdf member example.org",
             "Invalid reviewed note manifest\rprivate text",
@@ -449,6 +430,10 @@ mod tests {
         assert!(repair.contains("reuse existing deliverables"));
         marker["message"] = string("https://example.org/private-note");
         assert!(!package_retry_prompt(&marker).unwrap().contains("https://"));
+        assert_eq!(
+            failure_message("prepare", "InvalidPackage", reason),
+            "Task preparation failed"
+        );
         marker["stage"] = string("prepare");
         assert!(package_retry_prompt(&marker).is_none());
         marker["stage"] = string("preserve");

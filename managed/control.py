@@ -2145,6 +2145,15 @@ def collected_state(data, presentation, tasks, row):
     return decision['state']
 
 
+def read_release_artifact(releases, artifact, directory):
+    releases.run('release', 'download', artifact['release_tag'], '--repo', releases.repo,
+                 '--pattern', artifact['name'], '--dir', str(directory))
+    raw = (Path(directory) / artifact['name']).read_bytes()
+    require(len(raw) == artifact['bytes'] and hashlib.sha256(raw).hexdigest() == artifact['sha256'],
+            'Artifact readback failed')
+    return raw
+
+
 def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=None,checkpoint=None,
                      tick=None,unit_deadline=None,shortnote=False,presentation=None):
     from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
@@ -2205,9 +2214,7 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
                 observations.put((key,'preserved'))
                 path.unlink()
             if not within_unit():return deferred
-            releases.run('release','download',a['release_tag'],'--repo',releases.repo,'--pattern',a['name'],'--dir',str(dest))
-            raw=path.read_bytes()
-            require(len(raw)==a['bytes'] and hashlib.sha256(raw).hexdigest()==a['sha256'],'Artifact readback failed')
+            raw=read_release_artifact(releases,a,dest)
             observations.put((key,'verified'))
             validate_metadata(a,raw)
             if a['name'] in selected:

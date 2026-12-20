@@ -5,6 +5,7 @@ pub use reservation::{RESERVATION, Recovered, Reservation};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub use transfer::{MAX_REPAIR_BYTES, repair_members};
 mod transport;
 use std::{
     fmt, fs, io,

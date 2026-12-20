@@ -4,8 +4,10 @@ use super::transport::{NYXID_COMMAND_LIMIT, first_blocked_pattern, wrapped_comma
 use super::{Exec, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use outreach_canon::CanonValue;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Component, Path},
@@ -14,6 +16,7 @@ use std::{
 
 const SLICE: usize = 512 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
+pub const MAX_REPAIR_BYTES: u64 = 3 * 1024 * 1024;
 const LOG_SLICE: usize = SLICE / LOGS.len();
 const MAX_LOG: usize = 2 * 1024 * 1024; // Per log, at most eight round trips.
 const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
@@ -22,6 +25,72 @@ const LOGS: [&str; 2] = ["codex.jsonl", "codex.stderr.log"];
 
 fn inputs(directory: &Path) -> Result<Vec<u8>> {
     repair_inputs(directory, None)
+}
+
+/// List only the regular files selected by the old result. None means the
+/// seed exceeds the upload budget, including the result itself.
+pub fn repair_members(result: &Path, directory: &Path) -> Result<Option<BTreeSet<String>>> {
+    let meta = result.symlink_metadata()?;
+    if !meta.is_file() {
+        return failure("Invalid package repair result");
+    }
+    let mut remaining = MAX_REPAIR_BYTES;
+    if meta.len() > remaining {
+        return Ok(None);
+    }
+    let mut raw = String::new();
+    File::open(result)?
+        .take(remaining + 1)
+        .read_to_string(&mut raw)?;
+    let Some(budget) = remaining.checked_sub(raw.len() as u64) else {
+        return Ok(None);
+    };
+    remaining = budget;
+    let result = CanonValue::parse(&raw)?.into_value();
+    let artifacts = result["artifacts"]
+        .as_array()
+        .ok_or("Invalid package repair result")?;
+    if artifacts.len() > 100 {
+        return failure("Too many package repair artifacts");
+    }
+    let mut members = BTreeSet::new();
+    for artifact in artifacts {
+        let Some(path) = artifact.get("agent_path") else {
+            continue;
+        };
+        let path = path.as_str().ok_or("Invalid package repair member")?;
+        let relative = path
+            .strip_prefix("deliverables/")
+            .ok_or("Invalid package repair member")?;
+        if relative.len() > 500
+            || relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || !relative
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        {
+            return failure("Invalid package repair member");
+        }
+        if !members.insert(path.to_owned()) {
+            continue;
+        }
+        let path = directory.join(path);
+        for parent in path.ancestors().skip(1).take_while(|p| *p != directory) {
+            if !parent.symlink_metadata()?.is_dir() {
+                return failure("Invalid package repair member");
+            }
+        }
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() {
+            return failure("Invalid package repair member");
+        }
+        let Some(budget) = remaining.checked_sub(meta.len()) else {
+            return Ok(None);
+        };
+        remaining = budget;
+    }
+    Ok(Some(members))
 }
 
 fn repair_inputs(directory: &Path, seed: Option<&Path>) -> Result<Vec<u8>> {
@@ -37,12 +106,13 @@ fn repair_inputs(directory: &Path, seed: Option<&Path>) -> Result<Vec<u8>> {
         if !seed.symlink_metadata()?.is_dir() {
             return failure("Invalid package repair seed");
         }
-        let mut budget = (MAX_EXTRACTED, MAX_ENTRIES);
-        for name in ["previous-result.json", "deliverables"] {
-            let path = seed.join(name);
-            if path.symlink_metadata().is_ok() {
-                append_repair(&mut tar, &path, Path::new(name), &mut budget)?;
-            }
+        let result = Path::new("previous-result.json");
+        let members =
+            repair_members(&seed.join(result), seed)?.ok_or("Package repair exceeds size limit")?;
+        let mut budget = MAX_REPAIR_BYTES;
+        append_repair(&mut tar, &seed.join(result), result, &mut budget)?;
+        for name in members {
+            append_repair(&mut tar, &seed.join(&name), Path::new(&name), &mut budget)?;
         }
     }
     let bytes = tar.into_inner()?.finish()?;
@@ -56,28 +126,16 @@ fn append_repair<W: Write>(
     tar: &mut tar::Builder<W>,
     source: &Path,
     name: &Path,
-    budget: &mut (u64, usize),
+    budget: &mut u64,
 ) -> Result<()> {
     let meta = source.symlink_metadata()?;
-    budget.0 = budget
-        .0
-        .checked_sub(meta.len())
-        .ok_or("Package repair exceeds size limit")?;
-    budget.1 = budget
-        .1
-        .checked_sub(1)
-        .ok_or("Package repair exceeds entry limit")?;
-    if meta.is_file() {
-        tar.append_file(name, &mut File::open(source)?)?;
-    } else if meta.is_dir() {
-        tar.append_dir(name, source)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            append_repair(tar, &entry.path(), &name.join(entry.file_name()), budget)?;
-        }
-    } else {
+    if !meta.is_file() {
         return failure("Invalid package repair member");
     }
+    *budget = budget
+        .checked_sub(meta.len())
+        .ok_or("Package repair exceeds size limit")?;
+    tar.append_file(name, &mut File::open(source)?)?;
     Ok(())
 }
 
@@ -398,6 +456,43 @@ mod tests {
     };
     use outreach_core::local_pool::{Candidate, Pool};
     use std::cell::RefCell;
+
+    #[cfg(unix)]
+    #[test]
+    fn append_repair_rejects_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("member");
+        let link = temp.path().join("link");
+        fs::write(&file, b"fixture").unwrap();
+        std::os::unix::fs::symlink(file, &link).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut budget = MAX_REPAIR_BYTES;
+        let error = append_repair(&mut tar, &link, Path::new("deliverables/link"), &mut budget)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid package repair member");
+        assert!(tar.get_ref().is_empty());
+    }
+
+    #[test]
+    fn append_repair_rejects_a_seed_over_the_remaining_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("member");
+        File::create(&file)
+            .unwrap()
+            .set_len(MAX_REPAIR_BYTES)
+            .unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut budget = MAX_REPAIR_BYTES - 1;
+        let error = append_repair(
+            &mut tar,
+            &file,
+            Path::new("deliverables/member"),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Package repair exceeds size limit");
+        assert!(tar.get_ref().is_empty());
+    }
 
     #[test]
     fn slice_offsets_and_short_final_read_are_exact() {

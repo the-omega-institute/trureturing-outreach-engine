@@ -16,7 +16,7 @@ use outreach_core::{
 use outreach_live::local_run::{
     BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
     RESERVATION, RemotePreflight, Reservation, Result, Run, check_command_patterns, monotonic,
-    safe_id, wait, wall_time,
+    repair_members, safe_id, wait, wall_time,
 };
 use std::{
     collections::BTreeSet,
@@ -121,14 +121,7 @@ fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
     let seed = dir.join(&name);
     let result = dir.join("result.json");
     let previous = seed.join("previous-result.json");
-    let outputs = dir.join("deliverables");
-    let saved_outputs = seed.join("deliverables");
-    if seed.is_symlink()
-        || previous.is_symlink()
-        || result.is_symlink()
-        || outputs.is_symlink()
-        || saved_outputs.is_symlink()
-    {
+    if seed.is_symlink() || previous.is_symlink() || result.is_symlink() {
         return Err("Unsafe result cache".into());
     }
     if result.exists() && (previous.exists() || result.metadata()?.modified()? > at) {
@@ -136,16 +129,31 @@ fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
         // validation path until another package failure is recorded.
         return Ok(Value::Null);
     }
-    fs::create_dir_all(&seed)?;
-    if outputs.try_exists()? && !saved_outputs.try_exists()? {
-        fs::rename(outputs, saved_outputs)?;
-    }
+    let reply = |seed| object([("prompt", string(prompt)), ("seed", seed)]);
     if result.try_exists()? {
+        // If preparation was interrupted after publishing the directory,
+        // continue with those files. Older versions moved the whole directory.
+        let prepared = seed.try_exists()?;
+        let Some(members) = repair_members(&result, if prepared { &seed } else { dir })? else {
+            // Keep the resume marker intact until the caller starts the fresh run.
+            return Ok(reply(Value::Null));
+        };
+        if !prepared {
+            let prepared = tempfile::tempdir_in(dir)?;
+            for name in members {
+                let target = prepared.path().join(&name);
+                fs::create_dir_all(target.parent().ok_or("Invalid package repair member")?)?;
+                fs::copy(dir.join(name), target)?;
+            }
+            fs::rename(prepared.path(), &seed)?;
+        }
         // This is the existing execution marker. Move it last so an
         // interrupted preparation is resumable under the same binding.
-        fs::rename(result, previous)?;
+        fs::rename(&result, &previous)?;
+    } else if !previous.try_exists()? || repair_members(&previous, &seed)?.is_none() {
+        return Ok(reply(Value::Null));
     }
-    Ok(object([("prompt", string(prompt)), ("seed", string(name))]))
+    Ok(reply(string(name)))
 }
 
 const CREDENTIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -465,10 +473,10 @@ fn bind_result(dir: &Path, digest: &str, source: &str, parsed: Option<&str>) -> 
     Ok(())
 }
 
-// A missing result.json starts a fresh remote execution under the adapter's
-// task lock. A previous polish/body.txt belongs to the old draft too.
+// A fresh remote execution supersedes the old cache under the task lock.
+// Result is last because it is the resume marker.
 fn supersede_parsed(dir: &Path) -> Result<()> {
-    let files = ["parsed.sha256", "parsed.json", "polish"];
+    let files = ["parsed.sha256", "parsed.json", "polish", "result.json"];
     let present = |path: &Path| -> io::Result<bool> { Ok(path.is_symlink() || path.try_exists()?) };
     'number: for n in 1.. {
         let targets = files.map(|file| dir.join(format!("{file}.superseded-{n}")));
@@ -658,13 +666,6 @@ fn run() -> Result<()> {
     if request["action"] == "package-repair-prompt" {
         return emit(string(package_repair_prompt(required("message")?)));
     }
-    if request["action"] == "package-failure-message" {
-        return emit(string(failure_message(
-            "preserve",
-            "InvalidPackage",
-            required("message")?,
-        )));
-    }
     if request["action"] == "package-retry" {
         let dir = env::current_dir()?;
         let binding =
@@ -783,23 +784,29 @@ fn run() -> Result<()> {
         let _ = fs::remove_file(path);
     }
     let argv = strings(&request["argv"])?;
-    supersede_parsed(&directory)?;
-    let repair = request["repair_seed"]
-        .as_str()
-        .map(|name| {
+    let repair = match &request["repair_seed"] {
+        Value::Null => None,
+        Value::String(name) => {
             let prefix = format!("package-repair-r{}-", runner.revision);
             if !name
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('-'))
                 .is_some_and(|(n, stamp)| {
-                    matches!(n, "1" | "2" | "3") && stamp.parse::<u128>().is_ok()
+                    n.parse::<u8>()
+                        .is_ok_and(|n| (1..=MAX_FAILURES).contains(&n))
+                        && n.len() == 1
+                        && !stamp.is_empty()
+                        && stamp.bytes().all(|b| b.is_ascii_digit())
+                        && stamp.parse::<u128>().is_ok()
                 })
             {
-                return Err("Invalid package repair seed");
+                return Err("Invalid package repair seed".into());
             }
-            Ok(directory.join(name))
-        })
-        .transpose()?;
+            Some(directory.join(name))
+        }
+        _ => return Err("Invalid package repair seed".into()),
+    };
+    supersede_parsed(&directory)?;
     let result = runner.execute_with_repair(&argv, repair.as_deref());
     issues::observe(
         &directory,
@@ -841,6 +848,7 @@ fn report(result: Result<()>) -> ExitCode {
             | "Remote task is already reserved"
             | "Remote Codex failed; inspect private run logs"
             | "Remote result identity changed"
+            | "Invalid package repair seed"
             | "Unsafe remote root"
             | BLOCKED_COMMAND_ERROR
             | "Codex output checksum mismatch" => &message,
@@ -860,44 +868,183 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn package_retry_seeds_only_the_failed_revision_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
+    const PACKAGE_RESULT: &str = r#"{"artifacts":[{"agent_path":"deliverables/nested/invented-note.pdf"},{"name":"metadata.json"}]}"#;
+    const PACKAGE_REASON: &str =
+        "metadata.json: missing fields []; unknown fields ['invented_field']";
+
+    fn package_failure() -> Value {
+        object([
+            ("stage", string("preserve")),
+            ("exception_class", string("InvalidPackage")),
+            ("message", string(PACKAGE_REASON)),
+        ])
+    }
+
+    fn set_modified(path: &Path, at: u64) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(at))
+            .unwrap();
+    }
+
+    fn package_fixture(runs: &Path) -> (Candidate, PathBuf) {
         let task = Candidate {
             id: "invented-task".into(),
             revision: 2,
         };
-        let attempts = dir.join("attempts");
-        fs::create_dir(&attempts).unwrap();
-        let outputs = dir.join("deliverables");
-        fs::create_dir(&outputs).unwrap();
-        fs::write(outputs.join("invented-note.pdf"), b"fixture PDF").unwrap();
+        let dir = runs.join(&task.id);
+        fs::create_dir_all(dir.join("attempts")).unwrap();
+        fs::create_dir_all(dir.join("deliverables/nested")).unwrap();
+        fs::write(
+            dir.join("deliverables/nested/invented-note.pdf"),
+            b"fixture PDF",
+        )
+        .unwrap();
+        fs::write(dir.join("result.json"), PACKAGE_RESULT).unwrap();
+        set_modified(&dir.join("result.json"), 100);
+        (task, dir)
+    }
+
+    fn failed_package(runs: &Path, task: &Candidate, number: u8) {
+        record_failure(runs, task, &runs.join("stop"), &package_failure()).unwrap();
+        let path = marker(&attempts(runs, task).unwrap(), task, number);
+        set_modified(&path, 100 + u64::from(number));
+    }
+
+    #[test]
+    fn package_retry_seeds_only_the_failed_revision_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let runs = temp.path();
+        let (mut task, dir) = package_fixture(runs);
         let result = dir.join("result.json");
-        fs::write(&result, b"{}").unwrap();
-        let reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']";
-        let value = object([
-            ("stage", string("preserve")),
-            ("exception_class", string("InvalidPackage")),
-            ("message", string(reason)),
-        ]);
-        write_private(&attempts.join("r1-1"), &value).unwrap();
-        assert!(package_retry(dir, &task).unwrap().is_null());
+        let unselected = dir.join("deliverables/invented-unused.txt");
+        fs::write(&unselected, b"unselected fixture").unwrap();
+        task.revision = 1;
+        failed_package(runs, &task, 1);
+        task.revision = 2;
+        assert!(package_retry(&dir, &task).unwrap().is_null());
         assert!(result.exists());
-        write_private(&attempts.join("r2-1"), &value).unwrap();
-        let retry = package_retry(dir, &task).unwrap();
-        assert!(retry["prompt"].as_str().unwrap().contains(reason));
+        failed_package(runs, &task, 1);
+        let retry = package_retry(&dir, &task).unwrap();
+        assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
         let seed = dir.join(retry["seed"].as_str().unwrap());
         assert_eq!(
-            fs::read(seed.join("deliverables/invented-note.pdf")).unwrap(),
+            fs::read(seed.join("deliverables/nested/invented-note.pdf")).unwrap(),
             b"fixture PDF"
         );
-        assert_eq!(fs::read(seed.join("previous-result.json")).unwrap(), b"{}");
+        assert!(!seed.join("deliverables/invented-unused.txt").exists());
+        assert!(unselected.exists());
+        assert_eq!(
+            fs::read_to_string(seed.join("previous-result.json")).unwrap(),
+            PACKAGE_RESULT
+        );
         assert!(!result.exists());
-        assert_eq!(package_retry(dir, &task).unwrap(), retry);
-        fs::write(&result, b"{\"repaired\":true}").unwrap();
-        assert!(package_retry(dir, &task).unwrap().is_null());
+        assert_eq!(package_retry(&dir, &task).unwrap(), retry);
+    }
+
+    #[test]
+    fn package_retry_keeps_an_older_result_when_the_marker_already_has_a_seed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        failed_package(temp.path(), &task, 1);
+        let retry = package_retry(&dir, &task).unwrap();
+        assert!(retry["seed"].is_string());
+        let result = dir.join("result.json");
+        fs::write(&result, PACKAGE_RESULT).unwrap();
+        set_modified(&result, 100);
+        assert!(package_retry(&dir, &task).unwrap().is_null());
         assert!(result.exists());
+    }
+
+    #[test]
+    fn package_retry_keeps_a_newer_result_even_without_a_seed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        failed_package(temp.path(), &task, 1);
+        let result = dir.join("result.json");
+        set_modified(&result, 102);
+        assert!(package_retry(&dir, &task).unwrap().is_null());
+        assert!(result.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn package_retry_over_budget_leaves_result_and_outputs_in_place() {
+        use outreach_live::local_run::MAX_REPAIR_BYTES;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        let member = dir.join("deliverables/nested/invented-note.pdf");
+        // The PDF alone fits, but the result plus PDF exceeds the budget.
+        File::options()
+            .write(true)
+            .open(&member)
+            .unwrap()
+            .set_len(MAX_REPAIR_BYTES)
+            .unwrap();
+        failed_package(temp.path(), &task, 1);
+        let retry = package_retry(&dir, &task).unwrap();
+        assert!(retry["seed"].is_null());
+        assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
+        assert_eq!(
+            fs::read_to_string(dir.join("result.json")).unwrap(),
+            PACKAGE_RESULT
+        );
+        assert_eq!(fs::metadata(member).unwrap().len(), MAX_REPAIR_BYTES);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_retry_rejects_symlink_members_and_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        let nested = dir.join("deliverables/nested");
+        let member = nested.join("invented-note.pdf");
+        let outside = temp.path().join("invented-note.pdf");
+        fs::rename(&member, &outside).unwrap();
+        symlink(&outside, &member).unwrap();
+        failed_package(temp.path(), &task, 1);
+        assert_eq!(
+            package_retry(&dir, &task).unwrap_err().to_string(),
+            "Invalid package repair member"
+        );
+        fs::remove_file(member).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        symlink(temp.path(), &nested).unwrap();
+        assert_eq!(
+            package_retry(&dir, &task).unwrap_err().to_string(),
+            "Invalid package repair member"
+        );
+        assert!(dir.join("result.json").is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn three_consecutive_package_failures_retire_only_that_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let runs = temp.path();
+        let (task, dir) = package_fixture(runs);
+        assert!(available(runs, &task));
+        for number in 1..=MAX_FAILURES {
+            failed_package(runs, &task, number);
+            assert_eq!(available(runs, &task), number < MAX_FAILURES);
+            if number < MAX_FAILURES {
+                assert!(package_retry(&dir, &task).unwrap()["seed"].is_string());
+                let result = dir.join("result.json");
+                fs::write(&result, PACKAGE_RESULT).unwrap();
+                set_modified(&result, 100 + u64::from(number));
+            }
+        }
+        let successor = Candidate {
+            revision: task.revision + 1,
+            ..task
+        };
+        assert!(available(runs, &successor));
     }
 
     fn failure() -> Value {

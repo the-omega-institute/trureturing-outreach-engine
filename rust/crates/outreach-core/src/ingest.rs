@@ -7,11 +7,12 @@ use crate::{
     *,
 };
 use outreach_canon::{
-    canonical, decode_input, digest, input_identity, python_eq, sha256, verify_envelope,
+    EnvelopeKind, canonical, decode_input, digest, input_identity, python_eq, sha256,
+    verify_envelope, verify_typed_envelope,
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 15] = [
+pub const INPUT_PREFIXES: [&str; 16] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -22,12 +23,63 @@ pub const INPUT_PREFIXES: [&str; 15] = [
     "prompt-requeue-",
     "failed-requeue-",
     "owner-draft-close-",
+    "firstcontact-rederive-",
     "pool-adopt-",
     "independent-review-reset-",
     "journal-resolution-",
     "formalization-backfill-",
     "prior-work-backfill-",
 ];
+pub fn firstcontact_rederive(
+    row: &Value,
+    v: &Value,
+    key: &[u8],
+    seen: bool,
+    send_possible: bool,
+) -> Result<Value> {
+    require(!key.is_empty(), "Review key is not configured")?;
+    require(
+        nonempty(&v["reason"])
+            && verify_typed_envelope(v, key, EnvelopeKind::FirstContactRederive)?,
+        "Invalid first-contact rederive request or signature",
+    )?;
+    if seen {
+        return Ok(object([("replay", true.into())]));
+    }
+    require(
+        row["kind"] == "firstcontact"
+            && row["state"] == "held"
+            && truth(&row["request"]["inputs"]["pipeline"]["recipient_group"]),
+        "Expected a held grouped first-contact task",
+    )?;
+    require(
+        row["id"] == v["task_id"]
+            && row["request_hash"] == v["request_hash"]
+            && v["revision"].is_i64()
+            && row["revision"] == v["revision"],
+        "First-contact request or revision changed",
+    )?;
+    require(
+        !send_possible
+            && row["data"]["hold_kind"] != "send-journal"
+            && [
+                "draft_intent",
+                "draft_receipt",
+                "sent_receipt",
+                "send_journal_quarantine",
+                "send_journal_retired",
+            ]
+            .iter()
+            .all(|k| row["data"].get(*k).is_none()),
+        "First-contact task already has mailbox effects",
+    )?;
+    let edit = object([
+        ("firstcontact_rederive", string(digest(v)?)),
+        ("rederive_reason", v["reason"].clone()),
+    ]);
+    Ok(object([("state", string("superseded")), ("edit", edit)]))
+}
+
 pub struct InputAsset {
     pub metadata: Value,
     pub raw: Vec<u8>,
@@ -402,6 +454,25 @@ impl<'a> Replay<'a> {
             "submission-review-" => self.submission_review(v, secret),
             "prompt-requeue-" => self.prompt_requeue(v),
             "failed-requeue-" => self.failed_requeue(v, secret),
+            "firstcontact-rederive-" => {
+                let row = self.task(&v["task_id"])?;
+                let entries = crate::delivery::journal_entries(self);
+                let barrier = crate::send_journal::barrier(&entries, false);
+                let send_possible = self.rows("attempts").iter().any(|a| a["item"] == row["id"])
+                    || barrier["block_all"] == true
+                    || array(&barrier["blocked_tasks"]).contains(&row["id"]);
+                let result =
+                    firstcontact_rederive(&row, v, secret, self.seen(&digest(v)?), send_possible)?;
+                if result["replay"] == true {
+                    return Ok(());
+                }
+                let mut data = row["data"].clone();
+                for key in ["rederive_reason", "firstcontact_rederive"] {
+                    data[key] = result["edit"][key].clone();
+                }
+                self.update(&row, "superseded", data)?;
+                self.control(v)
+            }
             "owner-draft-close-" => {
                 let event = owner_drafts::authorize_close(v, secret)?;
                 if self.seen(&event) {
@@ -1397,6 +1468,7 @@ impl<'a> Replay<'a> {
                         "prompt-requeue-",
                         "failed-requeue-",
                         "owner-draft-close-",
+                        "firstcontact-rederive-",
                         "pool-adopt-",
                         "independent-review-reset-",
                         "journal-resolution-",
@@ -1725,6 +1797,141 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+    const REDERIVE_KEY: &[u8] = b"synthetic-key";
+
+    fn rederive_fixture() -> Result<(Environment<'static>, Value, Value)> {
+        use outreach_canon::{parse, sign_envelope};
+        let environment = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let tables = parse(
+            r#"{"tasks":{"rows":[{"id":"group","kind":"firstcontact","state":"held","revision":2,
+            "request_hash":"synthetic","request":{"inputs":{"pipeline":{"recipient_group":"posing-authors"}}},
+            "data":{"reason":"Old address"}}]}}"#,
+        )?;
+        let envelope = sign_envelope(
+            &parse(
+                r#"{"schema_version":1,"action":"firstcontact-rederive","task_id":"group",
+                "request_hash":"synthetic","revision":2,"reason":"Registry correction"}"#,
+            )?,
+            REDERIVE_KEY,
+        )?;
+        Ok((environment, tables, envelope))
+    }
+
+    fn assert_journal_refusal(key: &str, payload: &str) -> Result<()> {
+        let (environment, tables, envelope) = rederive_fixture()?;
+        let mut replay = Replay::new(tables, 0, 1.0, &environment, &|_| Ok(vec![]));
+        replay.restore()?;
+        replay.set_state(key, outreach_canon::parse(payload)?)?;
+        let before = replay.tables.clone();
+        let error = replay
+            .apply("firstcontact-rederive-", &envelope, REDERIVE_KEY)
+            .unwrap_err();
+        assert!(error.to_string().contains("mailbox"));
+        assert_eq!(replay.tables, before);
+        Ok(())
+    }
+
+    #[test]
+    fn firstcontact_rederive_refuses_quarantine_without_attempts() -> Result<()> {
+        assert_journal_refusal(
+            "send-journal-quarantine:synthetic",
+            r#"{"task_id":"group","validated":true}"#,
+        )
+    }
+
+    #[test]
+    fn firstcontact_rederive_refuses_unidentified_quarantine() -> Result<()> {
+        assert_journal_refusal(
+            "send-journal-quarantine:synthetic",
+            r#"{"task_id":null,"validated":false}"#,
+        )
+    }
+
+    #[test]
+    fn firstcontact_rederive_refuses_v1_retirement_without_task_marker() -> Result<()> {
+        assert_journal_refusal(
+            "send-journal-resolved:synthetic",
+            r#"{"task_id":"group","validated":true,"resolution":"retired"}"#,
+        )
+    }
+
+    #[test]
+    fn firstcontact_rederive_refuses_v2_retirement_without_task_marker() -> Result<()> {
+        assert_journal_refusal(
+            "send-journal-resolved:synthetic",
+            r#"{"task_id":null,"validated":false,"resolution":"retired",
+                "retired_task_ids":["other","group"]}"#,
+        )
+    }
+
+    #[test]
+    fn firstcontact_rederive_allows_replayed_journal_for_another_task() -> Result<()> {
+        let (environment, tables, envelope) = rederive_fixture()?;
+        let mut replay = Replay::new(tables, 0, 1.0, &environment, &|_| Ok(vec![]));
+        replay.restore()?;
+        replay.set_state(
+            "send-journal-resolved:other",
+            outreach_canon::parse(
+                r#"{"task_id":"other","validated":true,"resolution":"replayed"}"#,
+            )?,
+        )?;
+        replay.apply("firstcontact-rederive-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.rows("tasks")[0]["state"], "superseded");
+        Ok(())
+    }
+
+    #[test]
+    fn firstcontact_rederive_allows_replayed_target_and_unrelated_quarantine() -> Result<()> {
+        let (environment, tables, envelope) = rederive_fixture()?;
+        let mut replay = Replay::new(tables, 0, 1.0, &environment, &|_| Ok(vec![]));
+        replay.restore()?;
+        replay.set_state(
+            "send-journal-resolved:synthetic",
+            outreach_canon::parse(
+                r#"{"task_id":"group","validated":true,"resolution":"replayed"}"#,
+            )?,
+        )?;
+        replay.set_state(
+            "send-journal-quarantine:other",
+            outreach_canon::parse(r#"{"task_id":"other","validated":true}"#)?,
+        )?;
+        replay.apply("firstcontact-rederive-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.rows("tasks")[0]["state"], "superseded");
+        Ok(())
+    }
+
+    #[test]
+    fn firstcontact_rederive_refuses_attempts_and_replays_once() -> Result<()> {
+        let (environment, mut tables, envelope) = rederive_fixture()?;
+        tables["attempts"] =
+            outreach_canon::parse(r#"{"rows":[{"item":"group","status":"sending"}]}"#)?;
+        let key = REDERIVE_KEY;
+        let mut replay = Replay::new(tables, 0, 1.0, &environment, &|_| Ok(vec![]));
+        replay.restore()?;
+        let before = replay.tables.clone();
+        let family = "firstcontact-rederive-";
+        let error = replay.apply(family, &envelope, key).unwrap_err();
+        assert!(error.to_string().contains("mailbox"));
+        assert_eq!(replay.tables, before);
+
+        replay.rows_mut("attempts")?[0]["item"] = string("other");
+        replay.apply(family, &envelope, key)?;
+        let row = &replay.rows("tasks")[0];
+        assert_eq!(row["state"], "superseded");
+        assert_eq!(row["revision"], 3);
+        assert_eq!(row["data"]["reason"], "Old address");
+        assert_eq!(row["data"]["rederive_reason"], "Registry correction");
+        assert_eq!(replay.rows("control_events").len(), 1);
+        let applied = replay.tables.clone();
+        replay.apply(family, &envelope, key)?;
+        assert_eq!(replay.tables, applied);
+        Ok(())
+    }
+
     #[test]
     fn owner_draft_close_ledger_times() -> Result<()> {
         use outreach_canon::{parse, sign_envelope};

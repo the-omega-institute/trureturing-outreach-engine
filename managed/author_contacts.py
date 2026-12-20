@@ -199,7 +199,7 @@ def blocked(value, root):
 
 
 def apply(value, root, secret, render_views=True):
-    from .registry import preflight, register, link_problem, render, read, write
+    from .registry import ADDRESS_EXCLUSIONS, preflight, register, link_problem, render, read, write
     authors = reviewed(value, secret)
     # Check every address against current table 3/history before any mutation.
     checks = [(author, [preflight(item['email'], author['full_name'], root) for item in author['emails']])
@@ -210,7 +210,7 @@ def apply(value, root, secret, render_views=True):
         # A stop on one address must not be bypassed through another. History
         # permits linking only through a registered address, never a new row.
         reasons = sorted({reason for check in addresses for reason in check['reasons']
-                          if reason != 'undeliverable-address'})
+                          if reason not in ADDRESS_EXCLUSIONS})
         if author['in_refusals']:
             reasons.append('refused-at-reviewed-pinned-revision; operator reconciliation required')
         existing = (bool(reasons) and set(reasons) == {'already-contacted-use-the-existing-thread'}

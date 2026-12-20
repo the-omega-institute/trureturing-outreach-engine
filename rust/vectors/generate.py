@@ -209,10 +209,19 @@ def envelope_vectors():
         }
         if i % 3 == 0:
             bases['review'].update(rebind_workflow_hash=digest(['rebind', i]), edited_body=reason)
+        if i == 0:
+            bases['firstcontact-rederive'] = {'schema_version': 1, 'action': 'firstcontact-rederive',
+                'task_id': task, 'request_hash': digest(['request', i]), 'revision': i + 1, 'reason': reason}
         for family, unsigned in bases.items():
             signed = {**unsigned, 'signature': signature(unsigned, family)}
             signed_vectors.append({'family': family, 'key': KEY, 'unsigned': input_json(unsigned),
                                    'signed': canonical(signed), 'event_digest': digest(signed)})
+            if family == 'firstcontact-rederive':
+                # Native admission has no Python reference_gate to intercept.
+                for invalid in ('0' * 64, signed['signature'].upper()):
+                    verification.append({'family': family, 'key': KEY, 'signed': input_json({**signed, 'signature': invalid}),
+                                         'raw_valid': False, 'typed_valid': False})
+                continue
             variants = [signed,
                         {**signed, 'signature': '0' * 64},
                         {**signed, 'signature': signed['signature'].upper()},

@@ -549,7 +549,7 @@ JOURNAL_CLEANUP_SECONDS=30
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -849,6 +849,8 @@ class Ledger:
                         self.connector_errors.append({'connector':'owner-draft-close',**error})
                         errors.append(error)
                         continue
+                elif name.startswith('firstcontact-rederive-'):
+                    rederive_firstcontact(self.tasks, value, review_secret)
                 elif name.startswith('pool-adopt-'):
                     adopt_pool_sandbox(self,value,review_secret)
                 elif name.startswith('pool-clear-check-'):
@@ -2433,6 +2435,36 @@ def clear_task_operator_check(ledger,value,secret):
         recheck.clear(ledger.tasks,'retire',row['id'])
         ledger.tasks._update(row['id'],row['revision'],row['state'],data)
         db.execute('INSERT INTO control_events VALUES(?,?)',(event,canonical(value)))
+
+
+def _firstcontact_send_possible(tasks, task_id):
+    from types import SimpleNamespace
+    from . import send_journal
+    if tasks.delivery_attempted(task_id):
+        return True
+    entries = send_journal.entries(SimpleNamespace(tasks=tasks))
+    barrier = send_journal.native('barrier', entries=[entry for _, entry in entries])
+    return barrier['block_all'] or task_id in barrier['blocked_tasks']
+
+
+def rederive_firstcontact(tasks, value, secret):
+    from .note_chain import call_native
+    require(isinstance(value, dict) and isinstance(value.get('task_id'), str), 'Invalid first-contact request')
+    event = digest(value)
+    with tasks.tx():
+        row = tasks.get(value['task_id'])
+        seen = tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (event,)).fetchone()
+        result = call_native({'schema': 'outreach.firstcontact-rederive.v1', 'row': row,
+                              'delivery_attempted': _firstcontact_send_possible(tasks, row['id']),
+                              'envelope': value, 'key': secret, 'seen': bool(seen)},
+                             program='outreach-creation-recovery', label='First-contact rederivation')
+        require('error' not in result, result.get('error'))
+        if result.get('replay'):
+            return
+        require(result['state'] == 'superseded' and set(result['edit']) == {'firstcontact_rederive', 'rederive_reason'},
+                'Invalid first-contact edit')
+        tasks._update(row['id'], row['revision'], result['state'], {**row['data'], **result['edit']})
+        tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event, canonical(value)))
 
 
 def requeue_failed_task(ledger,value,secret):
@@ -5270,6 +5302,7 @@ def _main(argv=None):
     p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True,action='append');p.add_argument('--reason',required=True)
     p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
     p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
+    p=commands.add_parser('firstcontact-rederive');p.add_argument('task');p.add_argument('--reason',required=True)
     p=commands.add_parser('pool-adopt');p.add_argument('--sandbox',required=True);p.add_argument('--workspace',required=True)
     p.add_argument('--group',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('pool-clear-check');p.add_argument('--sandbox',required=True);p.add_argument('--reason',required=True)
@@ -5362,6 +5395,26 @@ def _main(argv=None):
                 envelope={'schema_version':1,'task_id':row['id'],'request_hash':row['request_hash'],
                           'revision':row['revision'],'superseded_by':args.superseded_by,'reason':args.reason}
                 result=stage(sign_review(envelope,review_key()),'owner-draft-close',releases,folder)
+            finally:ledger.tasks.close()
+        elif args.action=='firstcontact-rederive':
+            require(args.reason.strip(),'First-contact rederive needs a reason')
+            def target(tasks):
+                row=tasks.get(args.task)
+                require(row['kind']=='firstcontact' and row['state']=='held' and
+                        row['request']['inputs'].get('pipeline', {}).get('recipient_group'),
+                        'Expected a held grouped first-contact task')
+                require(not any(k in row['data'] for k in ('draft_intent', 'draft_receipt', 'sent_receipt',
+                                                           'send_journal_quarantine', 'send_journal_retired'))
+                        and row['data'].get('hold_kind') != 'send-journal'
+                        and not _firstcontact_send_possible(tasks, row['id']),
+                        'First-contact task already has mailbox effects')
+                return row
+            ledger=operator_ledger(releases,folder,target)
+            try:
+                row=target(ledger.tasks)
+                envelope={'schema_version':1,'action':args.action,'task_id':row['id'],'request_hash':row['request_hash'],
+                          'revision':row['revision'],'reason':args.reason}
+                result=stage(sign_review(envelope,review_key()),args.action,releases,folder)
             finally:ledger.tasks.close()
         elif args.action=='pool-adopt':
             require(args.reason.strip(),'Pool adoption needs a reason')

@@ -45,9 +45,9 @@ def fixture(root):
     tasks = Tasks(snapshot, clock=lambda: NOW - 100)
     rows = {}
 
-    def add(identity, kind, state, data):
+    def add(identity, kind, state, data, inputs=None):
         req = {'schema_version': 1, 'id': identity, 'kind': kind, 'owner': 'scholar-a',
-               'source_revision': 'a' * 40, 'inputs': {}, 'workflow_hash': control.workflow(kind)}
+               'source_revision': 'a' * 40, 'inputs': inputs or {}, 'workflow_hash': control.workflow(kind)}
         row = tasks.add(req)
         if state != 'queued' or data:
             row = tasks.update(identity, row['revision'], state, data)
@@ -126,6 +126,10 @@ def fixture(root):
     draft_close = sign({'schema_version': 1, 'task_id': row['id'], 'request_hash': row['request_hash'],
                         'revision': row['revision'], 'superseded_by': '<later@example.invalid>',
                         'reason': 'Synthetic later reply'})
+    row = add('held-firstcontact', 'firstcontact', 'held', {'reason': 'Synthetic old address'},
+              {'pipeline': {'recipient_group': 'posing-authors', 'note_task_id': 'note'}})
+    rederive = sign({'schema_version': 1, 'action': 'firstcontact-rederive', 'task_id': row['id'],
+                     'request_hash': row['request_hash'], 'revision': row['revision'], 'reason': 'Synthetic correction'})
     group = config['sandbox_pool']['groups'][0]['name']
     pool = {'schema_version': 1, 'sandbox_id': 'sbx_synthetic', 'workspace_id': 'wks_synthetic', 'group': group, 'reason': 'Synthetic adoption'}
     # Revive-stalled cleanup entries: one CMA has not retired (readoptable), one it has.
@@ -177,7 +181,7 @@ def fixture(root):
     journal_resolution = sign({'schema_version':1,'key':journal_key,'entry_hash':digest(journal_entry),
         'task_id':'journal-retire','reason':'Synthetic operator retirement; evidence retained'})
     envelopes = {'request': req, 'review': sign(review), 'decision': sign(decision), 'draft-revision': sign(draft),
-                 'owner-draft-close': draft_close,
+                 'owner-draft-close': draft_close, 'firstcontact-rederive': rederive,
                  'submission-review': sign(sub), 'local-result': sign(local), 'prompt-requeue': prompt, 'failed-requeue': sign(failed),
                  'journal-resolution':journal_resolution, 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
     tasks.close()

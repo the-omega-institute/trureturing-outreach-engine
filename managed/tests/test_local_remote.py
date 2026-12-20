@@ -677,12 +677,15 @@ esac
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def test_pool_repairs_invalid_metadata_on_retry_with_previous_outputs(self):
-        self.check_pool_package_retry(oversized=False)
+        self.check_pool_package_retry()
 
     def test_pool_restarts_an_oversized_package_with_only_the_repair_prompt(self):
         self.check_pool_package_retry(oversized=True)
 
-    def check_pool_package_retry(self, oversized):
+    def test_pool_restarts_a_package_with_a_missing_member_using_the_repair_prompt(self):
+        self.check_pool_package_retry(missing_member=True)
+
+    def check_pool_package_retry(self, *, oversized=False, missing_member=False):
         self.directory = self.workspace / 'local-runs/job-invented-note'
         note = request('job-invented-note', 'invented-writer', 'shortnote')
         note['inputs']['note_round'] = 'draft'
@@ -712,12 +715,12 @@ fresh_retry = (home / 'fresh-retry').exists()
 if fresh_retry:
     assert not previous.exists()
     assert not deliverables.exists()
-    assert Path('prompt.txt').read_text().count(REASON) == 1
-if previous.exists():
+if fresh_retry or previous.exists():
     prompt = Path('prompt.txt').read_text()
     assert prompt.count(REASON) == 1
     assert 'scripts/short_notes/metadata.example.json' in prompt
     assert 'evidence.md' in prompt
+if previous.exists():
     assert not (deliverables / 'invented-unused.txt').exists()
     assert (deliverables / 'invented-note.pdf').read_bytes() == b'fixture-pdf'
     assert (deliverables / 'invented-note.tex').read_bytes() == b'fixture-tex'
@@ -755,7 +758,9 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
             self.assertEqual(self.releases.files, {})
             self.assertTrue((self.directory / 'result.json').is_file())
             self.assertFalse((self.directory / 'staged.json').exists())
-            if oversized:
+            if missing_member:
+                (self.directory / 'deliverables/invented-note.pdf').unlink()
+            if oversized or missing_member:
                 (self.home / 'fresh-retry').touch()
             steps = []
 
@@ -770,7 +775,7 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
         self.assertEqual(log.failures, [])
         self.assertEqual(sum(step['staged'] for step in steps), 1)
         self.assertTrue((self.directory / 'staged.json').exists())
-        if oversized:
+        if oversized or missing_member:
             self.assertEqual(list(self.directory.glob('package-repair-*')), [])
             self.assertTrue((self.directory / 'result.json.superseded-1').is_file())
         self.assertEqual(json.loads(self.releases.files['outreach-task-job-invented-note', 'metadata.json']),

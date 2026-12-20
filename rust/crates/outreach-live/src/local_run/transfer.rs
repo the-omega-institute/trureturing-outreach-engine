@@ -27,8 +27,24 @@ fn inputs(directory: &Path) -> Result<Vec<u8>> {
     repair_inputs(directory, None)
 }
 
-/// List only the regular files selected by the old result. None means the
-/// seed exceeds the upload budget, including the result itself.
+fn repair_member_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// List only the regular files selected by the old result. None means a
+/// selected member is missing or invalid, or the seed exceeds the upload
+/// budget, including the result itself.
 pub fn repair_members(result: &Path, directory: &Path) -> Result<Option<BTreeSet<String>>> {
     let meta = result.symlink_metadata()?;
     if !meta.is_file() {
@@ -58,10 +74,12 @@ pub fn repair_members(result: &Path, directory: &Path) -> Result<Option<BTreeSet
         let Some(path) = artifact.get("agent_path") else {
             continue;
         };
-        let path = path.as_str().ok_or("Invalid package repair member")?;
-        let relative = path
-            .strip_prefix("deliverables/")
-            .ok_or("Invalid package repair member")?;
+        let Some(path) = path.as_str() else {
+            return Ok(None);
+        };
+        let Some(relative) = path.strip_prefix("deliverables/") else {
+            return Ok(None);
+        };
         if relative.len() > 500
             || relative
                 .split('/')
@@ -70,21 +88,22 @@ pub fn repair_members(result: &Path, directory: &Path) -> Result<Option<BTreeSet
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         {
-            return failure("Invalid package repair member");
+            return Ok(None);
         }
         if !members.insert(path.to_owned()) {
             continue;
         }
-        let path = directory.join(path);
-        for parent in path.ancestors().skip(1).take_while(|p| *p != directory) {
-            if !parent.symlink_metadata()?.is_dir() {
-                return failure("Invalid package repair member");
+        for (offset, _) in path.match_indices('/') {
+            let parent = directory.join(&path[..offset]);
+            if !repair_member_metadata(&parent)?.is_some_and(|meta| meta.is_dir()) {
+                return Ok(None);
             }
         }
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() {
-            return failure("Invalid package repair member");
-        }
+        let Some(meta) =
+            repair_member_metadata(&directory.join(path))?.filter(|meta| meta.is_file())
+        else {
+            return Ok(None);
+        };
         let Some(budget) = remaining.checked_sub(meta.len()) else {
             return Ok(None);
         };
@@ -107,8 +126,8 @@ fn repair_inputs(directory: &Path, seed: Option<&Path>) -> Result<Vec<u8>> {
             return failure("Invalid package repair seed");
         }
         let result = Path::new("previous-result.json");
-        let members =
-            repair_members(&seed.join(result), seed)?.ok_or("Package repair exceeds size limit")?;
+        let members = repair_members(&seed.join(result), seed)?
+            .ok_or("Package repair seed is unavailable")?;
         let mut budget = MAX_REPAIR_BYTES;
         append_repair(&mut tar, &seed.join(result), result, &mut budget)?;
         for name in members {

@@ -996,9 +996,24 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     }
 
+    #[test]
+    fn package_retry_omits_an_existing_seed_with_a_missing_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        failed_package(temp.path(), &task, 1);
+        let retry = package_retry(&dir, &task).unwrap();
+        let seed = dir.join(retry["seed"].as_str().unwrap());
+        fs::remove_file(seed.join("deliverables/nested/invented-note.pdf")).unwrap();
+
+        let fresh = package_retry(&dir, &task).unwrap();
+        assert!(fresh["seed"].is_null());
+        assert_eq!(fresh["prompt"], retry["prompt"]);
+        assert!(seed.join("previous-result.json").is_file());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn package_retry_rejects_symlink_members_and_ancestors() {
+    fn package_retry_omits_the_seed_for_symlink_members_and_ancestors() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
@@ -1009,19 +1024,37 @@ mod tests {
         fs::rename(&member, &outside).unwrap();
         symlink(&outside, &member).unwrap();
         failed_package(temp.path(), &task, 1);
-        assert_eq!(
-            package_retry(&dir, &task).unwrap_err().to_string(),
-            "Invalid package repair member"
-        );
+        let retry = package_retry(&dir, &task).unwrap();
+        assert!(retry["seed"].is_null());
+        assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
         fs::remove_file(member).unwrap();
         fs::remove_dir(&nested).unwrap();
         symlink(temp.path(), &nested).unwrap();
-        assert_eq!(
-            package_retry(&dir, &task).unwrap_err().to_string(),
-            "Invalid package repair member"
-        );
+        assert_eq!(package_retry(&dir, &task).unwrap(), retry);
         assert!(dir.join("result.json").is_file());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_retry_rejects_a_symlinked_previous_result() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (task, dir) = package_fixture(temp.path());
+        failed_package(temp.path(), &task, 1);
+        let retry = package_retry(&dir, &task).unwrap();
+        let previous = dir
+            .join(retry["seed"].as_str().unwrap())
+            .join("previous-result.json");
+        let outside = temp.path().join("invented-result.json");
+        fs::rename(&previous, &outside).unwrap();
+        symlink(&outside, &previous).unwrap();
+
+        assert_eq!(
+            package_retry(&dir, &task).unwrap_err().to_string(),
+            "Unsafe result cache"
+        );
     }
 
     #[test]

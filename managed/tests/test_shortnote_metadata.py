@@ -130,19 +130,27 @@ class MetadataAcceptanceTests(unittest.TestCase):
         tasks = self.ledger.tasks
         sibling = self.sibling('sibling-fixture', 'beta', 'approved')
         metadata = {**self.metadata, 'problem_ids': ['alpha', 'beta']}
-        data = {'result': self.result(metadata)}
         presentation = {'metadata.json': json.dumps(metadata), 'note.tex': 'Synthetic source'}
-        with patch.object(control, 'presentation_native', side_effect=OSError('synthetic detail')):
-            self.assertEqual(control.collected_state(data, presentation, tasks, self.row), 'awaiting-review')
-        self.assertIn('ownership check unavailable (OSError)', data['result']['report'])
-        self.assertNotIn('synthetic detail', data['result']['report'])
-        self.assertNotIn('review', data)
 
         tasks.db.execute("UPDATE tasks SET request='invalid JSON' WHERE id=?", (sibling['id'],))
         data = {'result': self.result(metadata)}
         self.assertEqual(control.collected_state(data, presentation, tasks, self.row), 'awaiting-review')
         self.assertIn('ownership check unavailable (OperationalError)', data['result']['report'])
+        self.assertEqual(data['shortnote_problem_ids'], ['alpha', 'beta'])
         self.assertNotIn('review', data)
+
+        data = {'result': self.result(metadata)}
+        presentation['note.tex'] = 'EXAMPLE_ROW & ??\n'
+        self.assertEqual(control.collected_state(data, presentation, tasks, self.row), 'bounced')
+        self.assertEqual(data['review']['reviewer'], 'shortnote-presentation-lint')
+        self.assertIn('ownership check unavailable (OperationalError)', data['result']['report'])
+
+    def test_collection_propagates_presentation_failure(self):
+        data = {'result': self.result(self.metadata)}
+        presentation = {'metadata.json': json.dumps(self.metadata), 'note.tex': 'Synthetic source'}
+        with patch.object(control, 'presentation_native', side_effect=OSError('synthetic detail')):
+            with self.assertRaisesRegex(OSError, 'synthetic detail'):
+                control.collected_state(data, presentation, self.ledger.tasks, self.row)
 
     def test_request_snapshots_only_matching_siblings_and_keeps_the_newest_thirty(self):
         tasks = self.ledger.tasks

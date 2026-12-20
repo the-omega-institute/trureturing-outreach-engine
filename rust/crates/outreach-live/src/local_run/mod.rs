@@ -510,6 +510,10 @@ fi
     }
 
     pub fn execute(&self, argv: &[String]) -> Result<()> {
+        self.execute_with_repair(argv, None)
+    }
+
+    pub fn execute_with_repair(&self, argv: &[String], seed: Option<&Path>) -> Result<()> {
         self.check_active()?;
         // Validate raw fields before path normalization or nested shell quoting.
         for value in [self.root, self.id, self.token]
@@ -539,7 +543,7 @@ fi
         let mut launching = false;
         let result = (|| {
             reservation?;
-            self.upload()?;
+            self.upload_with_repair(seed)?;
             self.check_active()?;
             launching = true;
             let handle = self.launch(&launch)?;

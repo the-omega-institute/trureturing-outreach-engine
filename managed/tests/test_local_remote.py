@@ -517,7 +517,8 @@ esac
             origin = event['origin']
             self.assertRegex(origin, r'^[a-z0-9_]{1,40}\.py:[0-9]{1,6} [A-Za-z_][A-Za-z0-9_]{0,63}$')
             fields['origin'] = origin
-        self.assertEqual(event, dict(task_id=self.directory.name, revision=1, **fields))
+        log_fields = {'message': message} if name == 'InvalidPackage' else {}
+        self.assertEqual(event, dict(task_id=self.directory.name, revision=1, **fields, **log_fields))
         record, = (self.directory / 'attempts').iterdir()
         self.assertEqual(record.name, 'r1-1')
         self.assertEqual(record.stat().st_mode & 0o077, 0)
@@ -653,6 +654,99 @@ esac
         self.assertTrue((self.directory / 'result.json').is_file())
         self.assertTrue((self.directory / 'deliverables/example.txt').is_file())
         self.assertFalse((self.directory / 'local-result.json').exists())
+        self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_pool_repairs_invalid_metadata_on_retry_with_previous_outputs(self):
+        self.directory = self.workspace / 'local-runs/job-invented-note'
+        note = request('job-invented-note', 'invented-writer', 'shortnote')
+        note['inputs']['note_round'] = 'draft'
+        original = operator_snapshot.read
+
+        def read(*args):
+            ledger = original(*args)
+            ledger.tasks.add(note)
+            return ledger
+
+        metadata = json.loads((ENGINE_ROOT / 'scripts/short_notes/metadata.example.json').read_text())
+        (self.home / 'metadata').write_text(json.dumps(metadata))
+        reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']"
+        script = """#!/usr/bin/env python3.12
+import hashlib, json, os
+from pathlib import Path
+home = Path(os.environ['HOME'])
+deliverables = Path('deliverables')
+metadata = json.loads((home / 'metadata').read_text())
+previous = Path('previous-result.json')
+if previous.exists():
+    prompt = Path('prompt.txt').read_text()
+    assert prompt.count(REASON) == 1
+    assert 'scripts/short_notes/metadata.example.json' in prompt
+    assert 'evidence.md' in prompt
+    assert (deliverables / 'invented-note.pdf').read_bytes() == b'fixture-pdf'
+    assert (deliverables / 'invented-note.tex').read_bytes() == b'fixture-tex'
+    result = json.loads(previous.read_text())
+else:
+    deliverables.mkdir()
+    (deliverables / 'invented-note.pdf').write_bytes(b'fixture-pdf')
+    (deliverables / 'invented-note.tex').write_bytes(b'fixture-tex')
+    metadata.update(coverage='invented', source_url='https://example.org')
+    result = dict(schema_version=1, task_id='job-invented-note', outcome='completed',
+                  report='Checked the example.', packet=None)
+(deliverables / 'metadata.json').write_text(json.dumps(metadata))
+artifacts = []
+for name, role in [('invented-note.pdf', 'note-pdf'), ('invented-note.tex', 'note-tex'),
+                   ('metadata.json', 'evidence')]:
+    raw = (deliverables / name).read_bytes()
+    artifacts.append(dict(name=name, role=role, agent_path='deliverables/' + name,
+                          release_tag='outreach-task-job-invented-note', bytes=len(raw),
+                          sha256=hashlib.sha256(raw).hexdigest()))
+result['artifacts'] = artifacts
+Path('result.json').write_text(json.dumps(result))
+print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
+""".replace('REASON', repr(reason))
+        (self.home / 'codex').write_text(script)
+        with patch.object(operator_snapshot, 'read', side_effect=read):
+            self.assert_pool_failure('preserve', 'InvalidPackage', reason, 'shortnote')
+            self.assertEqual(self.releases.files, {})
+            self.assertTrue((self.directory / 'result.json').is_file())
+            self.assertFalse((self.directory / 'staged.json').exists())
+            steps = []
+
+            def observe(status):
+                steps.append(status)
+                if status['staged'] or status['failed'] or len(steps) >= 15:
+                    signal.raise_signal(signal.SIGTERM)
+
+            with redirect_stdout(PoolLog(observe)) as log:
+                local_run.main(['pool', '--kinds', 'shortnote', '--workspace', str(self.workspace),
+                                '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertEqual(log.failures, [])
+        self.assertEqual(sum(step['staged'] for step in steps), 1)
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertEqual(json.loads(self.releases.files['outreach-task-job-invented-note', 'metadata.json']),
+                         metadata)
+
+    def test_local_package_failure_resumes_original_session_once(self):
+        from managed.publication import InvalidPackage
+        reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']"
+        result = dict(schema_version=1, task_id='job-1', outcome='completed',
+                      report='Checked the example.', packet=None, artifacts=[])
+
+        def launch(*args, **kwargs):
+            (self.directory / 'codex.jsonl').write_text(
+                '{"type":"thread.started","thread_id":"invented-session"}\n')
+            (self.directory / 'result.json').write_text(json.dumps(result))
+
+        with patch.object(local_run, 'launch_codex', side_effect=launch) as codex, \
+             patch.object(local_run, 'preserve', side_effect=[InvalidPackage(reason),
+                                                             InvalidPackage(reason)]) as preserve:
+            with self.assertRaisesRegex(InvalidPackage, 'unknown fields'):
+                local_run.execute(self.row, self.releases, self.directory, {}, None)
+        self.assertEqual(preserve.call_count, 2)
+        self.assertEqual(codex.call_count, 2)
+        repair = codex.call_args.kwargs
+        self.assertEqual(repair['session'], 'invented-session')
+        self.assertIn(reason, repair['repair'])
         self.assertFalse((self.directory / 'staged.json').exists())
 
     def retry_without_codex(self):
@@ -1212,7 +1306,7 @@ exit 1
                     local_run.main(args)
                 steps = [s for line in log.getvalue().splitlines() if 'starting' in (s := json.loads(line))]
                 failure, = log.failures
-                self.assertRegex(failure['origin'], r'^local_run\.py:\d+ execute$')
+                self.assertRegex(failure['origin'], r'^local_run\.py:\d+ launch_codex$')
                 self.assertEqual(failure, dict(task_id='job-1', revision=1, stage='remote',
                                                exception_class='GateError', origin=failure['origin']))
                 self.assertEqual(list((self.directory / 'attempts').glob('r1-*')), [])

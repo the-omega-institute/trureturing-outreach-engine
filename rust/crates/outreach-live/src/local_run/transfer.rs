@@ -21,6 +21,10 @@ const MAX_ENTRIES: usize = 20_000;
 const LOGS: [&str; 2] = ["codex.jsonl", "codex.stderr.log"];
 
 fn inputs(directory: &Path) -> Result<Vec<u8>> {
+    repair_inputs(directory, None)
+}
+
+fn repair_inputs(directory: &Path, seed: Option<&Path>) -> Result<Vec<u8>> {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for name in ["binding.json", "context.json", "prompt.txt"] {
         let path = directory.join(name);
@@ -29,7 +33,52 @@ fn inputs(directory: &Path) -> Result<Vec<u8>> {
         }
         tar.append_file(name, &mut File::open(path)?)?;
     }
-    Ok(tar.into_inner()?.finish()?)
+    if let Some(seed) = seed {
+        if !seed.symlink_metadata()?.is_dir() {
+            return failure("Invalid package repair seed");
+        }
+        let mut budget = (MAX_EXTRACTED, MAX_ENTRIES);
+        for name in ["previous-result.json", "deliverables"] {
+            let path = seed.join(name);
+            if path.symlink_metadata().is_ok() {
+                append_repair(&mut tar, &path, Path::new(name), &mut budget)?;
+            }
+        }
+    }
+    let bytes = tar.into_inner()?.finish()?;
+    if bytes.len() > MAX_ARCHIVE {
+        return failure("Codex input exceeds archive limit");
+    }
+    Ok(bytes)
+}
+
+fn append_repair<W: Write>(
+    tar: &mut tar::Builder<W>,
+    source: &Path,
+    name: &Path,
+    budget: &mut (u64, usize),
+) -> Result<()> {
+    let meta = source.symlink_metadata()?;
+    budget.0 = budget
+        .0
+        .checked_sub(meta.len())
+        .ok_or("Package repair exceeds size limit")?;
+    budget.1 = budget
+        .1
+        .checked_sub(1)
+        .ok_or("Package repair exceeds entry limit")?;
+    if meta.is_file() {
+        tar.append_file(name, &mut File::open(source)?)?;
+    } else if meta.is_dir() {
+        tar.append_dir(name, source)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            append_repair(tar, &entry.path(), &name.join(entry.file_name()), budget)?;
+        }
+    } else {
+        return failure("Invalid package repair member");
+    }
+    Ok(())
 }
 
 // Reserve all 20 decimal digits even for the first offset. A lost reply
@@ -75,8 +124,17 @@ impl<E: Exec> Run<'_, E> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn upload(&self) -> Result<()> {
-        let bytes = inputs(self.directory)?;
+        self.upload_with_repair(None)
+    }
+
+    pub(super) fn upload_with_repair(&self, seed: Option<&Path>) -> Result<()> {
+        let bytes = if seed.is_some() {
+            repair_inputs(self.directory, seed)?
+        } else {
+            inputs(self.directory)?
+        };
         // Parts may split a base64 quartet. Decode only the reassembled stream.
         self.upload_parts(&STANDARD.encode(&bytes))?;
         self.verify_upload(&bytes)

@@ -8,7 +8,8 @@ use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{
         Candidate, MAX_FAILURES, Pool, credential_unavailable, failure_message,
-        graph_access_origin, transient_marker, valid_msal_error, valid_origin,
+        graph_access_origin, package_repair_prompt, package_retry_prompt, transient_marker,
+        valid_msal_error, valid_origin,
     },
     object, string,
 };
@@ -84,6 +85,67 @@ fn attempt_dir(dir: &Path) -> Result<PathBuf> {
 
 fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
     dir.join(format!("r{}-{number}", task.revision))
+}
+
+// Called under the task lock, after checking binding.json and recovering any
+// reservation. A numbered package failure can supersede its result only once.
+fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
+    let attempts = attempt_dir(dir)?;
+    let mut latest = None;
+    for number in 1..=MAX_FAILURES {
+        let path = marker(&attempts, task, number);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 4096 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = CanonValue::parse(&raw) else {
+            continue;
+        };
+        if let Some(prompt) = package_retry_prompt(&value.into_value()) {
+            let at = meta.modified()?;
+            if latest.as_ref().is_none_or(|(old, _, _)| at >= *old) {
+                latest = Some((at, number, prompt));
+            }
+        }
+    }
+    let Some((at, number, prompt)) = latest else {
+        return Ok(Value::Null);
+    };
+    let stamp = at.duration_since(UNIX_EPOCH)?.as_nanos();
+    let name = format!("package-repair-r{}-{number}-{stamp}", task.revision);
+    let seed = dir.join(&name);
+    let result = dir.join("result.json");
+    let previous = seed.join("previous-result.json");
+    let outputs = dir.join("deliverables");
+    let saved_outputs = seed.join("deliverables");
+    if seed.is_symlink()
+        || previous.is_symlink()
+        || result.is_symlink()
+        || outputs.is_symlink()
+        || saved_outputs.is_symlink()
+    {
+        return Err("Unsafe result cache".into());
+    }
+    if result.exists() && (previous.exists() || result.metadata()?.modified()? > at) {
+        // A later execution already returned a result. Resume its normal
+        // validation path until another package failure is recorded.
+        return Ok(Value::Null);
+    }
+    fs::create_dir_all(&seed)?;
+    if outputs.try_exists()? && !saved_outputs.try_exists()? {
+        fs::rename(outputs, saved_outputs)?;
+    }
+    if result.try_exists()? {
+        // This is the existing execution marker. Move it last so an
+        // interrupted preparation is resumable under the same binding.
+        fs::rename(result, previous)?;
+    }
+    Ok(object([("prompt", string(prompt)), ("seed", string(name))]))
 }
 
 const CREDENTIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -593,6 +655,28 @@ fn schedule(
 fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
+    if request["action"] == "package-repair-prompt" {
+        return emit(string(package_repair_prompt(required("message")?)));
+    }
+    if request["action"] == "package-failure-message" {
+        return emit(string(failure_message(
+            "preserve",
+            "InvalidPackage",
+            required("message")?,
+        )));
+    }
+    if request["action"] == "package-retry" {
+        let dir = env::current_dir()?;
+        let binding =
+            CanonValue::parse(&fs::read_to_string(dir.join("binding.json"))?)?.into_value();
+        let task = Candidate {
+            id: binding["task_id"].as_str().ok_or("Missing task ID")?.into(),
+            revision: binding["task_revision"]
+                .as_u64()
+                .ok_or("Missing revision")?,
+        };
+        return emit(package_retry(&dir, &task)?);
+    }
     if request["action"] == "bind-result" {
         return bind_result(
             &env::current_dir()?,
@@ -700,7 +784,23 @@ fn run() -> Result<()> {
     }
     let argv = strings(&request["argv"])?;
     supersede_parsed(&directory)?;
-    let result = runner.execute(&argv);
+    let repair = request["repair_seed"]
+        .as_str()
+        .map(|name| {
+            let prefix = format!("package-repair-r{}-", runner.revision);
+            if !name
+                .strip_prefix(&prefix)
+                .and_then(|s| s.split_once('-'))
+                .is_some_and(|(n, stamp)| {
+                    matches!(n, "1" | "2" | "3") && stamp.parse::<u128>().is_ok()
+                })
+            {
+                return Err("Invalid package repair seed");
+            }
+            Ok(directory.join(name))
+        })
+        .transpose()?;
+    let result = runner.execute_with_repair(&argv, repair.as_deref());
     issues::observe(
         &directory,
         &Candidate {
@@ -759,6 +859,46 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_retry_seeds_only_the_failed_revision_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let task = Candidate {
+            id: "invented-task".into(),
+            revision: 2,
+        };
+        let attempts = dir.join("attempts");
+        fs::create_dir(&attempts).unwrap();
+        let outputs = dir.join("deliverables");
+        fs::create_dir(&outputs).unwrap();
+        fs::write(outputs.join("invented-note.pdf"), b"fixture PDF").unwrap();
+        let result = dir.join("result.json");
+        fs::write(&result, b"{}").unwrap();
+        let reason = "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']";
+        let value = object([
+            ("stage", string("preserve")),
+            ("exception_class", string("InvalidPackage")),
+            ("message", string(reason)),
+        ]);
+        write_private(&attempts.join("r1-1"), &value).unwrap();
+        assert!(package_retry(dir, &task).unwrap().is_null());
+        assert!(result.exists());
+        write_private(&attempts.join("r2-1"), &value).unwrap();
+        let retry = package_retry(dir, &task).unwrap();
+        assert!(retry["prompt"].as_str().unwrap().contains(reason));
+        let seed = dir.join(retry["seed"].as_str().unwrap());
+        assert_eq!(
+            fs::read(seed.join("deliverables/invented-note.pdf")).unwrap(),
+            b"fixture PDF"
+        );
+        assert_eq!(fs::read(seed.join("previous-result.json")).unwrap(), b"{}");
+        assert!(!result.exists());
+        assert_eq!(package_retry(dir, &task).unwrap(), retry);
+        fs::write(&result, b"{\"repaired\":true}").unwrap();
+        assert!(package_retry(dir, &task).unwrap().is_null());
+        assert!(result.exists());
+    }
 
     fn failure() -> Value {
         object([

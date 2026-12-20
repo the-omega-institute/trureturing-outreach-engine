@@ -799,6 +799,23 @@ Failed preparation or execution normally starts a five-minute cooldown for
 that task revision. Three ordinary failures stop retries across pool restarts.
 The pool records failures in numbered markers under `local-runs/<task-id>/attempts/`.
 
+Before preserving a completed legacy short note, the executor validates its
+local `metadata.json` with the same package validator used during artifact
+preservation. This check precedes uploads, so a metadata error cannot leave
+other selected files occupying immutable Release names.
+
+A preserve-stage `InvalidPackage` failure includes a package repair paragraph
+in the next attempt's prompt for the same revision. It directs Codex to reuse
+the completed deliverables, repair the package, use exactly the fields in
+`scripts/short_notes/metadata.example.json`, and put additional information in
+`evidence.md`. The remote runner cleans up its session after transferring
+outputs. On retry it saves the previous result and deliverables in a private
+`package-repair-r<revision>-<attempt>-<timestamp>/` directory and supplies
+them to the new execution. The previous result is available as
+`previous-result.json`. The direct local runner can give the original Codex
+session one repair turn using the native helper, followed by normal validation.
+The ordinary three-failure limit still applies to pool attempts.
+
 Local Graph access retries transient cache, network and silent sign-in
 failures after 2 and 5 seconds. If preparation still fails with a Keychain
 error, a connection or timeout error, a silent miss with a cached account,
@@ -836,14 +853,17 @@ Each failed task also emits one local JSON line with `task_id`, `revision`,
 marker include the innermost location in `managed/` as `origin`, for example
 `local_run.py:555 execute`. Graph Keychain failures also include the signed
 macOS OSStatus as `keychain_status` when available. Microsoft sign-in failures
-include the validated `msal_error` code when available. The error description
-is never recorded. The stage identifies preparation (`prepare`),
+include the validated `msal_error` code when available. The stage identifies preparation (`prepare`),
 remote execution or transfer (`remote`), session and result parsing (`parse`),
 validation and artifact upload or readback (`preserve`), signing and submission
 (`stage`), or unconfirmed remote cleanup (`cleanup`). The private marker
 contains the stage, exception class and a bounded one-line `message`. It keeps
 known reasons, HTTP status or a JSON error location and substitutes a fixed
-summary for unrecognized text. No exception text appears in the pool log.
+summary for unrecognized text. For `InvalidPackage`, the private marker and
+pool log keep complete allowlisted structural messages of at most 128
+characters, including metadata field lists, package basenames and fixed
+schema or file requirements. Messages with control characters, arbitrary
+values, addresses, URLs or unrecognized forms use the fixed summary.
 
 For a NyxID rejection, check the private attempt file for `http_status` and
 `error_code`. A missing number is `null`. HTTP 400 with code 1008 indicates

@@ -172,6 +172,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::shortnote_reopen::SCHEMA {
+        let response = outreach_core::shortnote_reopen::request(&request).unwrap_or_else(|e| {
+            let error = e.to_string();
+            object([
+                (
+                    "retryable",
+                    outreach_core::shortnote_reopen::retryable(&error).into(),
+                ),
+                ("error", error.into()),
+            ])
+        });
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }

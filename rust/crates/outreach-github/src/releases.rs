@@ -105,6 +105,18 @@ pub struct Releases<T, C, R> {
     read_retry: Retry,
 }
 impl<T: Transport, C: Credentials, R: Runtime> Releases<T, C, R> {
+    pub fn has_unseen_mail_journal(&mut self, known: &BTreeSet<String>) -> StageResult<bool> {
+        let release = self.full_release("outreach-control")?;
+        for asset in array(&release["assets"]) {
+            if s(&asset["name"]).starts_with(outreach_core::send_journal::PREFIX)
+                && !known.contains(&outreach_canon::input_identity(asset)?)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// One complete inventory per delivery pass. Receipt bytes are fetched by
     /// original asset ID and verified by their content-addressed name; they
     /// never trigger a second inventory for each letter.
@@ -982,6 +994,7 @@ const INPUT_PREFIXES: &[&str] = &[
     "prompt-requeue-",
     "failed-requeue-",
     "owner-draft-close-",
+    "shortnote-reopen-",
     "firstcontact-rederive-",
     "pool-adopt-",
     "pool-clear-check-",

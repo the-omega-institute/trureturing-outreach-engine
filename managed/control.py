@@ -561,7 +561,7 @@ JOURNAL_CLEANUP_SECONDS=30
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','shortnote-reopen-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -863,6 +863,13 @@ class Ledger:
                         continue
                 elif name.startswith('firstcontact-rederive-'):
                     rederive_firstcontact(self.tasks, value, review_secret)
+                elif name.startswith('shortnote-reopen-'):
+                    from .shortnote_reopen import ingest, Retryable
+                    try:ingest(self, value, review_secret)
+                    except Retryable as exc:
+                        failed_this_tick.add(asset_digest)
+                        errors.append({'asset':name, 'error':str(exc)})
+                        continue
                 elif name.startswith('pool-adopt-'):
                     adopt_pool_sandbox(self,value,review_secret)
                 elif name.startswith('pool-clear-check-'):
@@ -5334,6 +5341,7 @@ def _main(argv=None):
     commands.add_parser('mathesis-test')
     p=commands.add_parser('requeue-large');p.add_argument('--task',required=True)
     p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True,action='append');p.add_argument('--reason',required=True)
+    p=commands.add_parser('shortnote-reopen');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
     p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('firstcontact-rederive');p.add_argument('task');p.add_argument('--reason',required=True)
@@ -5417,6 +5425,21 @@ def _main(argv=None):
                         continue
                     staged.append({'task_id':task_id,**receipt})
                 result=receipt if len(task_ids)==1 and staged else {'staged':staged,'skipped':skipped,'failed':failed}
+            finally:ledger.tasks.close()
+        elif args.action=='shortnote-reopen':
+            from . import shortnote_reopen
+            shortnote_reopen.native('reason', reason=args.reason)
+            ledger=operator_ledger(releases,folder,lambda tasks:
+                shortnote_reopen.native('target', row=tasks.get(args.task)))
+            try:
+                row=ledger.tasks.get(args.task)
+                envelope={'schema_version':1, 'action':args.action, 'task_id':row['id'],
+                          'request_hash':row['request_hash'], 'revision':row['revision'],
+                          'result_hash':digest(row['data'].get('result')), 'reason':args.reason}
+                secret=review_key()
+                value=sign_review(envelope,secret)
+                shortnote_reopen.preflight(ledger,value,secret)
+                result=stage(value,args.action,releases,folder)
             finally:ledger.tasks.close()
         elif args.action=='owner-draft-close':
             require(args.reason.strip(),'Owner-draft close needs a reason')

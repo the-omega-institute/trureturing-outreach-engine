@@ -12,7 +12,7 @@ use outreach_canon::{
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 16] = [
+pub const INPUT_PREFIXES: [&str; 17] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -23,6 +23,7 @@ pub const INPUT_PREFIXES: [&str; 16] = [
     "prompt-requeue-",
     "failed-requeue-",
     "owner-draft-close-",
+    "shortnote-reopen-",
     "firstcontact-rederive-",
     "pool-adopt-",
     "independent-review-reset-",
@@ -86,6 +87,8 @@ pub struct InputAsset {
 }
 const CLOSE_UNAVAILABLE: &str = "Owner-draft mailbox read failed";
 pub type CloseObservation<'a> = dyn Fn(&str, &str) -> Option<Value> + 'a;
+pub type NoteReleaseRead<'a> = dyn Fn(&str) -> Result<Value> + 'a;
+pub type PendingMailJournal<'a> = dyn Fn(&BTreeSet<String>) -> Result<bool> + 'a;
 pub struct Replay<'a> {
     pub tables: Value,
     undo: Option<Vec<Undo>>,
@@ -101,6 +104,8 @@ pub struct Replay<'a> {
     pub resource: &'a dyn Fn(&Value) -> Result<Vec<u8>>,
     /// Recorded mailbox observations by saved draft ID and Sent Internet Message-ID.
     pub close_observation: Option<&'a CloseObservation<'a>>,
+    pub note_release: Option<&'a NoteReleaseRead<'a>>,
+    pub pending_mail_journal: Option<&'a PendingMailJournal<'a>>,
 }
 enum Undo {
     Append(&'static str, usize),
@@ -123,6 +128,8 @@ impl<'a> Replay<'a> {
             environment,
             resource,
             close_observation: None,
+            note_release: None,
+            pending_mail_journal: None,
             undo: None,
             stage_update_times: std::collections::VecDeque::new(),
             queue_event_times: std::collections::VecDeque::new(),
@@ -454,6 +461,7 @@ impl<'a> Replay<'a> {
             "submission-review-" => self.submission_review(v, secret),
             "prompt-requeue-" => self.prompt_requeue(v),
             "failed-requeue-" => self.failed_requeue(v, secret),
+            "shortnote-reopen-" => self.shortnote_reopen(v, secret),
             "firstcontact-rederive-" => {
                 let row = self.task(&v["task_id"])?;
                 let entries = crate::delivery::journal_entries(self);
@@ -508,6 +516,77 @@ impl<'a> Replay<'a> {
             "mathesis-" => self.mathesis(v, secret),
             _ => Err(Error::new("Unknown input family")),
         }
+    }
+
+    fn shortnote_reopen(&mut self, envelope: &Value, key: &[u8]) -> Result<()> {
+        use crate::shortnote_reopen::{self, Evidence};
+        let event = shortnote_reopen::authorize(envelope, key)?;
+        if self.seen(&event) {
+            return Ok(());
+        }
+        let row = self.task(&envelope["task_id"])?;
+        let plan = shortnote_reopen::plan(
+            &row,
+            envelope,
+            &event,
+            Evidence {
+                rows: self.rows("tasks"),
+                states: self.rows("pipeline_state"),
+                attempts: self.rows("attempts"),
+                items: self.rows("items"),
+                journals: &crate::delivery::journal_entries(self),
+            },
+        )?;
+        if plan.mail_linked {
+            let read = self
+                .pending_mail_journal
+                .ok_or_else(|| Error::new(shortnote_reopen::JOURNAL_UNAVAILABLE))?;
+            let mut known: BTreeSet<_> = self
+                .rows("input_asset_receipts")
+                .iter()
+                .filter_map(|r| r["identity"].as_str().map(str::to_owned))
+                .collect();
+            for row in self.rows("pipeline_state") {
+                if s(&row["key"]).starts_with("send-journal-resolved:")
+                    && row["payload"]["resolution"] == "retired"
+                {
+                    known.insert(input_identity(&row["payload"]["asset"])?);
+                }
+            }
+            require(
+                !read(&known).map_err(|_| Error::new(shortnote_reopen::JOURNAL_UNAVAILABLE))?,
+                shortnote_reopen::JOURNAL_PENDING,
+            )?;
+        }
+        shortnote_reopen::check_publication(
+            &row,
+            plan.publication_identities,
+            self.resource,
+            self.note_release,
+        )?;
+        if !array(&plan.artifacts["sha256"]).is_empty() {
+            self.set_state(
+                &format!("{}{event}", shortnote_reopen::ARTIFACT_PREFIX),
+                plan.artifacts,
+            )?;
+        }
+        let mut data = row["data"].clone();
+        data["review"] = plan.review;
+        self.apply_change(transitions::review_change(
+            &row, data, &event, false, self.now,
+        )?)?;
+        for id in plan.mathesis {
+            let child = self.task(&id)?;
+            let data = shortnote_reopen::supersede(&child, envelope)?;
+            self.update(&child, "superseded", data)?;
+        }
+        for id in plan.mail {
+            let mail = self.task(&id)?;
+            let mut data = mail["data"].clone();
+            data["reason"] = string(shortnote_reopen::MAIL_HOLD);
+            self.update(&mail, "held", data)?;
+        }
+        self.control(envelope)
     }
     fn journal_resolution(&mut self, v: &Value, key: &[u8]) -> Result<()> {
         crate::send_journal::authorize_resolution(v, std::str::from_utf8(key).unwrap_or(""))?;
@@ -1422,8 +1501,14 @@ impl<'a> Replay<'a> {
             .iter()
             .map(|a| input_identity(&a.metadata))
             .collect::<Result<_>>()?;
-        self.rows_mut("input_asset_receipts")?
-            .retain(|r| identities.contains(s(&r["identity"])));
+        self.rows_mut("input_asset_receipts")?.retain(|r| {
+            let identity = s(&r["identity"]);
+            identities.contains(identity)
+                || outreach_canon::parse(identity).is_ok_and(|asset| {
+                    let name = s(&asset[1]);
+                    name.starts_with("send-journal-") || name.starts_with("cma-journal-")
+                })
+        });
         for a in &assets {
             if rejected[s(&a.metadata["digest"])]["attempts"]
                 .as_i64()
@@ -1473,6 +1558,7 @@ impl<'a> Replay<'a> {
                         "prompt-requeue-",
                         "failed-requeue-",
                         "owner-draft-close-",
+                        "shortnote-reopen-",
                         "firstcontact-rederive-",
                         "pool-adopt-",
                         "independent-review-reset-",
@@ -1491,7 +1577,9 @@ impl<'a> Replay<'a> {
                 Ok(false) => {}
                 Err(e) => {
                     let mut error = e.to_string().chars().take(300).collect::<String>();
-                    if truth(&a.metadata["digest"])
+                    if family == "shortnote-reopen-" && crate::shortnote_reopen::retryable(&error) {
+                        failed.insert(sha.to_owned());
+                    } else if truth(&a.metadata["digest"])
                         && !(family == "owner-draft-close-" && error == CLOSE_UNAVAILABLE)
                     {
                         failed.insert(sha.to_owned());
@@ -1803,6 +1891,584 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 mod revision_tests {
     use super::*;
     const REDERIVE_KEY: &[u8] = b"synthetic-key";
+
+    fn reopen_envelope(note: &Value) -> Result<Value> {
+        outreach_canon::sign_envelope(
+            &object([
+                ("schema_version", 1.into()),
+                ("action", string("shortnote-reopen")),
+                ("task_id", note["id"].clone()),
+                ("revision", note["revision"].clone()),
+                ("request_hash", note["request_hash"].clone()),
+                ("result_hash", string(digest(&note["data"]["result"])?)),
+                ("reason", string("Credit the invented lemma.")),
+            ]),
+            REDERIVE_KEY,
+        )
+    }
+
+    fn reopen_asset(note: &Value) -> Result<InputAsset> {
+        let raw = canonical(&reopen_envelope(note)?)?.into_bytes();
+        Ok(InputAsset {
+            metadata: object([
+                ("id", 1.into()),
+                ("name", string("shortnote-reopen-invented.json")),
+                ("digest", string(format!("sha256:{}", sha256(&raw)))),
+            ]),
+            raw,
+        })
+    }
+
+    fn reopen_note() -> Result<Value> {
+        let mut note = outreach_canon::parse(
+            r#"{"id":"shortnote-invented","kind":"shortnote","state":"handoff-ready","revision":2,
+                "request_hash":"invented","request":{"inputs":{}},"data":{
+                "review":{"verdict":"PASS"},"result":{"artifacts":[{"name":"note.pdf","role":"note-pdf"}]}}}"#,
+        )?;
+        note["data"]["result"]["artifacts"][0]["sha256"] = string(sha256(b"invented note"));
+        Ok(note)
+    }
+
+    #[test]
+    fn reopened_artifacts_require_a_current_pass() -> Result<()> {
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let mut note = reopen_note()?;
+        let artifact = |name: &str, raw: &[u8]| {
+            object([("name", string(name)), ("sha256", string(sha256(raw)))])
+        };
+        let pdf = artifact("note.pdf", b"invented note");
+        let proof = artifact("proof.lean", b"theorem invented : True := trivial");
+        let obsolete = artifact("obsolete.pdf", b"obsolete");
+        note["data"]["result"]["artifacts"] =
+            vec![pdf.clone(), proof.clone(), obsolete.clone()].into();
+        replay.rows_mut("tasks")?.push(note.clone());
+        replay.apply("shortnote-reopen-", &reopen_envelope(&note)?, REDERIVE_KEY)?;
+        for (state, shared, is_revision) in [
+            ("handoff-ready", proof.clone(), true),
+            ("approved", pdf.clone(), true),
+            ("verified", pdf.clone(), false),
+        ] {
+            let mut successor = reopen_note()?;
+            successor["id"] = string("shortnote-invented-later");
+            successor["state"] = string(state);
+            successor["request"]["workflow_hash"] = string("invented-workflow");
+            if is_revision {
+                successor["request"]["inputs"]["automation_parent"] = object([
+                    ("task_id", note["id"].clone()),
+                    ("result_hash", string(digest(&note["data"]["result"])?)),
+                    ("purpose", string("revision")),
+                ]);
+            }
+            successor["data"]["result"]["artifacts"] =
+                vec![shared.clone(), artifact("new-file", b"revised")].into();
+            successor["data"]["review"]["binding"] = object([
+                ("task_id", successor["id"].clone()),
+                (
+                    "workflow_hash",
+                    successor["request"]["workflow_hash"].clone(),
+                ),
+                ("result_hash", string(digest(&successor["data"]["result"])?)),
+            ]);
+            let packet = |file: &Value| {
+                object([(
+                    "attachments",
+                    vec![object([
+                        ("name", file["name"].clone()),
+                        ("content_sha256", file["sha256"].clone()),
+                    ])]
+                    .into(),
+                )])
+            };
+            let states = replay.rows("pipeline_state");
+            let mut rows = replay.rows("tasks").to_vec();
+            rows.push(successor.clone());
+            crate::shortnote_reopen::attachment_gate(&packet(&shared), states, &rows)?;
+            assert_eq!(
+                crate::shortnote_reopen::attachment_gate(&packet(&obsolete), states, &rows)
+                    .unwrap_err()
+                    .to_string(),
+                crate::shortnote_reopen::MAIL_HOLD
+            );
+            successor["data"]["result"]["report"] = string("Changed after PASS");
+            *rows.last_mut().unwrap() = successor;
+            assert_eq!(
+                crate::shortnote_reopen::attachment_gate(&packet(&shared), states, &rows)
+                    .unwrap_err()
+                    .to_string(),
+                crate::shortnote_reopen::MAIL_HOLD
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_shortnote_reopen_cases() -> Result<()> {
+        let cases = outreach_canon::parse(include_str!("../../../parity/shortnote_reopen.json"))?;
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let attachment = outreach_canon::parse(
+            r#"{"name":"invented.pdf","content_b64":"aW52ZW50ZWQgbm90ZQ=="}"#,
+        )?;
+        for case in array(&cases) {
+            let name = s(&case["name"]);
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+            replay.restore()?;
+            let mut note = reopen_note()?;
+            for (key, value) in case["note"].as_object().into_iter().flatten() {
+                note["data"][key] = value.clone();
+            }
+            if case["later_problem"] == true {
+                note["request"]["inputs"]["problem_id"] = string("invented-problem");
+            }
+            replay.rows_mut("tasks")?.push(note.clone());
+            if case["later_problem"] == true {
+                let mut later = note.clone();
+                later["id"] = string("shortnote-invented-later");
+                replay.rows_mut("tasks")?.push(later);
+            }
+            if !case["mathesis_state"].is_null() {
+                let mut child = outreach_canon::parse(
+                    r#"{"id":"mathesis-invented","kind":"mathesis","revision":2,"request":{
+                      "inputs":{"pipeline":{"note_task_id":"shortnote-invented"}}},"data":{}}"#,
+                )?;
+                child["state"] = case["mathesis_state"].clone();
+                if case["mathesis"].is_object() {
+                    child["data"] = case["mathesis"].clone();
+                }
+                replay.rows_mut("tasks")?.push(child);
+            }
+            let mut mail = outreach_canon::parse(
+                r#"{"id":"reply-invented","kind":"reply","revision":2,"request":{"inputs":{}},"data":{}}"#,
+            )?;
+            if !case["mail_state"].is_null() {
+                mail["state"] = case["mail_state"].clone();
+                if case["mail"].is_object() {
+                    mail["data"] = case["mail"].clone();
+                }
+                let mut selected = note["data"]["result"]["artifacts"][0].clone();
+                selected["release_tag"] = string("outreach-task-shortnote-invented");
+                match s(&case["link"]) {
+                    "attachment" => {
+                        mail["data"]["result"]["packet"]["attachments"] =
+                            vec![attachment.clone()].into()
+                    }
+                    "malformed" => {
+                        mail["data"]["result"]["packet"]["attachments"] =
+                            vec![object([("content_b64", string("?"))])].into()
+                    }
+                    "selected_inputs" => {
+                        mail["request"]["inputs"]["selected_inputs"] = vec![selected].into()
+                    }
+                    "thread_inputs" => {
+                        mail["data"]["thread_inputs"]["selected_inputs"] = vec![selected].into()
+                    }
+                    _ => panic!("unexpected link in {name}"),
+                }
+                replay.rows_mut("tasks")?.push(mail.clone());
+            }
+            if !case["attempt"].is_null() {
+                replay.tables["attempts"]["rows"] = vec![object([
+                    ("item", mail["id"].clone()),
+                    ("status", case["attempt"].clone()),
+                ])]
+                .into();
+            }
+            if !case["item"].is_null() {
+                replay.tables["items"]["rows"] = vec![object([
+                    ("id", mail["id"].clone()),
+                    ("state", case["item"].clone()),
+                ])]
+                .into();
+            }
+            if case["barrier"] == true {
+                replay.set_state("send-journal-quarantine:invented", object([]))?;
+            }
+            if case["selection"] == true {
+                replay.set_state(
+                    "publication-selection:invented",
+                    object([
+                        (
+                            "package_id",
+                            note["data"]["result"]["artifacts"][0]["sha256"].clone(),
+                        ),
+                        ("decisions", object([("doi", string("10.5555/invented"))])),
+                    ]),
+                )?;
+            }
+            let reads = std::cell::Cell::new(0);
+            let inventory = |_: &BTreeSet<String>| {
+                reads.set(reads.get() + 1);
+                Ok(false)
+            };
+            replay.pending_mail_journal = Some(&inventory);
+            let before = replay.tables.clone();
+            let result = replay.apply("shortnote-reopen-", &reopen_envelope(&note)?, REDERIVE_KEY);
+            if let Some(expected) = case["error"].as_str() {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected), "{name}: {error}");
+                assert_eq!(
+                    crate::shortnote_reopen::retryable(&error),
+                    case["retryable"] == true,
+                    "{name}"
+                );
+                assert_eq!(replay.tables, before, "{name}");
+                continue;
+            }
+            result.unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(replay.task(&note["id"])?["state"], "bounced", "{name}");
+            if !case["mathesis_after"].is_null() {
+                assert_eq!(
+                    replay.task(&string("mathesis-invented"))?["state"],
+                    case["mathesis_after"],
+                    "{name}"
+                );
+            }
+            if !case["mail_after"].is_null() {
+                assert_eq!(
+                    replay.task(&mail["id"])?["state"],
+                    case["mail_after"],
+                    "{name}"
+                );
+                assert_eq!(
+                    reads.get(),
+                    usize::from(case["link"] != "malformed"),
+                    "{name}"
+                );
+                if case["link"] == "attachment" {
+                    let packet = &mail["data"]["result"]["packet"];
+                    let error = crate::shortnote_reopen::attachment_gate(
+                        packet,
+                        replay.rows("pipeline_state"),
+                        replay.rows("tasks"),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                    assert_eq!(error, crate::shortnote_reopen::MAIL_HOLD, "{name}");
+                }
+            }
+        }
+        assert!(crate::shortnote_reopen::reason(&string("\u{1c}\u{1d}\u{1e}\u{1f}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_journal_hook_retries_until_reconciled() -> Result<()> {
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let note = reopen_note()?;
+        let asset = reopen_asset(&note)?;
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        replay.rows_mut("tasks")?.push(note.clone());
+        replay.rows_mut("tasks")?.push(outreach_canon::parse(
+            r#"{"id":"reply-invented","kind":"reply","state":"queued","revision":1,
+                "request":{"inputs":{"selected_inputs":[{"release_tag":"outreach-task-shortnote-invented"}]}},
+                "data":{}}"#,
+        )?);
+        let failing = |_: &BTreeSet<String>| Err(Error::new("invented read failure"));
+        let waiting = |_: &BTreeSet<String>| Ok(true);
+        for (hook, expected) in [
+            (None, crate::shortnote_reopen::JOURNAL_UNAVAILABLE),
+            (
+                Some(&failing as &PendingMailJournal<'_>),
+                crate::shortnote_reopen::JOURNAL_UNAVAILABLE,
+            ),
+            (Some(&waiting), crate::shortnote_reopen::JOURNAL_PENDING),
+        ] {
+            replay.pending_mail_journal = hook;
+            for _ in 0..3 {
+                let errors = replay.ingest(std::slice::from_ref(&asset), REDERIVE_KEY)?;
+                assert_eq!(array(&errors).len(), 1);
+                assert_eq!(errors[0]["error"], expected);
+                assert!(replay.state_ref("ingest_rejected").is_null());
+                assert!(replay.rows("input_asset_receipts").is_empty());
+                assert_eq!(replay.task(&note["id"])?["state"], "handoff-ready");
+            }
+        }
+        replay.pending_mail_journal = Some(&|_| Ok(false));
+        assert!(array(&replay.ingest(&[asset], REDERIVE_KEY)?).is_empty());
+        assert_eq!(replay.task(&note["id"])?["state"], "bounced");
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_release_hook_checks_artifact_and_checkpoint_revisions() -> Result<()> {
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let metadata = br#"{"id":"invented","revision":2}"#;
+        let note_release = std::cell::RefCell::new(Value::Null);
+        let read = |tag: &str| {
+            assert_eq!(tag, "short-note-invented");
+            Ok(note_release.borrow().clone())
+        };
+        let failing = |_: &str| Err(Error::new("invented read failure"));
+        for source in ["artifact", "shortnote", "mathesis"] {
+            let mut note = reopen_note()?;
+            let checkpoint = outreach_canon::parse(
+                r#"{"note_id":"invented","revision":2,"phase":"preparing"}"#,
+            )?;
+            let resource = |_: &Value| Ok(metadata.to_vec());
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &resource);
+            replay.restore()?;
+            if source == "artifact" {
+                note["data"]["result"]["artifacts"][0] = object([
+                    ("name", string("note-v2.json")),
+                    ("bytes", metadata.len().into()),
+                    ("sha256", string(sha256(metadata))),
+                ]);
+            } else if source == "shortnote" {
+                note["data"]["publication_loop"] = checkpoint.clone();
+            }
+            replay.rows_mut("tasks")?.push(note.clone());
+            if source == "mathesis" {
+                let mut child = outreach_canon::parse(
+                    r#"{"id":"mathesis-invented","kind":"mathesis","state":"handoff-ready",
+                    "revision":2,"request":{"inputs":{"pipeline":{"note_task_id":"shortnote-invented"}}},
+                    "data":{"cleanup":{"deleted":true}}}"#,
+                )?;
+                child["data"]["publication_loop"] = checkpoint;
+                child["data"]["publication_loop"]["phase"] = string("pending");
+                replay.rows_mut("tasks")?.push(child);
+            }
+            let asset = reopen_asset(&note)?;
+            for (hook, expected) in [
+                (None, "Short-note release inventory is unavailable"),
+                (
+                    Some(&failing as &NoteReleaseRead<'_>),
+                    crate::shortnote_reopen::PUBLICATION_UNAVAILABLE,
+                ),
+            ] {
+                replay.note_release = hook;
+                for _ in 0..3 {
+                    let errors = replay.ingest(std::slice::from_ref(&asset), REDERIVE_KEY)?;
+                    assert_eq!(errors[0]["error"], expected, "{source}");
+                    assert!(replay.state_ref("ingest_rejected").is_null());
+                    assert!(replay.rows("input_asset_receipts").is_empty());
+                }
+            }
+            replay.note_release = Some(&read);
+            let draft = outreach_canon::parse(
+                r#"{"schema_version":"short-note-state.v1","id":"invented",
+                    "versions":{"2":{"record_id":77}}}"#,
+            )?;
+            *note_release.borrow_mut() = object([
+                ("body", string(canonical(&draft)?)),
+                ("assets", Value::Array(vec![])),
+            ]);
+            let envelope = reopen_envelope(&note)?;
+            let before = replay.tables.clone();
+            let error = replay
+                .apply("shortnote-reopen-", &envelope, REDERIVE_KEY)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("public record or DOI"),
+                "{source}: {error}"
+            );
+            assert_eq!(replay.tables, before);
+            let request = b"{\n  \"action\": \"publish\",\n  \"id\": \"invented\",\n  \"revision\": 2,\n  \"schema_version\": \"short-note-request.v1\"\n}\n";
+            *note_release.borrow_mut() = object([
+                (
+                    "body",
+                    string("Versioned short-note artifacts and publication receipts."),
+                ),
+                (
+                    "assets",
+                    vec![object([(
+                        "name",
+                        string(format!("request-{}.json", &sha256(request)[..24])),
+                    )])]
+                    .into(),
+                ),
+            ]);
+            let error = replay
+                .apply("shortnote-reopen-", &envelope, REDERIVE_KEY)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("publication has already been queued"),
+                "{source}: {error}"
+            );
+            assert_eq!(replay.tables, before);
+            *note_release.borrow_mut() = Value::Null;
+            assert!(
+                array(&replay.ingest(&[asset], REDERIVE_KEY)?).is_empty(),
+                "{source}"
+            );
+            assert_eq!(replay.task(&note["id"])?["state"], "bounced");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_receipt_survives_ingest_for_reopen() -> Result<()> {
+        use outreach_canon::{SerializeOptions, dumps, parse, sign_envelope};
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut tables = parse(
+            r#"{"tasks":{"rows":[
+            {"id":"shortnote-invented","kind":"shortnote","state":"handoff-ready","revision":4,
+             "request_hash":"invented-request","request":{"inputs":{}},
+             "data":{"result":{"outcome":"completed"},"review":{"verdict":"PASS"}}},
+            {"id":"reply-invented","kind":"reply","state":"awaiting-mailbox","revision":2,
+             "request":{"kind":"reply","inputs":{"note_sources":[]}},"data":{}}
+        ]}}"#,
+        )?;
+        let rows = tables["tasks"]["rows"].as_array_mut().unwrap();
+        let hash = digest(&rows[0]["data"]["result"])?;
+        rows[1]["request"]["inputs"]["note_sources"] = Value::Array(vec![object([
+            ("task_id", string("shortnote-invented")),
+            ("result_hash", string(&hash)),
+        ])]);
+        let envelope = sign_envelope(
+            &object([
+                ("schema_version", 1.into()),
+                ("action", string("shortnote-reopen")),
+                ("task_id", string("shortnote-invented")),
+                ("revision", 4.into()),
+                ("request_hash", string("invented-request")),
+                ("result_hash", string(&hash)),
+                ("reason", string("Credit the invented lemma.")),
+            ]),
+            REDERIVE_KEY,
+        )?;
+        // A send journal already checkpointed (receipted) by delivery.
+        let journal = object([
+            ("id", 77.into()),
+            ("name", string("send-journal-invented.json")),
+            ("digest", string(format!("sha256:{}", "a".repeat(64)))),
+        ]);
+        let journal_id = input_identity(&journal)?;
+        let seen_ids = std::cell::RefCell::new(Vec::<bool>::new());
+        let check = |known: &BTreeSet<String>| {
+            seen_ids.borrow_mut().push(known.contains(&journal_id));
+            Ok(!known.contains(&journal_id))
+        };
+        let resource = |_: &Value| Ok(vec![]);
+        let raw = dumps(&envelope, SerializeOptions::default())?.into_bytes();
+        let asset = InputAsset {
+            metadata: object([
+                ("id", 5.into()),
+                ("name", string("shortnote-reopen-probe.json")),
+                ("digest", string(format!("sha256:{}", sha256(&raw)))),
+            ]),
+            raw,
+        };
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &resource);
+        replay.restore()?;
+        replay.pending_mail_journal = Some(&check);
+        replay.rows_mut("input_asset_receipts")?.push(object([
+            ("identity", string(&journal_id)),
+            ("generation", 1.into()),
+        ]));
+        let mut cma = journal.clone();
+        cma["name"] = string("cma-journal-invented.json");
+        replay.receipt(&cma)?;
+        let errors = replay.ingest(&[asset], REDERIVE_KEY)?;
+        assert!(array(&errors).is_empty(), "{errors}");
+        assert_eq!(*seen_ids.borrow(), vec![true]);
+        assert_eq!(replay.rows("tasks")[0]["state"], "bounced");
+        assert!(
+            replay
+                .rows("input_asset_receipts")
+                .iter()
+                .any(|row| { row["identity"] == input_identity(&cma).unwrap() })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operator_reopens_exact_note_and_replays_atomically() -> Result<()> {
+        use outreach_canon::{parse, sign_envelope};
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut tables = parse(
+            r#"{"tasks":{"rows":[
+            {"id":"shortnote-invented","kind":"shortnote","state":"handoff-ready","revision":4,
+             "request_hash":"invented-request","request":{"inputs":{}},
+             "data":{"result":{"outcome":"completed"},"review":{"verdict":"PASS"}}},
+            {"id":"mathesis-invented","kind":"mathesis","state":"queued","revision":2,
+             "request":{"inputs":{"pipeline":{"note_task_id":"shortnote-invented"}}},"data":{}},
+            {"id":"reply-invented","kind":"reply","state":"awaiting-mailbox","revision":2,
+             "request":{"kind":"reply","inputs":{"note_sources":[]}},"data":{}}
+        ]}}"#,
+        )?;
+        let rows = tables["tasks"]["rows"].as_array_mut().unwrap();
+        let hash = digest(&rows[0]["data"]["result"])?;
+        rows[2]["request"]["inputs"]["note_sources"] = Value::Array(vec![object([
+            ("task_id", string("shortnote-invented")),
+            ("result_hash", string(&hash)),
+        ])]);
+        let envelope = sign_envelope(
+            &object([
+                ("schema_version", 1.into()),
+                ("action", string("shortnote-reopen")),
+                ("task_id", string("shortnote-invented")),
+                ("revision", 4.into()),
+                ("request_hash", string("invented-request")),
+                ("result_hash", string(&hash)),
+                ("reason", string("Credit the invented lemma.")),
+            ]),
+            REDERIVE_KEY,
+        )?;
+
+        let mut refused = tables.clone();
+        refused["tasks"]["rows"].as_array_mut().unwrap()[2]["data"]["sent_receipt"] =
+            object([("remote_id", string("invented-sent"))]);
+        let resource = |_: &Value| Ok(vec![]);
+        let mut replay = Replay::new(refused, 0, 1.0, &env, &resource);
+        replay.restore()?;
+        let before = replay.tables.clone();
+        let err = replay
+            .apply("shortnote-reopen-", &envelope, REDERIVE_KEY)
+            .unwrap_err();
+        assert!(err.to_string().contains("Mail already sent"));
+        assert_eq!(replay.tables, before);
+
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &resource);
+        replay.restore()?;
+        replay.pending_mail_journal = Some(&|_| Ok(false));
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        let rows = replay.rows("tasks");
+        assert_eq!(rows[0]["state"], "bounced");
+        assert_eq!(
+            rows[0]["data"]["review"]["operator_reopen"],
+            digest(&envelope)?
+        );
+        assert_eq!(rows[1]["state"], "superseded");
+        assert_eq!(rows[1]["data"]["reason"], envelope["reason"]);
+        assert!(
+            transitions::source_gate(&rows[2]["request"], &Value::Null, rows)
+                .unwrap_err()
+                .to_string()
+                .contains("exact PASS")
+        );
+        let before = replay.tables.clone();
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.tables, before);
+        Ok(())
+    }
 
     fn rederive_fixture() -> Result<(Environment<'static>, Value, Value)> {
         use outreach_canon::{parse, sign_envelope};

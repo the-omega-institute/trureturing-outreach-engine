@@ -1011,13 +1011,16 @@ class Tasks:
                 requests = pending_requests(row['data']['result'])
                 if requests:
                     data['formalization_requests'] = requests
-            state=row['state'] if rebind else {'PASS':'approved','BOUNCE':'bounced','HOLD':'held'}[envelope['verdict']]
-            self.db.execute('UPDATE tasks SET state=?,revision=revision+1,data=?,updated=? WHERE id=?',
-                            (state,canonical(data),self.clock(),row['id']))
-            self.db.execute('INSERT INTO control_events VALUES(?,?)',(event_id,canonical(envelope)))
-            self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
-                            (row['id'],state,row['revision']+1,self.clock(),canonical({'review':event_id})))
+            self._review_transition(row, data, envelope, event_id, rebind=rebind)
         return self.get(row['id'])
+
+    def _review_transition(self, row, data, envelope, event_id, *, rebind=False):
+        state = row['state'] if rebind else {'PASS':'approved','BOUNCE':'bounced','HOLD':'held'}[data['review']['verdict']]
+        self.db.execute('UPDATE tasks SET state=?,revision=revision+1,data=?,updated=? WHERE id=?',
+                        (state,canonical(data),self.clock(),row['id']))
+        self.db.execute('INSERT INTO control_events VALUES(?,?)',(event_id,canonical(envelope)))
+        self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
+                        (row['id'],state,row['revision']+1,self.clock(),canonical({'review':event_id})))
 
     def decision(self,envelope,secret):
         """Record actual user answers or close the reviewed questions."""

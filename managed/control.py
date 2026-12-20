@@ -864,8 +864,12 @@ class Ledger:
                 elif name.startswith('firstcontact-rederive-'):
                     rederive_firstcontact(self.tasks, value, review_secret)
                 elif name.startswith('shortnote-reopen-'):
-                    from .shortnote_reopen import ingest
-                    ingest(self, value, review_secret)
+                    from .shortnote_reopen import ingest, Retryable
+                    try:ingest(self, value, review_secret)
+                    except Retryable as exc:
+                        failed_this_tick.add(asset_digest)
+                        errors.append({'asset':name, 'error':str(exc)})
+                        continue
                 elif name.startswith('pool-adopt-'):
                     adopt_pool_sandbox(self,value,review_secret)
                 elif name.startswith('pool-clear-check-'):

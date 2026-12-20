@@ -1,4 +1,5 @@
 //! Policy for an operator's signed return of an exact short note to its writer.
+use crate::ingest::unstarted;
 use crate::{array, gates, object, s, string, truth, validation::require};
 use outreach_canon::{
     EnvelopeKind, Result, SerializeOptions, Value, digest, dumps, parse_unique, sha256,
@@ -7,12 +8,33 @@ use outreach_canon::{
 
 pub const SCHEMA: &str = "outreach.shortnote-reopen.v1";
 pub const MAIL_HOLD: &str = "Attached short note was reopened and needs a fresh PASS";
+pub(crate) const JOURNAL_UNAVAILABLE: &str = "Mail delivery journal is unavailable";
+pub(crate) const JOURNAL_PENDING: &str =
+    "Mail delivery journal needs reconciliation before reopening";
+pub(crate) const PUBLICATION_UNAVAILABLE: &str = "Short-note publication evidence is unavailable";
+const RELEASE_UNAVAILABLE: &str = "Short-note release inventory is unavailable";
+const EXECUTION_PENDING: &str = "Linked Mathesis execution needs reconciliation before reopening";
+const MAIL_PENDING: &str = "Mail delivery or an owner draft needs reconciliation before reopening";
+pub(crate) const ARTIFACT_PREFIX: &str = "shortnote-reopen-artifacts:";
 const REASON_LIMIT: usize = 300;
+
+pub fn retryable(error: &str) -> bool {
+    [
+        JOURNAL_UNAVAILABLE,
+        JOURNAL_PENDING,
+        PUBLICATION_UNAVAILABLE,
+        RELEASE_UNAVAILABLE,
+        EXECUTION_PENDING,
+        MAIL_PENDING,
+    ]
+    .contains(&error)
+}
 
 pub fn reason(value: &Value) -> Result<()> {
     require(
         value.as_str().is_some_and(|reason| {
-            !reason.trim().is_empty() && reason.chars().count() <= REASON_LIMIT
+            !reason.trim_matches(crate::text::whitespace).is_empty()
+                && reason.chars().count() <= REASON_LIMIT
         }),
         "Short-note reopen needs a reason of 1 to 300 characters",
     )
@@ -37,7 +59,22 @@ pub(crate) fn authorize(envelope: &Value, key: &[u8]) -> Result<String> {
     digest(envelope)
 }
 
+fn selected_link(row: &Value, note: &Value) -> bool {
+    let tag = format!("outreach-task-{}", s(&note["id"]));
+    [
+        &row["request"]["inputs"]["selected_inputs"],
+        &row["data"]["thread_inputs"]["selected_inputs"],
+    ]
+    .into_iter()
+    .flat_map(array)
+    .any(|input| input["release_tag"] == tag)
+}
+
 fn linked(row: &Value, note: &Value, hash: &str, mathesis: bool) -> Result<bool> {
+    Ok(declared_link(row, note, hash, mathesis)? || selected_link(row, note))
+}
+
+fn declared_link(row: &Value, note: &Value, hash: &str, mathesis: bool) -> Result<bool> {
     let inputs = &row["request"]["inputs"];
     let pipeline = &inputs["pipeline"];
     let matches = |id: &Value, bound: &Value| {
@@ -65,23 +102,21 @@ fn linked(row: &Value, note: &Value, hash: &str, mathesis: bool) -> Result<bool>
     )
 }
 
-fn attachment_link(row: &Value, note: &Value) -> Result<bool> {
+fn attachment_link(row: &Value, note: &Value) -> bool {
     let data = &row["data"];
     let packet = data
         .get("packet_override")
         .filter(|p| truth(p))
         .unwrap_or(&data["result"]["packet"]);
     let artifacts = array(&note["data"]["result"]["artifacts"]);
-    if artifacts.is_empty() {
-        return Ok(false);
-    }
-    for attachment in array(&packet["attachments"]) {
-        let hash = gates::attachment_hash(attachment)?;
-        if artifacts.iter().any(|artifact| artifact["sha256"] == hash) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    !artifacts.is_empty()
+        && [packet, &data["draft_revision_intent"]["packet"]]
+            .into_iter()
+            .flat_map(|packet| array(&packet["attachments"]))
+            .any(|attachment| {
+                gates::attachment_hash(attachment)
+                    .is_ok_and(|hash| artifacts.iter().any(|artifact| artifact["sha256"] == hash))
+            })
 }
 
 fn check_delivery(row: &Value) -> Result<()> {
@@ -119,11 +154,39 @@ fn check_delivery(row: &Value) -> Result<()> {
     )
 }
 
+fn retired(data: &Value, pool: &[Value]) -> bool {
+    truth(&data["cleanup"]["deleted"])
+        && (!truth(&data["owned_sandbox_id"])
+            || truth(&data["pool_sandbox_id"])
+            || pool
+                .iter()
+                .any(|entry| entry["sandbox_id"] == data["owned_sandbox_id"])
+            || truth(&data["cleanup"]["sandbox_retired"]))
+}
+
+fn check_execution(row: &Value, pool: &[Value]) -> Result<()> {
+    let data = &row["data"];
+    require(
+        !crate::collection::active(&row["state"])
+            && !s(&row["state"]).ends_with("-unknown")
+            && (!truth(&data["agent_id"]) && !truth(&data["owned_sandbox_id"])
+                || retired(data, pool))
+            && !array(&data["execution_history"]).iter().any(|entry| {
+                truth(&entry["agent_id"])
+                    && entry["agent_id"] != data["agent_id"]
+                    && !retired(entry, pool)
+            }),
+        EXECUTION_PENDING,
+    )
+}
+
 pub(crate) struct Plan {
     pub review: Value,
     pub mathesis: Vec<Value>,
     pub mail: Vec<Value>,
     pub mail_linked: bool,
+    pub publication_identities: Vec<Value>,
+    pub artifacts: Value,
 }
 
 pub(crate) fn publication_artifact(row: &Value) -> Option<&Value> {
@@ -145,6 +208,10 @@ fn publication_metadata(artifact: &Value, raw: &str) -> Result<Value> {
     )?;
     let value = parse_unique(raw)?;
     let metadata = value.get("metadata").unwrap_or(&value);
+    publication_identity(metadata)
+}
+
+fn publication_identity(metadata: &Value) -> Result<Value> {
     let id = s(&metadata["id"]);
     require(
         !id.is_empty()
@@ -154,7 +221,24 @@ fn publication_metadata(artifact: &Value, raw: &str) -> Result<Value> {
             && metadata["revision"].as_u64().is_some_and(|n| n > 0),
         "Invalid short-note publication identity",
     )?;
-    Ok(metadata.clone())
+    Ok(object([
+        ("id", metadata["id"].clone()),
+        ("revision", metadata["revision"].clone()),
+    ]))
+}
+
+fn add_checkpoint(row: &Value, identities: &mut Vec<Value>) -> Result<()> {
+    let checkpoint = &row["data"]["publication_loop"];
+    if truth(&checkpoint["note_id"]) && truth(&checkpoint["revision"]) {
+        let identity = publication_identity(&object([
+            ("id", checkpoint["note_id"].clone()),
+            ("revision", checkpoint["revision"].clone()),
+        ]))?;
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_public_release(metadata: &Value, release: &Value) -> Result<()> {
@@ -173,7 +257,7 @@ pub(crate) fn check_public_release(metadata: &Value, release: &Value) -> Result<
         let version = crate::py_str(&metadata["revision"]);
         let entry = &state["versions"][version.as_str()];
         require(
-            !truth(&entry["publication"]) && !truth(&entry["doi"]),
+            !truth(&entry["publication"]) && !truth(&entry["doi"]) && !truth(&entry["record_id"]),
             "Short-note version already has a public record or DOI",
         )?;
     }
@@ -192,10 +276,7 @@ pub(crate) fn check_public_release(metadata: &Value, release: &Value) -> Result<
         },
     )? + "\n";
     let name = format!("request-{}.json", &sha256(raw.as_bytes())[..24]);
-    require(
-        release["assets"].is_array(),
-        "Short-note release inventory is unavailable",
-    )?;
+    require(release["assets"].is_array(), RELEASE_UNAVAILABLE)?;
     require(
         !array(&release["assets"])
             .iter()
@@ -206,21 +287,65 @@ pub(crate) fn check_public_release(metadata: &Value, release: &Value) -> Result<
 
 pub(crate) fn check_publication(
     row: &Value,
+    mut identities: Vec<Value>,
     resource: &dyn Fn(&Value) -> Result<Vec<u8>>,
     release: Option<&crate::ingest::NoteReleaseRead<'_>>,
 ) -> Result<()> {
     if let Some(artifact) = publication_artifact(row) {
-        let raw = resource(artifact)?;
+        let raw =
+            resource(artifact).map_err(|_| outreach_canon::Error::new(PUBLICATION_UNAVAILABLE))?;
         let metadata = publication_metadata(
             artifact,
             std::str::from_utf8(&raw)
                 .map_err(|_| outreach_canon::Error::new("Invalid reviewed publication identity"))?,
         )?;
+        if !identities.contains(&metadata) {
+            identities.push(metadata);
+        }
+    }
+    for metadata in identities {
         let tag = format!("short-note-{}", s(&metadata["id"]));
-        let read = release.ok_or_else(|| {
-            outreach_canon::Error::new("Short-note release inventory is unavailable")
-        })?;
-        check_public_release(&metadata, &read(&tag)?)?;
+        let read = release.ok_or_else(|| outreach_canon::Error::new(RELEASE_UNAVAILABLE))?;
+        let observed =
+            read(&tag).map_err(|_| outreach_canon::Error::new(PUBLICATION_UNAVAILABLE))?;
+        check_public_release(&metadata, &observed)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn attachment_gate(packet: &Value, states: &[Value], rows: &[Value]) -> Result<()> {
+    let attachments = array(&packet["attachments"]);
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let versions: Vec<_> = states
+        .iter()
+        .filter(|state| s(&state["key"]).starts_with(ARTIFACT_PREFIX))
+        .map(|state| &state["payload"])
+        .collect();
+    if versions.is_empty() {
+        return Ok(());
+    }
+    for item in attachments {
+        let hash = gates::attachment_hash(item)?;
+        for version in &versions {
+            if !array(&version["sha256"]).iter().any(|sha| sha == &hash) {
+                continue;
+            }
+            let current = rows.iter().find(|row| row["id"] == version["task_id"]);
+            let passed = match current {
+                Some(row) => {
+                    ["approved", "handoff-ready", "verified"].contains(&s(&row["state"]))
+                        && crate::transitions::review_current(
+                            row,
+                            &row["request"]["workflow_hash"],
+                        )?
+                        && version["result_hash"] == crate::note_chain::result_hash(row)?
+                }
+                None => false,
+            };
+            require(passed, MAIL_HOLD)?;
+        }
     }
     Ok(())
 }
@@ -292,7 +417,26 @@ pub(crate) fn plan(
         mathesis: vec![],
         mail: vec![],
         mail_linked: false,
+        publication_identities: vec![],
+        artifacts: object([
+            ("task_id", row["id"].clone()),
+            ("result_hash", string(&hash)),
+            (
+                "sha256",
+                array(&data["result"]["artifacts"])
+                    .iter()
+                    .filter_map(|a| a["sha256"].as_str().map(string))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        ]),
     };
+    add_checkpoint(row, &mut plan.publication_identities)?;
+    let pool = evidence
+        .states
+        .iter()
+        .find(|entry| entry["key"] == "sandbox_pool")
+        .map_or(&[][..], |entry| array(&entry["payload"]));
     let barrier = crate::send_journal::barrier(evidence.journals, false);
     for other in evidence.rows {
         if other["id"] == row["id"] {
@@ -306,14 +450,20 @@ pub(crate) fn plan(
                 "Short note is no longer the head of its result line",
             )?,
             "mathesis" if linked(other, row, &hash, true)? => {
+                check_execution(other, pool)?;
                 check_delivery(other)?;
-                if other["state"] != "superseded" {
+                add_checkpoint(other, &mut plan.publication_identities)?;
+                if other["state"] != "superseded"
+                    && ((other["state"] == "queued" && unstarted(other))
+                        || retired(&other["data"], pool))
+                {
                     plan.mathesis.push(other["id"].clone());
                 }
             }
             "reply" | "firstcontact" => {
-                let declared = linked(other, row, &hash, false)?;
-                let attached = !declared && attachment_link(other, row)?;
+                let declared = declared_link(other, row, &hash, false)?;
+                let attached =
+                    !declared && (selected_link(other, row) || attachment_link(other, row));
                 if !declared && !attached {
                     continue;
                 }
@@ -332,13 +482,14 @@ pub(crate) fn plan(
                 require(
                     !truth(&mail["draft_intent"])
                         && !truth(&mail["draft_receipt"])
+                        && !truth(&mail["draft_revision_intent"])
                         && !evidence.attempts.iter().any(|attempt| {
                             attempt["item"] == *id
                                 && !["rejected", "not-sent"].contains(&s(&attempt["status"]))
                         })
                         && barrier["block_all"] != true
                         && !array(&barrier["blocked_tasks"]).contains(id),
-                    "Mail delivery or an owner draft needs reconciliation before reopening",
+                    MAIL_PENDING,
                 )?;
                 // Declared sources already wait at the exact-PASS source gate.
                 // Legacy attachment-only mail needs an explicit hold.
@@ -374,6 +525,14 @@ pub(crate) fn plan(
 }
 
 pub fn request(input: &Value) -> Result<Value> {
+    if input["operation"] == "attachment-gate" {
+        attachment_gate(
+            &input["packet"],
+            array(&input["states"]),
+            array(&input["rows"]),
+        )?;
+        return Ok(Value::Null);
+    }
     if input["operation"] == "reason" {
         reason(&input["reason"])?;
         return Ok(Value::Null);
@@ -427,6 +586,8 @@ pub fn request(input: &Value) -> Result<Value> {
         ("mail", Value::Array(plan.mail)),
         ("mail_linked", plan.mail_linked.into()),
         ("mail_hold", string(MAIL_HOLD)),
+        ("publication_identities", plan.publication_identities.into()),
+        ("artifacts", plan.artifacts),
         (
             "publication_artifact",
             publication_artifact(&input["row"])

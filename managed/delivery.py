@@ -922,6 +922,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
     if config.get('paused') or not config.get('kinds', {}).get(row['kind']):
         return row
     from .note_closure import source_gate
+    from .shortnote_reopen import attachment_gate
     source_gate(row['request'], ledger.tasks, data.get('result'))
     current_packet=data.get('packet_override') or data.get('result', {}).get('packet')
     receipt=data.get('draft_receipt') or {}
@@ -934,6 +935,7 @@ def _advance_draft_revision(ledger, config, root, mailbox, row):
             or not isinstance(new_packet, dict) or digest(new_packet) != new_hash):
         _revision_error(ledger, row, 'Draft revision targets an obsolete draft receipt')
         return ledger.tasks.get(row['id'])
+    attachment_gate(ledger.tasks, new_packet)
     old_remote_id=event.get('old_remote_id') or receipt.get('remote_id')
     if not old_remote_id:
         _revision_error(ledger, row, 'Owner draft receipt has no remote ID; revision not applied')
@@ -1366,6 +1368,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         queue.workflows[row['kind']]=migrated['legacy_hash']
                     source_gate(row['request'],tasks,root);parent_gate(row['request'],tasks);paper_gate(row['request'],root)
                     note_closure.source_gate(row['request'],tasks,data.get('result'))
+                    from .shortnote_reopen import attachment_gate
+                    attachment_gate(tasks, packet)
                     owner_gate(row['request'],root)
                     from .thread_staging import effective_inputs, gate as thread_gate
                     checking_delivery=True

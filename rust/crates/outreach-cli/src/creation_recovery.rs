@@ -173,8 +173,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == outreach_core::shortnote_reopen::SCHEMA {
-        let response = outreach_core::shortnote_reopen::request(&request)
-            .unwrap_or_else(|e| object([("error", e.to_string().into())]));
+        let response = outreach_core::shortnote_reopen::request(&request).unwrap_or_else(|e| {
+            let error = e.to_string();
+            object([
+                (
+                    "retryable",
+                    outreach_core::shortnote_reopen::retryable(&error).into(),
+                ),
+                ("error", error.into()),
+            ])
+        });
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

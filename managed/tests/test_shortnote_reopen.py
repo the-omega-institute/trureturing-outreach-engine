@@ -1,18 +1,22 @@
+"""Run with python3.12 -m unittest discover -s managed/tests -p test_shortnote_reopen.py."""
+
 import base64
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from managed import control, delivery, shortnote_reopen
-from managed.queue import canonical, digest
+from managed.queue import Queue, canonical, digest
 from test_tasks import Releases, request
 
 
 KEY = 'invented-review-key'
 NOTE = 'shortnote-invented'
 REASON = 'Credit the invented lemma and revise the abstract.'
+ATTACHMENT = {'name': 'invented.pdf', 'content_b64': base64.b64encode(b'invented note').decode()}
 
 
 def envelope(note, **changes):
@@ -24,11 +28,12 @@ def envelope(note, **changes):
 
 
 class ShortnoteReopenTests(unittest.TestCase):
-    def fixture(self, kind='shortnote', state='handoff-ready', verdict='PASS', **data):
+    def fixture(self, kind='shortnote', state='handoff-ready', verdict='PASS', inputs=None, **data):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         ledger = control.Ledger(Releases(), folder)
+        ledger.releases.send_journal_assets = lambda: []
         self.addCleanup(ledger.tasks.close)
-        note = ledger.tasks.add(request(NOTE, kind=kind))
+        note = ledger.tasks.add({**request(NOTE, kind=kind), 'inputs': inputs or {}})
         artifact = {'name': 'note.pdf', 'role': 'note-pdf',
                     'sha256': hashlib.sha256(b'invented note').hexdigest()}
         note = ledger.tasks.update(NOTE, note['revision'], state, {
@@ -43,7 +48,12 @@ class ShortnoteReopenTests(unittest.TestCase):
             'note': {'note': result},
             'note_sources': {'note_sources': [{'task_id': NOTE, 'result_hash': digest(result)}]},
             'attachment': {},
+            'selected_inputs': {'selected_inputs': [{**result['artifacts'][0], 'release_tag': 'outreach-task-' + NOTE}]},
+            'thread_inputs': {},
+            'malformed': {},
         }
+        if link == 'thread_inputs':
+            data['thread_inputs'] = links['selected_inputs']
         row = ledger.tasks.add({**value, 'inputs': links[link]})
         return ledger.tasks.update(row['id'], row['revision'], state, data)
 
@@ -59,7 +69,7 @@ class ShortnoteReopenTests(unittest.TestCase):
                 ledger, note = self.fixture(**changes)
                 self.refused(ledger, envelope(note), 'handoff-ready short note with PASS')
         ledger, note = self.fixture()
-        for reason in (' ', 'é' * 301):
+        for reason in (' ', '\u001c\u001d\u001e\u001f', 'é' * 301):
             self.refused(ledger, envelope(note, reason=reason), 'reason of 1 to 300')
         for change in ({'revision': 0}, {'result_hash': '0' * 64}, {'request_hash': '0' * 64}):
             self.refused(ledger, envelope(note, **change), 'request, revision or result changed')
@@ -133,7 +143,8 @@ class ShortnoteReopenTests(unittest.TestCase):
     def test_closes_all_three_mathesis_link_shapes(self):
         for link, state in (('pipeline', 'queued'), ('note', 'revising'), ('note_sources', 'awaiting-review')):
             ledger, note = self.fixture()
-            row = self.add_linked(ledger, note, 'mathesis', state, link)
+            data = {} if state == 'queued' else {'cleanup': {'deleted': True}}
+            row = self.add_linked(ledger, note, 'mathesis', state, link, **data)
             value = envelope(note)
             shortnote_reopen.ingest(ledger, value, KEY)
             later = ledger.tasks.get(row['id'])
@@ -166,10 +177,175 @@ class ShortnoteReopenTests(unittest.TestCase):
         reply_result['note_sources'] = [{'task_id': NOTE, 'result_hash': digest(result)}]
         reply = harness.review(reply, reply_result)
         tasks.update(reply['id'], reply['revision'], 'awaiting-mailbox', reply['data'])
+        ledger.releases.send_journal_assets = lambda: []
         shortnote_reopen.ingest(ledger, envelope(note), KEY)
+        del ledger.releases.send_journal_assets
         mailbox = Mailbox()
         with patch('managed.control.workflow', return_value=reply['request']['workflow_hash']):
             delivery.advance(ledger, harness.cfg, harness.root, mailbox)
         self.assertEqual(mailbox.calls, [])
         self.assertFalse(tasks.delivery_attempted(reply['id']))
         self.assertIn('exact PASS', tasks.get(reply['id'])['data']['last_error'])
+
+    def test_shared_reopen_cases(self):
+        cases = json.loads((Path(__file__).resolve().parents[2] / 'rust/parity/shortnote_reopen.json').read_text())
+        for case in cases:
+            with self.subTest(case=case['name']):
+                inputs = {'problem_id': 'invented-problem'} if case.get('later_problem') else {}
+                ledger, note = self.fixture(inputs=inputs, **case.get('note', {}))
+                tasks = ledger.tasks
+                if inputs:
+                    tasks.add({**request(NOTE + '-later', kind='shortnote'), 'inputs': inputs})
+                if state := case.get('mathesis_state'):
+                    child = self.add_linked(ledger, note, 'mathesis', state, **case.get('mathesis', {}))
+                if state := case.get('mail_state'):
+                    data = case.get('mail', {}).copy()
+                    if case['link'] == 'attachment':
+                        data['result'] = {'packet': {'attachments': [ATTACHMENT]}}
+                    elif case['link'] == 'malformed':
+                        data['result'] = {'packet': {'attachments': [{'content_b64': '?'}]}}
+                    mail = self.add_linked(ledger, note, 'reply', state, case['link'], **data)
+                    if 'item' in case or 'attempt' in case:
+                        Queue(tasks.path, {'reply': mail['request']['workflow_hash']}, connection=tasks.db)
+                        tasks.db.execute('INSERT INTO items VALUES(?,?,1,?,?)',
+                                         (mail['id'], case.get('item', 'sending'), 'reply', ''))
+                    if 'attempt' in case:
+                        tasks.db.execute("INSERT INTO attempts VALUES(?,'invented','mail',?,1,1,'','','')",
+                                         (mail['id'], case['attempt']))
+                if case.get('barrier'):
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                     ('send-journal-quarantine:invented', '{}'))
+                if case.get('selection'):
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('publication-selection:invented',
+                        canonical({'package_id': note['data']['result']['artifacts'][0]['sha256'],
+                                   'decisions': {'doi': '10.5555/invented'}})))
+                value = envelope(note)
+                if 'error' in case:
+                    self.refused(ledger, value, case['error'])
+                    if case.get('retryable'):
+                        with self.assertRaises(shortnote_reopen.Retryable):
+                            shortnote_reopen.ingest(ledger, value, KEY)
+                    continue
+                plan = shortnote_reopen.preflight(ledger, value, KEY)
+                if 'mail_state' in case:
+                    self.assertEqual(plan['mail_linked'], case['link'] != 'malformed')
+                shortnote_reopen.ingest(ledger, value, KEY)
+                self.assertEqual(tasks.get(NOTE)['state'], 'bounced')
+                if 'mathesis_after' in case:
+                    self.assertEqual(tasks.get(child['id'])['state'], case['mathesis_after'])
+                if 'mail_after' in case:
+                    self.assertEqual(tasks.get(mail['id'])['state'], case['mail_after'])
+                    if case['link'] == 'attachment':
+                        with self.assertRaisesRegex(ValueError, 'needs a fresh PASS'):
+                            shortnote_reopen.attachment_gate(tasks, data['result']['packet'])
+
+    def test_waits_for_journal_without_consuming_control(self):
+        ledger, note = self.fixture()
+        self.add_linked(ledger, note, 'reply', 'awaiting-mailbox')
+        journal = {'id': 77, 'name': 'send-journal-invented.json', 'digest': 'sha256:' + 'a' * 64}
+        value = envelope(note)
+        name = 'shortnote-reopen-' + digest(value) + '.json'
+        ledger.releases.assets[name] = canonical(value).encode()
+        del ledger.releases.send_journal_assets
+        for _ in range(3):
+            self.assertIn('journal is unavailable', ledger.ingest(KEY)[0]['error'])
+        ledger.releases.send_journal_assets = Mock(side_effect=RuntimeError('invented read failure'))
+        for _ in range(3):
+            self.assertIn('journal is unavailable', ledger.ingest(KEY)[0]['error'])
+        ledger.releases.send_journal_assets = lambda: [journal]
+        for _ in range(3):
+            self.assertIn('needs reconciliation', ledger.ingest(KEY)[0]['error'])
+        self.assertEqual(control.ingest_rejections(ledger.tasks), {})
+        self.assertEqual(ledger.tasks.get(NOTE)['state'], 'handoff-ready')
+        ledger.receipt_input(journal)
+        cma = {**journal, 'id': 78, 'name': 'cma-journal-invented.json'}
+        ledger.receipt_input(cma)
+        self.assertEqual(ledger.ingest(KEY), [])
+        self.assertEqual(ledger.tasks.get(NOTE)['state'], 'bounced')
+        self.assertIn(control.input_identity(journal), ledger.ingestion_receipts())
+        self.assertIn(control.input_identity(cma), ledger.ingestion_receipts())
+
+    def test_inherited_attachment_blocks_send_and_draft_save(self):
+        from test_automation import AutomationTests, Mailbox
+
+        for state, route in (('awaiting-mailbox', 'auto'), ('owner-draft', 'owner')):
+            with self.subTest(state=state):
+                harness = AutomationTests()
+                harness.setUp()
+                self.addCleanup(harness.doCleanups)
+                self.addCleanup(harness.tearDown)
+                ledger = harness.ledger
+                tasks = ledger.tasks
+                note = tasks.add(request(NOTE, kind='shortnote'))
+                note = tasks.update(NOTE, note['revision'], 'handoff-ready', {
+                    'review': {'verdict': 'PASS'}, 'result': {
+                        'artifacts': [{'name': 'note.pdf', 'sha256': hashlib.sha256(b'invented note').hexdigest()}],
+                    },
+                })
+                shortnote_reopen.ingest(ledger, envelope(note), KEY)
+                # The new reply did not exist when the note was reopened.
+                reply = harness.add('reply-invented', user_decision_ever=route == 'owner')
+                result = harness.result(reply, route=route)
+                result['packet']['attachments'] = [{**ATTACHMENT, 'media_type': 'application/pdf'}]
+                reply = harness.review(reply, result)
+                tasks.update(reply['id'], reply['revision'], state, reply['data'])
+                mailbox = Mailbox()
+                with patch('managed.control.workflow', return_value=reply['request']['workflow_hash']):
+                    delivery.advance(ledger, harness.cfg, harness.root, mailbox)
+                self.assertEqual((mailbox.calls, mailbox.saved), ([], []))
+                self.assertFalse(tasks.delivery_attempted(reply['id']))
+                self.assertIn('needs a fresh PASS', tasks.get(reply['id'])['data']['last_error'])
+
+    def test_inherited_attachment_blocks_replacement_draft(self):
+        from test_draft_revision import DraftRevisionTests
+
+        harness = DraftRevisionTests()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        ledger = harness.ledger
+        tasks = ledger.tasks
+        note = tasks.add(request(NOTE, kind='shortnote'))
+        note = tasks.update(NOTE, note['revision'], 'handoff-ready', {
+            'review': {'verdict': 'PASS'}, 'result': {'artifacts': [
+                {'name': 'note.pdf', 'sha256': hashlib.sha256(b'invented note').hexdigest()},
+            ]},
+        })
+        shortnote_reopen.ingest(ledger, envelope(note), KEY)
+        replacement = {**harness.new_packet, 'attachments': [{**ATTACHMENT, 'media_type': 'application/pdf'}]}
+        harness.stage(harness.envelope(replacement))
+        harness.tick()
+        harness.assert_no_writes()
+        self.assertIn('needs a fresh PASS', harness.row()['data']['last_error'])
+
+    def test_publication_checkpoint_fences_requests_and_drafts(self):
+        from managed.publication import notes
+
+        for kind, phase in (('shortnote', 'preparing'), ('mathesis', 'pending')):
+            with self.subTest(kind=kind):
+                checkpoint = {'publication_loop': {'note_id': 'invented-checkpoint', 'revision': 2, 'phase': phase}}
+                ledger, note = self.fixture(**(checkpoint if kind == 'shortnote' else {}))
+                if kind == 'mathesis':
+                    self.add_linked(ledger, note, kind, 'handoff-ready', cleanup={'deleted': True}, **checkpoint)
+                ledger.releases.repo = 'invented/fixture'
+                value = envelope(note)
+                name = 'shortnote-reopen-' + digest(value) + '.json'
+                ledger.releases.assets[name] = canonical(value).encode()
+                with patch('managed.publication.Publications') as gh:
+                    read = gh.return_value.release
+                    read.side_effect = RuntimeError('invented release failure')
+                    for _ in range(3):
+                        self.assertIn('publication evidence is unavailable', ledger.ingest(KEY)[0]['error'])
+                    self.assertEqual(control.ingest_rejections(ledger.tasks), {})
+                    read.side_effect = None
+                    read.return_value = {'assets': [], 'body': canonical({
+                        'schema_version': 'short-note-state.v1', 'id': 'invented-checkpoint',
+                        'versions': {'2': {'record_id': 77}}})}
+                    self.refused(ledger, value, 'public record or DOI')
+                    read.assert_called_with('short-note-invented-checkpoint')
+                    read.return_value = {'id': 77, 'body': notes.w.INITIAL_NOTES, 'assets': []}
+                    gh.return_value.run.return_value = canonical([[], [{'name': notes.request_name({
+                        'schema_version': 'short-note-request.v1', 'id': 'invented-checkpoint',
+                        'action': 'publish', 'revision': 2})}]]).encode()
+                    self.refused(ledger, value, 'publication has already been queued')
+                    read.return_value = None
+                    self.assertEqual(ledger.ingest(KEY), [])

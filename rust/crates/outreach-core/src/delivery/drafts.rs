@@ -840,6 +840,11 @@ pub(super) fn revision(
             "Draft revision targets an obsolete draft receipt",
         );
     }
+    crate::shortnote_reopen::attachment_gate(
+        &new_packet,
+        r.rows("pipeline_state"),
+        r.rows("tasks"),
+    )?;
     let old_id = s(fallback(&[&event["old_remote_id"], &receipt["remote_id"]])).to_owned();
     if old_id.is_empty() {
         return revision_error(

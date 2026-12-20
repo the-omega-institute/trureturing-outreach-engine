@@ -1826,6 +1826,149 @@ fn list(v: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod throughput_tests {
     use super::*;
+    use crate::mathesis_delivery::{
+        DeliveryServices, Ledger, LinkIntent, SavedSnapshot, SourceFile,
+    };
+
+    #[derive(Default)]
+    struct PreflightOnly {
+        packets: Vec<Value>,
+        delivery_budget: usize,
+    }
+
+    impl Mailbox for PreflightOnly {
+        fn supports(&self, _: MailboxFeature) -> bool {
+            false
+        }
+        fn attempt_started(&mut self, _: f64) {
+            panic!("Unexpected attempt")
+        }
+        fn observe(&mut self, read: MailboxRead) -> StageResult<Value> {
+            let MailboxRead::Preflight { packet, .. } = read else {
+                panic!("Unexpected mailbox read");
+            };
+            self.packets.push(packet);
+            Ok(object([]))
+        }
+        fn save_draft(&mut self, _: Persisted<DraftIntent>) -> StageResult<Value> {
+            panic!("Unexpected draft save")
+        }
+        fn submit(
+            &mut self,
+            _: Persisted<SendIntent>,
+            _: &mut dyn SendBoundary,
+        ) -> StageResult<Value> {
+            panic!("Unexpected send")
+        }
+        fn discard_draft(&mut self, _: Persisted<DraftAttempt>) -> StageResult<Value> {
+            panic!("Unexpected draft discard")
+        }
+        fn create_draft(&mut self, _: Persisted<ReplacementIntent>) -> StageResult<Value> {
+            panic!("Unexpected replacement draft")
+        }
+        fn delete_draft(&mut self, _: Persisted<DraftId>) -> StageResult<Value> {
+            panic!("Unexpected draft deletion")
+        }
+        fn move_draft(&mut self, _: Persisted<DraftId>) -> StageResult<Value> {
+            panic!("Unexpected draft move")
+        }
+    }
+
+    impl MailRegistry for PreflightOnly {
+        fn register(&mut self, _: &Value) -> StageResult<Option<Value>> {
+            panic!("Unexpected contact registration")
+        }
+    }
+
+    impl DeliveryServices for PreflightOnly {
+        fn ledger_tag(&self) -> &str {
+            "invented-ledger"
+        }
+        fn save_forced(&mut self, _: &Value) -> StageResult<SavedSnapshot> {
+            panic!("Unexpected forced save")
+        }
+        fn save(&mut self, _: &Value) -> StageResult<()> {
+            Ok(())
+        }
+        fn source(&mut self, _: &Value) -> StageResult<SourceFile> {
+            panic!("Unexpected source read")
+        }
+        fn allow(&mut self, lane: &str, _: &str) -> bool {
+            if lane != "delivery" || self.delivery_budget == 0 {
+                return false;
+            }
+            self.delivery_budget -= 1;
+            true
+        }
+        fn queue_public_link(&mut self, _: Persisted<LinkIntent>) -> StageResult<Value> {
+            panic!("Unexpected link request")
+        }
+    }
+
+    #[test]
+    fn converted_delivery_resumes_the_same_reviewed_packet() -> StageResult<()> {
+        let fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let mut env = Environment {
+            config: fixture["config"].clone(),
+            tables: fixture["tables"].clone(),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        env.config["firstcontact"]["paper_held"]["mode"] = string("hold");
+        env.config["automation"]["automatic_mail"] = true.into();
+        let mut row = outreach_canon::parse(
+            r#"{
+            "id":"invented-converted","kind":"reply","state":"awaiting-mailbox","revision":2,
+            "request":{"id":"invented-converted","kind":"reply","owner":"invented-alden","inputs":{
+                "converted_firstcontact":{"task_id":"invented-held","to":["alden@example.org"],"cc":[]}}},
+            "data":{"result":{"outcome":"completed","routing":{"mail":"auto"},
+                "packet":{"schema_version":1,"kind":"reply","sender":"sender@example.org","to":["alden@example.org"],
+                   "cc":[],"subject":"An invented identity","body":"An invented proof.","attachments":[],
+                   "thread_id":"invented-conversation","latest_inbound_message_id":"<invented-anchor@example.org>",
+                   "problem_ids":["invented-problem"],"user_decision_ever":false}},
+                "review":{"verdict":"PASS","binding":{"task_id":"invented-converted"}}}
+        }"#,
+        )?;
+        row["request"]["workflow_hash"] = string("b".repeat(64));
+        row["data"]["review"]["binding"]["workflow_hash"] = row["request"]["workflow_hash"].clone();
+        row["data"]["review"]["binding"]["result_hash"] = string(digest(&row["data"]["result"])?);
+        let tables = object([("tasks", object([("rows", vec![row.clone()].into())]))]);
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let mut mailbox = PreflightOnly::default();
+        let mut registry = PreflightOnly::default();
+        let mut ports = Ledger::new(PreflightOnly {
+            delivery_budget: 2,
+            ..Default::default()
+        });
+        advance(
+            &mut replay,
+            &mut mailbox,
+            &mut registry,
+            &mut ports,
+            &Options::default(),
+        )?;
+        let held = replay.task(&row["id"])?;
+        assert_eq!(held["state"], "held");
+        assert_eq!(held["data"]["hold_reason"], paper_held::MODE_HOLD);
+        assert!(mailbox.packets.is_empty());
+
+        let tables = replay.tables;
+        env.config["firstcontact"]["paper_held"]["mode"] = string("thread-reply");
+        let mut replay = Replay::new(tables, 0, 2.0, &env, &|_| Ok(vec![]));
+        advance(
+            &mut replay,
+            &mut mailbox,
+            &mut registry,
+            &mut ports,
+            &Options::default(),
+        )?;
+        let resumed = replay.task(&row["id"])?;
+        assert_eq!(resumed["state"], "awaiting-mailbox");
+        assert_eq!(resumed["data"], row["data"]);
+        assert_eq!(mailbox.packets, vec![packet(&row)]);
+        Ok(())
+    }
 
     #[test]
     fn refusal_boundary_allows_note_citations_but_refuses_invitations() {
@@ -1885,7 +2028,7 @@ mod throughput_tests {
             converted_keys(&replay, &row, &packet, &policy, &tables, &env.config).unwrap_err();
         assert_eq!(
             error_text(&error),
-            "Paper-held added recipient alden@example.org: table-3-refusal-or-stop-boundary"
+            "Paper-held recipient alden@example.org: table-3-refusal-or-stop-boundary"
         );
         assert!(recipient(&tables, "alden@example.org", true, "reply").is_ok());
     }

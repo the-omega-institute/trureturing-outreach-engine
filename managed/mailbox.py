@@ -1035,9 +1035,10 @@ class GraphMailbox:
             from .registry import mail_thread_contacts
             evidence['mail_thread_contacts'] = mail_thread_contacts(rows, latest, packet['to'] + packet['cc'])
             if exception:
+                from .paper_held import RECIPIENT_BLOCK
                 for recipient in exception['added'] if converted is not None else ():
                     history = self.recipient_history(recipient)
-                    prefix = 'Paper-held added recipient ' + recipient + ': '
+                    prefix = RECIPIENT_BLOCK + recipient + ': '
                     require(not any(r['folder'] == 'sentitems' for r in history), prefix + 'already-contacted-in-sent')
                     require(not any(r['folder'] == 'inbox' and address(r.get('from', {})) == recipient
                                     for r in history), prefix + 'already-contacted-in-inbox')

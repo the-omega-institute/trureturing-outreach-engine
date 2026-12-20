@@ -10,7 +10,7 @@ from .thread_staging import build_request
 from .tick import unit
 
 MODE_HOLD = 'paper-held-mode-hold'
-RECIPIENT_BLOCK = 'Paper-held added recipient '
+RECIPIENT_BLOCK = 'Paper-held recipient '
 INSTRUCTIONS = (
     'Deliver the verified result in inputs.converted_firstcontact to the authors of its '
     'source paper in this existing research thread. Address the recorded To authors and '
@@ -93,6 +93,31 @@ def delivery_keys(row, packet, policy, config, root, tasks):
                        config=config, tasks=tasks, task_id=row['id'], problem_ids=packet['problem_ids'])
 
 
+def _reply_projection(row):
+    def target(inputs):
+        return {**{key: inputs[key] for key in ('thread_id', 'thread_ref', 'latest_inbound_message_id',
+                                                'latest_sent_message_id') if key in inputs},
+                'thread': [{'internetMessageId': message.get('internetMessageId')}
+                           for message in inputs.get('thread') or ()]}
+
+    inputs = row['request']['inputs']
+    data = row['data']
+    request_inputs = target(inputs)
+    for key in ('thread_record', 'converted_firstcontact'):
+        if key in inputs:
+            request_inputs[key] = inputs[key]
+    receipt = data.get('draft_receipt')
+    return {'id': row['id'], 'state': row['state'], 'request': {'inputs': request_inputs},
+            'data': {'thread_inputs': target(data.get('thread_inputs') or {}),
+                     'packet_override': target(data.get('packet_override') or {}),
+                     'result': {'packet': target((data.get('result') or {}).get('packet') or {})},
+                     'sent_receipt': bool(data.get('sent_receipt')),
+                     'owner_draft_close': data.get('owner_draft_close'),
+                     'draft_receipt': None if receipt is None else {'conversationId': receipt.get('conversationId')},
+                     'stale_draft_replacement': data.get('stale_draft_replacement'),
+                     'superseded_by': data.get('superseded_by')}}
+
+
 def convert(ledger, config, root, revision, *, reply_budget=None):
     if (paper_held_mode(config) != 'thread-reply' or config['paused']
             or not config['kinds'].get('reply') or not config['kinds'].get('firstcontact')
@@ -126,14 +151,6 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
             tables = _tables(root)
             # Reconsider a failed staging gate when its inputs change.
             binding = digest([tables, revision])
-            replies = [tasks.get(rec[0]) for rec in tasks.db.execute("""
-                SELECT id FROM tasks WHERE kind='reply'
-                 AND json_type(request,'$.inputs.converted_firstcontact')='object' ORDER BY rowid
-            """)]
-            inactive = {'verified', 'no-reply', 'failed', 'superseded', 'owner-discarded',
-                        'answered-by-mail', 'question-closed', 'held'}
-            busy_threads = [row['request']['inputs'].get('thread_ref', {}).get('thread_id')
-                            for row in replies if row['state'] not in inactive]
             rows = [tasks.get(rec[0]) for rec in ids]
             for row in rows:
                 row['staging_blocked'] = row['data'].get('paper_held_staging_binding') == binding
@@ -141,11 +158,15 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
                                         "('sending','unknown','accepted','verified')")
                         if attempt_filter else ())
             send_pending = {item for item, in attempts}
+            replies, converted = [], []
+            for task_id, in tasks.db.execute("SELECT id FROM tasks WHERE kind='reply' ORDER BY rowid"):
+                reply = _reply_projection(tasks.get(task_id))
+                if reply['request']['inputs'].get('converted_firstcontact') is not None:
+                    converted.append({**reply, 'send_pending': task_id in send_pending})
+                else:
+                    replies.append(reply)
             edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
-                            busy_threads=busy_threads, converted_replies=[
-                                {**{key: row[key] for key in ('id', 'state', 'request')},
-                                 'data': {'sent_receipt': bool(row['data'].get('sent_receipt'))},
-                                 'send_pending': row['id'] in send_pending} for row in replies],
+                            replies=replies, converted_replies=converted,
                             pending_packets=_pending_packets(tasks))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ledger.connector_errors.append({'connector': 'paper-held conversion', 'error': type(exc).__name__})

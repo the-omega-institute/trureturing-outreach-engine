@@ -2005,7 +2005,13 @@ mod revision_tests {
         }
         replay.rows_mut("tasks")?[2]["request"] = object([(
             "inputs",
-            object([("converted_firstcontact", fixture["inputs"].clone())]),
+            object([
+                ("converted_firstcontact", fixture["inputs"].clone()),
+                (
+                    "thread_ref",
+                    object([("thread_id", string("invented-older"))]),
+                ),
+            ]),
         )]);
         let inbound = replay.task(&string("invented-inbound"))?;
         replay.supersede(&inbound)?;
@@ -2018,6 +2024,9 @@ mod revision_tests {
         }
         fixture["rows"] = Value::Array(rows[..2].to_vec());
         fixture["converted_replies"] = vec![rows[2].clone()].into();
+        fixture["replies"] = vec![inbound].into();
+        assert!(array(&crate::paper_held::plan(&fixture)?).is_empty());
+        fixture["replies"][0]["state"] = string("no-reply");
         let edits = crate::paper_held::plan(&fixture)?;
         assert_eq!(array(&edits).len(), 1);
         let selection = &edits[0]["selection"];
@@ -2030,9 +2039,61 @@ mod revision_tests {
     }
 
     #[test]
+    fn superseded_conversion_with_saved_draft_needs_confirmed_absence() -> Result<()> {
+        let mut fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let tables = outreach_canon::parse(
+            r#"{
+            "tasks":{"rows":[
+                {"id":"invented-held","kind":"firstcontact","state":"superseded","revision":2,
+                 "data":{"successor":"invented-converted","reason":"paper-author-already-contacted"}},
+                {"id":"invented-converted","kind":"reply","state":"owner-draft","revision":2,
+                 "data":{"draft_receipt":{"remote_id":"invented-draft"}}}
+            ]}, "task_events":{"rows":[]}
+        }"#,
+        )?;
+        let env = Environment {
+            config: fixture["config"].clone(),
+            tables: fixture["tables"].clone(),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.rows_mut("tasks")?[0]["request"] = object([("inputs", fixture["inputs"].clone())]);
+        replay.rows_mut("tasks")?[1]["request"] = object([(
+            "inputs",
+            object([("converted_firstcontact", fixture["inputs"].clone())]),
+        )]);
+        for absent in [Value::Null, false.into(), string("true"), true.into()] {
+            let reply = replay.task(&string("invented-converted"))?;
+            let mut data = reply["data"].clone();
+            if !absent.is_null() {
+                data["stale_draft_replacement"] = object([("verified_absent", absent.clone())]);
+            }
+            replay.update(&reply, "superseded", data)?;
+            let rows = replay.rows("tasks");
+            assert_eq!(
+                rows[0]["data"]["paper_held_reply_outcome"],
+                if absent == true {
+                    string("superseded")
+                } else {
+                    Value::Null
+                }
+            );
+            fixture["rows"] = vec![rows[0].clone()].into();
+            fixture["converted_replies"] = vec![rows[1].clone()].into();
+            assert_eq!(
+                array(&crate::paper_held::plan(&fixture)?).len(),
+                usize::from(absent == true)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn owner_draft_close_ledger_times() -> Result<()> {
         use outreach_canon::{parse, sign_envelope};
         let cases = parse(include_str!("../../../parity/owner_draft_close.json"))?;
+        let mut fixture = parse(include_str!("../../../parity/paper_held_conversion.json"))?;
         let environment = Environment {
             config: object([]),
             tables: object([]),
@@ -2056,6 +2117,11 @@ mod revision_tests {
             )?;
             let row = &mut tables["tasks"]["rows"][0];
             row["request_hash"] = string("a".repeat(64));
+            row["kind"] = string("reply");
+            row["request"] = object([(
+                "inputs",
+                object([("converted_firstcontact", fixture["inputs"].clone())]),
+            )]);
             if array(&case["revisions"]).is_empty() {
                 row["data"]["draft_receipt"] = case["receipt"].clone();
             } else {
@@ -2067,6 +2133,15 @@ mod revision_tests {
                 event["item"] = string("legacy");
                 tables["events"] = object([("rows", vec![event].into())]);
             }
+            let mut predecessor = parse(
+                r#"{"id":"invented-held","kind":"firstcontact","state":"superseded","revision":2,
+                "data":{"successor":"legacy","reason":"paper-author-already-contacted"}}"#,
+            )?;
+            predecessor["request"] = object([("inputs", fixture["inputs"].clone())]);
+            tables["tasks"]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(predecessor.clone());
             let mut replay = Replay::new(tables, 0, 2_000_000_000., &environment, &|_| Ok(vec![]));
             replay.restore()?;
             if let Some(observations) = case.get("observations") {
@@ -2105,6 +2180,10 @@ mod revision_tests {
                     "{}",
                     case["name"]
                 );
+                assert_eq!(replay.rows("tasks")[1], predecessor);
+                fixture["rows"] = vec![predecessor].into();
+                fixture["converted_replies"] = vec![replay.rows("tasks")[0].clone()].into();
+                assert!(array(&crate::paper_held::plan(&fixture)?).is_empty());
             } else {
                 assert_eq!(
                     result.unwrap_err().to_string(),

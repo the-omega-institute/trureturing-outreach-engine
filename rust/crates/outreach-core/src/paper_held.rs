@@ -18,7 +18,7 @@ fn index_contact(reason: &str) -> Option<&str> {
 }
 
 pub const MODE_HOLD: &str = "paper-held-mode-hold";
-pub const RECIPIENT_BLOCK: &str = "Paper-held added recipient ";
+pub const RECIPIENT_BLOCK: &str = "Paper-held recipient ";
 
 pub fn thread_reply(config: &Value) -> bool {
     config["firstcontact"]["paper_held"]["mode"] == "thread-reply"
@@ -34,7 +34,92 @@ fn eligible(row: &Value, superseded: &BTreeSet<&str>) -> bool {
 }
 
 pub(crate) fn unsent_superseded(reply: &Value) -> bool {
-    reply["state"] == "superseded" && !truth(&reply["data"]["sent_receipt"])
+    let data = &reply["data"];
+    reply["state"] == "superseded"
+        && !truth(&data["sent_receipt"])
+        && data["owner_draft_close"].is_null()
+        && (data["draft_receipt"].is_null()
+            || data["stale_draft_replacement"]["verified_absent"] == true)
+}
+
+type ThreadKeys<'a> = BTreeSet<(&'static str, &'a str)>;
+
+fn record_keys(record: &Value) -> ThreadKeys<'_> {
+    let mut keys = ThreadKeys::new();
+    keys.insert(("thread", s(&record["id"])));
+    for event in [
+        record,
+        &record["mail_match"],
+        &record["last_in"],
+        &record["last_out"],
+    ] {
+        keys.insert(("conversation", s(&event["conversationId"])));
+        for field in MESSAGE_ID_KEYS {
+            keys.insert(("message", message_id(&event[field])));
+        }
+    }
+    keys.retain(|(_, id)| !id.is_empty());
+    keys
+}
+
+fn reply_keys(reply: &Value) -> ThreadKeys<'_> {
+    let inputs = &reply["request"]["inputs"];
+    let data = &reply["data"];
+    let mut keys = record_keys(&inputs["thread_record"]);
+    keys.insert(("thread", s(&inputs["thread_ref"]["thread_id"])));
+    keys.insert(("conversation", s(&data["draft_receipt"]["conversationId"])));
+    for target in [
+        inputs,
+        &data["thread_inputs"],
+        &data["packet_override"],
+        &data["result"]["packet"],
+    ] {
+        keys.insert(("conversation", s(&target["thread_id"])));
+        keys.insert(("message", message_id(&target["latest_inbound_message_id"])));
+        keys.insert(("message", message_id(&target["latest_sent_message_id"])));
+        keys.extend(
+            array(&target["thread_ref"]["internetMessageIds"])
+                .iter()
+                .map(|id| ("message", message_id(id))),
+        );
+        keys.extend(
+            array(&target["thread"])
+                .iter()
+                .map(|m| ("message", message_id(&m["internetMessageId"]))),
+        );
+    }
+    keys.retain(|(_, id)| !id.is_empty());
+    keys
+}
+
+fn busy_reply_keys<'a>(replies: &'a [Value], converted: &'a [Value]) -> ThreadKeys<'a> {
+    let open: BTreeSet<_> = replies
+        .iter()
+        .chain(converted)
+        .filter(|reply| {
+            ![
+                "verified",
+                "no-reply",
+                "failed",
+                "superseded",
+                "owner-discarded",
+                "answered-by-mail",
+                "question-closed",
+            ]
+            .contains(&s(&reply["state"]))
+        })
+        .map(|reply| s(&reply["id"]))
+        .collect();
+    replies
+        .iter()
+        .chain(converted)
+        .filter(|reply| {
+            open.contains(s(&reply["id"]))
+                || (reply["state"] == "superseded"
+                    && open.contains(s(&reply["data"]["superseded_by"])))
+        })
+        .flat_map(reply_keys)
+        .collect()
 }
 
 fn source_keys(inputs: &Value) -> BTreeSet<(&str, &str)> {
@@ -72,13 +157,16 @@ pub fn plan(input: &Value) -> Result<Value> {
         .as_u64()
         .or_else(|| config["automation"]["max_new_tasks_per_tick"].as_u64())
         .unwrap_or(4);
-    let mut busy_threads: BTreeSet<_> = array(&input["busy_threads"])
-        .iter()
-        .map(s)
-        .map(str::to_owned)
-        .collect();
     let pending = pending_addresses(&input["pending_packets"], &people);
     let replies = array(&input["converted_replies"]);
+    let mut busy = busy_reply_keys(array(&input["replies"]), replies);
+    busy.extend(
+        array(&input["busy_threads"])
+            .iter()
+            .map(|id| ("thread", s(id)))
+            .filter(|(_, id)| !id.is_empty()),
+    );
+    let records = array(&tables["threads"]["lines"]);
     let superseded = replies
         .iter()
         .filter(|reply| unsent_superseded(reply) && !truth(&reply["send_pending"]))
@@ -125,10 +213,32 @@ pub fn plan(input: &Value) -> Result<Value> {
         if selection.is_string() && selection == row["data"]["paper_held_conversion"] {
             continue;
         }
-        if truth(&selection["thread_id"]) {
-            if staged >= budget || !busy_threads.insert(s(&selection["thread_id"]).to_owned()) {
+        if let Some(record) = records
+            .iter()
+            .find(|record| record["id"] == selection["thread_id"] && truth(&selection["thread_id"]))
+        {
+            let mut keys = record_keys(record);
+            if let Some(previous) = replies
+                .iter()
+                .find(|reply| reply["id"] == row["data"]["successor"])
+            {
+                let previous_keys = reply_keys(previous);
+                if !keys.is_disjoint(&previous_keys) {
+                    keys.extend(previous_keys);
+                }
+            }
+            for message in array(&row["data"]["mailbox_history"]["messages"]) {
+                if keys.contains(&("message", message_id(&message["internetMessageId"]))) {
+                    let conversation = s(&message["conversationId"]);
+                    if !conversation.is_empty() {
+                        keys.insert(("conversation", conversation));
+                    }
+                }
+            }
+            if staged >= budget || !busy.is_disjoint(&keys) {
                 continue;
             }
+            busy.extend(keys);
             staged += 1;
         }
         if selection.is_object() {
@@ -195,9 +305,13 @@ fn owner_controlled(person: &Value, tables: &Value) -> bool {
             || value
                 .strip_suffix(')')
                 .and_then(|value| value.rsplit_once('('))
+                .or_else(|| {
+                    value
+                        .strip_suffix('>')
+                        .and_then(|value| value.rsplit_once('<'))
+                })
                 .is_some_and(|(name, address)| {
-                    registry::email(&string(address.trim())).is_ok()
-                        && (matches(name) || matches(address))
+                    matches(name) || (registry::email(&string(address)).is_ok() && matches(address))
                 })
     };
     gates::controlled(person, tables)
@@ -404,7 +518,7 @@ fn select(
     let mut threads = Vec::new();
     for thread in array(&tables["threads"]["lines"]) {
         let sent = &thread["last_out"];
-        if lower(s(&thread["stage"])) != "exchange"
+        if !research_exchange(thread, &tables["threads"]["stage_aliases"])
             || administrative(thread)
             || !MESSAGE_ID_KEYS.iter().any(|k| s(&sent[*k]).contains('@'))
             || clock(&sent["date"]) == i64::MIN
@@ -471,7 +585,7 @@ fn select(
                     .iter()
                     .any(|key| array(&thread[*key]).iter().any(|value| value == *id))
             });
-        if linked || (recorded && thread["research_exchange"] == true) {
+        if linked || recorded {
             threads.push((recorded, s(&thread["id"]), to));
         }
     }
@@ -550,9 +664,30 @@ fn select(
     ]))
 }
 
+fn research_exchange(thread: &Value, aliases: &Value) -> bool {
+    if let Some(explicit) = thread.get("research_exchange") {
+        return explicit == true;
+    }
+    let mut stage = s(&thread["stage"]).trim();
+    let mut seen = BTreeSet::new();
+    while let Some(alias) = aliases[stage].as_str() {
+        if alias.trim() == stage {
+            break;
+        }
+        if !seen.insert(stage) {
+            return false;
+        }
+        stage = alias.trim();
+    }
+    matches!(
+        lower(stage).as_str(),
+        "exchange" | "joint-paper" | "joint_paper" | "joint_writing" | "collaboration" | "oeis"
+    )
+}
+
 fn administrative(thread: &Value) -> bool {
     [
-        "topic", "subject", "kind", "type", "category", "purpose", "stage", "tags", "markers",
+        "kind", "type", "category", "purpose", "stage", "tags", "markers",
     ]
     .iter()
     .any(|k| {
@@ -579,17 +714,40 @@ fn administrative(thread: &Value) -> bool {
                     })
             })
     }) || ["subject", "topic"].iter().any(|k| {
-        let words: Vec<_> = lower(s(&thread[*k]))
+        let text = lower(s(&thread[*k]));
+        let words = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect();
-        words.windows(2).any(|pair| {
-            matches!(
-                (pair[0].as_str(), pair[1].as_str()),
-                ("page" | "galley" | "author" | "production", "proof") | ("proof", "corrections")
-            )
-        }) || words == ["proof"]
+            .collect::<Vec<_>>()
+            .join(" ");
+        let subject = format!(" {words} ");
+        [
+            " journal acceptance ",
+            " acceptance notice ",
+            " acceptance of your paper ",
+            " decision on ",
+            " editorial decision ",
+            " manuscript decision ",
+            " submission confirmation ",
+            " manuscript submission ",
+            " submission received ",
+            " referee report ",
+            " copyright transfer ",
+            " page proof ",
+            " page proofs ",
+            " galley proof ",
+            " galley proofs ",
+            " author proof ",
+            " author proofs ",
+            " production proof ",
+            " production proofs ",
+            " proof corrections ",
+            " proofs for ",
+            " publication invoice ",
+            " invoice for ",
+        ]
+        .iter()
+        .any(|phrase| subject.contains(phrase))
     }) || [
         "journal",
         "target_journal",
@@ -625,6 +783,40 @@ fn clock(value: &Value) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_waits_for_open_ordinary_reply_by_thread_or_conversation() -> Result<()> {
+        let mut input =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        input["tables"]["threads"]["lines"][0]["mail_match"] =
+            object([("conversationId", string("invented-conversation"))]);
+        let mut row = outreach_canon::parse(
+            r#"{"id":"invented-held","kind":"firstcontact","state":"held",
+            "revision":2,"request":{},"data":{"reason":"paper-author-already-contacted",
+            "excluded_contact_ids":["invented-alden"]}}"#,
+        )?;
+        row["request"]["inputs"] = input["inputs"].clone();
+        input["rows"] = vec![row].into();
+        for target in [
+            object([(
+                "thread_ref",
+                object([("thread_id", string("invented-older"))]),
+            )]),
+            object([("thread_id", string("invented-conversation"))]),
+        ] {
+            let mut reply = object([
+                ("id", string("invented-ordinary")),
+                ("state", string("queued")),
+                ("request", object([("inputs", target)])),
+            ]);
+            input["replies"] = vec![reply.clone()].into();
+            assert!(array(&plan(&input)?).is_empty());
+            reply["state"] = string("no-reply");
+            input["replies"] = vec![reply].into();
+            assert_eq!(plan(&input)?[0]["selection"]["thread_id"], "invented-older");
+        }
+        Ok(())
+    }
 
     #[test]
     fn shared_conversion_cases() -> Result<()> {
@@ -672,6 +864,20 @@ mod tests {
                     }
                 }
                 input["tables"]["threads"]["lines"] = Value::Array(vec![thread]);
+            }
+            if let Some(patch) = case["thread_patch"].as_object() {
+                for (field, value) in patch {
+                    input["tables"]["threads"]["lines"][0][field] = value.clone();
+                }
+            }
+            if case["derive_stage"] == true {
+                input["tables"]["threads"]["lines"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("research_exchange");
+            }
+            if let Some(aliases) = case.get("stage_aliases") {
+                input["tables"]["threads"]["stage_aliases"] = aliases.clone();
             }
             if let Some(threads) = input["tables"]["threads"]["lines"].as_array_mut() {
                 for thread in threads {

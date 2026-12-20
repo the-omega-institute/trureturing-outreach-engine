@@ -28,19 +28,25 @@ Conversions use the reply slots remaining under
 `automation.max_new_tasks_per_tick` after mailbox intake and reply holding.
 The coordinator stages one successor and supersedes the held first contacts
 for that scientific source in a single ledger transaction. Failed conversions
-and unsent superseded conversions stop covering the source. Supersession records
-`paper_held_reply_outcome: superseded` on each predecessor. The next eligible
-planning pass can stage a fresh conversion and link those predecessors to it.
-The task events retain the earlier outcome. Converted replies
-sharing a thread queue one at a time so each can use the latest message as
-its source.
+and unsent superseded conversions stop covering the source. A superseded
+conversion qualifies as unsent if it has neither a sent receipt nor an owner
+draft close. If it has a saved draft receipt, it also needs
+`stale_draft_replacement.verified_absent: true`. A qualifying supersession
+records `paper_held_reply_outcome: superseded` on each predecessor. The next
+eligible planning pass can stage a fresh conversion after open replies in
+the same mailbox conversation or registry thread finish. The task events
+retain the earlier outcome.
 
-A qualifying `exchange` has a dated `last_out` carrying an Internet
-Message-ID. It must explicitly link to the source, problem or result, or be
-both captured in the gate evidence and marked `research_exchange: true` in
-the thread record. The marker records a verified research exchange. Journal,
-submission and administrative threads are excluded based on thread metadata,
-including subject. Multiple qualifying candidates without a unique preferred
+A qualifying research thread has a dated `last_out` carrying an Internet
+Message-ID. The thread must appear in the first-contact gate evidence or
+explicitly link to the source, problem or result. When `research_exchange` is
+absent, the engine follows the thread table's `stage_aliases` and accepts
+`exchange`, `joint-paper` (including `joint_paper` and `joint_writing`),
+`collaboration` and `OEIS`. Stages such as `first-contact-waiting`, `closed`,
+`declined` and `independent-submission` do not qualify through this rule.
+An explicit `research_exchange: false` excludes the thread. Administrative
+metadata and subject phrases such as “decision on” and “referee report”
+also exclude a thread. Multiple qualifying candidates without a unique preferred
 thread leave the task held with `thread-ambiguous`. Hydration verifies the
 recorded letter in Sent. Original delivery handles stay with their tasks for
 reconciliation.

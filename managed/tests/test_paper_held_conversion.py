@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fixture_config import use_example_config
-from managed import control, delivery, local_run, mailbox, thread_staging
+from managed import control, delivery, local_run, mailbox, paper_held, thread_staging
 from managed.queue import GateError, Queue, canonical, digest
 from managed.control import sign_review
 from test_automation import Mailbox
@@ -192,7 +192,7 @@ class PaperHeldConversionTests(unittest.TestCase):
                 delivery.advance(ledger, config, root, box)
                 parked = ledger.tasks.get(row['id'])
                 self.assertEqual(parked['state'], 'held', parked['data'])
-                self.assertEqual(parked['data']['hold_reason'], 'Paper-held added recipient briar@example.org: ' + reason)
+                self.assertEqual(parked['data']['hold_reason'], 'Paper-held recipient briar@example.org: ' + reason)
                 self.assertEqual(parked['data']['result'], row['data']['result'])
                 self.assertEqual(parked['data']['review'], row['data']['review'])
                 self.assertEqual(box.calls + box.saved, [])
@@ -254,7 +254,7 @@ class PaperHeldConversionTests(unittest.TestCase):
         parked = ledger.tasks.get(row['id'])
         self.assertEqual(parked['state'], 'held')
         self.assertEqual(parked['data']['hold_reason'],
-                         'Paper-held added recipient alden@example.org: table-3-refusal-or-stop-boundary')
+                         'Paper-held recipient alden@example.org: table-3-refusal-or-stop-boundary')
         self.assertEqual(parked['data']['review'], row['data']['review'])
         self.assertEqual(box.calls + box.saved, [])
 
@@ -282,11 +282,62 @@ class PaperHeldConversionTests(unittest.TestCase):
             self.assertEqual(ledger.tasks.get(task_id)['data']['paper_held_reply_outcome'], 'superseded')
         self.held(ledger, 'invented-late')
         self.tick(root, ledger, config)
+        self.assertEqual(ledger.tasks.get('invented-held')['data']['successor'], reply['id'])
+        self.assertEqual(ledger.tasks.get('invented-late')['state'], 'held')
+        self.assertEqual([row['id'] for row in ledger.tasks.all()
+                          if row['kind'] == 'reply' and row['state'] == 'queued'], [successor['id']])
+        successor = ledger.tasks.get(successor['id'])
+        ledger.tasks.update(successor['id'], successor['revision'], 'no-reply', successor['data'])
+        self.tick(root, ledger, config)
         replacement = ledger.tasks.get('invented-held')['data']['successor']
         self.assertNotEqual(replacement, reply['id'])
         self.assertEqual(ledger.tasks.get(replacement)['state'], 'queued')
         for task_id in ('invented-duplicate', 'invented-late'):
             self.assertEqual(ledger.tasks.get(task_id)['data']['successor'], replacement)
+
+    def test_open_ordinary_reply_defers_conversion_by_thread_or_conversation(self):
+        for inputs in ({'thread_ref': {'thread_id': 'invented-older'}},
+                       {'thread_id': 'invented-graph', 'latest_inbound_message_id': '<invented-next@example.org>'}):
+            with self.subTest(inputs=inputs):
+                root, ledger, config = self.fixture_ledger()
+                threads = copy.deepcopy(FIXTURE['tables']['threads'])
+                threads['lines'][0]['mail_match'] = {'conversationId': 'invented-graph'}
+                self.write_table(root, 'threads', threads)
+                reply = ledger.tasks.add({**request('invented-ordinary', 'invented-alden', 'reply'),
+                                          'inputs': inputs})
+                predecessor = self.held(ledger, 'invented-held')
+                self.tick(root, ledger, config)
+                self.assertEqual(ledger.tasks.get(predecessor['id']), predecessor)
+                ledger.tasks.update(reply['id'], reply['revision'], 'no-reply', reply['data'])
+                self.tick(root, ledger, config)
+                self.assertEqual(ledger.tasks.get(predecessor['id'])['state'], 'superseded')
+
+    def test_owner_close_and_unverified_stale_draft_keep_predecessor_covered(self):
+        for owner_closed in (False, True):
+            with self.subTest(owner_closed=owner_closed):
+                root, ledger, config = self.fixture_ledger()
+                reply = self.staged_reply(root, ledger, config)
+                predecessor = ledger.tasks.get('invented-held')
+                data = {**reply['data'], 'draft_receipt': {'remote_id': 'invented-draft'}}
+                reply = ledger.tasks.update(reply['id'], reply['revision'], 'owner-draft', data)
+                if owner_closed:
+                    data['owner_draft_close'] = {'reason': 'Answered in an invented later letter'}
+                reply = ledger.tasks.update(reply['id'], reply['revision'], 'superseded', data)
+                for verified in (False, 'true'):
+                    data['stale_draft_replacement'] = {'verified_absent': verified}
+                    reply = ledger.tasks.update(reply['id'], reply['revision'], 'superseded', data)
+                    self.tick(root, ledger, config)
+                    self.assertEqual(ledger.tasks.get(predecessor['id']), predecessor)
+                    self.assertEqual(len(ledger.tasks.all()), 2)
+                data['stale_draft_replacement'] = {'verified_absent': True}
+                ledger.tasks.update(reply['id'], reply['revision'], 'superseded', data)
+                current = ledger.tasks.get(predecessor['id'])
+                self.assertEqual(current['data'].get('paper_held_reply_outcome'),
+                                 None if owner_closed else 'superseded')
+                paper_held.convert(ledger, config, root, 'b' * 40)
+                current = ledger.tasks.get(predecessor['id'])
+                self.assertEqual(current['data']['successor'] == reply['id'], owner_closed)
+                self.assertEqual(len(ledger.tasks.all()), 2 if owner_closed else 3)
 
     def test_terminal_reply_outcome_is_recorded_once_on_predecessor(self):
         for state in ('no-reply', 'failed', 'owner-discarded'):
@@ -313,6 +364,12 @@ class PaperHeldConversionTests(unittest.TestCase):
                     tables['threads']['lines'] = [
                         {**FIXTURE['administrative'], **{field: case[field] for field in ('topic', 'subject')
                                                         if field in case}}]
+                if case.get('thread_patch'):
+                    tables['threads']['lines'][0].update(case['thread_patch'])
+                if case.get('derive_stage'):
+                    tables['threads']['lines'][0].pop('research_exchange', None)
+                if case.get('stage_aliases'):
+                    tables['threads']['stage_aliases'] = case['stage_aliases']
                 if case.get('linked'):
                     for thread in tables['threads']['lines']:
                         if thread['id'] in case['linked']:

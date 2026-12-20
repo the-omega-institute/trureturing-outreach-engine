@@ -1168,6 +1168,56 @@ mod paper_contact_tests {
     }
 
     #[test]
+    fn converted_reply_admission_holds_and_resumes_same_request() -> Result<()> {
+        let mut env = Environment {
+            config: outreach_canon::parse(
+                r#"{"max_active":2,"kinds":{"reply":true},
+                "firstcontact":{"paper_held":{"mode":"hold"}}}"#,
+            )?,
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("invented-converted")),
+            ("kind", string("reply")),
+            ("owner", string("invented-alden")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            (
+                "inputs",
+                object([(
+                    "converted_firstcontact",
+                    object([("task_id", string("invented-held"))]),
+                )]),
+            ),
+        ]);
+        replay.add_task(&request)?;
+        let run = |replay: &mut Replay<'_>, slots: &mut Slots| {
+            admit(replay, &mut Pins, slots, &BTreeSet::new(), &BTreeMap::new())
+        };
+        let mut slots = Slots(0);
+        assert!(run(&mut replay, &mut slots)?.is_empty());
+        let held = replay.task(&request["id"])?;
+        assert_eq!(held["state"], "held");
+        assert_eq!(held["data"]["reason"], crate::paper_held::MODE_HOLD);
+        assert_eq!(slots.0, 0);
+
+        let tables = replay.tables;
+        env.config["firstcontact"]["paper_held"]["mode"] = string("thread-reply");
+        let mut replay = Replay::new(tables, 0, 2.0, &env, &|_| Ok(vec![]));
+        assert_eq!(run(&mut replay, &mut slots)?, vec![request.clone()]);
+        let resumed = replay.task(&request["id"])?;
+        assert_eq!(resumed["state"], "provisioning");
+        assert_eq!(resumed["request_hash"], held["request_hash"]);
+        assert!(resumed["data"]["reason"].is_null());
+        assert_eq!(slots.0, 1);
+        Ok(())
+    }
+
+    #[test]
     fn local_prepare_repins_an_unavailable_source_without_authorizing_claim() {
         struct MissingSource;
         impl Workflows for MissingSource {

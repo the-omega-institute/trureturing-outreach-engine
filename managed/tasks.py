@@ -682,9 +682,12 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
-        if ((state in {'no-reply', 'failed', 'owner-discarded'}
-             or (state == 'superseded' and not data.get('sent_receipt')))
-                and old['request']['inputs'].get('converted_firstcontact') is not None):
+        if (old['request']['inputs'].get('converted_firstcontact') is not None
+                and (state in {'no-reply', 'failed', 'owner-discarded'}
+                     or (state == 'superseded' and not data.get('sent_receipt')
+                         and data.get('owner_draft_close') is None
+                         and (data.get('draft_receipt') is None
+                              or (data.get('stale_draft_replacement') or {}).get('verified_absent') is True)))):
             predecessors = self.db.execute("""
                 SELECT id FROM tasks WHERE kind='firstcontact' AND state='superseded'
                 AND json_extract(data,'$.successor')=?

@@ -2117,17 +2117,28 @@ def collected_state(data, presentation, tasks, row):
     result = data['result']
     if not presentation:
         return 'held' if result['outcome'] == 'hold' else 'awaiting-review'
-    from .source_notes import shortnote_request_row
-    siblings = [{'id': task_id, 'kind': 'shortnote', 'state': state,
-                 'request': {'inputs': {'pipeline': {'result_id': result_id}}}}
-                for task_id, state, result_id in tasks.db.execute("""
-                    SELECT id, state, json_extract(request, '$.inputs.pipeline.result_id')
-                    FROM tasks WHERE kind='shortnote' AND state!='superseded' AND id!=?
-                """, (row['id'],))] if 'metadata.json' in presentation else []
-    decision = presentation_native(result, files=presentation, task=shortnote_request_row(row), tasks=siblings)
-    require(decision['state'] in {'awaiting-review', 'bounced'} and isinstance(decision['report'], str)
-            and (decision['review'] is None if decision['state'] == 'awaiting-review' else
-                 decision['review']['verdict'] == 'BOUNCE'), 'Invalid presentation decision')
+    from .source_notes import INVENTORY_ERRORS, shortnote_request_row
+    check_ownership = 'metadata.json' in presentation
+    try:
+        siblings = [{'id': task_id, 'kind': 'shortnote', 'state': state,
+                     'request': {'inputs': {'pipeline': {'result_id': result_id}}},
+                     'data': {'result': {'outcome': outcome, 'headline': headline}}}
+                    for task_id, state, result_id, outcome, headline in tasks.db.execute("""
+                        SELECT id, state, json_extract(request, '$.inputs.pipeline.result_id'),
+                               json_extract(data, '$.result.outcome'),
+                               CASE WHEN json_type(data, '$.result.headline') = 'text'
+                                    THEN json_extract(data, '$.result.headline') END
+                        FROM tasks WHERE kind='shortnote' AND state!='superseded' AND id!=?
+                    """, (row['id'],))] if check_ownership else []
+        decision = presentation_native(result, files=presentation, task=shortnote_request_row(row), tasks=siblings)
+        require(decision['state'] in {'awaiting-review', 'bounced'} and isinstance(decision['report'], str)
+                and (decision['review'] is None if decision['state'] == 'awaiting-review' else
+                     decision['review']['verdict'] == 'BOUNCE'), 'Invalid presentation decision')
+    except INVENTORY_ERRORS as error:
+        if not check_ownership:
+            raise
+        result['report'] += f'\n\nShort-note sibling ownership check unavailable ({type(error).__name__}).'
+        return 'awaiting-review'
     result['report'] = decision['report']
     if decision['review'] is not None:
         data['review'] = decision['review']

@@ -9,26 +9,26 @@ pub const SCHEMA: &str = "outreach.sibling-inventory.v1";
 pub const REQUEST_SCHEMA: &str = "outreach.shortnote-siblings.v1";
 const LIMIT: usize = 24;
 const REQUEST_LIMIT: usize = 30;
+const REQUEST_PROBLEM_LIMIT: usize = 20;
 
-pub(crate) fn started_owners<'a>(current: &Value, rows: &'a [Value]) -> BTreeSet<&'a str> {
-    let own = result_id(current);
+pub(crate) fn started_owners<'a>(current: &Value, rows: &'a [Value]) -> BTreeMap<&'a str, &'a str> {
+    let own = own_problem_ids(current);
     rows.iter()
         .filter(|row| {
             row["kind"] == "shortnote"
                 && row["id"] != current["id"]
-                && matches!(
-                    s(&row["state"]),
-                    "awaiting-review"
-                        | "revising"
-                        | "round-complete"
-                        | "handoff-ready"
-                        | "verified"
-                        | "completed"
-                        | "published"
-                )
+                && match s(&row["state"]) {
+                    "awaiting-review" | "approved" | "bounced" | "revising" | "round-complete"
+                    | "handoff-ready" | "verified" | "awaiting-user" | "decision-recorded" => true,
+                    "held" => row["data"]["result"]["outcome"] == "completed",
+                    _ => false,
+                }
         })
-        .map(|row| s(&row["request"]["inputs"]["pipeline"]["result_id"]))
-        .filter(|id| !id.is_empty() && *id != own)
+        .filter_map(|row| {
+            let id = s(&row["request"]["inputs"]["pipeline"]["result_id"]);
+            (!id.is_empty() && !own.contains(id))
+                .then_some((id, s(&row["data"]["result"]["headline"])))
+        })
         .collect()
 }
 
@@ -95,7 +95,13 @@ pub fn request_notes(input: &Value) -> Value {
                     ("state", row["state"].clone()),
                     (
                         "problem_ids",
-                        Value::Array(problems.into_iter().map(string).collect()),
+                        Value::Array(
+                            problems
+                                .into_iter()
+                                .take(REQUEST_PROBLEM_LIMIT)
+                                .map(string)
+                                .collect(),
+                        ),
                     ),
                     (
                         "headline",
@@ -228,6 +234,24 @@ fn result_id(row: &Value) -> &str {
     .unwrap_or_default()
 }
 
+fn own_problem_ids(row: &Value) -> BTreeSet<String> {
+    let i = &row["request"]["inputs"];
+    let mut ids = field_ids(&[
+        i,
+        &i["pipeline"],
+        &i["result"],
+        &i["problem"],
+        &i["result_problem"],
+        &i["result"]["problem"],
+    ]);
+    for id in [result_id(row), s(&i["sent_revision_result_id"])] {
+        if !id.is_empty() {
+            ids.insert(id.to_owned());
+        }
+    }
+    ids
+}
+
 fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
     let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -345,19 +369,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
     }
     let own = lineage(rows, current);
     let source = keys(current, &input["posing"]);
-    let i = &current["request"]["inputs"];
-    let mut own_ids = field_ids(&[
-        i,
-        &i["pipeline"],
-        &i["result"],
-        &i["problem"],
-        &i["result_problem"],
-    ]);
-    for id in [result_id(current), s(&i["sent_revision_result_id"])] {
-        if !id.is_empty() {
-            own_ids.insert(id.to_owned());
-        }
-    }
+    let own_ids = own_problem_ids(current);
     let mut ids = own_ids.clone();
     let mut siblings = BTreeSet::new();
     for row in rows {

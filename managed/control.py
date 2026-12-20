@@ -1192,7 +1192,7 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
         obj=projected
         for key in root:obj=obj.get(key,{})
         for key,value in obj.items():
-            if key in {'previous_result','thread','thread_inputs','sibling_inventory','mailbox_history','prior_context',
+            if key in {'previous_result','thread','thread_inputs','sibling_inventory','sibling_notes','mailbox_history','prior_context',
                        'previous_review','review','review_feedback','review_artifacts','artifacts','feedback',
                        'checkpoint_artifacts','holding_entries'}:
                 # Size the entire inline field, including latest_sent and drafts
@@ -2113,17 +2113,26 @@ def presentation_native(result, **args):
                        input_bound=224 * 1024 * 1024)
 
 
-def collected_state(data, presentation):
+def collected_state(data, presentation, tasks, row):
     result = data['result']
     if not presentation:
         return 'held' if result['outcome'] == 'hold' else 'awaiting-review'
-    decision = presentation_native(result, files=presentation)
+    from .source_notes import shortnote_request_row
+    siblings = [{'id': task_id, 'kind': 'shortnote', 'state': state,
+                 'request': {'inputs': {'pipeline': {'result_id': result_id}}}}
+                for task_id, state, result_id in tasks.db.execute("""
+                    SELECT id, state, json_extract(request, '$.inputs.pipeline.result_id')
+                    FROM tasks WHERE kind='shortnote' AND state!='superseded' AND id!=?
+                """, (row['id'],))] if 'metadata.json' in presentation else []
+    decision = presentation_native(result, files=presentation, task=shortnote_request_row(row), tasks=siblings)
     require(decision['state'] in {'awaiting-review', 'bounced'} and isinstance(decision['report'], str)
             and (decision['review'] is None if decision['state'] == 'awaiting-review' else
                  decision['review']['verdict'] == 'BOUNCE'), 'Invalid presentation decision')
     result['report'] = decision['report']
     if decision['review'] is not None:
         data['review'] = decision['review']
+    if decision['problem_ids'] is not None:
+        data['shortnote_problem_ids'] = decision['problem_ids']
     return decision['state']
 
 
@@ -4786,7 +4795,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             data['result']=result
                             if source_staging_hold({**row,'state':'held','data':data}):
                                 data['source_staging_held_at']=tasks.clock()
-                            state=collected_state(data,presentation)
+                            state=collected_state(data,presentation,tasks,row)
                             row=tasks.update(row['id'],row['revision'],state,data);ledger.save()
             cleanup=data.get('cleanup',{})
             # Retain malformed deliveries through two correction turns, then

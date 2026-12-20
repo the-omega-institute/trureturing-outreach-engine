@@ -146,11 +146,14 @@ def note_coverage_overlap(rows, tasks):
     return overlaps
 
 
-def request(kind, identity, owner, inputs, revision):
+def request(kind, identity, owner, inputs, revision, *, tasks=None):
     from .control import current_policy_revision, request_binding
-    return {'schema_version':1, 'id':kind+'-'+digest(identity)[:32],
-            'kind':kind, 'owner':owner, 'inputs':inputs,
-            **request_binding(kind, revision, current_policy_revision())}
+    value = {'schema_version':1, 'id':kind+'-'+digest(identity)[:32],
+             'kind':kind, 'owner':owner, 'inputs':inputs,
+             **request_binding(kind, revision, current_policy_revision())}
+    if kind == 'shortnote' and tasks is not None:
+        value['inputs'] = source_notes.shortnote_request_inputs(tasks, value)
+    return value
 
 
 def _recipient_addresses(proposed, person, reviewed):
@@ -473,7 +476,7 @@ def _reconcile(ledger, config, root, now, revision):
             'pipeline':link, 'result':row, 'recorded_contacts':matches,
             'note_round':'draft',
             'owner_ids':[p['id'] for p in matches],
-            'instructions':'Read current holds and ownership. Reuse an existing note first. Produce a checked, rebuildable note and PDF. This is the source for author outreach and Mathesis; no sending or publication authority. '+AUTHOR_CONTACT_INSTRUCTIONS},revision)
+            'instructions':'Read current holds and ownership. Reuse an existing note first. Produce a checked, rebuildable note and PDF. This is the source for author outreach and Mathesis; no sending or publication authority. '+AUTHOR_CONTACT_INSTRUCTIONS},revision, tasks=tasks)
         if not source_notes.apply(ledger, record, repair, value):
             skipped_stale += 1
             continue

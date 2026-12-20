@@ -6,7 +6,111 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub const SCHEMA: &str = "outreach.sibling-inventory.v1";
+pub const REQUEST_SCHEMA: &str = "outreach.shortnote-siblings.v1";
 const LIMIT: usize = 24;
+const REQUEST_LIMIT: usize = 30;
+
+pub(crate) fn started_owners<'a>(current: &Value, rows: &'a [Value]) -> BTreeSet<&'a str> {
+    let own = result_id(current);
+    rows.iter()
+        .filter(|row| {
+            row["kind"] == "shortnote"
+                && row["id"] != current["id"]
+                && matches!(
+                    s(&row["state"]),
+                    "awaiting-review"
+                        | "revising"
+                        | "round-complete"
+                        | "handoff-ready"
+                        | "verified"
+                        | "completed"
+                        | "published"
+                )
+        })
+        .map(|row| s(&row["request"]["inputs"]["pipeline"]["result_id"]))
+        .filter(|id| !id.is_empty() && *id != own)
+        .collect()
+}
+
+fn request_problems(row: &Value) -> BTreeSet<&str> {
+    let inputs = &row["request"]["inputs"];
+    [
+        &inputs["problem_ids"],
+        &inputs["pipeline"]["problem_ids"],
+        &inputs["result"]["problem_ids"],
+        &row["data"]["shortnote_problem_ids"],
+        &row["reviewed"],
+    ]
+    .into_iter()
+    .flat_map(array)
+    .filter_map(Value::as_str)
+    .filter(|id| !id.is_empty())
+    .collect()
+}
+
+pub fn request_notes(input: &Value) -> Value {
+    let rows = array(&input["tasks"]);
+    let current = &input["task"];
+    let own = lineage(rows, current);
+    let mut ids = request_problems(current);
+    ids.insert(result_id(current));
+    // Continuations carry previous artifacts, so use the parent's preserved
+    // problem IDs even when the original upstream request named only one ID.
+    for row in rows {
+        if array(&current["parents"]).contains(&row["id"]) {
+            ids.extend(request_problems(row));
+        }
+    }
+    let mut candidates = Vec::new();
+    for (arrival, row) in rows.iter().enumerate() {
+        let rid = result_id(row);
+        if row["kind"] != "shortnote"
+            || row["state"] == "superseded"
+            || own.contains(s(&row["id"]))
+            || rid.is_empty()
+        {
+            continue;
+        }
+        let problems = request_problems(row);
+        if ids.contains(rid) || !ids.is_disjoint(&problems) {
+            candidates.push((
+                row["updated"].as_f64().unwrap_or_default(),
+                arrival,
+                row,
+                rid,
+                problems,
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut seen = BTreeSet::new();
+    Value::Array(
+        candidates
+            .into_iter()
+            .filter(|(_, _, _, rid, _)| seen.insert(*rid))
+            .take(REQUEST_LIMIT)
+            .map(|(_, _, row, rid, problems)| {
+                object([
+                    ("result_id", string(rid)),
+                    ("state", row["state"].clone()),
+                    (
+                        "problem_ids",
+                        Value::Array(problems.into_iter().map(string).collect()),
+                    ),
+                    (
+                        "headline",
+                        string(
+                            s(&row["data"]["result"]["headline"])
+                                .chars()
+                                .take(200)
+                                .collect::<String>(),
+                        ),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
 
 // Match whole identifiers in posing-source fields only. Declaration namespaces,
 // slug prefixes, contact records and references in prose are not paper keys.
@@ -134,7 +238,7 @@ fn lineage<'a>(rows: &'a [Value], current: &'a Value) -> BTreeSet<&'a str> {
         .filter(|r| r["kind"] == "shortnote")
         .map(|r| s(&r["id"]))
         .collect();
-    for row in rows {
+    for row in rows.iter().chain(std::iter::once(current)) {
         let id = s(&row["id"]);
         if !rid.is_empty() && result_id(row) == rid {
             own.insert(id);

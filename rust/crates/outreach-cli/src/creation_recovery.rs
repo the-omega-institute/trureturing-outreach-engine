@@ -224,6 +224,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::source_notes::siblings::REQUEST_SCHEMA {
+        let response = outreach_core::source_notes::siblings::request_notes(&request);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == outreach_core::source_notes::SCHEMA {
         let response = outreach_core::source_notes::plan(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

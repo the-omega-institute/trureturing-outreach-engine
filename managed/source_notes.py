@@ -26,6 +26,52 @@ class WorkflowPlanUnavailable(Exception):
     """A hold recheck failed before the writer could authorize an edit."""
 
 
+def shortnote_request_row(row):
+    inputs = row['request']['inputs']
+    keys = ('result_id', 'problem_id', 'id', 'problem_ids')
+    projected = {key: inputs[key] for key in (*keys, 'sent_revision_result_id') if key in inputs}
+    for key in ('pipeline', 'result', 'problem'):
+        record = inputs.get(key)
+        if isinstance(record, dict):
+            projected[key] = {field: record[field] for field in keys if field in record}
+    return {**{key: row[key] for key in ('id', 'kind', 'owner')}, 'request': {'inputs': projected}}
+
+
+def shortnote_request_inputs(tasks, request):
+    """Freeze sibling context at request creation. A retry inherits the original snapshot."""
+    from .pipeline import note_coverage
+    from .note_revisions import source_links
+
+    existing = tasks.db.execute('SELECT request FROM tasks WHERE id=?', (request['id'],)).fetchone()
+    inputs = {**request['inputs']}
+    inputs.pop('sibling_notes', None)
+    if existing:
+        old = json.loads(existing[0])['inputs']
+        if 'sibling_notes' in old:
+            inputs['sibling_notes'] = old['sibling_notes']
+        return inputs
+
+    current = {'id': request['id'], 'kind': request['kind'], 'owner': request['owner'],
+               'request': request, 'data': {}}
+    rows = []
+    for row in tasks.of_kinds('shortnote'):
+        data = row['data']
+        result = data.get('result') or {}
+        rows.append({**shortnote_request_row(row), 'state': row['state'], 'updated': row['updated'],
+                     'parents': [link['task_id'] for link in source_links(row)],
+                     'reviewed': list(note_coverage([row], tasks)),
+                     'data': {'shortnote_problem_ids': data.get('shortnote_problem_ids'),
+                              'continuation_id': data.get('continuation_id'),
+                              'result': {'headline': (result.get('headline') or '')[:200]}}})
+    snapshot = call_native({'schema': 'outreach.shortnote-siblings.v1', 'tasks': rows,
+                            'task': {**shortnote_request_row(current),
+                                     'parents': [link['task_id'] for link in source_links(current)]}},
+                           program='outreach-creation-recovery', label='Short-note siblings')
+    require(isinstance(snapshot, list) and len(snapshot) <= 30, 'Invalid short-note siblings')
+    inputs['sibling_notes'] = snapshot
+    return inputs
+
+
 def sibling_inventory(tasks, task_id):
     """Optional context for both dispatch paths, including after Agent creation."""
     try:

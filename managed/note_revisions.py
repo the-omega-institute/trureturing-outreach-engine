@@ -485,7 +485,7 @@ def stage(ledger, revisions, revision, budget):
                      note_sources=identity['sources'],
                      selected_inputs=selected, previous_result=result(head), note_round='uplift',
                      instructions=INSTRUCTIONS)
-        ledger.tasks.add(request('shortnote', identity, head['owner'], merge, revision))
+        ledger.tasks.add(request('shortnote', identity, head['owner'], merge, revision, tasks=ledger.tasks))
         staged[sources_key(head, replies)] = task_id
         ledger.save()
     return budget

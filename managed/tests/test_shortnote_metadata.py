@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from managed import automation, control, note_revisions, publication
+from managed import automation, control, note_revisions, pipeline, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
@@ -21,7 +21,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.remote = PacketReleases()
         self.ledger = control.Ledger(self.remote, self.root)
         self.addCleanup(self.ledger.tasks.close)
-        self.row = self.ledger.tasks.add(request('note-1', kind='shortnote'))
+        self.row = self.ledger.tasks.add({**request('note-1', kind='shortnote'), 'inputs': {'result_id': 'alpha'}})
         self.metadata = {'id': 'alpha', 'revision': 1, 'problem_ids': ['alpha'], 'topic': 'Question',
                          'title': '  A theorem: α e\u0301  ', 'creators': [{'name': 'Example Author'}],
                          'abstract': 'Line one.\nLine two.  ', 'summary': 'Checked result.',
@@ -52,6 +52,77 @@ class MetadataAcceptanceTests(unittest.TestCase):
     def tick(self, cma):
         control.advance(self.ledger, cma, self.cfg, self.root)
         return self.ledger.tasks.get('note-1')
+
+    def sibling(self, task_id, result_id, state, *, problem_ids=None, **data):
+        tasks = self.ledger.tasks
+        inputs = {'pipeline': {'result_id': result_id}, 'problem_ids': problem_ids or []}
+        row = tasks.add({**request(task_id, kind='shortnote'), 'inputs': inputs})
+        if state != 'queued':
+            data.setdefault('result', {'outcome': 'completed', 'artifacts': [], 'packet': None})
+            row = tasks.update(row['id'], row['revision'], state, data)
+        return row
+
+    def test_sibling_owned_ids_bounce_and_reach_the_revision_request(self):
+        self.sibling('sibling-fixture-a', 'beta', 'awaiting-review')
+        self.sibling('sibling-fixture-b', 'gamma', 'verified')
+        row = self.tick(self.agent({**self.metadata, 'problem_ids': ['gamma', 'alpha', 'beta']}))
+        self.assertEqual(row['state'], 'bounced')
+        self.assertEqual(row['data']['shortnote_problem_ids'], ['alpha', 'beta', 'gamma'])
+        review = row['data']['review']
+        self.assertEqual(review['reviewer'], 'shortnote-sibling-ownership')
+        self.assertEqual(review['verdict'], 'BOUNCE')
+        for problem in ('beta', 'gamma'):
+            self.assertIn(f'Problem ID `{problem}` is owned by the sibling note line with result ID `{problem}`',
+                          review['reason'])
+            self.assertIn(f'Remove `{problem}` from problem_ids', review['reason'])
+        self.assertIn('a credited mention', review['reason'])
+        self.assertFalse(any(r['binding']['task_id'] == row['id'] for r in self.ledger.tasks.reviews()))
+
+        self.cfg['automation'] = {'enabled': True}
+        automation.reconcile(self.ledger, self.cfg, self.root, 'a' * 40)
+        parent = self.ledger.tasks.get(row['id'])
+        self.assertEqual(parent['state'], 'revising')
+        inputs = self.ledger.tasks.get(parent['data']['continuation_id'])['request']['inputs']
+        self.assertEqual(inputs['review_feedback'], review)
+        self.assertEqual({entry['result_id'] for entry in inputs['sibling_notes']}, {'beta', 'gamma'})
+
+    def test_own_line_and_queued_or_superseded_siblings_can_enter_review(self):
+        self.sibling('earlier-fixture', 'alpha', 'round-complete')
+        self.sibling('queued-fixture', 'beta', 'queued')
+        self.sibling('superseded-fixture', 'gamma', 'superseded')
+        row = self.tick(self.agent({**self.metadata, 'problem_ids': ['alpha', 'beta', 'gamma']}))
+        self.assertEqual(row['state'], 'awaiting-review')
+        self.assertNotIn('review', row['data'])
+
+    def test_request_snapshots_only_matching_siblings_and_keeps_the_newest_thirty(self):
+        tasks = self.ledger.tasks
+        for i in range(34):
+            sibling = self.sibling(f'sibling-fixture-{i}', f'fixture-{i}', 'awaiting-review',
+                                   problem_ids=['alpha'], result={'headline': 'é' * 220},
+                                   shortnote_problem_ids=['checked-fixture'])
+            tasks.db.execute('UPDATE tasks SET updated=? WHERE id=?', (i, sibling['id']))
+        self.sibling('same-line-fixture', 'alpha', 'awaiting-review')
+        self.sibling('superseded-fixture', 'superseded', 'superseded', problem_ids=['alpha'])
+        self.sibling('unrelated-fixture', 'unrelated', 'awaiting-review')
+        identity = {'fixture': 'new-note'}
+        def build():
+            return pipeline.request('shortnote', identity, 'fixture', {'result_id': 'alpha'}, 'a' * 40,
+                                    tasks=tasks)
+
+        value = build()
+        entries = value['inputs']['sibling_notes']
+        self.assertEqual([entry['result_id'] for entry in entries], [f'fixture-{i}' for i in range(33, 3, -1)])
+        self.assertEqual(entries[0], {'result_id': 'fixture-33', 'state': 'awaiting-review',
+                                      'problem_ids': ['alpha', 'checked-fixture'], 'headline': 'é' * 200})
+        bound = tasks.add(value)
+        self.sibling('newer-fixture', 'newer', 'awaiting-review', problem_ids=['alpha'])
+        self.assertEqual(tasks.add(build())['request_hash'], bound['request_hash'])
+
+        legacy = pipeline.request('shortnote', 'legacy-fixture', 'fixture', {'result_id': 'alpha'}, 'a' * 40)
+        queued = tasks.add(legacy)
+        rebuilt = pipeline.request('shortnote', 'legacy-fixture', 'fixture', legacy['inputs'], 'a' * 40, tasks=tasks)
+        self.assertEqual(tasks.add(rebuilt), queued)
+        self.assertNotIn('sibling_notes', rebuilt['inputs'])
 
     def test_allowlisted_metadata_enters_review_without_changing_reviewed_bytes(self):
         metadata = {**self.metadata, **{key: ['synthetic evidence']
@@ -119,7 +190,7 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertTrue(control.verify_artifacts(result, self.remote, self.root, progress=progress,
                                                  shortnote=True, presentation=presentation))
         data = {'result': result}
-        self.assertEqual(control.collected_state(data, presentation), 'bounced')
+        self.assertEqual(control.collected_state(data, presentation, self.ledger.tasks, self.row), 'bounced')
         self.assertIn('note.tex:2: code identifier SAMPLE_TOKEN', data['review']['reason'])
 
     def check_repair(self, metadata, reason):

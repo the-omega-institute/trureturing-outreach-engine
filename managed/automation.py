@@ -507,7 +507,8 @@ def reconcile(ledger, config, root, revision=None):
                               previous_result=row['data']['result'],
                               note_value_uplifts=count + int(reason == 'trivial'),
                               revision_number=0, review_revisions=0, instructions=instructions)
-                new = request('shortnote', {'parent': link, 'note_round': 'uplift'}, row['owner'], inputs, revision)
+                new = request('shortnote', {'parent': link, 'note_round': 'uplift'}, row['owner'], inputs, revision,
+                              tasks=tasks)
                 validate_request(new)
                 with tasks.tx():
                     if existing is None:
@@ -548,7 +549,7 @@ def reconcile(ledger, config, root, revision=None):
                 link = {'task_id':row['id'], 'result_hash':digest(data['result']),
                         'purpose':'guard-continuation'}
                 inputs['automation_parent'] = link
-                new = request(row['kind'], {'parent':link, 'guard':True}, row['owner'], inputs, revision)
+                new = request(row['kind'], {'parent':link, 'guard':True}, row['owner'], inputs, revision, tasks=tasks)
                 tasks.add(new)
                 tasks.update(row['id'], row['revision'], 'revising', {**data, 'continuation_id':new['id']})
                 tasks.db.execute('UPDATE pipeline_sources SET task_id=? WHERE task_id=?', (new['id'], row['id']))
@@ -573,7 +574,7 @@ def reconcile(ledger, config, root, revision=None):
                 link = {'task_id':row['id'], 'result_hash':digest(data['result']), 'purpose':purpose}
                 inputs['automation_parent'] = link
                 new = request(row['kind'], {'parent':link, 'review':data.get('review'),
-                                           'decision':data.get('user_decision')}, row['owner'], inputs, revision)
+                                           'decision':data.get('user_decision')}, row['owner'], inputs, revision, tasks=tasks)
                 # Register the parent and the child atomically. A replay cannot
                 # create a second continuation if a snapshot write was interrupted.
                 tasks.add(new)

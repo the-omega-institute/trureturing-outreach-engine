@@ -1341,7 +1341,12 @@ impl<'a> Replay<'a> {
             data["local_takeover"] = true.into();
             data["failed_execution"] = v["failed_execution"].clone();
         }
-        let state = crate::shortnote_package::presentation::admit(&mut data, &presentation)?;
+        let state = crate::shortnote_package::presentation::admit(
+            &mut data,
+            &presentation,
+            &row,
+            self.rows("tasks"),
+        )?;
         self.update(&row, state, data)?;
         self.control(v)
     }

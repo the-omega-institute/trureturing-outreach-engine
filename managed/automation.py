@@ -70,6 +70,9 @@ def _incoming_details(row):
     """Extract the latest inbound identity, From name and plain text from task inputs."""
     inputs = effective_inputs(row)
     observation = inputs.get('mailbox_observation') or {}
+    if inputs.get('reply_source_direction') == 'outgoing':
+        return {'email': None, 'name': None, 'at': None, 'message_id': None,
+                'evidence_ref': None, 'subject': None, 'text': None}
     thread = inputs.get('thread') or []
     wanted = observation.get('message_id') or inputs.get('latest_inbound_message_id')
     latest = next((m for m in thread if m.get('internetMessageId') == wanted), None)

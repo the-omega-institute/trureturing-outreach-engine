@@ -2206,3 +2206,94 @@ fn saved_mathesis_citations_and_invitations_match_python_preflight() {
         );
     }
 }
+
+#[test]
+fn converted_reply_recipient_and_sent_anchor_parity() {
+    let mut p = reply_packet();
+    p["sender"] = "sender@example.org".into();
+    p["to"] = vec![Value::from("alden@example.org")].into();
+    p["cc"] = vec![Value::from("briar@example.org")].into();
+    p["latest_inbound_message_id"] = "<invented-anchor@example.org>".into();
+    p["attachments"] = Value::Array(vec![]);
+    let mut incoming = inbound(&p);
+    incoming["ccRecipients"] = Value::Array(vec![]);
+    let mut sent = message(&p);
+    sent["id"] = "invented-sent".into();
+    sent["internetMessageId"] = p["latest_inbound_message_id"].clone();
+    sent["isDraft"] = false.into();
+    sent["ccRecipients"] = Value::Array(vec![]);
+    sent["internetMessageHeaders"] = Value::Array(vec![]);
+    let settings = parsed(r#"{"account":"sender@example.org","reconciled":true}"#);
+    let owner = response(parsed(r#"{"mail":"sender@example.org"}"#));
+    for (source, outgoing) in [(incoming, false), (sent.clone(), true)] {
+        let mut request = parsed(
+            r#"{"inputs":{"converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}}}"#,
+        );
+        if outgoing {
+            request["inputs"]["latest_sent_message_id"] = source["internetMessageId"].clone();
+        }
+        for cc in [
+            p["cc"].clone(),
+            Value::Array(vec![]),
+            vec![
+                Value::from("briar@example.org"),
+                Value::from("celyn@example.org"),
+            ]
+            .into(),
+        ] {
+            let mut packet = p.clone();
+            packet["cc"] = cc.clone();
+            parity_with_settings(
+                "preflight",
+                vec![packet.clone(), request.clone()],
+                object([]),
+                vec![owner.clone(), page(vec![source.clone()])],
+                settings.clone(),
+                |b| {
+                    let result = b.preflight(&packet, &request, None);
+                    if cc == p["cc"] {
+                        assert_eq!(
+                            result.as_ref().expect("accepted")["recipient_exception"]["basis"],
+                            "converted-firstcontact"
+                        );
+                    } else {
+                        assert!(result.is_err());
+                    }
+                    result
+                },
+            );
+        }
+    }
+
+    let mut draft = message(&p);
+    draft["internetMessageId"] = "<invented-draft@example.org>".into();
+    draft["internetMessageHeaders"] =
+        parsed(r#"[{"name":"In-Reply-To","value":"<invented-anchor@example.org>"}]"#);
+    let mut b = box_with(vec![
+        owner,
+        page(vec![sent.clone()]),
+        page(vec![sent.clone()]),
+        response(sent),
+        response(object([("id", draft["id"].clone())])),
+        response(draft),
+        page(vec![]),
+    ]);
+    b.settings = settings;
+    let req = parsed(
+        r#"{"inputs":{"latest_sent_message_id":"<invented-anchor@example.org>","converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}}}"#,
+    );
+    b.preflight(&p, &req, None).expect("preflight");
+    b.create(&p, "invented-attempt", None, true)
+        .expect("MIME follow-up draft");
+    let post = b
+        .graph
+        .transport
+        .calls
+        .iter()
+        .find(|c| c["method"] == "POST")
+        .expect("MIME draft");
+    assert_eq!(
+        post["body"]["mime"]["in-reply-to"],
+        p["latest_inbound_message_id"]
+    );
+}

@@ -8,6 +8,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     ) -> StageResult<Value> {
         self.preflight_started = self.graph.runtime.now();
         self.owner_receipt_cache.clear();
+        self.outgoing_reply_packet = None;
+        let mut outgoing = false;
         if self
             .history_observed
             .iter()
@@ -57,28 +59,25 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     .any(|m| m["isDraft"] == true && allow.is_none_or(|id| s(&m["id"]) != id)),
                 "A server draft already exists; preserve the user draft",
             )?;
-            let latest = latest_message(
-                rows.iter()
-                    .filter(|m| m["isDraft"] != true && address(&m["from"]) != account),
-                "receivedDateTime",
-            )?
-            .ok_or_else(|| error("GateError", "Actual reply thread has no incoming message"))?;
+            let converted = &request["inputs"]["converted_firstcontact"];
+            let (latest, date, sent) = Self::reply_source(&rows, &account, !converted.is_null())?;
+            outgoing = date == "sentDateTime";
             check(
                 latest["internetMessageId"] == p["latest_inbound_message_id"],
                 "A newer incoming message requires a new reply/review",
             )?;
-            self.no_newer(p, latest, &account, &request["owner_draft"])?;
-            if let Some(exception) =
-                recipient_exception(p, latest, &account, &rows, &self.settings["team_addresses"])?
-            {
+            self.no_newer(p, latest, &account, &request["owner_draft"], date)?;
+            if let Some(exception) = recipient_exception(
+                p,
+                latest,
+                &account,
+                &rows,
+                &self.settings["team_addresses"],
+                converted,
+            )? {
                 evidence["recipient_exception"] = exception;
             }
             evidence["mail_thread_contacts"] = thread_contacts(&rows, latest, p)?;
-            let sent = latest_message(
-                rows.iter()
-                    .filter(|m| m["isDraft"] != true && address(&m["from"]) == account),
-                "sentDateTime",
-            )?;
             check(
                 sent.map(|m| &m["internetMessageId"])
                     .unwrap_or(&Value::Null)
@@ -94,10 +93,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     &account,
                     &self.settings["team_addresses"].clone(),
                     &base_url,
+                    !converted.is_null(),
                 )?;
                 let mut drafts = vec![];
                 let recipients: BTreeSet<_> = array(&p["to"])
                     .iter()
+                    .chain(array(&p["cc"]).iter().filter(|_| !converted.is_null()))
                     .map(|a| folded(s(a)))
                     .filter(|a| {
                         a != &account
@@ -131,6 +132,9 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             "Mailbox preflight expired; repeat fresh checks",
         )?;
         self.preflight_expires = Some(expires);
+        if outgoing {
+            self.outgoing_reply_packet = Some(outreach_canon::digest(p)?);
+        }
         evidence["checked_at"] = outreach_canon::float(self.preflight_started)?;
         evidence["expires_at"] = outreach_canon::float(expires)?;
         evidence["complete"] = true.into();
@@ -193,6 +197,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         latest: &Value,
         account: &str,
         owner_draft: &Value,
+        source_date: &str,
     ) -> StageResult<()> {
         if self.settings["cross_conversation_guard"] != true {
             return Ok(());
@@ -201,7 +206,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .iter()
             .map(|a| folded(s(a)))
             .collect();
-        let since = checked_instant(&latest["receivedDateTime"])?;
+        let since = checked_instant(&latest[source_date])?;
         let primary: BTreeSet<_> = array(&p["to"]).iter().map(|a| folded(s(a))).collect();
         let wanted: BTreeSet<_> = array(&p["to"])
             .iter()
@@ -318,6 +323,7 @@ fn recipient_exception(
     account: &str,
     rows: &[Value],
     team: &Value,
+    converted: &Value,
 ) -> StageResult<Option<Value>> {
     let sender = address(&latest["from"]);
     let mut expected = recipients(latest);
@@ -330,6 +336,31 @@ fn recipient_exception(
         .collect();
     let added: BTreeSet<_> = actual.difference(&expected).cloned().collect();
     let removed: BTreeSet<_> = expected.difference(&actual).cloned().collect();
+    if !converted.is_null() {
+        let to: BTreeSet<_> = array(&converted["to"])
+            .iter()
+            .map(|v| s(v).to_owned())
+            .collect();
+        let packet_to: BTreeSet<_> = array(&p["to"]).iter().map(|v| s(v).to_owned()).collect();
+        expected.extend(to.iter().cloned());
+        expected.extend(array(&converted["cc"]).iter().map(|v| s(v).to_owned()));
+        check(
+            to == packet_to && actual == expected,
+            "Reply-all recipients differ from the latest incoming message",
+        )?;
+        return Ok((!added.is_empty()).then(|| {
+            object([
+                ("basis", "converted-firstcontact".into()),
+                ("message_id", latest["id"].clone()),
+                ("internet_message_id", latest["internetMessageId"].clone()),
+                (
+                    "added",
+                    Value::Array(added.into_iter().map(Value::from).collect()),
+                ),
+                ("replaced", Value::Array(vec![])),
+            ])
+        }));
+    }
     if added.is_empty() && removed.is_empty() {
         return Ok(None);
     }

@@ -91,6 +91,7 @@ pub fn require_once(
     account: &str,
     team: &Value,
     base_url: &str,
+    converted: bool,
 ) -> StageResult<()> {
     if !contains_invitation(s(&p["body"]), base_url) {
         return Ok(());
@@ -99,6 +100,7 @@ pub fn require_once(
     let mut prior = introduced(rows, account, base_url);
     let recipients: BTreeSet<_> = array(&p["to"])
         .iter()
+        .chain(array(&p["cc"]).iter().filter(|_| converted))
         .map(|a| casefold(s(a)))
         .filter(|a| !team.contains(a) && a != account)
         .collect();

@@ -563,20 +563,27 @@ fn expired(box_: &mut impl Mailbox, row: &Value) -> StageResult<()> {
     }
     Ok(())
 }
-fn override_home(p: &Value, config: &Value) -> Value {
+pub(crate) fn home_recipient(address: &str, config: &Value) -> bool {
     let domains = config
         .get("home_domains")
         .unwrap_or(&config["mailbox"]["home_domains"]);
+    let domain = casefold(
+        address
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.'),
+    );
+    array(domains).iter().any(|suffix| {
+        let suffix = casefold(s(suffix).trim().trim_end_matches('.'));
+        domain == suffix || domain.ends_with(&format!(".{suffix}"))
+    })
+}
+fn override_home(p: &Value, config: &Value) -> Value {
     let found: Vec<_> = array(&p["to"])
         .iter()
         .chain(array(&p["cc"]))
-        .filter(|a| {
-            let domain = casefold(s(a).rsplit('@').next().unwrap_or("").trim_end_matches('.'));
-            array(domains).iter().any(|suffix| {
-                let suffix = casefold(s(suffix).trim().trim_end_matches('.'));
-                domain == suffix || domain.ends_with(&format!(".{suffix}"))
-            })
-        })
+        .filter(|a| home_recipient(s(a), config))
         .cloned()
         .collect();
     if found.is_empty() {

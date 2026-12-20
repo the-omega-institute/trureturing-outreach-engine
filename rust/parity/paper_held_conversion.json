@@ -1,0 +1,40 @@
+{
+  "config": {"firstcontact": {"paper_held": {"mode": "thread-reply"}}, "automation": {"max_new_tasks_per_tick": 4}},
+  "tables": {
+    "contacts": {"contacts": [
+      {"id": "invented-alden", "name": "Alden Rowan", "email": "alden@example.org"},
+      {"id": "invented-briar", "name": "Briar Rowan", "email": "briar@example.org"},
+      {"id": "invented-celyn", "name": "Celyn Rowan", "email": "celyn@example.org"}
+    ]},
+    "refusals": {"refusals": []},
+    "threads": {"lines": [
+      {"id": "invented-older", "stage": "exchange", "topic": "An invented identity",
+       "correspondent": {"email": "alden@example.org"},
+       "last_out": {"date": "2026-12-01", "Message-ID": "<invented-older@example.org>"}},
+      {"id": "invented-newer", "stage": "exchange", "topic": "An invented lemma",
+       "correspondent": {"email": "alden@example.org"},
+       "last_out": {"date": "2026-12-05", "Message-ID": "<invented-newer@example.org>"}}
+    ]}
+  },
+  "administrative": {"id": "invented-acceptance", "stage": "exchange", "topic": "Journal acceptance notice",
+    "correspondent": {"email": "alden@example.org"},
+    "last_in": {"date": "2026-12-18", "Message-ID": "<invented-notice@example.org>"}},
+  "inputs": {
+    "pipeline": {"result_id": "invented-result", "source_identity": "invented-source"},
+    "result": {"id": "invented-result", "paper": "An invented identity"},
+    "recipient_emails": ["briar@example.org", "celyn@example.org"],
+    "excluded_recipients": [
+      {"contact_id": "invented-alden", "email": "alden@example.org", "reason": "active thread; continue as a reply",
+       "thread_ids": ["invented-older"]}
+    ]
+  },
+  "cases": [
+    {"name": "recorded research thread", "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "research thread by recency", "index": true, "thread": "invented-newer", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "administrative only", "administrative_only": true, "outcome": "no-research-thread"},
+    {"name": "refused coauthor", "refused": "briar@example.org", "thread": "invented-older", "cc": ["celyn@example.org"]},
+    {"name": "refused addressee", "refused": "alden@example.org", "outcome": "refused-addressee"},
+    {"name": "policy disabled", "mode": "hold"},
+    {"name": "default policy"}
+  ]
+}

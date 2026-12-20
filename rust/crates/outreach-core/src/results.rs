@@ -5,6 +5,15 @@ use std::collections::BTreeSet;
 
 pub const PAPER_CONTACT_REASON: &str = "paper-author-already-contacted";
 
+pub(crate) fn correspondence_exclusion(reason: &str) -> bool {
+    reason
+        .split(", ")
+        .any(|r| r == "already-contacted-use-the-existing-thread")
+        || reason == "active thread; continue as a reply"
+        || reason
+            == "Existing correspondence/draft or delivery attempt; use the existing thread, preserve owner drafts and reconcile uncertain sends"
+}
+
 /// One relationship excludes the whole cold letter. Consume the same exclusion
 /// evidence as recipient selection, including immutable legacy request records.
 /// This is read-only; admission persists the returned data in the existing hold.
@@ -17,19 +26,17 @@ pub fn paper_contact_hold(row: &Value, tables: &Value) -> Result<Option<Value>> 
             ("reason", string(PAPER_CONTACT_REASON)),
             (
                 "excluded_contact_ids",
-                row["data"]["excluded_contact_ids"].clone(),
+                row["data"]
+                    .get("excluded_contact_ids")
+                    .cloned()
+                    .unwrap_or(Value::Array(vec![])),
             ),
         ])));
     }
     let inputs = effective_inputs(row);
     let excluded: Vec<_> = array(&inputs["excluded_recipients"])
         .iter()
-        .filter(|entry| {
-            let reason = s(&entry["reason"]);
-            reason.split(", ").any(|r| r == "already-contacted-use-the-existing-thread")
-                || reason == "active thread; continue as a reply"
-                || reason == "Existing correspondence/draft or delivery attempt; use the existing thread, preserve owner drafts and reconcile uncertain sends"
-        })
+        .filter(|entry| correspondence_exclusion(s(&entry["reason"])))
         .collect();
     let recipients = &row["request"]["inputs"]["recipient_emails"];
     let admission = row["state"] == "queued" && recipients.is_array() && truth(recipients);
@@ -455,7 +462,7 @@ pub fn validate_collection(
     if kind == "firstcontact" {
         optional.push("recipient_exclusions");
     }
-    if kind == "reply"
+    if (kind == "reply" && effective_inputs(row)["reply_source_direction"] != "outgoing")
         || (kind == "research" && truth(&effective_inputs(row)["mailbox_observation"]))
     {
         optional.push("registry_patch");

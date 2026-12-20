@@ -12,6 +12,31 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
+### Held first contacts
+
+Set `firstcontact.paper_held.mode` to `thread-reply` in the private
+`config.json` to convert paper-level and already-contacted index holds.
+The default `hold` leaves these tasks parked. Conversions use the reply slots
+remaining under `automation.max_new_tasks_per_tick` after mailbox intake and
+reply holding. The coordinator stages the reply and supersedes the original
+in one ledger transaction. Converted replies sharing a thread queue one at
+a time so each can use the latest message as its source.
+
+A qualifying thread is a tracked `exchange` with a research topic and a
+dated `last_out` carrying an Internet Message-ID. Hydration verifies that
+the recorded letter is present in Sent in the selected conversation.
+An administrative acceptance notice alone has no such outbound research
+letter. The coordinator prefers a thread identified in the gate evidence,
+then the one with the most recent recorded activity. An unresolved
+selection stays held and records its disposition. Active original delivery
+handles stay with the original task for reconciliation.
+
+The immutable reply request records the source result and the planned To
+and Cc. Delivery requires those authors and the source message's existing
+reply-all recipients. If our Sent letter is the latest message, its
+Message-ID anchors the follow-up and its recipients supply the reply-all
+baseline. The usual review and mailbox checks still govern delivery.
+
 On 2026-12-16, GitHub redirects for codeload and Release assets timed out in
 CMA Sandboxes. Staging via 80-114 sequential NyxID JSON requests also hit
 timeouts and 502s. Before the first turn the coordinator posts one deterministic

@@ -35,6 +35,17 @@ pub fn execution(row: &Value, result: &Value, rows: &[Value], env: &Environment<
     thread(&row["request"], row["data"].get("thread_inputs"), env)
 }
 pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<()> {
+    let converted = &request["inputs"]["converted_firstcontact"];
+    let firstcontact;
+    let request = if request["kind"] == "reply" && !converted.is_null() {
+        firstcontact = object([
+            ("kind", string("firstcontact")),
+            ("inputs", converted.clone()),
+        ]);
+        &firstcontact
+    } else {
+        request
+    };
     let i = &request["inputs"];
     let link = &i["pipeline"];
     if link.is_null() {

@@ -108,21 +108,49 @@ pub fn resolve(
         .iter()
         .filter(|m| !truth(&m["isDraft"]) && address(&m["from"]) != account)
         .collect();
-    check(
-        incoming.iter().any(|m| {
-            located
-                .iter()
-                .any(|(id, c)| *id == m["internetMessageId"] && *c == m["conversationId"])
-        }),
-        "No known incoming internetMessageId resolves to a conversation",
-    )?;
-    let latest = incoming
+    let sent: Vec<_> = all
         .iter()
-        .rev()
-        .max_by_key(|m| instant(&m["receivedDateTime"]))
-        .copied()
-        .ok_or_else(|| outreach_canon::Error::new("Missing incoming"))?;
-    let conversation = latest["conversationId"].clone();
+        .filter(|m| !truth(&m["isDraft"]) && address(&m["from"]) == account)
+        .collect();
+    let converted = !i["converted_firstcontact"].is_null();
+    let conversation = if converted {
+        let sent_ids: BTreeSet<_> = crate::paper_held::MESSAGE_ID_KEYS
+            .into_iter()
+            .filter_map(|key| crate::ingest::message_id(&reference["last_out"][key]))
+            .collect();
+        let mut targets = Vec::new();
+        for (id, conversation) in &located {
+            if !conversation.is_null()
+                && sent_ids.contains(s(id))
+                && !targets.contains(&conversation)
+            {
+                targets.push(conversation);
+            }
+        }
+        check(
+            targets.len() == 1
+                && sent
+                    .iter()
+                    .any(|m| sent_ids.contains(s(&m["internetMessageId"]))),
+            "Historical research letter does not resolve to one Sent conversation",
+        )?;
+        targets[0].clone()
+    } else {
+        check(
+            incoming.iter().any(|m| {
+                located
+                    .iter()
+                    .any(|(id, c)| *id == m["internetMessageId"] && *c == m["conversationId"])
+            }),
+            "No known incoming internetMessageId resolves to a conversation",
+        )?;
+        incoming
+            .iter()
+            .rev()
+            .max_by_key(|m| instant(&m["receivedDateTime"]))
+            .expect("checked incoming")["conversationId"]
+            .clone()
+    };
     let mut thread = threads
         .iter()
         .find(|(c, _)| *c == conversation)
@@ -132,10 +160,6 @@ pub fn resolve(
         !array(&thread).iter().any(|m| truth(&m["isDraft"])),
         "A server draft already exists; preserve the user draft",
     )?;
-    let sent: Vec<_> = all
-        .iter()
-        .filter(|m| !truth(&m["isDraft"]) && address(&m["from"]) == account)
-        .collect();
     let inbound = truth(&reference["inbound"]);
     if !inbound {
         check(
@@ -145,15 +169,24 @@ pub fn resolve(
     }
     let latest_sent = sent
         .iter()
+        .copied()
         .filter(|m| m["conversationId"] == conversation)
         .rev()
         .max_by_key(|m| instant(&m["sentDateTime"]));
+    let latest_in = incoming
+        .iter()
+        .copied()
+        .filter(|m| m["conversationId"] == conversation)
+        .rev()
+        .max_by_key(|m| instant(&m["receivedDateTime"]));
+    let (latest, source_date) = reply_source(latest_in, latest_sent, converted)
+        .ok_or_else(|| outreach_canon::Error::new("Actual reply thread has no incoming message"))?;
     let frozen = if i["thread_record"].is_null() && !inbound {
         record(r, &reference["thread_id"])?
     } else {
         &i["thread_record"]
     };
-    if !frozen.is_null() {
+    if !frozen.is_null() && source_date == "receivedDateTime" {
         check(
             participants(frozen).contains(&address(&latest["from"])),
             "Latest sender is outside the selected thread correspondents",
@@ -206,15 +239,19 @@ pub fn resolve(
     resolved["thread"] = thread;
     resolved["owner_ids"] = Value::Array(owners);
     resolved["user_decision_ever"] = (truth(&i["user_decision_ever"]) || owned).into();
-    resolved["mailbox_observation"] = object([
-        ("email", string(address(&latest["from"]))),
-        ("at", latest["receivedDateTime"].clone()),
-        ("message_id", latest["internetMessageId"].clone()),
-        (
-            "evidence_ref",
-            string(format!("graph:thread:{}", s(&latest["id"]))),
-        ),
-    ]);
+    if source_date == "sentDateTime" {
+        resolved["reply_source_direction"] = "outgoing".into();
+    } else {
+        resolved["mailbox_observation"] = object([
+            ("email", string(address(&latest["from"]))),
+            ("at", latest[source_date].clone()),
+            ("message_id", latest["internetMessageId"].clone()),
+            (
+                "evidence_ref",
+                string(format!("graph:thread:{}", s(&latest["id"]))),
+            ),
+        ]);
+    }
     if let Some(sent) = latest_sent {
         resolved["latest_sent_message_id"] = sent["internetMessageId"].clone();
     }

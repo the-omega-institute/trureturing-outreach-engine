@@ -55,6 +55,20 @@ pub(crate) fn address(v: &Value) -> String {
 pub(crate) fn instant(v: &Value) -> i64 {
     crate::gates::instant_micros(v).unwrap_or(i64::MIN)
 }
+/// The existing packet source field binds the message being followed up.
+pub fn reply_source<'a>(
+    incoming: Option<&'a Value>,
+    sent: Option<&'a Value>,
+    converted: bool,
+) -> Option<(&'a Value, &'static str)> {
+    if converted
+        && let Some(sent) = sent
+        && incoming.is_none_or(|m| instant(&sent["sentDateTime"]) > instant(&m["receivedDateTime"]))
+    {
+        return Some((sent, "sentDateTime"));
+    }
+    incoming.map(|m| (m, "receivedDateTime"))
+}
 pub(crate) fn headers(v: &Value) -> BTreeMap<String, String> {
     array(&v["internetMessageHeaders"])
         .iter()

@@ -48,7 +48,18 @@ def load_config(root=DATA_ROOT, *, production=None):
         config = json.load(stream)
     validate_advance(config)
     validate_note_chain(config)
+    paper_held_mode(config)
     return config
+
+
+def paper_held_mode(config):
+    firstcontact = config.get('firstcontact', {})
+    if not isinstance(firstcontact, dict):
+        raise ValueError('firstcontact must be an object')
+    section = firstcontact.get('paper_held', {})
+    if not isinstance(section, dict) or section.get('mode', 'hold') not in ('hold', 'thread-reply'):
+        raise ValueError('firstcontact.paper_held.mode must be hold or thread-reply')
+    return section.get('mode', 'hold')
 
 
 def validate_note_chain(config):

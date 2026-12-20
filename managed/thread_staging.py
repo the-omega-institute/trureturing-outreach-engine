@@ -290,7 +290,7 @@ def effective_inputs(row):
 @recording.inbound_stage
 def resolve(row, mailbox, ledger, root):
     """Hydrate the reply target and bounded read-only legacy conversations."""
-    from .mailbox import _adapter_method, address, instant, preserve_attachments
+    from .mailbox import _adapter_method, address, instant, preserve_attachments, reply_source
     inputs = row['request']['inputs']
     if row['kind'] not in {'reply', 'research'} or not inputs.get('thread_ref') or inputs.get('thread'):
         return None
@@ -318,22 +318,33 @@ def resolve(row, mailbox, ledger, root):
     if len(threads) == 1:
         require(not any(m.get('isDraft') for m in all_messages), 'A server draft already exists; preserve the user draft')
     incoming = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) != account]
-    require(any(located.get(m.get('internetMessageId')) == m['conversationId'] for m in incoming),
-            'No known incoming internetMessageId resolves to a conversation')
-    latest = max(incoming, key=lambda m: instant(m['receivedDateTime']))
-    conversation = latest['conversationId']
+    sent = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) == account]
+    converted = inputs.get('converted_firstcontact') is not None
+    if converted:
+        sent_ids = message_ids(ref.get('last_out'))
+        targets = {located.get(identity) for identity in sent_ids} - {None}
+        require(len(targets) == 1 and any(m.get('internetMessageId') in sent_ids for m in sent),
+                'Historical research letter does not resolve to one Sent conversation')
+        conversation = next(iter(targets))
+        latest_in = max((m for m in incoming if m['conversationId'] == conversation),
+                        key=lambda m: instant(m['receivedDateTime']), default=None)
+    else:
+        require(any(located.get(m.get('internetMessageId')) == m['conversationId'] for m in incoming),
+                'No known incoming internetMessageId resolves to a conversation')
+        latest_in = max(incoming, key=lambda m: instant(m['receivedDateTime']))
+        conversation = latest_in['conversationId']
     thread = threads[conversation]
     require(not any(m.get('isDraft') for m in thread), 'A server draft already exists; preserve the user draft')
-    sent = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) == account]
     inbound = bool(ref.get('inbound'))
     if not inbound:
         require(sent, 'Historical thread needs actual incoming and Sent evidence')
     target_sent = [m for m in sent if m['conversationId'] == conversation]
-    latest_sent = max(target_sent, key=lambda m: instant(m['sentDateTime'])) if target_sent else None
+    latest_sent = max(target_sent, key=lambda m: instant(m['sentDateTime']), default=None)
+    latest, source_date = reply_source(latest_in, latest_sent, converted)
     record = inputs.get('thread_record')
     if record is None and not inbound:
         record = thread_record(root, ref['thread_id'])
-    if record is not None:
+    if record is not None and source_date == 'receivedDateTime':
         require(address(latest.get('from', {})) in participants(record), 'Latest sender is outside the selected thread correspondents')
     def addresses(messages):
         return {address(v) for m in messages for v in
@@ -362,9 +373,13 @@ def resolve(row, mailbox, ledger, root):
     preserve_attachments(thread, ledger, link, fetch=fetch, listings=listings)
     current = thread_record(root, ref['thread_id']) if not inbound else None
     resolved = {**link, 'thread': thread, 'owner_ids': sorted(actual_owners),
-            'user_decision_ever': bool(inputs.get('user_decision_ever') or user_owned(current or {})),
-            'mailbox_observation': {'email': address(latest['from']), 'at': latest['receivedDateTime'],
-                                    'message_id': latest['internetMessageId'], 'evidence_ref': 'graph:thread:' + latest['id']}}
+                'user_decision_ever': bool(inputs.get('user_decision_ever') or user_owned(current or {}))}
+    if source_date == 'sentDateTime':
+        resolved['reply_source_direction'] = 'outgoing'
+    else:
+        resolved['mailbox_observation'] = {'email': address(latest['from']), 'at': latest[source_date],
+                                           'message_id': latest['internetMessageId'],
+                                           'evidence_ref': 'graph:thread:' + latest['id']}
     if latest_sent is not None:
         resolved['latest_sent_message_id'] = latest_sent['internetMessageId']
     from .mailbox import mathesis_introduced

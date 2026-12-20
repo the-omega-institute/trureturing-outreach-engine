@@ -24,6 +24,7 @@ pub struct GraphMailbox<T, C, R> {
     history_observed: BTreeMap<String, f64>,
     preflight_started: f64,
     preflight_expires: Option<f64>,
+    outgoing_reply_packet: Option<String>,
     owner_receipt_cache: BTreeMap<String, Value>,
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
@@ -62,6 +63,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             history_observed: BTreeMap::new(),
             preflight_started: attempt_started,
             preflight_expires: None,
+            outgoing_reply_packet: None,
             owner_receipt_cache: BTreeMap::new(),
             drafts: None,
             folders: BTreeMap::new(),
@@ -71,6 +73,26 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     pub fn into_graph(self) -> Graph<T, C, R> {
         self.graph
     }
+    fn reply_source<'a>(
+        rows: &'a [Value],
+        account: &str,
+        converted: bool,
+    ) -> StageResult<(&'a Value, &'static str, Option<&'a Value>)> {
+        let incoming = latest_message(
+            rows.iter()
+                .filter(|m| m["isDraft"] != true && address(&m["from"]) != account),
+            "receivedDateTime",
+        )?;
+        let sent = latest_message(
+            rows.iter()
+                .filter(|m| m["isDraft"] != true && address(&m["from"]) == account),
+            "sentDateTime",
+        )?;
+        let (source, date) = intake::reply_source(incoming, sent, converted)
+            .ok_or_else(|| error("GateError", "Actual reply thread has no incoming message"))?;
+        Ok((source, date, sent))
+    }
+
     pub fn begin_history_tick(&mut self) {
         self.history.clear();
         self.history_observed.clear();

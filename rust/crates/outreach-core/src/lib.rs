@@ -20,6 +20,7 @@ mod lanes;
 pub mod local_pool;
 pub mod mathesis_delivery;
 pub mod operator_snapshot;
+pub mod paper_held;
 pub mod persistence;
 pub mod publication;
 mod registry;

@@ -8,6 +8,8 @@ pub const MAX_RECEIPT: usize = 2048;
 pub const FORCE_LIMIT: u64 = 2;
 pub const RECEIPT_IO_SECONDS: u64 = 5;
 pub const PRUNE_LIMIT: usize = 64;
+const INPUT_PRUNE_THRESHOLD: u64 = 600;
+const INPUT_PRUNE_LIMIT: usize = 300;
 pub const JOURNAL_UPLOAD_GRACE_SECONDS: f64 = 30.0 * 60.0;
 pub const RECEIPT_LIMIT: u64 = 64;
 
@@ -714,6 +716,18 @@ pub fn reduce(input: &Value) -> Result<Value> {
         }),
         "prune" => prune(input),
         "prune-coverage" => prune_coverage(input),
+        "input-prune-limit" => {
+            // Count the entire control Release toward GitHub's 1000-asset limit.
+            // Below the threshold the existing optional tick budget applies.
+            let count = input["asset_count"]
+                .as_u64()
+                .ok_or_else(|| Error::new("Invalid release asset count"))?;
+            Ok(if count >= INPUT_PRUNE_THRESHOLD {
+                INPUT_PRUNE_LIMIT.into()
+            } else {
+                Value::Null
+            })
+        }
         "pending" => Ok(pending(
             array(&input["attempts"]),
             array(&input["events"]),
@@ -797,6 +811,19 @@ pub(crate) fn fixture() -> (Value, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn input_prune_becomes_mandatory_and_bounded_at_threshold() {
+        let limit = |count: u64| {
+            reduce(&object([
+                ("operation", string("input-prune-limit")),
+                ("asset_count", count.into()),
+            ]))
+            .unwrap()
+        };
+        assert_eq!(limit(599), Value::Null);
+        assert_eq!(limit(600), 300);
+        assert_eq!(limit(1000), 300);
+    }
     #[test]
     fn unresolved_receipts_never_prove_absence_and_scope_send_fences() {
         assert_eq!(barrier(&[], true)["block_all"], true);

@@ -39,7 +39,7 @@ from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_
 from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
-from .tick import Tick, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
+from .tick import Tick, allowed, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
 from .sandbox_pool import kind_routes, local_kind, local_queued
 from . import note_closure, note_revisions, recheck, sandbox_lifecycle
@@ -418,38 +418,50 @@ class Releases:
 
     def prune_ingested(self,receipts=None):
         """Sweep unreferenced CMA assets and durably covered input identities."""
+        from .run_log import journal_diagnostic
         from .send_journal import native
         rel=self.release()
         if rel is None:return 0
         pointer=json.loads(rel.get('body') or '{}')
         if not cma_journal.valid_pointer(pointer) or not pointer.get('snapshot'):return 0
-        history=pointer.get('run_history',[])
-        covered=set()
-        if len(history)>=SNAPSHOTS_KEPT-1:
-            if receipts is None:receipts=self.snapshot_receipts(pointer['snapshot'])
-            oldest_generation=history[-1].get('generation')
-            if oldest_generation is not None:
-                receipts={identity:first for identity,first in receipts.items() if first<=oldest_generation}
-            if receipts:
-                oldest=self.snapshot_receipts(history[-1])
-                covered={identity for identity,first in receipts.items() if oldest.get(identity)==first}
-        raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets',
+        # Check release pressure before either optional deadline gate. The
+        # paginated listing is also the inventory for this sweep.
+        raw=self.run('api','--paginate',f'repos/{self.repo}/releases/{rel["id"]}/assets?per_page=100',
                      '--jq','.[]|[.id,.name,.created_at,(.digest // "")]|@tsv')
-        victims=[];journals=[]
-        for line in raw.decode().splitlines():
-            if not line.strip():continue
-            asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
-            asset={'id':asset_id,'name':name,'digest':asset_digest or None}
-            if name.startswith('cma-journal-'):
-                journals.append(dict(asset,created_at=created))
-            elif name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and input_identity(asset) in covered:
-                victims.append((asset_id,name))
-        if journals:
-            victims.extend((a['id'],a['name']) for a in native('prune',pointer=pointer,assets=journals,
-                           now=getattr(self,'clock',time.time)(),covered={}))
+        rows=[line for line in raw.decode().splitlines() if line.strip()]
+        limit=None
+        if getattr(self,'tick',None):
+            limit=native('input-prune-limit',asset_count=len(rows))
+            if limit is None and not allowed(self,'maintenance','input-prune'):return 0
         deleted=0
-        for asset_id,name in units(self,'input-prune',victims,key=lambda r:r[0]):
-            _delete_input(self,asset_id,name);deleted+=1
+        try:
+            history=pointer.get('run_history',[])
+            covered=set()
+            if len(history)>=SNAPSHOTS_KEPT-1:
+                if receipts is None:receipts=self.snapshot_receipts(pointer['snapshot'])
+                oldest_generation=history[-1].get('generation')
+                if oldest_generation is not None:
+                    receipts={identity:first for identity,first in receipts.items() if first<=oldest_generation}
+                if receipts:
+                    oldest=self.snapshot_receipts(history[-1])
+                    covered={identity for identity,first in receipts.items() if oldest.get(identity)==first}
+            victims=[];journals=[]
+            for line in rows:
+                asset_id,name,created,asset_digest=(line.split('\t')+['',''])[:4]
+                asset={'id':asset_id,'name':name,'digest':asset_digest or None}
+                if name.startswith('cma-journal-'):
+                    journals.append(dict(asset,created_at=created))
+                elif name.startswith((*INPUT_PREFIXES,'send-journal-')) and name.endswith('.json') and input_identity(asset) in covered:
+                    victims.append((asset_id,name))
+            if journals:
+                victims.extend((a['id'],a['name']) for a in native('prune',pointer=pointer,assets=journals,
+                               now=getattr(self,'clock',time.time)(),covered={}))
+            selected=units(self,'input-prune',victims,key=lambda r:r[0]) if limit is None else victims[:limit]
+            for asset_id,name in selected:
+                _delete_input(self,asset_id,name);deleted+=1
+        finally:
+            if limit is not None:
+                journal_diagnostic(f'input-prune mandatory assets={len(rows)} deleted={deleted}')
         return deleted
 
     def prune_journal(self, receipts):
@@ -5211,15 +5223,12 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                         except Exception as exc:
                             connector_errors.append({'connector':'snapshot-prune','error':str(exc)[:300]})
                         finally:ledger.releases.tick=None
-                with unit(ledger,'maintenance','input-prune') as ready:
-                    # Ingested control inputs otherwise accumulate until the
-                    # 1000-asset release limit blocks new reviews and requests.
-                    if ready and hasattr(ledger.releases,'prune_ingested'):
-                        ledger.releases.tick=tick
-                        try:ledger.releases.prune_ingested(ledger.ingestion_receipts())
-                        except Exception as exc:
-                            connector_errors.append({'connector':'input-prune','error':str(exc)[:300]})
-                        finally:ledger.releases.tick=None
+                if hasattr(ledger.releases,'prune_ingested'):
+                    ledger.releases.tick=tick
+                    try:ledger.releases.prune_ingested(ledger.ingestion_receipts())
+                    except Exception as exc:
+                        connector_errors.append({'connector':'input-prune','error':str(exc)[:300]})
+                    finally:ledger.releases.tick=None
     with phase(ledger,'owner-drafts'),finished(tick,'owner-drafts'):
         draft_error=refresh_draft_status(ledger,config,mailbox,sent_messages)
         if draft_error:

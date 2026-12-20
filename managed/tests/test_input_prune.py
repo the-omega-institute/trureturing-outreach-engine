@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from managed import automation, control
+from managed import automation, control, run_log
+from managed.location import example_config
 from test_tasks import Releases, request
 from test_snapshot_prune import RetentionReleases
 
@@ -17,6 +18,7 @@ class StubReleases(control.Releases):
         self.assets = assets
         self.deleted = []
         self.covered = {}
+        self.listings = 0
 
     def release(self):
         return {'id': 7, 'assets': [],'body':control.canonical({
@@ -27,6 +29,7 @@ class StubReleases(control.Releases):
 
     def run(self, *args, missing=False):
         if args[:2] == ('api', '--paginate'):
+            self.listings += 1
             return '\n'.join('\t'.join(a) for a in self.assets).encode()
         if args[:3] == ('api', '-X', 'DELETE'):
             self.deleted.append(args[3].rsplit('/', 1)[1])
@@ -35,6 +38,55 @@ class StubReleases(control.Releases):
 
 
 class InputPruneTests(unittest.TestCase):
+    def test_tick_input_prune_uses_one_listing_and_only_deletes_covered_inputs(self):
+        for count, seconds, eligible, expected in (
+                (599, 0, 1, 0), (599, 600, 1, 1), (600, 0, 1, 1),
+                (600, 0, 0, 0), (958, 0, 350, 300), (958, 600, 350, 300)):
+            with self.subTest(assets=count, seconds=seconds, eligible=eligible), tempfile.TemporaryDirectory() as folder:
+                inputs = [(str(i), f'review-{i}.json', 'date', f'sha256:{i}') for i in range(1, eligible+3)]
+                logs = [(str(1000+i), f'run-log-{i}.log', 'date', '') for i in range(count-len(inputs))]
+                remote = StubReleases(inputs+logs)
+                identities = [control.input_identity({'id':a[0], 'name':a[1], 'digest':a[3]}) for a in inputs]
+                # The first receipt is absent from the oldest snapshot, the second differs.
+                remote.covered = dict.fromkeys(identities[2:], 4)
+                remote.covered[identities[1]] = 3
+                ledger = control.Ledger(Releases(), folder)
+                ledger.releases = remote
+                tick = control.Tick(seconds, clock=lambda:0)
+                tick.bind(ledger)
+                public = []
+                token = run_log.OUTPUT.set(public.append)
+                try:
+                    with patch.object(tick, 'order', return_value=['maintenance']), \
+                            patch.object(ledger, 'ingest', return_value=[]), patch.object(ledger, 'save'), \
+                            patch.object(ledger, 'ingestion_receipts', return_value=dict.fromkeys(identities, 4)), \
+                            patch.object(remote, 'prune_snapshots'), patch('managed.mailbox.configured', return_value=None), \
+                            patch('managed.control.refresh_oracle_capacity'), patch('managed.pipeline.reconcile'), \
+                            patch('managed.control.ROOT', control.Path(folder)):
+                        control.run_tick(ledger, example_config(), folder, tick)
+                finally:
+                    run_log.OUTPUT.reset(token)
+                    ledger.tasks.close()
+                self.assertEqual(ledger.connector_errors, [])
+                self.assertEqual(remote.listings, 1)
+                self.assertEqual(remote.deleted, [a[0] for a in inputs[2:2+expected]])
+                self.assertEqual([line for line in public if line.startswith('input-prune')],
+                                 [f'input-prune mandatory assets={count} deleted={expected}'] if count >= 600 else [])
+
+    def test_mandatory_prune_reports_zero_if_snapshot_verification_fails(self):
+        remote = StubReleases([(str(i), f'review-{i}.json', 'date', '') for i in range(600)])
+        remote.tick = control.Tick(0)
+        public = []
+        token = run_log.OUTPUT.set(public.append)
+        try:
+            with patch.object(remote, 'snapshot_receipts', side_effect=ValueError('synthetic mismatch')), \
+                    self.assertRaisesRegex(ValueError, 'synthetic mismatch'):
+                remote.prune_ingested({control.input_identity({'id':'1', 'name':'review-1.json'}):4})
+        finally:
+            run_log.OUTPUT.reset(token)
+        self.assertEqual(remote.deleted, [])
+        self.assertEqual(public, ['input-prune mandatory assets=600 deleted=0'])
+
     def test_journal_sweep_is_bounded_and_cannot_be_skipped_by_tick_deadline(self):
         class Bounded(StubReleases):
             prune_journal=control.Releases.prune_journal

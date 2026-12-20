@@ -952,6 +952,13 @@ class PipelineTests(unittest.TestCase):
         self.contacts.reverse(); self.contacts.append(self.contact('later')); self.write_tables(); self.tick()
         self.assertEqual(len([r for r in self.ledger.tasks.all() if r['kind']=='firstcontact']), 1)
 
+    def rederive_held_group(self, held):
+        envelope = {'schema_version': 1, 'action': 'firstcontact-rederive',
+            'task_id': held['id'], 'request_hash': held['request_hash'], 'revision': held['revision'],
+            'reason': 'Updated registry'}
+        envelope['signature'] = hmac.new(b'secret', canonical(envelope).encode(), hashlib.sha256).hexdigest()
+        control.rederive_firstcontact(self.ledger.tasks, envelope, 'secret')
+
     def test_rederive_held_group_uses_new_registry_address_once(self):
         from managed import registry
         from test_author_contacts import proposal
@@ -970,11 +977,7 @@ class PipelineTests(unittest.TestCase):
         registry.mark_superseded(old['email'], new['email'], 'https://example.invalid/profile', self.root)
         self.tick()
         self.assertEqual(tasks.get(held['id']), held)
-        envelope = {'schema_version': 1, 'action': 'firstcontact-rederive',
-            'task_id': held['id'], 'request_hash': held['request_hash'], 'revision': held['revision'],
-            'reason': 'Updated registry'}
-        envelope['signature'] = hmac.new(b'secret', canonical(envelope).encode(), hashlib.sha256).hexdigest()
-        control.rederive_firstcontact(tasks, envelope, 'secret')
+        self.rederive_held_group(held)
         self.tick()
         self.tick()
         self.assertEqual(tasks.get(held['id'])['state'], 'superseded')
@@ -988,6 +991,65 @@ class PipelineTests(unittest.TestCase):
         late = self.legacy_outreach(note, 'current')
         self.tick()
         self.assertEqual(tasks.get(late['id'])['data']['successor'], fresh['id'])
+
+    def held_group_revision(self, revisions=1):
+        from managed import registry
+        from test_author_contacts import proposal
+        old = {**self.contact('mira'), 'name': 'Mira Vale', 'email': 'mira.old@example.org'}
+        self.contacts = [old]
+        self.review_note(self.new_note(), authors=[proposal(old['name'], old['email'])])
+        self.tick()
+        tasks = self.ledger.tasks
+        group, = tasks.of_kinds('firstcontact')
+        for index in range(revisions):
+            child = copy.deepcopy(group['request'])
+            child['id'] = f'group-revision-{index + 1}'
+            child['inputs']['automation_parent'] = {'task_id': group['id'], 'purpose': 'revision'}
+            tasks.update(group['id'], group['revision'], 'revising', {'continuation_id': child['id']})
+            group = tasks.add(child)
+        held = tasks.update(group['id'], group['revision'], 'held', {'reason': 'Old address'})
+        new = {**old, 'id': 'contact-current', 'email': 'mira.new@example.org', 'problem_ids': []}
+        self.contacts.append(new)
+        self.write_tables()
+        registry.mark_superseded(old['email'], new['email'], 'https://example.org/profile', self.root)
+        return held
+
+    def test_rederive_group_revision_uses_new_registry_address_once(self):
+        held = self.held_group_revision()
+        self.rederive_held_group(held)
+        self.tick()
+        rows = self.ledger.tasks.of_kinds('firstcontact')
+        self.assertEqual([r['state'] for r in rows], ['revising', 'superseded', 'queued'])
+        inputs = rows[-1]['request']['inputs']
+        self.assertEqual(inputs['recipient_emails'], ['mira.new@example.org'])
+        self.assertEqual(inputs['pipeline']['rederived_from'], held['id'])
+        self.tick()
+        self.assertEqual(self.ledger.tasks.of_kinds('firstcontact'), rows)
+
+    def test_rederive_group_releases_three_step_revision_chain(self):
+        held = self.held_group_revision(revisions=2)
+        self.rederive_held_group(held)
+        self.tick()
+        rows = self.ledger.tasks.of_kinds('firstcontact')
+        self.assertEqual([r['state'] for r in rows], ['revising', 'revising', 'superseded', 'queued'])
+        self.assertEqual(rows[-1]['request']['inputs']['pipeline']['rederived_from'], held['id'])
+
+    def test_rederive_group_blocked_by_revising_row_without_descendant(self):
+        tasks = self.ledger.tasks
+        orphan = self.held_group_revision(revisions=0)
+        tasks.update(orphan['id'], orphan['revision'], 'revising', {})
+        other = tasks.add({**orphan['request'], 'id': 'unrelated-group'})
+        held = tasks.update(other['id'], other['revision'], 'held', {'reason': 'Old address'})
+        self.rederive_held_group(held)
+        before = tasks.of_kinds('firstcontact')
+        self.tick()
+        self.assertEqual(tasks.of_kinds('firstcontact'), before)
+
+    def test_held_group_revision_without_rederive_still_blocks(self):
+        self.held_group_revision()
+        before = self.ledger.tasks.of_kinds('firstcontact')
+        self.tick()
+        self.assertEqual(self.ledger.tasks.of_kinds('firstcontact'), before)
 
     def test_active_coauthor_thread_is_excluded_and_reported(self):
         self.grouped_note()

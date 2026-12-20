@@ -247,6 +247,31 @@ def _actionable_note(note):
             and note_closure.eligible(note))
 
 
+def _group_rederive_ready(groups):
+    if (not groups or groups[-1]['state'] != 'superseded'
+            or not groups[-1]['data'].get('firstcontact_rederive')):
+        return False
+
+    revising, released = {}, []
+    for row in groups:
+        if row['state'] == 'superseded':
+            released.append(row)
+        elif row['state'] == 'revising':
+            revising[row['id']] = row
+        else:
+            return False
+
+    # A bounced task stays revising. Walk back from superseded children
+    # within this note, leaving orphans and disconnected cycles blocked.
+    while released and revising:
+        link = released.pop()['request']['inputs'].get('automation_parent')
+        if isinstance(link, dict) and isinstance(link.get('task_id'), str):
+            parent = revising.pop(link['task_id'], None)
+            if parent:
+                released.append(parent)
+    return not revising
+
+
 def _note_units(ledger, by_id, firstcontacts, contacts, root):
     from .tick import group_turns, units
     # Read links after source repairs. Newly created drafts cannot qualify yet.
@@ -475,8 +500,7 @@ def _reconcile(ledger, config, root, now, revision):
         # the last group releases the note, including after workflow repins.
         for parent, related in firstcontacts.items():
             groups = [r for r in related if r['request']['inputs']['pipeline'].get('recipient_group')]
-            if groups and groups[-1]['data'].get('firstcontact_rederive') and all(
-                    r['state'] == 'superseded' for r in groups):
+            if _group_rederive_ready(groups):
                 rederive[parent] = groups[-1]['id']
                 firstcontacts[parent] = [r for r in related if not r['request']['inputs']['pipeline'].get('recipient_group')]
 

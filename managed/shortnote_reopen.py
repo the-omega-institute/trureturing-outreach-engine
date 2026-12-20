@@ -1,5 +1,6 @@
 """SQLite adapter for the signed short-note reopen policy."""
 import json
+import re
 import subprocess
 import tempfile
 
@@ -25,7 +26,15 @@ def native(operation, **evidence):
     return result
 
 
-def project(row):
+def mail_packets(row):
+    data = row['data']
+    result = data['result'] if isinstance(data.get('result'), dict) else {}
+    intent = data.get('draft_revision_intent')
+    return (data.get('packet_override') or result.get('packet') or {},
+            intent.get('packet') if isinstance(intent, dict) else None)
+
+
+def project(row, *, attachments=True):
     inputs = row['request']['inputs']
     projected = _fields(row, ('id', 'kind', 'state', 'owner', 'revision'))
     id_fields = ('id', 'result_id', 'result_ids', 'problem_id', 'problem_ids')
@@ -58,10 +67,10 @@ def project(row):
     if isinstance(original.get('thread_inputs'), dict) and 'selected_inputs' in original['thread_inputs']:
         data['thread_inputs'] = {'selected_inputs': _descriptors(original['thread_inputs']['selected_inputs'])}
     if row['kind'] in {'reply', 'firstcontact'}:
-        packet = original.get('packet_override') or result.get('packet') or {}
-        data['result']['packet'] = _packet(packet, reply=True, receipt=False)
+        packet, replacement = mail_packets(row)
+        data['result']['packet'] = _packet(packet, reply=attachments, receipt=False)
         if isinstance(intent := original.get('draft_revision_intent'), dict) and intent:
-            data['draft_revision_intent'] = {'packet': _packet(intent.get('packet'), reply=True, receipt=False)}
+            data['draft_revision_intent'] = {'packet': _packet(replacement, reply=attachments, receipt=False)}
     return projected
 
 
@@ -71,7 +80,8 @@ def preflight(ledger, value, secret):
     evidence = {}
     if not seen and isinstance(value.get('task_id'), str):
         evidence['row'] = tasks.get(value['task_id'])
-        evidence['rows'] = [project(row) for row in tasks.of_kinds('shortnote', 'mathesis', 'reply', 'firstcontact')]
+        rows = tasks.of_kinds('shortnote', 'mathesis', 'reply', 'firstcontact')
+        evidence['rows'] = [project(row, attachments=False) for row in rows]
         tables = {r[0] for r in tasks.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table, columns in (('attempts', 'item,status'), ('items', 'id,state')):
             evidence[table] = [dict(r) for r in tasks.db.execute(f'SELECT {columns} FROM {table}')] if table in tables else []
@@ -79,6 +89,14 @@ def preflight(ledger, value, secret):
             "SELECT key,payload FROM pipeline_state WHERE key LIKE 'publication-selection:%' OR key='sandbox_pool'")]
         evidence['journals'] = [entry for _, entry in send_journal.entries(ledger)]
     plan = native('plan', envelope=value, key=secret, seen=bool(seen), **evidence)
+    # Let the native policy refuse stale controls and unreconciled executions
+    # before decoding any historical mail attachments.
+    if plan.get('artifacts', {}).get('sha256') and any(
+            isinstance(packet, dict) and packet.get('attachments')
+            for row in rows if row['kind'] in {'reply', 'firstcontact'}
+            for packet in mail_packets(row)):
+        evidence['rows'] = [project(row) for row in rows]
+        plan = native('plan', envelope=value, key=secret, seen=False, **evidence)
     inventory = getattr(ledger.releases, 'send_journal_assets', None)
     if plan.get('mail_linked'):
         if not callable(inventory):
@@ -154,9 +172,12 @@ def attachment_gate(tasks, packet):
     if not states:
         return
     attachments = [_attachment(item) for item in packet['attachments']]
-    hashes = {item.get('content_sha256') for item in attachments if isinstance(item, dict)
-              and isinstance(item.get('content_sha256'), str)}
-    ids = {state['payload']['task_id'] for state in states if hashes.intersection(state['payload']['sha256'])}
-    rows = [tasks.get(task_id) for task_id in sorted(ids)
-            if tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone()]
+    hashes = [item['content_sha256'] for item in attachments if isinstance(item, dict)
+              and 'content_b64' not in item and isinstance(item.get('content_sha256'), str)
+              and re.fullmatch(r'[0-9a-f]{64}', item['content_sha256'])]
+    matching = set(hashes).intersection(sha for state in states for sha in state['payload']['sha256'])
+    if not matching and len(hashes) == len(attachments):
+        return
+    rows = [row for row in tasks.of_kinds('shortnote')
+            if row['state'] in {'approved', 'handoff-ready', 'verified'}]
     native('attachment-gate', packet={'attachments': attachments}, states=states, rows=rows)

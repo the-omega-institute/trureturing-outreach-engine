@@ -4508,5 +4508,15 @@
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-2",
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-3",
     "pool-test_sandbox_pool-PoolLifecycleTests-test_revive_poll_get_refusal_keeps_intent-4"
+  ],
+  "test_shortnote_reopen.ShortnoteReopenTests.test_delivery_sends_no_pending_letter_with_reopened_note": [
+    "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_delivery_sends_no_pending_letter_with_reopened_note-1"
+  ],
+  "test_shortnote_reopen.ShortnoteReopenTests.test_inherited_attachment_blocks_replacement_draft": [
+    "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_inherited_attachment_blocks_replacement_draft-1"
+  ],
+  "test_shortnote_reopen.ShortnoteReopenTests.test_inherited_attachment_blocks_send_and_draft_save": [
+    "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_inherited_attachment_blocks_send_and_draft_save-1",
+    "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_inherited_attachment_blocks_send_and_draft_save-2"
   ]
 }

@@ -1577,11 +1577,12 @@ impl<'a> Replay<'a> {
                 Ok(false) => {}
                 Err(e) => {
                     let mut error = e.to_string().chars().take(300).collect::<String>();
-                    failed.insert(sha.to_owned());
-                    let retryable = (family == "owner-draft-close-" && error == CLOSE_UNAVAILABLE)
-                        || (family == "shortnote-reopen-"
-                            && crate::shortnote_reopen::retryable(&error));
-                    if truth(&a.metadata["digest"]) && !retryable {
+                    if family == "shortnote-reopen-" && crate::shortnote_reopen::retryable(&error) {
+                        failed.insert(sha.to_owned());
+                    } else if truth(&a.metadata["digest"])
+                        && !(family == "owner-draft-close-" && error == CLOSE_UNAVAILABLE)
+                    {
+                        failed.insert(sha.to_owned());
                         let attempts = increment(rejected[sha]["attempts"].as_i64().unwrap_or(0))?;
                         rejected[sha] =
                             object([("attempts", attempts.into()), ("error", string(&error))]);
@@ -1929,6 +1930,84 @@ mod revision_tests {
     }
 
     #[test]
+    fn reopened_artifacts_require_a_current_pass() -> Result<()> {
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let mut note = reopen_note()?;
+        let artifact = |name: &str, raw: &[u8]| {
+            object([("name", string(name)), ("sha256", string(sha256(raw)))])
+        };
+        let pdf = artifact("note.pdf", b"invented note");
+        let proof = artifact("proof.lean", b"theorem invented : True := trivial");
+        let obsolete = artifact("obsolete.pdf", b"obsolete");
+        note["data"]["result"]["artifacts"] =
+            vec![pdf.clone(), proof.clone(), obsolete.clone()].into();
+        replay.rows_mut("tasks")?.push(note.clone());
+        replay.apply("shortnote-reopen-", &reopen_envelope(&note)?, REDERIVE_KEY)?;
+        for (state, shared, is_revision) in [
+            ("handoff-ready", proof.clone(), true),
+            ("approved", pdf.clone(), true),
+            ("verified", pdf.clone(), false),
+        ] {
+            let mut successor = reopen_note()?;
+            successor["id"] = string("shortnote-invented-later");
+            successor["state"] = string(state);
+            successor["request"]["workflow_hash"] = string("invented-workflow");
+            if is_revision {
+                successor["request"]["inputs"]["automation_parent"] = object([
+                    ("task_id", note["id"].clone()),
+                    ("result_hash", string(digest(&note["data"]["result"])?)),
+                    ("purpose", string("revision")),
+                ]);
+            }
+            successor["data"]["result"]["artifacts"] =
+                vec![shared.clone(), artifact("new-file", b"revised")].into();
+            successor["data"]["review"]["binding"] = object([
+                ("task_id", successor["id"].clone()),
+                (
+                    "workflow_hash",
+                    successor["request"]["workflow_hash"].clone(),
+                ),
+                ("result_hash", string(digest(&successor["data"]["result"])?)),
+            ]);
+            let packet = |file: &Value| {
+                object([(
+                    "attachments",
+                    vec![object([
+                        ("name", file["name"].clone()),
+                        ("content_sha256", file["sha256"].clone()),
+                    ])]
+                    .into(),
+                )])
+            };
+            let states = replay.rows("pipeline_state");
+            let mut rows = replay.rows("tasks").to_vec();
+            rows.push(successor.clone());
+            crate::shortnote_reopen::attachment_gate(&packet(&shared), states, &rows)?;
+            assert_eq!(
+                crate::shortnote_reopen::attachment_gate(&packet(&obsolete), states, &rows)
+                    .unwrap_err()
+                    .to_string(),
+                crate::shortnote_reopen::MAIL_HOLD
+            );
+            successor["data"]["result"]["report"] = string("Changed after PASS");
+            *rows.last_mut().unwrap() = successor;
+            assert_eq!(
+                crate::shortnote_reopen::attachment_gate(&packet(&shared), states, &rows)
+                    .unwrap_err()
+                    .to_string(),
+                crate::shortnote_reopen::MAIL_HOLD
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_shortnote_reopen_cases() -> Result<()> {
         let cases = outreach_canon::parse(include_str!("../../../parity/shortnote_reopen.json"))?;
         let env = Environment {
@@ -2237,7 +2316,7 @@ mod revision_tests {
     }
 
     #[test]
-    fn probe_journal_receipt_survives_ingest_for_reopen() -> Result<()> {
+    fn journal_receipt_survives_ingest_for_reopen() -> Result<()> {
         use outreach_canon::{SerializeOptions, dumps, parse, sign_envelope};
         let env = Environment {
             config: object([]),

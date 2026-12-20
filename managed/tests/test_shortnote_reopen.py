@@ -317,6 +317,75 @@ class ShortnoteReopenTests(unittest.TestCase):
         harness.assert_no_writes()
         self.assertIn('needs a fresh PASS', harness.row()['data']['last_error'])
 
+    def test_shared_artifacts_require_a_current_pass(self):
+        def artifact(name, raw):
+            return {'name': name, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+        lean = b'theorem invented : True := trivial\n'
+        pdf = b'invented note'
+        obsolete = b'obsolete invented file'
+        files = [artifact('note.pdf', pdf), artifact('proof.lean', lean),
+                 artifact('obsolete.pdf', obsolete)]
+        for relationship, state, shared in (
+            ('revision', 'handoff-ready', [artifact('proof.lean', lean), artifact('new.pdf', b'revised')]),
+            ('revision', 'approved', [artifact('note.pdf', pdf)]),
+            ('other', 'verified', [artifact('shared.pdf', pdf)]),
+        ):
+            with self.subTest(relationship=relationship, state=state):
+                ledger, note = self.fixture(result={'task_id': NOTE, 'artifacts': files})
+                shortnote_reopen.ingest(ledger, envelope(note), KEY)
+                tasks = ledger.tasks
+                inputs = {}
+                if relationship == 'revision':
+                    inputs['automation_parent'] = {'task_id': NOTE, 'purpose': 'revision',
+                                                   'result_hash': digest(note['data']['result'])}
+                successor = tasks.add({**request(NOTE + '-later', kind='shortnote'), 'inputs': inputs})
+                result = {'task_id': successor['id'], 'outcome': 'completed', 'artifacts': shared,
+                          'formalization_gaps': [], 'value_assessment': {'verdict': 'incremental',
+                                                                       'reasons': 'Invented check.'}}
+                successor = tasks.update(successor['id'], successor['revision'], 'awaiting-review',
+                                         {'result': result})
+                review = control.sign_review({'binding': tasks.review_binding(successor),
+                                              'reviewer': 'local-claude-loop', 'verdict': 'PASS',
+                                              'reason': 'Invented check.', 'evidence_ref': 'invented:review'}, KEY)
+                successor = tasks.verdict(review, KEY)
+                successor = tasks.update(successor['id'], successor['revision'], state, successor['data'])
+                raw = lean if shared[0]['name'] == 'proof.lean' else pdf
+                packet = {'attachments': [{'name': 'attachment', 'content_b64': base64.b64encode(raw).decode()}]}
+                shortnote_reopen.attachment_gate(tasks, packet)
+                with self.assertRaisesRegex(ValueError, 'needs a fresh PASS'):
+                    shortnote_reopen.attachment_gate(tasks, {'attachments': [
+                        {'name': 'obsolete.pdf', 'content_b64': base64.b64encode(obsolete).decode()}]})
+                tasks.update(successor['id'], successor['revision'], state,
+                             {**successor['data'], 'result': {**result, 'report': 'Changed after review'}})
+                with self.assertRaisesRegex(ValueError, 'needs a fresh PASS'):
+                    shortnote_reopen.attachment_gate(tasks, packet)
+
+    def test_attachment_gate_skips_native_for_unrelated_hashes(self):
+        ledger, note = self.fixture()
+        with patch.object(shortnote_reopen, 'native') as native, \
+             patch.object(shortnote_reopen, '_attachment') as attachment:
+            shortnote_reopen.attachment_gate(ledger.tasks, {'attachments': [ATTACHMENT]})
+            native.assert_not_called()
+            attachment.assert_not_called()
+        shortnote_reopen.ingest(ledger, envelope(note), KEY)
+        with patch.object(shortnote_reopen, 'native') as native:
+            shortnote_reopen.attachment_gate(ledger.tasks, {'attachments': [
+                {'name': 'unrelated.pdf', 'content_b64': base64.b64encode(b'unrelated').decode()}]})
+            native.assert_not_called()
+
+    def test_pending_execution_refuses_before_fingerprinting_attachments(self):
+        ledger, note = self.fixture()
+        self.add_linked(ledger, note, 'reply', 'awaiting-mailbox', 'attachment',
+                        result={'packet': {'attachments': [ATTACHMENT]}})
+        self.add_linked(ledger, note, 'firstcontact', 'awaiting-mailbox', 'attachment',
+                        result={'packet': {'attachments': [ATTACHMENT]}})
+        self.add_linked(ledger, note, 'mathesis', 'running', agent_id='invented-agent')
+        with patch('managed.note_chain._attachment') as attachment:
+            with self.assertRaisesRegex(shortnote_reopen.Retryable, 'execution needs reconciliation'):
+                shortnote_reopen.ingest(ledger, envelope(note), KEY)
+            attachment.assert_not_called()
+
     def test_publication_checkpoint_fences_requests_and_drafts(self):
         from managed.publication import notes
 

@@ -328,24 +328,26 @@ pub(crate) fn attachment_gate(packet: &Value, states: &[Value], rows: &[Value]) 
     }
     for item in attachments {
         let hash = gates::attachment_hash(item)?;
-        for version in &versions {
-            if !array(&version["sha256"]).iter().any(|sha| sha == &hash) {
-                continue;
-            }
-            let current = rows.iter().find(|row| row["id"] == version["task_id"]);
-            let passed = match current {
-                Some(row) => {
-                    ["approved", "handoff-ready", "verified"].contains(&s(&row["state"]))
-                        && crate::transitions::review_current(
-                            row,
-                            &row["request"]["workflow_hash"],
-                        )?
-                        && version["result_hash"] == crate::note_chain::result_hash(row)?
-                }
-                None => false,
-            };
-            require(passed, MAIL_HOLD)?;
+        if !versions
+            .iter()
+            .any(|version| array(&version["sha256"]).iter().any(|sha| sha == &hash))
+        {
+            continue;
         }
+        let mut passed = false;
+        for row in rows {
+            if row["kind"] == "shortnote"
+                && ["approved", "handoff-ready", "verified"].contains(&s(&row["state"]))
+                && array(&row["data"]["result"]["artifacts"])
+                    .iter()
+                    .any(|artifact| artifact["sha256"] == hash)
+                && crate::transitions::review_current(row, &row["request"]["workflow_hash"])?
+            {
+                passed = true;
+                break;
+            }
+        }
+        require(passed, MAIL_HOLD)?;
     }
     Ok(())
 }
@@ -381,6 +383,52 @@ fn supersede_fields(row: &Value, envelope: &Value) -> Value {
         data["superseded_mathesis_delivery"] = delivery.clone();
     }
     data
+}
+
+fn check_mail(
+    other: &Value,
+    attached: bool,
+    evidence: &Evidence<'_>,
+    barrier: &Value,
+    plan: &mut Plan,
+) -> Result<()> {
+    plan.mail_linked = true;
+    let id = &other["id"];
+    let mail = &other["data"];
+    require(
+        other["state"] != "verified"
+            && !truth(&mail["sent_receipt"])
+            && !evidence
+                .items
+                .iter()
+                .any(|item| item["id"] == *id && item["state"] == "verified"),
+        "Mail already sent this short-note version",
+    )?;
+    require(
+        !truth(&mail["draft_intent"])
+            && !truth(&mail["draft_receipt"])
+            && !truth(&mail["draft_revision_intent"])
+            && !evidence.attempts.iter().any(|attempt| {
+                attempt["item"] == *id && !["rejected", "not-sent"].contains(&s(&attempt["status"]))
+            })
+            && barrier["block_all"] != true
+            && !array(&barrier["blocked_tasks"]).contains(id),
+        MAIL_PENDING,
+    )?;
+    // Declared sources already wait at the exact-PASS source gate.
+    // Legacy attachment-only mail needs an explicit hold.
+    if attached
+        && [
+            "awaiting-mailbox",
+            "owner-draft",
+            "approved",
+            "awaiting-review",
+        ]
+        .contains(&s(&other["state"]))
+    {
+        plan.mail.push(id.clone());
+    }
+    Ok(())
 }
 
 pub(crate) fn plan(
@@ -438,6 +486,7 @@ pub(crate) fn plan(
         .find(|entry| entry["key"] == "sandbox_pool")
         .map_or(&[][..], |entry| array(&entry["payload"]));
     let barrier = crate::send_journal::barrier(evidence.journals, false);
+    let mut attachment_candidates = Vec::new();
     for other in evidence.rows {
         if other["id"] == row["id"] {
             later = true;
@@ -462,47 +511,11 @@ pub(crate) fn plan(
             }
             "reply" | "firstcontact" => {
                 let declared = declared_link(other, row, &hash, false)?;
-                let attached =
-                    !declared && (selected_link(other, row) || attachment_link(other, row));
-                if !declared && !attached {
-                    continue;
-                }
-                plan.mail_linked = true;
-                let id = &other["id"];
-                let mail = &other["data"];
-                require(
-                    other["state"] != "verified"
-                        && !truth(&mail["sent_receipt"])
-                        && !evidence
-                            .items
-                            .iter()
-                            .any(|item| item["id"] == *id && item["state"] == "verified"),
-                    "Mail already sent this short-note version",
-                )?;
-                require(
-                    !truth(&mail["draft_intent"])
-                        && !truth(&mail["draft_receipt"])
-                        && !truth(&mail["draft_revision_intent"])
-                        && !evidence.attempts.iter().any(|attempt| {
-                            attempt["item"] == *id
-                                && !["rejected", "not-sent"].contains(&s(&attempt["status"]))
-                        })
-                        && barrier["block_all"] != true
-                        && !array(&barrier["blocked_tasks"]).contains(id),
-                    MAIL_PENDING,
-                )?;
-                // Declared sources already wait at the exact-PASS source gate.
-                // Legacy attachment-only mail needs an explicit hold.
-                if attached
-                    && [
-                        "awaiting-mailbox",
-                        "owner-draft",
-                        "approved",
-                        "awaiting-review",
-                    ]
-                    .contains(&s(&other["state"]))
-                {
-                    plan.mail.push(id.clone());
+                let attached = !declared && selected_link(other, row);
+                if declared || attached {
+                    check_mail(other, attached, &evidence, &barrier, &mut plan)?;
+                } else {
+                    attachment_candidates.push(other);
                 }
             }
             _ => {}
@@ -519,6 +532,11 @@ pub(crate) fn plan(
             return Err(outreach_canon::Error::new(
                 "Short-note version already has a public record or DOI",
             ));
+        }
+    }
+    for other in attachment_candidates {
+        if attachment_link(other, row) {
+            check_mail(other, true, &evidence, &barrier, &mut plan)?;
         }
     }
     Ok(plan)

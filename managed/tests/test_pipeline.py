@@ -697,6 +697,7 @@ class PipelineTests(unittest.TestCase):
         old_mail, = tasks.of_kinds('firstcontact')
         self.ledger.save(force=True)
         self.remote.ensure = lambda: None
+        self.remote.send_journal_assets = lambda: []
         reason = '1. Credit the invented lemma at first use and in the abstract.'
         with patch.object(control, 'Releases', return_value=self.remote), \
              patch.object(control, 'load_config', return_value=test_config()), \

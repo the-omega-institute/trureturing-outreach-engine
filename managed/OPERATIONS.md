@@ -464,11 +464,19 @@ stages a signed request for the exact task revision and result. At ingest the
 coordinator checks that the note is still the PASSed, handoff-ready head and
 that no Mathesis submission, publication request, DOI, or sent letter locks
 that version. Reconcile an outstanding mail attempt or saved owner draft
-before reopening. A successful reopen records an operator BOUNCE, queues
-one revision through the regular continuation path, and supersedes the old
-unsent Mathesis tasks. The replacement PASS can derive a fresh handoff and
-grouped first contact. A letter pinned to the old version remains blocked
-until it is restaged with the new PASS. Replaying the same request is a no-op.
+before reopening. Linked Mathesis tasks with live or unretired execution
+make the request wait and retry each tick without counting as a rejection.
+A successful reopen records an operator BOUNCE, queues one revision through
+the regular continuation path, and supersedes only linked Mathesis tasks
+that are queued and unstarted or have fully retired execution. The replacement
+PASS can derive a fresh handoff and grouped first contact. A letter pinned
+to the old version remains blocked until it is restaged with the new PASS.
+Mail delivery, owner draft creation and draft replacement also check the
+SHA-256 of each attachment against reopened versions. A matching attachment
+requires an approved, handoff-ready or verified short note containing those
+same bytes with a PASS bound to its current result. This permits unchanged
+artifacts in a revised PASSed note or shared artifacts in another PASSed note.
+Replaying the same request is a no-op.
 
 To keep slow finished-Agent cleanup from consuming admission capacity, configure
 `"advance": {"retire_budget_fraction": 0.5}` in the private data config. An empty

@@ -35,6 +35,16 @@ def snapshot(clock):
             'addresses': [], 'messages': [], 'attempts': [], 'complete': False}
 
 
+def fresh(history, now, seconds):
+    if not history or history.get('complete') is not True:
+        return False
+    try:
+        fetched = datetime.fromisoformat(history['fetched_at'])
+        return fetched.tzinfo is not None and 0 <= now - fetched.timestamp() < seconds
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def delivery_attempts(tasks, addresses):
     """Read the existing delivery ledger without creating a second queue."""
     if not tasks.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():

@@ -331,7 +331,8 @@ impl<'a> Replay<'a> {
             .ok_or_else(|| Error::new("Unknown task"))?;
         let reply = &c.row;
         let state = s(&reply["state"]);
-        let predecessors: Vec<_> = if ["no-reply", "failed", "owner-discarded"].contains(&state)
+        let predecessors: Vec<_> = if (["no-reply", "failed", "owner-discarded"].contains(&state)
+            || crate::paper_held::unsent_superseded(reply))
             && !reply["request"]["inputs"]["converted_firstcontact"].is_null()
         {
             self.rows("tasks")
@@ -1671,13 +1672,13 @@ pub fn newer_reply(new: &Value, old: &Value) -> bool {
     {
         return false;
     }
-    let received = |i: &Value| {
+    let message_time = |i: &Value, date_field: &str| {
         for m in array(&latest["thread"]).iter().chain(array(&i["thread"])) {
             if python_eq(&m["internetMessageId"], &i["latest_inbound_message_id"])
                 && !truth(&m["isDraft"])
                 && python_eq(&m["conversationId"], &i["thread_id"])
             {
-                return crate::gates::instant_micros(&m["receivedDateTime"]);
+                return crate::gates::instant_micros(&m[date_field]);
             }
         }
         if python_eq(
@@ -1689,8 +1690,15 @@ pub fn newer_reply(new: &Value, old: &Value) -> bool {
             None
         }
     };
-    received(&latest)
-        .zip(received(&previous))
+    let previous_date = if !previous["converted_firstcontact"].is_null()
+        && previous["reply_source_direction"] == "outgoing"
+    {
+        "sentDateTime"
+    } else {
+        "receivedDateTime"
+    };
+    message_time(&latest, "receivedDateTime")
+        .zip(message_time(&previous, previous_date))
         .is_some_and(|(a, b)| a > b)
 }
 fn live_reference(row: &Value, e: &Value) -> bool {
@@ -1962,6 +1970,62 @@ mod revision_tests {
         let applied = replay.tables.clone();
         replay.apply(family, &envelope, key)?;
         assert_eq!(replay.tables, applied);
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_conversion_records_each_predecessor_and_replans() -> Result<()> {
+        use outreach_canon::parse;
+        let mut fixture = parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let tables = parse(
+            r#"{
+            "tasks":{"rows":[
+                {"id":"invented-held","kind":"firstcontact","state":"superseded","revision":2,
+                 "data":{"successor":"invented-converted","reason":"paper-author-already-contacted"}},
+                {"id":"invented-duplicate","kind":"firstcontact","state":"superseded","revision":2,
+                 "data":{"successor":"invented-converted","reason":"paper-author-already-contacted"}},
+                {"id":"invented-converted","kind":"reply","state":"owner-draft","revision":2,
+                 "data":{"thread_inputs":{"thread_id":"invented-thread","latest_inbound_message_id":"<invented-old@example.org>",
+                    "reply_source_direction":"outgoing",
+                    "thread":[{"conversationId":"invented-thread","internetMessageId":"<invented-old@example.org>","sentDateTime":"2026-12-01T00:00:00Z"}]}}},
+                {"id":"invented-inbound","kind":"reply","state":"queued","revision":1,
+                 "data":{"thread_inputs":{"thread_id":"invented-thread","latest_inbound_message_id":"<invented-new@example.org>",
+                    "thread":[{"conversationId":"invented-thread","internetMessageId":"<invented-new@example.org>","receivedDateTime":"2026-12-02T00:00:00Z"}]}}}
+            ]}, "task_events":{"rows":[]}
+        }"#,
+        )?;
+        let env = Environment {
+            config: fixture["config"].clone(),
+            tables: fixture["tables"].clone(),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| Ok(vec![]));
+        for row in &mut replay.rows_mut("tasks")?[..2] {
+            row["request"] = object([("inputs", fixture["inputs"].clone())]);
+        }
+        replay.rows_mut("tasks")?[2]["request"] = object([(
+            "inputs",
+            object([("converted_firstcontact", fixture["inputs"].clone())]),
+        )]);
+        let inbound = replay.task(&string("invented-inbound"))?;
+        replay.supersede(&inbound)?;
+        let rows = replay.rows("tasks");
+        assert_eq!(rows[2]["state"], "superseded");
+        assert_eq!(rows[2]["data"]["superseded_by"], inbound["id"]);
+        for row in &rows[..2] {
+            assert_eq!(row["data"]["paper_held_reply_outcome"], "superseded");
+            assert_eq!(row["revision"], 3);
+        }
+        fixture["rows"] = Value::Array(rows[..2].to_vec());
+        fixture["converted_replies"] = vec![rows[2].clone()].into();
+        let edits = crate::paper_held::plan(&fixture)?;
+        assert_eq!(array(&edits).len(), 1);
+        let selection = &edits[0]["selection"];
+        assert_eq!(selection["thread_id"], "invented-older");
+        assert_eq!(array(&selection["predecessors"]).len(), 2);
+        fixture["converted_replies"][0]["data"]["sent_receipt"] =
+            object([("id", string("invented-sent"))]);
+        assert!(array(&crate::paper_held::plan(&fixture)?).is_empty());
         Ok(())
     }
 

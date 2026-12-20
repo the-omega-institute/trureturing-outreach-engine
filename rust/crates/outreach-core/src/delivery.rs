@@ -696,7 +696,7 @@ fn converted_keys(
 ) -> StageResult<Vec<String>> {
     let converted = &row["request"]["inputs"]["converted_firstcontact"];
     let added = &policy["recipient_exception"]["added"];
-    if converted.is_null() || !truth(added) {
+    if converted.is_null() {
         return Ok(vec![]);
     }
     let pending = r
@@ -1123,7 +1123,23 @@ fn advance_inner(
         .map(|v| s(v).to_owned())
         .collect();
     let mut gated = BTreeSet::new();
-    for row in r.rows("tasks").to_vec() {
+    for mut row in r.rows("tasks").to_vec() {
+        if row["kind"] == "reply"
+            && truth(&r.environment.config["kinds"]["reply"])
+            && !truth(&r.environment.config["paused"])
+            && paper_held::thread_reply(&r.environment.config)
+            && !row["request"]["inputs"]["converted_firstcontact"].is_null()
+            && row["data"]["hold_reason"] == paper_held::MODE_HOLD
+            && ["held", "awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
+        {
+            let mut data = row["data"].clone();
+            for key in ["hold_reason", "reason", "hold_kind"] {
+                remove(&mut data, key);
+            }
+            r.update(&row, route(&row), data)?;
+            row = r.task(&row["id"])?;
+            ports.save(&r.tables)?;
+        }
         if !["firstcontact", "reply"].contains(&s(&row["kind"]))
             || !["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
         {
@@ -1836,6 +1852,42 @@ mod throughput_tests {
             let error = revision_recipients(&tables, &packet, "reply", base).unwrap_err();
             assert_eq!(error.summary["reason"], REFUSAL_INVITATION_BLOCKER);
         }
+    }
+
+    #[test]
+    fn converted_delivery_blocks_collaboration_refusal_on_baseline_addressee() {
+        let fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))
+                .unwrap();
+        let mut tables = fixture["tables"].clone();
+        let packet = outreach_canon::parse(r#"{"to":["alden@example.org"],"cc":[]}"#).unwrap();
+        let row = object([(
+            "request",
+            object([(
+                "inputs",
+                object([("converted_firstcontact", packet.clone())]),
+            )]),
+        )]);
+        let env = Environment {
+            config: fixture["config"].clone(),
+            tables: tables.clone(),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        let policy = object([]);
+        assert!(converted_keys(&replay, &row, &packet, &policy, &tables, &env.config).is_ok());
+        tables["refusals"]["refusals"] = outreach_canon::parse(
+            r#"[{"id":"invented-refusal","active":true,"emails":["alden@example.org"],
+                "scope":"collaboration","allows_replies":true}]"#,
+        )
+        .unwrap();
+        let error =
+            converted_keys(&replay, &row, &packet, &policy, &tables, &env.config).unwrap_err();
+        assert_eq!(
+            error_text(&error),
+            "Paper-held added recipient alden@example.org: table-3-refusal-or-stop-boundary"
+        );
+        assert!(recipient(&tables, "alden@example.org", true, "reply").is_ok());
     }
 
     #[test]

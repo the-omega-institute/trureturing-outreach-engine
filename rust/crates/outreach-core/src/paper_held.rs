@@ -24,13 +24,17 @@ pub fn thread_reply(config: &Value) -> bool {
     config["firstcontact"]["paper_held"]["mode"] == "thread-reply"
 }
 
-fn eligible(row: &Value) -> bool {
+fn eligible(row: &Value, superseded: &BTreeSet<&str>) -> bool {
     let data = &row["data"];
     let reason = s(&data["reason"]);
     row["kind"] == "firstcontact"
-        && row["state"] == "held"
-        && !truth(&data["successor"])
+        && ((row["state"] == "held" && !truth(&data["successor"]))
+            || (row["state"] == "superseded" && superseded.contains(s(&data["successor"]))))
         && (reason == results::PAPER_CONTACT_REASON || index_contact(reason).is_some())
+}
+
+pub(crate) fn unsent_superseded(reply: &Value) -> bool {
+    reply["state"] == "superseded" && !truth(&reply["data"]["sent_receipt"])
 }
 
 fn source_keys(inputs: &Value) -> BTreeSet<(&str, &str)> {
@@ -74,13 +78,19 @@ pub fn plan(input: &Value) -> Result<Value> {
         .map(str::to_owned)
         .collect();
     let pending = pending_addresses(&input["pending_packets"], &people);
+    let replies = array(&input["converted_replies"]);
+    let superseded = replies
+        .iter()
+        .filter(|reply| unsent_superseded(reply) && !truth(&reply["send_pending"]))
+        .map(|reply| s(&reply["id"]))
+        .collect();
     let rows: Vec<_> = array(&input["rows"])
         .iter()
-        .filter(|row| eligible(row))
+        .filter(|row| eligible(row, &superseded))
         .collect();
-    let existing: Vec<_> = array(&input["converted_replies"])
+    let existing: Vec<_> = replies
         .iter()
-        .filter(|reply| reply["state"] != "failed")
+        .filter(|reply| reply["state"] != "failed" && !superseded.contains(s(&reply["id"])))
         .map(|reply| {
             (
                 source_keys(&reply["request"]["inputs"]["converted_firstcontact"]),
@@ -170,8 +180,8 @@ fn pending_addresses(packets: &Value, people: &[Value]) -> BTreeSet<String> {
 }
 
 fn owner_controlled(person: &Value, tables: &Value) -> bool {
-    let matches = |v: &Value| {
-        let value = casefold(s(v));
+    let matches = |value: &str| {
+        let value = casefold(value.trim());
         !value.is_empty()
             && (value == casefold(s(&person["name"]))
                 || array(&person["emails"]).iter().any(|a| s(a) == value)
@@ -179,20 +189,35 @@ fn owner_controlled(person: &Value, tables: &Value) -> bool {
                     .iter()
                     .any(|r| casefold(s(&r["id"])) == value))
     };
+    let entry_matches = |entry: &Value| {
+        let value = s(entry).trim();
+        matches(value)
+            || value
+                .strip_suffix(')')
+                .and_then(|value| value.rsplit_once('('))
+                .is_some_and(|(name, address)| {
+                    registry::email(&string(address.trim())).is_ok()
+                        && (matches(name) || matches(address))
+                })
+    };
     gates::controlled(person, tables)
         || array(&tables["threads"]["ownership"]["excluded_people"])
             .iter()
             .any(|v| {
-                matches(v)
+                entry_matches(v)
                     || ["id", "contact_id", "name", "email"]
                         .iter()
-                        .any(|k| matches(&v[*k]))
+                        .any(|k| entry_matches(&v[*k]))
             })
 }
 
-/// Shared owner check for historical hydration and fresh delivery additions.
-pub fn owner_participant_gate(addresses: &Value, tables: &Value, people: &[Value]) -> Result<()> {
-    for value in array(addresses) {
+/// Shared owner check for historical hydration and fresh delivery.
+pub(crate) fn owner_participant_gate<'a>(
+    addresses: impl IntoIterator<Item = &'a Value>,
+    tables: &Value,
+    people: &[Value],
+) -> Result<()> {
+    for value in addresses {
         let address = registry::email(value)?;
         require(
             !person_at(people, &address).is_some_and(|p| owner_controlled(p, tables)),
@@ -211,7 +236,8 @@ pub fn delivery_keys(
     pending: &Value,
 ) -> Result<Vec<String>> {
     let people = registry::people(tables)?;
-    owner_participant_gate(added, tables, &people)?;
+    let planned = || array(&inputs["to"]).iter().chain(array(&inputs["cc"]));
+    owner_participant_gate(planned().chain(array(added)), tables, &people)?;
     let pending = pending_addresses(pending, &people);
     let mut problems = gates::field_ids(&[
         &inputs["pipeline"],
@@ -263,6 +289,14 @@ pub fn delivery_keys(
             ]))?);
         }
     }
+    for value in planned() {
+        let address = registry::email(value)?;
+        let name = person_at(&people, &address).map_or("", |person| s(&person["name"]));
+        require(
+            !refused(&registry::preflight(&address, name, tables, &people)?),
+            format!("{RECIPIENT_BLOCK}{address}: table-3-refusal-or-stop-boundary"),
+        )?;
+    }
     Ok(keys.into_iter().collect())
 }
 
@@ -270,7 +304,17 @@ pub fn recipient_check(input: &Value) -> Value {
     let tables = &input["tables"];
     let result = if input["phase"] == "hydration" {
         registry::people(tables)
-            .and_then(|people| owner_participant_gate(&input["added"], tables, &people))
+            .and_then(|people| {
+                let plan = &input["converted"];
+                owner_participant_gate(
+                    array(&plan["to"])
+                        .iter()
+                        .chain(array(&plan["cc"]))
+                        .chain(array(&input["added"])),
+                    tables,
+                    &people,
+                )
+            })
             .map(|()| Vec::new())
     } else {
         delivery_keys(
@@ -427,7 +471,7 @@ fn select(
                     .iter()
                     .any(|key| array(&thread[*key]).iter().any(|value| value == *id))
             });
-        if recorded || linked {
+        if linked || (recorded && thread["research_exchange"] == true) {
             threads.push((recorded, s(&thread["id"]), to));
         }
     }
@@ -508,7 +552,7 @@ fn select(
 
 fn administrative(thread: &Value) -> bool {
     [
-        "topic", "kind", "type", "category", "purpose", "stage", "tags", "markers",
+        "topic", "subject", "kind", "type", "category", "purpose", "stage", "tags", "markers",
     ]
     .iter()
     .any(|k| {
@@ -524,10 +568,28 @@ fn administrative(thread: &Value) -> bool {
                             "administrative",
                             "administration",
                             "editorial",
+                            "acceptance",
+                            "decision",
+                            "manuscript",
+                            "proofs",
+                            "invoice",
+                            "review",
                         ]
                         .contains(&word)
                     })
             })
+    }) || ["subject", "topic"].iter().any(|k| {
+        let words: Vec<_> = lower(s(&thread[*k]))
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        words.windows(2).any(|pair| {
+            matches!(
+                (pair[0].as_str(), pair[1].as_str()),
+                ("page" | "galley" | "author" | "production", "proof") | ("proof", "corrections")
+            )
+        }) || words == ["proof"]
     }) || [
         "journal",
         "target_journal",
@@ -584,6 +646,10 @@ mod tests {
                     .unwrap()
                     .push(string("alden@example.org"));
             }
+            if truth(&case["recorded_thread"]) {
+                inputs["excluded_recipients"][0]["thread_ids"] =
+                    Value::Array(vec![case["recorded_thread"].clone()]);
+            }
             let mut row = object([
                 ("id", string("invented-held")),
                 ("kind", string("firstcontact")),
@@ -599,8 +665,13 @@ mod tests {
                 ),
             ]);
             if case["administrative_only"] == true {
-                input["tables"]["threads"]["lines"] =
-                    Value::Array(vec![fixture["administrative"].clone()]);
+                let mut thread = fixture["administrative"].clone();
+                for field in ["topic", "subject"] {
+                    if let Some(value) = case.get(field) {
+                        thread[field] = value.clone();
+                    }
+                }
+                input["tables"]["threads"]["lines"] = Value::Array(vec![thread]);
             }
             if let Some(threads) = input["tables"]["threads"]["lines"].as_array_mut() {
                 for thread in threads {
@@ -627,6 +698,10 @@ mod tests {
                         object([("excluded_people", vec![string("invented-celyn")].into())])
                 }
                 _ => (),
+            }
+            if truth(&case["excluded_people"]) {
+                tables["threads"]["ownership"] =
+                    object([("excluded_people", case["excluded_people"].clone())]);
             }
             if truth(&case["refused"]) || truth(&case["refuse_all"]) {
                 let emails = if truth(&case["refuse_all"]) {

@@ -19,20 +19,28 @@ Set `firstcontact.paper_held.mode` to `thread-reply` in the private
 paper-level and already-contacted index holds. An absent mode defaults to
 `hold`. Switching back to `hold` blocks unsent converted replies at admission
 or delivery with reason `paper-held-mode-hold`. The coordinator still
-reconciles existing send handles.
+reconciles existing send handles. Returning to `thread-reply` with replies
+enabled automatically resumes these mode holds. Queued work returns to
+admission. Reviewed letters return to their reviewed route and pass through
+the usual delivery checks with their original review and effect handles.
 
 Conversions use the reply slots remaining under
 `automation.max_new_tasks_per_tick` after mailbox intake and reply holding.
 The coordinator stages one successor and supersedes the held first contacts
-for that scientific source in a single ledger transaction. A previously
-converted reply still covers the source unless it failed. Converted replies
+for that scientific source in a single ledger transaction. Failed conversions
+and unsent superseded conversions stop covering the source. Supersession records
+`paper_held_reply_outcome: superseded` on each predecessor. The next eligible
+planning pass can stage a fresh conversion and link those predecessors to it.
+The task events retain the earlier outcome. Converted replies
 sharing a thread queue one at a time so each can use the latest message as
 its source.
 
 A qualifying `exchange` has a dated `last_out` carrying an Internet
-Message-ID and either appears in the gate evidence or explicitly links to the
-source, problem or result. Journal, submission and administrative threads
-are excluded. Multiple qualifying candidates without a unique preferred
+Message-ID. It must explicitly link to the source, problem or result, or be
+both captured in the gate evidence and marked `research_exchange: true` in
+the thread record. The marker records a verified research exchange. Journal,
+submission and administrative threads are excluded based on thread metadata,
+including subject. Multiple qualifying candidates without a unique preferred
 thread leave the task held with `thread-ambiguous`. Hydration verifies the
 recorded letter in Sent. Original delivery handles stay with their tasks for
 reconciliation.
@@ -41,10 +49,18 @@ The immutable reply request records the source result and planned To and Cc.
 Delivery requires the reviewed authors and the fresh anchor's existing
 reply-all recipients. When our Sent letter is latest, its Message-ID anchors
 the follow-up and its recipients supply the reply-all baseline. Every
-addition must clear first-contact and owner-participant checks and any
+planned recipient must clear owner control and active refusals of any scope.
+Each addition must also clear the first-contact checks and any
 unverified earlier send. Automatic delivery reserves both the scholar and
 each recipient/problem pair. If a recipient fails a check, the reply stays
 held with the exact reviewed recipient set and the reason recorded.
+
+In `thread-reply` mode, `firstcontact.paper_held.history_freshness_seconds`
+sets the maximum age of a complete mailbox snapshot reused at CMA admission.
+It defaults to 60 seconds. The coordinator records clean checks for local
+first contacts separately from the task revision. A check that discovers a
+paper-level hold still updates the task, and the local runner hydrates its
+own execution context when it prepares a queued request.
 
 On 2026-12-16, GitHub redirects for codeload and Release assets timed out in
 CMA Sandboxes. Staging via 80-114 sequential NyxID JSON requests also hit

@@ -194,17 +194,9 @@ pub fn resolve(
     }
     let persons = crate::registry::people(&r.environment.tables)?;
     if converted {
-        let baseline = contacts(std::slice::from_ref(latest), &account);
         let plan = &i["converted_firstcontact"];
-        let mut added: Vec<_> = array(&plan["to"])
-            .iter()
-            .chain(array(&plan["cc"]))
-            .filter(|a| !baseline.contains(s(a)))
-            .cloned()
-            .collect();
-        added.sort_by(|a, b| s(a).cmp(s(b)));
         crate::paper_held::owner_participant_gate(
-            &Value::Array(added),
+            array(&plan["to"]).iter().chain(array(&plan["cc"])),
             &r.environment.tables,
             &persons,
         )?;

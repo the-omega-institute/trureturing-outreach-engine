@@ -770,6 +770,14 @@ fn passes_queued_gates(
     row: &Value,
     gates: &mut impl Gates,
 ) -> Result<bool> {
+    if !row["request"]["inputs"]["converted_firstcontact"].is_null()
+        && !crate::paper_held::thread_reply(&replay.environment.config)
+    {
+        let mut data = row["data"].clone();
+        data["reason"] = string(crate::paper_held::MODE_HOLD);
+        replay.update(row, "held", data)?;
+        return Ok(false);
+    }
     let hold = crate::results::paper_contact_hold(row, &replay.environment.tables)
         .unwrap_or_else(|error| Some(crate::object([("reason", string(error.to_string()))])));
     let mut data = row["data"].clone();
@@ -800,6 +808,22 @@ pub fn admit(
     if truth(&config["paused"]) {
         replay.prune_legacy_pin_status()?;
         return Ok(vec![]);
+    }
+    if crate::paper_held::thread_reply(&config) && truth(&config["kinds"]["reply"]) {
+        for row in replay.rows("tasks").to_vec() {
+            if row["kind"] == "reply"
+                && row["state"] == "held"
+                && row["data"]["reason"] == crate::paper_held::MODE_HOLD
+                && row["data"]["hold_kind"].is_null()
+                && !row["request"]["inputs"]["converted_firstcontact"].is_null()
+            {
+                let mut data = row["data"].clone();
+                data.as_object_mut()
+                    .expect("task data")
+                    .shift_remove("reason");
+                replay.update(&row, "queued", data)?;
+            }
+        }
     }
     let limit = config["max_active"].as_u64().unwrap_or(0) as usize;
     let reserve = crate::sandbox_pool::admission_reserve(&config["sandbox_pool"])?;

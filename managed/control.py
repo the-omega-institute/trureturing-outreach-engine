@@ -3601,7 +3601,12 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             snapshot.update(version=version,rows=tasks.all())
         return snapshot['rows']
     from .independent_review import enabled as hosted_review_enabled
-    from .paper_held import MODE_HOLD, convert, mode_hold
+    from .location import paper_held_history_freshness, paper_held_mode
+    from .paper_held import MODE_HOLD, convert, mode_hold, resume_queued
+    from . import firstcontact_history
+    thread_reply = paper_held_mode(config) == 'thread-reply'
+    history_freshness = paper_held_history_freshness(config)
+    resume_queued(ledger, config)
     updates.extend(convert(ledger, config, ROOT, revision, reply_budget=reply_budget))
     initial_rows = current_rows()
     local_tables = {} if (config.get('sandbox_pool') or {}).get('local_kinds') else None
@@ -4404,8 +4409,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             # Local preparation is read-only. In conversion mode the coordinator
             # owns a bounded mailbox check for local first contacts as well.
             if local:
-                from .location import paper_held_mode
-                if row['kind'] != 'firstcontact' or paper_held_mode(config) != 'thread-reply':
+                if row['kind'] != 'firstcontact' or not thread_reply:
                     continue
             else:
                 if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
@@ -4413,17 +4417,20 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 recording.admission(row['id'],'passed-gates',True)
             inputs=row['request']['inputs']
             resolve_thread=row['kind'] in {'reply','research'} and inputs.get('thread_ref') and not inputs.get('thread')
-            from .location import paper_held_mode
-            cache_history = row['kind'] == 'firstcontact' and paper_held_mode(config) == 'thread-reply'
+            cache_history = row['kind'] == 'firstcontact' and thread_reply
+            history_binding = [row['revision'], history_freshness]
             needs_history = (row['kind'] == 'firstcontact' and
-                             (not cache_history or data.get('paper_held_history_revision') != row['revision']))
+                             (not cache_history or data.get('paper_held_history_revision') != row['revision']
+                              or not firstcontact_history.fresh(data.get('mailbox_history'),
+                                                                tasks.clock(), history_freshness)))
+            if local and not recheck.due(tasks, 'paper-held-local-history', row['id'], history_binding):
+                continue
             if local and not needs_history:
                 continue
             if resolve_thread or needs_history:
                 label='Thread resolution' if resolve_thread else 'First-contact mailbox history'
                 retries_key='resolution_retries' if resolve_thread else 'mailbox_history_retries'
                 if not resolve_thread:
-                    from . import firstcontact_history
                     data['mailbox_history']=firstcontact_history.snapshot(tasks.clock)
                 with unit(ledger,'advance',row['id'],'thread-resolution' if resolve_thread else 'firstcontact-history') as ready:
                     if not ready:continue
@@ -4445,8 +4452,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             if hold:
                                 tasks.update(row['id'],row['revision'],'held',{**data,**hold})
                             else:
-                                data['paper_held_history_revision'] = row['revision'] + 1
-                                tasks.update(row['id'], row['revision'], 'queued', data)
+                                # A clean observation must leave in-flight local result bindings intact.
+                                recheck.defer(tasks, 'paper-held-local-history', row['id'],
+                                              history_binding, history_freshness)
                             ledger.save()
                             continue
                         if cache_history:
@@ -4486,7 +4494,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             # hydrated current/prior conversation rather than recipient_emails.
             if row['kind']=='reply' and (data.get('thread_inputs', {}).get('thread') or
                                          row['request']['inputs'].get('thread')):
-                from . import firstcontact_history
                 data['mailbox_history']=firstcontact_history.snapshot(tasks.clock)
                 with unit(ledger,'advance',row['id'],'reply-mailbox-history') as ready:
                     if not ready:continue

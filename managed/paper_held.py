@@ -57,9 +57,27 @@ def mode_hold(row, config):
             and paper_held_mode(config) == 'hold')
 
 
+def resume_queued(ledger, config):
+    if config['paused'] or not config['kinds'].get('reply') or paper_held_mode(config) != 'thread-reply':
+        return
+    tasks = ledger.tasks
+    ids = tasks.db.execute("""
+        SELECT id FROM tasks WHERE kind='reply' AND state='held'
+        AND json_extract(data,'$.reason')=?
+        AND json_extract(data,'$.hold_kind') IS NULL
+        AND json_type(request,'$.inputs.converted_firstcontact')='object'
+        ORDER BY rowid
+    """, (MODE_HOLD,)).fetchall()
+    for task_id, in ids:
+        row = tasks.get(task_id)
+        data = dict(row['data'])
+        del data['reason']
+        tasks.update(task_id, row['revision'], 'queued', data)
+    if ids:
+        ledger.save()
+
+
 def check_added(converted, added, root, *, phase, config=None, tasks=None, task_id='', problem_ids=()):
-    if not added:
-        return []
     answer = _native(phase=phase, converted=converted, added=sorted(added), tables=_tables(root),
                      config=config, problem_ids=list(problem_ids), pending_packets=_pending_packets(tasks, task_id) if tasks else [])
     require('error' not in answer, answer.get('error'))
@@ -85,7 +103,11 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
                       if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone()
                       else '')
     ids = tasks.db.execute(f"""
-        SELECT id FROM tasks WHERE kind='firstcontact' AND state='held'
+        SELECT id FROM tasks WHERE kind='firstcontact' AND
+          (state='held' OR (state='superseded' AND EXISTS (
+            SELECT 1 FROM tasks AS reply WHERE reply.id=json_extract(tasks.data,'$.successor')
+            AND reply.state='superseded'
+            AND json_type(reply.request,'$.inputs.converted_firstcontact')='object')))
           AND (json_extract(data,'$.reason')='paper-author-already-contacted'
                OR json_extract(data,'$.reason') GLOB 'First-contact index gate refused *')
           {attempt_filter}
@@ -115,9 +137,15 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
             rows = [tasks.get(rec[0]) for rec in ids]
             for row in rows:
                 row['staging_blocked'] = row['data'].get('paper_held_staging_binding') == binding
+            attempts = (tasks.db.execute("SELECT item FROM attempts WHERE status IN "
+                                        "('sending','unknown','accepted','verified')")
+                        if attempt_filter else ())
+            send_pending = {item for item, in attempts}
             edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
                             busy_threads=busy_threads, converted_replies=[
-                                {key: row[key] for key in ('id', 'state', 'request')} for row in replies],
+                                {**{key: row[key] for key in ('id', 'state', 'request')},
+                                 'data': {'sent_receipt': bool(row['data'].get('sent_receipt'))},
+                                 'send_pending': row['id'] in send_pending} for row in replies],
                             pending_packets=_pending_packets(tasks))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ledger.connector_errors.append({'connector': 'paper-held conversion', 'error': type(exc).__name__})
@@ -127,7 +155,7 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
         for edit in edits:
             old = tasks.get(edit['id'])
             require(old['revision'] == edit['revision'] == revisions[old['id']]
-                    and old['state'] == 'held', 'Stale paper-held selection')
+                    and old['state'] in {'held', 'superseded'}, 'Stale paper-held selection')
             selection = edit['selection']
             outcome = selection if isinstance(selection, str) else None
             if outcome is None:
@@ -144,7 +172,7 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
                     data['paper_held_staging_binding'] = binding
                 if data != old['data']:
                     with tasks.tx():
-                        tasks._update(old['id'], old['revision'], 'held', data, event_reason=outcome)
+                        tasks._update(old['id'], old['revision'], old['state'], data, event_reason=outcome)
                     changed.add(old['id'])
         if changed:
             ledger.save()
@@ -158,7 +186,10 @@ def _stage(tasks, old, selection, revisions, root, revision):
         converted = selection['converted_firstcontact']
         instructions = INSTRUCTIONS + SOURCE_SENTENCE if converted['cc'] else INSTRUCTIONS
         request = build_request(selection['thread_id'], 'reply', instructions, root, revision)
-        successor = request['id'] = 'reply-' + digest([old['id'], selection['thread_id']])[:32]
+        lineage = [old['id'], selection['thread_id']]
+        if previous := old['data'].get('successor'):
+            lineage.append(previous)
+        successor = request['id'] = 'reply-' + digest(lineage)[:32]
         request['inputs']['converted_firstcontact'] = converted
     staged = []
     with tasks.tx():
@@ -168,11 +199,12 @@ def _stage(tasks, old, selection, revisions, root, revision):
         for prior in selection['predecessors']:
             predecessor = tasks.get(prior['id'])
             require(prior['revision'] == revisions[prior['id']]
-                    and predecessor['state'] == 'held', 'Stale paper-held predecessor')
+                    and predecessor['state'] in {'held', 'superseded'}, 'Stale paper-held predecessor')
             data = {**predecessor['data'], 'successor': successor}
             if not data.get('paper_held_conversion', '').startswith('row-error:'):
                 data['paper_held_conversion'] = 'staged'
             data.pop('paper_held_staging_binding', None)
+            data.pop('paper_held_reply_outcome', None)
             event = 'Paper-held first contact converted to a thread reply'
             if reply_state in {'no-reply', 'failed', 'owner-discarded'}:
                 data['paper_held_reply_outcome'] = reply_state

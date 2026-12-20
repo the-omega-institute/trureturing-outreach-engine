@@ -1158,6 +1158,16 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
     try:
         gated=set()
         for row in tasks.all():
+            data = row['data']
+            if (row['kind'] == 'reply' and config['kinds'].get('reply') and not config['paused']
+                    and row['request']['inputs'].get('converted_firstcontact') is not None
+                    and data.get('hold_reason') == paper_held.MODE_HOLD
+                    and not paper_held.mode_hold(row, config)
+                    and row['state'] in {'held', 'awaiting-mailbox', 'owner-draft'}):
+                state = approved_route(row, data.get('routing_override'))
+                data = {key: value for key, value in data.items() if key not in ('hold_reason', 'reason', 'hold_kind')}
+                row = tasks.update(row['id'], row['revision'], state, data)
+                ledger.save()
             if row['kind'] not in {'firstcontact','reply'} or row['state'] not in {'awaiting-mailbox','owner-draft'}:continue
             from .firstcontact_history import paper_contact_hold
             hold = paper_contact_hold(row, root)

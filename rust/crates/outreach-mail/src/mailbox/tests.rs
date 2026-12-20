@@ -2247,7 +2247,17 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
                 "preflight",
                 vec![packet.clone(), request.clone()],
                 object([]),
-                vec![owner.clone(), page(vec![source.clone()])],
+                if cc == p["cc"] {
+                    vec![
+                        owner.clone(),
+                        page(vec![source.clone()]),
+                        page(vec![]),
+                        page(vec![]),
+                        page(vec![]),
+                    ]
+                } else {
+                    vec![owner.clone(), page(vec![source.clone()])]
+                },
                 settings.clone(),
                 |b| {
                     let result = b.preflight(&packet, &request, None);
@@ -2272,6 +2282,9 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
     let mut b = box_with(vec![
         owner,
         page(vec![sent.clone()]),
+        page(vec![]),
+        page(vec![]),
+        page(vec![]),
         page(vec![sent.clone()]),
         response(sent),
         response(object([("id", draft["id"].clone())])),

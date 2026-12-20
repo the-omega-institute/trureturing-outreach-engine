@@ -8,8 +8,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fixture_config import use_example_config
-from managed import control, mailbox, thread_staging
-from managed.queue import GateError
+from managed import control, delivery, mailbox, thread_staging
+from managed.queue import GateError, Queue, canonical, digest
+from managed.control import sign_review
+from test_automation import Mailbox
 from test_tasks import CMA, Releases, request, use_fixture_workflow_revisions
 
 FIXTURE = json.loads((Path(__file__).resolve().parents[2] /
@@ -25,6 +27,201 @@ class PaperHeldConversionTests(unittest.TestCase):
         use_fixture_workflow_revisions(self)
         use_example_config()
 
+    def fixture_ledger(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / 'tables').mkdir()
+        for name, table in FIXTURE['tables'].items():
+            self.write_table(root, name, table)
+        ledger = control.Ledger(Releases(), root)
+        self.addCleanup(ledger.tasks.close)
+        config = copy.deepcopy(FIXTURE['config'])
+        config.update(paused=False, max_active=0, agent_template={})
+        config['automation']['automatic_mail'] = True
+        return root, ledger, config
+
+    def write_table(self, root, name, data):
+        (root / 'tables' / (name + '.json')).write_text(json.dumps(data))
+
+    def held(self, ledger, task_id, inputs=None):
+        value = request(task_id, 'invented-briar', 'firstcontact')
+        value['inputs'] = copy.deepcopy(FIXTURE['inputs'] if inputs is None else inputs)
+        row = ledger.tasks.add(value)
+        return ledger.tasks.update(row['id'], row['revision'], 'held',
+                                   {'reason': 'paper-author-already-contacted',
+                                    'excluded_contact_ids': ['invented-alden']})
+
+    def tick(self, root, ledger, config, box=None):
+        with patch.object(control, 'ROOT', root):
+            control.advance(ledger, CMA(), config, root, revision='b' * 40, mailbox=box)
+
+    def staged_reply(self, root, ledger, config, inputs=None):
+        self.held(ledger, 'invented-held', inputs)
+        self.tick(root, ledger, config)
+        return next(row for row in ledger.tasks.all() if row['kind'] == 'reply'
+                    and row['request']['inputs']['converted_firstcontact']['task_id'] == 'invented-held')
+
+    def reviewed_reply(self, root, ledger, config, row=None):
+        if row is None:
+            inputs = copy.deepcopy(FIXTURE['inputs'])
+            del inputs['pipeline']
+            row = self.staged_reply(root, ledger, config, inputs)
+        planned = row['request']['inputs']['converted_firstcontact']
+        packet = dict(schema_version=1, kind='reply', sender='sender@example.org',
+                      to=planned['to'], cc=planned['cc'], problem_ids=['invented-reviewed-problem'], attachments=[],
+                      subject='An invented identity', body='An invented proof.',
+                      thread_id='invented-graph', latest_inbound_message_id='<invented-older@example.org>',
+                      user_decision_ever=False)
+        result = dict(schema_version=1, task_id=row['id'], outcome='completed',
+                      report='Checked the invented identity.', packet=packet, artifacts=[],
+                      routing={'mail': 'auto', 'questions': [], 'independent_submission': None})
+        row = ledger.tasks.update(row['id'], row['revision'], 'awaiting-review', {'result': result})
+        review = dict(binding=ledger.tasks.review_binding(row), reviewer='local-claude-loop', verdict='PASS',
+                      reason='Checked the invented proof.', evidence_ref='fixture:invented-review')
+        ledger.tasks.verdict(sign_review(review, 'invented-key', kind='reply'), 'invented-key')
+        self.tick(root, ledger, config)
+        row = ledger.tasks.get(row['id'])
+        self.assertEqual(row['state'], 'awaiting-mailbox', row['data'])
+        box = Mailbox()
+        preflight = box.preflight
+        box.preflight = Mock(side_effect=lambda p, req: {
+            **preflight(p, req),
+            'recipient_exception': {'basis': 'converted-firstcontact', 'added': planned['cc'],
+                                    'replaced': [], 'internet_message_id': p['latest_inbound_message_id']},
+        })
+        return row, box
+
+    def test_supersedes_all_duplicates_and_reuses_verified_successor(self):
+        root, ledger, config = self.fixture_ledger()
+        older = self.held(ledger, 'invented-older-hold')
+        another_inputs = copy.deepcopy(FIXTURE['inputs'])
+        another_inputs['excluded_recipients'][0]['thread_ids'] = ['invented-newer']
+        self.held(ledger, 'invented-concurrent-hold', another_inputs)
+        self.tick(root, ledger, config)
+        rows = ledger.tasks.all()
+        reply = rows[-1]
+        self.assertEqual(len(rows), 3)
+        for predecessor in rows[:2]:
+            self.assertEqual(predecessor['state'], 'superseded')
+            self.assertEqual(predecessor['data']['successor'], reply['id'])
+        ledger.tasks.update(reply['id'], reply['revision'], 'verified',
+                            {**reply['data'], 'sent_receipt': {'synthetic': True}})
+        late = self.held(ledger, 'invented-late-hold', another_inputs)
+        self.tick(root, ledger, config)
+        self.assertEqual(len([row for row in ledger.tasks.all() if row['kind'] == 'reply']), 1)
+        self.assertEqual(ledger.tasks.get(late['id'])['data']['successor'], reply['id'])
+        self.assertEqual(ledger.tasks.get(older['id'])['data']['successor'], reply['id'])
+
+    def test_malformed_row_is_recorded_once_and_batch_continues(self):
+        root, ledger, config = self.fixture_ledger()
+        inputs = copy.deepcopy(FIXTURE['inputs'])
+        inputs['pipeline'] = {'note_task_id': 'invented-malformed-note'}
+        inputs['result'] = {'id': 'invented-malformed-result'}
+        inputs['recipient_emails'].append('invalid-address')
+        bad = self.held(ledger, 'invented-malformed-hold', inputs)
+        self.held(ledger, 'invented-valid-hold')
+        self.tick(root, ledger, config)
+        failed = ledger.tasks.get(bad['id'])
+        self.assertEqual(failed['state'], 'held')
+        self.assertEqual(failed['data']['paper_held_conversion'], 'row-error: Use a bare email address')
+        self.assertEqual(len([row for row in ledger.tasks.all() if row['kind'] == 'reply']), 1)
+        self.tick(root, ledger, config)
+        self.assertEqual(ledger.tasks.get(bad['id']), failed)
+
+    def test_pending_send_defers_conversion_then_added_recipients_are_reserved(self):
+        root, ledger, config = self.fixture_ledger()
+        inputs = copy.deepcopy(FIXTURE['inputs'])
+        del inputs['pipeline']
+        held = self.held(ledger, 'invented-pending-hold', inputs)
+        queue = Queue(ledger.tasks.path, {'firstcontact': control.workflow('firstcontact')},
+                      connection=ledger.tasks.db)
+        packet = dict(schema_version=1, kind='firstcontact', sender='sender@example.org',
+                      to=['briar@example.org'], cc=[], subject='Invented pending letter', body='Invented content.',
+                      problem_ids=['invented-other-result'], attachments=[])
+        queue.add('invented-attempt', packet)
+        ledger.tasks.db.execute(
+            "INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority)"
+            " VALUES(?,?,?,'unknown',1,1,?)",
+            ('invented-attempt', 'invented-key', 'microsoft-graph', canonical({})))
+        self.tick(root, ledger, config)
+        self.assertEqual(ledger.tasks.get(held['id'])['data']['paper_held_conversion'], 'pending-send')
+        self.assertEqual(len(ledger.tasks.all()), 1)
+        ledger.tasks.db.execute("UPDATE attempts SET status='rejected' WHERE item='invented-attempt'")
+        self.tick(root, ledger, config)
+        superseded = ledger.tasks.get(held['id'])
+        self.assertEqual(superseded['state'], 'superseded')
+        row, box = self.reviewed_reply(root, ledger, config, ledger.tasks.get(superseded['data']['successor']))
+        delivery.advance(ledger, config, root, box)
+        self.assertEqual(len(box.calls), 1, ledger.tasks.get(row['id'])['data'])
+        tokens = {key for key, in ledger.tasks.db.execute('SELECT token FROM reservations WHERE item=?', (row['id'],))}
+        for name in ('briar', 'celyn'):
+            self.assertIn(digest(['firstcontact-scholar', 'invented-' + name]), tokens)
+            self.assertIn(digest(['firstcontact', name + '@example.org', 'invented-result']), tokens)
+            self.assertIn(digest(['firstcontact', name + '@example.org', 'invented-reviewed-problem']), tokens)
+        self.assertNotIn(digest(['firstcontact-scholar', 'invented-alden']), tokens)
+
+    def test_delivery_holds_exact_review_on_new_recipient_boundaries(self):
+        refusal = 'table-3-refusal-or-stop-boundary'
+        for reason, allows_replies in (
+            (refusal, True), (refusal, False), ('excluded-region-mainland-china', False),
+            ('undeliverable-address', False), ('superseded-address', False),
+            ('home-domain', False), ('owner-controlled', False),
+        ):
+            with self.subTest(reason=reason, allows_replies=allows_replies):
+                root, ledger, config = self.fixture_ledger()
+                row, box = self.reviewed_reply(root, ledger, config)
+                if reason == refusal:
+                    self.write_table(root, 'refusals', {'refusals': [
+                        {'id': 'invented-refusal', 'active': True, 'emails': ['briar@example.org'],
+                         'allows_replies': allows_replies, 'scope': 'collaboration'}]})
+                elif reason == 'excluded-region-mainland-china':
+                    self.write_table(root, 'decisions', {'firstcontact_excluded_regions': {
+                        'domain_suffixes': ['example.org']}})
+                elif reason in ('undeliverable-address', 'superseded-address'):
+                    contacts = copy.deepcopy(FIXTURE['tables']['contacts'])
+                    key = reason.replace('-', '_') + 'es'
+                    contacts['contacts'][1]['hub'] = {key: [{'email': 'briar@example.org',
+                                                             'current': 'invented-briar-new@example.org'}]}
+                    self.write_table(root, 'contacts', contacts)
+                elif reason == 'home-domain':
+                    config['mailbox'] = {'home_domains': ['example.org']}
+                else:
+                    self.write_table(root, 'decisions', {'owner_controlled_threads': ['Briar Rowan']})
+                delivery.advance(ledger, config, root, box)
+                parked = ledger.tasks.get(row['id'])
+                self.assertEqual(parked['state'], 'held', parked['data'])
+                self.assertEqual(parked['data']['hold_reason'], 'Paper-held added recipient briar@example.org: ' + reason)
+                self.assertEqual(parked['data']['result'], row['data']['result'])
+                self.assertEqual(parked['data']['review'], row['data']['review'])
+                self.assertEqual(box.calls + box.saved, [])
+
+    def test_hold_mode_parks_approved_conversion_before_mailbox_preflight(self):
+        root, ledger, config = self.fixture_ledger()
+        row, box = self.reviewed_reply(root, ledger, config)
+        config['firstcontact']['paper_held']['mode'] = 'hold'
+        delivery.advance(ledger, config, root, box)
+        parked = ledger.tasks.get(row['id'])
+        self.assertEqual(parked['state'], 'held')
+        self.assertEqual(parked['data']['reason'], 'paper-held-mode-hold')
+        box.preflight.assert_not_called()
+        self.assertEqual(box.calls + box.saved, [])
+
+    def test_terminal_reply_outcome_is_recorded_once_on_predecessor(self):
+        for state in ('no-reply', 'failed', 'owner-discarded'):
+            with self.subTest(state=state):
+                root, ledger, config = self.fixture_ledger()
+                reply = self.staged_reply(root, ledger, config)
+                old = ledger.tasks.get('invented-held')
+                reply = ledger.tasks.update(reply['id'], reply['revision'], state, reply['data'])
+                ledger.tasks.update(reply['id'], reply['revision'], state, reply['data'])
+                prior = ledger.tasks.get(old['id'])
+                self.assertEqual(prior['revision'], old['revision'] + 1)
+                self.assertEqual(prior['data']['paper_held_reply_outcome'], state)
+                event, = ledger.tasks.db.execute(
+                    'SELECT data FROM task_events WHERE id=? AND revision=?', (old['id'], prior['revision']))
+                self.assertEqual(json.loads(event[0])['reason'], 'Paper-held reply ended ' + state)
+
     def test_shared_cases_through_two_coordinator_ticks(self):
         for case in FIXTURE['cases']:
             with self.subTest(case=case['name']), tempfile.TemporaryDirectory() as directory:
@@ -33,16 +230,30 @@ class PaperHeldConversionTests(unittest.TestCase):
                 tables = copy.deepcopy(FIXTURE['tables'])
                 if case.get('administrative_only'):
                     tables['threads']['lines'] = [FIXTURE['administrative']]
-                if case.get('refused'):
-                    tables['refusals']['refusals'] = [{'id': 'invented-refusal', 'active': True,
-                                                       'emails': [case['refused']]}]
+                if case.get('linked'):
+                    for thread in tables['threads']['lines']:
+                        if thread['id'] in case['linked']:
+                            thread['result_id'] = FIXTURE['inputs']['result']['id']
+                if case.get('ownership') == 'contact':
+                    tables['contacts']['contacts'][2]['owner_controlled'] = True
+                if case.get('ownership') == 'hub':
+                    tables['contacts']['contacts'][2]['hub'] = {'owner_controlled': True}
+                if case.get('ownership') == 'decisions':
+                    tables['decisions'] = {'owner_controlled_threads': ['Celyn Rowan']}
+                if case.get('ownership') == 'threads':
+                    tables['threads']['ownership'] = {'excluded_people': ['invented-celyn']}
+                if case.get('refused') or case.get('refuse_all'):
+                    emails = FIXTURE['inputs']['recipient_emails'] if case.get('refuse_all') else [case['refused']]
+                    tables['refusals']['refusals'] = [{'id': 'invented-refusal', 'active': True, 'emails': emails}]
                 for name, table in tables.items():
                     (root / 'tables' / f'{name}.json').write_text(json.dumps(table))
                 ledger = control.Ledger(Releases(), root)
                 self.addCleanup(ledger.tasks.close)
                 cfg = {**copy.deepcopy(FIXTURE['config']), 'paused': False, 'max_active': 0,
                        'kinds': {'firstcontact': True, 'reply': True}, 'agent_template': {}}
-                if not (case.get('thread') or case.get('outcome')):
+                if case.get('disable'):
+                    cfg['kinds'][case['disable']] = False
+                elif not (case.get('thread') or case.get('outcome')):
                     cfg['firstcontact']['paper_held'] = {'mode': case['mode']} if 'mode' in case else {}
                 inputs = copy.deepcopy(FIXTURE['inputs'])
                 reason = 'paper-author-already-contacted'
@@ -72,6 +283,12 @@ class PaperHeldConversionTests(unittest.TestCase):
                     self.assertEqual(reply['state'], 'queued')
                     self.assertEqual(first['data']['successor'], reply['id'])
                     self.assertEqual(reply['request']['inputs']['thread_ref']['thread_id'], case['thread'])
+                    instructions = reply['request']['inputs']['instructions']
+                    self.assertIn('earlier letter in one sentence', instructions)
+                    self.assertIn('readable proof in the body', instructions)
+                    self.assertEqual('trureturing as our AI orchestration system' in instructions, bool(case['cc']))
+                    if case['cc']:
+                        self.assertIn('connects knowledge and state that this result came from it', instructions)
                     self.assertEqual(reply['request']['inputs']['converted_firstcontact'],
                                      {'task_id': old['id'], 'pipeline': inputs['pipeline'], 'result': inputs['result'],
                                       'to': ['alden@example.org'], 'cc': case['cc']})
@@ -119,6 +336,29 @@ class PaperHeldConversionTests(unittest.TestCase):
             self.assertEqual(ledger.tasks.get(old['id'])['data']['paper_held_conversion'], 'no-research-thread')
             self.assertFalse(cma.creates)
 
+    def test_negative_mailbox_history_is_cached_by_queued_revision(self):
+        root, ledger, config = self.fixture_ledger()
+        config.update(max_active=2, sandbox_pool={
+            'max_sandboxes': 1, 'agents_per_sandbox': 1, 'local_kinds': ['firstcontact'],
+            'groups': [{'name': 'invented-mail', 'kinds': ['reply'], 'max_sandboxes': 1}],
+        })
+        value = request('invented-clear-queued', 'invented-briar', 'firstcontact')
+        value['inputs']['recipient_emails'] = ['briar@example.org']
+        row = ledger.tasks.add(value)
+        box = Mock()
+        box.settings = {'reconciled': True}
+        box.verify_owner.return_value = 'sender@example.org'
+        box.recipient_history.return_value = []
+        self.tick(root, ledger, config, box)
+        cached = ledger.tasks.get(row['id'])
+        self.assertEqual(cached['state'], 'queued')
+        self.tick(root, ledger, config, box)
+        box.recipient_history.assert_called_once_with('briar@example.org')
+        self.assertEqual(ledger.tasks.get(row['id']), cached)
+        ledger.tasks.update(row['id'], cached['revision'], 'queued', cached['data'])
+        self.tick(root, ledger, config, box)
+        self.assertEqual(box.recipient_history.call_count, 2)
+
     def test_outgoing_only_hydration_and_fresh_delivery_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -138,17 +378,27 @@ class PaperHeldConversionTests(unittest.TestCase):
             box.conversation_for_message = Mock(return_value='invented-graph')
             box.research_thread = Mock(return_value=[sent])
             box.thread = Mock(return_value=[sent])
+            box.recipient_history = Mock(return_value=[])
             row = {'request': value, 'kind': 'reply'}
             resolved = thread_staging.resolve(row, box, Mock(), root)
             self.assertEqual(resolved['reply_source_direction'], 'outgoing')
             self.assertEqual(resolved['latest_inbound_message_id'], sent['internetMessageId'])
             self.assertNotIn('mailbox_observation', resolved)
+            self.write_table(root, 'decisions', {'owner_controlled_threads': ['Briar Rowan']})
+            with self.assertRaisesRegex(GateError, 'briar@example.org: owner-controlled'):
+                thread_staging.resolve(row, box, Mock(), root)
+            self.write_table(root, 'decisions', {})
             req = {**value, 'inputs': {**value['inputs'], **resolved}}
             packet = {'kind': 'reply', 'thread_id': sent['conversationId'], 'sender': 'sender@example.org',
                       'latest_inbound_message_id': sent['internetMessageId'], **converted,
                       'attachments': [], 'body': 'An invented proof.', 'subject': 'An invented identity'}
             policy = box.preflight(packet, req)
             self.assertEqual(policy['recipient_exception']['added'], ['briar@example.org'])
+            box.recipient_history.assert_called_once_with('briar@example.org')
+            box.recipient_history.return_value = [{**sent, 'folder': 'sentitems'}]
+            with self.assertRaisesRegex(GateError, 'briar@example.org: already-contacted-in-sent'):
+                box.preflight(packet, req)
+            box.recipient_history.return_value = []
             for cc in ([], ['briar@example.org', 'celyn@example.org']):
                 with self.assertRaisesRegex(GateError, 'Reply-all recipients differ'):
                     box.preflight({**packet, 'cc': cc}, req)

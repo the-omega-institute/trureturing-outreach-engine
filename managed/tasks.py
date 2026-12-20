@@ -679,6 +679,20 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
+        if (state in {'no-reply', 'failed', 'owner-discarded'}
+                and old['request']['inputs'].get('converted_firstcontact') is not None):
+            predecessors = self.db.execute("""
+                SELECT id FROM tasks WHERE kind='firstcontact' AND state='superseded'
+                AND json_extract(data,'$.successor')=?
+                AND json_extract(data,'$.paper_held_reply_outcome') IS NULL
+                ORDER BY rowid
+            """, (task_id,)).fetchall()
+            for prior_id, in predecessors:
+                prior = self.get(prior_id)
+                self._update(prior_id, prior['revision'], 'superseded',
+                             {**prior['data'], 'paper_held_reply_outcome': state},
+                             event_reason='Paper-held reply ended ' + state)
+
     def prune_legacy_pin_status(self):
         prefix = 'legacy-pin-status:'
         self.db.execute("""DELETE FROM pipeline_state WHERE key GLOB ? AND NOT EXISTS (

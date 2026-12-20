@@ -75,6 +75,26 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 &self.settings["team_addresses"],
                 converted,
             )? {
+                if !converted.is_null() {
+                    for value in array(&exception["added"]) {
+                        let recipient = s(value);
+                        let history = self.history(recipient, false)?;
+                        let prefix = format!(
+                            "{}{recipient}: ",
+                            outreach_core::paper_held::RECIPIENT_BLOCK
+                        );
+                        check(
+                            !array(&history).iter().any(|r| r["folder"] == "sentitems"),
+                            &format!("{prefix}already-contacted-in-sent"),
+                        )?;
+                        check(
+                            !array(&history).iter().any(|r| {
+                                r["folder"] == "inbox" && address(&r["from"]) == recipient
+                            }),
+                            &format!("{prefix}already-contacted-in-inbox"),
+                        )?;
+                    }
+                }
                 evidence["recipient_exception"] = exception;
             }
             evidence["mail_thread_contacts"] = thread_contacts(&rows, latest, p)?;

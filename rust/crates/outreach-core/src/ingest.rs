@@ -329,6 +329,34 @@ impl<'a> Replay<'a> {
             .iter()
             .position(|r| r["id"] == c.row["id"])
             .ok_or_else(|| Error::new("Unknown task"))?;
+        let reply = &c.row;
+        let state = s(&reply["state"]);
+        let predecessors: Vec<_> = if ["no-reply", "failed", "owner-discarded"].contains(&state)
+            && !reply["request"]["inputs"]["converted_firstcontact"].is_null()
+        {
+            self.rows("tasks")
+                .iter()
+                .filter(|row| {
+                    row["state"] == "superseded"
+                        && row["kind"] == "firstcontact"
+                        && row["data"]["successor"] == reply["id"]
+                        && row["data"]["paper_held_reply_outcome"].is_null()
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        for prior in predecessors {
+            let mut data = prior["data"].clone();
+            data["paper_held_reply_outcome"] = string(state);
+            self.update_with_reason(
+                &prior,
+                "superseded",
+                data,
+                Some(&format!("Paper-held reply ended {state}")),
+            )?;
+        }
         self.replace_row("tasks", index, c.row)
     }
     pub(crate) fn update(&mut self, row: &Value, state: &str, data: Value) -> Result<()> {

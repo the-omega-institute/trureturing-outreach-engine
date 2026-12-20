@@ -760,6 +760,7 @@ fn preflight(
         }
         result => result?,
     };
+    super::converted_keys(r, row, p, &policy, tables, &r.environment.config)?;
     register(registry, tables, &policy)?;
     revision_recipients(
         tables,

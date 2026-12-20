@@ -195,7 +195,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == outreach_core::paper_held::SCHEMA {
-        let response = outreach_core::paper_held::plan(&request)?;
+        let response = if request["phase"].is_string() {
+            outreach_core::paper_held::recipient_check(&request)
+        } else {
+            outreach_core::paper_held::plan(&request)?
+        };
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

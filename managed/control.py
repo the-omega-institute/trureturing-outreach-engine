@@ -3601,7 +3601,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             snapshot.update(version=version,rows=tasks.all())
         return snapshot['rows']
     from .independent_review import enabled as hosted_review_enabled
-    from .paper_held import convert
+    from .paper_held import MODE_HOLD, convert, mode_hold
     updates.extend(convert(ledger, config, ROOT, revision, reply_budget=reply_budget))
     initial_rows = current_rows()
     local_tables = {} if (config.get('sandbox_pool') or {}).get('local_kinds') else None
@@ -4382,6 +4382,10 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 # Review migration aliases cannot authorize a new execution.
                 verify_request_workflow(row['request'])
                 require(row['request']['workflow_hash'] == current_workflow(row['kind']),WORKFLOW_CHANGED)
+            if mode_hold(row, config):
+                tasks.update(row['id'], row['revision'], 'held', {**data, 'reason': MODE_HOLD})
+                ledger.save()
+                continue
             from .firstcontact_history import paper_contact_hold
             try:
                 # Repinning can restore a continuation's parent registration;
@@ -4409,7 +4413,13 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 recording.admission(row['id'],'passed-gates',True)
             inputs=row['request']['inputs']
             resolve_thread=row['kind'] in {'reply','research'} and inputs.get('thread_ref') and not inputs.get('thread')
-            if resolve_thread or row['kind']=='firstcontact':
+            from .location import paper_held_mode
+            cache_history = row['kind'] == 'firstcontact' and paper_held_mode(config) == 'thread-reply'
+            needs_history = (row['kind'] == 'firstcontact' and
+                             (not cache_history or data.get('paper_held_history_revision') != row['revision']))
+            if local and not needs_history:
+                continue
+            if resolve_thread or needs_history:
                 label='Thread resolution' if resolve_thread else 'First-contact mailbox history'
                 retries_key='resolution_retries' if resolve_thread else 'mailbox_history_retries'
                 if not resolve_thread:
@@ -4434,8 +4444,13 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             hold = paper_contact_hold({**row, 'data': data}, ROOT)
                             if hold:
                                 tasks.update(row['id'],row['revision'],'held',{**data,**hold})
-                                ledger.save()
+                            else:
+                                data['paper_held_history_revision'] = row['revision'] + 1
+                                tasks.update(row['id'], row['revision'], 'queued', data)
+                            ledger.save()
                             continue
+                        if cache_history:
+                            data['paper_held_history_revision'] = row['revision'] + 1
                         if resolve_thread:mailbox_retry_succeeded(data, retries_key)
                         data.pop('last_error',None)
                         row=tasks.update(row['id'],row['revision'],'queued',data)

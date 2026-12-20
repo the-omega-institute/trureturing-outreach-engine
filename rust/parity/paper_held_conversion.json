@@ -1,5 +1,5 @@
 {
-  "config": {"firstcontact": {"paper_held": {"mode": "thread-reply"}}, "automation": {"max_new_tasks_per_tick": 4}},
+  "config": {"firstcontact": {"paper_held": {"mode": "thread-reply"}}, "kinds": {"reply": true, "firstcontact": true}, "automation": {"max_new_tasks_per_tick": 4}},
   "tables": {
     "contacts": {"contacts": [
       {"id": "invented-alden", "name": "Alden Rowan", "email": "alden@example.org"},
@@ -18,7 +18,8 @@
   },
   "administrative": {"id": "invented-acceptance", "stage": "exchange", "topic": "Journal acceptance notice",
     "correspondent": {"email": "alden@example.org"},
-    "last_in": {"date": "2026-12-18", "Message-ID": "<invented-notice@example.org>"}},
+    "last_in": {"date": "2026-12-18", "Message-ID": "<invented-notice@example.org>"},
+    "last_out": {"date": "2026-12-19", "Message-ID": "<invented-ack@example.org>"}},
   "inputs": {
     "pipeline": {"result_id": "invented-result", "source_identity": "invented-source"},
     "result": {"id": "invented-result", "paper": "An invented identity"},
@@ -30,8 +31,16 @@
   },
   "cases": [
     {"name": "recorded research thread", "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
-    {"name": "research thread by recency", "index": true, "thread": "invented-newer", "cc": ["briar@example.org", "celyn@example.org"]},
-    {"name": "administrative only", "administrative_only": true, "outcome": "no-research-thread"},
+    {"name": "linked research thread", "index": true, "linked": ["invented-newer"], "thread": "invented-newer", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "ambiguous linked research threads", "index": true, "linked": ["invented-older", "invented-newer"], "outcome": "thread-ambiguous"},
+    {"name": "administrative thread plus our acknowledgement", "index": true, "administrative_only": true, "outcome": "no-research-thread"},
+    {"name": "contact owner control", "ownership": "contact", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "hub owner control", "ownership": "hub", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "decisions owner control", "ownership": "decisions", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership exclusion", "ownership": "threads", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "reply disabled", "disable": "reply"},
+    {"name": "first contact disabled", "disable": "firstcontact"},
+    {"name": "all coauthors refused", "refuse_all": true, "thread": "invented-older", "cc": []},
     {"name": "refused coauthor", "refused": "briar@example.org", "thread": "invented-older", "cc": ["celyn@example.org"]},
     {"name": "refused addressee", "refused": "alden@example.org", "outcome": "refused-addressee"},
     {"name": "policy disabled", "mode": "hold"},

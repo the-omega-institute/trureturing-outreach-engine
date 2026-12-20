@@ -117,6 +117,9 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
     elif row['state'] != 'awaiting-mailbox':
         return False
     blocker = str(exc)
+    from .paper_held import RECIPIENT_BLOCK
+    if blocker.startswith(RECIPIENT_BLOCK):
+        return True
     if blocker in {
             'A newer incoming message requires a new reply/review',
             'Reply-all recipients differ from the latest incoming message',
@@ -457,7 +460,10 @@ def _deterministic_gates(row, root, config=None):
     require(approved_route(row, data.get('routing_override')) == row['state'], 'Mail ownership or decision route changed')
     if row['state'] in {'awaiting-mailbox','owner-draft'}:
         packet = data.get('packet_override') or data.get('result', {}).get('packet') or {}
-        checks = [preflight(a, root=root) for a in packet.get('to', []) + packet.get('cc', [])]
+        converted = row['request']['inputs'].get('converted_firstcontact')
+        planned = set(converted['to'] + converted['cc']) if converted is not None else set()
+        checks = [preflight(a, root=root) for a in packet.get('to', []) + packet.get('cc', [])
+                  if a not in planned]
         require(not any(_recipient_refusals(c, row['kind']) for c in checks), 'Recipient has an active table-3 boundary')
         _refusal_invitation_guard(packet, checks, row['kind'], (config or {}).get('mathesis',{}).get('base_url'))
 
@@ -813,6 +819,8 @@ def _revision_preflight(mailbox, row, packet, config, root, old_remote_id, tasks
         if 'allow_draft_id' not in str(exc) and 'unexpected keyword' not in str(exc):
             raise
         policy=mailbox.preflight(packet, request)
+    from .paper_held import delivery_keys
+    delivery_keys(row, packet, policy, config, root, tasks)
     _register_reply_evidence(policy, root)
     _revision_recipient_preflight(packet, root, row['kind'], config.get('mathesis',{}).get('base_url'))
     return policy
@@ -1128,6 +1136,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
     from .send_journal import checkpoint as journal_checkpoint
     from .send_journal import admit as send_journal_admit
     from .automation import approved_route, parent_gate, paper_gate, owner_gate
+    from . import paper_held
     tasks=ledger.tasks
     from . import send_journal as send_journal_policy
     from .owner_drafts import clear_departed
@@ -1161,6 +1170,23 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     tasks.update(row['id'],row['revision'],state,{**row['data'],**hold})
                     ledger.save()
                 gated.add(row['id']);continue
+            if paper_held.mode_hold(row, config):
+                attempt = queue.db.execute('SELECT status,readback FROM attempts WHERE item=?', (row['id'],)).fetchone()
+                if attempt and attempt['status'] == 'verified':
+                    tasks.update(row['id'], row['revision'], 'verified',
+                                 {**row['data'], 'sent_receipt': json.loads(attempt['readback'])})
+                    ledger.save()
+                    continue
+                pending = attempt and attempt['status'] in {'sending', 'unknown', 'accepted'}
+                effects = pending or row['data'].get('draft_receipt') or row['data'].get('draft_intent')
+                state = row['state'] if effects else 'held'
+                if row['data'].get('hold_reason') != paper_held.MODE_HOLD or state != row['state']:
+                    tasks.update(row['id'], row['revision'], state,
+                                 {**row['data'], 'hold_reason': paper_held.MODE_HOLD,
+                                  'reason': paper_held.MODE_HOLD, 'hold_kind': 'delivery-terminal'})
+                    ledger.save()
+                gated.add(row['id'])
+                continue
             # Conflict observation is required before the reviewer can rebind; it cannot authorize mail.
             if row['data'].get('stale_draft_conflict'):continue
             current_hash=workflow(row['kind'])
@@ -1427,19 +1453,20 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         if str(exc) != 'Mailbox preflight expired; repeat fresh checks' or not allowed(ledger,'delivery',row['id']):raise
                         refreshed=True
                         policy=read_preflight()
-                    checking_delivery=False
                     if not allowed(ledger,'delivery',row['id']):continue
+                    recipient_keys = paper_held.delivery_keys(row, packet, policy, config, root, tasks)
+                    checking_delivery=False
                     _register_reply_evidence(policy, root)
                     policy.pop('mail_thread_contacts',None)
                     exception=policy.pop('recipient_exception',None)
                     if exception:
                         data['recipient_exception']=exception
                         row=tasks.update(row['id'],row['revision'],row['state'],data)
-                    recipient_keys=[];recipient_checks=[]
+                    recipient_checks=[]
                     for recipient in packet['to']+packet['cc']:
                         check=preflight(recipient,root=root);recipient_checks.append(check)
                         require(check['registered'],'Mail recipient is not registered in table 1')
-                        if route=='awaiting-mailbox':
+                        if route=='awaiting-mailbox' or row['request']['inputs'].get('converted_firstcontact') is not None:
                             require(not _recipient_refusals(check,row['kind']),'Recipient has an active table-3 boundary')
                         if row['kind']=='firstcontact':
                             recipient_keys.append(digest(['firstcontact-scholar',check['contact_id']]))
@@ -1498,6 +1525,10 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         _deterministic_gates(row,root,config)
                         policy=read_preflight()
                         if not allowed(ledger,'delivery',row['id']):continue
+                        checking_delivery=True
+                        if row['kind'] == 'reply':
+                            recipient_keys = paper_held.delivery_keys(row, packet, policy, config, root, tasks)
+                        checking_delivery=False
                         _register_reply_evidence(policy,root)
                         policy.pop('mail_thread_contacts',None)
                         exception=policy.pop('recipient_exception',None)

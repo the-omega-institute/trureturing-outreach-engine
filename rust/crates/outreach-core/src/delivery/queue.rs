@@ -850,14 +850,9 @@ pub(crate) fn dispatch(
                 "Remove the proven unsent attempt draft before retry",
             )?;
         }
-        let mut a = old.clone();
-        a["status"] = string("sending");
-        a["calls"] = (old["calls"].as_i64().unwrap_or(0) + 1).into();
-        a["policy_revision"] = revision.into();
-        a["authority"] = authority.clone();
-        set(r, "attempts", "item", id, a);
-    } else {
-        let mut tokens: BTreeSet<String> = keys.into_iter().collect();
+    }
+    let mut tokens: BTreeSet<String> = keys.into_iter().collect();
+    if old.is_null() {
         if packet["kind"] == "reply" {
             tokens.insert(digest(&Value::Array(vec![
                 string("reply"),
@@ -875,21 +870,36 @@ pub(crate) fn dispatch(
                 }
             }
         }
-        check(
-            tokens.iter().all(|t| {
-                !r.rows("reservations")
-                    .iter()
-                    .any(|v| v["token"] == t.as_str())
-            }),
-            "Duplicate recipient/problem or covered day already reserved",
-        )?;
-        for t in tokens {
-            insert(
-                r,
-                "reservations",
-                object([("token", string(t)), ("item", id.clone())]),
-            );
+    }
+    check(
+        tokens.iter().all(|t| {
+            !r.rows("reservations")
+                .iter()
+                .any(|v| v["token"] == t.as_str() && (old.is_null() || v["item"] != *id))
+        }),
+        "Duplicate recipient/problem or covered day already reserved",
+    )?;
+    for t in tokens {
+        if r.rows("reservations")
+            .iter()
+            .any(|v| v["token"] == t.as_str())
+        {
+            continue;
         }
+        insert(
+            r,
+            "reservations",
+            object([("token", string(t)), ("item", id.clone())]),
+        );
+    }
+    if !old.is_null() {
+        let mut a = old.clone();
+        a["status"] = string("sending");
+        a["calls"] = (old["calls"].as_i64().unwrap_or(0) + 1).into();
+        a["policy_revision"] = revision.into();
+        a["authority"] = authority.clone();
+        set(r, "attempts", "item", id, a);
+    } else {
         insert(
             r,
             "attempts",

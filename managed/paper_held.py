@@ -1,4 +1,5 @@
 """Serialized ledger adapter for the native held-first-contact policy."""
+import json
 import subprocess
 
 from .location import paper_held_mode, source_head
@@ -8,19 +9,76 @@ from .registry import gate_reads, read
 from .thread_staging import build_request
 from .tick import unit
 
+MODE_HOLD = 'paper-held-mode-hold'
+RECIPIENT_BLOCK = 'Paper-held added recipient '
 INSTRUCTIONS = (
     'Deliver the verified result in inputs.converted_firstcontact to the authors of its '
     'source paper in this existing research thread. Address the recorded To authors and '
     'copy the recorded Cc coauthors, preserving required reply-all participants. Recall our '
     'earlier letter in one sentence and give the readable proof in the body. Apply the '
-    'first-contact content and credit rules, omitting the standard trureturing opening '
-    'because this thread already introduced us. Introduce Mathesis at most once per correspondent.'
+    'first-contact content and credit rules. Introduce Mathesis at most once per correspondent.'
 )
+SOURCE_SENTENCE = (
+    ' In a separate sentence, introduce trureturing as our AI orchestration system that '
+    'connects knowledge and state that this result came from it.'
+)
+
+
+def _native(**fields):
+    return call_native({'schema': 'outreach.paper-held.v1', **fields},
+                       program='outreach-creation-recovery', label='Paper-held conversion')
+
+
+def _tables(root):
+    tables = {}
+    for table in ('contacts', 'threads', 'refusals', 'decisions'):
+        try:
+            tables[table] = read(root, table)
+        except FileNotFoundError:
+            if table not in {'threads', 'decisions'}:
+                raise
+    return tables
+
+
+def _pending_packets(tasks, exclude=''):
+    if not tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone():
+        return []
+    rows = tasks.db.execute("""
+        SELECT versions.packet FROM attempts JOIN items ON items.id=attempts.item
+        JOIN versions ON versions.item=items.id AND versions.version=items.version
+        WHERE attempts.status IN ('sending', 'unknown', 'accepted') AND attempts.item<>?
+    """, (exclude,))
+    packets = [json.loads(packet) for packet, in rows]
+    return [{key: packet.get(key, []) for key in ('to', 'cc')} for packet in packets]
+
+
+def mode_hold(row, config):
+    return (row['request']['inputs'].get('converted_firstcontact') is not None
+            and paper_held_mode(config) == 'hold')
+
+
+def check_added(converted, added, root, *, phase, config=None, tasks=None, task_id='', problem_ids=()):
+    if not added:
+        return []
+    answer = _native(phase=phase, converted=converted, added=sorted(added), tables=_tables(root),
+                     config=config, problem_ids=list(problem_ids), pending_packets=_pending_packets(tasks, task_id) if tasks else [])
+    require('error' not in answer, answer.get('error'))
+    return answer['keys']
+
+
+def delivery_keys(row, packet, policy, config, root, tasks):
+    converted = row['request']['inputs'].get('converted_firstcontact')
+    if converted is None:
+        return []
+    exception = policy.get('recipient_exception') or {}
+    return check_added(converted, exception.get('added', ()), root, phase='delivery',
+                       config=config, tasks=tasks, task_id=row['id'], problem_ids=packet['problem_ids'])
 
 
 def convert(ledger, config, root, revision, *, reply_budget=None):
     if (paper_held_mode(config) != 'thread-reply' or config['paused']
-            or not config['kinds'].get('reply') or reply_budget == 0):
+            or not config['kinds'].get('reply') or not config['kinds'].get('firstcontact')
+            or reply_budget == 0):
         return []
     tasks = ledger.tasks
     attempt_filter = ('AND NOT EXISTS (SELECT 1 FROM attempts WHERE item=tasks.id)'
@@ -39,69 +97,87 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
     if not ids:
         return []
     revision = revision or source_head()
-    updated = []
     with unit(ledger, 'advance', 'paper-held-conversion') as ready, gate_reads({}):
         if not ready:
             return []
         try:
-            tables = {}
-            for table in ('contacts', 'threads', 'refusals', 'decisions'):
-                try:
-                    tables[table] = read(root, table)
-                except FileNotFoundError:
-                    if table not in {'threads', 'decisions'}:
-                        raise
+            tables = _tables(root)
             # Reconsider a failed staging gate when its inputs change.
             binding = digest([tables, revision])
-            busy_threads = [row[0] for row in tasks.db.execute("""
-                SELECT json_extract(request,'$.inputs.thread_ref.thread_id') FROM tasks
-                WHERE kind='reply' AND json_type(request,'$.inputs.converted_firstcontact')='object'
-                  AND state NOT IN ('verified','no-reply','failed','superseded','owner-discarded',
-                                    'answered-by-mail','question-closed','held')
+            replies = [tasks.get(rec[0]) for rec in tasks.db.execute("""
+                SELECT id FROM tasks WHERE kind='reply'
+                 AND json_type(request,'$.inputs.converted_firstcontact')='object' ORDER BY rowid
             """)]
+            inactive = {'verified', 'no-reply', 'failed', 'superseded', 'owner-discarded',
+                        'answered-by-mail', 'question-closed', 'held'}
+            busy_threads = [row['request']['inputs'].get('thread_ref', {}).get('thread_id')
+                            for row in replies if row['state'] not in inactive]
             rows = [tasks.get(rec[0]) for rec in ids]
-            rows = [row for row in rows if row['data'].get('paper_held_staging_binding') != binding]
-            if not rows:
-                return []
-            edits = call_native({'schema': 'outreach.paper-held.v1', 'config': config, 'tables': tables,
-                                 'rows': rows, 'budget': reply_budget, 'busy_threads': busy_threads},
-                                program='outreach-creation-recovery', label='Paper-held conversion')
+            for row in rows:
+                row['staging_blocked'] = row['data'].get('paper_held_staging_binding') == binding
+            edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
+                            busy_threads=busy_threads, converted_replies=[
+                                {key: row[key] for key in ('id', 'state', 'request')} for row in replies],
+                            pending_packets=_pending_packets(tasks))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ledger.connector_errors.append({'connector': 'paper-held conversion', 'error': type(exc).__name__})
             return []
+        revisions = {row['id']: row['revision'] for row in rows}
+        changed = set()
         for edit in edits:
             old = tasks.get(edit['id'])
-            require(old['revision'] == edit['revision'] and old['state'] == 'held', 'Stale paper-held selection')
+            require(old['revision'] == edit['revision'] == revisions[old['id']]
+                    and old['state'] == 'held', 'Stale paper-held selection')
             selection = edit['selection']
-            request = None
-            if isinstance(selection, str):
-                outcome = selection
-            else:
+            outcome = selection if isinstance(selection, str) else None
+            if outcome is None:
                 try:
-                    request = build_request(selection['thread_id'], 'reply', INSTRUCTIONS, root, revision)
-                except GateError:
-                    outcome = 'thread-gate-blocked'
-                if request is not None:
-                    request['id'] = 'reply-' + digest([old['id'], selection['thread_id']])[:32]
-                    request['inputs']['converted_firstcontact'] = selection['converted_firstcontact']
-                    outcome = 'staged'
-            data = {**old['data'], 'paper_held_conversion': outcome}
-            data.pop('paper_held_staging_binding', None)
-            if outcome == 'thread-gate-blocked':
-                data['paper_held_staging_binding'] = binding
-            if data == old['data'] and request is None:
-                continue
-            # Intake and pipeline derivation use this same task staging path.
-            # The predecessor and successor travel in a single ledger update.
-            with tasks.tx():
-                if request is None:
-                    tasks._update(old['id'], old['revision'], 'held', data, event_reason=outcome)
-                else:
-                    tasks._add(request)
-                    tasks._update(old['id'], old['revision'], 'superseded',
-                                  {**data, 'successor': request['id']},
-                                  event_reason='Paper-held first contact converted to a thread reply')
-            updated.append(old['id'])
-        if updated:
+                    changed.update(_stage(tasks, old, selection, revisions, root, revision))
+                except GateError as exc:
+                    outcome = 'thread-gate-blocked: ' + str(exc)
+                except (OSError, TypeError, ValueError, KeyError) as exc:
+                    outcome = 'row-error: ' + (str(exc) or type(exc).__name__)
+            if outcome is not None:
+                data = {**old['data'], 'paper_held_conversion': outcome}
+                data.pop('paper_held_staging_binding', None)
+                if outcome.startswith('thread-gate-blocked: '):
+                    data['paper_held_staging_binding'] = binding
+                if data != old['data']:
+                    with tasks.tx():
+                        tasks._update(old['id'], old['revision'], 'held', data, event_reason=outcome)
+                    changed.add(old['id'])
+        if changed:
             ledger.save()
-    return updated
+        return [row['id'] for row in rows if row['id'] in changed]
+
+
+def _stage(tasks, old, selection, revisions, root, revision):
+    successor = selection.get('successor')
+    request = None
+    if successor is None:
+        converted = selection['converted_firstcontact']
+        instructions = INSTRUCTIONS + SOURCE_SENTENCE if converted['cc'] else INSTRUCTIONS
+        request = build_request(selection['thread_id'], 'reply', instructions, root, revision)
+        successor = request['id'] = 'reply-' + digest([old['id'], selection['thread_id']])[:32]
+        request['inputs']['converted_firstcontact'] = converted
+    staged = []
+    with tasks.tx():
+        if request is not None:
+            tasks._add(request)
+        reply_state = tasks.get(successor)['state']
+        for prior in selection['predecessors']:
+            predecessor = tasks.get(prior['id'])
+            require(prior['revision'] == revisions[prior['id']]
+                    and predecessor['state'] == 'held', 'Stale paper-held predecessor')
+            data = {**predecessor['data'], 'successor': successor}
+            if not data.get('paper_held_conversion', '').startswith('row-error:'):
+                data['paper_held_conversion'] = 'staged'
+            data.pop('paper_held_staging_binding', None)
+            event = 'Paper-held first contact converted to a thread reply'
+            if reply_state in {'no-reply', 'failed', 'owner-discarded'}:
+                data['paper_held_reply_outcome'] = reply_state
+                event = 'Paper-held reply ended ' + reply_state
+            tasks._update(predecessor['id'], predecessor['revision'], 'superseded', data,
+                          event_reason=event)
+            staged.append(predecessor['id'])
+    return staged

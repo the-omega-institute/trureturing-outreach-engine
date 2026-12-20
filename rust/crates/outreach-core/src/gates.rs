@@ -375,15 +375,15 @@ pub fn owner(request: &Value, env: &Environment<'_>) -> Result<()> {
                 .any(|r| owners.contains(&r["id"]))
         {
             require(
-                !controlled(&p, env),
+                !controlled(&p, &env.tables),
                 "Owner-controlled line: register incoming facts only; preserve user work",
             )?;
         }
     }
     Ok(())
 }
-fn controlled(person: &Value, env: &Environment<'_>) -> bool {
-    array(&env.tables["decisions"]["owner_controlled_threads"])
+pub(crate) fn controlled(person: &Value, tables: &Value) -> bool {
+    array(&tables["decisions"]["owner_controlled_threads"])
         .iter()
         .any(|v| casefold(s(v)) == casefold(s(&person["name"])))
         || array(&person["records"])
@@ -428,7 +428,7 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
         require(
             !persons
                 .iter()
-                .any(|p| array(&p["emails"]).iter().any(|e| e == &a) && controlled(p, env)),
+                .any(|p| array(&p["emails"]).iter().any(|e| e == &a) && controlled(p, &env.tables)),
             "Owner-controlled participant in thread: register incoming facts only; preserve user work",
         )?;
     }

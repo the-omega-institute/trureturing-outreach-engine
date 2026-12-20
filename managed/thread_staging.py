@@ -350,6 +350,10 @@ def resolve(row, mailbox, ledger, root):
         return {address(v) for m in messages for v in
                 [m.get('from', {}), *m.get('toRecipients', []), *m.get('ccRecipients', [])]} - {account}
     actual = addresses(thread)
+    if converted:
+        from .paper_held import check_added
+        plan = inputs['converted_firstcontact']
+        check_added(plan, set(plan['to'] + plan['cc']) - addresses([latest]), root, phase='hydration')
     for a in addresses(all_messages):
         check = preflight(a, root=root, new_outreach=False)
         require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)

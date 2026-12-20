@@ -47,9 +47,6 @@
       }
     ]
   },
-  "firstcontact": {
-    "paper_held": {"mode": "hold"}
-  },
   "note_chain": {
     "enabled": false,
     "mathesis": false,

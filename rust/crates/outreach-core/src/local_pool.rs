@@ -79,12 +79,6 @@ pub fn valid_msal_error(code: &str) -> bool {
     (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
-pub fn graph_keychain_failure(failure: &Value) -> bool {
-    failure["stage"] == "prepare"
-        && failure["exception_class"] == "KeychainError"
-        && failure["origin"].as_str().is_some_and(graph_access_origin)
-}
-
 #[derive(Default)]
 pub struct KeychainRestart {
     last: Option<(String, u64)>,
@@ -93,7 +87,14 @@ pub struct KeychainRestart {
 impl KeychainRestart {
     pub fn observe(&mut self, now_ms: u64, failure: &Value) -> bool {
         const WINDOW_MS: u64 = 10 * 60 * 1_000;
-        if !graph_keychain_failure(failure) || failure["keychain_status"].as_i64() != Some(-67701) {
+        // The adapter attempts the fallback only for INVALID_KEYCHAIN_RECORD.
+        if failure["exception_class"] != "KeychainError"
+            || !credential_unavailable(failure)
+            || !matches!(
+                failure["fallback"].as_str(),
+                Some("timeout" | "exit" | "invalid_output")
+            )
+        {
             return false;
         }
         let Some(id) = failure["id"].as_str() else {
@@ -321,10 +322,11 @@ mod tests {
             ("stage", string("prepare")),
             ("exception_class", string("KeychainError")),
             ("origin", string("credentials.py:211 graph_access")),
-            ("keychain_status", Value::from(-25308)),
         ]);
         assert!(!restart.observe(0, &failure));
-        failure["keychain_status"] = Value::from(-67701);
+        failure["fallback"] = string("ok");
+        assert!(!restart.observe(1, &failure));
+        failure["fallback"] = string("exit");
         assert!(!restart.observe(100, &failure));
         failure["revision"] = Value::from(2);
         assert!(!restart.observe(200, &failure));

@@ -64,7 +64,7 @@ class CleanupUnconfirmed(RuntimeError):
     """The original reservation still needs reconciliation."""
 
 
-def exit_cleanup(error):
+def print_cleanup(error):
     message = error.args[0] if error.args and isinstance(error.args[0], str) else ''
     line = message.splitlines()[0] if message else ''
     if re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+(?:\. [A-Za-z ,.-]{1,200})?', line):
@@ -72,6 +72,10 @@ def exit_cleanup(error):
     for remaining in error.args[1:]:
         if isinstance(remaining, str) and re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+', remaining):
             print(remaining, file=sys.stderr)
+
+
+def exit_cleanup(error):
+    print_cleanup(error)
     raise SystemExit(2) from None
 
 
@@ -895,9 +899,14 @@ def pool_adapter(args, kinds, releases, opts):
         log = {'task_id': key['id'], 'revision': key['revision'], **fields}
         if stage == 'preserve' and name == 'InvalidPackage':
             log['message'] = 'Short-note package validation failed'
+        fallback = getattr(error, 'keychain_fallback', None)
+        feedback = None
+        if stage == 'prepare' and graph_access and name == 'KeychainError' and fallback in (
+                'timeout', 'exit', 'invalid_output'):
+            log['fallback'] = fallback
+            feedback = {**key, **fields, 'fallback': fallback}
         print(canonical(log), flush=True)
-        if getattr(error, 'keychain_fallback_failed', False) is True:
-            return {**key, **fields}
+        return feedback
 
     def collect(wait=False):
         staged = 0
@@ -994,13 +1003,19 @@ def pool_adapter(args, kinds, releases, opts):
                 remaining.update(item['run'] for item in unresolved)
                 if unresolved:
                     print(canonical({'unresolved': unresolved}), file=sys.stderr)
-            elif not remaining and not keychain_stop:
+            elif keychain_stop:
+                print('Could not record final pool failures', file=sys.stderr)
+            elif not remaining:
                 require(False, 'Could not record final pool failures')
         finally:
-            if remaining and not keychain_stop:
-                raise CleanupUnconfirmed(*(f'Remote cleanup unconfirmed for {name}' for name in sorted(remaining)))
+            if remaining:
+                error = CleanupUnconfirmed(*(f'Remote cleanup unconfirmed for {name}' for name in sorted(remaining)))
+                if not keychain_stop:
+                    raise error
+                print_cleanup(error)
     if keychain_stop:
-        print('Pool restarting after Graph Keychain error -67701 on two tasks within ten minutes.',
+        from .credentials import INVALID_KEYCHAIN_RECORD
+        print(f'Pool restarting after Graph Keychain error {INVALID_KEYCHAIN_RECORD} on two tasks within ten minutes.',
               file=sys.stderr, flush=True)
         raise SystemExit(KEYCHAIN_RESTART_STATUS)
 

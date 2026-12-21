@@ -8,8 +8,8 @@ use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{
         Candidate, KeychainRestart, MAX_FAILURES, Pool, credential_unavailable, failure_message,
-        graph_access_origin, graph_keychain_failure, package_repair_prompt, package_retry_prompt,
-        transient_marker, valid_msal_error, valid_origin,
+        graph_access_origin, package_repair_prompt, package_retry_prompt, transient_marker,
+        valid_msal_error, valid_origin,
     },
     object, string,
 };
@@ -238,9 +238,6 @@ fn write_private(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value) -> Result<()> {
-    if graph_keychain_failure(failure) {
-        return Ok(());
-    }
     let dir = attempts(runs, task)?;
     fs::create_dir_all(&dir)?;
     let detail = diagnostic(&dir, task.revision, cancel);
@@ -269,6 +266,13 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     let transient = credential_unavailable(failure);
     if value["origin"].as_str().is_some_and(graph_access_origin) {
         value["transient"] = Value::Bool(transient);
+        if transient
+            && class == "KeychainError"
+            && let Some(status) = failure["keychain_status"].as_i64()
+            && i32::try_from(status).is_ok()
+        {
+            value["keychain_status"] = Value::from(status);
+        }
         if stage == "prepare"
             && class == "GateError"
             && let Some(code) = failure["msal_error"]
@@ -361,15 +365,22 @@ fn task_lock(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
+#[derive(Default)]
+struct RecordedFailures {
+    retry_after: Vec<Candidate>,
+    graph_keychain: usize,
+}
+
 fn record_failures(
     runs: &Path,
     rows: &Value,
     cancel: &Path,
     target: &str,
-) -> Result<Vec<Candidate>> {
-    let mut failed = Vec::new();
+) -> Result<RecordedFailures> {
+    let mut failed = RecordedFailures::default();
     for (index, task) in candidates(rows)?.into_iter().enumerate() {
-        if rows[index]["stage"] == "cleanup" {
+        let failure = &rows[index];
+        if failure["stage"] == "cleanup" {
             let attempts = attempts(runs, &task)?;
             let dir = runs.join(&task.id);
             fs::create_dir_all(&dir)?;
@@ -389,12 +400,12 @@ fn record_failures(
             };
             let Ok(_lock) = task_lock(&dir) else {
                 unaccounted("Task lock unavailable")?;
-                failed.push(task);
+                failed.retry_after.push(task);
                 continue;
             };
             let Ok(mut saved) = Reservation::load(&dir) else {
                 unaccounted("Cannot read local reservation")?;
-                failed.push(task);
+                failed.retry_after.push(task);
                 continue;
             };
             if let Some(record) = &saved {
@@ -412,14 +423,19 @@ fn record_failures(
                 let _ = fs::remove_file(diagnostic(&attempts, task.revision, cancel));
                 continue;
             }
-            record_failure(runs, &task, cancel, &rows[index])?;
+            record_failure(runs, &task, cancel, failure)?;
             if let Some(record) = &mut saved {
                 record.mark_counted(&dir)?;
             }
         } else {
-            record_failure(runs, &task, cancel, &rows[index])?;
+            record_failure(runs, &task, cancel, failure)?;
         }
-        failed.push(task);
+        if failure["exception_class"] == "KeychainError" && credential_unavailable(failure) {
+            // The persisted marker is the retry gate for Graph Keychain failures.
+            failed.graph_keychain += 1;
+        } else {
+            failed.retry_after.push(task);
+        }
     }
     Ok(failed)
 }
@@ -523,6 +539,49 @@ fn unlocked(dir: &Path) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RestartDecision {
+    Restart,
+    Warn,
+    Continue,
+}
+
+fn keychain_restart_decision(workspace: &Path, now_ms: u64) -> Result<RestartDecision> {
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    fs::create_dir_all(workspace)?;
+    // Serialize the read and atomic replacement across schedulers sharing a workspace.
+    let lock = File::open(workspace)?;
+    lock.lock()?;
+    let path = workspace.join("keychain-restart.json");
+    let mut state = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= 4096 => {
+            CanonValue::parse(&fs::read_to_string(&path)?)?.into_value()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            write_private(&path, &object([("last_restart_ms", Value::from(now_ms))]))?;
+            return Ok(RestartDecision::Restart);
+        }
+        _ => return Err("Invalid keychain restart state".into()),
+    };
+    let last_restart = state["last_restart_ms"]
+        .as_u64()
+        .ok_or("Invalid keychain restart time")?;
+    if now_ms.saturating_sub(last_restart) >= HOUR_MS {
+        state["last_restart_ms"] = Value::from(now_ms);
+        write_private(&path, &state)?;
+        return Ok(RestartDecision::Restart);
+    }
+    if state["last_warning_ms"]
+        .as_u64()
+        .is_some_and(|at| now_ms.saturating_sub(at) < HOUR_MS)
+    {
+        return Ok(RestartDecision::Continue);
+    }
+    state["last_warning_ms"] = Value::from(now_ms);
+    write_private(&path, &state)?;
+    Ok(RestartDecision::Warn)
+}
+
 fn schedule(
     config: &Value,
     exec: &(impl Exec + Sync),
@@ -562,6 +621,7 @@ fn schedule(
     };
     let mut reported_blocked = false;
     let mut keychain_restart = KeychainRestart::default();
+    let mut reported_restart_state_error = false;
     std::thread::scope(|scope| {
         let mut recovery = recovery::Recovery::default();
         'schedule: while !cancel.try_exists()? {
@@ -575,7 +635,7 @@ fn schedule(
             let mut active: BTreeSet<_> = strings(&snapshot["active"])?.into_iter().collect();
             let reserved =
                 recovery.reconcile(scope, &host, &runs, &snapshot, &mut active, grace)?;
-            failed.extend_from_slice(&recovery.failures);
+            failed.retry_after.extend_from_slice(&recovery.failures);
             let mut ordered = candidates(&snapshot["ordered"])?;
             // Exclude blocked IDs before sampling memory. Stopping the scheduler
             // for one candidate would also cancel unrelated active workers.
@@ -610,7 +670,7 @@ fn schedule(
                 start.elapsed().as_secs(),
                 ordered.into_iter().filter(|task| available(&runs, task)),
                 &active,
-                &failed,
+                &failed.retry_after,
                 || {
                     exec.memory(Some(cancel), recovery.pause(Duration::from_secs(60)))
                         .unwrap_or_else(|error| {
@@ -639,7 +699,10 @@ fn schedule(
                 ("unresolved", Value::Array(recovery.issues.summary())),
                 ("starting", Value::from(ids.len())),
                 ("staged", snapshot["staged"].clone()),
-                ("failed", Value::from(failed.len())),
+                (
+                    "failed",
+                    Value::from(failed.retry_after.len() + failed.graph_keychain),
+                ),
                 ("snapshot_ok", snapshot["snapshot_ok"].clone()),
                 ("free_percent", step.free.map_or(Value::Null, Value::from)),
             ]);
@@ -661,8 +724,34 @@ fn schedule(
                     if failure.is_null() {
                         break;
                     }
-                    let restart =
-                        keychain_restart.observe(start.elapsed().as_millis().try_into()?, &failure);
+                    let restart = if keychain_restart
+                        .observe(start.elapsed().as_millis().try_into()?, &failure)
+                    {
+                        match keychain_restart_decision(
+                            workspace,
+                            wall_time().as_millis().try_into()?,
+                        ) {
+                            Ok(RestartDecision::Restart) => true,
+                            Ok(RestartDecision::Warn) => {
+                                eprintln!(
+                                    "Graph Keychain restart suppressed by the one-hour pool limit."
+                                );
+                                false
+                            }
+                            Ok(RestartDecision::Continue) => false,
+                            Err(_) => {
+                                if !reported_restart_state_error {
+                                    eprintln!(
+                                        "Could not persist Graph Keychain restart state. Pool continues."
+                                    );
+                                    reported_restart_state_error = true;
+                                }
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     emit(Value::Bool(restart))?;
                     if restart {
                         break 'schedule;
@@ -1224,7 +1313,7 @@ mod tests {
         let check = |session: &str, expected: &str| {
             let cancel = runs.join(session);
             let failed = record_failures(runs, &rows, &cancel, "root").unwrap();
-            assert_eq!(failed, candidates(&rows).unwrap());
+            assert_eq!(failed.retry_after, candidates(&rows).unwrap());
             let hash = sha256(cancel.as_os_str().as_encoded_bytes());
             let path = dir.join(format!("attempts/r7-unaccounted-{}", &hash[..16]));
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
@@ -1337,7 +1426,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_keychain_errors_never_install_a_marker() {
+    fn graph_keychain_errors_use_only_the_transient_marker() {
         let workspace = tempfile::tempdir().unwrap();
         let runs = workspace.path();
         let cancel = runs.join("stop");
@@ -1346,17 +1435,45 @@ mod tests {
             revision: 1,
         };
         let dir = attempts(runs, &task).unwrap();
+        let path = marker(&dir, &task, 1);
         let outage = object([
+            ("id", string("job")),
+            ("revision", Value::from(1)),
             ("stage", string("prepare")),
             ("exception_class", string("KeychainError")),
             ("origin", string("credentials.py:211 graph_access")),
             ("keychain_status", Value::from(-25308)),
         ]);
         for _ in 0..=MAX_FAILURES {
-            record_failure(runs, &task, &cancel, &outage).unwrap();
+            let recorded =
+                record_failures(runs, &Value::Array(vec![outage.clone()]), &cancel, "root")
+                    .unwrap();
+            assert_eq!(recorded.graph_keychain, 1);
+            assert!(recorded.retry_after.is_empty());
+            let raw = fs::read_to_string(&path).unwrap();
+            let record = CanonValue::parse(&raw).unwrap().into_value();
+            assert_eq!(record["transient"], true);
+            assert_eq!(record["keychain_status"], -25308);
+            assert!(!available(runs, &task));
+            expire(&path);
+            assert!(available(runs, &task));
         }
-        assert!(!dir.exists());
-        assert!(available(runs, &task));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn keychain_restart_and_warning_have_independent_hourly_limits() {
+        use RestartDecision::{Continue, Restart, Warn};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let decide = |now| keychain_restart_decision(workspace.path(), now).unwrap();
+        assert_eq!(decide(100), Restart);
+        assert_eq!(decide(200), Warn);
+        assert_eq!(decide(300), Continue);
+        assert_eq!(decide(3_600_099), Continue);
+        assert_eq!(decide(3_600_100), Restart);
+        assert_eq!(decide(3_600_199), Continue);
+        assert_eq!(decide(3_600_200), Warn);
     }
 
     #[test]

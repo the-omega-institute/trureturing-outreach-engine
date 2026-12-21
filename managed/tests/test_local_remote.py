@@ -568,7 +568,7 @@ esac
             self.assert_pool_failure('prepare', 'ValueError', 'Workflow changed')
         self.assertFalse((self.directory / 'binding.json').exists())
 
-    def test_pool_logs_keychain_status_after_retries_without_writing_an_attempt(self):
+    def test_pool_records_keychain_status_and_transient_cooldown(self):
         msal = Mock()
         app = msal.PublicClientApplication.return_value
         app.get_accounts.side_effect = KeychainError(PRIVATE)
@@ -592,7 +592,11 @@ esac
         self.assertRegex(event['origin'], r'^credentials\.py:\d+ graph_access$')
         self.assertEqual(event['keychain_status'], -25308)
         self.assertNotIn(PRIVATE[:50], log.getvalue())
-        self.assertFalse((self.directory / 'attempts').exists())
+        marker, = (self.directory / 'attempts').iterdir()
+        self.assertEqual(json.loads(marker.read_text()), {
+            'stage': 'prepare', 'exception_class': 'KeychainError', 'origin': event['origin'],
+            'message': 'Task preparation failed', 'keychain_status': -25308, 'transient': True,
+        })
         self.assertEqual(self.releases.body, self.pointer)
 
     def test_pool_exits_after_two_distinct_invalid_records_survive_fallback(self):
@@ -616,7 +620,7 @@ esac
             invalid_record() for _ in range(6)]
         with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
              patch.object(credentials, 'local_graph_cache', return_value=Mock(_outreach_keychain=True)), \
-             patch.object(credentials, '_graph_child_access', return_value=None) as child, \
+             patch.object(credentials, '_graph_child_access', return_value=('exit', None)) as child, \
              patch.object(operator_snapshot, 'read', side_effect=read), \
              patch.object(local_run, 'prepare', wraps=local_run.prepare) as prepare, \
              patch.object(local_run, 'execute') as execute, redirect_stdout(PoolLog(observe)) as log, \
@@ -627,11 +631,145 @@ esac
         self.assertEqual([call.args[0]['id'] for call in prepare.call_args_list], ['job-2', 'job-3'])
         self.assertEqual(child.call_count, 2)
         execute.assert_not_called()
-        self.assertEqual([event['keychain_status'] for event in log.failures], [-67701] * 2)
+        self.assertEqual([event['keychain_status'] for event in log.failures],
+                         [credentials.INVALID_KEYCHAIN_RECORD] * 2)
+        self.assertEqual([event['fallback'] for event in log.failures], ['exit'] * 2)
         self.assertEqual(errors.getvalue().splitlines(), [
             'Pool restarting after Graph Keychain error -67701 on two tasks within ten minutes.'])
-        self.assertFalse(list(self.workspace.glob('local-runs/*/attempts/r*')))
+        markers = list(self.workspace.glob('local-runs/*/attempts/r*'))
+        self.assertEqual(len(markers), 2)
+        for marker in markers:
+            event = json.loads(marker.read_text())
+            self.assertTrue(event['transient'])
+            self.assertEqual(event['keychain_status'], credentials.INVALID_KEYCHAIN_RECORD)
+            self.assertNotIn('fallback', event)
         self.assertEqual(self.releases.body, self.pointer)
+
+    def test_pool_limits_keychain_restart_across_three_runs_and_serves_non_graph_work(self):
+        original = operator_snapshot.read
+
+        def read(*args):
+            ledger = original(*args)
+            for task in ('job-2', 'job-3'):
+                ledger.tasks.add(request(task, task, 'reply'))
+            return ledger
+
+        def prepare(row, *_, **kwargs):
+            if row['id'] == 'job-1':
+                return row
+            return credentials.graph_access(Mock(_outreach_keychain=True), **kwargs)
+
+        msal = Mock()
+        msal.PublicClientApplication.return_value.get_accounts.side_effect = [
+            invalid_record() for _ in range(18)]
+        exits = []
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(credentials, '_graph_child_access', return_value=('timeout', None)) as child, \
+             patch.object(operator_snapshot, 'read', side_effect=read), \
+             patch.object(local_run, 'prepare', side_effect=prepare), \
+             patch.object(local_run, 'execute') as execute:
+            for run in range(3):
+                # Permit both Graph tasks to reach the restart gate again while
+                # keeping the persisted one-hour restart window in force.
+                for marker in self.workspace.glob('local-runs/*/attempts/r1-1'):
+                    expired = time.time() - 901
+                    os.utime(marker, (expired, expired))
+
+                steps = []
+
+                def observe(status):
+                    steps.append(status)
+                    if status['failed'] or len(steps) >= 5:
+                        signal.raise_signal(signal.SIGTERM)
+
+                with redirect_stdout(PoolLog(observe)) as log, redirect_stderr(io.StringIO()):
+                    try:
+                        local_run.main(['pool', '--kinds', 'reply' if run == 0 else 'research,reply',
+                                        '--workspace', str(self.workspace),
+                                        '--min-parallel', '3', '--max-parallel', '3'])
+                    except SystemExit as exc:
+                        exits.append(exc.code)
+                    else:
+                        exits.append(0)
+                self.assertEqual([event['fallback'] for event in log.failures], ['timeout'] * 2)
+        self.assertEqual(exits, [75, 0, 0])
+        self.assertEqual(child.call_count, 6)
+        self.assertEqual([call.args[0]['id'] for call in execute.call_args_list], ['job-1', 'job-1'])
+
+    def test_pool_restart_prints_cleanup_and_final_recording_errors(self):
+        original_read = operator_snapshot.read
+        original_run = subprocess.run
+
+        def read(*args):
+            ledger = original_read(*args)
+            for task in ('job-2', 'job-3'):
+                ledger.tasks.add(request(task, task, 'reply'))
+            return ledger
+
+        def prepare(row, *_, **kwargs):
+            if row['id'] == 'job-1':
+                return row
+            return credentials.graph_access(Mock(_outreach_keychain=True), **kwargs)
+
+        def run(*args, **kwargs):
+            if (args[0] == [str(local_run.NATIVE)] and kwargs.get('input') and
+                    json.loads(kwargs['input'])['action'] == 'record-failures'):
+                return subprocess.CompletedProcess(args[0], 1, stderr=PRIVATE)
+            return original_run(*args, **kwargs)
+
+        msal = Mock()
+        msal.PublicClientApplication.return_value.get_accounts.side_effect = [
+            invalid_record() for _ in range(6)]
+        steps = []
+
+        def observe(status):
+            steps.append(status)
+            if len(steps) >= 5:
+                signal.raise_signal(signal.SIGTERM)
+
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(credentials, '_graph_child_access', return_value=('invalid_output', None)), \
+             patch.object(operator_snapshot, 'read', side_effect=read), \
+             patch.object(local_run, 'prepare', side_effect=prepare), \
+             patch.object(local_run, 'execute', side_effect=local_run.CleanupUnconfirmed()), \
+             patch.object(subprocess, 'run', side_effect=run), \
+             redirect_stdout(PoolLog(observe)), redirect_stderr(io.StringIO()) as errors, \
+             self.assertRaises(SystemExit) as result:
+            local_run.main(['pool', '--kinds', 'research,reply', '--workspace', str(self.workspace),
+                            '--min-parallel', '3', '--max-parallel', '3'])
+        self.assertEqual(result.exception.code, 75)
+        self.assertEqual(errors.getvalue().splitlines(), [
+            'Could not record final pool failures',
+            'Remote cleanup unconfirmed for job-1-r1',
+            'Pool restarting after Graph Keychain error -67701 on two tasks within ten minutes.',
+        ])
+
+    def test_pool_successful_keychain_fallback_dispatches_without_marker(self):
+        msal = Mock()
+        msal.PublicClientApplication.return_value.get_accounts.side_effect = invalid_record()
+
+        def prepare(row, *_, **kwargs):
+            credentials.graph_access(Mock(_outreach_keychain=True), **kwargs)
+            return row
+
+        steps = []
+
+        def observe(status):
+            steps.append(status)
+            if status['staged'] or len(steps) >= 5:
+                signal.raise_signal(signal.SIGTERM)
+
+        with patch.dict(sys.modules, msal=msal), patch_sleep('managed.credentials.time'), \
+             patch.object(credentials, '_graph_child_access', return_value=('ok', 'fake-child-result')) as child, \
+             patch.object(local_run, 'prepare', side_effect=prepare), patch.object(local_run, 'execute') as execute, \
+             redirect_stdout(PoolLog(observe)) as log, redirect_stderr(io.StringIO()) as errors:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        child.assert_called_once()
+        execute.assert_called_once()
+        self.assertEqual(log.failures, [])
+        self.assertEqual(errors.getvalue().splitlines(), ['{"fallback":"ok"}'])
+        self.assertFalse((self.directory / 'attempts').exists())
 
     def assert_graph_failure(self, result, name, attempts, **extra):
         msal = Mock()

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -196,11 +197,15 @@ def refresh_session(session, save, force=False, now=time.time):
     return current
 
 
+def _graph_cache_location():
+    return Path.home() / '.config/trureturing-outreach/graph/cache-signal'
+
+
 def local_graph_cache():
     import msal_extensions
-    folder = Path.home() / '.config/trureturing-outreach/graph'
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    persistence = msal_extensions.KeychainPersistence(str(folder / 'cache-signal'),
+    location = _graph_cache_location()
+    location.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    persistence = msal_extensions.KeychainPersistence(str(location),
                                                      service_name='trureturing-outreach-graph',
                                                      account_name=settings('mailbox')['account'])
     cache = msal_extensions.PersistedTokenCache(persistence)
@@ -222,36 +227,71 @@ def _retryable_graph_error(error):
 
 # Keep the response pipe separate from stdout/stderr before importing MSAL.
 _GRAPH_CHILD = """
-import os, stat, sys
+import os, signal, stat, sys
+
+def terminate(signum, frame):
+    raise SystemExit(1)
+
+signal.signal(signal.SIGTERM, terminate)
 if not stat.S_ISFIFO(os.fstat(1).st_mode):
     raise SystemExit(1)
 with os.fdopen(os.dup(1), 'wb') as pipe:
     os.dup2(2, 1)
     sys.path.insert(0, sys.argv[1])
     from managed.credentials import graph_access, local_graph_cache
-    pipe.write(graph_access(local_graph_cache()).encode('ascii'))
+    pipe.write(graph_access(local_graph_cache()).encode('utf-8', 'surrogatepass'))
 """
 
 
-def _graph_child_access():
+def _remove_graph_child_lock(pid):
+    path = _graph_cache_location().with_suffix('.lockfile')
+    # msal_extensions.filelock writes "<pid> <argv[0]>". Compare the full
+    # PID field and leave anything outside that lock format alone.
+    owner = f'{pid} '.encode('ascii')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb', buffering=0) as lock:
+            info = os.fstat(lock.fileno())
+            if (stat.S_ISREG(info.st_mode) and lock.read(len(owner)) == owner and
+                    os.path.samestat(info, path.lstat())):
+                path.unlink()
+    except OSError:
+        pass
+
+
+def _graph_child_access(timeout=60):
     # Use the same venv, home and data checkout, with a fresh Security framework
     # instance. Keep runtime credentials and transport recording out of the child.
     env = {key: os.environ[key] for key in (
         'HOME', 'TMPDIR', 'OUTREACH_DATA_ROOT', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE',
+        'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy',
     ) if key in os.environ}
     try:
-        child = subprocess.run(
+        with subprocess.Popen(
             [sys.executable, '-I', '-c', _GRAPH_CHILD, str(ENGINE_ROOT)],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if (child.returncode == 0 and 0 < len(child.stdout) <= 65536 and
-            all(33 <= byte <= 126 for byte in child.stdout)):
-        token = child.stdout.decode('ascii')
-        mask(token)
-        return token
-    return None
+            stderr=subprocess.DEVNULL,
+        ) as child:
+            try:
+                output, _ = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    _remove_graph_child_lock(child.pid)
+                return 'timeout', None
+    except OSError:
+        return 'exit', None
+    if child.returncode != 0:
+        return 'exit', None
+    if not (0 < len(output) <= 65536 and all(33 <= byte <= 126 for byte in output)):
+        return 'invalid_output', None
+    token = output.decode('ascii')
+    mask(token)
+    return 'ok', token
 
 
 def graph_access(cache, interactive=False, force_refresh=False, *, fresh_process_on_invalid_record=False):
@@ -278,10 +318,11 @@ def graph_access(cache, interactive=False, force_refresh=False, *, fresh_process
                 if (local and fresh_process_on_invalid_record and not interactive and not force_refresh and
                         type(exc).__name__ == 'KeychainError' and
                         getattr(exc, 'exit_status', None) == INVALID_KEYCHAIN_RECORD):
-                    token = _graph_child_access()
-                    if token is not None:
+                    fallback, token = _graph_child_access()
+                    if fallback == 'ok':
+                        print('{"fallback":"ok"}', file=sys.stderr, flush=True)
                         return token
-                    exc.keychain_fallback_failed = True
+                    exc.keychain_fallback = fallback
                 raise
         else:
             transient = bool(accounts) and (

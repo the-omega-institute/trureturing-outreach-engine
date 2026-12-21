@@ -11,6 +11,7 @@ from .tick import unit
 
 MODE_HOLD = 'paper-held-mode-hold'
 RECIPIENT_BLOCK = 'Paper-held recipient '
+THREAD_DISENGAGED = 'thread-disengaged'
 INSTRUCTIONS = (
     'Deliver the verified result in inputs.converted_firstcontact to the authors of its '
     'source paper in this existing research thread. Address the recorded To authors and '
@@ -78,11 +79,23 @@ def resume_queued(ledger, config):
         ledger.save()
 
 
-def check_added(converted, added, root, *, phase, config=None, tasks=None, task_id='', problem_ids=()):
+def check_added(converted, added, root, *, phase, config=None, tasks=None, task_id='', problem_ids=(),
+                participants=(), source_recipients=()):
     answer = _native(phase=phase, converted=converted, added=sorted(added), tables=_tables(root),
+                     participants=sorted(participants), source_recipients=source_recipients,
                      config=config, problem_ids=list(problem_ids), pending_packets=_pending_packets(tasks, task_id) if tasks else [])
     require('error' not in answer, answer.get('error'))
     return answer['keys']
+
+
+def check_thread(thread):
+    answer = _native(phase='thread', thread=thread)
+    require('error' not in answer, answer.get('error'))
+
+
+def packet_recipients(plan, packet):
+    require(all(set(packet[field]) == set(plan[field]) for field in ('to', 'cc')),
+            RECIPIENT_BLOCK + 'To/Cc differ from the converted author plan. Use the planned To and Cc.')
 
 
 def delivery_keys(row, packet, policy, config, root, tasks):

@@ -2286,6 +2286,35 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
         }
     }
 
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_conversion.json"
+    ));
+    let absent = &fixture["absent_to_author"];
+    let mut packet = p.clone();
+    packet["to"] = absent["plan"]["to"].clone();
+    packet["cc"] = absent["plan"]["cc"].clone();
+    let request = object([(
+        "inputs",
+        object([
+            ("latest_sent_message_id", sent["internetMessageId"].clone()),
+            ("converted_firstcontact", absent["plan"].clone()),
+        ]),
+    )]);
+    parity_with_settings(
+        "preflight",
+        vec![packet.clone(), request.clone()],
+        object([]),
+        vec![owner.clone(), page(vec![sent.clone()])],
+        settings.clone(),
+        |b| {
+            let result = b.preflight(&packet, &request, None);
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(error.summary["type"], "GateError");
+            assert_eq!(error.summary["message"], absent["error"]);
+            result
+        },
+    );
+
     let mut draft = message(&p);
     draft["internetMessageId"] = "<invented-draft@example.org>".into();
     draft["internetMessageHeaders"] =

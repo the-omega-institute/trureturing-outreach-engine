@@ -66,6 +66,9 @@ def gate(request, root, resolved=None, *, registry_people=None):
         owner_gate(request, root, registry_people=registry_people)
         return
     current = thread_record(root, record['id'])
+    if request['inputs'].get('converted_firstcontact') is not None:
+        from .paper_held import check_thread
+        check_thread(current)
     for row in (record, current):
         require(row.get('stage', '').lower() not in {'closed', 'declined', 'stopped', 'cancelled'},
                 'Historical thread is closed or declined')
@@ -344,16 +347,25 @@ def resolve(row, mailbox, ledger, root):
     record = inputs.get('thread_record')
     if record is None and not inbound:
         record = thread_record(root, ref['thread_id'])
-    if record is not None and source_date == 'receivedDateTime':
-        require(address(latest.get('from', {})) in participants(record), 'Latest sender is outside the selected thread correspondents')
     def addresses(messages):
         return {address(v) for m in messages for v in
                 [m.get('from', {}), *m.get('toRecipients', []), *m.get('ccRecipients', [])]} - {account}
     actual = addresses(thread)
     if converted:
         from .paper_held import check_added
+        from .queue import GateError
         plan = inputs['converted_firstcontact']
-        check_added(plan, (), root, phase='hydration')
+        source_recipients = []
+        if 'author_emails' not in plan and plan.get('task_id'):
+            try:
+                predecessor = ledger.tasks.get(plan['task_id'])
+            except GateError:  # A transferred legacy request may have no local predecessor.
+                pass
+            else:
+                source_recipients = predecessor['request']['inputs'].get('recipient_emails', [])
+        check_added(plan, (), root, phase='hydration', participants=actual, source_recipients=source_recipients)
+    if record is not None and source_date == 'receivedDateTime':
+        require(address(latest.get('from', {})) in participants(record), 'Latest sender is outside the selected thread correspondents')
     for a in addresses(all_messages):
         check = preflight(a, root=root, new_outreach=False)
         require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)

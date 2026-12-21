@@ -448,6 +448,7 @@ class PaperHeldConversionTests(unittest.TestCase):
                         self.assertIn('connects knowledge and state that this result came from it', instructions)
                     self.assertEqual(reply['request']['inputs']['converted_firstcontact'],
                                      {'task_id': old['id'], 'pipeline': inputs['pipeline'], 'result': inputs['result'],
+                                      'author_emails': ['alden@example.org', 'briar@example.org', 'celyn@example.org'],
                                       'to': case.get('to', ['alden@example.org']), 'cc': case['cc']})
                 elif case.get('outcome'):
                     self.assertEqual(len(rows), 1)
@@ -614,6 +615,12 @@ class PaperHeldConversionTests(unittest.TestCase):
             self.assertEqual(resolved['reply_source_direction'], 'outgoing')
             self.assertEqual(resolved['latest_inbound_message_id'], sent['internetMessageId'])
             self.assertNotIn('mailbox_observation', resolved)
+            omitted = FIXTURE['omitted_to_author']
+            box.research_thread.return_value = [{**sent, 'toRecipients': list(map(addr, omitted['participants']))}]
+            with self.assertRaises(GateError) as held:
+                thread_staging.resolve(row, box, Mock(), root)
+            self.assertEqual(str(held.exception), omitted['error'])
+            box.research_thread.return_value = [sent]
             self.write_table(root, 'decisions', {'owner_controlled_threads': ['Briar Rowan']})
             with self.assertRaisesRegex(GateError, 'briar@example.org: owner-controlled'):
                 thread_staging.resolve(row, box, Mock(), root)
@@ -629,6 +636,11 @@ class PaperHeldConversionTests(unittest.TestCase):
             with self.assertRaisesRegex(GateError, 'briar@example.org: already-contacted-in-sent'):
                 box.preflight(packet, req)
             box.recipient_history.return_value = []
+            absent = FIXTURE['absent_to_author']
+            with self.assertRaises(GateError) as held:
+                box.preflight({**packet, **absent['plan']}, {'inputs': {**req['inputs'],
+                              'converted_firstcontact': absent['plan']}})
+            self.assertEqual(str(held.exception), absent['error'])
             for cc in ([], ['briar@example.org', 'celyn@example.org']):
                 with self.assertRaisesRegex(GateError, 'To/Cc differ from the converted author plan'):
                     box.preflight({**packet, 'cc': cc}, req)
@@ -667,3 +679,48 @@ class PaperHeldConversionTests(unittest.TestCase):
                 'inputs': {**req['inputs'], 'converted_firstcontact': two_authors}})
             self.assertEqual(policy['recipient_exception']['added'], ['celyn@example.org'])
             box.recipient_history.assert_called_once_with('celyn@example.org')
+
+    def test_completed_result_checks_converted_to_and_cc(self):
+        root, ledger, config = self.fixture_ledger()
+        row, _ = self.reviewed_reply(root, ledger, config)
+        result = row['data']['result']
+        mismatch = FIXTURE['result_recipient_mismatch']
+        changed = {**result, 'packet': {**result['packet'], **mismatch['packet_recipients']}}
+        with patch.object(control, 'ROOT', root):
+            control.validate_result(result, row)
+            with self.assertRaises(GateError) as rejected:
+                control.validate_result(changed, row, allow_packet_artifact=False)
+        self.assertEqual(str(rejected.exception), mismatch['error'])
+        running = ledger.tasks.update(row['id'], row['revision'], 'running',
+                                      {'agent_id': 'invented-agent', 'response_id': 'invented-response'})
+        cma = CMA()
+        cma.response = Mock(return_value={'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(changed)}]},
+        ]})
+        with patch.object(control, 'ROOT', root):
+            control.advance(ledger, cma, config, root, revision='b' * 40)
+        held = ledger.tasks.get(running['id'])
+        self.assertEqual(held['state'], 'held')
+        self.assertEqual(held['data']['repair_error'], mismatch['error'])
+        self.assertNotIn('result', held['data'])
+
+    def test_disengagement_after_staging_holds_at_hydration_and_delivery(self):
+        for case in FIXTURE['cases']:
+            if case.get('outcome') != 'thread-disengaged' or 'linked' in case:
+                continue
+            with self.subTest(case=case['name']):
+                root, ledger, config = self.fixture_ledger()
+                row, box = self.reviewed_reply(root, ledger, config)
+                delivery._defer_delivery_blocker(ledger.tasks, row,
+                    GateError('Historical thread is closed or declined'), control.workflow('reply'), root)
+                threads = copy.deepcopy(FIXTURE['tables']['threads'])
+                threads['lines'][0].update(case['thread_patch'])
+                self.write_table(root, 'threads', threads)
+                with self.assertRaises(GateError) as held:
+                    thread_staging.resolve(row, box, ledger, root)
+                self.assertEqual(str(held.exception), case['outcome'])
+                with patch.object(control, 'ROOT', root):
+                    delivery.advance(ledger, config, root, box)
+                held = ledger.tasks.get(row['id'])
+                self.assertEqual((held['state'], held['data']['hold_reason']), ('held', case['outcome']))
+                box.preflight.assert_not_called()

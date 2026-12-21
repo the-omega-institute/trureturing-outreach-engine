@@ -247,7 +247,7 @@ fn blocker_binding(row: &Value, workflow: &Value, tables: &Value) -> StageResult
             })
             .collect(),
     );
-    Ok(object([
+    let mut binding = object([
         ("task_revision", row["revision"].clone()),
         ("packet_hash", string(digest(&packet(row))?)),
         ("review_hash", string(digest(&row["data"]["review"])?)),
@@ -263,7 +263,16 @@ fn blocker_binding(row: &Value, workflow: &Value, tables: &Value) -> StageResult
             "mailbox_history_hash",
             string(digest(&row["data"]["mailbox_history"])?),
         ),
-    ]))
+    ]);
+    let inputs = &row["request"]["inputs"];
+    if !inputs["converted_firstcontact"].is_null() {
+        let thread = array(&tables["threads"]["lines"])
+            .iter()
+            .find(|line| line["id"] == inputs["thread_record"]["id"])
+            .unwrap_or(&Value::Null);
+        binding["thread_hash"] = string(digest(thread)?);
+    }
+    Ok(binding)
 }
 fn deterministic_blocker(e: &StageError) -> bool {
     if e.summary["type"] != "GateError" {
@@ -370,7 +379,7 @@ fn terminal(
         return false;
     }
     let text = error_text(e);
-    if text.starts_with(paper_held::RECIPIENT_BLOCK) {
+    if text.starts_with(paper_held::RECIPIENT_BLOCK) || text == paper_held::THREAD_DISENGAGED {
         return true;
     }
     if [
@@ -1209,8 +1218,9 @@ fn advance_inner(
             if terminal_error(&e) {
                 return Err(e);
             }
-            let hold = error_text(&e)
-                .starts_with("Current conversation has an active table-3 refusal: ")
+            let reason = error_text(&e);
+            let hold = (reason.starts_with("Current conversation has an active table-3 refusal: ")
+                || reason == paper_held::THREAD_DISENGAGED)
                 && terminal(&e, r, box_, &row, &Value::Null);
             failed(r, ports, &row["id"], &e, hold)?;
             gated.insert(s(&row["id"]).to_owned());
@@ -1934,6 +1944,7 @@ mod throughput_tests {
                 "review":{"verdict":"PASS","binding":{"task_id":"invented-converted"}}}
         }"#,
         )?;
+        row["request"]["inputs"]["thread_record"] = env.tables["threads"]["lines"][0].clone();
         row["request"]["workflow_hash"] = string("b".repeat(64));
         row["data"]["review"]["binding"]["workflow_hash"] = row["request"]["workflow_hash"].clone();
         row["data"]["review"]["binding"]["result_hash"] = string(digest(&row["data"]["result"])?);
@@ -1972,6 +1983,43 @@ mod throughput_tests {
         assert_eq!(resumed["state"], "awaiting-mailbox");
         assert_eq!(resumed["data"], row["data"]);
         assert_eq!(mailbox.packets, vec![packet(&row)]);
+        failed(
+            &mut replay,
+            &mut ports,
+            &row["id"],
+            &Error::new("Historical thread is closed or declined").into(),
+            false,
+        )?;
+        let snapshot = replay.tables;
+
+        for case in array(&fixture["cases"]).iter().filter(|case| {
+            case["outcome"] == paper_held::THREAD_DISENGAGED && case["linked"].is_null()
+        }) {
+            let mut changed = env.tables["threads"]["lines"][0].clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(case["thread_patch"].as_object().unwrap().clone());
+            env.tables["threads"]["lines"][0] = changed;
+            let mut blocked = Replay::new(snapshot.clone(), 0, 3.0, &env, &|_| Ok(vec![]));
+            let mut ports = Ledger::new(PreflightOnly {
+                delivery_budget: 2,
+                ..Default::default()
+            });
+            let mut mailbox = PreflightOnly::default();
+            advance(
+                &mut blocked,
+                &mut mailbox,
+                &mut registry,
+                &mut ports,
+                &Options::default(),
+            )?;
+            let held = blocked.task(&row["id"])?;
+            assert_eq!(held["state"], "held", "{}", case["name"]);
+            assert_eq!(held["data"]["hold_reason"], case["outcome"]);
+            assert!(mailbox.packets.is_empty());
+            env.tables = fixture["tables"].clone();
+        }
         Ok(())
     }
 

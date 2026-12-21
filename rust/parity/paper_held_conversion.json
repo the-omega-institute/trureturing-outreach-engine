@@ -35,8 +35,9 @@
     {"name":"recorded research thread with no_follow_up_by_email","thread_patch":{"no_follow_up_by_email":["invented"]},"outcome":"thread-disengaged"},
     {"name":"recorded research thread with reply_only_if_new_inbound_from","thread_patch":{"reply_only_if_new_inbound_from":"alden@example.org"},"outcome":"thread-disengaged"},
     {"name":"recorded research thread with collaboration_decline","thread_patch":{"collaboration_decline":true},"outcome":"thread-disengaged"},
+    {"name":"recorded research thread with no_follow_up","thread_patch":{"no_follow_up":true},"outcome":"thread-disengaged"},
     {"name":"recorded disengagement with a different linked thread","thread_patch":{"disengagement":true},"linked":["invented-newer"],"outcome":"thread-disengaged"},
-    {"name":"empty disengagement markers","thread_patch":{"disengagement":{},"no_follow_up_by_email":[],"reply_only_if_new_inbound_from":"","collaboration_decline":false},"thread":"invented-older","cc":["briar@example.org","celyn@example.org"]},
+    {"name":"empty disengagement markers","thread_patch":{"disengagement":{},"no_follow_up_by_email":[],"reply_only_if_new_inbound_from":"","collaboration_decline":false,"no_follow_up":false},"thread":"invented-older","cc":["briar@example.org","celyn@example.org"]},
     {"name":"explicit research flag on first-contact-waiting","thread_patch":{"stage":"first-contact-waiting"},"outcome":"no-research-thread"},
     {"name":"explicit research flag on waiting-reply","thread_patch":{"stage":"waiting-reply"},"outcome":"no-research-thread"},
     {"name":"explicit research flag on closed","thread_patch":{"stage":"closed"},"outcome":"no-research-thread"},
@@ -60,6 +61,20 @@
     {"name":"Recommendation letter for Invented Applicant","thread_patch":{"subject":"Recommendation letter for Invented Applicant"},"outcome":"no-research-thread"},
     {"name":"Letter of recommendation for Invented Applicant","thread_patch":{"subject":"Letter of recommendation for Invented Applicant"},"outcome":"no-research-thread"},
     {"name":"Reference letter for Invented Applicant","thread_patch":{"subject":"Reference letter for Invented Applicant"},"outcome":"no-research-thread"},
+    {"name":"Zoom call","thread_patch":{"subject":"Re: Zoom call about INV-1"},"outcome":"no-research-thread"},
+    {"name":"Zoom meeting","thread_patch":{"subject":"Zoom meeting about INV-1"},"outcome":"no-research-thread"},
+    {"name":"Schedule a call","thread_patch":{"subject":"Schedule a call about INV-1"},"outcome":"no-research-thread"},
+    {"name":"Request for a meeting","thread_patch":{"subject":"Request for a meeting about INV-1"},"outcome":"no-research-thread"},
+    {"name":"Request to review","thread_patch":{"subject":"Request to review INV-1"},"outcome":"no-research-thread"},
+    {"name":"Referee request","thread_patch":{"subject":"Referee request for INV-1"},"outcome":"no-research-thread"},
+    {"name":"Reviewer invitation","thread_patch":{"subject":"Reviewer invitation for INV-1"},"outcome":"no-research-thread"},
+    {"name":"Talk invitation","thread_patch":{"subject":"Talk invitation for the Invented Workshop"},"outcome":"no-research-thread"},
+    {"name":"Invitation to give a talk","thread_patch":{"subject":"Invitation to give a talk at the Invented Workshop"},"outcome":"no-research-thread"},
+    {"name":"Invitation to a seminar","thread_patch":{"subject":"Invitation to a seminar at the Invented Workshop"},"outcome":"no-research-thread"},
+    {"name":"Major revision","thread_patch":{"subject":"Major revision for INV-1"},"outcome":"no-research-thread"},
+    {"name":"Minor revision","thread_patch":{"subject":"Minor revision for INV-1"},"outcome":"no-research-thread"},
+    {"name":"Revised manuscript","thread_patch":{"subject":"Revised manuscript INV-1"},"outcome":"no-research-thread"},
+    {"name":"call in a research topic","thread_patch":{"subject":"An invented function call"},"thread":"invented-older","cc":["briar@example.org","celyn@example.org"]},
     {"name":"review requester is not the phrase review request","thread_patch":{"subject":"An invented review requester model"},"thread":"invented-older","cc":["briar@example.org","celyn@example.org"]},
     {"name":"all thread participants who authored the paper are on To","thread_patch":{"co_correspondents":[{"email":"briar@example.org"}]},"thread":"invented-older","to":["alden@example.org","briar@example.org"],"cc":["celyn@example.org"]},
     {"name": "unrelated co-correspondent is excluded", "thread_patch": {"co_correspondents": [{"email": "observer@example.org"}]}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
@@ -107,5 +122,17 @@
     {"name": "refused addressee", "refused": "alden@example.org", "outcome": "refused-addressee"},
     {"name": "policy disabled", "mode": "hold"},
     {"name": "default policy"}
-  ]
+  ],
+  "absent_to_author": {
+    "plan": {"to": ["alden@example.org", "celyn@example.org"], "cc": []},
+    "error": "Paper-held recipient plan includes a To author who is absent from the conversation"
+  },
+  "omitted_to_author": {
+    "participants": ["alden@example.org", "briar@example.org"],
+    "error": "Paper-held recipient plan omits a participating paper author from To. Update the thread record and stage a new conversion."
+  },
+  "result_recipient_mismatch": {
+    "packet_recipients": {"to": ["alden@example.org"], "cc": ["briar@example.org", "observer@example.org"]},
+    "error": "Paper-held recipient To/Cc differ from the converted author plan. Use the planned To and Cc."
+  }
 }

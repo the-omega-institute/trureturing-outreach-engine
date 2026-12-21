@@ -19,6 +19,37 @@ fn index_contact(reason: &str) -> Option<&str> {
 
 pub const MODE_HOLD: &str = "paper-held-mode-hold";
 pub const RECIPIENT_BLOCK: &str = "Paper-held recipient ";
+pub const THREAD_DISENGAGED: &str = "thread-disengaged";
+
+fn disengaged(thread: &Value) -> bool {
+    [
+        "disengagement",
+        "no_follow_up_by_email",
+        "reply_only_if_new_inbound_from",
+        "collaboration_decline",
+        "no_follow_up",
+    ]
+    .iter()
+    .any(|key| truth(&thread[*key]))
+}
+
+pub(crate) fn thread_gate(thread: &Value) -> Result<()> {
+    require(!disengaged(thread), THREAD_DISENGAGED)
+}
+
+pub fn packet_recipients(plan: &Value, packet: &Value) -> Result<()> {
+    fn addresses(field: &Value) -> BTreeSet<&str> {
+        array(field).iter().map(s).collect()
+    }
+    require(
+        ["to", "cc"]
+            .into_iter()
+            .all(|key| addresses(&plan[key]) == addresses(&packet[key])),
+        format!(
+            "{RECIPIENT_BLOCK}To/Cc differ from the converted author plan. Use the planned To and Cc."
+        ),
+    )
+}
 
 pub fn thread_reply(config: &Value) -> bool {
     config["firstcontact"]["paper_held"]["mode"] == "thread-reply"
@@ -347,6 +378,40 @@ pub(crate) fn owner_participant_gate<'a>(
     Ok(())
 }
 
+pub(crate) fn hydration_recipients(
+    plan: &Value,
+    added: &Value,
+    actual: &BTreeSet<String>,
+    source_recipients: &Value,
+    tables: &Value,
+    people: &[Value],
+) -> Result<()> {
+    let to = array(&plan["to"]);
+    owner_participant_gate(
+        to.iter().chain(array(&plan["cc"])).chain(array(added)),
+        tables,
+        people,
+    )?;
+    // Look at the predecessor when an older plan records only planned addresses.
+    let author_emails = array(plan.get("author_emails").unwrap_or(source_recipients));
+    let omitted = |address: &String| {
+        let person = person_at(people, address);
+        let matches = |value: &Value| {
+            let candidate = registry::address(value);
+            &candidate == address
+                || person
+                    .is_some_and(|p| array(&p["emails"]).iter().any(|email| email == &candidate))
+        };
+        !to.iter().any(matches) && author_emails.iter().chain(array(&plan["cc"])).any(matches)
+    };
+    require(
+        !actual.iter().any(omitted),
+        format!(
+            "{RECIPIENT_BLOCK}plan omits a participating paper author from To. Update the thread record and stage a new conversion."
+        ),
+    )
+}
+
 pub fn delivery_keys(
     inputs: &Value,
     added: &Value,
@@ -422,15 +487,20 @@ pub fn delivery_keys(
 
 pub fn recipient_check(input: &Value) -> Value {
     let tables = &input["tables"];
-    let result = if input["phase"] == "hydration" {
+    let result = if input["phase"] == "thread" {
+        thread_gate(&input["thread"]).map(|()| Vec::new())
+    } else if input["phase"] == "hydration" {
         registry::people(tables)
             .and_then(|people| {
-                let plan = &input["converted"];
-                owner_participant_gate(
-                    array(&plan["to"])
+                hydration_recipients(
+                    &input["converted"],
+                    &input["added"],
+                    &array(&input["participants"])
                         .iter()
-                        .chain(array(&plan["cc"]))
-                        .chain(array(&input["added"])),
+                        .map(s)
+                        .map(str::to_owned)
+                        .collect(),
+                    &input["source_recipients"],
                     tables,
                     &people,
                 )
@@ -529,14 +599,7 @@ fn select(
     let mut threads = Vec::new();
     for thread in array(&tables["threads"]["lines"]) {
         let sent = &thread["last_out"];
-        let disengaged = [
-            "disengagement",
-            "no_follow_up_by_email",
-            "reply_only_if_new_inbound_from",
-            "collaboration_decline",
-        ]
-        .iter()
-        .any(|key| truth(&thread[*key]));
+        let disengaged = disengaged(thread);
         // A recorded disengagement still takes precedence over a merely linked thread.
         if !disengaged
             && (!research_exchange(thread, &tables["threads"]["stage_aliases"])
@@ -619,7 +682,7 @@ fn select(
     let has_disengaged = threads.iter().any(|(_, disengaged, ..)| *disengaged);
     threads.retain(|(_, disengaged, ..)| !disengaged);
     let (_, _, thread, to) = match threads.len() {
-        0 if has_disengaged => return Ok(string("thread-disengaged")),
+        0 if has_disengaged => return Ok(string(THREAD_DISENGAGED)),
         0 => return Ok(string("no-research-thread")),
         1 => threads.pop().expect("one candidate"),
         _ => return Ok(string("thread-ambiguous")),
@@ -645,17 +708,17 @@ fn select(
     let mut cc = Vec::new();
     let mut pending_coauthor = false;
     let mut seen = to_ids;
-    for a in recipients {
-        let Some(p) = person(&a) else { continue };
+    for a in &recipients {
+        let Some(p) = person(a) else { continue };
         if seen.contains(s(&p["id"]))
-            || delivery::home_recipient(&a, config)
+            || delivery::home_recipient(a, config)
             || owner_controlled(p, tables)
         {
             continue;
         }
-        let reasons = registry::preflight(&a, s(&p["name"]), tables, people)?;
+        let reasons = registry::preflight(a, s(&p["name"]), tables, people)?;
         if reasons.is_empty() && !registry::active_thread(p, tables)? {
-            if pending.contains(&a) {
+            if pending.contains(a) {
                 pending_coauthor = true;
                 continue;
             }
@@ -670,6 +733,17 @@ fn select(
         ("task_id", row["id"].clone()),
         ("to", Value::Array(to_addresses)),
         ("cc", Value::Array(cc)),
+        (
+            "author_emails",
+            Value::Array(
+                recipients
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(string)
+                    .collect(),
+            ),
+        ),
     ]);
     for field in [
         "pipeline",
@@ -791,15 +865,28 @@ fn administrative(thread: &Value) -> bool {
             " invitation to review ",
             " review request ",
             " review invitation ",
+            " request to review ",
+            " referee request ",
+            " reviewer invitation ",
             " your submission ",
             " revision requested ",
             " revise and resubmit ",
+            " major revision ",
+            " minor revision ",
+            " revised manuscript ",
             " invitation to speak ",
             " seminar invitation ",
             " conference invitation ",
+            " talk invitation ",
+            " invitation to give a talk ",
+            " invitation to a seminar ",
             " call for papers ",
             " meeting request ",
             " schedule a meeting ",
+            " zoom call ",
+            " zoom meeting ",
+            " schedule a call ",
+            " request for a meeting ",
             " recommendation letter ",
             " letter of recommendation ",
             " reference letter ",
@@ -1014,6 +1101,12 @@ mod tests {
                 let default_to = Value::Array(vec![string("alden@example.org")]);
                 assert_eq!(&converted["to"], case.get("to").unwrap_or(&default_to));
                 assert_eq!(converted["cc"], case["cc"]);
+                assert_eq!(
+                    converted["author_emails"],
+                    outreach_canon::parse(
+                        r#"["alden@example.org","briar@example.org","celyn@example.org"]"#
+                    )?
+                );
                 assert_eq!(converted["pipeline"], inputs["pipeline"]);
                 assert_eq!(converted["result"], inputs["result"]);
                 row["state"] = "superseded".into();
@@ -1024,6 +1117,29 @@ mod tests {
             input["rows"] = Value::Array(vec![row]);
             assert!(array(&plan(&input)?).is_empty(), "{}", case["name"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn participating_author_excluded_from_cc_still_requires_to_at_hydration() -> Result<()> {
+        let fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let case = &fixture["omitted_to_author"];
+        let mut input = outreach_canon::parse(
+            r#"{
+            "phase":"hydration", "converted":{"to":["alden@example.org"],
+            "cc":["celyn@example.org"], "author_emails":["alden@example.org","briar@example.org","celyn@example.org"]}
+        }"#,
+        )?;
+        input["tables"] = fixture["tables"].clone();
+        input["participants"] = case["participants"].clone();
+        assert_eq!(recipient_check(&input)["error"], case["error"]);
+        input["source_recipients"] = input["converted"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("author_emails")
+            .unwrap();
+        assert_eq!(recipient_check(&input)["error"], case["error"]);
         Ok(())
     }
 }

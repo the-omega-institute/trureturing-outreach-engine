@@ -357,27 +357,45 @@ fn recipient_exception(
     let added: BTreeSet<_> = actual.difference(&expected).cloned().collect();
     let removed: BTreeSet<_> = expected.difference(&actual).cloned().collect();
     if !converted.is_null() {
+        use outreach_core::paper_held::RECIPIENT_BLOCK;
         let to: BTreeSet<_> = array(&converted["to"])
             .iter()
             .map(|v| s(v).to_owned())
             .collect();
+        let cc: BTreeSet<_> = array(&converted["cc"])
+            .iter()
+            .map(|v| s(v).to_owned())
+            .collect();
         let packet_to: BTreeSet<_> = array(&p["to"]).iter().map(|v| s(v).to_owned()).collect();
-        expected.extend(to.iter().cloned());
-        expected.extend(array(&converted["cc"]).iter().map(|v| s(v).to_owned()));
+        let packet_cc: BTreeSet<_> = array(&p["cc"]).iter().map(|v| s(v).to_owned()).collect();
         check(
-            to == packet_to && actual == expected,
-            "Reply-all recipients differ from the latest incoming message",
+            to == packet_to && cc == packet_cc,
+            &format!("{RECIPIENT_BLOCK}To/Cc differ from the converted author plan"),
         )?;
-        return Ok((!added.is_empty()).then(|| {
+        for message in rows.iter().filter(|m| m["isDraft"] != true) {
+            expected.insert(address(&message["from"]));
+            expected.extend(recipients(message));
+        }
+        expected.remove(account);
+        check(
+            to.is_subset(&expected),
+            &format!("{RECIPIENT_BLOCK}a To author is absent from the conversation"),
+        )?;
+        // Earlier To participants already belong to this conversation.
+        let added: Vec<_> = added
+            .intersection(&cc)
+            .map(|a| Value::from(a.as_str()))
+            .collect();
+        return Ok((!added.is_empty() || !removed.is_empty()).then(|| {
             object([
                 ("basis", "converted-firstcontact".into()),
                 ("message_id", latest["id"].clone()),
                 ("internet_message_id", latest["internetMessageId"].clone()),
+                ("added", Value::Array(added)),
                 (
-                    "added",
-                    Value::Array(added.into_iter().map(Value::from).collect()),
+                    "replaced",
+                    Value::Array(removed.into_iter().map(Value::from).collect()),
                 ),
-                ("replaced", Value::Array(vec![])),
             ])
         }));
     }

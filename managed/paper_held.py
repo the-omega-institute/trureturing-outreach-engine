@@ -14,7 +14,8 @@ RECIPIENT_BLOCK = 'Paper-held recipient '
 INSTRUCTIONS = (
     'Deliver the verified result in inputs.converted_firstcontact to the authors of its '
     'source paper in this existing research thread. Address the recorded To authors and '
-    'copy the recorded Cc coauthors, preserving required reply-all participants. Recall our '
+    'copy the recorded Cc coauthors. Use the recorded To and Cc plan in place of '
+    'the ordinary reply-all rule when drafting and reviewing this conversion. Recall our '
     'earlier letter in one sentence and give the readable proof in the body. Apply the '
     'first-contact content and credit rules. Introduce Mathesis at most once per correspondent.'
 )
@@ -95,10 +96,14 @@ def delivery_keys(row, packet, policy, config, root, tasks):
 
 def _reply_projection(row):
     def target(inputs):
+        if not isinstance(inputs, dict):
+            return {}
+        thread = inputs.get('thread')
         return {**{key: inputs[key] for key in ('thread_id', 'thread_ref', 'latest_inbound_message_id',
                                                 'latest_sent_message_id') if key in inputs},
                 'thread': [{'internetMessageId': message.get('internetMessageId')}
-                           for message in inputs.get('thread') or ()]}
+                           for message in (thread if isinstance(thread, list) else ())
+                           if isinstance(message, dict)]}
 
     inputs = row['request']['inputs']
     data = row['data']
@@ -107,13 +112,18 @@ def _reply_projection(row):
         if key in inputs:
             request_inputs[key] = inputs[key]
     receipt = data.get('draft_receipt')
+    # Preserve receipt presence for supersession without trusting malformed identity data.
+    draft_receipt = None if receipt is None else {}
+    if isinstance(receipt, dict):
+        draft_receipt = {'conversationId': receipt.get('conversationId')}
+    result = data.get('result')
     return {'id': row['id'], 'state': row['state'], 'request': {'inputs': request_inputs},
-            'data': {'thread_inputs': target(data.get('thread_inputs') or {}),
-                     'packet_override': target(data.get('packet_override') or {}),
-                     'result': {'packet': target((data.get('result') or {}).get('packet') or {})},
+            'data': {'thread_inputs': target(data.get('thread_inputs')),
+                     'packet_override': target(data.get('packet_override')),
+                     'result': {'packet': target(result.get('packet') if isinstance(result, dict) else None)},
                      'sent_receipt': bool(data.get('sent_receipt')),
                      'owner_draft_close': data.get('owner_draft_close'),
-                     'draft_receipt': None if receipt is None else {'conversationId': receipt.get('conversationId')},
+                     'draft_receipt': draft_receipt,
                      'stale_draft_replacement': data.get('stale_draft_replacement'),
                      'superseded_by': data.get('superseded_by')}}
 

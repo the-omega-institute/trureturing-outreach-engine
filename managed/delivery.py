@@ -117,8 +117,8 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
     elif row['state'] != 'awaiting-mailbox':
         return False
     blocker = str(exc)
-    from .paper_held import RECIPIENT_BLOCK
-    if blocker.startswith(RECIPIENT_BLOCK):
+    from .paper_held import RECIPIENT_BLOCK, THREAD_DISENGAGED
+    if blocker.startswith(RECIPIENT_BLOCK) or blocker == THREAD_DISENGAGED:
         return True
     if blocker in {
             'A newer incoming message requires a new reply/review',
@@ -402,15 +402,24 @@ def _delivery_recheck_binding(row, workflow_hash, root):
     ownership = [{**{k: r.get(k) for k in ('id', 'name', 'email', 'relationship', 'owner_controlled')},
                   'hub_owner_controlled': r.get('hub', {}).get('owner_controlled')}
                  for r in contacts.get('contacts', [])]
-    return {'task_revision': row['revision'],
-            'packet_hash': digest(data.get('packet_override') or (data.get('result') or {}).get('packet')),
-            'review_hash': digest(data.get('review')),
-            'workflow': workflow_hash,
-            'decisions_hash': digest(table('decisions')),
-            'contacts_hash': digest(ownership),
-            'refusals_hash': digest(table('refusals')),
-            'mailbox_observation': effective_inputs(row).get('mailbox_observation'),
-            'mailbox_history_hash': digest(data.get('mailbox_history'))}
+    binding = {
+        'task_revision': row['revision'],
+        'packet_hash': digest(data.get('packet_override') or (data.get('result') or {}).get('packet')),
+        'review_hash': digest(data.get('review')),
+        'workflow': workflow_hash,
+        'decisions_hash': digest(table('decisions')),
+        'contacts_hash': digest(ownership),
+        'refusals_hash': digest(table('refusals')),
+        'mailbox_observation': effective_inputs(row).get('mailbox_observation'),
+        'mailbox_history_hash': digest(data.get('mailbox_history')),
+    }
+    inputs = row['request']['inputs']
+    if inputs.get('converted_firstcontact') is not None:
+        thread_id = (inputs.get('thread_record') or {}).get('id')
+        thread = next((line for line in (table('threads') or {}).get('lines', [])
+                       if line.get('id') == thread_id), None)
+        binding['thread_hash'] = digest(thread)
+    return binding
 
 
 def _deterministic_blocker(exc):
@@ -1210,7 +1219,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                 data={**row['data'],'last_error':(str(exc) or type(exc).__name__)[:300]}
                 data.pop('delivery_blocker',None)
                 recheck.clear(tasks,'delivery-blocker',row['id'])
-                terminal=(str(exc).startswith('Current conversation has an active table-3 refusal: ')
+                terminal=((str(exc).startswith('Current conversation has an active table-3 refusal: ')
+                           or str(exc) == paper_held.THREAD_DISENGAGED)
                           and _delivery_terminal(exc,row,mailbox,None,queue))
                 if terminal:data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
                 tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)

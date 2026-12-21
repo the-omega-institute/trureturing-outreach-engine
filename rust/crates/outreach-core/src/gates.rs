@@ -440,6 +440,9 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
             .ok_or_else(|| {
                 Error::new(format!("Unknown historical thread: {}", s(&record["id"])))
             })?;
+        if !request["inputs"]["converted_firstcontact"].is_null() {
+            crate::paper_held::thread_gate(current)?;
+        }
         for r in [record, current] {
             require(
                 !["closed", "declined", "stopped", "cancelled"]

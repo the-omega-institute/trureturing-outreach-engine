@@ -425,6 +425,47 @@ pub fn triage_actions(result: &Value, row: &Value) -> Result<()> {
 pub fn validate(result: &Value, row: &Value, env: &Environment<'_>) -> Result<()> {
     validate_collection(result, row, env, false)
 }
+
+#[cfg(test)]
+#[test]
+fn converted_reply_requires_planned_recipients_before_review() -> Result<()> {
+    let fixture =
+        outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+    let case = &fixture["result_recipient_mismatch"];
+    let row = outreach_canon::parse(
+        r#"{
+        "id":"invented-reply", "kind":"reply", "request":{"inputs":{
+            "converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}
+        }}, "data":{}
+    }"#,
+    )?;
+    let mut result = outreach_canon::parse(
+        r#"{
+        "schema_version":1,"task_id":"invented-reply","outcome":"completed",
+        "report":"Checked the invented identity.","artifacts":[],
+        "routing":{"mail":"auto","questions":[],"independent_submission":null},
+        "packet":{"schema_version":1,"kind":"reply","sender":"sender@example.org",
+            "to":["alden@example.org"],"cc":["briar@example.org"],"problem_ids":[],"attachments":[],
+            "subject":"An invented identity","body":"An invented proof.","thread_id":"invented-graph",
+            "latest_inbound_message_id":"<invented-older@example.org>","user_decision_ever":false}
+    }"#,
+    )?;
+    let env = Environment {
+        config: fixture["config"].clone(),
+        tables: fixture["tables"].clone(),
+        workflow: &|_| Ok(Value::Null),
+    };
+    validate(&result, &row, &env)?;
+    for field in ["to", "cc"] {
+        result["packet"][field] = case["packet_recipients"][field].clone();
+    }
+    assert_eq!(
+        validate(&result, &row, &env).unwrap_err().to_string(),
+        s(&case["error"])
+    );
+    Ok(())
+}
+
 /// Collection may accept a portable packet reference before its exact Release
 /// bytes have been read back. Every later consumer requires the inline packet.
 pub fn validate_collection(
@@ -832,6 +873,10 @@ pub fn validate_collection(
         packet(p)?;
         let inputs = effective_inputs(row);
         if kind == "reply" {
+            let plan = &row["request"]["inputs"]["converted_firstcontact"];
+            if !plan.is_null() {
+                crate::paper_held::packet_recipients(plan, p)?;
+            }
             reply_signoff(s(&p["body"]), &env.config)?;
             for k in ["thread_id", "latest_inbound_message_id"] {
                 if let Some(v) = inputs.get(k) {

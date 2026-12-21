@@ -357,7 +357,8 @@ fn recipient_exception(
     let added: BTreeSet<_> = actual.difference(&expected).cloned().collect();
     let removed: BTreeSet<_> = expected.difference(&actual).cloned().collect();
     if !converted.is_null() {
-        use outreach_core::paper_held::RECIPIENT_BLOCK;
+        use outreach_core::paper_held::{RECIPIENT_BLOCK, packet_recipients};
+        packet_recipients(converted, p).map_err(|err| error("GateError", &err.to_string()))?;
         let to: BTreeSet<_> = array(&converted["to"])
             .iter()
             .map(|v| s(v).to_owned())
@@ -366,12 +367,6 @@ fn recipient_exception(
             .iter()
             .map(|v| s(v).to_owned())
             .collect();
-        let packet_to: BTreeSet<_> = array(&p["to"]).iter().map(|v| s(v).to_owned()).collect();
-        let packet_cc: BTreeSet<_> = array(&p["cc"]).iter().map(|v| s(v).to_owned()).collect();
-        check(
-            to == packet_to && cc == packet_cc,
-            &format!("{RECIPIENT_BLOCK}To/Cc differ from the converted author plan"),
-        )?;
         for message in rows.iter().filter(|m| m["isDraft"] != true) {
             expected.insert(address(&message["from"]));
             expected.extend(recipients(message));
@@ -379,7 +374,9 @@ fn recipient_exception(
         expected.remove(account);
         check(
             to.is_subset(&expected),
-            &format!("{RECIPIENT_BLOCK}a To author is absent from the conversation"),
+            &format!(
+                "{RECIPIENT_BLOCK}plan includes a To author who is absent from the conversation"
+            ),
         )?;
         // Earlier To participants already belong to this conversation.
         let added: Vec<_> = added

@@ -2057,6 +2057,10 @@ def validate_result(result,row,*,allow_packet_artifact=True):
         require(isinstance(result['packet'],dict) and result['packet'].get('kind')==row['kind'],'Missing exact outgoing packet')
         validate_packet(result['packet'])
         if row['kind']=='reply':
+            plan = row['request']['inputs'].get('converted_firstcontact')
+            if plan is not None:
+                from .paper_held import packet_recipients
+                packet_recipients(plan, result['packet'])
             reply_signoff_gate(result['packet'].get('body',''))
             inputs=effective_inputs(row)
             for key in ['thread_id','latest_inbound_message_id']:

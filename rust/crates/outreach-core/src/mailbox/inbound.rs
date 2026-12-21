@@ -186,19 +186,35 @@ pub fn resolve(
     } else {
         &i["thread_record"]
     };
+    let persons = crate::registry::people(&r.environment.tables)?;
+    let actual = contacts(array(&thread), &account);
+    if converted {
+        let plan = &i["converted_firstcontact"];
+        let source_recipients =
+            if plan.get("author_emails").is_none() && plan["task_id"].is_string() {
+                r.rows("tasks")
+                    .iter()
+                    .find(|row| row["id"] == plan["task_id"])
+                    .map_or(
+                        &Value::Null,
+                        |row| &row["request"]["inputs"]["recipient_emails"],
+                    )
+            } else {
+                &Value::Null
+            };
+        crate::paper_held::hydration_recipients(
+            plan,
+            &Value::Null,
+            &actual,
+            source_recipients,
+            &r.environment.tables,
+            &persons,
+        )?;
+    }
     if !frozen.is_null() && source_date == "receivedDateTime" {
         check(
             participants(frozen).contains(&address(&latest["from"])),
             "Latest sender is outside the selected thread correspondents",
-        )?;
-    }
-    let persons = crate::registry::people(&r.environment.tables)?;
-    if converted {
-        let plan = &i["converted_firstcontact"];
-        crate::paper_held::owner_participant_gate(
-            array(&plan["to"]).iter().chain(array(&plan["cc"])),
-            &r.environment.tables,
-            &persons,
         )?;
     }
     for a in contacts(&all, &account) {
@@ -207,7 +223,6 @@ pub fn resolve(
             &format!("Current conversation has an active table-3 refusal: {a}"),
         )?;
     }
-    let actual = contacts(array(&thread), &account);
     let mut owners: Vec<_> = persons
         .iter()
         .filter(|p| array(&p["emails"]).iter().any(|a| actual.contains(s(a))))

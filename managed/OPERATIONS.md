@@ -46,10 +46,12 @@ thread table's `stage_aliases`. When `research_exchange` is absent, it accepts
 `closed`, `declined`, `independent-submission` and `stopped` exclude the
 thread even with `research_exchange: true`. An explicit
 `research_exchange: false` also excludes the thread. A truthy or nonempty
-`disengagement`, `no_follow_up_by_email`, `reply_only_if_new_inbound_from`
-or `collaboration_decline` makes the thread ineligible. When the recorded
+`disengagement`, `no_follow_up_by_email`, `reply_only_if_new_inbound_from`,
+`collaboration_decline` or `no_follow_up` makes the thread ineligible. When the recorded
 thread is disengaged, the first contact stays held with `thread-disengaged`
-if no other recorded thread qualifies. Administrative
+if no other recorded thread qualifies. Hydration and delivery check these
+markers again on the current thread record and hold the conversion with
+`thread-disengaged` when a marker is present. Administrative
 metadata and subject phrases such as “decision on” and “referee report”
 also exclude a thread. Multiple qualifying candidates without a unique preferred
 thread leave the task held with `thread-ambiguous`. Hydration verifies the
@@ -57,8 +59,13 @@ recorded letter in Sent. Original delivery handles stay with their tasks for
 reconciliation.
 
 The immutable reply request records the source result and exact To and Cc.
+For a converted paper-held reply, use `inputs.converted_firstcontact.to` and
+`inputs.converted_firstcontact.cc` for drafting and review. These lists take
+precedence over P24's ordinary reply-all rule. The coordinator returns a result
+with different To or Cc recipients for revision before independent review.
 To contains the paper's authors who participate in the thread. Cc contains the
-remaining eligible paper coauthors with verified addresses. When our Sent
+remaining eligible paper coauthors with verified addresses. Hydration holds the
+conversion when the conversation contains a paper author omitted from To. When our Sent
 letter is latest, its Message-ID anchors the follow-up. Quoting an inbound
 message requires every recipient to have participated in that message. Every
 planned recipient must clear owner control and active refusals of any scope.
@@ -375,8 +382,9 @@ Creation time comes from Graph, or the receipt's own creation/sent time when
 Graph omits it. Receipt observation time (`at`) and intent time never establish
 coverage. An unsaved intent, a different conversation or an older/equal creation
 time does not count. Existing later Sent coverage still applies. Automatic sends retain
-the existing check; same-conversation freshness, refusal and reply-all checks
-still apply to every letter.
+the existing check. Same-conversation freshness and refusal checks apply to every
+letter. Delivery checks reply-all for ordinary replies and the planned To and Cc
+for converted paper-held replies.
 
 On an enabled, unpaused delivery pass, an owner reply held with
 `hold_kind: delivery-terminal` solely for `A newer incoming message from … in

@@ -65,7 +65,7 @@
   "metadata": {
     "subject": "Required original thread or reply subject. Ordinary replies remove settings.subject_gateway_tags (case-insensitive literal tokens) and use exactly one 'Re: ' before review and transport fingerprinting. Other title text, case and internal spacing are retained. RESEND and REDELIVERY preserve their original Sent subject under C1.",
     "to": "Required list of email addresses or Name <email> strings.",
-    "cc": "Reply-all Cc list from the latest inbound message; preserve intended co-recipients and exclude our sending address.",
+    "cc": "For a converted paper-held reply, use the exact To and Cc from inputs.converted_firstcontact. For ordinary replies, use the latest inbound reply-all Cc list, preserving intended co-recipients and excluding our sending address.",
     "attachments": "List of paths relative to draft_dir or absolute; unioned with non-comment lines in ATTACH.txt. Use actual dated filenames for note delivery and include every file named in the body.",
     "collaborating": "Required boolean: true for an existing discussion or collaboration.",
     "heavy_reasoning": "Required boolean: true for substantial reasoning or formal manuscript conclusions; false still needs an explicit C13 not-applicable confirmation.",
@@ -184,7 +184,7 @@
     {
       "id": "P24-voice-and-reply-all",
       "group": "writing",
-      "rule": "Use I for personal facts and we for shared work. Before preparing, saving or sending a reply, preserve the latest inbound From/To/Cc except configured own addresses. Retain public To/Cc from the same-topic preceding Sent and provide evidence for any exclusions."
+      "rule": "Use I for personal facts and we for shared work. For a converted paper-held reply, verify To and Cc against the exact plan in inputs.converted_firstcontact. Before preparing, saving or sending an ordinary reply, preserve the latest inbound From/To/Cc except configured own addresses. Retain public To/Cc from the same-topic preceding Sent and provide evidence for any exclusions."
     },
     {
       "id": "P25-titles-and-format",
@@ -589,7 +589,7 @@
           "id": "C1",
           "order": 301,
           "title": "Validate draft inputs and attachment text",
-          "rule": "Reject unresolved the owner decision placeholders in BODY and nonempty meta.questions before readiness; ask with context outside the body. Require BODY.txt, recipients, collaboration/reasoning classification and readable attachment text. Scan ZIP/Office archives and tar source archives in memory without extracting paths or executing contents; apply the byte/depth budget and reject tar links/special files. Decode supported source formats including bibliography .bbl, JSONL records, verification .out and PostScript .eps; refuse undecodable or unavailable inputs. RESEND additionally requires non-empty corrected-address evidence and automatic equality to the original B2 Sent body modulo greeting/title and Apple transport wrapping; preserve original subject/Cc and attachment names/count/bytes. Total attachment bytes are summed after path deduplication: > 8 MB (8,000,000 bytes) FAIL; > 5 MB (5,000,000 bytes) WARN; exactly 5 MB passes and exactly 8 MB warns. The delivery target is <= 5 MB. REDELIVERY is mutually exclusive with RESEND and requires original B2 Sent MIME, unchanged subject/To/Cc and incident evidence referring to that message; repaired contents retain all C reviews. C1 scans readable content; the private-communication matcher remains at C5. P24 reply-all coverage is mandatory after B intake and before polish/prepare/save/send; compare original headers and retain preceding owner-Sent participants (Fu/Luo 2026-10-29).",
+          "rule": "Reject unresolved the owner decision placeholders in BODY and nonempty meta.questions before readiness; ask with context outside the body. Require BODY.txt, recipients, collaboration/reasoning classification and readable attachment text. Scan ZIP/Office archives and tar source archives in memory without extracting paths or executing contents; apply the byte/depth budget and reject tar links/special files. Decode supported source formats including bibliography .bbl, JSONL records, verification .out and PostScript .eps; refuse undecodable or unavailable inputs. RESEND additionally requires non-empty corrected-address evidence and automatic equality to the original B2 Sent body modulo greeting/title and Apple transport wrapping; preserve original subject/Cc and attachment names/count/bytes. Total attachment bytes are summed after path deduplication: > 8 MB (8,000,000 bytes) FAIL; > 5 MB (5,000,000 bytes) WARN; exactly 5 MB passes and exactly 8 MB warns. The delivery target is <= 5 MB. REDELIVERY is mutually exclusive with RESEND and requires original B2 Sent MIME, unchanged subject/To/Cc and incident evidence referring to that message; repaired contents retain all C reviews. C1 scans readable content; the private-communication matcher remains at C5. Apply P24 after B intake and before polish, preparation, saving or sending. For converted paper-held replies, check the planned To and Cc. For ordinary replies, compare original headers and retain preceding owner-Sent participants (Fu/Luo 2026-10-29).",
           "gate": "auto",
           "check": "check_inputs"
         },

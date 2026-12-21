@@ -608,6 +608,19 @@ pub fn run<T: ReadTransport + Send>(
             .map_err(|_| outreach_canon::Error::new("Reviewed resource unavailable"))
     };
     let mut replay = Replay::new(tables, options.generation, options.now, env, &resource);
+    let note_release = |tag: &str| {
+        outreach_live::github::ReleaseStore::release(&mut *resource_store.borrow_mut(), tag)
+            .map_err(|_| outreach_canon::Error::new("Short-note release inventory is unavailable"))
+    };
+    replay.note_release = Some(&note_release);
+    let pending_mail_journal = |known: &std::collections::BTreeSet<String>| {
+        resource_store
+            .borrow_mut()
+            .0
+            .has_unseen_mail_journal(known)
+            .map_err(|_| outreach_canon::Error::new("Mail delivery journal is unavailable"))
+    };
+    replay.pending_mail_journal = Some(&pending_mail_journal);
     let mut gh = make_release()?;
     let mut inputs = Inputs(make_release()?);
     let mut evidence = Store(make_release()?);

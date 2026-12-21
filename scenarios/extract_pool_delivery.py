@@ -150,7 +150,7 @@ def main():
     modules = ['test_sandbox_pool', 'test_sandbox_groups', 'test_pool_adopt', 'test_cleanup_recovery',
                'test_automation', 'test_owner_sent', 'test_draft_revision', 'test_stale_owner_draft',
                'test_thread_staging', 'test_thread_recipients', 'test_correspondence', 'test_reviewer_edit',
-               'test_owner_draft_round2']
+               'test_owner_draft_round2', 'test_shortnote_reopen']
     total = 0
     for module_name in modules:
         mod = importlib.import_module(module_name)

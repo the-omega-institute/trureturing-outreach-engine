@@ -1485,6 +1485,11 @@ fn advance_inner(
             gates::parent(&row["request"], r.rows("tasks"), &env)?;
             gates::paper(&row["request"], &env)?;
             transitions::source_gate(&row["request"], &data["result"], r.rows("tasks"))?;
+            crate::shortnote_reopen::attachment_gate(
+                &p,
+                r.rows("pipeline_state"),
+                r.rows("tasks"),
+            )?;
             gates::owner(&row["request"], &env)?;
             checking = true;
             gates::thread(&row["request"], data.get("thread_inputs"), &env)?;

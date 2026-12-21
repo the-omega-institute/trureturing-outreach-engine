@@ -561,7 +561,7 @@ def reconcile(ledger, config, root, revision=None):
                 inputs = copy.deepcopy(effective_inputs(row))
                 attempt = inputs.get('revision_number', 0) + 1
                 bounces = inputs.get('review_revisions',0) + int(row['state']=='bounced')
-                if bounces > limit:
+                if bounces > limit and not row['data'].get('review', {}).get('operator_reopen'):
                     continue  # Exposed in work(), with the full review reason.
                 data = row['data']
                 inputs.update(revision_number=attempt, review_revisions=bounces, previous_result=data['result'],

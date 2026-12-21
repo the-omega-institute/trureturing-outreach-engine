@@ -210,12 +210,25 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     .any(|m| m["isDraft"] == true && replacing.is_none_or(|id| s(&m["id"]) != id)),
                 "A server draft already exists; preserve the user draft",
             )?;
+            let outgoing = self
+                .preflight_expires
+                .is_some_and(|at| self.graph.runtime.now() < at)
+                && self.outgoing_reply_packet.as_ref() == Some(&outreach_canon::digest(p)?);
+            if outgoing {
+                let (latest, date, _) = Self::reply_source(&rows, s(&p["sender"]), true)?;
+                check(
+                    date == "sentDateTime"
+                        && latest["internetMessageId"] == p["latest_inbound_message_id"],
+                    "A newer incoming message requires a new reply/review",
+                )?;
+                quote_source = false;
+            }
             let sources: Vec<_> = rows
                 .iter()
                 .filter(|m| {
                     m["internetMessageId"] == p["latest_inbound_message_id"]
                         && m["isDraft"] != true
-                        && address(&m["from"]) != s(&p["sender"])
+                        && (address(&m["from"]) == s(&p["sender"])) == outgoing
                 })
                 .collect();
             check(
@@ -235,7 +248,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 source["internetMessageId"] == p["latest_inbound_message_id"]
                     && source["conversationId"] == p["thread_id"]
                     && source["isDraft"] != true
-                    && address(&source["from"]) != s(&p["sender"]),
+                    && (address(&source["from"]) == s(&p["sender"])) == outgoing,
                 "Reply source identity changed while reading threading headers",
             )?;
             let recipients: Vec<_> = array(&p["to"])

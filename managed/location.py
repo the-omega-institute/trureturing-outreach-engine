@@ -48,7 +48,26 @@ def load_config(root=DATA_ROOT, *, production=None):
         config = json.load(stream)
     validate_advance(config)
     validate_note_chain(config)
+    paper_held_mode(config)
     return config
+
+
+def paper_held_mode(config):
+    firstcontact = config.get('firstcontact', {})
+    if not isinstance(firstcontact, dict):
+        raise ValueError('firstcontact must be an object')
+    section = firstcontact.get('paper_held', {})
+    if not isinstance(section, dict) or section.get('mode', 'hold') not in ('hold', 'thread-reply'):
+        raise ValueError('firstcontact.paper_held.mode must be hold or thread-reply')
+    paper_held_history_freshness(config)
+    return section.get('mode', 'hold')
+
+
+def paper_held_history_freshness(config):
+    seconds = config.get('firstcontact', {}).get('paper_held', {}).get('history_freshness_seconds', 60)
+    if type(seconds) is not int or seconds < 1:
+        raise ValueError('firstcontact.paper_held.history_freshness_seconds must be a positive integer')
+    return seconds
 
 
 def validate_note_chain(config):

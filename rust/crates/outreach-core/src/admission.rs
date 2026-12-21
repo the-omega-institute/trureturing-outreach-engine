@@ -770,6 +770,14 @@ fn passes_queued_gates(
     row: &Value,
     gates: &mut impl Gates,
 ) -> Result<bool> {
+    if !row["request"]["inputs"]["converted_firstcontact"].is_null()
+        && !crate::paper_held::thread_reply(&replay.environment.config)
+    {
+        let mut data = row["data"].clone();
+        data["reason"] = string(crate::paper_held::MODE_HOLD);
+        replay.update(row, "held", data)?;
+        return Ok(false);
+    }
     let hold = crate::results::paper_contact_hold(row, &replay.environment.tables)
         .unwrap_or_else(|error| Some(crate::object([("reason", string(error.to_string()))])));
     let mut data = row["data"].clone();
@@ -800,6 +808,22 @@ pub fn admit(
     if truth(&config["paused"]) {
         replay.prune_legacy_pin_status()?;
         return Ok(vec![]);
+    }
+    if crate::paper_held::thread_reply(&config) && truth(&config["kinds"]["reply"]) {
+        for row in replay.rows("tasks").to_vec() {
+            if row["kind"] == "reply"
+                && row["state"] == "held"
+                && row["data"]["reason"] == crate::paper_held::MODE_HOLD
+                && row["data"]["hold_kind"].is_null()
+                && !row["request"]["inputs"]["converted_firstcontact"].is_null()
+            {
+                let mut data = row["data"].clone();
+                data.as_object_mut()
+                    .expect("task data")
+                    .shift_remove("reason");
+                replay.update(&row, "queued", data)?;
+            }
+        }
     }
     let limit = config["max_active"].as_u64().unwrap_or(0) as usize;
     let reserve = crate::sandbox_pool::admission_reserve(&config["sandbox_pool"])?;
@@ -1141,6 +1165,56 @@ mod paper_contact_tests {
             self.0 += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn converted_reply_admission_holds_and_resumes_same_request() -> Result<()> {
+        let mut env = Environment {
+            config: outreach_canon::parse(
+                r#"{"max_active":2,"kinds":{"reply":true},
+                "firstcontact":{"paper_held":{"mode":"hold"}}}"#,
+            )?,
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("invented-converted")),
+            ("kind", string("reply")),
+            ("owner", string("invented-alden")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            (
+                "inputs",
+                object([(
+                    "converted_firstcontact",
+                    object([("task_id", string("invented-held"))]),
+                )]),
+            ),
+        ]);
+        replay.add_task(&request)?;
+        let run = |replay: &mut Replay<'_>, slots: &mut Slots| {
+            admit(replay, &mut Pins, slots, &BTreeSet::new(), &BTreeMap::new())
+        };
+        let mut slots = Slots(0);
+        assert!(run(&mut replay, &mut slots)?.is_empty());
+        let held = replay.task(&request["id"])?;
+        assert_eq!(held["state"], "held");
+        assert_eq!(held["data"]["reason"], crate::paper_held::MODE_HOLD);
+        assert_eq!(slots.0, 0);
+
+        let tables = replay.tables;
+        env.config["firstcontact"]["paper_held"]["mode"] = string("thread-reply");
+        let mut replay = Replay::new(tables, 0, 2.0, &env, &|_| Ok(vec![]));
+        assert_eq!(run(&mut replay, &mut slots)?, vec![request.clone()]);
+        let resumed = replay.task(&request["id"])?;
+        assert_eq!(resumed["state"], "provisioning");
+        assert_eq!(resumed["request_hash"], held["request_hash"]);
+        assert!(resumed["data"]["reason"].is_null());
+        assert_eq!(slots.0, 1);
+        Ok(())
     }
 
     #[test]

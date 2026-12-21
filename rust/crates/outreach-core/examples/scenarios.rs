@@ -775,6 +775,7 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
                 s(&case["arguments"][2]),
                 &case["adapter_attributes"]["mailbox"]["settings"]["team_addresses"],
                 s(&case["adapter_attributes"]["mailbox"]["settings"]["mathesis_base_url"]),
+                false,
             )
         } else if case["operation"] == "mathesis-introduced" {
             let result = outreach_core::delivery::mathesis::introduced(

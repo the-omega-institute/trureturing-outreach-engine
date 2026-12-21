@@ -433,15 +433,18 @@ class Queue:
                         and old["transport"] == transport.name, "Uncertain/accepted attempt cannot be repeated or moved")
                 if old['status']=='not-sent':
                     require(self._cleaned(item,old['calls']), 'Remove the proven unsent attempt draft before retry')
+            require(all(isinstance(k,str) and re.fullmatch(r'[0-9a-f]{64}',k) for k in recipient_keys),
+                    'Invalid resolved-recipient reservations')
+            for token in (set(recipient_keys) if old else {*delivery_tokens(row["packet"]),*recipient_keys}):
+                owner = self.db.execute("SELECT item FROM reservations WHERE token=?", (token,)).fetchone()
+                require(owner is None or (old and owner[0] == item),
+                        "Duplicate recipient/problem or covered day already reserved")
+                if owner is None:
+                    self.db.execute("INSERT INTO reservations VALUES(?,?)", (token, item))
+            if old:
                 self.db.execute("UPDATE attempts SET status='sending',calls=calls+1,policy_revision=?,authority=? WHERE item=?",
                                 (revision, canonical(authority.__dict__), item))
             else:
-                require(all(isinstance(k,str) and re.fullmatch(r'[0-9a-f]{64}',k) for k in recipient_keys),
-                        'Invalid resolved-recipient reservations')
-                for token in {*delivery_tokens(row["packet"]),*recipient_keys}:
-                    owner = self.db.execute("SELECT item FROM reservations WHERE token=?", (token,)).fetchone()
-                    require(owner is None, "Duplicate recipient/problem or covered day already reserved")
-                    self.db.execute("INSERT INTO reservations VALUES(?,?)", (token, item))
                 self.db.execute("INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority) VALUES(?,?,?,'sending',1,?,?)",
                                 (item, key, transport.name, revision, canonical(authority.__dict__)))
             self.db.execute("UPDATE items SET state='sending',reason='' WHERE id=?", (item,))

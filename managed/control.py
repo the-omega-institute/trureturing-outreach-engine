@@ -1744,7 +1744,10 @@ the letter/result does, decisions_zh lists only concrete decisions the owner mus
 and cautions_zh lists checks before sending. Legacy results may omit owner_brief
 when neither condition applies. Use self_audit for the salutation/latest-Sent,
 saved-draft supersession, registry_patch, and attachment/claim checks.
-''' if row['kind']=='reply' else '')+('''For every reply task, always return a top-level registry_patch describing the
+''' if row['kind']=='reply' else '')+('''The source is our own Sent letter. Bind the reply packet to its Message-ID
+using latest_inbound_message_id. Omit registry_patch because the source contains
+no incoming message to register.
+''' if effective_inputs(context).get('reply_source_direction') == 'outgoing' else '')+('''For every reply task, always return a top-level registry_patch describing the
 latest incoming message, even when no praise, refusal, or new contact applies. The
 patch is {incoming_summary: one factual English sentence, praise: [{quote: an exact
 verbatim substring, context, story}], refusal: null or {quote: an exact verbatim
@@ -1763,7 +1766,8 @@ updated” is not a refusal. Set new_contact only when the sender is absent from
 tables/contacts.json. Quotes must be copied verbatim from the latest incoming
 message so the local operator can verify them offline. Research tasks with a
 mailbox observation follow the same registry_patch contract.
-''' if row['kind']=='reply' or (row['kind']=='research' and effective_inputs(context).get('mailbox_observation')) else '')+(
+''' if ((row['kind']=='reply' and effective_inputs(context).get('reply_source_direction') != 'outgoing')
+       or (row['kind']=='research' and effective_inputs(context).get('mailbox_observation'))) else '')+(
         '\n'+capacity_line+'\n' if capacity_line else '')+'''TASK:
 '''+connection+canonical(row['request'])+(
         '\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n'
@@ -1884,7 +1888,8 @@ def edited_review_result(row, body):
 
 def validate_result(result,row,*,allow_packet_artifact=True):
     fields={'schema_version','task_id','outcome','report','artifacts','packet'}
-    registry_allowed = row['kind'] == 'reply' or (
+    registry_allowed = (row['kind'] == 'reply' and
+                        effective_inputs(row).get('reply_source_direction') != 'outgoing') or (
         row['kind'] == 'research' and bool(effective_inputs(row).get('mailbox_observation')))
     optional={'routing', 'self_audit', 'headline'} | ({'author_contacts','author_contacts_reason'} if row['kind'] in {'shortnote','research'} else set())
     triage = row['kind'] == 'research' and row.get('request', {}).get('inputs', {}).get('kind_tag') == 'triage'
@@ -3577,7 +3582,8 @@ def _local_turns(keys, letters, after, letter_after):
     return [i for pair in zip_longest(priority, rotation) for i in pair if i is not None]
 
 
-def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=ORACLE_CAPACITY_UNSET):
+def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=ORACLE_CAPACITY_UNSET,
+            *, reply_budget=None):
     validate_lanes(config)
     from .sandbox_pool import POOL_WAIT_SECONDS, SandboxPool, admission_reserve, rotate_groups
     from .pipeline import source_gate
@@ -3609,6 +3615,13 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             snapshot.update(version=version,rows=tasks.all())
         return snapshot['rows']
     from .independent_review import enabled as hosted_review_enabled
+    from .location import paper_held_history_freshness, paper_held_mode
+    from .paper_held import MODE_HOLD, convert, mode_hold, resume_queued
+    from . import firstcontact_history
+    thread_reply = paper_held_mode(config) == 'thread-reply'
+    history_freshness = paper_held_history_freshness(config)
+    resume_queued(ledger, config)
+    updates.extend(convert(ledger, config, ROOT, revision, reply_budget=reply_budget))
     initial_rows = current_rows()
     local_tables = {} if (config.get('sandbox_pool') or {}).get('local_kinds') else None
     with gate_reads(local_tables):
@@ -4388,6 +4401,10 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                 # Review migration aliases cannot authorize a new execution.
                 verify_request_workflow(row['request'])
                 require(row['request']['workflow_hash'] == current_workflow(row['kind']),WORKFLOW_CHANGED)
+            if mode_hold(row, config):
+                tasks.update(row['id'], row['revision'], 'held', {**data, 'reason': MODE_HOLD})
+                ledger.save()
+                continue
             from .firstcontact_history import paper_contact_hold
             try:
                 # Repinning can restore a continuation's parent registration;
@@ -4403,17 +4420,31 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if hold:
                 tasks.update(row['id'],row['revision'],'held',{**data,**hold})
                 ledger.save();continue
-            if local:continue
-            if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
-            skips['passed-gates:'+row['kind']]+=1
-            recording.admission(row['id'],'passed-gates',True)
+            # Local preparation is read-only. In conversion mode the coordinator
+            # owns a bounded mailbox check for local first contacts as well.
+            if local:
+                if row['kind'] != 'firstcontact' or not thread_reply:
+                    continue
+            else:
+                if not credit.allow(row,reserve=not grouped):skips['credit']+=1;recording.admission(row['id'],'credit',False);continue
+                skips['passed-gates:'+row['kind']]+=1
+                recording.admission(row['id'],'passed-gates',True)
             inputs=row['request']['inputs']
             resolve_thread=row['kind'] in {'reply','research'} and inputs.get('thread_ref') and not inputs.get('thread')
-            if resolve_thread or row['kind']=='firstcontact':
+            cache_history = row['kind'] == 'firstcontact' and thread_reply
+            history_binding = [row['revision'], history_freshness]
+            needs_history = (row['kind'] == 'firstcontact' and
+                             (not cache_history or data.get('paper_held_history_revision') != row['revision']
+                              or not firstcontact_history.fresh(data.get('mailbox_history'),
+                                                                tasks.clock(), history_freshness)))
+            if local and not recheck.due(tasks, 'paper-held-local-history', row['id'], history_binding):
+                continue
+            if local and not needs_history:
+                continue
+            if resolve_thread or needs_history:
                 label='Thread resolution' if resolve_thread else 'First-contact mailbox history'
                 retries_key='resolution_retries' if resolve_thread else 'mailbox_history_retries'
                 if not resolve_thread:
-                    from . import firstcontact_history
                     data['mailbox_history']=firstcontact_history.snapshot(tasks.clock)
                 with unit(ledger,'advance',row['id'],'thread-resolution' if resolve_thread else 'firstcontact-history') as ready:
                     if not ready:continue
@@ -4430,12 +4461,28 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                                 history_tick_started=True
                             with measure(ledger,'firstcontact-history'):
                                 firstcontact_history.resolve(row,mailbox,ledger,ROOT,data['mailbox_history'])
+                        if local:
+                            hold = paper_contact_hold({**row, 'data': data}, ROOT)
+                            if hold:
+                                tasks.update(row['id'],row['revision'],'held',{**data,**hold})
+                            else:
+                                # A clean observation must leave in-flight local result bindings intact.
+                                recheck.defer(tasks, 'paper-held-local-history', row['id'],
+                                              history_binding, history_freshness)
+                            ledger.save()
+                            continue
+                        if cache_history:
+                            data['paper_held_history_revision'] = row['revision'] + 1
                         if resolve_thread:mailbox_retry_succeeded(data, retries_key)
                         data.pop('last_error',None)
                         row=tasks.update(row['id'],row['revision'],'queued',data)
                         if resolve_thread:row=tasks.supersede_reply_drafts(row['id'])
                         ledger.save()
                     except Exception as exc:
+                        if local:
+                            ledger.connector_errors.append({'connector': 'local first-contact mailbox history',
+                                                            'error': type(exc).__name__})
+                            continue
                         if resolve_thread:
                             state, retry_data = mailbox_retry_data(data, label, retries_key, exc, tasks.clock())
                         else:
@@ -4461,7 +4508,6 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             # hydrated current/prior conversation rather than recipient_emails.
             if row['kind']=='reply' and (data.get('thread_inputs', {}).get('thread') or
                                          row['request']['inputs'].get('thread')):
-                from . import firstcontact_history
                 data['mailbox_history']=firstcontact_history.snapshot(tasks.clock)
                 with unit(ledger,'advance',row['id'],'reply-mailbox-history') as ready:
                     if not ready:continue
@@ -5169,6 +5215,13 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # Clear mailbox deferrals recorded before intake had its own lane.
     setup_pending=tick.pending.get('setup',[])
     if 'mailbox' in setup_pending:setup_pending.remove('mailbox')
+    from .location import paper_held_mode
+    reply_budget = None
+    def reply_arrivals():
+        return ledger.tasks.db.execute("SELECT count(*) FROM tasks WHERE kind='reply'").fetchone()[0]
+    if paper_held_mode(config) == 'thread-reply':
+        initial_replies = reply_arrivals()
+        reply_budget = config.get('automation', {}).get('max_new_tasks_per_tick', 4)
     with phase(ledger,'mailbox-intake'),finished(tick,'mailbox-intake'):
         if mailbox is not None:
             with unit(ledger,'mailbox-intake','mailbox') as ready:
@@ -5191,6 +5244,8 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
         with unit(ledger,'pipeline','reconcile') as ready:
             if ready:
                 reconcile(ledger,config,ROOT,revision=revision)
+    if reply_budget is not None:
+        reply_budget = max(0, reply_budget - (reply_arrivals() - initial_replies))
     record_errors()
     # Request stop/delete without waiting (~25 s per retirement at 5 s);
     # later ticks observe the transition and confirm deletion.
@@ -5199,7 +5254,8 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
         with phase(ledger,name),finished(tick,name):
             if name=='advance':
                 try:advance(ledger,cma,config,folder,revision=revision,mailbox=mailbox,
-                            oracle_capacity=oracle_capacity)
+                            oracle_capacity=oracle_capacity,
+                            **({'reply_budget': reply_budget} if reply_budget is not None else {}))
                 finally:
                     tick.report('firstcontact-history')
                     for timing in ('provision-checkpoint','provision-create','provision-operation',

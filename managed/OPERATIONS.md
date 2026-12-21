@@ -12,6 +12,62 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
+### Held first contacts
+
+Set `firstcontact.paper_held.mode` to `thread-reply` in the private
+`config.json` and enable both `kinds.reply` and `kinds.firstcontact` to convert
+paper-level and already-contacted index holds. An absent mode defaults to
+`hold`. Switching back to `hold` blocks unsent converted replies at admission
+or delivery with reason `paper-held-mode-hold`. The coordinator still
+reconciles existing send handles. Returning to `thread-reply` with replies
+enabled automatically resumes these mode holds. Queued work returns to
+admission. Reviewed letters return to their reviewed route and pass through
+the usual delivery checks with their original review and effect handles.
+
+Conversions use the reply slots remaining under
+`automation.max_new_tasks_per_tick` after mailbox intake and reply holding.
+The coordinator stages one successor and supersedes the held first contacts
+for that scientific source in a single ledger transaction. Failed conversions
+and unsent superseded conversions stop covering the source. A superseded
+conversion qualifies as unsent if it has neither a sent receipt nor an owner
+draft close. If it has a saved draft receipt, it also needs
+`stale_draft_replacement.verified_absent: true`. A qualifying supersession
+records `paper_held_reply_outcome: superseded` on each predecessor. The next
+eligible planning pass can stage a fresh conversion after open replies in
+the same mailbox conversation or registry thread finish. The task events
+retain the earlier outcome.
+
+A qualifying research thread has a dated `last_out` carrying an Internet
+Message-ID. The thread must appear in the first-contact gate evidence or
+explicitly link to the source, problem or result. When `research_exchange` is
+absent, the engine follows the thread table's `stage_aliases` and accepts
+`exchange`, `joint-paper` (including `joint_paper` and `joint_writing`),
+`collaboration` and `OEIS`. Stages such as `first-contact-waiting`, `closed`,
+`declined` and `independent-submission` do not qualify through this rule.
+An explicit `research_exchange: false` excludes the thread. Administrative
+metadata and subject phrases such as “decision on” and “referee report”
+also exclude a thread. Multiple qualifying candidates without a unique preferred
+thread leave the task held with `thread-ambiguous`. Hydration verifies the
+recorded letter in Sent. Original delivery handles stay with their tasks for
+reconciliation.
+
+The immutable reply request records the source result and planned To and Cc.
+Delivery requires the reviewed authors and the fresh anchor's existing
+reply-all recipients. When our Sent letter is latest, its Message-ID anchors
+the follow-up and its recipients supply the reply-all baseline. Every
+planned recipient must clear owner control and active refusals of any scope.
+Each addition must also clear the first-contact checks and any
+unverified earlier send. Automatic delivery reserves both the scholar and
+each recipient/problem pair. If a recipient fails a check, the reply stays
+held with the exact reviewed recipient set and the reason recorded.
+
+In `thread-reply` mode, `firstcontact.paper_held.history_freshness_seconds`
+sets the maximum age of a complete mailbox snapshot reused at CMA admission.
+It defaults to 60 seconds. The coordinator records clean checks for local
+first contacts separately from the task revision. A check that discovers a
+paper-level hold still updates the task, and the local runner hydrates its
+own execution context when it prepares a queued request.
+
 On 2026-12-16, GitHub redirects for codeload and Release assets timed out in
 CMA Sandboxes. Staging via 80-114 sequential NyxID JSON requests also hit
 timeouts and 502s. Before the first turn the coordinator posts one deterministic

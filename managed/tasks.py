@@ -235,17 +235,20 @@ def newer_reply(new, old):
     if (not latest.get('thread_id') or latest['thread_id'] != previous.get('thread_id')
             or not latest.get('latest_inbound_message_id') or not previous.get('latest_inbound_message_id')
             or latest['latest_inbound_message_id'] == previous['latest_inbound_message_id']):return False
-    def received(inputs):
+    def message_time(inputs, date_field):
         identity=inputs['latest_inbound_message_id']
         for message in [*latest.get('thread', []), *inputs.get('thread', [])]:
             if (message.get('internetMessageId') == identity and not message.get('isDraft')
                     and message.get('conversationId') == inputs['thread_id']):
-                return instant(message['receivedDateTime'])
+                return instant(message[date_field])
         observation=inputs.get('mailbox_observation') or {}
         if observation.get('message_id') == identity:return instant(observation['at'])
         return None
     try:
-        at, before=received(latest), received(previous)
+        outgoing = (previous.get('converted_firstcontact') is not None
+                    and previous.get('reply_source_direction') == 'outgoing')
+        at = message_time(latest, 'receivedDateTime')
+        before = message_time(previous, 'sentDateTime' if outgoing else 'receivedDateTime')
         return at is not None and before is not None and at > before
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
@@ -679,6 +682,24 @@ class Tasks:
             summary['reason'] = event_reason
         self.db.execute('INSERT INTO task_events(id,state,revision,at,data) VALUES(?,?,?,?,?)',
             (task_id,state,expected+1,self.clock(),canonical(summary)))
+        if (old['request']['inputs'].get('converted_firstcontact') is not None
+                and (state in {'no-reply', 'failed', 'owner-discarded'}
+                     or (state == 'superseded' and not data.get('sent_receipt')
+                         and data.get('owner_draft_close') is None
+                         and (data.get('draft_receipt') is None
+                              or (data.get('stale_draft_replacement') or {}).get('verified_absent') is True)))):
+            predecessors = self.db.execute("""
+                SELECT id FROM tasks WHERE kind='firstcontact' AND state='superseded'
+                AND json_extract(data,'$.successor')=?
+                AND json_extract(data,'$.paper_held_reply_outcome') IS NULL
+                ORDER BY rowid
+            """, (task_id,)).fetchall()
+            for prior_id, in predecessors:
+                prior = self.get(prior_id)
+                self._update(prior_id, prior['revision'], 'superseded',
+                             {**prior['data'], 'paper_held_reply_outcome': state},
+                             event_reason='Paper-held reply ended ' + state)
+
     def prune_legacy_pin_status(self):
         prefix = 'legacy-pin-status:'
         self.db.execute("""DELETE FROM pipeline_state WHERE key GLOB ? AND NOT EXISTS (

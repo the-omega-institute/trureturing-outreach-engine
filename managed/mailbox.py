@@ -364,7 +364,15 @@ def mathesis_introduced(messages, account, base_url=None):
     return min(found, key=lambda item: item['sent_at']) if found else None
 
 
-def reply_recipient_exception(packet, latest, account, thread=(), team=()):
+def reply_source(incoming, sent, converted):
+    if converted and sent is not None and (incoming is None or
+            instant(sent['sentDateTime']) > instant(incoming['receivedDateTime'])):
+        return sent, 'sentDateTime'
+    require(incoming is not None, 'Actual reply thread has no incoming message')
+    return incoming, 'receivedDateTime'
+
+
+def reply_recipient_exception(packet, latest, account, thread=(), team=(), converted=None):
     """Keep reply-all, allowing literal latest-body additions/redirects and
     re-adding people we ourselves addressed earlier in the same thread."""
     from .registry import body_addresses
@@ -373,6 +381,16 @@ def reply_recipient_exception(packet, latest, account, thread=(), team=()):
     expected.discard(account)
     actual = set(packet['to'] + packet['cc'])
     added, removed = actual - expected, expected - actual
+    if converted is not None:
+        planned_to, planned_cc = set(converted['to']), set(converted['cc'])
+        require(set(packet['to']) == planned_to
+                and actual == expected | planned_to | planned_cc,
+                'Reply-all recipients differ from the latest incoming message')
+        if added:
+            return {'basis': 'converted-firstcontact', 'message_id': latest.get('id'),
+                    'internet_message_id': latest['internetMessageId'],
+                    'added': sorted(added), 'replaced': []}
+        return None
     if not added and not removed:
         return None
     mentioned = body_addresses(latest)
@@ -461,6 +479,7 @@ class GraphMailbox:
         self.display_timezone = validate_display_timezone(settings.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE))
         self.max_quoted_html_bytes = validate_quote_limit(settings.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))
         self._quote_sources = {}
+        self._outgoing_reply_packet = None
         self.sent=None; self.inbox=None; self.identity=None
         self._sent_subject_index = None
         self.attempt_started=clock()
@@ -882,7 +901,7 @@ class GraphMailbox:
         return self._owner_receipt_messages({'saved_replies':candidates},account,recipient,
                                             incoming.get('conversationId'))
 
-    def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None):
+    def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None, source_date='receivedDateTime'):
         """Block a reply when a recipient wrote again in another conversation.
 
         Exchange may file a Gmail reply as a new conversation. A draft written
@@ -893,7 +912,7 @@ class GraphMailbox:
         if self.settings.get('cross_conversation_guard') is not True:
             return
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
-        since = instant(latest['receivedDateTime'])
+        since = instant(latest[source_date])
         primary = {a.casefold() for a in packet['to']}
         for recipient in sorted({a.casefold() for a in packet['to'] + packet['cc']} - team - {account}):
             rows = self.recipient_history(recipient)
@@ -932,13 +951,14 @@ class GraphMailbox:
                         'A newer incoming message from ' + recipient +
                         ' in another conversation requires a new reply/review')
 
-    def _require_mathesis_not_introduced(self, packet, rows, account, context=None, exclude=None):
+    def _require_mathesis_not_introduced(self, packet, rows, account, context=None, exclude=None, *, converted=False):
         """Refuse a reply that would introduce Mathesis to someone a second time."""
         base_url = self.settings.get('mathesis_base_url')
         if not contains_mathesis_invitation(packet.get('body'), base_url):
             return
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
-        recipients = sorted({a.casefold() for a in packet['to']} - team - {account})
+        addresses = packet['to'] + (packet['cc'] if converted else [])
+        recipients = sorted({a.casefold() for a in addresses} - team - {account})
         prior = mathesis_introduced(rows, account, base_url)
         for recipient in recipients:
             if prior:break
@@ -973,6 +993,8 @@ class GraphMailbox:
     def preflight(self, packet, request, allow_draft_id=None):
         started = self.clock()
         self._owner_receipt_cache = {}
+        self._outgoing_reply_packet = None
+        outgoing = False
         if any(started - at > 30 for folder, at in self._history_observed.items() if folder != 'drafts'):
             self._history_folders = {}
             self._history_observed = {}
@@ -999,28 +1021,41 @@ class GraphMailbox:
             require(not any(m.get('isDraft') and m.get('id') != allow_draft_id for m in rows),
                     'A server draft already exists; preserve the user draft')
             incoming=[m for m in rows if not m.get('isDraft') and address(m.get('from',{})) != account]
-            require(incoming, 'Actual reply thread has no incoming message')
-            latest=max(incoming,key=lambda m:instant(m['receivedDateTime']))
-            require(latest['internetMessageId'] == packet['latest_inbound_message_id'], 'A newer incoming message requires a new reply/review')
-            self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'))
+            latest_in = max(incoming, key=lambda m: instant(m['receivedDateTime']), default=None)
+            sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == account]
+            latest_sent = max(sent, key=lambda m: instant(m['sentDateTime']), default=None)
+            converted = request['inputs'].get('converted_firstcontact')
+            latest, source_date = reply_source(latest_in, latest_sent, converted is not None)
+            outgoing = source_date == 'sentDateTime'
+            require(latest['internetMessageId'] == packet['latest_inbound_message_id'],
+                    'A newer incoming message requires a new reply/review')
+            self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'), source_date)
             exception = reply_recipient_exception(packet, latest, account, rows,
-                                                  self.settings.get('team_addresses', ()))
+                                                  self.settings.get('team_addresses', ()), converted)
             from .registry import mail_thread_contacts
             evidence['mail_thread_contacts'] = mail_thread_contacts(rows, latest, packet['to'] + packet['cc'])
             if exception:
+                from .paper_held import RECIPIENT_BLOCK
+                for recipient in exception['added'] if converted is not None else ():
+                    history = self.recipient_history(recipient)
+                    prefix = RECIPIENT_BLOCK + recipient + ': '
+                    require(not any(r['folder'] == 'sentitems' for r in history), prefix + 'already-contacted-in-sent')
+                    require(not any(r['folder'] == 'inbox' and address(r.get('from', {})) == recipient
+                                    for r in history), prefix + 'already-contacted-in-inbox')
                 evidence['recipient_exception'] = exception
-            sent=[m for m in rows if not m.get('isDraft') and address(m.get('from',{})) == account]
-            latest_sent=max(sent,key=lambda m:instant(m['sentDateTime'])) if sent else None
             expected_sent=request['inputs'].get('latest_sent_message_id')
             require((latest_sent or {}).get('internetMessageId') == expected_sent,
                     'Actual Sent changed or its source identity was not captured')
             if contains_mathesis_invitation(packet['body'], self.settings.get('mathesis_base_url')):
-                self._require_mathesis_not_introduced(packet, rows, account, request.get('owner_draft'), allow_draft_id)
+                self._require_mathesis_not_introduced(packet, rows, account, request.get('owner_draft'),
+                                                      allow_draft_id, converted=converted is not None)
         now=self.clock()
         # Shared reads may precede this preflight. Expire at the oldest read,
         # never extend a snapshot's authority by starting another send.
         checked = self._preflight_history_started
         require(now < checked + 60, 'Mailbox preflight expired; repeat fresh checks')
+        if outgoing:
+            self._outgoing_reply_packet = (digest(packet), checked + 60)
         return {'checked_at':checked,'expires_at':checked+60,'complete':True,'paused':False,
                 'contacts':{a:'clear' for a in packet['to']+packet['cc']}, **evidence}
 
@@ -1176,14 +1211,26 @@ class GraphMailbox:
             rows=self.thread(packet['thread_id'])
             require(not any(m.get('isDraft') and m.get('id') != replacing for m in rows),
                     'A server draft already exists; preserve the user draft')
+            proof = self._outgoing_reply_packet
+            outgoing = bool(proof and proof[0] == digest(packet) and self.clock() < proof[1])
+            if outgoing:
+                incoming = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) != packet['sender']]
+                sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == packet['sender']]
+                latest, source_date = reply_source(
+                    max(incoming, key=lambda m: instant(m['receivedDateTime']), default=None),
+                    max(sent, key=lambda m: instant(m['sentDateTime']), default=None), True)
+                require(source_date == 'sentDateTime' and latest['internetMessageId'] == packet['latest_inbound_message_id'],
+                        'A newer incoming message requires a new reply/review')
             sources=[m for m in rows if m.get('internetMessageId')==packet['latest_inbound_message_id']
-                     and not m.get('isDraft') and address(m.get('from',{}))!=packet['sender']]
+                     and not m.get('isDraft') and (address(m.get('from',{}))==packet['sender']) == outgoing]
             require(len(sources)==1, 'Latest inbound message is missing or ambiguous in the reply conversation')
+            # The prior letter may disclose material to a newly copied coauthor.
+            quote_source = quote_source and not outgoing
             source_text=body_text(sources[0])
             source=self.message(sources[0]['id'], html_body=quote_source)
             require(source.get('internetMessageId')==packet['latest_inbound_message_id']
                     and source.get('conversationId')==packet['thread_id'] and not source.get('isDraft')
-                    and address(source.get('from',{}))!=packet['sender'],
+                    and (address(source.get('from',{}))==packet['sender']) == outgoing,
                     'Reply source identity changed while reading threading headers')
             quote_source = quote_source and can_quote(source, packet['to'] + packet['cc'])
             if quote_source:

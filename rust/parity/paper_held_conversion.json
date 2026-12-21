@@ -1,0 +1,78 @@
+{
+  "config": {"firstcontact": {"paper_held": {"mode": "thread-reply"}}, "kinds": {"reply": true, "firstcontact": true}, "automation": {"max_new_tasks_per_tick": 4}},
+  "tables": {
+    "contacts": {"contacts": [
+      {"id": "invented-alden", "name": "Alden Rowan", "email": "alden@example.org"},
+      {"id": "invented-briar", "name": "Briar Rowan", "email": "briar@example.org"},
+      {"id": "invented-celyn", "name": "Celyn Rowan", "email": "celyn@example.org"}
+    ]},
+    "refusals": {"refusals": []},
+    "threads": {"lines": [
+      {"id": "invented-older", "stage": "exchange", "topic": "An invented identity", "research_exchange": true,
+       "correspondent": {"email": "alden@example.org"},
+       "last_out": {"date": "2026-12-01", "Message-ID": "<invented-older@example.org>"}},
+      {"id": "invented-newer", "stage": "exchange", "topic": "An invented lemma", "research_exchange": true,
+       "correspondent": {"email": "alden@example.org"},
+       "last_out": {"date": "2026-12-05", "Message-ID": "<invented-newer@example.org>"}}
+    ]}
+  },
+  "administrative": {"id": "invented-acceptance", "stage": "exchange", "topic": "Journal acceptance notice",
+    "correspondent": {"email": "alden@example.org"},
+    "last_in": {"date": "2026-12-18", "Message-ID": "<invented-notice@example.org>"},
+    "last_out": {"date": "2026-12-19", "Message-ID": "<invented-ack@example.org>"}},
+  "inputs": {
+    "pipeline": {"result_id": "invented-result", "source_identity": "invented-source"},
+    "result": {"id": "invented-result", "paper": "An invented identity"},
+    "recipient_emails": ["briar@example.org", "celyn@example.org"],
+    "excluded_recipients": [
+      {"contact_id": "invented-alden", "email": "alden@example.org", "reason": "active thread; continue as a reply",
+       "thread_ids": ["invented-older"]}
+    ]
+  },
+  "cases": [
+    {"name": "recorded research thread", "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "linked research thread", "index": true, "linked": ["invented-newer"], "thread": "invented-newer", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "ambiguous linked research threads", "index": true, "linked": ["invented-older", "invented-newer"], "outcome": "thread-ambiguous"},
+    {"name": "administrative thread plus our acknowledgement", "administrative_only": true, "recorded_thread": "invented-acceptance", "outcome": "no-research-thread"},
+    {"name": "gate-recorded administrative subject despite result link", "administrative_only": true, "recorded_thread": "invented-acceptance", "linked": ["invented-acceptance"], "topic": "An invented identity", "subject": "Decision on manuscript INV-1", "outcome": "no-research-thread"},
+    {"name": "recorded exchange stage", "derive_stage": true, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded joint-paper stage", "derive_stage": true, "thread_patch": {"stage": "joint-paper"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded joint_paper alias", "derive_stage": true, "thread_patch": {"stage": "joint_paper"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded joint_writing alias", "derive_stage": true, "thread_patch": {"stage": "joint_writing"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded collaboration stage", "derive_stage": true, "thread_patch": {"stage": "collaboration"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded OEIS stage", "derive_stage": true, "thread_patch": {"stage": "OEIS"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded maintained research alias", "derive_stage": true, "thread_patch": {"stage": "invented-active"}, "stage_aliases": {"invented-active": "joint-paper"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "recorded maintained waiting alias", "derive_stage": true, "thread_patch": {"stage": "waiting-reply"}, "stage_aliases": {"waiting-reply": "first-contact-waiting"}, "outcome": "no-research-thread"},
+    {"name": "recorded first-contact-waiting stage", "derive_stage": true, "thread_patch": {"stage": "first-contact-waiting"}, "outcome": "no-research-thread"},
+    {"name": "recorded closed stage", "derive_stage": true, "thread_patch": {"stage": "closed"}, "outcome": "no-research-thread"},
+    {"name": "recorded declined stage", "derive_stage": true, "thread_patch": {"stage": "declined"}, "outcome": "no-research-thread"},
+    {"name": "recorded independent-submission stage", "derive_stage": true, "thread_patch": {"stage": "independent-submission"}, "outcome": "no-research-thread"},
+    {"name": "recorded exchange with explicit false", "thread_patch": {"research_exchange": false}, "linked": ["invented-older"], "outcome": "no-research-thread"},
+    {"name": "research stage alone without gate evidence or a link", "derive_stage": true, "index": true, "outcome": "no-research-thread"},
+    {"name": "referee report subject on recorded research stage", "derive_stage": true, "thread_patch": {"subject": "Referee report on INV-1"}, "outcome": "no-research-thread"},
+    {"name": "copyright transfer subject", "thread_patch": {"subject": "Re: Copyright transfer form"}, "outcome": "no-research-thread"},
+    {"name": "galley proof subject", "thread_patch": {"subject": "Re: Galley proof"}, "outcome": "no-research-thread"},
+    {"name": "proofs for subject", "thread_patch": {"subject": "Proofs for INV-1"}, "outcome": "no-research-thread"},
+    {"name": "page proofs subject", "thread_patch": {"subject": "Re: Page proofs"}, "outcome": "no-research-thread"},
+    {"name": "acceptance of your paper subject", "thread_patch": {"subject": "Acceptance of your paper"}, "outcome": "no-research-thread"},
+    {"name": "decision procedure research topic", "thread_patch": {"topic": "A decision procedure for invented groups"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "proofs of research topic", "thread_patch": {"topic": "Proofs of the invented lemma"}, "thread": "invented-older", "cc": ["briar@example.org", "celyn@example.org"]},
+    {"name": "contact owner control", "ownership": "contact", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "hub owner control", "ownership": "hub", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "decisions owner control", "ownership": "decisions", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership exclusion", "ownership": "threads", "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership name and address exclusion", "excluded_people": ["Invented Alias (CELYN@example.org)"], "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership matches name independently of address", "excluded_people": ["Celyn Rowan (invented-alias@example.org)"], "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership matches angle-bracket address", "excluded_people": ["Invented Alias <CELYN@example.org>"], "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership matches name before parenthetical note", "excluded_people": ["Celyn Rowan (owner of invented thread)"], "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership matches name before angle-bracket note", "excluded_people": ["Celyn Rowan <owner of invented thread>"], "thread": "invented-older", "cc": ["briar@example.org"]},
+    {"name": "thread ownership blocks addressee", "excluded_people": ["Alden Rowan (alden@example.org)"], "outcome": "owner-controlled-addressee"},
+    {"name": "reply disabled", "disable": "reply"},
+    {"name": "first contact disabled", "disable": "firstcontact"},
+    {"name": "all coauthors refused", "refuse_all": true, "thread": "invented-older", "cc": []},
+    {"name": "refused coauthor", "refused": "briar@example.org", "thread": "invented-older", "cc": ["celyn@example.org"]},
+    {"name": "refused addressee", "refused": "alden@example.org", "outcome": "refused-addressee"},
+    {"name": "policy disabled", "mode": "hold"},
+    {"name": "default policy"}
+  ]
+}

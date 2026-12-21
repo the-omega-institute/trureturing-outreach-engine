@@ -370,6 +370,9 @@ fn terminal(
         return false;
     }
     let text = error_text(e);
+    if text.starts_with(paper_held::RECIPIENT_BLOCK) {
+        return true;
+    }
     if [
         "A newer incoming message requires a new reply/review",
         "Reply-all recipients differ from the latest incoming message",
@@ -563,20 +566,27 @@ fn expired(box_: &mut impl Mailbox, row: &Value) -> StageResult<()> {
     }
     Ok(())
 }
-fn override_home(p: &Value, config: &Value) -> Value {
+pub(crate) fn home_recipient(address: &str, config: &Value) -> bool {
     let domains = config
         .get("home_domains")
         .unwrap_or(&config["mailbox"]["home_domains"]);
+    let domain = casefold(
+        address
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.'),
+    );
+    array(domains).iter().any(|suffix| {
+        let suffix = casefold(s(suffix).trim().trim_end_matches('.'));
+        domain == suffix || domain.ends_with(&format!(".{suffix}"))
+    })
+}
+fn override_home(p: &Value, config: &Value) -> Value {
     let found: Vec<_> = array(&p["to"])
         .iter()
         .chain(array(&p["cc"]))
-        .filter(|a| {
-            let domain = casefold(s(a).rsplit('@').next().unwrap_or("").trim_end_matches('.'));
-            array(domains).iter().any(|suffix| {
-                let suffix = casefold(s(suffix).trim().trim_end_matches('.'));
-                domain == suffix || domain.ends_with(&format!(".{suffix}"))
-            })
-        })
+        .filter(|a| home_recipient(s(a), config))
         .cloned()
         .collect();
     if found.is_empty() {
@@ -676,6 +686,43 @@ pub fn restore_journal(tables: Value, receipts: &[Value]) -> StageResult<Value> 
     queue::fold_journal(&mut replay, receipts)?;
     Ok(replay.tables)
 }
+fn converted_keys(
+    r: &Replay<'_>,
+    row: &Value,
+    packet: &Value,
+    policy: &Value,
+    tables: &Value,
+    config: &Value,
+) -> StageResult<Vec<String>> {
+    let converted = &row["request"]["inputs"]["converted_firstcontact"];
+    let added = &policy["recipient_exception"]["added"];
+    if converted.is_null() {
+        return Ok(vec![]);
+    }
+    let pending = r
+        .rows("attempts")
+        .iter()
+        .filter(|a| {
+            a["item"] != row["id"] && ["sending", "unknown", "accepted"].contains(&s(&a["status"]))
+        })
+        .filter_map(|a| r.rows("items").iter().find(|p| p["id"] == a["item"]))
+        .filter_map(|item| {
+            r.rows("versions")
+                .iter()
+                .find(|v| v["item"] == item["id"] && v["version"] == item["version"])
+        })
+        .map(|v| v["packet"].clone())
+        .collect();
+    Ok(paper_held::delivery_keys(
+        converted,
+        added,
+        &packet["problem_ids"],
+        tables,
+        config,
+        &Value::Array(pending),
+    )?)
+}
+
 /// No provider observations. These checks precede batching and row admission.
 fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     check(
@@ -703,9 +750,13 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     )?;
     if ["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"])) {
         let p = packet(row);
+        let converted = &row["request"]["inputs"]["converted_firstcontact"];
         let mut refused = false;
         let people = crate::registry::people(&env.tables)?;
         for a in array(&p["to"]).iter().chain(array(&p["cc"])) {
+            if array(&converted["to"]).contains(a) || array(&converted["cc"]).contains(a) {
+                continue;
+            }
             let blocked = if row["kind"] == "reply" {
                 crate::registry::reply_refusal(s(a), "", &env.tables, &people)?
             } else {
@@ -1072,7 +1123,23 @@ fn advance_inner(
         .map(|v| s(v).to_owned())
         .collect();
     let mut gated = BTreeSet::new();
-    for row in r.rows("tasks").to_vec() {
+    for mut row in r.rows("tasks").to_vec() {
+        if row["kind"] == "reply"
+            && truth(&r.environment.config["kinds"]["reply"])
+            && !truth(&r.environment.config["paused"])
+            && paper_held::thread_reply(&r.environment.config)
+            && !row["request"]["inputs"]["converted_firstcontact"].is_null()
+            && row["data"]["hold_reason"] == paper_held::MODE_HOLD
+            && ["held", "awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
+        {
+            let mut data = row["data"].clone();
+            for key in ["hold_reason", "reason", "hold_kind"] {
+                remove(&mut data, key);
+            }
+            r.update(&row, route(&row), data)?;
+            row = r.task(&row["id"])?;
+            ports.save(&r.tables)?;
+        }
         if !["firstcontact", "reply"].contains(&s(&row["kind"]))
             || !["awaiting-mailbox", "owner-draft"].contains(&s(&row["state"]))
         {
@@ -1089,6 +1156,33 @@ fn advance_inner(
             }
             let state = if effects { s(&row["state"]) } else { "held" };
             if state != s(&row["state"]) || data != row["data"] {
+                r.update(&row, state, data)?;
+                ports.save(&r.tables)?;
+            }
+            gated.insert(s(&row["id"]).to_owned());
+            continue;
+        }
+        if !row["request"]["inputs"]["converted_firstcontact"].is_null()
+            && !paper_held::thread_reply(&r.environment.config)
+        {
+            let attempt = queue::attempt(r, &row["id"]);
+            if attempt["status"] == "verified" {
+                let mut data = row["data"].clone();
+                data["sent_receipt"] = attempt["readback"].clone();
+                r.update(&row, "verified", data)?;
+                ports.save(&r.tables)?;
+                continue;
+            }
+            let effects = ["sending", "unknown", "accepted"].contains(&s(&attempt["status"]))
+                || truth(&row["data"]["draft_receipt"])
+                || truth(&row["data"]["draft_intent"]);
+            let state = if effects { s(&row["state"]) } else { "held" };
+            let reason = paper_held::MODE_HOLD;
+            if row["data"]["hold_reason"] != reason || row["state"] != state {
+                let mut data = row["data"].clone();
+                data["hold_reason"] = string(reason);
+                data["reason"] = string(reason);
+                data["hold_kind"] = string("delivery-terminal");
                 r.update(&row, state, data)?;
                 ports.save(&r.tables)?;
             }
@@ -1514,10 +1608,11 @@ fn advance_inner(
                 }
                 result => result?,
             };
-            checking = false;
             if !ports.allow("delivery", s(id)) {
                 return Ok(());
             }
+            let mut keys = converted_keys(r, &row, &p, &policy, &tables, &config)?;
+            checking = false;
             register(registry, &mut tables, &policy)?;
             remove(&mut policy, "mail_thread_contacts");
             let exception = policy["recipient_exception"].clone();
@@ -1527,11 +1622,11 @@ fn advance_inner(
                 r.update(&row, s(&row["state"]), data.clone())?;
                 row = r.task(id)?;
             }
-            let mut keys = vec![];
             let mut any_refused = false;
             for a in array(&p["to"]).iter().chain(array(&p["cc"])) {
-                let (contact, refused) =
-                    recipient(&tables, s(a), route == "awaiting-mailbox", s(&row["kind"]))?;
+                let automatic = route == "awaiting-mailbox"
+                    || !row["request"]["inputs"]["converted_firstcontact"].is_null();
+                let (contact, refused) = recipient(&tables, s(a), automatic, s(&row["kind"]))?;
                 any_refused |= refused;
                 if row["kind"] == "firstcontact" {
                     keys.push(digest(&Value::Array(vec![
@@ -1647,6 +1742,11 @@ fn advance_inner(
                 if !ports.allow("delivery", s(id)) {
                     return Ok(());
                 }
+                checking = true;
+                if row["kind"] == "reply" {
+                    keys = converted_keys(r, &row, &p, &policy, &tables, &config)?;
+                }
+                checking = false;
                 register(registry, &mut tables, &policy)?;
                 remove(&mut policy, "mail_thread_contacts");
                 let exception = policy["recipient_exception"].clone();
@@ -1731,6 +1831,149 @@ fn list(v: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod throughput_tests {
     use super::*;
+    use crate::mathesis_delivery::{
+        DeliveryServices, Ledger, LinkIntent, SavedSnapshot, SourceFile,
+    };
+
+    #[derive(Default)]
+    struct PreflightOnly {
+        packets: Vec<Value>,
+        delivery_budget: usize,
+    }
+
+    impl Mailbox for PreflightOnly {
+        fn supports(&self, _: MailboxFeature) -> bool {
+            false
+        }
+        fn attempt_started(&mut self, _: f64) {
+            panic!("Unexpected attempt")
+        }
+        fn observe(&mut self, read: MailboxRead) -> StageResult<Value> {
+            let MailboxRead::Preflight { packet, .. } = read else {
+                panic!("Unexpected mailbox read");
+            };
+            self.packets.push(packet);
+            Ok(object([]))
+        }
+        fn save_draft(&mut self, _: Persisted<DraftIntent>) -> StageResult<Value> {
+            panic!("Unexpected draft save")
+        }
+        fn submit(
+            &mut self,
+            _: Persisted<SendIntent>,
+            _: &mut dyn SendBoundary,
+        ) -> StageResult<Value> {
+            panic!("Unexpected send")
+        }
+        fn discard_draft(&mut self, _: Persisted<DraftAttempt>) -> StageResult<Value> {
+            panic!("Unexpected draft discard")
+        }
+        fn create_draft(&mut self, _: Persisted<ReplacementIntent>) -> StageResult<Value> {
+            panic!("Unexpected replacement draft")
+        }
+        fn delete_draft(&mut self, _: Persisted<DraftId>) -> StageResult<Value> {
+            panic!("Unexpected draft deletion")
+        }
+        fn move_draft(&mut self, _: Persisted<DraftId>) -> StageResult<Value> {
+            panic!("Unexpected draft move")
+        }
+    }
+
+    impl MailRegistry for PreflightOnly {
+        fn register(&mut self, _: &Value) -> StageResult<Option<Value>> {
+            panic!("Unexpected contact registration")
+        }
+    }
+
+    impl DeliveryServices for PreflightOnly {
+        fn ledger_tag(&self) -> &str {
+            "invented-ledger"
+        }
+        fn save_forced(&mut self, _: &Value) -> StageResult<SavedSnapshot> {
+            panic!("Unexpected forced save")
+        }
+        fn save(&mut self, _: &Value) -> StageResult<()> {
+            Ok(())
+        }
+        fn source(&mut self, _: &Value) -> StageResult<SourceFile> {
+            panic!("Unexpected source read")
+        }
+        fn allow(&mut self, lane: &str, _: &str) -> bool {
+            if lane != "delivery" || self.delivery_budget == 0 {
+                return false;
+            }
+            self.delivery_budget -= 1;
+            true
+        }
+        fn queue_public_link(&mut self, _: Persisted<LinkIntent>) -> StageResult<Value> {
+            panic!("Unexpected link request")
+        }
+    }
+
+    #[test]
+    fn converted_delivery_resumes_the_same_reviewed_packet() -> StageResult<()> {
+        let fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let mut env = Environment {
+            config: fixture["config"].clone(),
+            tables: fixture["tables"].clone(),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        env.config["firstcontact"]["paper_held"]["mode"] = string("hold");
+        env.config["automation"]["automatic_mail"] = true.into();
+        let mut row = outreach_canon::parse(
+            r#"{
+            "id":"invented-converted","kind":"reply","state":"awaiting-mailbox","revision":2,
+            "request":{"id":"invented-converted","kind":"reply","owner":"invented-alden","inputs":{
+                "converted_firstcontact":{"task_id":"invented-held","to":["alden@example.org"],"cc":[]}}},
+            "data":{"result":{"outcome":"completed","routing":{"mail":"auto"},
+                "packet":{"schema_version":1,"kind":"reply","sender":"sender@example.org","to":["alden@example.org"],
+                   "cc":[],"subject":"An invented identity","body":"An invented proof.","attachments":[],
+                   "thread_id":"invented-conversation","latest_inbound_message_id":"<invented-anchor@example.org>",
+                   "problem_ids":["invented-problem"],"user_decision_ever":false}},
+                "review":{"verdict":"PASS","binding":{"task_id":"invented-converted"}}}
+        }"#,
+        )?;
+        row["request"]["workflow_hash"] = string("b".repeat(64));
+        row["data"]["review"]["binding"]["workflow_hash"] = row["request"]["workflow_hash"].clone();
+        row["data"]["review"]["binding"]["result_hash"] = string(digest(&row["data"]["result"])?);
+        let tables = object([("tasks", object([("rows", vec![row.clone()].into())]))]);
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let mut mailbox = PreflightOnly::default();
+        let mut registry = PreflightOnly::default();
+        let mut ports = Ledger::new(PreflightOnly {
+            delivery_budget: 2,
+            ..Default::default()
+        });
+        advance(
+            &mut replay,
+            &mut mailbox,
+            &mut registry,
+            &mut ports,
+            &Options::default(),
+        )?;
+        let held = replay.task(&row["id"])?;
+        assert_eq!(held["state"], "held");
+        assert_eq!(held["data"]["hold_reason"], paper_held::MODE_HOLD);
+        assert!(mailbox.packets.is_empty());
+
+        let tables = replay.tables;
+        env.config["firstcontact"]["paper_held"]["mode"] = string("thread-reply");
+        let mut replay = Replay::new(tables, 0, 2.0, &env, &|_| Ok(vec![]));
+        advance(
+            &mut replay,
+            &mut mailbox,
+            &mut registry,
+            &mut ports,
+            &Options::default(),
+        )?;
+        let resumed = replay.task(&row["id"])?;
+        assert_eq!(resumed["state"], "awaiting-mailbox");
+        assert_eq!(resumed["data"], row["data"]);
+        assert_eq!(mailbox.packets, vec![packet(&row)]);
+        Ok(())
+    }
 
     #[test]
     fn refusal_boundary_allows_note_citations_but_refuses_invitations() {
@@ -1757,6 +2000,42 @@ mod throughput_tests {
             let error = revision_recipients(&tables, &packet, "reply", base).unwrap_err();
             assert_eq!(error.summary["reason"], REFUSAL_INVITATION_BLOCKER);
         }
+    }
+
+    #[test]
+    fn converted_delivery_blocks_collaboration_refusal_on_baseline_addressee() {
+        let fixture =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))
+                .unwrap();
+        let mut tables = fixture["tables"].clone();
+        let packet = outreach_canon::parse(r#"{"to":["alden@example.org"],"cc":[]}"#).unwrap();
+        let row = object([(
+            "request",
+            object([(
+                "inputs",
+                object([("converted_firstcontact", packet.clone())]),
+            )]),
+        )]);
+        let env = Environment {
+            config: fixture["config"].clone(),
+            tables: tables.clone(),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        let policy = object([]);
+        assert!(converted_keys(&replay, &row, &packet, &policy, &tables, &env.config).is_ok());
+        tables["refusals"]["refusals"] = outreach_canon::parse(
+            r#"[{"id":"invented-refusal","active":true,"emails":["alden@example.org"],
+                "scope":"collaboration","allows_replies":true}]"#,
+        )
+        .unwrap();
+        let error =
+            converted_keys(&replay, &row, &packet, &policy, &tables, &env.config).unwrap_err();
+        assert_eq!(
+            error_text(&error),
+            "Paper-held recipient alden@example.org: table-3-refusal-or-stop-boundary"
+        );
+        assert!(recipient(&tables, "alden@example.org", true, "reply").is_ok());
     }
 
     #[test]

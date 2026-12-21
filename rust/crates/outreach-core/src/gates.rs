@@ -35,6 +35,17 @@ pub fn execution(row: &Value, result: &Value, rows: &[Value], env: &Environment<
     thread(&row["request"], row["data"].get("thread_inputs"), env)
 }
 pub fn pipeline(request: &Value, rows: &[Value], env: &Environment<'_>) -> Result<()> {
+    let converted = &request["inputs"]["converted_firstcontact"];
+    let firstcontact;
+    let request = if request["kind"] == "reply" && !converted.is_null() {
+        firstcontact = object([
+            ("kind", string("firstcontact")),
+            ("inputs", converted.clone()),
+        ]);
+        &firstcontact
+    } else {
+        request
+    };
     let i = &request["inputs"];
     let link = &i["pipeline"];
     if link.is_null() {
@@ -364,15 +375,15 @@ pub fn owner(request: &Value, env: &Environment<'_>) -> Result<()> {
                 .any(|r| owners.contains(&r["id"]))
         {
             require(
-                !controlled(&p, env),
+                !controlled(&p, &env.tables),
                 "Owner-controlled line: register incoming facts only; preserve user work",
             )?;
         }
     }
     Ok(())
 }
-fn controlled(person: &Value, env: &Environment<'_>) -> bool {
-    array(&env.tables["decisions"]["owner_controlled_threads"])
+pub(crate) fn controlled(person: &Value, tables: &Value) -> bool {
+    array(&tables["decisions"]["owner_controlled_threads"])
         .iter()
         .any(|v| casefold(s(v)) == casefold(s(&person["name"])))
         || array(&person["records"])
@@ -417,7 +428,7 @@ pub fn thread(request: &Value, resolved: Option<&Value>, env: &Environment<'_>) 
         require(
             !persons
                 .iter()
-                .any(|p| array(&p["emails"]).iter().any(|e| e == &a) && controlled(p, env)),
+                .any(|p| array(&p["emails"]).iter().any(|e| e == &a) && controlled(p, &env.tables)),
             "Owner-controlled participant in thread: register incoming facts only; preserve user work",
         )?;
     }

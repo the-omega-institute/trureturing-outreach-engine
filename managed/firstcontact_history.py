@@ -35,6 +35,16 @@ def snapshot(clock):
             'addresses': [], 'messages': [], 'attempts': [], 'complete': False}
 
 
+def fresh(history, now, seconds):
+    if not history or history.get('complete') is not True:
+        return False
+    try:
+        fetched = datetime.fromisoformat(history['fetched_at'])
+        return fetched.tzinfo is not None and 0 <= now - fetched.timestamp() < seconds
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def delivery_attempts(tasks, addresses):
     """Read the existing delivery ledger without creating a second queue."""
     if not tasks.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
@@ -225,7 +235,9 @@ def _reply_addresses(row, account, root):
                 candidate = address(value)
                 if candidate and candidate != account and candidate not in values:
                     values.append(candidate)
-    for candidate in row.get('request', {}).get('inputs', {}).get('recipient_emails', []):
+    inputs = row.get('request', {}).get('inputs', {})
+    converted = inputs.get('converted_firstcontact') or {}
+    for candidate in [*inputs.get('recipient_emails', []), *converted.get('to', []), *converted.get('cc', [])]:
         candidate = email(candidate)
         if candidate and candidate != account and candidate not in values:
             values.append(candidate)
@@ -427,7 +439,7 @@ def paper_contact_hold(row, root):
         return None
     data = row.get('data', {})
     if data.get('reason') == PAPER_CONTACT_REASON:
-        return {'reason': PAPER_CONTACT_REASON, 'excluded_contact_ids': data['excluded_contact_ids']}
+        return {'reason': PAPER_CONTACT_REASON, 'excluded_contact_ids': data.get('excluded_contact_ids', [])}
     from .thread_staging import effective_inputs
     excluded = [entry for entry in effective_inputs(row).get('excluded_recipients', [])
                 if ('already-contacted-use-the-existing-thread' in entry.get('reason', '').split(', ')

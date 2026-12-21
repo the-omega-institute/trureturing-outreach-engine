@@ -210,6 +210,10 @@ def outreach_recipients(note, contacts, root):
 
 def source_gate(task, tasks, root):
     """Recheck source and reviewed parent before admission and result acceptance."""
+    converted = task['inputs'].get('converted_firstcontact')
+    if task['kind'] == 'reply' and converted is not None:
+        # The same reviewed first-contact scientific source gates the reply.
+        task = {'kind': 'firstcontact', 'inputs': converted}
     link = task['inputs'].get('pipeline')
     if link is None:
         return  # Existing manually staged and historical tasks stay compatible.

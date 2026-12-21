@@ -57,13 +57,14 @@ apply the staging failure rules below.
 """
 
 NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
+KEYCHAIN_RESTART_STATUS = 75
 
 
 class CleanupUnconfirmed(RuntimeError):
     """The original reservation still needs reconciliation."""
 
 
-def exit_cleanup(error):
+def print_cleanup(error):
     message = error.args[0] if error.args and isinstance(error.args[0], str) else ''
     line = message.splitlines()[0] if message else ''
     if re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+(?:\. [A-Za-z ,.-]{1,200})?', line):
@@ -71,6 +72,10 @@ def exit_cleanup(error):
     for remaining in error.args[1:]:
         if isinstance(remaining, str) and re.fullmatch(r'Remote cleanup unconfirmed for [A-Za-z0-9_.-]{1,120}-r[0-9]+', remaining):
             print(remaining, file=sys.stderr)
+
+
+def exit_cleanup(error):
+    print_cleanup(error)
     raise SystemExit(2) from None
 
 
@@ -212,7 +217,7 @@ def gates(row, tasks, result=None):
     gate(row['request'], control.ROOT, row['data'].get('thread_inputs'))
 
 
-def prepare(row, ledger, config, mailbox=None):
+def prepare(row, ledger, config, mailbox=None, *, fresh_process_on_invalid_record=False):
     """Hydrate missing private context in memory, without writing the restored DB."""
     from . import firstcontact_history
     from .thread_staging import resolve
@@ -225,7 +230,8 @@ def prepare(row, ledger, config, mailbox=None):
     if thread or history:
         if mailbox is None:
             from .affairs import _live_mailbox
-            mailbox = _live_mailbox(control.ROOT, config)
+            mailbox = _live_mailbox(control.ROOT, config,
+                                    fresh_process_on_invalid_record=fresh_process_on_invalid_record)
         if thread:
             data['thread_inputs'] = resolve(row, mailbox, ledger, control.ROOT)
         if history:
@@ -851,10 +857,11 @@ def pool_adapter(args, kinds, releases, opts):
     cancel = Path(remote['cancel'])
     settings = {**remote, 'action': 'pool', 'workspace': str(args.workspace),
                 'min_parallel': args.min_parallel, 'max_parallel': args.max_parallel,
-                'min_free_percent': args.min_free_percent}
+                'min_free_percent': args.min_free_percent, 'dispatch_feedback': True}
     jobs = {}
     failed = []
     remaining = set()
+    keychain_stop = False
 
     def failure(key, error):
         stage = 'cleanup' if isinstance(error, CleanupUnconfirmed) else key['stage']
@@ -892,7 +899,14 @@ def pool_adapter(args, kinds, releases, opts):
         log = {'task_id': key['id'], 'revision': key['revision'], **fields}
         if stage == 'preserve' and name == 'InvalidPackage':
             log['message'] = 'Short-note package validation failed'
+        fallback = getattr(error, 'keychain_fallback', None)
+        feedback = None
+        if stage == 'prepare' and graph_access and name == 'KeychainError' and fallback in (
+                'timeout', 'exit', 'invalid_output'):
+            log['fallback'] = fallback
+            feedback = {**key, **fields, 'fallback': fallback}
         print(canonical(log), flush=True)
+        return feedback
 
     def collect(wait=False):
         staged = 0
@@ -909,7 +923,7 @@ def pool_adapter(args, kinds, releases, opts):
         return staged
 
     def serve(workers, scheduler):
-        nonlocal failed
+        nonlocal failed, keychain_stop
         def send(message):
             print(canonical(message), file=scheduler.stdin, flush=True)
         try:
@@ -945,7 +959,7 @@ def pool_adapter(args, kinds, releases, opts):
                             break
                         key = {'id': task_id, 'revision': selected[task_id]['revision'], 'stage': 'prepare'}
                         try:
-                            row = prepare(selected[task_id], ledger, config)
+                            row = prepare(selected[task_id], ledger, config, fresh_process_on_invalid_record=True)
                             if cancel.exists():
                                 break
                             key['stage'] = 'remote'
@@ -954,7 +968,17 @@ def pool_adapter(args, kinds, releases, opts):
                                                  resume_only=task_id in step.get('resume', ()), **opts)
                             jobs[task_id] = (key, job)
                         except Exception as exc:
-                            failure(key, exc)
+                            feedback = failure(key, exc)
+                            if feedback is not None and step.get('dispatch_feedback') is True:
+                                send(feedback)
+                                keychain_stop = json.loads(scheduler.stdout.readline()) is True
+                                if keychain_stop:
+                                    cancel.touch()
+                                    break
+                    if keychain_stop:
+                        break
+                    if step.get('dispatch_feedback') is True:
+                        send(None)
             require(scheduler.wait() == 0, 'Native pool scheduler failed')
         finally:
             cancel.touch()
@@ -979,11 +1003,21 @@ def pool_adapter(args, kinds, releases, opts):
                 remaining.update(item['run'] for item in unresolved)
                 if unresolved:
                     print(canonical({'unresolved': unresolved}), file=sys.stderr)
+            elif keychain_stop:
+                print('Could not record final pool failures', file=sys.stderr)
             elif not remaining:
                 require(False, 'Could not record final pool failures')
         finally:
             if remaining:
-                raise CleanupUnconfirmed(*(f'Remote cleanup unconfirmed for {name}' for name in sorted(remaining)))
+                error = CleanupUnconfirmed(*(f'Remote cleanup unconfirmed for {name}' for name in sorted(remaining)))
+                if not keychain_stop:
+                    raise error
+                print_cleanup(error)
+    if keychain_stop:
+        from .credentials import INVALID_KEYCHAIN_RECORD
+        print(f'Pool restarting after Graph Keychain error {INVALID_KEYCHAIN_RECORD} on two tasks within ten minutes.',
+              file=sys.stderr, flush=True)
+        raise SystemExit(KEYCHAIN_RESTART_STATUS)
 
 
 def main(argv=None):

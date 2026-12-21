@@ -911,14 +911,31 @@ attempt timeout, followed by normal validation.
 The ordinary three-failure limit still applies to pool attempts.
 
 Local Graph access retries transient cache, network and silent sign-in
-failures after 2 and 5 seconds. If preparation still fails with a Keychain
-error, a connection or timeout error, a silent miss with a cached account,
-or an MSAL `temporarily_unavailable` or `server_error` response, the pool writes
+failures after 2 and 5 seconds. If Graph still returns Keychain status
+`-67701` (`errSecInvalidRecord`), pool preparation tries once in a fresh
+isolated Python process with a 60-second timeout. The child returns the
+verified access token over a private pipe. The child inherits the standard
+HTTP and HTTPS proxy settings and bypass lists. On timeout, the pool sends
+SIGTERM and allows up to five seconds for cleanup. If it must kill the child,
+it removes the MSAL lock only if the lock identifies that child's PID.
+
+If preparation still fails with a Graph Keychain error, a connection or
+timeout error, a silent miss with a cached account, or an MSAL
+`temporarily_unavailable` or `server_error` response, the pool writes
 `"transient": true`. Transient failures never park a revision. Each marker
 blocks retries for 15 minutes from its modification time, even across
 restarts. The pool then reuses the slot. Earlier ordinary failures still
-count. Older Graph Keychain markers and the previous sign-in gate at
+count. When the subprocess recovers Graph access, the task proceeds without
+a failure marker. Older Graph Keychain markers and the previous sign-in gate at
 `credentials.py:215 graph_access` also expire.
+
+If the subprocess fallback fails for two distinct tasks within ten minutes,
+the pool can stop admission, signal workers to clean up, and exit with status
+75 for the supervisor to restart it. Rust records the restart time in the
+workspace's `keychain-restart.json` before requesting that exit. For the next
+60 minutes the pool suppresses further Keychain restarts, emits the suppression
+warning at most once per hour, and continues serving other work. Cleanup and
+failure-recording diagnostics appear before the restart notice.
 
 A missing account, revoked consent, other permanent sign-in errors and a
 different authenticated mailbox count as ordinary failures. To renew
@@ -947,8 +964,11 @@ Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. For preserve-stage `InvalidPackage`, the line
 carries one extra fixed `message` field. When available, the log line and private
 marker include the innermost location in `managed/` as `origin`, for example
-`local_run.py:555 execute`. Graph Keychain failures also include the signed
-macOS OSStatus as `keychain_status` when available. Microsoft sign-in failures
+`local_run.py:555 execute`. Graph Keychain failure lines include the signed
+macOS OSStatus as `keychain_status` when available. A failed subprocess fallback
+adds `fallback` with a value of `timeout`, `exit`, or `invalid_output`. A successful
+fallback emits `{"fallback":"ok"}` on stderr. The child sends its diagnostics to
+the null device. Microsoft sign-in failures
 include the validated `msal_error` code when available. The stage identifies preparation (`prepare`),
 remote execution or transfer (`remote`), session and result parsing (`parse`),
 validation and artifact upload or readback (`preserve`), signing and submission

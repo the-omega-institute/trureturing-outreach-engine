@@ -79,6 +79,38 @@ pub fn valid_msal_error(code: &str) -> bool {
     (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
+#[derive(Default)]
+pub struct KeychainRestart {
+    last: Option<(String, u64)>,
+}
+
+impl KeychainRestart {
+    pub fn observe(&mut self, now_ms: u64, failure: &Value) -> bool {
+        const WINDOW_MS: u64 = 10 * 60 * 1_000;
+        // The adapter attempts the fallback only for INVALID_KEYCHAIN_RECORD.
+        if failure["exception_class"] != "KeychainError"
+            || !credential_unavailable(failure)
+            || !matches!(
+                failure["fallback"].as_str(),
+                Some("timeout" | "exit" | "invalid_output")
+            )
+        {
+            return false;
+        }
+        let Some(id) = failure["id"].as_str() else {
+            return false;
+        };
+        let restart = self.last.as_ref().is_some_and(|(last_id, previous)| {
+            id != last_id
+                && now_ms
+                    .checked_sub(*previous)
+                    .is_some_and(|age| age <= WINDOW_MS)
+        });
+        self.last = Some((id.to_owned(), now_ms));
+        restart
+    }
+}
+
 /// Match only credential acquisition. Renewal and mailbox identity gates are ordinary failures.
 pub fn credential_unavailable(failure: &Value) -> bool {
     if failure["stage"] != "prepare" || !failure["origin"].as_str().is_some_and(graph_access_origin)
@@ -280,6 +312,29 @@ pub fn free_percent(output: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::{object, string};
+
+    #[test]
+    fn keychain_restart_requires_two_distinct_tasks_with_recent_failed_fallbacks() {
+        let mut restart = KeychainRestart::default();
+        let mut failure = object([
+            ("id", string("first")),
+            ("revision", Value::from(1)),
+            ("stage", string("prepare")),
+            ("exception_class", string("KeychainError")),
+            ("origin", string("credentials.py:211 graph_access")),
+        ]);
+        assert!(!restart.observe(0, &failure));
+        failure["fallback"] = string("ok");
+        assert!(!restart.observe(1, &failure));
+        failure["fallback"] = string("exit");
+        assert!(!restart.observe(100, &failure));
+        failure["revision"] = Value::from(2);
+        assert!(!restart.observe(200, &failure));
+        failure["id"] = string("second");
+        assert!(!restart.observe(600_201, &failure));
+        failure["id"] = string("third");
+        assert!(restart.observe(1_200_201, &failure));
+    }
 
     #[test]
     fn transient_sign_in_matches_python() {

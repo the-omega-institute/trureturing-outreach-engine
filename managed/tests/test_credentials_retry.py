@@ -1,7 +1,12 @@
 """Only idempotent credential requests retry transient failures."""
+from contextlib import redirect_stderr
 from http.client import IncompleteRead, RemoteDisconnected
 import io
+import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
@@ -20,6 +25,12 @@ class FakeResponse(io.BytesIO):
 
 class KeychainError(Exception):
     exit_status = -25308
+
+
+def invalid_record():
+    error = KeychainError('synthetic Keychain diagnostic')
+    error.exit_status = credentials.INVALID_KEYCHAIN_RECORD
+    return error
 
 
 class GraphAccessTests(unittest.TestCase):
@@ -82,6 +93,80 @@ class GraphAccessTests(unittest.TestCase):
             credentials.graph_access(self.cache)
         self.assertIs(raised.exception, last)
         self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+
+    def test_stale_record_recovers_through_isolated_child_after_retries(self):
+        self.app.get_accounts.side_effect = invalid_record()
+        proxies = {name: f'http://{name.lower()}.example.invalid:8080' for name in (
+            'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy')}
+        proxies.update(NO_PROXY='upper.example.invalid', no_proxy='lower.example.invalid')
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / 'managed'
+            package.mkdir()
+            (package / '__init__.py').touch()
+            (package / 'credentials.py').write_text(
+                "import os, sys\n"
+                "def local_graph_cache(): return 'fake-cache'\n"
+                "def graph_access(cache):\n"
+                "    assert sys.flags.isolated and cache == 'fake-cache'\n"
+                "    assert 'OUTREACH_GRAPH_ACCESS_TOKEN' not in os.environ\n"
+                "    assert 'OUTREACH_RECORD_DIR' not in os.environ\n"
+                f"    assert all(os.environ.get(k) == v for k, v in {proxies!r}.items())\n"
+                "    print('synthetic stdout diagnostic')\n"
+                "    return 'synthetic-child-result'\n"
+            )
+            with patch.object(credentials, 'ENGINE_ROOT', Path(directory)), \
+                 patch.dict(os.environ, OUTREACH_GRAPH_ACCESS_TOKEN='fake-env-token',
+                            OUTREACH_RECORD_DIR=directory, **proxies), \
+                 patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as child, \
+                 redirect_stderr(io.StringIO()) as log:
+                result = credentials.graph_access(self.cache, fresh_process_on_invalid_record=True)
+        child.assert_called_once()
+        self.assertNotIn(result, repr(child.call_args))
+        self.assertEqual(result, 'synthetic-child-result')
+        self.assertEqual(self.app.get_accounts.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.mask.assert_called_once_with(result)
+        self.assertEqual(log.getvalue(), '{"fallback":"ok"}\n')
+
+    def test_child_timeout_cleans_up_only_the_lock_it_owned(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HOME=directory):
+            root = Path(directory)
+            package = root / 'managed'
+            package.mkdir()
+            (package / '__init__.py').touch()
+            lock = credentials._graph_cache_location().with_suffix('.lockfile')
+            lock.parent.mkdir(parents=True)
+            for ignore_term, foreign_owner in ((False, False), (True, False), (True, True)):
+                with self.subTest(ignore_term=ignore_term, foreign_owner=foreign_owner):
+                    cleanup = root / 'clean-exit'
+                    (package / 'credentials.py').write_text(
+                        "import os, signal, time\n"
+                        "from pathlib import Path\n"
+                        "def local_graph_cache(): return None\n"
+                        "def graph_access(cache):\n"
+                        f"    if {ignore_term}: signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"    lock = Path({str(lock)!r})\n"
+                        f"    owner = str(os.getpid()) + ('0' if {foreign_owner} else '')\n"
+                        "    with lock.open('x') as file: file.write(owner + ' -c')\n"
+                        "    try: time.sleep(30)\n"
+                        "    finally:\n"
+                        "        lock.unlink()\n"
+                        f"        Path({str(cleanup)!r}).touch()\n"
+                    )
+                    with patch.object(credentials, 'ENGINE_ROOT', root):
+                        self.assertEqual(credentials._graph_child_access(timeout=1), ('timeout', None))
+                    self.assertEqual(cleanup.exists(), not ignore_term)
+                    self.assertEqual(lock.exists(), foreign_owner)
+                    cleanup.unlink(missing_ok=True)
+                    lock.unlink(missing_ok=True)
+
+    def test_invalid_record_can_recover_in_process_without_starting_child(self):
+        self.app.get_accounts.side_effect = [invalid_record(), [{}]]
+        self.silent.return_value = {'access_token': 'synthetic'}
+        with patch.object(credentials, '_graph_child_access') as child:
+            self.assertEqual(credentials.graph_access(self.cache, fresh_process_on_invalid_record=True),
+                             'synthetic')
+        child.assert_not_called()
 
     def test_requests_timeout_retries_but_permanent_error_does_not(self):
         module = 'requests.exceptions'

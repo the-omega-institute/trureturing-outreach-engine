@@ -1,7 +1,11 @@
 """Only idempotent credential requests retry transient failures."""
 from http.client import IncompleteRead, RemoteDisconnected
 import io
+import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
@@ -20,6 +24,12 @@ class FakeResponse(io.BytesIO):
 
 class KeychainError(Exception):
     exit_status = -25308
+
+
+def invalid_record():
+    error = KeychainError('synthetic Keychain diagnostic')
+    error.exit_status = credentials.INVALID_KEYCHAIN_RECORD
+    return error
 
 
 class GraphAccessTests(unittest.TestCase):
@@ -82,6 +92,42 @@ class GraphAccessTests(unittest.TestCase):
             credentials.graph_access(self.cache)
         self.assertIs(raised.exception, last)
         self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+
+    def test_stale_record_recovers_through_isolated_child_after_retries(self):
+        self.app.get_accounts.side_effect = invalid_record()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / 'managed'
+            package.mkdir()
+            (package / '__init__.py').touch()
+            (package / 'credentials.py').write_text(
+                "import os, sys\n"
+                "def local_graph_cache(): return 'fake-cache'\n"
+                "def graph_access(cache):\n"
+                "    assert sys.flags.isolated and cache == 'fake-cache'\n"
+                "    assert 'OUTREACH_GRAPH_ACCESS_TOKEN' not in os.environ\n"
+                "    assert 'OUTREACH_RECORD_DIR' not in os.environ\n"
+                "    print('synthetic stdout diagnostic')\n"
+                "    return 'synthetic-child-result'\n"
+            )
+            with patch.object(credentials, 'ENGINE_ROOT', Path(directory)), \
+                 patch.dict(os.environ, OUTREACH_GRAPH_ACCESS_TOKEN='fake-env-token',
+                            OUTREACH_RECORD_DIR=directory), \
+                 patch.object(subprocess, 'run', wraps=subprocess.run) as child:
+                result = credentials.graph_access(self.cache, fresh_process_on_invalid_record=True)
+        child.assert_called_once()
+        self.assertNotIn(result, repr(child.call_args))
+        self.assertEqual(result, 'synthetic-child-result')
+        self.assertEqual(self.app.get_accounts.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(2), call(5)])
+        self.mask.assert_called_once_with(result)
+
+    def test_invalid_record_can_recover_in_process_without_starting_child(self):
+        self.app.get_accounts.side_effect = [invalid_record(), [{}]]
+        self.silent.return_value = {'access_token': 'synthetic'}
+        with patch.object(credentials, '_graph_child_access') as child:
+            self.assertEqual(credentials.graph_access(self.cache, fresh_process_on_invalid_record=True),
+                             'synthetic')
+        child.assert_not_called()
 
     def test_requests_timeout_retries_but_permanent_error_does_not(self):
         module = 'requests.exceptions'

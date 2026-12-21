@@ -911,13 +911,19 @@ attempt timeout, followed by normal validation.
 The ordinary three-failure limit still applies to pool attempts.
 
 Local Graph access retries transient cache, network and silent sign-in
-failures after 2 and 5 seconds. If preparation still fails with a Keychain
-error, a connection or timeout error, a silent miss with a cached account,
-or an MSAL `temporarily_unavailable` or `server_error` response, the pool writes
-`"transient": true`. Transient failures never park a revision. Each marker
-blocks retries for 15 minutes from its modification time, even across
-restarts. The pool then reuses the slot. Earlier ordinary failures still
-count. Older Graph Keychain markers and the previous sign-in gate at
+failures after 2 and 5 seconds. If Graph still returns Keychain status
+`-67701` (`errSecInvalidRecord`), pool preparation tries once in a fresh
+isolated Python process with a 60-second timeout. The child returns the
+verified access token over a private pipe. Graph Keychain errors leave the
+task queued with a five-minute in-memory cooldown and consume no attempt
+marker. If the subprocess fallback fails for two distinct tasks within
+ten minutes, the pool stops admission, signals workers to clean up, and
+exits with status 75 for the supervisor to restart it.
+
+Connection or timeout errors, silent misses with a cached account, and MSAL
+`temporarily_unavailable` or `server_error` responses still write a transient
+marker. The slot becomes reusable after 15 minutes, including across
+restarts. Older Graph Keychain markers and the previous sign-in gate at
 `credentials.py:215 graph_access` also expire.
 
 A missing account, revoked consent, other permanent sign-in errors and a
@@ -947,7 +953,7 @@ Each failed task also emits one local JSON line with `task_id`, `revision`,
 `stage` and `exception_class`. For preserve-stage `InvalidPackage`, the line
 carries one extra fixed `message` field. When available, the log line and private
 marker include the innermost location in `managed/` as `origin`, for example
-`local_run.py:555 execute`. Graph Keychain failures also include the signed
+`local_run.py:555 execute`. Graph Keychain failure lines include the signed
 macOS OSStatus as `keychain_status` when available. Microsoft sign-in failures
 include the validated `msal_error` code when available. The stage identifies preparation (`prepare`),
 remote execution or transfer (`remote`), session and result parsing (`parse`),

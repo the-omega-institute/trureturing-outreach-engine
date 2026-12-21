@@ -7,9 +7,9 @@ mod recovery;
 use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{
-        Candidate, MAX_FAILURES, Pool, credential_unavailable, failure_message,
-        graph_access_origin, package_repair_prompt, package_retry_prompt, transient_marker,
-        valid_msal_error, valid_origin,
+        Candidate, KeychainRestart, MAX_FAILURES, Pool, credential_unavailable, failure_message,
+        graph_access_origin, graph_keychain_failure, package_repair_prompt, package_retry_prompt,
+        transient_marker, valid_msal_error, valid_origin,
     },
     object, string,
 };
@@ -238,6 +238,9 @@ fn write_private(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value) -> Result<()> {
+    if graph_keychain_failure(failure) {
+        return Ok(());
+    }
     let dir = attempts(runs, task)?;
     fs::create_dir_all(&dir)?;
     let detail = diagnostic(&dir, task.revision, cancel);
@@ -266,13 +269,6 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     let transient = credential_unavailable(failure);
     if value["origin"].as_str().is_some_and(graph_access_origin) {
         value["transient"] = Value::Bool(transient);
-        if transient
-            && class == "KeychainError"
-            && let Some(status) = failure["keychain_status"].as_i64()
-            && i32::try_from(status).is_ok()
-        {
-            value["keychain_status"] = Value::from(status);
-        }
         if stage == "prepare"
             && class == "GateError"
             && let Some(code) = failure["msal_error"]
@@ -565,9 +561,10 @@ fn schedule(
         interval,
     };
     let mut reported_blocked = false;
+    let mut keychain_restart = KeychainRestart::default();
     std::thread::scope(|scope| {
         let mut recovery = recovery::Recovery::default();
-        while !cancel.try_exists()? {
+        'schedule: while !cancel.try_exists()? {
             emit(string("snapshot"))?;
             let snapshot = read()?;
             let mut failed =
@@ -646,14 +643,32 @@ fn schedule(
                 ("snapshot_ok", snapshot["snapshot_ok"].clone()),
                 ("free_percent", step.free.map_or(Value::Null, Value::from)),
             ]);
+            let dispatch_feedback = config["dispatch_feedback"] == true && !ids.is_empty();
             emit(object([
                 ("start", Value::Array(ids.into_iter().map(string).collect())),
                 ("status", status),
+                ("dispatch_feedback", Value::Bool(dispatch_feedback)),
                 (
                     "resume",
                     Value::Array(resumes.into_iter().map(string).collect()),
                 ),
             ]))?;
+            if dispatch_feedback {
+                // Preparation is synchronous. Check a failed fallback before
+                // the adapter starts the next candidate in the same batch.
+                loop {
+                    let failure = read()?;
+                    if failure.is_null() {
+                        break;
+                    }
+                    let restart =
+                        keychain_restart.observe(start.elapsed().as_millis().try_into()?, &failure);
+                    emit(Value::Bool(restart))?;
+                    if restart {
+                        break 'schedule;
+                    }
+                }
+            }
             wait(cancel, recovery.pause(interval));
         }
         Ok(())
@@ -1322,6 +1337,29 @@ mod tests {
     }
 
     #[test]
+    fn graph_keychain_errors_never_install_a_marker() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let cancel = runs.join("stop");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        let outage = object([
+            ("stage", string("prepare")),
+            ("exception_class", string("KeychainError")),
+            ("origin", string("credentials.py:211 graph_access")),
+            ("keychain_status", Value::from(-25308)),
+        ]);
+        for _ in 0..=MAX_FAILURES {
+            record_failure(runs, &task, &cancel, &outage).unwrap();
+        }
+        assert!(!dir.exists());
+        assert!(available(runs, &task));
+    }
+
+    #[test]
     fn credential_cooldown_survives_restart_and_reuses_only_expired_slots() {
         let workspace = tempfile::tempdir().unwrap();
         let runs = workspace.path();
@@ -1334,9 +1372,8 @@ mod tests {
         let path = marker(&dir, &task, 2);
         let mut credentials = object([
             ("stage", string("prepare")),
-            ("exception_class", string("KeychainError")),
+            ("exception_class", string("ConnectTimeout")),
             ("origin", string("credentials.py:211 graph_access")),
-            ("keychain_status", Value::from(-25308)),
             ("message", string("private")),
         ]);
         record_failure(runs, &task, &cancel, &failure()).unwrap();
@@ -1344,7 +1381,6 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         let value = CanonValue::parse(&raw).unwrap().into_value();
         assert_eq!(value["transient"], true);
-        assert_eq!(value["keychain_status"], -25308);
         assert!(!raw.contains("private"));
         assert!(!available(runs, &task));
 
@@ -1357,11 +1393,6 @@ mod tests {
             string("Microsoft requires interactive sign-in; no mailbox operation was attempted");
         record_failure(runs, &task, &cancel, &credentials).unwrap();
         assert!(!available(runs, &task));
-        assert!(
-            !fs::read_to_string(&path)
-                .unwrap()
-                .contains("keychain_status")
-        );
         expire(&path);
         assert!(available(runs, &task));
         record_failure(runs, &task, &cancel, &failure()).unwrap();

@@ -1426,7 +1426,7 @@ class GraphMailbox:
                 'saved_at':draft.get('createdDateTime'), 'conversationId':draft.get('conversationId')}
 
 
-def configured(config, root):
+def configured(config, root, *, access_token=None):
     if config.get('mailbox_adapter') != 'microsoft-graph':return None
     from pathlib import Path
     ops=json.loads((Path(root)/'tables/operations.json').read_text())
@@ -1435,7 +1435,9 @@ def configured(config, root):
     settings={**config.get('mailbox',{}),'reconciled':True, **mail_settings(config),
               'mathesis_base_url':config.get('mathesis',{}).get('base_url')}
     require(settings.get('account'), 'Configure and verify the mailbox owner')
-    return GraphMailbox(Graph(os.environ.get('OUTREACH_GRAPH_ACCESS_TOKEN')),settings)
+    if access_token is None:
+        access_token = os.environ.get('OUTREACH_GRAPH_ACCESS_TOKEN')
+    return GraphMailbox(Graph(access_token), settings)
 
 
 def _previous_attachment_refs(db, conversation):

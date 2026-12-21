@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -20,7 +21,7 @@ from urllib.request import Request, build_opener
 from .cma import NoRedirect
 from .queue import GateError, require
 
-from .location import ENGINE_REPO, settings
+from .location import ENGINE_REPO, ENGINE_ROOT, settings
 from .run_log import register_secret
 
 ENVIRONMENT = 'outreach-runtime'
@@ -41,6 +42,7 @@ def claims(token, allow_expired=False):
 TRANSIENT_STATUS = {502, 503, 504}
 RETRY_ATTEMPTS = 3
 RETRY_DELAYS = (2, 5)
+INVALID_KEYCHAIN_RECORD = -67701
 TRANSIENT_SIGN_IN = 'Microsoft requires interactive sign-in; no mailbox operation was attempted'
 RENEW_SIGN_IN = 'Microsoft sign-in must be renewed; no mailbox operation was attempted'
 
@@ -218,7 +220,41 @@ def _retryable_graph_error(error):
     return isinstance(error, (OSError, IncompleteRead)) or type(error).__name__ == 'KeychainError'
 
 
-def graph_access(cache, interactive=False, force_refresh=False):
+# Keep the response pipe separate from stdout/stderr before importing MSAL.
+_GRAPH_CHILD = """
+import os, stat, sys
+if not stat.S_ISFIFO(os.fstat(1).st_mode):
+    raise SystemExit(1)
+with os.fdopen(os.dup(1), 'wb') as pipe:
+    os.dup2(2, 1)
+    sys.path.insert(0, sys.argv[1])
+    from managed.credentials import graph_access, local_graph_cache
+    pipe.write(graph_access(local_graph_cache()).encode('ascii'))
+"""
+
+
+def _graph_child_access():
+    # Use the same venv, home and data checkout, with a fresh Security framework
+    # instance. Keep runtime credentials and transport recording out of the child.
+    env = {key: os.environ[key] for key in (
+        'HOME', 'TMPDIR', 'OUTREACH_DATA_ROOT', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE',
+    ) if key in os.environ}
+    try:
+        child = subprocess.run(
+            [sys.executable, '-I', '-c', _GRAPH_CHILD, str(ENGINE_ROOT)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if (child.returncode == 0 and 0 < len(child.stdout) <= 65536 and
+            all(33 <= byte <= 126 for byte in child.stdout)):
+        token = child.stdout.decode('ascii')
+        mask(token)
+        return token
+    return None
+
+
+def graph_access(cache, interactive=False, force_refresh=False, *, fresh_process_on_invalid_record=False):
     import msal
     config = settings('credentials')
     address = settings('mailbox')['account'].casefold()
@@ -239,6 +275,13 @@ def graph_access(cache, interactive=False, force_refresh=False):
                 SCOPES, account=accounts[0], force_refresh=force_refresh) if accounts else None
         except Exception as exc:
             if delay is None or not _retryable_graph_error(exc):
+                if (local and fresh_process_on_invalid_record and not interactive and not force_refresh and
+                        type(exc).__name__ == 'KeychainError' and
+                        getattr(exc, 'exit_status', None) == INVALID_KEYCHAIN_RECORD):
+                    token = _graph_child_access()
+                    if token is not None:
+                        return token
+                    exc.keychain_fallback_failed = True
                 raise
         else:
             transient = bool(accounts) and (

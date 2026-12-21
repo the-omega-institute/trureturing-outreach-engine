@@ -204,7 +204,7 @@ class LocalRunTests(unittest.TestCase):
         with patch('managed.affairs._live_mailbox', return_value=mailbox) as adapter, \
              patch('managed.firstcontact_history.resolve_reply') as resolve:
             prepared = local_run.prepare(row, self.ledger, {})
-        adapter.assert_called_once_with(control.ROOT, {})
+        adapter.assert_called_once_with(control.ROOT, {}, fresh_process_on_invalid_record=False)
         mailbox.begin_history_tick.assert_called_once()
         resolve.assert_called_once()
         self.assertIs(resolve.call_args.args[0], prepared)

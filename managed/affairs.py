@@ -401,7 +401,7 @@ def _owner_report_contacts(root):
     return persons, by_address, by_id
 
 
-def _live_mailbox(root, config=None):
+def _live_mailbox(root, config=None, *, fresh_process_on_invalid_record=False):
     """Build the configured read-only mailbox adapter from the local cache."""
     root = Path(root)
     if config is None:
@@ -409,19 +409,8 @@ def _live_mailbox(root, config=None):
     from .credentials import graph_access, local_graph_cache
     from .mailbox import configured
 
-    # `configured` is the single adapter boundary used by the coordinator. It
-    # consumes the runtime environment token, while local commands obtain that
-    # token from the macOS Keychain-backed MSAL cache first.
-    token = graph_access(local_graph_cache())
-    previous = os.environ.get('OUTREACH_GRAPH_ACCESS_TOKEN')
-    os.environ['OUTREACH_GRAPH_ACCESS_TOKEN'] = token
-    try:
-        return configured(config, root)
-    finally:
-        if previous is None:
-            os.environ.pop('OUTREACH_GRAPH_ACCESS_TOKEN', None)
-        else:
-            os.environ['OUTREACH_GRAPH_ACCESS_TOKEN'] = previous
+    token = graph_access(local_graph_cache(), fresh_process_on_invalid_record=fresh_process_on_invalid_record)
+    return configured(config, root, access_token=token)
 
 
 def owner_report(root=ROOT, work=None, check_mailbox=False, mailbox=None, config=None):

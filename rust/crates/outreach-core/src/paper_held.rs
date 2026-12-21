@@ -67,7 +67,12 @@ fn reply_keys(reply: &Value) -> ThreadKeys<'_> {
     let data = &reply["data"];
     let mut keys = record_keys(&inputs["thread_record"]);
     keys.insert(("thread", s(&inputs["thread_ref"]["thread_id"])));
-    keys.insert(("conversation", s(&data["draft_receipt"]["conversationId"])));
+    if let Some(conversation) = data["draft_receipt"]
+        .get("conversationId")
+        .and_then(Value::as_str)
+    {
+        keys.insert(("conversation", conversation));
+    }
     for target in [
         inputs,
         &data["thread_inputs"],
@@ -85,7 +90,8 @@ fn reply_keys(reply: &Value) -> ThreadKeys<'_> {
         keys.extend(
             array(&target["thread"])
                 .iter()
-                .map(|m| ("message", message_id(&m["internetMessageId"]))),
+                .filter_map(|m| m.get("internetMessageId"))
+                .map(|id| ("message", message_id(id))),
         );
     }
     keys.retain(|(_, id)| !id.is_empty());
@@ -515,13 +521,28 @@ fn select(
         }
     }
 
+    let authors: BTreeSet<_> = recipients
+        .iter()
+        .filter_map(|address| person(address))
+        .map(|p| s(&p["id"]))
+        .collect();
     let mut threads = Vec::new();
     for thread in array(&tables["threads"]["lines"]) {
         let sent = &thread["last_out"];
-        if !research_exchange(thread, &tables["threads"]["stage_aliases"])
-            || administrative(thread)
-            || !MESSAGE_ID_KEYS.iter().any(|k| s(&sent[*k]).contains('@'))
-            || clock(&sent["date"]) == i64::MIN
+        let disengaged = [
+            "disengagement",
+            "no_follow_up_by_email",
+            "reply_only_if_new_inbound_from",
+            "collaboration_decline",
+        ]
+        .iter()
+        .any(|key| truth(&thread[*key]));
+        // A recorded disengagement still takes precedence over a merely linked thread.
+        if !disengaged
+            && (!research_exchange(thread, &tables["threads"]["stage_aliases"])
+                || administrative(thread)
+                || !MESSAGE_ID_KEYS.iter().any(|k| s(&sent[*k]).contains('@'))
+                || clock(&sent["date"]) == i64::MIN)
         {
             continue;
         }
@@ -532,9 +553,12 @@ fn select(
         let to: Vec<_> = std::iter::once(&thread["correspondent"])
             .chain(array(&thread["co_correspondents"]))
             .map(|p| registry::address(&p["email"]))
-            .filter(|a| person(a).is_some_and(|p| contacted.contains(s(&p["id"]))))
+            .filter(|a| person(a).is_some_and(|p| authors.contains(s(&p["id"]))))
             .collect();
-        if to.is_empty() {
+        if !to
+            .iter()
+            .any(|a| person(a).is_some_and(|p| contacted.contains(s(&p["id"]))))
+        {
             continue;
         }
         let recorded = std::iter::once(&thread["id"])
@@ -586,13 +610,16 @@ fn select(
                     .any(|key| array(&thread[*key]).iter().any(|value| value == *id))
             });
         if linked || recorded {
-            threads.push((recorded, s(&thread["id"]), to));
+            threads.push((recorded, disengaged, s(&thread["id"]), to));
         }
     }
-    if threads.iter().any(|(recorded, _, _)| *recorded) {
-        threads.retain(|(recorded, _, _)| *recorded);
+    if threads.iter().any(|(recorded, ..)| *recorded) {
+        threads.retain(|(recorded, ..)| *recorded);
     }
-    let (_, thread, to) = match threads.len() {
+    let has_disengaged = threads.iter().any(|(_, disengaged, ..)| *disengaged);
+    threads.retain(|(_, disengaged, ..)| !disengaged);
+    let (_, _, thread, to) = match threads.len() {
+        0 if has_disengaged => return Ok(string("thread-disengaged")),
         0 => return Ok(string("no-research-thread")),
         1 => threads.pop().expect("one candidate"),
         _ => return Ok(string("thread-ambiguous")),
@@ -665,22 +692,38 @@ fn select(
 }
 
 fn research_exchange(thread: &Value, aliases: &Value) -> bool {
-    if let Some(explicit) = thread.get("research_exchange") {
-        return explicit == true;
-    }
     let mut stage = s(&thread["stage"]).trim();
     let mut seen = BTreeSet::new();
-    while let Some(alias) = aliases[stage].as_str() {
-        if alias.trim() == stage {
-            break;
+    let stage = loop {
+        let normalized = lower(stage);
+        if matches!(
+            normalized.as_str(),
+            "first-contact-waiting"
+                | "waiting-reply"
+                | "closed"
+                | "declined"
+                | "independent-submission"
+                | "stopped"
+        ) {
+            return false;
         }
+        let Some(alias) = aliases[stage]
+            .as_str()
+            .map(str::trim)
+            .filter(|a| *a != stage)
+        else {
+            break normalized;
+        };
         if !seen.insert(stage) {
             return false;
         }
-        stage = alias.trim();
+        stage = alias;
+    };
+    if let Some(explicit) = thread.get("research_exchange") {
+        return explicit == true;
     }
     matches!(
-        lower(stage).as_str(),
+        stage.as_str(),
         "exchange" | "joint-paper" | "joint_paper" | "joint_writing" | "collaboration" | "oeis"
     )
 }
@@ -745,6 +788,21 @@ fn administrative(thread: &Value) -> bool {
             " proofs for ",
             " publication invoice ",
             " invoice for ",
+            " invitation to review ",
+            " review request ",
+            " review invitation ",
+            " your submission ",
+            " revision requested ",
+            " revise and resubmit ",
+            " invitation to speak ",
+            " seminar invitation ",
+            " conference invitation ",
+            " call for papers ",
+            " meeting request ",
+            " schedule a meeting ",
+            " recommendation letter ",
+            " letter of recommendation ",
+            " reference letter ",
         ]
         .iter()
         .any(|phrase| subject.contains(phrase))
@@ -815,6 +873,27 @@ mod tests {
             input["replies"] = vec![reply].into();
             assert_eq!(plan(&input)?[0]["selection"]["thread_id"], "invented-older");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_legacy_reply_fields_do_not_supply_thread_keys() -> Result<()> {
+        let mut reply = outreach_canon::parse(
+            r#"{"id":"invented-legacy","state":"queued",
+                "request":{"inputs":{"thread":[null,"invented-legacy",17]}},
+                "data":{"draft_receipt":"invented-draft"}}"#,
+        )?;
+        assert!(busy_reply_keys(std::slice::from_ref(&reply), &[]).is_empty());
+        reply["request"]["inputs"]["thread"]
+            .as_array_mut()
+            .unwrap()
+            .push(object([(
+                "internetMessageId",
+                string("<invented-older@example.org>"),
+            )]));
+        assert!(
+            busy_reply_keys(&[reply], &[]).contains(&("message", "invented-older@example.org"))
+        );
         Ok(())
     }
 
@@ -932,10 +1011,8 @@ mod tests {
                 assert_eq!(selected["thread_id"], case["thread"], "{}", case["name"]);
                 let converted = &selected["converted_firstcontact"];
                 assert_eq!(converted["task_id"], row["id"]);
-                assert_eq!(
-                    converted["to"],
-                    Value::Array(vec![string("alden@example.org")])
-                );
+                let default_to = Value::Array(vec![string("alden@example.org")]);
+                assert_eq!(&converted["to"], case.get("to").unwrap_or(&default_to));
                 assert_eq!(converted["cc"], case["cc"]);
                 assert_eq!(converted["pipeline"], inputs["pipeline"]);
                 assert_eq!(converted["result"], inputs["result"]);

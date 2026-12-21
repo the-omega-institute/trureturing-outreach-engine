@@ -312,6 +312,19 @@ class PaperHeldConversionTests(unittest.TestCase):
                 self.tick(root, ledger, config)
                 self.assertEqual(ledger.tasks.get(predecessor['id'])['state'], 'superseded')
 
+    def test_malformed_legacy_reply_leaves_conversion_running(self):
+        root, ledger, config = self.fixture_ledger()
+        reply = ledger.tasks.add({**request('invented-legacy', 'invented-alden', 'reply'),
+                                  'inputs': {'thread': [None, 'invented-legacy', 17]}})
+        reply = ledger.tasks.update(reply['id'], reply['revision'], 'queued',
+                                    {**reply['data'], 'draft_receipt': 'invented-draft'})
+        self.held(ledger, 'invented-held')
+        self.tick(root, ledger, config)
+        staged = ledger.tasks.get(ledger.tasks.get('invented-held')['data']['successor'])
+        self.assertEqual(staged['state'], 'queued')
+        self.assertEqual(staged['request']['inputs']['converted_firstcontact']['task_id'], 'invented-held')
+        self.assertEqual(ledger.tasks.get(reply['id']), reply)
+
     def test_owner_close_and_unverified_stale_draft_keep_predecessor_covered(self):
         for owner_closed in (False, True):
             with self.subTest(owner_closed=owner_closed):
@@ -435,7 +448,7 @@ class PaperHeldConversionTests(unittest.TestCase):
                         self.assertIn('connects knowledge and state that this result came from it', instructions)
                     self.assertEqual(reply['request']['inputs']['converted_firstcontact'],
                                      {'task_id': old['id'], 'pipeline': inputs['pipeline'], 'result': inputs['result'],
-                                      'to': ['alden@example.org'], 'cc': case['cc']})
+                                      'to': case.get('to', ['alden@example.org']), 'cc': case['cc']})
                 elif case.get('outcome'):
                     self.assertEqual(len(rows), 1)
                     self.assertEqual(rows[0]['state'], 'held')
@@ -617,7 +630,7 @@ class PaperHeldConversionTests(unittest.TestCase):
                 box.preflight(packet, req)
             box.recipient_history.return_value = []
             for cc in ([], ['briar@example.org', 'celyn@example.org']):
-                with self.assertRaisesRegex(GateError, 'Reply-all recipients differ'):
+                with self.assertRaisesRegex(GateError, 'To/Cc differ from the converted author plan'):
                     box.preflight({**packet, 'cc': cc}, req)
             with self.assertRaisesRegex(GateError, 'has no incoming message'):
                 box.preflight(packet, {'inputs': resolved})
@@ -639,3 +652,18 @@ class PaperHeldConversionTests(unittest.TestCase):
                 box.preflight(packet, req)
             latest = {**packet, 'latest_inbound_message_id': incoming['internetMessageId']}
             self.assertEqual(box.preflight(latest, req)['recipient_exception']['basis'], 'converted-firstcontact')
+            incoming['ccRecipients'] = [addr('observer@example.org')]
+            policy = box.preflight(latest, req)
+            self.assertEqual(policy['recipient_exception']['replaced'], ['observer@example.org'])
+            self.assertFalse(mailbox.can_quote(incoming, latest['to'] + latest['cc']))
+            with self.assertRaisesRegex(GateError, 'To/Cc differ from the converted author plan'):
+                box.preflight({**latest, 'cc': ['briar@example.org', 'observer@example.org']}, req)
+
+            # An earlier participant can be on To even if the anchor omitted them.
+            sent['ccRecipients'] = [addr('briar@example.org')]
+            two_authors = {'to': ['alden@example.org', 'briar@example.org'], 'cc': ['celyn@example.org']}
+            box.recipient_history.reset_mock()
+            policy = box.preflight({**latest, **two_authors}, {
+                'inputs': {**req['inputs'], 'converted_firstcontact': two_authors}})
+            self.assertEqual(policy['recipient_exception']['added'], ['celyn@example.org'])
+            box.recipient_history.assert_called_once_with('celyn@example.org')

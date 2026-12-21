@@ -2216,7 +2216,7 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
     p["latest_inbound_message_id"] = "<invented-anchor@example.org>".into();
     p["attachments"] = Value::Array(vec![]);
     let mut incoming = inbound(&p);
-    incoming["ccRecipients"] = Value::Array(vec![]);
+    incoming["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"observer@example.org"}}]"#);
     let mut sent = message(&p);
     sent["id"] = "invented-sent".into();
     sent["internetMessageId"] = p["latest_inbound_message_id"].clone();
@@ -2226,6 +2226,18 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
     let settings = parsed(r#"{"account":"sender@example.org","reconciled":true}"#);
     let owner = response(parsed(r#"{"mail":"sender@example.org"}"#));
     for (source, outgoing) in [(incoming, false), (sent.clone(), true)] {
+        assert!(!presentation::can_quote(
+            &source,
+            &[
+                Value::from("alden@example.org"),
+                Value::from("briar@example.org")
+            ],
+        ));
+        let replaced = if outgoing {
+            Value::Array(vec![])
+        } else {
+            parsed(r#"["observer@example.org"]"#)
+        };
         let mut request = parsed(
             r#"{"inputs":{"converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}}}"#,
         );
@@ -2237,7 +2249,7 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
             Value::Array(vec![]),
             vec![
                 Value::from("briar@example.org"),
-                Value::from("celyn@example.org"),
+                Value::from("observer@example.org"),
             ]
             .into(),
         ] {
@@ -2262,10 +2274,9 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
                 |b| {
                     let result = b.preflight(&packet, &request, None);
                     if cc == p["cc"] {
-                        assert_eq!(
-                            result.as_ref().expect("accepted")["recipient_exception"]["basis"],
-                            "converted-firstcontact"
-                        );
+                        let exception = &result.as_ref().expect("accepted")["recipient_exception"];
+                        assert_eq!(exception["basis"], "converted-firstcontact");
+                        assert_eq!(exception["replaced"], replaced);
                     } else {
                         assert!(result.is_err());
                     }

@@ -39,25 +39,31 @@ retain the earlier outcome.
 
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
-explicitly link to the source, problem or result. When `research_exchange` is
-absent, the engine follows the thread table's `stage_aliases` and accepts
+explicitly link to the source, problem or result. The engine follows the
+thread table's `stage_aliases`. When `research_exchange` is absent, it accepts
 `exchange`, `joint-paper` (including `joint_paper` and `joint_writing`),
-`collaboration` and `OEIS`. Stages such as `first-contact-waiting`, `closed`,
-`declined` and `independent-submission` do not qualify through this rule.
-An explicit `research_exchange: false` excludes the thread. Administrative
+`collaboration` and `OEIS`. The stages `first-contact-waiting`, `waiting-reply`,
+`closed`, `declined`, `independent-submission` and `stopped` exclude the
+thread even with `research_exchange: true`. An explicit
+`research_exchange: false` also excludes the thread. A truthy or nonempty
+`disengagement`, `no_follow_up_by_email`, `reply_only_if_new_inbound_from`
+or `collaboration_decline` makes the thread ineligible. When the recorded
+thread is disengaged, the first contact stays held with `thread-disengaged`
+if no other recorded thread qualifies. Administrative
 metadata and subject phrases such as “decision on” and “referee report”
 also exclude a thread. Multiple qualifying candidates without a unique preferred
 thread leave the task held with `thread-ambiguous`. Hydration verifies the
 recorded letter in Sent. Original delivery handles stay with their tasks for
 reconciliation.
 
-The immutable reply request records the source result and planned To and Cc.
-Delivery requires the reviewed authors and the fresh anchor's existing
-reply-all recipients. When our Sent letter is latest, its Message-ID anchors
-the follow-up and its recipients supply the reply-all baseline. Every
+The immutable reply request records the source result and exact To and Cc.
+To contains the paper's authors who participate in the thread. Cc contains the
+remaining eligible paper coauthors with verified addresses. When our Sent
+letter is latest, its Message-ID anchors the follow-up. Quoting an inbound
+message requires every recipient to have participated in that message. Every
 planned recipient must clear owner control and active refusals of any scope.
-Each addition must also clear the first-contact checks and any
-unverified earlier send. Automatic delivery reserves both the scholar and
+Coauthors added to the anchor must also clear the first-contact checks and
+any unverified earlier send. Automatic delivery reserves both the scholar and
 each recipient/problem pair. If a recipient fails a check, the reply stays
 held with the exact reviewed recipient set and the reason recorded.
 

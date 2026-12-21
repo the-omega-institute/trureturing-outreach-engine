@@ -373,8 +373,7 @@ def reply_source(incoming, sent, converted):
 
 
 def reply_recipient_exception(packet, latest, account, thread=(), team=(), converted=None):
-    """Keep reply-all, allowing literal latest-body additions/redirects and
-    re-adding people we ourselves addressed earlier in the same thread."""
+    """Check the author plan for conversions and reply-all for ordinary replies."""
     from .registry import body_addresses
     sender = address(latest['from'])
     expected = {sender} | {address(a) for a in latest.get('toRecipients', []) + latest.get('ccRecipients', [])}
@@ -382,14 +381,21 @@ def reply_recipient_exception(packet, latest, account, thread=(), team=(), conve
     actual = set(packet['to'] + packet['cc'])
     added, removed = actual - expected, expected - actual
     if converted is not None:
+        from .paper_held import RECIPIENT_BLOCK
         planned_to, planned_cc = set(converted['to']), set(converted['cc'])
-        require(set(packet['to']) == planned_to
-                and actual == expected | planned_to | planned_cc,
-                'Reply-all recipients differ from the latest incoming message')
-        if added:
+        require(set(packet['to']) == planned_to and set(packet['cc']) == planned_cc,
+                RECIPIENT_BLOCK + 'To/Cc differ from the converted author plan')
+        participants = expected | {address(a) for m in thread if not m.get('isDraft')
+                                   for a in [m.get('from', {}), *m.get('toRecipients', []),
+                                             *m.get('ccRecipients', [])]}
+        participants.discard(account)
+        require(planned_to <= participants, RECIPIENT_BLOCK + 'a To author is absent from the conversation')
+        # Only coauthors added to the anchor need the first-contact checks.
+        added &= planned_cc
+        if added or removed:
             return {'basis': 'converted-firstcontact', 'message_id': latest.get('id'),
                     'internet_message_id': latest['internetMessageId'],
-                    'added': sorted(added), 'replaced': []}
+                    'added': sorted(added), 'replaced': sorted(removed)}
         return None
     if not added and not removed:
         return None

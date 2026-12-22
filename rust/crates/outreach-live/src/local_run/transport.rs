@@ -269,13 +269,9 @@ const BLOCKED_PATTERNS: &[&str] = &[
 ];
 
 /// NyxID matches literal substrings even in quoted arguments and comments.
-pub(super) fn first_blocked_pattern(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    BLOCKED_PATTERNS.iter().filter_map(|p| lower.find(p)).min()
-}
-
 pub fn check_command_patterns(text: &str) -> Result<()> {
-    if first_blocked_pattern(text).is_some() {
+    let lower = text.to_ascii_lowercase();
+    if BLOCKED_PATTERNS.iter().any(|p| lower.contains(p)) {
         return failure(BLOCKED_COMMAND_ERROR);
     }
     Ok(())

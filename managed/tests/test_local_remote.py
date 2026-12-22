@@ -198,6 +198,292 @@ esac
             path.write_text(script)
             path.chmod(0o700)
 
+    def release_fixture(self):
+        tag, name = 'outreach-input-invented', 'invented-draft.pdf'
+        raw = bytes(range(256)) * 45
+        (self.home / 'payload').write_bytes(raw)
+        ref = dict(release_tag=tag, name=name, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        self.row['request']['inputs']['selected'] = [ref, ref]
+        self.row['request_hash'] = control.digest(self.row['request'])
+        listing = dict(tag_name=tag, assets=[
+            dict(id=81, name='other.pdf', size=len(raw), state='uploaded'),
+            dict(id=82, name=name, size=len(raw), state='uploaded')])
+        (self.home / 'listing').write_text(json.dumps(listing))
+        gh = self.home / 'gh'
+        gh.write_text(r"""#!/bin/sh
+set -e
+test -z "$OUTREACH_REVIEW_KEY$OUTREACH_REVIEW_KEY_FILE"
+case "$*" in
+  'api repos/fixture/repo/releases/tags/outreach-input-invented')
+    echo list >> "$HOME/reads"
+    if test -f "$HOME/outage"; then echo 'gh: invented private content (HTTP 503)' >&2; exit 1; fi
+    cat "$HOME/listing" ;;
+  'api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/82')
+    echo read >> "$HOME/reads"
+    cat "$HOME/payload" ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o700)
+        proxy = """if test "$1" = proxy; then
+    touch "$HOME/redirect"
+    echo 'Proxy request failed (HTTP 302 Found):' >&2
+    exit 1
+fi
+"""
+        (self.home / 'nyxid').write_text(NYX.replace('set -e\n', 'set -e\n' + proxy, 1))
+        # Simulate the old proxy-only agent if the run starts without the selected file.
+        check = r"""
+if ! test -f assets/outreach-input-invented/invented-draft.pdf; then
+    nyxid proxy request fixture repos/fixture/repo/releases/assets/82 --stream > scratch || :
+    test ! -s scratch
+    echo '{"schema_version":1,"task_id":"job-1","outcome":"hold","report":"Source staging incomplete: HTTP 302 Found and zero file bytes","artifacts":[],"packet":null}' > result.json
+    exit 0
+fi
+cmp "$HOME/payload" assets/outreach-input-invented/invented-draft.pdf
+cp prompt.txt "$HOME/seen"
+"""
+        (self.home / 'codex').write_text(CODEX.replace('mkdir deliverables', check + 'mkdir deliverables'))
+        return ref
+
+    def run_release(self):
+        self.row['request_hash'] = control.digest(self.row['request'])
+        remote = dict(service='fixture', principal='tester', root='~/outreach-runs',
+                      poll_seconds=1, reasoning_effort='high', cancel=str(self.home / 'stop'),
+                      pool_worker=True, min_interval_ms=5)
+        local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote)
+
+    def test_private_release_staged_before_proxy_302(self):
+        ref = self.release_fixture()
+        self.row['request']['inputs']['selected'].extend([
+            dict(ref, repository='fixture/elsewhere', name='foreign'),
+            dict(ref, name='over', bytes=8 * 1024 * 1024 + 1)])
+        with redirect_stderr(io.StringIO()) as log:
+            self.run_release()
+        self.assertEqual(json.loads((self.directory / 'result.json').read_text())['outcome'], 'completed')
+        self.assertFalse((self.home / 'redirect').exists())
+        self.assertEqual((self.home / 'reads').read_text().splitlines(), ['list', 'read'])
+        text = (self.home / 'seen').read_text()
+        self.assertEqual(text, (self.directory / 'prompt.txt').read_text())
+        assets = json.loads(text.split('PRE-STAGED RELEASE INPUTS\n', 1)[1].splitlines()[0])
+        self.assertEqual(assets, [dict(tag=ref['release_tag'], name=ref['name'], bytes=ref['bytes'],
+                                       sha256=ref['sha256'], path='assets/' + ref['release_tag'] + '/' + ref['name'])])
+        self.assertIn('Only for Release inputs absent from this list', text)
+        self.assertIn('verify and use', text)
+        self.assertIn('over-cap=1', log.getvalue())
+        self.assertNotIn(ref['name'], log.getvalue())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_release_blocked_filename_is_held_before_download(self):
+        ref = self.release_fixture()
+        ref['name'] = 'invented-HaLt.pdf'
+        self.row['request_hash'] = control.digest(self.row['request'])
+        with patch.object(local_run, 'prepare', return_value=self.row):
+            log = self.assert_pool_failure('inputs', 'ReleaseInputError',
+                                           'Release input path contains a blocked pattern', transient=False)
+        self.assertNotIn(ref['name'], log.getvalue())
+        for marker in ('reads', 'args', 'redirect'):
+            self.assertFalse((self.home / marker).exists())
+
+    def test_release_second_blocked_filename_is_rejected_before_any_download(self):
+        ref = self.release_fixture()
+        self.row['request']['inputs']['selected'] = [ref, dict(ref, name='z-HaLt.pdf')]
+        with self.assertRaisesRegex(local_run.ReleaseInputError, 'blocked pattern'):
+            self.run_release()
+        for marker in ('reads', 'args', 'redirect', 'nyxid-called'):
+            self.assertFalse((self.home / marker).exists())
+        self.assertFalse((self.directory / 'remote-reservation.json').exists())
+
+    def test_release_worker_response_preserves_last_error_and_ignores_invalid_counts(self):
+        remote = dict(reasoning_effort='high')
+        attempt = {}
+        with (self.home / '.lock').open('a') as lock, patch.object(subprocess, 'run') as native:
+            def launch():
+                local_run.launch_codex(self.row, self.home, remote, None, None, lock, attempt,
+                                       release_repo=self.releases.repo)
+
+            native.return_value = subprocess.CompletedProcess(
+                [], 3, '', 'invented preamble\nRelease input temporarily unavailable\n \n')
+            with self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input temporarily unavailable$'):
+                launch()
+            self.assertEqual(attempt['stage'], 'inputs')
+            with redirect_stderr(io.StringIO()) as log:
+                for output in ('noise\n{}', '[]', 'null', '{"over_cap":true}', '{"over_cap":-1}'):
+                    native.return_value = subprocess.CompletedProcess([], 0, output, '')
+                    launch()
+            self.assertEqual(log.getvalue(), '')
+
+    def test_release_digest_failure_is_bounded_and_prevents_launch(self):
+        ref = self.release_fixture()
+        (self.home / 'payload').write_bytes(b'X' * ref['bytes'])
+        with patch.object(local_run, 'prepare', return_value=self.row):
+            log = self.assert_pool_failure('inputs', 'ReleaseInputError', 'Release input verification failed',
+                                           transient=False)
+        self.assertIn('origin', log.failures[0])
+        self.assertFalse((self.home / 'args').exists())
+        self.assertEqual((self.home / 'reads').read_text().splitlines().count('read'), 2)
+
+    def test_release_outage_uses_transient_attempt(self):
+        self.release_fixture()
+        (self.home / 'outage').touch()
+        with patch.object(local_run, 'prepare', return_value=self.row):
+            self.assert_pool_failure('inputs', 'ReleaseInputError', 'Release input temporarily unavailable',
+                                     transient=True)
+        self.assertFalse((self.home / 'args').exists())
+
+    def test_release_pool_resumes_owned_partial_upload_under_original_binding(self):
+        ref = self.release_fixture()
+        # A previous process stopped during upload, before the launch boundary.
+        # Model its durable private state and one verified prefix on the fake host.
+        self.directory.mkdir(parents=True)
+        binding = dict(task_id='job-1', task_revision=1, request_hash=self.row['request_hash'])
+        (self.directory / 'binding.json').write_text(control.canonical(binding))
+        file = dict(tag=ref['release_tag'], name=ref['name'], bytes=ref['bytes'], sha256=ref['sha256'],
+                    path='assets/' + ref['release_tag'] + '/' + ref['name'])
+        saved = dict(task_id='job-1', task_revision=1, owner='invented-owner',
+                     target_sha256=hashlib.sha256(b'fixture\0tester\0~/outreach-runs').hexdigest(),
+                     binding_sha256=control.digest(binding), pid=None, cleanup=False,
+                     staging_sha256=control.digest([self.releases.repo, [file], []]),
+                     expires_ms=int(time.time() * 1000) + 60000)
+        (self.directory / 'remote-reservation.json').write_text(json.dumps(saved))
+        run = self.remote / 'job-1-r1'
+        run.mkdir(parents=True)
+        lock = self.remote / '.job-1.lock'
+        lock.mkdir()
+        (lock / 'owner').write_text(saved['owner'])
+        (lock / 'identity').write_text(f'{run.stat().st_dev}:{run.stat().st_ino}')
+        part = lock / ('asset-' + ref['sha256'] + '.hex')
+        part.write_text((self.home / 'payload').read_bytes().hex()[:3333])
+        nyx = self.home / 'nyxid'
+        nyx.write_text(nyx.read_text().replace('touch "$HOME/nyxid-called"', '''
+case "$7" in
+    *'offset=3333'*) touch "$HOME/resumed" ;;
+    *'offset=0'*'data="'*) exit 1 ;;
+esac'''))
+        source = self.home / 'pool-source'
+        source.mkdir()
+        releases = LocalReleases()
+        ledger = control.Ledger(releases, source)
+        ledger.tasks.add(self.row['request'])
+        ledger.save(force=True)
+        ledger.tasks.close()
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if (self.directory / 'staged.json').exists() or len(steps) >= 18:
+                signal.raise_signal(signal.SIGTERM)
+        with patch.object(control, 'Releases', return_value=releases), redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertTrue((self.home / 'resumed').exists())
+        self.assertTrue((self.directory / 'staged.json').exists())
+        self.assertNotIn('exception_class', log.getvalue())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def release_offload(self, artifacts):
+        raw = control.canonical({'fields': {'request.inputs.previous_result': {'artifacts': artifacts}}}).encode()
+        (self.home / 'offload').write_bytes(raw)
+        stub = dict(release_tag='outreach-task-invented', asset='invented.json', offloaded=True,
+                    bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        self.row['request']['inputs'] = {}
+        self.row['data']['thread_inputs'] = {'earlier': stub}
+        gh = self.home / 'gh'
+        gh.write_text(gh.read_text().replace('case "$*" in', f'''case "$*" in
+  'api repos/fixture/repo/releases/tags/outreach-task-invented')
+    echo '{{"tag_name":"outreach-task-invented","assets":[{{"id":83,"state":"uploaded","size":{len(raw)},"name":"invented.json"}}]}}' ;;
+  'api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/83')
+    cat "$HOME/offload" ;;'''))
+        return stub
+
+    def test_release_blocked_nested_batch_stops_before_any_member_download(self):
+        ref = self.release_fixture()
+        self.release_offload([ref, dict(ref, name='z-HaLt.pdf')])
+        with self.assertRaisesRegex(local_run.ReleaseInputError, 'blocked pattern'):
+            self.run_release()
+        for marker in ('reads', 'args', 'redirect'):
+            self.assertFalse((self.home / marker).exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_release_offload_shares_the_task_cap_with_nested_files(self):
+        ref = self.release_fixture()
+        # Exactly 8 MiB without the stub. The stub itself consumes space too.
+        extra = dict(ref, name='z-extra.pdf', bytes=8 * 1024 * 1024 - ref['bytes'])
+        stub = self.release_offload([extra, ref, extra])
+        with redirect_stderr(io.StringIO()) as log:
+            self.run_release()
+        self.assertIn('over-cap=1', log.getvalue())
+        self.assertNotIn(extra['name'], log.getvalue())
+        self.assertEqual((self.home / 'reads').read_text().splitlines(), ['list', 'read'])
+        text = (self.home / 'seen').read_text()
+        assets = json.loads(text.split('PRE-STAGED RELEASE INPUTS\n', 1)[1].splitlines()[0])
+        self.assertEqual({a['name'] for a in assets}, {stub['asset'], ref['name']})
+        self.assertIn('Only for Release inputs absent from this list', text)
+
+    def test_release_offload_expansion_and_lost_append_reply(self):
+        ref = self.release_fixture()
+        stub = self.release_offload([ref])
+        nyx = self.home / 'nyxid'
+        nyx.write_text(nyx.read_text().replace("exec perl -MPOSIX", f'''
+case "$7" in
+    *'asset-{stub["sha256"]}.hex'*) file=stub ;;
+    *'asset-{ref["sha256"]}.hex'*) file=pdf ;;
+    *) file=other ;;
+esac
+case "$7" in
+    *'set -C'*) echo "$file create" >> "$HOME/release-commands" ;;
+    *'tmp=$(mktemp "$lock/decoded.'*) echo "$file decode" >> "$HOME/release-commands" ;;
+esac
+case "$7" in
+    *'offset=0'*'data="'*)
+        if ! test -e "$HOME/lost"; then
+            touch "$HOME/lost"
+            sh -c "$cmd" >/dev/null
+            unavailable
+        fi ;;
+esac
+exec perl -MPOSIX'''))
+        self.run_release()
+        self.assertTrue((self.home / 'lost').exists())
+        text = (self.home / 'seen').read_text()
+        assets = json.loads(text.split('PRE-STAGED RELEASE INPUTS\n', 1)[1].splitlines()[0])
+        self.assertEqual({a['name'] for a in assets}, {stub['asset'], ref['name']})
+        self.assertFalse((self.home / 'redirect').exists())
+        commands = (self.home / 'release-commands').read_text().splitlines()
+        self.assertEqual(commands, ['stub create', 'stub decode', 'pdf create', 'pdf decode'])
+
+    def test_remote_release_corruption_retries_and_never_launches(self):
+        self.release_fixture()
+        nyx = self.home / 'nyxid'
+        nyx.write_text(nyx.read_text().replace("exec perl -MPOSIX", '''
+case "$7" in
+    *'tmp=$(mktemp "$lock/decoded.'*)
+        echo attempt >> "$HOME/corrupted"
+        for part in "$HOME"/outreach-runs/.job-1.lock/asset-*.hex; do printf %s 58 > "$part"; done ;;
+esac
+exec perl -MPOSIX'''))
+        with self.assertRaisesRegex(local_run.ReleaseInputError, 'verification failed'):
+            self.run_release()
+        self.assertEqual((self.home / 'corrupted').read_text().splitlines(), ['attempt', 'attempt'])
+        self.assertFalse((self.home / 'args').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_release_transfer_refusal_suppresses_provider_text(self):
+        ref = self.release_fixture()
+        nyx = self.home / 'nyxid'
+        reject = r'''
+case "$7" in
+    *'offset=0'*'data="'*)
+        echo 'Error: /ssh/fixture/exec failed (HTTP 403 Forbidden): {"error":"forbidden","error_code":1002,"message":"Validation error: invented private content"}' >&2
+        exit 1 ;;
+esac
+'''
+        nyx.write_text(nyx.read_text().replace("retry=", reject + "retry=", 1))
+        with patch.object(local_run, 'prepare', return_value=self.row):
+            log = self.assert_pool_failure('inputs', 'ReleaseInputError', 'Release input transfer failed',
+                                           http_status=403, error_code=1002, transient=False)
+        self.assertNotIn(ref['name'], log.getvalue())
+        self.assertFalse((self.home / 'args').exists())
+
     def test_cli_remote_stages_locally_once_and_refreshes_old_preamble(self):
         (self.directory / 'deliverables').mkdir(parents=True)
         (self.directory / 'deliverables/stale').write_text('previous')
@@ -215,7 +501,7 @@ esac
         self.assertEqual(text.count('nyxid proxy request example-read '), 6)
         self.assertNotIn('nyxid proxy request api-github-pat ', text)
         self.assertIn('Accept: application/octet-stream', text)
-        self.assertIn('resolves the asset redirect server-side', text)
+        self.assertNotIn('resolves the asset redirect server-side', text)
         self.assertIn('contents/$path?ref=$sha', text)
         args = (self.home / 'args').read_text().splitlines()
         self.assertEqual(args[-1], local_run.RUN_INSTRUCTION)

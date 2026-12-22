@@ -15,8 +15,8 @@ use outreach_core::{
 };
 use outreach_live::local_run::{
     BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
-    RESERVATION, RemotePreflight, Reservation, Result, Run, check_command_patterns, monotonic,
-    repair_members, safe_id, wait, wall_time,
+    RESERVATION, ReleaseFailure, RemotePreflight, Reservation, Result, Run, check_command_patterns,
+    monotonic, repair_members, safe_id, wait, wall_time,
 };
 use std::{
     collections::BTreeSet,
@@ -246,7 +246,7 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
         .filter(|s| {
             matches!(
                 *s,
-                "prepare" | "remote" | "parse" | "preserve" | "stage" | "cleanup"
+                "prepare" | "remote" | "inputs" | "parse" | "preserve" | "stage" | "cleanup"
             )
         })
         .unwrap_or("remote");
@@ -263,7 +263,12 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     if let Some(origin) = failure["origin"].as_str().filter(|s| valid_origin(s)) {
         value["origin"] = string(origin);
     }
-    let transient = credential_unavailable(failure);
+    let input = stage == "inputs" && class == "ReleaseInputError";
+    let transient = credential_unavailable(failure)
+        || (input && value["message"] == "Release input temporarily unavailable");
+    if input {
+        value["transient"] = Value::Bool(transient);
+    }
     if value["origin"].as_str().is_some_and(graph_access_origin) {
         value["transient"] = Value::Bool(transient);
         if transient
@@ -284,7 +289,7 @@ fn record_failure(runs: &Path, task: &Candidate, cancel: &Path, failure: &Value)
     }
     // Only the matching worker can supply a provider diagnosis. Never copy
     // arbitrary fields from a file in a run directory into the marker.
-    let worker = matches!(stage, "remote" | "cleanup")
+    let worker = matches!(stage, "remote" | "inputs" | "cleanup")
         && detail
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() <= 4096);
@@ -509,11 +514,22 @@ fn supersede_parsed(dir: &Path) -> Result<()> {
 }
 
 fn available(runs: &Path, task: &Candidate) -> bool {
+    safe_id(&task.id)
+        && runs
+            .join(&task.id)
+            .join(RESERVATION)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && attempts_available(runs, task)
+        && unlocked(&runs.join(&task.id))
+}
+
+fn attempts_available(runs: &Path, task: &Candidate) -> bool {
     let Ok(attempts) = attempts(runs, task) else {
         return false;
     };
     let dir = runs.join(&task.id);
-    if dir.join(RESERVATION).symlink_metadata().is_ok() || dir.join("staged.json").exists() {
+    if dir.join("staged.json").exists() {
         return false;
     }
     let mut expired = false;
@@ -525,7 +541,7 @@ fn available(runs: &Path, task: &Candidate) -> bool {
             _ => {}
         }
     }
-    unlocked(&dir)
+    true
 }
 
 // Advisory preflight only. execute() holds the definitive flock through staging.
@@ -668,7 +684,9 @@ fn schedule(
             }
             let step = pool.step(
                 start.elapsed().as_secs(),
-                ordered.into_iter().filter(|task| available(&runs, task)),
+                ordered
+                    .into_iter()
+                    .filter(|task| available(&runs, task) || recovery.resuming.contains(task)),
                 &active,
                 &failed.retry_after,
                 || {
@@ -814,7 +832,10 @@ fn run() -> Result<()> {
     }
     let cancel = Path::new(required("cancel")?);
     let mut exec = Nyx::new(required("service")?, required("principal")?);
-    if request["action"] == "pool" || request["pool_worker"] == true {
+    if request["action"] == "pool"
+        || request["pool_worker"] == true
+        || (request["action"] == "run" && request["min_interval_ms"].is_u64())
+    {
         let spacing = request["min_interval_ms"].as_u64().unwrap_or(500);
         exec = exec.limited(cancel, Duration::from_millis(spacing));
     }
@@ -834,6 +855,13 @@ fn run() -> Result<()> {
         };
         if request["binding"]["task_id"] != saved.id {
             return Err("Remote result identity changed".into());
+        }
+        if saved.resumable(
+            &directory,
+            &exec.target(required("root")?),
+            &request["binding"],
+        ) {
+            return Ok(());
         }
         let host = recovery::Host {
             exec: &exec,
@@ -863,7 +891,8 @@ fn run() -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("Missing run token")?;
-    let runner = Run {
+    let saved = Reservation::load(&directory)?;
+    let mut runner = Run {
         exec: &exec,
         directory: &directory,
         root: required("root")?,
@@ -883,6 +912,14 @@ fn run() -> Result<()> {
             .ok_or("Invalid timeout")?,
         token,
     };
+    if let Some(record) = &saved
+        && record.resumable(&directory, &exec.target(runner.root), &binding)
+    {
+        runner.token = &record.owner;
+        runner.deadline = runner
+            .deadline
+            .min(monotonic() + record.expires.saturating_sub(wall_time()));
+    }
     let detail = || attempt_dir(&directory).map(|dir| diagnostic(&dir, runner.revision, cancel));
     if let Ok(path) = detail() {
         let _ = fs::remove_file(path);
@@ -911,7 +948,12 @@ fn run() -> Result<()> {
         _ => return Err("Invalid package repair seed".into()),
     };
     supersede_parsed(&directory)?;
-    let result = runner.execute_with_repair(&argv, repair.as_deref());
+    let result = runner.execute_with_inputs(
+        &argv,
+        repair.as_deref(),
+        request["release_repo"].as_str().unwrap_or_default(),
+        &request["release_inputs"],
+    );
     issues::observe(
         &directory,
         &Candidate {
@@ -929,9 +971,17 @@ fn run() -> Result<()> {
             .or_else(|| error.source()?.downcast_ref())
         && let Ok(path) = detail()
     {
-        let _ = write_diagnostic(&path, class, request["pool_worker"] == true);
+        let _ = write_diagnostic(
+            &path,
+            class,
+            request["pool_worker"] == true || error.is::<ReleaseFailure>(),
+        );
     }
-    result
+    let omitted = result?;
+    if omitted > 0 {
+        emit(object([("over_cap", omitted.into())]))?;
+    }
+    Ok(())
 }
 
 fn report(result: Result<()>) -> ExitCode {
@@ -939,6 +989,10 @@ fn report(result: Result<()>) -> ExitCode {
         if let Some(cleanup) = error.downcast_ref::<CleanupUnconfirmed>() {
             eprintln!("{cleanup}");
             return ExitCode::from(2);
+        }
+        if let Some(input) = error.downcast_ref::<ReleaseFailure>() {
+            eprintln!("{input}");
+            return ExitCode::from(3);
         }
         if let Some(preflight) = error.downcast_ref::<RemotePreflight>() {
             eprintln!("{preflight}");

@@ -40,15 +40,25 @@ GitHub connection instructions.
 """ + LOCAL_OUTPUT
 
 REMOTE_RUNTIME = """REMOTE CODEX RUNTIME:
-Use the existing NyxID GitHub connection for all GitHub reads, including
-historical pins, Git trees, Contents API, blobs and private task Release assets.
-Use API reads only. Follow the commit, tree, blob and integrity
-checks below. For Contents and Releases use these additional GET requests.
+PRE-STAGED RELEASE INPUTS
+[]
+The listed private Release files are already present at their workspace paths.
+Before any Release read, verify and use each listed file. Match the exact private
+repository, tag and name to the task (asset on offload stubs). Require a regular
+file, no links in the path, and recheck exact bytes and SHA-256 against both this
+list and the request or verified offload. This satisfies all download instructions
+below, including nested references. A listed file missing or failing verification
+requires a "Source staging incomplete:" hold. Never include inputs in deliverables.
+Use the existing NyxID GitHub connection for GitHub API reads. Follow all pinned
+commit, tree, blob and workflow checks below. For Contents use this GET request.
 {route} "repos/$repo/contents/$path?ref=$sha"{via} --output json
+Only for Release inputs absent from this list (including files that did not
+fit the shared 8 MiB staging budget),
+use the selected proxy connection and the staging failure rules below.
 {route} "repos/$repo/releases/tags/$release_tag"{via} --output json
 Select the exact asset by name from the private repository's Release. Use its
-numeric asset_id and a new scratch file inside this workspace. The proxy
-resolves the asset redirect server-side. Every asset read requires --stream.
+numeric asset_id and a new scratch file inside this workspace. A redirect with
+no bytes is a failed read. Every proxy asset read requires --stream.
 An asset read without --stream is invalid, even for JSON or text.
 {route} "repos/$repo/releases/assets/$asset_id"{via} -H "Accept: application/octet-stream" --stream > "$scratch"
 Verify the exact byte size and SHA-256 before use. Do not follow redirects,
@@ -58,6 +68,10 @@ apply the staging failure rules below.
 
 NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
 KEYCHAIN_RESTART_STATUS = 75
+
+
+class ReleaseInputError(RuntimeError):
+    """Bounded native Release staging failure."""
 
 
 class CleanupUnconfirmed(RuntimeError):
@@ -580,7 +594,7 @@ def native_package(directory, action, **fields):
 
 
 def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repair_seed=None,
-                 session=None, repair=None):
+                 session=None, repair=None, release_repo=None):
     attempt['stage'] = 'remote'
     check_cancelled(cancel)
     events = directory / 'codex.jsonl'
@@ -591,8 +605,26 @@ def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repa
     if remote:
         cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
         request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout, 'repair_seed': repair_seed}
+        # Include the short-note prompt's sibling context for complete local
+        # input coverage. Its current projection carries no Release descriptors.
+        request.update(release_repo=release_repo, release_inputs=[
+            row['request']['inputs'], *(row['data'].get(key) for key in
+                ('thread_inputs', 'mailbox_history', 'sibling_inventory', 'prompt_offload'))])
         process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
                                  capture_output=True, **launch)
+        if process.returncode == 3:
+            attempt['stage'] = 'inputs'
+            lines = process.stderr.strip().splitlines()
+            message = lines[-1].strip() if lines else 'Release input staging failed'
+            raise ReleaseInputError(message)
+        if process.returncode == 0 and process.stdout:
+            try:
+                native_output = json.loads(process.stdout)
+            except (ValueError, RecursionError):
+                native_output = {}
+            count = native_output.get('over_cap') if isinstance(native_output, dict) else None
+            if type(count) is int and count > 0:
+                print(f'Release inputs over-cap={count}', file=sys.stderr)
         if process.returncode == 2:
             message = (process.stderr or '').strip()
             if not message.startswith('Remote cleanup unconfirmed for '):
@@ -696,7 +728,8 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         deadline = time.monotonic() + timeout if not remote and timeout is not None else None
         if retry or not result_path.exists():
             launch_codex(row, directory, remote, timeout, cancel, lock, attempt,
-                         repair_seed=retry['seed'] if retry else None)
+                         repair_seed=retry['seed'] if retry else None,
+                         release_repo=releases.repo if remote else None)
         from .publication import InvalidPackage
         repaired = False
         while True:

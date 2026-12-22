@@ -1,7 +1,8 @@
 //! First-turn convenience copy. The task request and pinned trees remain authoritative.
 use crate::{Value, object, s, string};
 use outreach_canon::{canonical, digest, parse, sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use unicode_normalization::UnicodeNormalization;
 
 pub const CAP: usize = 8 * 1024 * 1024;
 // Keep time for the native build, the intent checkpoint and the CMA write.
@@ -35,7 +36,6 @@ fn asset(value: &Value, repo: &str) -> Option<Value> {
         .any(|field| value.get(*field).is_some_and(|v| v != repo))
         || !component(tag)
         || !component(name)
-        || size > CAP as u64
         || sha.len() != 64
         || !sha.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -51,6 +51,113 @@ fn asset(value: &Value, repo: &str) -> Option<Value> {
     ]))
 }
 
+// Both transports select the same untrusted request descriptors. The local
+// runner can send regular files separately, without tar padding or Git proofs.
+fn visit(inputs: &Value, repo: &str, receive: &mut impl FnMut(Value, bool)) {
+    match inputs {
+        Value::Array(items) => {
+            for item in items {
+                visit(item, repo, receive);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(a) = asset(inputs, repo) {
+                receive(a, inputs["offloaded"] == true);
+            }
+            for item in fields.values() {
+                visit(item, repo, receive);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+pub struct ReleasePlan {
+    pub files: BTreeMap<String, Value>,
+    pub offloads: BTreeSet<String>,
+    omitted: BTreeMap<String, Value>,
+    paths: BTreeMap<String, String>,
+    used: u64,
+}
+
+impl ReleasePlan {
+    pub fn over_cap(&self) -> usize {
+        self.omitted.len()
+    }
+
+    /// Return the newly selected paths so the transport can preflight each batch.
+    pub fn include(&mut self, inputs: &Value, repo: &str) -> Result<Vec<String>> {
+        let mut conflict = false;
+        let mut batch = BTreeMap::new();
+        visit(inputs, repo, &mut |a, offloaded| {
+            let path = s(&a["path"]).to_owned();
+            // The worker volume may be case insensitive.
+            if self
+                .paths
+                .entry(path.to_lowercase().nfd().collect())
+                .or_insert_with(|| path.clone())
+                != &path
+            {
+                conflict = true;
+            }
+            batch
+                .entry(path)
+                .and_modify(|(old, expand): &mut (Value, bool)| {
+                    conflict |= old != &a;
+                    *expand |= offloaded;
+                })
+                .or_insert((a, offloaded));
+        });
+        if conflict {
+            return Err("Conflicting Release inputs");
+        }
+        // Sort each discovery by path. A verified offload can reveal new
+        // files, but cannot displace an earlier selection or reset the cap.
+        let mut added = Vec::new();
+        for (path, (asset, offloaded)) in batch {
+            if let Some(old) = self.files.get(&path).or_else(|| self.omitted.get(&path)) {
+                if old != &asset {
+                    return Err("Conflicting Release inputs");
+                }
+            } else {
+                let size = asset["bytes"].as_u64().unwrap();
+                if size > CAP as u64 - self.used {
+                    self.omitted.insert(path, asset);
+                    continue;
+                }
+                self.used += size;
+                self.files.insert(path.clone(), asset);
+                added.push(path.clone());
+            }
+            if offloaded && self.files.contains_key(&path) {
+                self.offloads.insert(path);
+            }
+        }
+        Ok(added)
+    }
+}
+
+pub fn release_asset_id(listing: &Value, input: &Value) -> Option<u64> {
+    if listing["tag_name"] != input["tag"] {
+        return None;
+    }
+    let mut matches = listing["assets"]
+        .as_array()?
+        .iter()
+        .filter(|a| a["name"] == input["name"]);
+    let asset = matches.next()?;
+    if matches.next().is_some()
+        || asset["state"] != "uploaded"
+        || asset["size"] != input["bytes"]
+        || (!asset["digest"].is_null()
+            && asset["digest"] != format!("sha256:{}", s(&input["sha256"])))
+    {
+        return None;
+    }
+    asset["id"].as_u64().filter(|n| *n > 0)
+}
+
 pub fn assets(
     inputs: &Value,
     repo: &str,
@@ -58,33 +165,19 @@ pub fn assets(
     mut manifest_len: usize,
     omissions: &mut Vec<&'static str>,
 ) -> Result<Vec<Value>> {
-    fn collect(v: &Value, repo: &str, map: &mut BTreeMap<String, Option<Value>>) {
-        match v {
-            Value::Array(items) => {
-                for item in items {
-                    collect(item, repo, map);
-                }
-            }
-            Value::Object(fields) => {
-                if let Some(a) = asset(v, repo) {
-                    // Omit ambiguous references even if a later duplicate agrees.
-                    map.entry(s(&a["path"]).to_owned())
-                        .and_modify(|old| {
-                            if old.as_ref() != Some(&a) {
-                                *old = None;
-                            }
-                        })
-                        .or_insert(Some(a));
-                }
-                for item in fields.values() {
-                    collect(item, repo, map);
-                }
-            }
-            _ => {}
-        }
-    }
     let mut map = BTreeMap::new();
-    collect(inputs, repo, &mut map);
+    visit(inputs, repo, &mut |a, _| {
+        if a["bytes"].as_u64().unwrap() <= CAP as u64 {
+            // Omit ambiguous references even if a later duplicate agrees.
+            map.entry(s(&a["path"]).to_owned())
+                .and_modify(|old: &mut Option<Value>| {
+                    if old.as_ref() != Some(&a) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(a));
+        }
+    });
     // Reserve the manifest header and account for JSON array growth and tar padding.
     left = left.checked_sub(512).ok_or("over-cap")?;
     if manifest_len.next_multiple_of(512) > left {
@@ -360,6 +453,99 @@ mod tests {
         for name in ["review.json", "synthetic-tag", "file name"] {
             assert!(component(name));
         }
+    }
+
+    #[test]
+    fn pool_selection_is_literal_scoped_and_accepts_the_exact_cap() {
+        let entry = object([
+            ("release_tag", string("sample")),
+            ("asset", string("offload.json")),
+            ("offloaded", true.into()),
+            ("bytes", CAP.into()),
+            ("sha256", string(sha256(b"x").to_uppercase())),
+        ]);
+        let mut plan = ReleasePlan::default();
+        for (field, value) in [
+            ("repo", string("fixture/foreign")),
+            ("repository", string("fixture/foreign")),
+            ("release_tag", string("../escape")),
+            ("asset", string("*")),
+            ("bytes", Value::Null),
+            ("sha256", string("x")),
+        ] {
+            let mut invalid = entry.clone();
+            invalid[field] = value;
+            plan.include(&invalid, "fixture/repo").unwrap();
+        }
+        assert!(plan.files.is_empty());
+        let mut big = entry.clone();
+        big["asset"] = string("large");
+        big["bytes"] = (CAP + 1).into();
+        let inputs = Value::Array(vec![entry.clone(), entry.clone(), big]);
+        plan.include(&inputs, "fixture/repo").unwrap();
+        assert_eq!(plan.over_cap(), 1);
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.offloads.contains("assets/sample/offload.json"));
+        let mut conflict = entry;
+        conflict["bytes"] = 2.into();
+        assert!(plan.include(&conflict, "fixture/repo").is_err());
+    }
+
+    #[test]
+    fn release_plan_caps_the_sum_and_routes_later_files_over_budget() {
+        let asset = |name: &str, size: usize| {
+            object([
+                ("release_tag", string("sample")),
+                ("name", string(name)),
+                ("bytes", size.into()),
+                ("sha256", string(sha256(name.as_bytes()))),
+            ])
+        };
+        let mib = 1024 * 1024;
+        let repo = "fixture/repo";
+        let a = asset("a", 5 * mib);
+        let mut b = asset("b", 5 * mib);
+        b["offloaded"] = true.into();
+        let mut plan = ReleasePlan::default();
+        let batch = Value::Array(vec![b.clone(), a.clone(), a.clone(), b.clone()]);
+        assert_eq!(plan.include(&batch, repo).unwrap(), ["assets/sample/a"]);
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.files.contains_key("assets/sample/a"));
+        assert!(plan.offloads.is_empty());
+        assert_eq!(plan.over_cap(), 1);
+
+        // A later offload can repeat both decisions and fill the exact
+        // remainder. Even a lexically earlier file cannot evict a.
+        let nested = Value::Array(vec![a, b, asset("0", 4 * mib), asset("c", 3 * mib)]);
+        assert_eq!(plan.include(&nested, repo).unwrap(), ["assets/sample/c"]);
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.used, CAP as u64);
+        assert_eq!(plan.over_cap(), 2);
+        assert!(plan.offloads.is_empty());
+        assert!(plan.include(&asset("b", 1), repo).is_err());
+    }
+
+    #[test]
+    fn id_is_taken_only_from_the_exact_release_member() {
+        let mut listing = parse(r#"{"tag_name":"example","assets":[{"id":19,"state":"uploaded","name":"draft","size":9}]}"#).unwrap();
+        let input = parse(r#"{"tag":"example","name":"draft","bytes":9}"#).unwrap();
+        assert_eq!(release_asset_id(&listing, &input), Some(19));
+        for (field, value) in [
+            ("name", string("Draft")),
+            ("size", 8.into()),
+            ("id", 0.into()),
+            ("state", string("open")),
+        ] {
+            let mut other = listing.clone();
+            other["assets"][0][field] = value;
+            assert_eq!(release_asset_id(&other, &input), None);
+        }
+        listing["tag_name"] = string("wrong");
+        assert_eq!(release_asset_id(&listing, &input), None);
+        listing["tag_name"] = string("example");
+        let repeated = listing["assets"][0].clone();
+        listing["assets"].as_array_mut().unwrap().push(repeated);
+        assert_eq!(release_asset_id(&listing, &input), None);
     }
 
     #[test]

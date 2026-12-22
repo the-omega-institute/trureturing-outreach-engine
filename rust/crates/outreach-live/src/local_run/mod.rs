@@ -1,5 +1,7 @@
 //! Only the Codex invocation crosses this port. The ledger, signing key and
 //! publication clients are deliberately absent from its inputs.
+mod release_inputs;
+pub use release_inputs::ReleaseFailure;
 mod reservation;
 pub use reservation::{RESERVATION, Recovered, Reservation};
 #[cfg(test)]
@@ -7,6 +9,8 @@ mod tests;
 mod transfer;
 pub use transfer::{MAX_REPAIR_BYTES, repair_members};
 mod transport;
+use outreach_canon::{Value, digest};
+use outreach_core::inputs_bundle::ReleasePlan;
 use std::{
     fmt, fs, io,
     path::Path,
@@ -213,6 +217,7 @@ test -d "$nyxid_dir" || exit 42"#
     esac
     exit 0
 }}
+perl -e 'binmode STDIN; binmode STDOUT; exit(pack("H*", "61") ne "a")' 2>/dev/null || {{ echo missing-hex-decoder; exit 0; }}
 mkdir -p "$root"
 if ! mkdir "$lock" 2>/dev/null; then
     if test -d "$lock" && test ! -L "$lock" && test ! -L "$lock/owner" &&
@@ -243,6 +248,9 @@ run_identity > "$lock/identity"
             }
             "missing-state" => {
                 Err(RemotePreflight("Remote NyxID state directory is missing").into())
+            }
+            "missing-hex-decoder" => {
+                Err(RemotePreflight("Remote Perl hex decoder is unavailable").into())
             }
             "partial" => failure("Incomplete remote reservation"),
             "foreign" => Err(self.unconfirmed(FOREIGN).into()),
@@ -515,6 +523,17 @@ fi
     }
 
     pub fn execute_with_repair(&self, argv: &[String], seed: Option<&Path>) -> Result<()> {
+        self.execute_with_inputs(argv, seed, "", &Value::Null)
+            .map(drop)
+    }
+
+    pub fn execute_with_inputs(
+        &self,
+        argv: &[String],
+        seed: Option<&Path>,
+        repo: &str,
+        inputs: &Value,
+    ) -> Result<usize> {
         self.check_active()?;
         // Validate raw fields before path normalization or nested shell quoting.
         for value in [self.root, self.id, self.token]
@@ -528,22 +547,63 @@ fi
         let launch = self.launch_script(argv)?;
         transport::wrapped_command(&launch)?;
         transport::wrapped_command(&self.cleanup_script(Some(u32::MAX))?)?;
-        if Reservation::load(self.directory)?.is_some() {
-            return failure("Remote task is already reserved");
-        }
-        self.supersede_deliverables()?;
-        let mut record = Reservation::create(self)?;
-        let reservation = self.reserve();
-        if reservation
-            .as_ref()
-            .is_err_and(|error| error.is::<RemotePreflight>() || error.is::<CleanupUnconfirmed>())
+        let mut plan = ReleasePlan::default();
+        let selection = release_inputs::include(&mut plan, inputs, repo);
+        let identity = digest(&Value::Array(vec![
+            repo.into(),
+            Value::Array(plan.files.values().cloned().collect()),
+            Value::Array(plan.offloads.iter().cloned().map(Value::from).collect()),
+        ]))?;
+        let (mut record, reservation) = if let Some(mut record) = Reservation::load(self.directory)?
         {
-            record.clear(self.directory)?;
-            return reservation;
-        }
+            let binding = outreach_canon::parse_unique(&fs::read_to_string(
+                self.directory.join("binding.json"),
+            )?)?;
+            if record.owner != self.token
+                || record.id != self.id
+                || record.revision != self.revision
+                || !record.resumable(self.directory, &self.exec.target(self.root), &binding)
+            {
+                return failure("Remote task is already reserved");
+            }
+            // Never retry an uncertain launch as input staging.
+            self.checked(r#"test ! -e "$lock/launch" && test ! -e "$lock/pid" || exit 1"#)
+                .map_err(|e| record.pending(self.directory, e))?;
+            // A rejected selection still owes cleanup of this owned upload.
+            (record, selection)
+        } else {
+            selection?;
+            self.supersede_deliverables()?;
+            let record = Reservation::create(self)?;
+            let reservation = self.reserve();
+            if reservation.as_ref().is_err_and(|error| {
+                error.is::<RemotePreflight>() || error.is::<CleanupUnconfirmed>()
+            }) {
+                record.clear(self.directory)?;
+                return reservation.map(|_| 0);
+            }
+            (record, reservation)
+        };
         let mut launching = false;
         let result = (|| {
             reservation?;
+            if record.staging.as_ref().is_some_and(|old| old != &identity) {
+                return Err(ReleaseFailure::Verification.into());
+            }
+            let mut omitted = plan.over_cap();
+            if !plan.files.is_empty() {
+                record.staging = Some(identity);
+                record.save(self.directory)?;
+                omitted = self.stage_releases(repo, plan).map_err(|e| {
+                    if e.is::<ReleaseFailure>() {
+                        e
+                    } else {
+                        Box::new(ReleaseFailure::Transfer(e))
+                    }
+                })?;
+                record.staging = None;
+                record.save(self.directory)?;
+            }
             self.upload_with_repair(seed)?;
             self.check_active()?;
             launching = true;
@@ -562,7 +622,8 @@ fi
                 if self.cancel.exists() {
                     let _ = self.download(false);
                 }
-            })
+            })?;
+            Ok(omitted)
         })();
         // A launch, poll or download may have succeeded remotely. Never
         // destroy the only copy of a possible result on transport exhaustion.

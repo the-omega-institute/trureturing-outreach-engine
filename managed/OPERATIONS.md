@@ -752,10 +752,11 @@ expansion on the remote machine.
 The operator needs a logged-in NyxID CLI. The remote account needs Codex,
 Node and `nyxid` on its login PATH, NyxID access to the selected GitHub connection,
 `/bin/zsh`, `nohup`, Perl with POSIX, `ps`, `tar`, `shasum`, `base64`,
-`head` and `tail`. Before creating a reservation or uploading inputs, the
-executor checks for `nyxid` and its state directory in the remote login
-shell. A missing prerequisite fails the run locally. The check makes no
-GitHub request and shares the reservation call.
+`head` and `tail`. Before creating a reservation the executor checks for
+`nyxid` and its state directory in the remote login shell and tests Perl's
+`pack("H*", ...)` in the shell that decodes uploads. A missing prerequisite
+fails the run locally. The check makes no GitHub request and shares the
+reservation call.
 
 Remote Codex keeps the `workspace-write` sandbox with network access.
 Its only added writable root is the remote account's `$HOME/.nyxid`, or
@@ -765,10 +766,21 @@ Same-machine tasks with a pinned `policy_revision` also use NyxID for
 GitHub reads and get the corresponding local directory. Tasks using the
 local `gh` preamble and the separate letter polish get no additional root.
 
-The remote prompt uses sequential GitHub API reads
-through NyxID for pinned commits, trees, Contents, blobs and private task
-Releases. For example, after resolving the exact Release asset ID, use the
-selected connection and its configured user service ID when present.
+The local worker uses its authenticated `gh` session to stage selected private
+Release files at `assets/<tag>/<name>`. Each task has one 8 MiB budget for
+the sum of the raw file sizes, including JSON offloads. The worker considers
+the initial paths in sorted order, then each newly verified offload's paths
+in sorted order. Duplicate references count once. Files that do not fit
+are left for the agent, and smaller files can use the remaining space.
+The worker reports only the number omitted as `Release inputs over-cap=N`.
+It verifies exact size and SHA-256 locally and remotely. The remote prompt
+lists the staged files and requires verification before use. A listed file
+that fails verification requires a hold.
+
+The remote prompt uses sequential GitHub API reads through NyxID for pinned
+commits, trees, Contents, blobs and unlisted Release inputs, including files
+that exceeded the remaining budget. After resolving the exact Release asset
+ID, use the selected connection and its configured user service ID when present.
 
 ```sh
 nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
@@ -777,7 +789,7 @@ nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
 ```
 
 Omit `--via-service` and its value if the connection has no selected ID.
-The proxy resolves GitHub's asset redirect server-side. An asset read
+An HTTP 302 with no bytes is a failed read. An asset read
 without `--stream` is invalid, including for JSON and text. It can alter
 binary bytes or append a newline. Verify size and SHA-256 before using the
 asset. Never follow a browser download link or forward a credential.
@@ -791,16 +803,21 @@ and cleanup before reserving and checks every command before sending it.
 Keep the remote root short if it contains many quotes.
 
 NyxID also rejects case-insensitive substrings anywhere in that command,
-including in words, comments, quoted paths and base64 data. Spaces match
+including in words, comments, quoted paths and arguments. Spaces match
 literally. The patterns observed on 18 December 2026 were `dd if=`, `mkfs`,
 `shutdown`, `reboot`, `halt`, `init 0`, `rm -rf /` and `:(){ :|:& };:`.
 For example, a task ID containing `xHaLtx` matches `halt`. The executor rejects
 blocked IDs, remote roots and launch arguments locally before reservation.
+It checks every initially selected Release tag and filename before reserving
+the run. It checks each batch discovered in a verified JSON offload before
+requesting any member of that batch. A match stops staging and records
+the fixed reason `Release input path contains a blocked pattern`.
 The pool reports and skips affected task IDs before probing memory, leaving
 other workers running. The server list can grow. Keep `BLOCKED_PATTERNS`
 in `local_run/transport.rs` in sync with
 confirmed new rules.
 
+Direct remote `run` commands also use the configured minimum interval.
 All pool workers, the scheduler's memory probe and recovery workers share
 one timing file beside the pool's private cancellation file. The interval
 is in milliseconds (1 to 60,000). At the default the pool starts at most
@@ -827,11 +844,23 @@ root. Before the first reservation call, it atomically saves an owner-only
 `remote-reservation.json` under the task's private local directory. It holds
 the original random owner, destination and binding digests, revision,
 deadline and recovery state. The helper records the PID once known. Keep
-this file private. Never recreate it from a remote lock. Only
-`binding.json`, `context.json` and `prompt.txt` go up, in one
-compressed archive. The executor fills the remaining command budget with
-base64 data, ending a part inside the first blocked match if needed. Each
-part is installed atomically at a fixed-width byte offset. A transient
+this file private. Never recreate it from a remote lock.
+
+The executor uploads each selected Release file separately. While a surviving
+worker holds the local task lock, a restarted pool leaves the reservation
+alone and counts the occupied slot without charging a failure. An eligible
+pre-launch restart can reuse a verified file or resume a partial upload
+after checking the exact hex prefix by SHA-256. Every append checks its
+offset. The worker decodes a temporary file and verifies it before rename.
+The executor then sends `binding.json`, `context.json` and `prompt.txt`
+in one compressed archive, along with any package repair seed.
+Both uploads use two lowercase hex digits per byte and reserve at least
+128 bytes of the command limit. An 8 MiB file takes about 2,413 data calls
+with a short root and task ID, or about 20 minutes of dispatch slots at
+500 ms each. Multiple files add setup, partial chunks and verification calls.
+Actual time also depends on latency, shared use and retries.
+
+Each archive part is installed atomically at a fixed-width hex offset. A transient
 failure such as HTTP 429, HTTP 503 or a timeout retries only that part,
 up to five times with backoff within the run deadline. If the write landed
 but the reply was lost, the retry checks the bytes already at that offset.

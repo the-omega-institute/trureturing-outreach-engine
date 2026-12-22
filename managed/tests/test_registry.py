@@ -621,6 +621,7 @@ class RegistryTests(unittest.TestCase):
     def test_returned_packet_cannot_add_an_unchecked_cc(self):
         self.register()
         packet = json.loads((Path(__file__).parent / 'fixtures/letter.json').read_text())
+        packet['body'] = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
         packet['to'] = ['a@example.invalid']; packet['cc'] = []
         row = {'id': 'job-1', 'kind': 'firstcontact', 'request': self.contact_request()}
         result = {'schema_version': 1, 'task_id': 'job-1', 'outcome': 'completed',

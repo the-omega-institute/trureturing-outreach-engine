@@ -3695,6 +3695,12 @@
     "mathesis-collected_noncanonical_files_queue_signed_version_and_finish-3"
   ],
   "test_collection.CollectionTests.test_python_first_cases": [
+    "collection-firstcontact-valid",
+    "collection-firstcontact-opening",
+    "collection-firstcontact-cc",
+    "collection-firstcontact-previous",
+    "collection-firstcontact-previous-cc",
+    "collection-firstcontact-previous-current",
     "collection-chain-global",
     "collection-chain-global-saved",
     "collection-chain-free-group",

@@ -177,6 +177,21 @@ pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
     if let Some(m) = GITHUB.find(message) {
         return m.as_str().to_owned();
     }
+    // Only complete gate diagnostics may enter a private attempt marker.
+    if stage == "preserve" && class == "GateError" {
+        static FIRSTCONTACT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"\AFirst-contact greeting (?:title differs from the registry for",
+                r"|is missing (?:Dr\.|Professor|an untitled)) [\p{L}\p{M}’'‐‑-]+\z"
+            ))
+            .unwrap()
+        });
+        if message == crate::results::opening_phrase_error()
+            || (message.len() <= 128 && FIRSTCONTACT.is_match(message))
+        {
+            return message.to_owned();
+        }
+    }
     for reason in [
         "Workflow changed",
         "A local executor is already running this task",
@@ -425,6 +440,31 @@ mod tests {
             assert_eq!(reason, expected);
             assert!(reason.len() <= 128);
             assert!(!reason.contains(char::is_control));
+        }
+    }
+
+    #[test]
+    fn firstcontact_failure_markers_allow_only_complete_reasons() {
+        for reason in [
+            "First-contact opening must keep 'connects knowledge'",
+            "First-contact greeting title differs from the registry for Révec",
+            "First-contact greeting is missing Dr. Rowan",
+            "First-contact greeting is missing Professor Rowan",
+            "First-contact greeting is missing an untitled Rowan",
+        ] {
+            assert_eq!(failure_message("preserve", "GateError", reason), reason);
+            assert_eq!(
+                failure_message(
+                    "preserve",
+                    "GateError",
+                    &format!("{reason}@example.invalid")
+                ),
+                PRESERVE_FAILURE
+            );
+            assert_eq!(
+                failure_message("preserve", "GateError", &format!("{reason} extra text")),
+                PRESERVE_FAILURE
+            );
         }
     }
 

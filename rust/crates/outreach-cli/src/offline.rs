@@ -744,6 +744,49 @@ fn pinned_binding(
     }
     Ok(v)
 }
+/// Resolve only locally available historical compose policies, once per pin.
+/// Offline replay and the shadow tick use the same filesystem-free core.
+pub(super) fn firstcontact_pins(
+    root: &Path,
+    snapshot: &Value,
+    tables: &mut Value,
+    workflow: &dyn Fn(&str) -> outreach_canon::Result<Value>,
+) {
+    if !root.join(".git").exists() {
+        return;
+    }
+    let current = std::cell::OnceCell::new();
+    let blobs: std::collections::BTreeSet<_> = array(&snapshot["tasks"]["rows"])
+        .iter()
+        .filter(|row| {
+            row["kind"] == "firstcontact"
+                && !row["data"]["result"].is_object()
+                && matches!(
+                    s(&row["state"]),
+                    "queued" | "credit-wait" | "failed" | "held" | "running" | "admitting"
+                )
+        })
+        .filter(|row| {
+            current
+                .get_or_init(|| workflow("firstcontact").ok())
+                .as_ref()
+                .is_some_and(|hash| hash != &row["request"]["workflow_hash"])
+        })
+        .filter_map(|row| outreach_core::results::firstcontact_policy_blob(&row["request"]))
+        .collect();
+    for blob in blobs {
+        if let Ok(output) = std::process::Command::new("git")
+            .args(["--no-lazy-fetch", "cat-file", "blob", &blob])
+            .current_dir(root)
+            .output()
+            && output.status.success()
+            && let Ok(text) = std::str::from_utf8(&output.stdout)
+            && let Ok(policy) = outreach_canon::parse(text)
+        {
+            tables["firstcontact_pins"][&blob] = policy;
+        }
+    }
+}
 fn environment_files(root: &Path, engine: &Path) -> Result<(Value, Value)> {
     let mut config = optional_json(&root.join("config.json"))?;
     if config.is_null() {
@@ -821,8 +864,10 @@ fn replay(
     if !args.is_empty() {
         return Err("Unexpected replay arguments".into());
     }
-    let (tables, config) = environment_files(root, engine)?;
+    let (mut tables, config) = environment_files(root, engine)?;
     let wf = |kind: &str| workflow_value(kind, root, engine);
+    let snapshot = Ledger::open(snapshot)?.replay_snapshot()?;
+    firstcontact_pins(root, &snapshot, &mut tables, &wf);
     let environment = Environment {
         config,
         tables,
@@ -845,14 +890,7 @@ fn replay(
         })();
         read.map_err(|_| outreach_canon::Error::new("Recorded artifact is unavailable"))
     };
-    let ledger = Ledger::open(Path::new(&snapshot))?;
-    let mut replay = Replay::new(
-        ledger.replay_snapshot()?,
-        generation,
-        now,
-        &environment,
-        &resource,
-    );
+    let mut replay = Replay::new(snapshot, generation, now, &environment, &resource);
     replay.restore()?;
     let manifest = inputs.join("assets.json");
     let metadata = if manifest.is_file() {

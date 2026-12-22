@@ -428,18 +428,24 @@ ENDINGS = {
 }
 
 
-def closing_guard(kind, original, polished):
-    """A first contact whose draft passes the closing gate must still pass it after polishing."""
+def closing_guard(kind, original, polished, packet=None, row=None):
+    """A first contact whose draft passes the body gate must still pass it after polishing."""
     if kind != 'firstcontact':
         return None
-    try:
-        control.firstcontact_review_body_gate(original)
-    except ValueError:
-        return None  # The draft already fails; the review reports it unchanged.
-    try:
-        control.firstcontact_review_body_gate(polished)
-    except ValueError as exc:
-        return str(exc)
+    # Preserve any passing current draft, and also protect a valid in-flight
+    # draft whose older opening or closing would already fail today's review.
+    checks = [{}]
+    if row is not None and control.older_firstcontact(row):
+        checks.append({'older': row})
+    for options in checks:
+        try:
+            control.firstcontact_review_body_gate(original, packet, **options)
+        except ValueError:
+            continue
+        try:
+            control.firstcontact_review_body_gate(polished, packet, **options)
+        except ValueError as exc:
+            return str(exc)
     return None
 
 
@@ -518,7 +524,7 @@ def polish_guard(original, polished):
     return missing
 
 
-def polish(result, directory, env, kind='reply', cancel=None):
+def polish(result, directory, env, kind='reply', cancel=None, row=None):
     """Last step for every letter: one Codex pass over the full thread context."""
     packet = result.get('packet')
     if result.get('outcome') != 'completed' or not isinstance(packet, dict) or not packet.get('body'):
@@ -554,7 +560,7 @@ def polish(result, directory, env, kind='reply', cancel=None):
         (directory / 'polish' / 'skipped.txt').write_text('Guard kept the original body; missing: ' +
                                                          ', '.join(missing) + '\n')
         return result
-    closing = closing_guard(kind, packet['body'], body)
+    closing = closing_guard(kind, packet['body'], body, packet, row)
     if closing:
         (directory / 'polish' / 'skipped.txt').write_text('Guard kept the original body; ' + closing + '\n')
         return result
@@ -582,7 +588,7 @@ def normalize_result(raw, row, directory, cancel):
             if 'alias_of' in patch: patch['alias_of'] = None
             patch['new_contact'] = None
     if row['kind'] in {'reply', 'firstcontact'}:
-        raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel)
+        raw = polish(raw, directory, env_without_review_key(), row['kind'], cancel, row)
     return raw
 
 
@@ -724,6 +730,10 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             if retry:
                 text += '\n\n' + retry['prompt'] + '\n'
             prompt_path.write_text(text)
+        if row['kind'] == 'firstcontact' and not prompt_path.is_symlink():
+            # Keep the original compose context for local checks only. The
+            # immutable request and the signed result context stay unchanged.
+            row = {**row, 'data': {**row['data'], 'prompt': prompt_path.read_text()}}
         events = directory / 'codex.jsonl'
         deadline = time.monotonic() + timeout if not remote and timeout is not None else None
         if retry or not result_path.exists():
@@ -927,7 +937,7 @@ def pool_adapter(args, kinds, releases, opts):
             message = getattr(error, 'github_diagnostic', None) or (error.args[0] if error.args else '')
         # The scheduler pipe is UTF-8. Even a surrogate-escaped filename
         # from an exception must not break reporting for the rest of a batch.
-        message = message[:1024].encode('ascii', 'replace').decode() if isinstance(message, str) else ''
+        message = message[:1024].encode('utf-8', 'replace').decode() if isinstance(message, str) else ''
         failed.append({**key, **fields, 'message': message})
         log = {'task_id': key['id'], 'revision': key['revision'], **fields}
         if stage == 'preserve' and name == 'InvalidPackage':

@@ -10,7 +10,7 @@ from . import recording, cma_journal, inputs_bundle
 import argparse
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
-from functools import cache
+from functools import cache, lru_cache
 import hashlib
 import hmac
 from itertools import zip_longest
@@ -29,9 +29,10 @@ import zipfile
 from urllib.error import HTTPError, URLError
 
 from .cma import CMA, output_text
+from .firstcontact_greeting import firstcontact_greeting_gate, firstcontact_salutations
 from .correspondence import enabled as correspondence_priority, linked_contacts
 from .github_diagnostics import stderr_failure as github_failure
-from .queue import canonical, digest, require
+from .queue import GateError, canonical, digest, require
 from .mail_domains import home_domains
 from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_MISMATCH, WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH, matches_workflow,
                     LEGACY_SOURCE_PIN, LEGACY_STAGING_REPORT, SOURCE_STAGING_UNAVAILABLE, owners, policy_mismatch_hold, source_staging_hold,
@@ -49,6 +50,8 @@ from .prior_work_issues import BACKFILL_PREFIX as PRIOR_WORK_BACKFILL
 from .location import DATA_ROOT as ROOT, DATA_REPO as REPO, DATA_BRANCH, ENGINE_ROOT, ENGINE_REPO, load_config, settings, source_head
 from .policy import committed_text, policy_text, verify_commit
 
+FIRSTCONTACT_OPENING_PHRASE = 'connects knowledge'
+FIRSTCONTACT_CLOSING_ERROR = 'First-contact closing must use the required invitation, paragraphs and signature'
 TAG='outreach-control'
 MAIL_PACKET_MAX_BYTES=25*1024*1024
 RESULT_REPAIR_LIMIT=2
@@ -1296,8 +1299,14 @@ Use source_revision for pinned reads of private tables. Required paths by pin:""
         digest_env = 'env -u OUTREACH_DATA_ROOT'
     paths = agent_paths(policy_revision)
     identity = settings('identity')
-    private_inputs = canonical({'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
-                                'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'})
+    private_context = {'repository': REPO, 'branch': DATA_BRANCH, 'identity': identity,
+                       'mathesis_url': settings('mathesis')['base_url'].rstrip('/') + '/'}
+    if row['kind'] == 'firstcontact':
+        inputs = effective_inputs(context)
+        addresses = inputs.get('recipient_emails') or [*inputs.get('to', []), *inputs.get('cc', [])]
+        if addresses:
+            private_context['registry_salutations'] = firstcontact_salutations(addresses, ROOT)
+    private_inputs = canonical(private_context)
     return (('HOLDING-POOL TRIAGE: The tagged judgment contract in inputs.instructions governs this '
              'research task. Return triage_actions under that contract; write no letter, manuscript or mail packet.\n')
             if row['kind']=='research' and row['request']['inputs'].get('kind_tag')=='triage' else '') + '''Execute this single Outreach task at the pinned repository revision.
@@ -1845,24 +1854,91 @@ def packet_artifact(result):
     return matches[0]
 
 
-def firstcontact_review_body_gate(body):
-    policy=json.loads(workflow_text('firstcontact/workflow.json',None))
-    _, _, prose=body.strip().partition('\n')  # Skip the salutation.
-    opening=re.split(r'\n\s*\n',prose.lstrip(),maxsplit=1)[0].casefold()
-    identity = settings('identity')
-    require(all(term in opening for term in (*identity['firstcontact_opening_terms'],
-        'https://github.com/the-omega-institute/trureturing','https://www.trureturing.org/',
-        'ai orchestration','connect','lean')),'First-contact opening is missing required content')
-    compose=next(step['instructions'] for step in policy['steps'] if step['id']=='compose')
-    ending=next((rule for rule in compose if rule.startswith('Ending:')), '')
-    paragraphs=re.search(r'Closing paragraph 1: (.+) Closing paragraph 2: (.+) No work-plan paragraph',ending)
-    require(paragraphs is not None,'First-contact closing requirements are missing from the workflow')
-    mathesis_url = settings('mathesis')['base_url'].rstrip('/') + '/'
-    closing='\n\n'.join((policy['closing_suffix_exact'],
-                         *(paragraph.replace('[configured Mathesis URL]', mathesis_url)
-                           for paragraph in paragraphs.groups()), policy['signature_exact'].replace('[configured firstcontact_signature]',
-                                                           identity['firstcontact_signature'])))
-    require(body.rstrip().endswith(closing),'First-contact closing must use the required invitation, paragraphs and signature')
+def older_firstcontact(row):
+    pin = row['request'].get('workflow_hash')
+    return isinstance(pin, str) and pin != workflow('firstcontact')
+
+
+def _original_context(row):
+    """The immutable prompt carries the exact identity and URL given at admission."""
+    prompt = row.get('data', {}).get('prompt')
+    if not isinstance(prompt, str):
+        return {}
+    _, _, line = prompt.partition('PRIVATE DATA LOCATIONS AND IDENTITY:\n')
+    if not line:
+        return {}
+    try:
+        context = json.loads(line.partition('\n')[0])
+    except ValueError:
+        return {}
+    return context if isinstance(context, dict) else {}
+
+
+@lru_cache(maxsize=32)
+def _firstcontact_policy_at_pin(root, revision, split):
+    """Read only an existing local policy blob. Shallow snapshots may lack it."""
+    if not (root / '.git').exists() or not re.fullmatch('[0-9a-f]{40}', revision):
+        return {}
+    path = ('policy/' if split else '') + 'managed/firstcontact/workflow.json'
+    try:
+        result = recording.run(['git', '--no-lazy-fetch', 'cat-file', 'blob', f'{revision}:{path}'],
+                               cwd=root, capture_output=True)
+        policy = json.loads(result.stdout) if result.returncode == 0 else {}
+    except (OSError, ValueError):
+        return {}
+    return policy if isinstance(policy, dict) else {}
+
+
+def _firstcontact_closing(policy, identity, mathesis_url):
+    compose = next((step['instructions'] for step in policy.get('steps', []) if step['id'] == 'compose'), [])
+    ending = next((rule for rule in compose if rule.startswith('Ending:')), '')
+    paragraphs = re.search(r'Closing paragraph 1: (.+) Closing paragraph 2: (.+) No work-plan paragraph', ending)
+    if not paragraphs or not policy.get('closing_suffix_exact') or not policy.get('signature_exact'):
+        return None
+    signature = identity.get('firstcontact_signature')
+    if ('[configured firstcontact_signature]' in policy['signature_exact'] and not signature or
+            '[configured Mathesis URL]' in paragraphs[0] and not mathesis_url):
+        return None
+    return '\n\n'.join((policy['closing_suffix_exact'],
+                        *(p.replace('[configured Mathesis URL]', mathesis_url or '') for p in paragraphs.groups()),
+                        policy['signature_exact'].replace('[configured firstcontact_signature]', signature or '')))
+
+
+def firstcontact_review_body_gate(body, packet=None, root=None, *, older=None):
+    root = ROOT if root is None else root
+    greeting, _, prose = body.strip().partition('\n')
+    paragraphs = re.split(r'\n\s*\n', prose.lstrip(), maxsplit=4)
+    opening = paragraphs[0].casefold()
+    if older is None:
+        require(re.search(r'(?<!\w)' + re.escape(FIRSTCONTACT_OPENING_PHRASE) + r'(?!\w)', opening),
+                f"First-contact opening must keep '{FIRSTCONTACT_OPENING_PHRASE}'")
+        identity = settings('identity')
+        terms = identity['firstcontact_opening_terms']
+    else:
+        context = _original_context(older)
+        identity = context.get('identity') or {}
+        terms = identity.get('firstcontact_opening_terms', [])
+    require(all(term in opening for term in (*terms, 'https://github.com/the-omega-institute/trureturing',
+        'https://www.trureturing.org/', 'ai orchestration', 'connect', 'lean')),
+        'First-contact opening is missing required content')
+    if packet is not None:
+        firstcontact_greeting_gate(greeting, [*packet['to'], *packet['cc']], root)
+    if older is None:
+        policy = json.loads(workflow_text('firstcontact/workflow.json', None))
+        url = settings('mathesis')['base_url'].rstrip('/') + '/'
+        closing = _firstcontact_closing(policy, identity, url)
+        require(closing is not None, 'First-contact closing requirements are missing from the workflow')
+    else:
+        request = older['request']
+        pin = request.get('policy_revision') or request.get('source_revision') or ''
+        policy = _firstcontact_policy_at_pin(root, pin, bool(request.get('policy_revision')))
+        closing = _firstcontact_closing(policy, identity, context.get('mathesis_url'))
+        if closing is None:
+            # A replay or shallow checkout can lack the old compose template.
+            # Retain the invitation, two paragraphs and recorded signature.
+            closing = identity.get('firstcontact_signature', '')
+            require(len(paragraphs) >= 5, FIRSTCONTACT_CLOSING_ERROR)
+    require(body.rstrip().endswith(closing), FIRSTCONTACT_CLOSING_ERROR)
 
 
 def edited_review_result(row, body):
@@ -1876,17 +1952,16 @@ def edited_review_result(row, body):
     require(len(raw)<=MAIL_PACKET_MAX_BYTES,'Edited mail packet exceeds 25 MiB')
     require(not re.search(r'—|(?<!\S)–|–(?!\S)',body),
             'Edited body must not use em or en dashes as sentence punctuation')
-    if row['kind']=='firstcontact':firstcontact_review_body_gate(body)
     sha=hashlib.sha256(raw).hexdigest()
     artifact={'release_tag':'outreach-task-'+row['id'],'name':'reviewed-packet-'+sha+'.json',
               'role':'mail-packet','bytes':len(raw),'sha256':sha}
     artifacts=[a for a in original['artifacts'] if a['role']!='mail-packet']+[artifact]
     result={**original,'packet':packet,'artifacts':artifacts}
-    validate_result(result,row,allow_packet_artifact=False)
+    validate_result(result,row,allow_packet_artifact=False,review_edit=True)
     return result,artifact,raw
 
 
-def validate_result(result,row,*,allow_packet_artifact=True):
+def validate_result(result,row,*,allow_packet_artifact=True,review_edit=False):
     fields={'schema_version','task_id','outcome','report','artifacts','packet'}
     registry_allowed = (row['kind'] == 'reply' and
                         effective_inputs(row).get('reply_source_direction') != 'outgoing') or (
@@ -2069,6 +2144,19 @@ def validate_result(result,row,*,allow_packet_artifact=True):
             require(not inputs.get('user_decision_ever') or result['packet']['user_decision_ever'],
                     'A revision cannot clear user-decision history')
         if row['kind']=='firstcontact':
+            packet = result['packet']
+            if not review_edit and older_firstcontact(row):
+                # Collect under either complete contract. Keep the pinned
+                # repair reason if neither accepts the draft.
+                try:
+                    firstcontact_review_body_gate(packet['body'], packet, older=row)
+                except GateError as pinned:
+                    try:
+                        firstcontact_review_body_gate(packet['body'], packet)
+                    except GateError:
+                        raise pinned from None
+            else:
+                firstcontact_review_body_gate(packet['body'], packet)
             history=row.get('data',{}).get('mailbox_history')
             if history is not None:
                 require(history.get('complete') is True, 'Fresh first-contact mailbox history is incomplete')

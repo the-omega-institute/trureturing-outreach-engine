@@ -34,10 +34,11 @@ def fixture(root):
     (root / 'tables').mkdir()
     config = location.example_config()
     config['paused'] = True
-    config['identity']['firstcontact_opening_terms'] = ['synthetic author', 'synthetic proof']
+    config['identity']['firstcontact_opening_terms'] = ['synthetic author', 'synthetic proof', control.FIRSTCONTACT_OPENING_PHRASE]
     config['identity']['firstcontact_signature'] = 'Synthetic Author\nSynthetic Test Affiliation'
     for name, value in {'config.json': config, 'tables/contacts.json': {'contacts': [
-            {'id': 'scholar-a', 'name': 'Synthetic Professor', 'email': 'a@example.invalid', 'problem_ids': ['p1']}]},
+            {'id': 'scholar-a', 'name': 'Alden Synthetic', 'email': 'a@example.invalid', 'problem_ids': ['p1'],
+             'salutation': {'verified': True, 'title': 'Professor', 'evidence_url': 'https://example.invalid/a'}}]},
             'tables/refusals.json': {'refusals': []}, 'tables/decisions.json': {}, 'tables/threads.json': {'lines': []},
             'tables/submissions.json': {'papers': []}, 'tables/results.json': {'results': []}}.items():
         (root / name).write_text(canonical(value))
@@ -79,9 +80,11 @@ def fixture(root):
     closing = '\n\n'.join([policy['closing_suffix_exact'], *(p.replace('[configured Mathesis URL]', config['mathesis']['base_url'].rstrip('/') + '/') for p in paragraphs.groups()),
                               policy['signature_exact'].replace('[configured firstcontact_signature]', config['identity']['firstcontact_signature'])])
     first_body = 'Dear Professor Synthetic,\n\n' + ' '.join(config['identity']['firstcontact_opening_terms'] + [
-        'https://github.com/the-omega-institute/trureturing', 'https://www.trureturing.org/', 'ai orchestration', 'connect', 'lean']) + '\n\n' + closing
+        'https://github.com/the-omega-institute/trureturing', 'https://www.trureturing.org/', 'ai orchestration', 'lean']) + '\n\n' + closing
     first_packet = {k: v for k, v in packet.items() if k not in ('thread_id', 'latest_inbound_message_id', 'user_decision_ever')}
-    first_packet.update(kind='firstcontact', problem_ids=['p1'], body=first_body)
+    # The pending packet predates title enforcement. Only the corrected edit may pass.
+    first_packet.update(kind='firstcontact', problem_ids=['p1'],
+                        body=first_body.replace('Professor Synthetic', 'Alden Synthetic'))
     row = add('edited-firstcontact', 'firstcontact', 'awaiting-review', {'result': {**result, 'task_id': 'edited-firstcontact', 'packet': first_packet}})
     req = row['request']; req['inputs'] = {'recipient_emails': ['a@example.invalid'], 'to': ['a@example.invalid'], 'cc': []}
     tasks.db.execute('UPDATE tasks SET request=?,request_hash=? WHERE id=?', (canonical(req), digest(req), row['id']))
@@ -323,6 +326,14 @@ def main():
         scenarios += [('close', [('decision', sign(close))]), ('edit', [('review', sign(edit))]),
                       ('firstcontact-edit', [('review', sign(rows['first_edit']))]),
                       ('all-families', list(envelopes.items())), ('duplicate-event', [('review', envelopes['review']), ('review', envelopes['review'])])]
+        first = rows['first_edit']
+        plain = {k: v for k, v in first.items() if k != 'edited_body'}
+        scenarios.append(('firstcontact-plain', [('review', sign(plain))]))
+        for label, old, new in [('opening', 'connects knowledge', 'connects results'),
+                                ('title', 'Professor Synthetic', 'Dr. Synthetic'),
+                                ('bare', 'Professor Synthetic', 'Alden Synthetic')]:
+            changed = {**first, 'edited_body': first['edited_body'].replace(old, new)}
+            scenarios.append(('firstcontact-' + label, [('review', sign(changed))]))
         for name in ['held_review', 'parked_review']:
             for verdict in ['PASS', 'BOUNCE', 'HOLD']:
                 scenarios.append((name + '-' + verdict, [('review', sign({**rows[name], 'verdict': verdict}))]))
@@ -389,6 +400,12 @@ def main():
             directory = folder / label
             write_inputs(directory, values)
             expected, actual = compare(snapshot, directory, root, KEY, passes=4, generation=7, now=NOW)
+            if label == 'firstcontact-edit':
+                assert not expected['errors'][0], label
+            if label in {'firstcontact-opening', 'firstcontact-plain', 'firstcontact-title', 'firstcontact-bare'}:
+                reason = ("First-contact opening must keep 'connects knowledge'" if label == 'firstcontact-opening'
+                          else 'First-contact greeting title differs from the registry for Synthetic')
+                assert reason in str(expected['errors'][0]), label
             if canonical(expected) != canonical(actual):
                 # Synthetic diagnostics only. The private script never emits diffs.
                 for key in expected:

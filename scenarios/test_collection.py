@@ -121,7 +121,43 @@ def deferral_cases():
         yield c
 
 
+def firstcontact_cases():
+    contacts = json.loads((ROOT/'rust/parity/firstcontact_body.json').read_text())['contacts'][:2]
+    packet = json.loads((ROOT/'managed/tests/fixtures/letter.json').read_text())
+    packet.update(to=[contacts[0]['email']], cc=[contacts[1]['email']])
+    body = (ROOT/'managed/tests/fixtures/firstcontact.txt').read_text().replace(
+        'Professor Example', 'Professor Rowan and Dr. Vale')
+    previous = body.replace('connects knowledge', 'connects papers').replace(
+        'Example Research Group', 'Example Library').replace('More broadly,', 'In this project,')
+    for label, text in [('valid', body), ('opening', body.replace('connects knowledge', 'connects results')),
+                        ('cc', body.replace('Dr. Vale', 'Professor Vale')),
+                        ('previous', previous), ('previous-cc', previous.replace('Dr. Vale', 'Prof. Vale')),
+                        ('previous-current', body)]:
+        case = base('firstcontact-' + label)
+        task = row(case)
+        case['workflow'] = control.workflow('firstcontact')
+        case['config']['kinds'] = {'firstcontact': True}
+        case['config']['mathesis'] = case['installation']['mathesis']
+        task['kind'] = 'firstcontact'
+        task['request'].update(kind='firstcontact', workflow_hash=case['workflow'],
+            inputs=dict(to=packet['to'], cc=packet['cc'], recipient_emails=packet['to']+packet['cc']))
+        if label.startswith('previous'):
+            task['request'].update(workflow_hash='b'*64, policy_revision='c'*40)
+            identity = {'firstcontact_opening_terms': ['example library'],
+                        'firstcontact_signature': previous.rstrip().split('\n\n')[-1]}
+            task['data']['prompt'] = 'PRIVATE DATA LOCATIONS AND IDENTITY:\n' + canonical({
+                'identity': identity, 'mathesis_url': case['config']['mathesis']['base_url'].rstrip('/') + '/'})
+        task['request_hash'] = digest(task['request'])
+        for table, records in [('contacts', contacts), ('refusals', [])]:
+            case['initial_files']['tables/'+table+'.json'] = base64.b64encode(
+                canonical({table:records}).encode()).decode()
+        case['provider']['result'].update(packet=dict(packet, body=text),
+            routing=dict(mail='auto', questions=[], independent_submission=None))
+        yield case
+
+
 def candidates():
+    yield from firstcontact_cases()
     from chain_order import collection_cases
     yield from collection_cases()
     yield from deferral_cases()
@@ -673,6 +709,10 @@ class CollectionTests(unittest.TestCase):
             with self.subTest(case=case['id']):
                 stored=json.loads((ROOT/'scenarios/cases'/(case['id']+'.json')).read_text())
                 self.assertEqual(capture(case),stored)
+                if case['id'] == 'collection-firstcontact-previous-current':
+                    task = stored['expected_final_rows']['tasks']['rows'][0]
+                    self.assertEqual(task['state'], 'awaiting-review')
+                    self.assertEqual(task['request'], row(case)['request'])
 
 if __name__=='__main__':
     if sys.argv[1:]==['--extract']:extract()

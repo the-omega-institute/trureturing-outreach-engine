@@ -4524,5 +4524,20 @@
   "test_shortnote_reopen.ShortnoteReopenTests.test_inherited_attachment_blocks_send_and_draft_save": [
     "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_inherited_attachment_blocks_send_and_draft_save-1",
     "delivery-test_shortnote_reopen-ShortnoteReopenTests-test_inherited_attachment_blocks_send_and_draft_save-2"
+  ],
+  "test_bounces.BounceRegistryTests.test_incomplete_machine_records_enrich_only_exact_matches": [
+    "intake-test_bounces-BounceRegistryTests-test_incomplete_machine_records_enrich_only_exact_matches-1"
+  ],
+  "test_bounces.BounceRegistryTests.test_null_retained_bounce_saves_cursor_and_notice": [
+    "intake-test_bounces-BounceRegistryTests-test_null_retained_bounce_saves_cursor_and_notice-1"
+  ],
+  "test_bounces.BounceRegistryTests.test_nullable_retained_inventory_uses_default_expiry": [
+    "intake-test_bounces-BounceRegistryTests-test_nullable_retained_inventory_uses_default_expiry-1"
+  ],
+  "test_bounces.BounceRegistryTests.test_undated_notice_survives_a_full_sample": [
+    "intake-test_bounces-BounceRegistryTests-test_undated_notice_survives_a_full_sample-1"
+  ],
+  "test_mailbox_triage.TriageTests.test_null_sent_time_cannot_hide_a_dated_answer": [
+    "intake-test_mailbox_triage-TriageTests-test_null_sent_time_cannot_hide_a_dated_answer-1"
   ]
 }

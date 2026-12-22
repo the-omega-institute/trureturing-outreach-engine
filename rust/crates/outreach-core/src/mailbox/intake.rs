@@ -46,6 +46,12 @@ struct Intake {
 fn key(m: &Value) -> String {
     canonical(&message_key(m)).unwrap_or_default()
 }
+fn present(mut row: Value) -> Value {
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|_, v| !v.is_null());
+    }
+    row
+}
 fn insert(rows: &mut Vec<(String, Value)>, key: String, value: Value) {
     if let Some(old) = rows.iter_mut().find(|v| v.0 == key) {
         old.1 = value;
@@ -103,7 +109,7 @@ impl Intake {
             annotation["category_reason"] =
                 string("Unsupported thread attachments need operator selection");
         }
-        let mut row = fields(m, &META[..10]);
+        let mut row = present(fields(m, &META[..10]));
         row["intake_reason"] = string(reason);
         merge(&mut row, &annotation);
         merge(&mut row, &details);
@@ -205,7 +211,7 @@ impl Intake {
             ],
         );
         v["intake_reason"] = string("machine_notice");
-        self.notices.push(v);
+        self.notices.push(present(v));
     }
     fn bounce(&mut self, m: &Value) {
         if !self.bounce_keys.insert(key(m)) {
@@ -235,10 +241,14 @@ impl Intake {
         v["reason"] = string("bounce");
         v["recipient"] = recipient.clone();
         v["original_recipient"] = recipient;
-        self.bounces.push(v);
+        self.bounces.push(present(v));
     }
-    fn enrich(&self, m: &Value, box_: &mut impl Mailbox) -> StageResult<Value> {
-        if m.get("body").is_some() || !box_.supports("research_thread") {
+    fn enrich(&self, m: &Value, box_: &mut impl Mailbox, incomplete: bool) -> StageResult<Value> {
+        if (!incomplete && !m["body"].is_null())
+            || !truth(&m["conversationId"])
+            || (!truth(&m["internetMessageId"]) && !truth(&m["id"]))
+            || !box_.supports("research_thread")
+        {
             return Ok(m.clone());
         }
         let thread = match box_.read(Read::Thread(s(&m["conversationId"]).into())) {
@@ -246,14 +256,14 @@ impl Intake {
             Err(e) if !e.is_interruption() => return Ok(m.clone()),
             Err(e) => return Err(e),
         };
-        Ok(array(&thread)
-            .iter()
-            .find(|v| {
-                (truth(&m["internetMessageId"]) && v["internetMessageId"] == m["internetMessageId"])
-                    || (truth(&m["id"]) && v["id"] == m["id"])
-            })
-            .cloned()
-            .unwrap_or(m.clone()))
+        let mut enriched = m.clone();
+        if let Some(row) = array(&thread).iter().find(|v| {
+            (truth(&m["internetMessageId"]) && v["internetMessageId"] == m["internetMessageId"])
+                || (truth(&m["id"]) && v["id"] == m["id"])
+        }) {
+            merge(&mut enriched, &present(row.clone()));
+        }
+        Ok(enriched)
     }
     fn stage(
         &mut self,
@@ -571,7 +581,11 @@ pub fn advance(
         since: s(&since).into(),
         through: cutoff.clone(),
     })?;
-    let mut incoming = array(&previous["unmapped"]).to_vec();
+    let mut incoming: Vec<_> = array(&previous["unmapped"])
+        .iter()
+        .cloned()
+        .map(present)
+        .collect();
     incoming.extend_from_slice(array(&inbox));
     let persons = crate::registry::people(&r.environment.tables)?;
     let sent = if box_.supports("sent_snapshot") {
@@ -608,17 +622,15 @@ pub fn advance(
         live: truth(&live).then(|| instant(&live)),
         retained: array(&previous["unmapped"]).iter().map(key).collect(),
         pending: vec![],
-        covered: array(&previous["covered"])
-            .iter()
-            .map(|v| (key(v), v.clone()))
-            .collect(),
+        covered: vec![],
         no_task,
         holds: array(&previous["unmapped"])
             .iter()
             .filter(|m| {
-                m["intake_reason"] == ATTACHMENTS
+                truth(&m["conversationId"])
+                    && m["intake_reason"] == ATTACHMENTS
                     && !m["checked_at"].is_null()
-                    && m.get("attachment_issues").is_some()
+                    && !m["attachment_issues"].is_null()
             })
             .map(|m| {
                 (
@@ -639,19 +651,31 @@ pub fn advance(
         account: account.clone(),
         coverage: None,
     };
-    for m in array(&previous["machine_notices"]) {
-        state.notice(m, false);
+    // Replacing an existing key keeps its original position in Python's map.
+    for m in array(&previous["covered"]) {
+        insert(&mut state.covered, key(m), present(m.clone()));
     }
-    for m in array(&previous["bounces"]) {
-        if failure(m) {
-            let message = if truth(&m["original_recipient"]) || truth(&m["recipient"]) {
-                m.clone()
+    // Only the legacy catch-all bucket contributes new notices to the count.
+    for bucket in ["machine_notices", "bounces"] {
+        for m in array(&previous[bucket]) {
+            let incomplete = !truth(&m["receivedDateTime"]) || !truth(&m["internetMessageId"]);
+            if bucket == "machine_notices" && !incomplete {
+                state.notice(m, false);
+                continue;
+            }
+            let failed = failure(m);
+            let message = if incomplete
+                || (failed && !truth(&m["original_recipient"]) && !truth(&m["recipient"]))
+            {
+                state.enrich(m, box_, incomplete)?
             } else {
-                state.enrich(m, box_)?
+                m.clone()
             };
-            state.bounce(&message);
-        } else {
-            state.notice(m, true);
+            if failed || (incomplete && failure(&message)) {
+                state.bounce(&message);
+            } else {
+                state.notice(&message, bucket == "bounces");
+            }
         }
     }
     if !options.previous.is_empty() {
@@ -703,7 +727,7 @@ pub fn advance(
             continue;
         }
         if failure(&m) {
-            let enriched = state.enrich(&m, box_)?;
+            let enriched = state.enrich(&m, box_, false)?;
             state.bounce(&enriched);
             continue;
         }
@@ -950,6 +974,7 @@ pub fn advance(
         let latest_sent = sent
             .iter()
             .rev()
+            .filter(|v| truth(&v["sentDateTime"]))
             .max_by_key(|v| instant(&v["sentDateTime"]))
             .copied();
         if let Some(sent) = latest_sent
@@ -1160,10 +1185,20 @@ pub fn advance(
         }
     }
     state.uploads(&mut uploads, r, box_, inputs, &mut listings, ports)?;
+    // Canonical identity also orders the [conversation, time] fallback against
+    // string IDs. Reserve space for undated evidence before trimming old dates.
     state
         .notices
-        .sort_by(|a, b| s(&a["receivedDateTime"]).cmp(s(&b["receivedDateTime"])));
-    let skip = state.notices.len().saturating_sub(20);
+        .sort_by_cached_key(|m| (s(&m["receivedDateTime"]).to_owned(), key(m)));
+    if state.notices.len() > 20 {
+        let undated = state
+            .notices
+            .partition_point(|m| s(&m["receivedDateTime"]).is_empty())
+            .min(20);
+        state
+            .notices
+            .drain(undated..undated + state.notices.len() - 20);
+    }
     let covered_skip = state.covered.len().saturating_sub(20);
     r.set_state(
         "mailbox",
@@ -1190,10 +1225,7 @@ pub fn advance(
                 ),
             ),
             ("machine_notice_count", state.notice_count.into()),
-            (
-                "machine_notices",
-                Value::Array(state.notices.into_iter().skip(skip).collect()),
-            ),
+            ("machine_notices", Value::Array(state.notices)),
         ]),
     )?;
     ports.save(&r.tables)?;

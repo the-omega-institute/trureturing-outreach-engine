@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shlex
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -160,6 +161,82 @@ class BounceRegistryTests(unittest.TestCase):
         self.assertEqual(len(state['machine_notices']), 20)
         self.assertEqual(self.intake(notices)['machine_notice_count'], 30)
         self.assertEqual(self.inventory()['mailbox_machine_notices'], 30)
+
+    def test_null_retained_bounce_saves_cursor_and_notice(self):
+        old = dict(id='lost-date', conversationId='thread-lost', receivedDateTime=None,
+                   internetMessageId=None, subject=None, sentDateTime=None, recipient=None,
+                   original_recipient=None, toRecipients=[], ccRecipients=[])
+        prior = {'through': '2026-11-11T08:00:00Z', 'intake_audited': True, 'bounces': [old],
+                 'machine_notice_count': 3, 'machine_notices': [
+                     {'id': 'z', 'receivedDateTime': '2026-11-11T07:00:00Z'},
+                     {'id': 'a', 'receivedDateTime': '2026-11-11T07:00:00Z'},
+                     {'conversationId': 'no-id'}]}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('mailbox', canonical(prior)))
+        state = self.intake()
+        self.assertEqual(state['through'], '2026-11-11T10:00:00Z')
+        self.assertEqual(state['bounces'], [])
+        self.assertEqual(state['machine_notice_count'], 4)
+        self.assertEqual([m.get('id') for m in state['machine_notices']], ['lost-date', None, 'a', 'z'])
+        self.assertEqual(state['machine_notices'][0], {
+            'id': 'lost-date', 'conversationId': 'thread-lost', 'intake_reason': 'machine_notice'})
+        # Read the saved snapshot through a fresh ledger, independent of the writer's connection.
+        restored = self.root / 'restored'
+        restored.mkdir()
+        reader = Ledger(self.ledger.releases, restored)
+        self.addCleanup(reader.tasks.close)
+        saved = reader.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()
+        self.assertEqual(json.loads(saved[0]), state)
+
+    def test_incomplete_machine_records_enrich_only_exact_matches(self):
+        notice = message('noreply@example.invalid', 'Receipt', key='receipt')
+        failure = message(key='failed', body='Final-Recipient: rfc822; ' + FAILED)
+        prior = {'machine_notice_count': 1,
+                 'machine_notices': [{'id': 'receipt', 'conversationId': 'thread-receipt', 'subject': None}],
+                 'bounces': [{'id': 'failed', 'conversationId': 'thread-failed', 'receivedDateTime': None},
+                             {'id': 'other', 'conversationId': 'thread-failed', 'internetMessageId': None}]}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('mailbox', canonical(prior)))
+        self.box = SimpleNamespace(settings=self.box.settings, verify_owner=self.box.verify_owner,
+                                   messages=self.box.messages, research_thread=lambda thread:
+                                   [failure] if thread == 'thread-failed' else [notice])
+        state = self.intake()
+        self.assertEqual(state['machine_notice_count'], 2)
+        other, receipt = state['machine_notices']
+        self.assertEqual(other, {'id': 'other', 'conversationId': 'thread-failed', 'intake_reason': 'machine_notice'})
+        self.assertEqual(receipt['receivedDateTime'], notice['receivedDateTime'])
+        self.assertEqual(receipt['internetMessageId'], notice['internetMessageId'])
+        self.assertEqual(state['bounces'][0]['recipient'], FAILED)
+        self.assertNotIn('body', canonical(state))
+
+    def test_undated_notice_survives_a_full_sample(self):
+        prior = {'bounces': [{'id': 'undated', 'conversationId': 'lost'}],
+                 'machine_notice_count': 20, 'machine_notices': [
+                     {'id': f'dated-{i:02}', 'receivedDateTime': f'2026-11-11T09:{i:02}:00Z'}
+                     for i in range(20)]}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('mailbox', canonical(prior)))
+        state = self.intake()
+        self.assertEqual(state['machine_notice_count'], 21)
+        self.assertEqual([m['id'] for m in state['machine_notices']],
+                         ['undated'] + [f'dated-{i:02}' for i in range(1, 20)])
+
+    def test_nullable_retained_inventory_uses_default_expiry(self):
+        prior = {'covered': [{'conversationId': 'repeat', 'receivedDateTime': None, 'subject': 'first'},
+                             {'id': 'covered', 'receivedDateTime': None},
+                             {'conversationId': 'repeat', 'internetMessageId': None, 'subject': 'last'}],
+                 'bounces': [{'id': 'ndr', 'subject': 'Undeliverable', 'receivedDateTime': None,
+                              'internetMessageId': None, 'recipient': FAILED}],
+                 'no_task': {'undated': {'receivedDateTime': None},
+                             'valid': {'receivedDateTime': '2026-11-11T09:00:00Z'}},
+                 'unmapped': [{'id': 'unresolved', 'receivedDateTime': '2026-11-11T09:00:00Z',
+                               'intake_reason': 'missing conversation identity', 'expires_at': None,
+                               'internetMessageId': None, 'subject': None}]}
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('mailbox', canonical(prior)))
+        state = self.intake()
+        self.assertEqual(list(state['no_task']), ['valid'])
+        self.assertEqual(state['covered'], [{'conversationId': 'repeat', 'subject': 'last'}, {'id': 'covered'}])
+        self.assertEqual(state['bounces'][0]['recipient'], FAILED)
+        self.assertNotIn('receivedDateTime', state['bounces'][0])
+        self.assertEqual(state['unmapped'][0]['id'], 'unresolved')
+        self.assertEqual(state['unmapped'][0]['expires_at'], datetime(2026, 11, 25, 9, tzinfo=timezone.utc).timestamp())
 
     def test_body_dsn_classification_survives_compact_persistence(self):
         self.intake([message('no-reply@example.invalid', 'Mail system report', 'Final-Recipient: rfc822; ' + FAILED)])

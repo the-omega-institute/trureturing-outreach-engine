@@ -248,6 +248,21 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(reasons[latest['internetMessageId']]['sent'], sent['internetMessageId'])
         self.assertFalse(self.reply_tasks())
 
+    def test_null_sent_time_cannot_hide_a_dated_answer(self):
+        incoming = message('question', AUTHOR, 'A question')
+        undated = sent_message('undated', 'Earlier reply', None)
+        answer = sent_message('answer', 'A reply', '2026-11-18T09:02:00Z')
+        for row in (undated, answer):
+            row['conversationId'] = incoming['conversationId']
+        self.threads[incoming['conversationId']] = [incoming, undated, answer]
+        self.box.messages.return_value = [incoming]
+        mailbox.intake(self.ledger, self.config, self.root, self.box, revision='b' * 40, now=NOW)
+        state = json.loads(self.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0])
+        reason, = state['no_task'].values()
+        self.assertEqual(reason['sent'], answer['internetMessageId'])
+        self.assertFalse(self.reply_tasks())
+
     def test_unresolvable_readback_checks_are_spaced_and_expire(self):
         incoming = message('missing-readback', AUTHOR, 'A question')
         self.box.messages.return_value = [incoming]

@@ -88,6 +88,8 @@ class AutomationTests(unittest.TestCase):
         if user_decision_ever:req['inputs']['user_decision_ever']=True
         return self.ledger.tasks.add(req)
     def review(self,row,result,verdict='PASS',rebind_workflow_hash=None,reviewer='local-claude-loop'):
+        if row['kind'] == 'firstcontact':
+            result['packet']['body'] = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
         validate_result(result,row)
         row=self.ledger.tasks.update(row['id'],row['revision'],'awaiting-review',{'result':result})
         env={'binding':self.ledger.tasks.review_binding(row),'reviewer':reviewer,'verdict':verdict,

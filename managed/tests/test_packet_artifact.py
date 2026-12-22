@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from managed import control
 from managed.automation import work
 from managed.control import Ledger, MAIL_PACKET_MAX_BYTES, advance, validate_result
 from managed.queue import canonical, digest
@@ -155,7 +156,14 @@ class PacketArtifactTests(unittest.TestCase):
         self.assertEqual(row['data']['result']['packet'],self.packet)
         self.assertEqual(self.remote.calls,['readback'])
 
-    def firstcontact(self):
+    def firstcontact(self, body=None):
+        self.enterContext(patch('managed.control.ROOT', self.root))
+        (self.root/'tables').mkdir()
+        (self.root/'tables/contacts.json').write_text(canonical({'contacts': [
+            {'id':'invented', 'email':'author@example.invalid', 'name':'Alden Example',
+             'salutation':{'verified':True, 'title':'Professor'}}]}))
+        (self.root/'tables/refusals.json').write_text(canonical({'refusals': []}))
+        self.packet['body'] = body or (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
         req=request('firstcontact-1',kind='firstcontact')
         req['inputs']={'automation_contract':1,'recipient_emails':['author@example.invalid']}
         self.row=self.ledger.tasks.add(req)
@@ -182,6 +190,49 @@ class PacketArtifactTests(unittest.TestCase):
         self.assertTrue(gate.called)
         self.assertEqual(row['state'],'awaiting-review')
         self.assertEqual(row['data']['result']['packet'],self.packet)
+
+    def test_firstcontact_rejects_wrong_title_after_packet_readback(self):
+        body = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
+        self.firstcontact(body.replace('Professor Example', 'Dr. Example'))
+        row = self.run_result()
+        self.assert_repair(row)
+        self.assertEqual(row['data']['repair_error'],
+                         'First-contact greeting title differs from the registry for Example')
+
+    def test_previous_policy_collects_before_current_policy_edited_pass(self):
+        body = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
+        old = body.replace('connects knowledge', 'connects papers')
+        self.firstcontact(old)
+        # Change only the synthetic overlay after the task was admitted.
+        overlay = self.root / 'policy/managed/firstcontact/workflow.json'
+        overlay.parent.mkdir(parents=True)
+        policy = json.loads(control.workflow_text('firstcontact/workflow.json'))
+        policy['signature_exact'] = 'With thanks,\nAvery and Blaire'
+        overlay.write_text(canonical(policy).replace('More broadly,', 'In this project,'))
+        current = body.replace('More broadly,', 'In this project,').replace(
+            control.settings('identity')['firstcontact_signature'], policy['signature_exact'])
+        row = self.run_result()
+        self.assertEqual(row['state'], 'awaiting-review')
+        self.assertEqual(row['data']['result']['packet']['body'], old)
+        self.assertNotEqual(row['request']['workflow_hash'], control.workflow('firstcontact'))
+        tasks = self.ledger.tasks
+        review = dict(binding=tasks.review_binding(row), reviewer='local-claude-loop', verdict='PASS',
+                      reason='Checked the synthetic result.', evidence_ref='fixture:previous')
+
+        def submit(**changes):
+            signed = control.sign_review({**review, **changes}, 'fixture-key', 'firstcontact')
+            return tasks.verdict(signed, 'fixture-key', preserve_packet=self.ledger.preserve_review_packet)
+
+        for fields, error in [({}, 'opening must keep'), ({'edited_body': old}, 'opening must keep'),
+                              ({'edited_body': body}, 'closing must use')]:
+            with self.assertRaisesRegex(ValueError, error):
+                submit(**fields)
+            self.assertEqual(tasks.get(row['id']), row)
+        approved = submit(edited_body=current)
+        self.assertEqual(approved['state'], 'approved')
+        self.assertEqual(approved['request'], row['request'])
+        self.assertEqual(approved['data']['result']['packet']['body'], current)
+        self.assertEqual(approved['data']['review']['rebind_workflow_hash'], control.workflow('firstcontact'))
 
     def test_firstcontact_recipient_mismatch_retains_agent_for_repair(self):
         self.packet['to']=['other@example.invalid'];self.firstcontact()

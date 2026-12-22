@@ -287,7 +287,8 @@ class SendJournalTests(unittest.TestCase):
             envelope=sign_review({'binding':self.h.ledger.tasks.review_binding(row),
                 'reviewer':'local-claude-loop','verdict':'PASS','reason':'Synthetic owner routing',
                 'evidence_ref':'fixture:owner'},'journal-secret')
-            self.h.ledger.tasks.verdict(envelope,'journal-secret')
+            with patch('managed.control.ROOT', self.h.root):
+                self.h.ledger.tasks.verdict(envelope,'journal-secret')
         self.h.route();self.advance()
         self.assertEqual(len(self.box.calls),1)
         self.assertEqual(self.queue().db.execute("SELECT calls FROM attempts WHERE item='journal-2'").fetchone()[0],1)

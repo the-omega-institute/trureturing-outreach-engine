@@ -343,6 +343,13 @@ pub fn verdict(row: &Value, envelope: &Value, secret: &[u8], ctx: &Context<'_>) 
     let mut data = row["data"].clone();
     data["review"] = envelope.clone();
     let mut preserved = None;
+    if row["kind"] == "firstcontact"
+        && envelope["verdict"] == "PASS"
+        && envelope.get("edited_body").is_none()
+        && data["result"]["packet"].is_object()
+    {
+        crate::results::firstcontact_body(&data["result"]["packet"], ctx.environment)?;
+    }
     if let Some(body) = envelope.get("edited_body") {
         let (result, artifact, raw) = crate::results::edited(row, s(body), ctx.environment)?;
         let old = &row["data"]["result"];

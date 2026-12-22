@@ -99,7 +99,7 @@ class LocalRunTests(unittest.TestCase):
     def test_firstcontact_polish_keeps_the_required_closing_and_signature(self):
         # 2026-12-05: the polish brief said "no affiliation lines", so a local first
         # contact lost the required signature line and its PASS was rejected.
-        def gate(body):
+        def gate(body, packet):
             control.require(body.rstrip().endswith('Wenlin and Haobo\nAffiliation'), 'closing')
         signed = 'Dear Dr. Example,\n\nResult.\n\nBest regards,\nWenlin and Haobo\nAffiliation'
         stripped = 'Dear Dr. Example,\n\nThe result.\n\nBest regards,\nWenlin and Haobo'

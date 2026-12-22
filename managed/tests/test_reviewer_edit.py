@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from fixture_config import use_example_config
 from fixture_config import use_cli_config
-from managed import automation, control, delivery, registry
+from managed import automation, control, delivery
 from managed.queue import canonical, digest
 from managed.tasks import review_current
 from test_automation import Mailbox
@@ -20,23 +20,7 @@ from test_tasks import CMA, request as task_request
 
 SECRET = 'fixture-review-key'
 EDIT = 'Dear Professor Example,\n\nThe calculation gives 5.\n\nBest regards,\nAvery and Blaire\n'
-FIRST_BODY = (
-    'Dear Professor Example,\n\n'
-    'I am Avery Reed at the Example University and Example Research Group. '
-    'With Blaire Mercer, I build trureturing (https://github.com/the-omega-institute/trureturing), '
-    'an AI orchestration system that connects knowledge (https://www.trureturing.org/). '
-    'The result came out of trureturing and was verified in Lean.\n\n'
-    'The calculation gives 5.\n\n'
-    "We'd welcome corrections, and we'd be glad to look at it together if you're interested.\n\n"
-    'More broadly, we are building a connected knowledge graph of mathematics '
-    '(our Mathematical Atlas: https://www.trureturing.org/atlas) with an open community, '
-    'pairing human intuition with AI for searching, checking, and formalizing, through open mathematics initiatives.\n\n'
-    "If you'd like to try the system behind the result above, we recently launched Mathesis "
-    '(https://mathesis.example.invalid/). You may submit a short note or a conjecture bothering you, '
-    'and our review pipeline maps it against existing formal libraries to suggest further directions and formalization '
-    'targets and assigns a DOI to protect your priority and authorship.\n\n'
-    'Best regards,\nAvery and Blaire\nExample University; Example Research Group\n'
-)
+FIRST_BODY = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
 
 
 def awaiting(ledger, kind='reply', route='auto', *, packet_artifact=False):
@@ -102,8 +86,7 @@ class ReviewerEditTests(unittest.TestCase):
                  'problem_ids': [], 'hub': {'workspace_paths': ['../mail/person']}}
                 for i, address in enumerate(recipients)]}))
             (tables / 'refusals.json').write_text(canonical({'refusals': []}))
-            with patch.object(control, 'firstcontact_gate',
-                              side_effect=lambda request, _: registry.firstcontact_gate(request, root)):
+            with patch.object(control, 'ROOT', root):
                 ledger = control.Ledger(PacketReleases(), root)
                 try:
                     yield ledger
@@ -245,6 +228,8 @@ class ReviewerEditTests(unittest.TestCase):
         for kind, body, error in [
             ('firstcontact', FIRST_BODY.replace("if you're interested.", 'if you wish.'), 'First-contact closing'),
             ('firstcontact', FIRST_BODY.replace('Avery Reed', 'Avery'), 'First-contact opening'),
+            ('firstcontact', FIRST_BODY.replace('connects knowledge', 'connects results'),
+             "First-contact opening must keep 'connects knowledge'"),
             ('reply', EDIT + 'Example University\n', 'Reply sign-off'),
             ('reply', EDIT.replace('gives 5', 'gives a value — 5'), 'sentence punctuation'),
         ]:
@@ -285,6 +270,29 @@ class ReviewerEditTests(unittest.TestCase):
             ledger.releases.corrupt = False
             self.assertEqual(ledger.ingest(SECRET), [])
             self.assertEqual(ledger.tasks.get(row['id'])['state'], 'approved')
+
+    def test_plain_firstcontact_pass_and_rebind_check_current_titles(self):
+        with self.ledger() as ledger:
+            row = awaiting(ledger, 'firstcontact')
+            contacts = ledger.folder / 'tables/contacts.json'
+            original = json.loads(contacts.read_text())
+            changed = json.loads(contacts.read_text())
+            changed['contacts'][0]['salutation'] = {'verified': True, 'title': None}
+            contacts.write_text(canonical(changed))
+            envelope = control.sign_review(unsigned(ledger, row), SECRET, 'firstcontact')
+            reason = 'First-contact greeting title differs from the registry for Example'
+            with self.assertRaisesRegex(ValueError, reason):
+                ledger.tasks.verdict(envelope, SECRET)
+            self.assertEqual(ledger.tasks.get(row['id']), row)
+            contacts.write_text(canonical(original))
+            approved = ledger.tasks.verdict(envelope, SECRET)
+            contacts.write_text(canonical(changed))
+            with patch.object(control, 'workflow', return_value='c' * 64):
+                rebind = control.sign_review(unsigned(ledger, row, rebind_workflow_hash='c' * 64),
+                                             SECRET, 'firstcontact')
+                with self.assertRaisesRegex(ValueError, reason):
+                    ledger.tasks.verdict(rebind, SECRET)
+            self.assertEqual(ledger.tasks.get(row['id']), approved)
 
     def test_unedited_pass_keeps_the_existing_envelope_and_result(self):
         with self.ledger() as ledger:

@@ -442,6 +442,11 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
             }
         }
     }
+    if case["stage"] == "collection" && case["config"]["kinds"]["firstcontact"] == true {
+        tables["firstcontact_workflow"] = parse(include_str!(
+            "../../../../managed/firstcontact/workflow.json"
+        ))?;
+    }
     tables["data_repo"] = case["data_repo"].clone();
     let workflow = |kind: &str| {
         Ok(case["workflows"]

@@ -262,6 +262,7 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     let branch = env::var("OUTREACH_DATA_BRANCH").unwrap_or_else(|_| "main".into());
     let source_hash = sha256(&fs::read(&snapshot)?);
     let initial = Ledger::open(&snapshot)?.replay_snapshot()?;
+    crate::offline::firstcontact_pins(&root, &initial, &mut tables, &workflow_source);
     let baseline = tick::inventory(&initial)?;
     let options = Options {
         now,

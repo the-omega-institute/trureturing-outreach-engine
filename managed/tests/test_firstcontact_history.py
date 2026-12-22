@@ -91,6 +91,7 @@ class FirstcontactHistoryTests(unittest.TestCase):
 
     def result(self, recipients=None):
         packet = json.loads((Path(__file__).parent/'fixtures/letter.json').read_text())
+        packet['body'] = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
         packet.update(to=recipients or self.req['inputs']['to'], cc=[])
         return {'schema_version': 1, 'task_id': self.req['id'], 'outcome': 'completed',
                 'report': 'Checked mathematics and recipients', 'packet': packet, 'artifacts': [],

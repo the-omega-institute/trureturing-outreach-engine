@@ -2,6 +2,12 @@
 use crate::{validation::*, *};
 use outreach_canon::{canonical, python_eq, sha256};
 use std::collections::BTreeSet;
+mod greeting;
+
+pub const FIRSTCONTACT_OPENING_PHRASE: &str = "connects knowledge";
+pub(crate) fn opening_phrase_error() -> String {
+    format!("First-contact opening must keep '{FIRSTCONTACT_OPENING_PHRASE}'")
+}
 
 pub const PAPER_CONTACT_REASON: &str = "paper-author-already-contacted";
 
@@ -474,6 +480,30 @@ pub fn validate_collection(
     env: &Environment<'_>,
     allow_packet_artifact: bool,
 ) -> Result<()> {
+    validate_result(
+        result,
+        row,
+        env,
+        if allow_packet_artifact {
+            ResultSource::Collection
+        } else {
+            ResultSource::Expanded
+        },
+    )
+}
+
+enum ResultSource {
+    Collection,
+    Expanded,
+    ReviewEdit,
+}
+
+fn validate_result(
+    result: &Value,
+    row: &Value,
+    env: &Environment<'_>,
+    source: ResultSource,
+) -> Result<()> {
     let fields = [
         "schema_version",
         "task_id",
@@ -831,7 +861,7 @@ pub fn validate_collection(
             "Mail packet artifact exceeds 25 MiB",
         )?;
         require(
-            allow_packet_artifact
+            matches!(source, ResultSource::Collection)
                 && ["reply", "firstcontact"].contains(&kind)
                 && result["outcome"] == "completed",
             "Mail packet artifact is not allowed here",
@@ -871,6 +901,22 @@ pub fn validate_collection(
             "Missing exact outgoing packet",
         )?;
         packet(p)?;
+        if kind == "firstcontact" {
+            // Only collection can use the historical contract. Every review
+            // (including a body replacement) must satisfy today's policy.
+            let pin = &row["request"]["workflow_hash"];
+            if !matches!(source, ResultSource::ReviewEdit)
+                && pin.is_string()
+                && *pin != (env.workflow)(kind)?
+            {
+                // Accept either complete contract. Retain the pinned repair
+                // reason when both checks reject the draft.
+                check_firstcontact(p, env, Some(row))
+                    .or_else(|pinned| firstcontact_body(p, env).map_err(|_| pinned))?;
+            } else {
+                firstcontact_body(p, env)?;
+            }
+        }
         let inputs = effective_inputs(row);
         if kind == "reply" {
             let plan = &row["request"]["inputs"]["converted_firstcontact"];
@@ -1166,9 +1212,6 @@ pub fn edited(row: &Value, body: &str, env: &Environment<'_>) -> Result<(Value, 
         }),
         "Edited body must not use em or en dashes as sentence punctuation",
     )?;
-    if row["kind"] == "firstcontact" {
-        firstcontact_body(&body, env)?;
-    }
     let sha = sha256(&raw);
     let artifact = object([
         (
@@ -1189,70 +1232,311 @@ pub fn edited(row: &Value, body: &str, env: &Environment<'_>) -> Result<(Value, 
     let mut result = original.clone();
     result["packet"] = packet;
     result["artifacts"] = Value::Array(artifacts);
-    validate(&result, row, env)?;
+    validate_result(&result, row, env, ResultSource::ReviewEdit)?;
     Ok((result, artifact, raw))
 }
-fn firstcontact_body(body: &str, env: &Environment<'_>) -> Result<()> {
-    let policy = &env.tables["firstcontact_workflow"];
-    let body = body.trim_matches(crate::text::whitespace);
-    let prose = body
-        .split_once('\n')
-        .map_or("", |(_, p)| p)
-        .trim_start_matches(crate::text::whitespace);
-    let opening = casefold(
-        regex(r"\n[\s\x1c-\x1f]*\n")?
-            .split(prose)
-            .next()
-            .unwrap_or(""),
-    );
-    let mut terms: Vec<_> = array(&env.config["identity"]["firstcontact_opening_terms"])
-        .iter()
-        .map(s)
-        .collect();
-    terms.extend([
+
+/// A fixed path at an immutable request revision, for local read-only adapters.
+pub fn firstcontact_policy_blob(request: &Value) -> Option<String> {
+    let (pin, prefix) = if truth(&request["policy_revision"]) {
+        (s(&request["policy_revision"]), "policy/")
+    } else {
+        (s(&request["source_revision"]), "")
+    };
+    (pin.len() == 40
+        && pin
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    .then(|| format!("{pin}:{prefix}managed/firstcontact/workflow.json"))
+}
+
+pub(crate) fn firstcontact_body(packet: &Value, env: &Environment<'_>) -> Result<()> {
+    check_firstcontact(packet, env, None)
+}
+
+// A hosted task keeps the identity it was actually given. A local result
+// need not have a stored prompt. Never substitute today's identity for it.
+fn original_context(row: &Value) -> Option<Value> {
+    let (_, context) =
+        s(&row["data"]["prompt"]).split_once("PRIVATE DATA LOCATIONS AND IDENTITY:\n")?;
+    outreach_canon::parse(context.lines().next()?).ok()
+}
+
+fn check_firstcontact(packet: &Value, env: &Environment<'_>, older: Option<&Value>) -> Result<()> {
+    let body = s(&packet["body"]).trim_matches(text::whitespace);
+    let (line, prose) = body.split_once('\n').unwrap_or((body, ""));
+    let paragraphs = regex(r"\n[\s\x1c-\x1f]*\n")?;
+    let mut parts = paragraphs.split(prose.trim_start_matches(text::whitespace));
+    let opening = casefold(parts.next().unwrap_or(""));
+    let original = older.and_then(original_context).unwrap_or(Value::Null);
+    let identity = if older.is_some() {
+        &original["identity"]
+    } else {
+        &env.config["identity"]
+    };
+    if older.is_none() {
+        let word = |c| c == '_' || text::alphanumeric(c);
+        require(
+            opening
+                .match_indices(FIRSTCONTACT_OPENING_PHRASE)
+                .any(|(at, _)| {
+                    !opening[..at].chars().next_back().is_some_and(word)
+                        && !opening[at + FIRSTCONTACT_OPENING_PHRASE.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(word)
+                }),
+            opening_phrase_error(),
+        )?;
+    }
+    let fixed = [
         "https://github.com/the-omega-institute/trureturing",
         "https://www.trureturing.org/",
         "ai orchestration",
         "connect",
         "lean",
-    ]);
+    ];
     require(
-        terms.iter().all(|t| opening.contains(t)),
+        fixed
+            .into_iter()
+            .chain(array(&identity["firstcontact_opening_terms"]).iter().map(s))
+            .all(|t| opening.contains(t)),
         "First-contact opening is missing required content",
     )?;
-    let compose = array(&policy["steps"])
+    greeting::check(line, packet, &env.tables)?;
+    const CLOSING_ERROR: &str =
+        "First-contact closing must use the required invitation, paragraphs and signature";
+    let closing = if let Some(row) = older {
+        let policy = firstcontact_policy_blob(&row["request"])
+            .and_then(|blob| env.tables["firstcontact_pins"].get(&blob))
+            .unwrap_or(&Value::Null);
+        match firstcontact_closing(policy, identity, s(&original["mathesis_url"]))? {
+            Some(closing) => closing,
+            None => {
+                // No template in an offline or shallow snapshot. Retain the
+                // invitation, two paragraphs and any recorded signature.
+                require(parts.nth(3).is_some(), CLOSING_ERROR)?;
+                s(&identity["firstcontact_signature"]).to_owned()
+            }
+        }
+    } else {
+        let url = format!(
+            "{}/",
+            s(&env.config["mathesis"]["base_url"]).trim_end_matches('/')
+        );
+        firstcontact_closing(&env.tables["firstcontact_workflow"], identity, &url)?.ok_or_else(
+            || Error::new("First-contact closing requirements are missing from the workflow"),
+        )?
+    };
+    require(body.ends_with(&closing), CLOSING_ERROR)
+}
+
+fn firstcontact_closing(policy: &Value, identity: &Value, url: &str) -> Result<Option<String>> {
+    let suffix = s(&policy["closing_suffix_exact"]);
+    let signature = s(&policy["signature_exact"]);
+    let configured = s(&identity["firstcontact_signature"]);
+    if suffix.is_empty()
+        || signature.is_empty()
+        || (signature.contains("[configured firstcontact_signature]") && configured.is_empty())
+    {
+        return Ok(None);
+    }
+    let ending = array(&policy["steps"])
         .iter()
-        .find(|v| v["id"] == "compose");
-    let ending = compose
+        .find(|v| v["id"] == "compose")
         .into_iter()
         .flat_map(|v| array(&v["instructions"]))
         .map(s)
         .find(|s| s.starts_with("Ending:"))
         .unwrap_or("");
-    let captures =
+    let Some(captures) =
         regex(r"Closing paragraph 1: (.+) Closing paragraph 2: (.+) No work-plan paragraph")?
             .captures(ending)
-            .ok_or_else(|| {
-                Error::new("First-contact closing requirements are missing from the workflow")
-            })?;
-    let url = format!(
-        "{}/",
-        s(&env.config["mathesis"]["base_url"]).trim_end_matches('/')
+    else {
+        return Ok(None);
+    };
+    if captures[0].contains("[configured Mathesis URL]") && url.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        [
+            suffix.into(),
+            captures[1].replace("[configured Mathesis URL]", url),
+            captures[2].replace("[configured Mathesis URL]", url),
+            signature.replace("[configured firstcontact_signature]", configured),
+        ]
+        .join("\n\n"),
+    ))
+}
+
+#[test]
+fn previous_collection_requires_a_current_edited_pass() -> Result<()> {
+    use crate::transitions::{Context, review_binding, review_current, verdict};
+    use outreach_canon::{parse, sign_review};
+
+    // Continue the same task that both collection runners replay through
+    // awaiting-review. Review must apply the current policy in every case.
+    let previous = parse(include_str!(
+        "../../../../scenarios/cases/collection-firstcontact-previous.json"
+    ))?;
+    let row = &previous["expected_final_rows"]["tasks"]["rows"][0];
+    let old = &row["data"]["result"];
+    let current = &previous["workflow"];
+    assert_eq!(row["state"], "awaiting-review");
+    assert_ne!(row["request"]["workflow_hash"], *current);
+    let mut env = Environment {
+        config: previous["installation"].clone(),
+        tables: object([
+            (
+                "contacts",
+                parse(include_str!("../../../parity/firstcontact_body.json"))?,
+            ),
+            ("refusals", object([("refusals", Value::Array(vec![]))])),
+            (
+                "firstcontact_workflow",
+                parse(include_str!(
+                    "../../../../managed/firstcontact/workflow.json"
+                ))?,
+            ),
+        ]),
+        workflow: &|_| Ok(current.clone()),
+    };
+    validate_collection(old, row, &env, true)?;
+    validate(old, row, &env)?;
+    let blob = firstcontact_policy_blob(&row["request"]).unwrap();
+    assert_eq!(
+        blob,
+        format!(
+            "{}:policy/managed/firstcontact/workflow.json",
+            "c".repeat(40)
+        )
     );
-    let closing = [
-        s(&policy["closing_suffix_exact"]).into(),
-        captures[1].replace("[configured Mathesis URL]", &url),
-        captures[2].replace("[configured Mathesis URL]", &url),
-        s(&policy["signature_exact"]).replace(
-            "[configured firstcontact_signature]",
-            s(&env.config["identity"]["firstcontact_signature"]),
+    env.tables["firstcontact_pins"][&blob] = parse(
+        &include_str!("../../../../managed/firstcontact/workflow.json")
+            .replace("More broadly,", "In this project,"),
+    )?;
+    validate(old, row, &env)?;
+    let mut invalid = old.clone();
+    for (from, to, reason) in [
+        ("In this project,", "More broadly,", "closing must use"),
+        ("connects papers", "links papers", "opening is missing"),
+        ("Example Library", "Other Library", "opening is missing"),
+        (
+            "Example University; Example Library",
+            "Example Library",
+            "closing must use",
         ),
-    ]
-    .join("\n\n");
-    require(
-        body.ends_with(&closing),
-        "First-contact closing must use the required invitation, paragraphs and signature",
-    )
+        ("Dr. Vale", "Prof. Vale", "greeting title differs"),
+    ] {
+        invalid["packet"]["body"] = string(s(&old["packet"]["body"]).replace(from, to));
+        assert!(
+            validate(&invalid, row, &env)
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+    }
+    let ctx = Context {
+        rows: &[],
+        events: &[],
+        attempts: &[],
+        environment: &env,
+        now: 2_000_000_000.0,
+    };
+    let submit = |body: Option<&str>| {
+        let mut review = object([
+            ("binding", review_binding(row, &ctx)?),
+            ("reviewer", string("local-claude-loop")),
+            ("verdict", string("PASS")),
+            ("reason", string("Checked synthetic result.")),
+            ("evidence_ref", string("fixture:previous")),
+        ]);
+        if let Some(text) = body {
+            review["edited_body"] = string(text);
+        }
+        let signed = sign_review(
+            &review,
+            b"fixture-key",
+            Some("firstcontact"),
+            current.as_str(),
+        )?;
+        verdict(row, &signed, b"fixture-key", &ctx)
+    };
+    let body = s(&old["packet"]["body"]);
+    for edit in [None, Some(body)] {
+        assert_eq!(
+            submit(edit).unwrap_err().to_string(),
+            opening_phrase_error()
+        );
+    }
+    let corrected_opening = body
+        .replace("connects papers", FIRSTCONTACT_OPENING_PHRASE)
+        .replace("Example Library", "Example Research Group");
+    assert!(
+        submit(Some(&corrected_opening))
+            .unwrap_err()
+            .to_string()
+            .contains("closing must use")
+    );
+    let corrected = corrected_opening.replace("In this project,", "More broadly,");
+    let mut current_draft = old.clone();
+    current_draft["packet"]["body"] = string(&corrected);
+    validate_collection(&current_draft, row, &env, true)?;
+    validate(&current_draft, row, &env)?;
+    let approved = submit(Some(&corrected))?;
+    assert_eq!(approved.row["state"], "approved");
+    assert_eq!(approved.row["request"], row["request"]);
+    assert_eq!(approved.row["data"]["result"]["packet"]["body"], corrected);
+    assert!(review_current(&approved.row, current)?);
+    Ok(())
+}
+
+#[test]
+fn firstcontact_body_vectors() -> Result<()> {
+    use outreach_canon::parse;
+    let vectors = parse(include_str!("../../../parity/firstcontact_body.json"))?;
+    assert_eq!(vectors["required_phrase"], FIRSTCONTACT_OPENING_PHRASE);
+    let env = Environment {
+        config: parse(include_str!("../../../../managed/config.example.json"))?,
+        tables: object([
+            ("contacts", vectors.clone()),
+            ("refusals", object([("refusals", Value::Array(vec![]))])),
+            (
+                "firstcontact_workflow",
+                parse(include_str!(
+                    "../../../../managed/firstcontact/workflow.json"
+                ))?,
+            ),
+        ]),
+        workflow: &|_| Ok(Value::Null),
+    };
+    let (_, prose) = include_str!("../../../../managed/tests/fixtures/firstcontact.txt")
+        .split_once('\n')
+        .unwrap();
+    for case in array(&vectors["cases"]) {
+        let mut body = format!("{}\n{prose}", s(&case["greeting"]));
+        if let Some(phrase) = case["phrase"].as_str() {
+            body = body.replace(FIRSTCONTACT_OPENING_PHRASE, phrase);
+        }
+        if let Some(later) = case["later"].as_str() {
+            body = body.replace("The calculation gives 5.", later);
+        }
+        let packet = object([
+            ("body", string(body)),
+            ("to", case["to"].clone()),
+            ("cc", case["cc"].clone()),
+        ]);
+        let error = firstcontact_body(&packet, &env)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            case["error"].as_str(),
+            "{}",
+            s(&case["case"])
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ def row():
 
 def result(to, cc, exclusions=None):
     packet = json.loads((Path(__file__).parent / 'fixtures/letter.json').read_text())
+    packet['body'] = (Path(__file__).parent / 'fixtures/firstcontact.txt').read_text()
     packet.update(kind='firstcontact', to=to, cc=cc)
     for key in ('thread_id', 'latest_inbound_message_id', 'user_decision_ever'):
         packet.pop(key, None)
@@ -34,7 +35,7 @@ def result(to, cc, exclusions=None):
 
 class RecipientExclusionTests(unittest.TestCase):
     def check(self, value):
-        with patch('managed.control.firstcontact_gate'):
+        with patch('managed.control.firstcontact_gate'), patch('managed.registry.people', return_value=[]):
             validate_result(value, row())
 
     def test_full_group_still_required_without_exclusions(self):

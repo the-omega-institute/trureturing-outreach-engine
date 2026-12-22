@@ -1004,6 +1004,11 @@ class Tasks:
                 require(self.review_binding(row)==envelope['binding'],'Review targets an obsolete result or workflow')
             require(not agent_hold(row) or envelope['verdict'] in {'BOUNCE','HOLD'},
                     'An agent-held result accepts only BOUNCE or HOLD, never PASS')
+            # A plain PASS or workflow rebind can target a packet collected under older rules.
+            if (row['kind'] == 'firstcontact' and envelope['verdict'] == 'PASS'
+                    and 'edited_body' not in envelope and isinstance(result.get('packet'), dict)):
+                from .control import firstcontact_review_body_gate
+                firstcontact_review_body_gate(result['packet']['body'], result['packet'])
             data={**row['data'],'review':envelope}
             if 'edited_body' in envelope:
                 from .control import edited_review_result

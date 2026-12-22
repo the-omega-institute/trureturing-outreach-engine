@@ -25,6 +25,9 @@ pub struct Reservation {
     pub owner: String,
     pub target: String,
     binding: String,
+    // Set only during the replayable Release upload, cleared durably before
+    // any prompt upload or launch. Legacy handles always follow normal recovery.
+    pub(super) staging: Option<String>,
     pub pid: Option<u32>,
     pub expires: Duration,
     pub cleanup: bool,
@@ -49,6 +52,7 @@ impl Reservation {
             owner: run.token.into(),
             target: run.exec.target(run.root),
             binding: binding_digest(run.directory)?,
+            staging: None,
             pid: None,
             expires: wall_time() + run.deadline.saturating_duration_since(monotonic()),
             cleanup: false,
@@ -90,6 +94,10 @@ impl Reservation {
             owner: field("owner")?,
             target: field("target_sha256")?,
             binding: field("binding_sha256")?,
+            staging: value["staging_sha256"]
+                .as_str()
+                .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned),
             pid: if value["pid"].is_null() {
                 None
             } else {
@@ -122,6 +130,31 @@ impl Reservation {
         }))
     }
 
+    pub fn resumable(&self, directory: &Path, target: &str, current: &Value) -> bool {
+        self.staging.is_some()
+            && self.target == target
+            && self.pid.is_none()
+            && !self.cleanup
+            && self.pending_since.is_none()
+            && self.expires > wall_time()
+            && current["task_revision"] == self.revision
+            && current["request_hash"].is_string()
+            && directory
+                .join("result.json")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && binding_digest(directory).is_ok_and(|digest| digest == self.binding)
+            && fs::read_to_string(directory.join("binding.json"))
+                .ok()
+                .and_then(|raw| CanonValue::parse(&raw).ok())
+                .is_some_and(|v| {
+                    let b = v.into_value();
+                    b["task_id"] == self.id
+                        && b["task_revision"] == self.revision
+                        && b["request_hash"] == current["request_hash"]
+                })
+    }
+
     fn write(&self, directory: &Path, new: bool) -> Result<()> {
         let value = object([
             ("task_id", string(&self.id)),
@@ -129,6 +162,10 @@ impl Reservation {
             ("owner", string(&self.owner)),
             ("target_sha256", string(&self.target)),
             ("binding_sha256", string(&self.binding)),
+            (
+                "staging_sha256",
+                self.staging.as_ref().map_or(Value::Null, string),
+            ),
             ("pid", self.pid.map_or(Value::Null, Value::from)),
             (
                 "expires_ms",

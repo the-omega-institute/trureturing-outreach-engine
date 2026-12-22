@@ -34,6 +34,11 @@ pub trait ReleaseStore {
         state: &Value,
     ) -> StageResult<()>;
 }
+pub(crate) enum InputReadError {
+    Transient,
+    Unavailable,
+}
+
 pub struct Gh<C> {
     pub repository: String,
     pub credentials: C,
@@ -224,6 +229,43 @@ impl<C: Credentials> Gh<C> {
     fn run_receipt(&mut self, args: &[&str], deadline: Instant) -> StageResult<Option<Vec<u8>>> {
         self.run_with_deadline(Command::new("gh"), args, false, Some(deadline))
     }
+
+    /// Use the same authenticated child and deadline as journal reads. Never
+    /// propagate provider text, including error responses with signed URLs.
+    pub(crate) fn input_read(
+        &mut self,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, InputReadError> {
+        let output = self
+            .capture(
+                Command::new("gh"),
+                args,
+                Some((deadline, outreach_core::inputs_bundle::CAP)),
+            )
+            .map_err(|error| {
+                if error.summary["type"] == "TimeoutError" {
+                    InputReadError::Transient
+                } else {
+                    InputReadError::Unavailable
+                }
+            })?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr_failure(&stderr, args);
+        if matches!(
+            detail.as_str(),
+            "gh api HTTP 408" | "gh api HTTP 429" | "gh api operation failed"
+        ) || detail.starts_with("gh api HTTP 5")
+            || (detail == "gh api HTTP 403" && stderr.to_ascii_lowercase().contains("rate limit"))
+        {
+            return Err(InputReadError::Transient);
+        }
+        Err(InputReadError::Unavailable)
+    }
+
     fn run_with(
         &mut self,
         command: Command,
@@ -234,11 +276,39 @@ impl<C: Credentials> Gh<C> {
     }
     fn run_with_deadline(
         &mut self,
-        mut command: Command,
+        command: Command,
         args: &[&str],
         missing: bool,
         deadline: Option<Instant>,
     ) -> StageResult<Option<Vec<u8>>> {
+        let output = self.capture(
+            command,
+            args,
+            deadline.map(|d| (d, outreach_core::cma_journal::MAX_BYTES)),
+        )?;
+        if output.status.success() {
+            return Ok(Some(output.stdout));
+        }
+        if deadline.is_some()
+            && args.get(2) == Some(&"POST")
+            && file_count_limited(&output.stdout, &output.stderr)
+        {
+            let mut failure = error("RuntimeError", "Release capacity reached");
+            failure.summary["code"] = string("file_count limited");
+            return Err(failure);
+        }
+        if missing && String::from_utf8_lossy(&output.stderr).contains("(HTTP 404)") {
+            return Ok(None);
+        }
+        Err(failure(&String::from_utf8_lossy(&output.stderr), args))
+    }
+
+    fn capture(
+        &mut self,
+        mut command: Command,
+        args: &[&str],
+        bounds: Option<(Instant, usize)>,
+    ) -> StageResult<std::process::Output> {
         command
             .args(args)
             .env_remove("MATHESIS_ACCESS_TOKEN")
@@ -250,7 +320,7 @@ impl<C: Credentials> Gh<C> {
             command.env("GH_TOKEN", secret.expose());
         }
         // Never include argv/stdout/stderr in errors: gh can echo secret headers.
-        let output = if let Some(deadline) = deadline {
+        let output = if let Some((deadline, limit)) = bounds {
             if (self.monotonic)() >= deadline {
                 return Err(error("TimeoutError", "Journal I/O deadline"));
             }
@@ -262,7 +332,7 @@ impl<C: Credentials> Gh<C> {
                 std::thread::spawn(move || {
                     let mut bytes = Vec::new();
                     let result = pipe
-                        .take(outreach_core::cma_journal::MAX_BYTES as u64 + 1)
+                        .take(limit as u64 + 1)
                         .read_to_end(&mut bytes)
                         .map(|_| bytes);
                     let _ = tx.send(result);
@@ -296,21 +366,7 @@ impl<C: Credentials> Gh<C> {
         } else {
             command.output().map_err(io_error)?
         };
-        if output.status.success() {
-            return Ok(Some(output.stdout));
-        }
-        if deadline.is_some()
-            && args.get(2) == Some(&"POST")
-            && file_count_limited(&output.stdout, &output.stderr)
-        {
-            let mut failure = error("RuntimeError", "Release capacity reached");
-            failure.summary["code"] = string("file_count limited");
-            return Err(failure);
-        }
-        if missing && String::from_utf8_lossy(&output.stderr).contains("(HTTP 404)") {
-            return Ok(None);
-        }
-        Err(failure(&String::from_utf8_lossy(&output.stderr), args))
+        Ok(output)
     }
     fn safe(&self, tag: &str, name: &str) -> StageResult<()> {
         check(

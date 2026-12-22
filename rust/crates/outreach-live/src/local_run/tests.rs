@@ -136,7 +136,7 @@ impl Exec for Fake {
             ["ssh", "exec", "fixture", "--principal", "operator", "--"]
         );
         assert!(args[6].len() <= transport::NYXID_COMMAND_LIMIT);
-        assert!(transport::first_blocked_pattern(args[6]).is_none());
+        check_command_patterns(args[6]).unwrap();
         // The test sandbox disallows ps. Supply its two observations, but
         // still exercise the actual detached session, signals and cleanup.
         let shell = if Path::new("/bin/zsh").is_file() {
@@ -166,8 +166,11 @@ impl Exec for Fake {
         if self.fault == "oversize-logs" && script.contains("wc -c") {
             return Ok(format!("16777217\n{}", "0".repeat(64)));
         }
-        if self.fault == "upload" && script.contains("base64 -D") {
+        if self.fault == "upload" && script.contains(r#"$lock/input.hex"#) {
             command = command.replace("shasum -a 256", "echo bad");
+        }
+        if self.fault == "perl-unicode" {
+            command = format!("PERL_UNICODE=S {command}");
         }
         let out = Command::new("sh")
             .args(["-c", &command])
@@ -288,7 +291,7 @@ fn rate_bursts_and_lost_replies_at_every_step_launch_once() {
         for command in [
             "mkdir -p",
             "part=",
-            "base64 -D",
+            r#"$lock/input.hex"#,
             "nohup",
             "echo running",
             "COPYFILE_DISABLE",
@@ -491,14 +494,19 @@ fn round_trip_large_compressed_files_and_detached_exit() {
 }
 
 #[test]
-fn missing_nyxid_prerequisites_stop_in_the_reservation_call_before_mkdir() {
+fn missing_prerequisites_stop_in_the_reservation_call_before_mkdir() {
     for (name, message) in [
         ("nyxid", "nyxid is missing from the remote login PATH"),
         (".nyxid", "Remote NyxID state directory is missing"),
+        ("perl", "Remote Perl hex decoder is unavailable"),
     ] {
         let exec = fake("");
         let home = exec.home.path();
-        fs::rename(home.join(name), home.join("absent")).unwrap();
+        if name == "perl" {
+            std::os::unix::fs::symlink("/usr/bin/false", home.join("perl")).unwrap();
+        } else {
+            fs::rename(home.join(name), home.join("absent")).unwrap();
+        }
         let error = exercise(&exec, "exit 1").unwrap_err();
         assert!(error.is::<RemotePreflight>());
         assert_eq!(error.to_string(), message);

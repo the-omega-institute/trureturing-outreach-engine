@@ -1,6 +1,6 @@
-//! Transfer only the three prepared inputs and the four Codex outputs. Never
+//! Transfer the prepared task archive and the four Codex outputs. Never
 //! unpack untrusted tar headers, links or file modes over the local workspace.
-use super::transport::{NYXID_COMMAND_LIMIT, first_blocked_pattern, wrapped_command};
+use super::transport::{NYXID_COMMAND_LIMIT, wrapped_command};
 use super::{Exec, Result, Run, failure, monotonic, quote};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -13,6 +13,32 @@ use std::{
     path::{Component, Path},
     time::Duration,
 };
+
+const UPLOAD_LIMIT: usize = NYXID_COMMAND_LIMIT - 128;
+// Perl is also required for the reservation identity. Decode the reassembled
+// regular file in bounded reads. pack itself would accept malformed hex.
+pub(super) const DECODE_HEX: &str = r#"perl -e '
+    binmode STDIN;
+    binmode STDOUT;
+    while (1) {
+        my $n = read(STDIN, my $hex, 65536);
+        die unless defined $n;
+        last unless $n;
+        die if $n % 2 || $hex =~ /[^0-9a-f]/;
+        print pack("H*", $hex) or die;
+    }
+    close STDOUT or die;
+'"#;
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(DIGITS[usize::from(byte >> 4)] as char);
+        encoded.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    encoded
+}
 
 const SLICE: usize = 512 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
@@ -162,7 +188,7 @@ fn append_repair<W: Write>(
 // can be retried at that offset without appending the same bytes twice.
 fn upload_part(offset: usize, data: &str) -> String {
     format!(
-        r#"part="$lock/input-{offset:020}.b64"
+        r#"part="$lock/input-{offset:020}.hex"
 data={}
 if test -f "$part"; then
     test "$(cat "$part")" = "$data"
@@ -174,28 +200,23 @@ fi"#,
     )
 }
 
-fn clean_prefix(candidate: &str) -> &str {
-    // End just inside the earliest match. No earlier match can remain, and
-    // a match at the very first byte still permits forward progress.
-    match first_blocked_pattern(candidate) {
-        Some(start) => &candidate[..start + 1],
-        None => candidate,
-    }
-}
-
 impl<E: Exec> Run<'_, E> {
-    fn upload_parts(&self, encoded: &str) -> Result<()> {
-        let overhead = wrapped_command(&self.checked_script(&upload_part(0, ""))?)?.len();
-        let chunk_size = NYXID_COMMAND_LIMIT - overhead;
-        if chunk_size == 0 {
-            return failure("No space for NyxID upload data");
-        }
+    // Raw bytes per command after ownership, quoting, marker and margin.
+    pub(super) fn upload_capacity_bytes(&self, empty_part: &str) -> Result<usize> {
+        let overhead = wrapped_command(&self.checked_script(empty_part)?)?.len();
+        UPLOAD_LIMIT
+            .checked_sub(overhead)
+            .map(|n| n / 2)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "No space for NyxID upload data".into())
+    }
+
+    fn upload_parts(&self, bytes: &[u8]) -> Result<()> {
+        let capacity = self.upload_capacity_bytes(&upload_part(0, ""))?;
         let mut offset = 0;
-        while offset < encoded.len() {
-            let candidate = &encoded[offset..encoded.len().min(offset + chunk_size)];
-            let part = clean_prefix(candidate);
-            let script = self.checked_script(&upload_part(offset, part))?;
-            self.request(&script)?;
+        for chunk in bytes.chunks(capacity) {
+            let part = hex(chunk);
+            self.checked(&upload_part(offset, &part))?;
             offset += part.len();
         }
         Ok(())
@@ -212,8 +233,7 @@ impl<E: Exec> Run<'_, E> {
         } else {
             inputs(self.directory)?
         };
-        // Parts may split a base64 quartet. Decode only the reassembled stream.
-        self.upload_parts(&STANDARD.encode(&bytes))?;
+        self.upload_parts(&bytes)?;
         self.verify_upload(&bytes)
     }
 
@@ -222,17 +242,16 @@ impl<E: Exec> Run<'_, E> {
             r#"
 export LC_ALL=C
 offset=0
-for part in "$lock"/input-*.b64; do
-    test "$part" = "$(printf '%s/input-%020d.b64' "$lock" "$offset")"
+for part in "$lock"/input-*.hex; do
+    test "$part" = "$(printf '%s/input-%020d.hex' "$lock" "$offset")"
     data=$(cat "$part")
     printf %s "$data"
     offset=$((offset + ${{#data}}))
-done > "$lock/input.b64"
-if base64 -D </dev/null >/dev/null 2>&1; then decode=-D; else decode=-d; fi
-base64 "$decode" < "$lock/input.b64" > "$lock/input.tgz"
+done > "$lock/input.hex"
+{DECODE_HEX} < "$lock/input.hex" > "$lock/input.tgz"
 test "$(shasum -a 256 < "$lock/input.tgz" | cut -d ' ' -f 1)" = {}
 tar -xzf "$lock/input.tgz" -C "$run"
-rm -f "$lock/input.b64" "$lock/input.tgz"
+rm -f "$lock/input.hex" "$lock/input.tgz"
 "#,
             quote(&format!("{:x}", Sha256::digest(bytes)))
         ))?;
@@ -470,7 +489,7 @@ fn unpack(archive: File, target: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local_run::{
-        Nyx, NyxRejection,
+        Nyx, NyxRejection, check_command_patterns,
         tests::{fake, runner},
     };
     use outreach_core::local_pool::{Candidate, Pool};
@@ -530,23 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn splits_inside_the_first_match_even_at_the_start_or_end() {
-        // A literal space cannot occur in standard base64. Exercise that rule
-        // directly on the same prefix selector used for encoded bytes.
-        for pattern in ["halt", "HaLt", "mkfs", "reboot", "shutdown", "dd if="] {
-            for start in [0, 17, 64 - pattern.len()] {
-                let candidate = format!("{}{pattern}", "A".repeat(start));
-                assert_eq!(clean_prefix(&candidate).len(), start + 1);
-                assert_eq!(
-                    clean_prefix(&candidate[..candidate.len() - 1]).len(),
-                    candidate.len() - 1
-                );
-            }
-        }
-        assert_eq!(clean_prefix("rebootmkfshalt"), "r");
-    }
-
-    #[test]
     fn retries_only_the_affected_offset_before_and_after_a_part_lands() {
         let exec = fake("part-retry");
         let home = exec.home.path();
@@ -557,9 +559,9 @@ mod tests {
             .collect();
         fs::write(home.join("prompt.txt"), &prompt).unwrap();
         let bytes = inputs(home).unwrap();
-        let encoded = STANDARD.encode(&bytes);
+        let encoded = hex(&bytes);
         run.reserve().unwrap();
-        run.upload_parts(&encoded).unwrap();
+        run.upload_parts(&bytes).unwrap();
         let scripts = exec.scripts.borrow();
         let parts: Vec<_> = scripts
             .iter()
@@ -571,12 +573,8 @@ mod tests {
         assert_eq!(parts[2], parts[3]); // Reply lost after the write.
         assert!(parts[3..].windows(2).all(|pair| pair[0] != pair[1]));
         drop(scripts);
-        let joined = run.call(r#"LC_ALL=C; cat "$lock"/input-*.b64"#).unwrap();
+        let joined = run.call(r#"LC_ALL=C; cat "$lock"/input-*.hex"#).unwrap();
         assert_eq!(joined, encoded);
-        assert_eq!(
-            Sha256::digest(STANDARD.decode(joined).unwrap()),
-            Sha256::digest(&bytes)
-        );
         run.verify_upload(&bytes).unwrap();
         assert_eq!(
             fs::read(home.join("fixture root's/job-r42/prompt.txt")).unwrap(),
@@ -593,14 +591,14 @@ mod tests {
         let run = runner(&exec, &cancel);
         run.reserve().unwrap();
         let bytes = inputs(home).unwrap();
-        let encoded = STANDARD.encode(&bytes);
-        run.upload_parts(&encoded).unwrap();
-        assert!(run.checked(&upload_part(0, "AAAA")).is_err());
+        let encoded = hex(&bytes);
+        run.upload_parts(&bytes).unwrap();
+        assert!(run.checked(&upload_part(0, "0000")).is_err());
         let lock = home.join("fixture root's/.job.lock");
-        let first = lock.join("input-00000000000000000000.b64");
+        let first = lock.join("input-00000000000000000000.hex");
         assert!(encoded.starts_with(&fs::read_to_string(&first).unwrap()));
         // Keep the bytes and hash intact. Only the starting offset is wrong.
-        fs::rename(first, lock.join("input-00000000000000000001.b64")).unwrap();
+        fs::rename(first, lock.join("input-00000000000000000001.hex")).unwrap();
         assert!(run.verify_upload(&bytes).is_err());
         assert!(!home.join("fixture root's/job-r42/binding.json").exists());
         run.cleanup(None).unwrap();
@@ -613,7 +611,7 @@ mod tests {
             let cancel = exec.home.path().join("stop");
             let mut run = runner(&exec, &cancel);
             run.interval = Duration::ZERO;
-            let error = run.upload_parts("AAAA").unwrap_err();
+            let error = run.upload_parts(b"data").unwrap_err();
             assert_eq!(exec.scripts.borrow().len(), attempts);
             if fault == "part-down" {
                 assert_eq!(
@@ -627,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_base64_across_boundaries_reassembles_after_replayed_parts() {
+    fn archive_commands_contain_only_the_fixed_wrapper_and_lowercase_hex() {
         let exec = fake("");
         let home = exec.home.path();
         let cancel = home.join("stop");
@@ -635,60 +633,36 @@ mod tests {
         run.reserve().unwrap();
         let empty = run.checked_script(&upload_part(0, "")).unwrap();
         let largest = run.checked_script(&upload_part(usize::MAX, "")).unwrap();
-        assert_eq!(
-            wrapped_command(&largest).unwrap().len(),
-            wrapped_command(&empty).unwrap().len()
-        );
-        let capacity = NYXID_COMMAND_LIMIT - wrapped_command(&empty).unwrap().len();
-        // The gzip extra field starts after 12 bytes (16 encoded characters).
-        // Pick its bytes so the real archive has deliberate base64 substrings.
-        let patterns = ["halt", "HaLt", "mkfs", "reboot", "shutdown"];
-        let mut extra = "A".repeat(((patterns.len() + 1) * capacity).next_multiple_of(4));
-        for (i, pattern) in patterns.iter().enumerate() {
-            let start = (i + 1) * capacity - 16 - pattern.len() / 2;
-            extra.replace_range(start..start + pattern.len(), pattern);
-        }
-        let middle = patterns.len() * capacity + capacity / 2 - 16;
-        let adjacent = patterns.concat();
-        extra.replace_range(middle..middle + adjacent.len(), &adjacent);
-        let mut gzip = flate2::GzBuilder::new()
-            .extra(STANDARD.decode(extra).unwrap())
-            .write(Vec::new(), Compression::fast());
-        io::copy(&mut GzDecoder::new(&inputs(home).unwrap()[..]), &mut gzip).unwrap();
-        let bytes = gzip.finish().unwrap();
-        let encoded = STANDARD.encode(&bytes);
-        for (i, pattern) in patterns.iter().enumerate() {
-            let start = (i + 1) * capacity - pattern.len() / 2;
-            assert!(encoded[start..].starts_with(pattern));
-        }
-        assert!(encoded.contains(&adjacent));
-        run.upload_parts(&encoded).unwrap();
+        let overhead = wrapped_command(&empty).unwrap().len();
+        assert_eq!(wrapped_command(&largest).unwrap().len(), overhead);
+        let capacity = (UPLOAD_LIMIT - overhead) / 2;
+        let bytes: Vec<_> = (0..=255u8).cycle().take(3 * capacity + 1).collect();
+        run.upload_parts(&bytes).unwrap();
         let parts: Vec<_> = exec
             .scripts
             .borrow()
             .iter()
-            .filter(|s| s.contains("part=\"$lock/input-"))
+            .filter(|s| s.contains(r#"part="$lock/input-"#))
             .cloned()
             .collect();
-        assert!(parts.len() > patterns.len() * 2);
-        for part in &parts[..patterns.len()] {
-            assert_eq!(wrapped_command(part).unwrap().len(), NYXID_COMMAND_LIMIT);
+        assert_eq!(parts.len(), 4);
+        for (i, (part, chunk)) in parts.iter().zip(bytes.chunks(capacity)).enumerate() {
+            let payload: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let empty = run
+                .checked_script(&upload_part(2 * i * capacity, ""))
+                .unwrap();
+            let expected = empty.replace("data=''", &format!("data='{payload}'"));
+            assert_eq!(part, &expected);
+            let wire = wrapped_command(part).unwrap();
+            check_command_patterns(&wire).unwrap();
+            assert_eq!(wire.len(), overhead + 2 * chunk.len());
+            assert!(wire.len() <= 8192 - 128);
         }
         for part in parts.iter().rev() {
             exec.execute(part).unwrap();
         }
-        let joined = run.call(r#"LC_ALL=C; cat "$lock"/input-*.b64"#).unwrap();
-        assert_eq!(
-            Sha256::digest(STANDARD.decode(joined).unwrap()),
-            Sha256::digest(&bytes)
-        );
-        run.verify_upload(&bytes).unwrap();
-        for name in ["binding.json", "context.json", "prompt.txt"] {
-            assert_eq!(
-                fs::read(home.join("fixture root's/job-r42").join(name)).unwrap(),
-                fs::read(home.join(name)).unwrap()
-            );
-        }
+        let joined = run.call(r#"LC_ALL=C; cat "$lock"/input-*.hex"#).unwrap();
+        assert_eq!(joined, hex(&bytes));
         run.cleanup(None).unwrap();
     }
 
@@ -701,7 +675,7 @@ mod tests {
             fn execute(&self, script: &str) -> Result<String> {
                 let wire = Nyx::new("fixture", "operator").command(script)?;
                 let command = wire.get_args().last().unwrap().to_str().unwrap();
-                assert!(first_blocked_pattern(command).is_none());
+                check_command_patterns(command).unwrap();
                 let size = command.len();
                 assert!(size <= 8192);
                 if script.contains("part=\"$lock/input-") {
@@ -750,7 +724,8 @@ mod tests {
         run.upload().unwrap();
         let sizes = exec.0.borrow();
         assert!(sizes.len() > 15);
-        assert!(sizes.contains(&8192));
+        assert!(sizes.iter().any(|n| *n >= UPLOAD_LIMIT - 1));
+        assert!(sizes.iter().all(|n| *n <= 8192 - 128));
         let oversized = run
             .launch_script(&["read 'prompt.txt' ".repeat(64)])
             .unwrap();

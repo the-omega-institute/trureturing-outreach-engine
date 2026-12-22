@@ -185,6 +185,7 @@ pub(super) struct Recovery<'scope> {
     pub issues: issues::Inventory,
     pub failures: Vec<Candidate>,
     pub ready: BTreeSet<Candidate>,
+    pub resuming: BTreeSet<Candidate>,
 }
 
 impl<'scope> Recovery<'scope> {
@@ -201,6 +202,7 @@ impl<'scope> Recovery<'scope> {
             .checked_add(grace)
             .ok_or("Invalid cleanup timeout")?;
         self.failures.clear();
+        self.resuming.clear();
         let completed: Vec<_> = self
             .workers
             .iter()
@@ -239,6 +241,33 @@ impl<'scope> Recovery<'scope> {
         }
         for saved in std::mem::take(&mut self.issues.owned) {
             let task = candidate(&saved);
+            // Re-admit only the same selected task through normal pool limits.
+            // Never sweep a resumable pre-launch upload as an abandoned worker.
+            if !active.contains(&task.id)
+                && !blocked.contains(&task.id)
+                && !self.workers.contains_key(&task)
+                && snapshot["ordered"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["id"] == task.id && item["revision"] == task.revision)
+                })
+                && saved.resumable(
+                    &runs.join(&task.id),
+                    &target,
+                    &snapshot["current"][&task.id],
+                )
+                && attempts_available(runs, &task)
+            {
+                // A native worker can outlive its pool while holding the
+                // inherited flock. Leave its reservation alone for this poll.
+                if unlocked(&runs.join(&task.id)) {
+                    self.resuming.insert(task);
+                } else {
+                    blocked.insert(task.id.clone());
+                    active.insert(task.id);
+                }
+                continue;
+            }
             // The remote lock spans revisions. Neither a cleanup request nor
             // quarantine proves the group stopped or frees the task directory.
             blocked.insert(task.id.clone());
@@ -461,6 +490,68 @@ mod tests {
             .into_value();
         saved[key] = value;
         fs::write(path, dumps(&saved, SerializeOptions::default()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn locked_staging_worker_is_neither_dispatched_nor_charged() {
+        let base = tempfile::tempdir().unwrap();
+        let runs = base.path();
+        let dir = fixture(runs, 0);
+        let binding = r#"{"task_id":"job","task_revision":1,"request_hash":"invented"}"#;
+        fs::write(dir.join("binding.json"), binding).unwrap();
+        edit_record(&dir, "binding_sha256", string(sha256(binding.as_bytes())));
+        edit_record(&dir, "staging_sha256", string(sha256(b"selection")));
+        for key in ["pid", "pending_ms", "retry_ms"] {
+            edit_record(&dir, key, Value::Null);
+        }
+        let task = candidate(&Reservation::load(&dir).unwrap().unwrap());
+        let snapshot = CanonValue::parse(&format!(
+            r#"{{"current":{{"job":{binding}}},"ordered":[{{"id":"job","revision":1}}]}}"#
+        ))
+        .unwrap()
+        .into_value();
+        let host = Host {
+            exec: &Probe("offline"),
+            root: "root",
+            cancel: &runs.join("cancel"),
+            interval: Duration::ZERO,
+        };
+        std::thread::scope(|scope| {
+            let mut recovery = Recovery::default();
+            let mut pool = Pool::new(1, 1, 10).unwrap();
+            let mut worker = Some(task_lock(&dir).unwrap());
+            for locked in [true, false] {
+                let mut active = BTreeSet::new();
+                let reserved = recovery
+                    .reconcile(
+                        scope,
+                        &host,
+                        runs,
+                        &snapshot,
+                        &mut active,
+                        Duration::from_secs(60),
+                    )
+                    .unwrap();
+                assert_eq!(recovery.resuming.contains(&task), !locked);
+                assert_eq!(reserved.contains("job"), locked);
+                assert_eq!(active.contains("job"), locked);
+                assert!(recovery.workers.is_empty() && recovery.failures.is_empty());
+                let eligible = candidates(&snapshot["ordered"])
+                    .unwrap()
+                    .into_iter()
+                    .filter(|t| !reserved.contains(&t.id))
+                    .filter(|t| available(runs, t) || recovery.resuming.contains(t));
+                let step = pool.step(0, eligible, &active, &[], || Some(90));
+                if locked {
+                    assert!(step.start.is_empty());
+                    drop(worker.take());
+                } else {
+                    assert_eq!(step.start, ["job"]);
+                }
+                assert!(!dir.join("attempts").exists());
+                assert!(!Reservation::load(&dir).unwrap().unwrap().failure_counted);
+            }
+        });
     }
 
     #[test]

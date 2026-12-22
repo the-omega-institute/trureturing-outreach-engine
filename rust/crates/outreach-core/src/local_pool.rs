@@ -146,6 +146,18 @@ pub fn transient_marker(marker: &Value) -> bool {
 /// Exception text can contain a whole prompt, a command or a signed URL.
 /// Project known reasons and bounded numeric facts, never copy an unknown tail.
 pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
+    if stage == "inputs" && class == "ReleaseInputError" {
+        return match message {
+            "Release input temporarily unavailable"
+            | "Release input path contains a blocked pattern"
+            | "NyxID exec command contains a blocked pattern"
+            | "Release input unavailable"
+            | "Release input transfer failed"
+            | "Release input verification failed" => message,
+            _ => "Release input staging failed",
+        }
+        .to_owned();
+    }
     if stage == "preserve" && class == "InvalidPackage" {
         return package_reason(message)
             .unwrap_or(PRESERVE_FAILURE)
@@ -181,6 +193,7 @@ pub fn failure_message(stage: &str, class: &str, message: &str) -> String {
         "Codex output checksum mismatch",
         "nyxid is missing from the remote login PATH",
         "Remote NyxID state directory is missing",
+        "Remote Perl hex decoder is unavailable",
         "Local Codex interrupted",
         "Missing Codex session id",
         "Packet escapes deliverables/",

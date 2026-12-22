@@ -1625,7 +1625,7 @@ def recent_no_task(no_task, now):
             continue
         if cutoff <= received <= now:
             recent.append((received, key, record))
-    recent.sort(reverse=True)
+    recent.sort(key=lambda entry: entry[:2], reverse=True)
     return {key: record for _, key, record in recent}
 
 
@@ -1681,7 +1681,10 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
     require(datetime.fromisoformat(since.replace('Z','+00:00')) <=
             datetime.fromisoformat(cutoff.replace('Z','+00:00')), 'Mailbox cursor is in the future')
     incoming=mailbox.messages('inbox',{'$filter':'receivedDateTime ge '+since+' and receivedDateTime le '+cutoff})
-    incoming=[*previous.get('unmapped',[]),*incoming]
+    def present(row):
+        return {k:v for k,v in row.items() if v is not None}
+    retained=[present(m) for m in previous.get('unmapped') or []]
+    incoming=[*retained,*incoming]
     observe_safely(ledger, observe, incoming)
     persons=people(root)
     snapshot=_adapter_method(mailbox,'sent_snapshot')
@@ -1692,23 +1695,23 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
     controlled={name.casefold() for name in controlled}
     revision=revision or source_head()
     pending={};bounces=[];bounce_keys=set();seen={}
-    no_task=recent_no_task(previous.get('no_task', {}), now)
+    no_task=recent_no_task(previous.get('no_task') or {}, now)
     live_start=instant(live_since) if live_since else None
     attachment_holds={m['conversationId']:{'checked_at':m['checked_at'],
                                          'attachment_issues':m['attachment_issues']}
-                      for m in previous.get('unmapped',[])
-                      if m.get('intake_reason')==UNSUPPORTED_ATTACHMENTS and
+                      for m in retained
+                      if m.get('conversationId') and m.get('intake_reason')==UNSUPPORTED_ATTACHMENTS and
                       m.get('checked_at') is not None and 'attachment_issues' in m}
-    notices=[];notice_keys=set();notice_count=previous.get('machine_notice_count', 0)
+    notices=[];notice_keys=set();notice_count=previous.get('machine_notice_count') or 0
     budget=config.get('automation',{}).get('max_new_tasks_per_tick',4)
     def message_key(message):
         identity=message.get('internetMessageId')
         return normalize_message_id(identity) or identity or message.get('id') or (
             message.get('conversationId'),message.get('receivedDateTime'))
-    covered={message_key(m):m for m in previous.get('covered',[])}
+    covered={message_key(m):present(m) for m in previous.get('covered') or []}
     coverage=None
 
-    retained_keys = {message_key(m) for m in previous.get('unmapped', [])}
+    retained_keys = {message_key(m) for m in retained}
 
     def in_window(message):
         received=message.get('receivedDateTime')
@@ -1716,7 +1719,9 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             return False
         received_at=instant(received)
         if message.get('intake_reason') in UNRESOLVABLE_INBOUND:
-            expires_at = message.get('expires_at', (received_at + MAX_INBOUND_AGE).timestamp())
+            expires_at = message.get('expires_at')
+            if expires_at is None:
+                expires_at = (received_at + MAX_INBOUND_AGE).timestamp()
             if expires_at < now.timestamp():
                 return False
         return received_at <= now and (live_start is None or live_start <= received_at
@@ -1743,7 +1748,7 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         annotation={} if details and 'category' in details else triage.classify(message,intake_reason=reason)
         if reason==UNSUPPORTED_ATTACHMENTS:
             annotation['category_reason']='Unsupported thread attachments need operator selection'
-        row={**{k:v for k,v in message.items() if k in fields},
+        row={**{k:v for k,v in message.items() if k in fields and v is not None},
              'intake_reason':reason,**annotation,**(details or {}),**extra}
         no_task.pop(digest(key),None)
         if handled:
@@ -1786,41 +1791,52 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         recipient=_bounce_recipient(message,account) or message.get('original_recipient') or message.get('recipient')
         remember_copy.update({'intake_reason':'bounce', 'reason':'bounce', 'recipient':recipient,
                               'original_recipient':recipient})
-        bounces.append(remember_copy)
+        bounces.append(present(remember_copy))
     def remember_notice(message, count=True):
         nonlocal notice_count
         key=message_key(message)
         if key in notice_keys:return
         notice_keys.add(key)
         notice_count+=int(count)
-        notices.append({**{k:v for k,v in message.items() if k in
+        notices.append({**{k:v for k,v in message.items() if v is not None and k in
                           {'id','internetMessageId','conversationId','from','subject','receivedDateTime'}},
                         'intake_reason':'machine_notice'})
-    for item in previous.get('machine_notices', []):
-        remember_notice(item, count=False)
-    def enrich_bounce(message):
+    def enrich_bounce(message, *, incomplete=False):
         # The Inbox cursor projection omits body text. Fetch one complete
         # machine message when the adapter supports it so Final-Recipient and
         # ordinary bounce prose can identify the failed address.
-        if message.get('body') is not None:
+        if ((not incomplete and message.get('body') is not None) or not message.get('conversationId')
+                or not (message.get('internetMessageId') or message.get('id'))):
             return message
         research=_adapter_method(mailbox,'research_thread')
         if research is None:
             return message
         try:
             rows=research(message.get('conversationId'))
-            return next((m for m in rows if
-                         (message.get('internetMessageId') and m.get('internetMessageId')==message['internetMessageId'])
-                         or (message.get('id') and m.get('id')==message['id'])), message)
+            for row in rows:
+                if ((message.get('internetMessageId') and row.get('internetMessageId')==message['internetMessageId'])
+                        or (message.get('id') and row.get('id')==message['id'])):
+                    return {**message, **present(row)}
         except Exception:
-            return message
-    # Reclassify the old catch-all bucket, without trusting its old reason or
-    # the recipient guessed from unrelated notification text. Missing recipient
-    # diagnostics can still be recovered from the exact retained NDR.
-    for item in previous.get('bounces', []):
-        if _delivery_failure(item):
-            remember_bounce(item if item.get('original_recipient') or item.get('recipient') else enrich_bounce(item))
-        else:remember_notice(item)
+            pass
+        return message
+
+    # Only an exact readback can fill missing metadata or recover NDR evidence.
+    # Old catch-all rows have not yet contributed to the cumulative notice count.
+    for bucket in ('machine_notices', 'bounces'):
+        for item in previous.get(bucket) or []:
+            item=present(item)
+            incomplete=not (item.get('receivedDateTime') and item.get('internetMessageId'))
+            if bucket=='machine_notices' and not incomplete:
+                remember_notice(item, count=False)
+                continue
+            failure=_delivery_failure(item)
+            if incomplete or (failure and not (item.get('original_recipient') or item.get('recipient'))):
+                item=enrich_bounce(item, incomplete=incomplete)
+            if failure or (incomplete and _delivery_failure(item)):
+                remember_bounce(item)
+            else:
+                remember_notice(item, count=bucket=='bounces')
 
     def excluded(message):
         return inbound_excluded(message, triage)
@@ -2020,7 +2036,8 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
                 details={'category_reason':'Registered sender has no current thread Sent mail or registry history'} if person else None
                 remember(latest,UNREGISTERED,checked_at=tasks.clock(),details=details)
                 continue
-            latest_sent=max(sent,key=lambda m:instant(m['sentDateTime'])) if sent else None
+            latest_sent=max((m for m in sent if m.get('sentDateTime')),
+                            key=lambda m:instant(m['sentDateTime']), default=None)
             if latest_sent is not None and instant(latest_sent['sentDateTime']) > instant(latest['receivedDateTime']):
                 record_no_task(latest,'answered by a later Sent Items message in this conversation',
                                sent=latest_sent.get('internetMessageId'))
@@ -2098,6 +2115,12 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             else:
                 stage(latest,latest,value,upload=False)
     stage_uploads()
+    # The fallback message key is a tuple, so compare its canonical JSON just
+    # like the Rust writer. Keep undated evidence even when the sample is full.
+    notices.sort(key=lambda m:(m.get('receivedDateTime') or '', canonical(message_key(m))))
+    if len(notices)>20:
+        undated=min(20, sum(not m.get('receivedDateTime') for m in notices))
+        del notices[undated:undated+len(notices)-20]
     # Advance only after the entire paginated window was read and all observed
     # work was persisted. Unknown/owner-controlled mail remains in the inventory.
     db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
@@ -2106,5 +2129,5 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
                                      'covered':list(covered.values())[-20:],
                                      'bounce_count':len(bounces),
                                      'machine_notice_count':notice_count,
-                                     'machine_notices':sorted(notices, key=lambda m:m.get('receivedDateTime', ''))[-20:]})))
+                                     'machine_notices':notices})))
     ledger.save()

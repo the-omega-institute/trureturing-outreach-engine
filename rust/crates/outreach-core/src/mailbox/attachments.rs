@@ -18,22 +18,67 @@ pub trait Inputs {
     fn upload(&mut self, files: Vec<InputFile>, tag: &str, listings: &mut Value)
     -> StageResult<()>;
 }
+// Python's strict b64decode reports binascii.Error for malformed attachment
+// data, but a non-ASCII string fails before decoding with a plain ValueError.
+fn content_error(message: &str) -> StageError {
+    StageError {
+        summary: object([
+            ("type", string("Error")),
+            ("message", string(message)),
+            (
+                "bases",
+                Value::Array(vec![
+                    string("ValueError"),
+                    string("Exception"),
+                    string("BaseException"),
+                ]),
+            ),
+        ]),
+    }
+}
+
 pub fn decode(text: &str) -> StageResult<Vec<u8>> {
+    if !text.is_ascii() {
+        return Err(StageError {
+            summary: object([
+                ("type", string("ValueError")),
+                (
+                    "message",
+                    string("string argument should contain only ASCII characters"),
+                ),
+            ]),
+        });
+    }
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = vec![];
     let mut bits = 0_u32;
     let mut count = 0;
-    let mut padding = false;
-    for c in text.bytes() {
+    let mut padding = 0;
+    for (i, c) in text.bytes().enumerate() {
         if c == b'=' {
-            padding = true;
+            if i == 0 {
+                return Err(content_error("Leading padding not allowed"));
+            }
+            let position = (i - padding) % 4;
+            if position == 0 {
+                return Err(content_error("Excess padding not allowed"));
+            }
+            padding += 1;
+            if position >= 2 && position + padding == 4 {
+                if i + 1 != text.len() {
+                    return Err(content_error("Excess data after padding"));
+                }
+                return Ok(out);
+            }
             continue;
         }
-        check(!padding, "Invalid base64 attachment")?;
         let n = alphabet
             .iter()
             .position(|v| *v == c)
-            .ok_or_else(|| outreach_canon::Error::new("Invalid base64 attachment"))?;
+            .ok_or_else(|| content_error("Only base64 data is allowed"))?;
+        if padding != 0 {
+            return Err(content_error("Discontinuous padding not allowed"));
+        }
         bits = (bits << 6) | n as u32;
         count += 6;
         if count >= 8 {
@@ -41,8 +86,14 @@ pub fn decode(text: &str) -> StageResult<Vec<u8>> {
             out.push((bits >> count) as u8);
         }
     }
-    check(text.len().is_multiple_of(4), "Invalid base64 attachment")?;
-    Ok(out)
+    let data = text.len() - padding;
+    match data % 4 {
+        0 => Ok(out),
+        1 => Err(content_error(&format!(
+            "Invalid base64-encoded string: number of data characters ({data}) cannot be 1 more than a multiple of 4"
+        ))),
+        _ => Err(content_error("Incorrect padding")),
+    }
 }
 fn verified(
     reference: &Value,

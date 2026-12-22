@@ -167,6 +167,23 @@ impl StageError {
             }
             kind = match kind {
                 "UnsupportedOperation" if class == "ValueError" => "ValueError",
+                // http.client.RemoteDisconnected inherits from both branches.
+                "RemoteDisconnected" if matches!(class, "BadStatusLine" | "HTTPException") => {
+                    "BadStatusLine"
+                }
+                "RemoteDisconnected" => "ConnectionResetError",
+                "CannotSendRequest" | "CannotSendHeader" | "ResponseNotReady" => {
+                    "ImproperConnectionState"
+                }
+                "NotConnected"
+                | "InvalidURL"
+                | "UnknownProtocol"
+                | "UnknownTransferEncoding"
+                | "UnimplementedFileMode"
+                | "IncompleteRead"
+                | "ImproperConnectionState"
+                | "BadStatusLine"
+                | "LineTooLong" => "HTTPException",
                 "HTTPError" => "URLError",
                 "URLError"
                 | "BlockingIOError"
@@ -202,6 +219,7 @@ impl StageError {
                 "TabError" => "IndentationError",
                 "UnboundLocalError" => "NameError",
                 "OSError"
+                | "HTTPException"
                 | "ValueError"
                 | "RuntimeError"
                 | "ArithmeticError"

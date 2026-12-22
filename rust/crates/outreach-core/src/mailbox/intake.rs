@@ -3,34 +3,296 @@ use super::*;
 use crate::{
     formalization_requests::{check, remove},
     ingest::Replay,
-    mathesis_delivery::DeliveryPorts,
+    mathesis_delivery::{DeliveryPorts, StageError},
 };
 use outreach_canon::{Value, canonical, digest};
 use unicode_normalization::UnicodeNormalization;
 const UNREGISTERED: &str = "unregistered sender, no link to our Sent";
+const AUTOMATED: &str = "automated or bulk mail";
 const ATTACHMENTS: &str = "unsupported thread attachments; operator selection needed";
 const REFUSAL: &str = "active refusal; retained";
 const AGED: &str = "older than 14 days";
+const READ_FAILED: &str = "thread read failed; retained";
+const REGISTERED_MACHINE: &str = "registered machine sender; operator review";
+const SUPERSEDED: &str = "superseded; awaiting selected message";
+const MISSING_READBACK: &str = "Inbox message missing from conversation readback; retained";
+const ATTACHMENT_FAILED: &str = "thread attachment preservation failed; retained";
+const ANSWERED: &str = "answered by a later Sent Items message in this conversation";
+const BUDGET_REASONS: [&str; 2] = ["tick budget; retained", "bounded; retained"];
+const THREAD_EVIDENCE: [&str; 2] = ["thread_has_sent", "superseded_registered"];
+const INTAKE_HOLDS: [&str; 4] = [ATTACHMENTS, REFUSAL, "owner-controlled", AGED];
+const ATTENTION_CATEGORIES: [&str; 5] = [
+    "editorial-action",
+    "service-notice",
+    "linked-reply",
+    "known-contact",
+    "likely-contact",
+];
 const AGE: i64 = 14 * 86400 * 1_000_000;
 const RECHECK: f64 = 21600.;
+const AUDIT_SECONDS: f64 = 90. * 86400.;
+const FAILURE_RECHECK: f64 = 15. * 60.;
+// Keep unconfirmed backoff distinct from the six-hour isolation marker.
+const AUTH_BACKOFF_LIMIT: f64 = 4. * 3600.;
+const FAILURE_REPORT: f64 = 24. * 3600.;
+const REPORT_FIELDS: [&str; 3] = [
+    "read_error_reported_at",
+    "read_mailbox_alarm_status",
+    "read_transition_reported_at",
+];
 const UNRESOLVABLE: [&str; 3] = [
     "missing conversation identity",
     "missing Internet Message-ID",
-    "Inbox message missing from conversation readback; retained",
+    MISSING_READBACK,
 ];
+
+#[derive(Clone)]
+struct SentMessage {
+    at: i64,
+    id: Value,
+}
+
+impl SentMessage {
+    fn new(m: &Value) -> Option<Self> {
+        Some(Self {
+            at: crate::gates::instant_micros(&m["sentDateTime"])?,
+            id: crate::fallback(&[&m["internetMessageId"], &m["id"]]).clone(),
+        })
+    }
+}
+
+struct Readback {
+    selected: Value,
+    sent: Option<SentMessage>,
+    actual_keys: BTreeSet<String>,
+}
+
+fn mailbox_failure(error: &StageError) -> Option<i64> {
+    error
+        .status()
+        .filter(|code| matches!(code, 401 | 403 | 429))
+}
+
+fn auth_failed(row: &Value) -> bool {
+    matches!(row["read_failure_status"].as_i64(), Some(401 | 403))
+}
+
+#[derive(Default)]
+struct ThreadReads {
+    continued_after_denial: bool,
+    multiple_denials: bool,
+    // One due read may disambiguate a repeated quiet denial. Taking the
+    // allowance before the call leaves the pause intact on any error.
+    probe_for: Option<String>,
+    attempts: usize,
+    successes: Vec<String>,
+    // Only successes *after* the latest denial count towards the next retry.
+    denied_at: BTreeMap<String, usize>,
+}
+
+impl ThreadReads {
+    fn other_success(&self, conversation: &str) -> bool {
+        let start = self.denied_at.get(conversation).copied().unwrap_or(0);
+        self.successes[start..].iter().any(|id| id != conversation)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    Thread,
+    Attachment,
+    Sent,
+    Bounce { sole_pending: bool },
+}
+
+fn failure_cooldown(error: &StageError, attachment: bool) -> f64 {
+    // Live Graph errors use message. Older scenario recordings use reason.
+    let pagination = error.summary["type"] == "ValueError"
+        && (error.summary["message"] == PAGINATION_LIMIT
+            || error.summary["reason"] == PAGINATION_LIMIT);
+    // Python records binascii.Error as Error with a ValueError base.
+    let bad_content = attachment && error.is_a("Error") && error.is_a("ValueError");
+    if matches!(error.status(), Some(400 | 404 | 410))
+        || error.is_a("GateError")
+        || pagination
+        || bad_content
+    {
+        RECHECK
+    } else {
+        FAILURE_RECHECK
+    }
+}
+
+fn last_attempt(row: &Value) -> Option<f64> {
+    let time = if row["intake_reason"] == READ_FAILED {
+        "checked_at"
+    } else {
+        "read_failed_at"
+    };
+    row[time].as_f64()
+}
+
+fn retry_delay(row: &Value) -> f64 {
+    let delay = number(&row["read_failure_cooldown"]);
+    if delay == RECHECK
+        || (auth_failed(row) && (FAILURE_RECHECK..=AUTH_BACKOFF_LIMIT).contains(&delay))
+    {
+        return delay;
+    }
+    FAILURE_RECHECK
+}
+
+fn read_paused(row: &Value, now: f64) -> bool {
+    last_attempt(row).is_some_and(|at| now - at < retry_delay(row))
+}
+
+fn auth_backoff(row: &Value) -> bool {
+    let delay = retry_delay(row);
+    delay > FAILURE_RECHECK && delay < RECHECK
+}
+
+fn repeated_refusal(row: &Value) -> bool {
+    auth_failed(row)
+        && retry_delay(row) != RECHECK
+        && (row["read_denial_continued"].is_boolean() || row["read_quiet_retry"] == true)
+}
+
+fn incomplete_machine(row: &Value) -> bool {
+    !truth(&row["receivedDateTime"]) || !truth(&row["internetMessageId"])
+}
+
+fn needs_evidence(row: &Value) -> bool {
+    incomplete_machine(row) || (!truth(&row["original_recipient"]) && !truth(&row["recipient"]))
+}
+
+fn can_enrich(m: &Value, box_: &impl Mailbox) -> bool {
+    truth(&m["conversationId"])
+        && (truth(&m["internetMessageId"]) || truth(&m["id"]))
+        && box_.supports("research_thread")
+}
+
+struct RetainedMachine<'a> {
+    row: &'a Value,
+    count_notice: bool,
+}
+
+fn bounce_priority(row: &Value) -> f64 {
+    // Legacy report times affect ordering only, never the retry clock.
+    row["read_failed_at"]
+        .as_f64()
+        .or_else(|| row["read_error_reported_at"].as_f64())
+        .unwrap_or(f64::NEG_INFINITY)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadPriority {
+    Resume,
+    Normal,
+    Routine,
+    AuthRetry,
+    Repeat,
+    Backoff,
+    Isolated,
+}
+
+/// The legacy adapter passes identities, membership flags and retry clocks. A replay
+/// of a retained ID belongs to the retry, even on the inclusive Inbox boundary.
+pub fn intake_order<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, bool, bool, ReadPriority, Option<f64>)>,
+    previous: impl IntoIterator<Item = &'a str>,
+) -> [Vec<usize>; 4] {
+    let priority: BTreeMap<_, _> = previous
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| (key, i))
+        .collect();
+    let mut groups: [Vec<_>; 4] = Default::default();
+    for (index, (key, registered, retained, order, attempted)) in candidates.into_iter().enumerate()
+    {
+        // Unregistered denials share one retry priority.
+        let order = match (registered, order) {
+            (false, ReadPriority::Repeat | ReadPriority::Isolated) => ReadPriority::AuthRetry,
+            _ => order,
+        };
+        let group = match (registered, retained, order) {
+            // Interrupted arrivals share group 0 with fresh registered mail.
+            (_, true, ReadPriority::Resume) => 0,
+            (_, _, ReadPriority::Routine) => 3,
+            // A missed deadline puts even a sleeping retry back in group 1.
+            (true, true, ReadPriority::Isolated | ReadPriority::Backoff)
+                if !priority.contains_key(key) =>
+            {
+                3
+            }
+            (true, false, _) => 0,
+            (true, true, _) => 1,
+            (false, false, _) => 2,
+            (false, true, _) => 3,
+        };
+        // Once backed off, rotate with guest failures too. Otherwise enough
+        // registered denials can occupy every lead read even at the cap.
+        let order = if group == 3 && order == ReadPriority::Backoff {
+            ReadPriority::AuthRetry
+        } else {
+            order
+        };
+        groups[group].push((
+            (group == 0 && !registered, order),
+            priority.get(key).copied().unwrap_or(usize::MAX),
+            attempted.unwrap_or(f64::NEG_INFINITY),
+            index,
+        ));
+    }
+    for rows in &mut groups {
+        // Paused reads need not appear in the deadline list. Rotate by
+        // oldest actual attempt, keeping input order for identical clocks.
+        rows.sort_unstable_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+    }
+    // Local dispositions (including registered AGED rows) can sort before
+    // the first actual retry. Give one other read a turn, unless a repeat
+    // already yielded to the deadline on the previous tick.
+    if groups[0].is_empty()
+        && matches!(
+            groups[1]
+                .iter()
+                .find(|((_, order), ..)| *order == ReadPriority::Repeat),
+            Some((_, usize::MAX, _, _))
+        )
+    {
+        if !groups[2].is_empty() {
+            let first = groups[2].remove(0);
+            groups[0].push(first);
+        } else if let Some(((_, ReadPriority::Normal | ReadPriority::Routine), ..)) =
+            groups[3].first()
+        {
+            let first = groups[3].remove(0);
+            groups[0].push(first);
+        }
+    }
+    groups.map(|rows| rows.into_iter().map(|(_, _, _, i)| i).collect())
+}
+
 pub struct Options {
     pub absent: bool,
     pub datetime: String,
     pub binding: Value,
     pub previous: Vec<String>,
 }
-struct Intake {
+struct Intake<'a> {
     now: i64,
     clock: Value,
     live: Option<i64>,
-    retained: BTreeSet<String>,
+    retained: BTreeMap<String, &'a Value>,
+    registered: BTreeSet<String>,
+    fresh_predecessors: Vec<(Value, &'static str)>,
     pending: Vec<(String, Value)>,
     covered: Vec<(String, Value)>,
+    exits: Vec<(String, Value)>,
     no_task: Value,
     holds: BTreeMap<String, Value>,
     notices: Vec<Value>,
@@ -38,10 +300,16 @@ struct Intake {
     notice_count: i64,
     bounces: Vec<Value>,
     bounce_keys: BTreeSet<String>,
+    bounce_failures: BTreeMap<String, Value>,
     triage: Triage,
     budget: i64,
     account: String,
     coverage: Option<BTreeMap<String, Vec<Value>>>,
+    previous_covered: BTreeMap<String, &'a Value>,
+    observations: Option<BTreeMap<String, (i64, Value)>>,
+    paused_status: Option<i64>,
+    reads: ThreadReads,
+    retry_error: Option<StageError>,
 }
 fn key(m: &Value) -> String {
     canonical(&message_key(m)).unwrap_or_default()
@@ -62,27 +330,294 @@ fn insert(rows: &mut Vec<(String, Value)>, key: String, value: Value) {
 fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
 }
-impl Intake {
+
+// Keep every new record for one checkpoint, then roll history back to 20.
+fn audit_history(previous: &Value, current: Vec<(String, Value)>) -> Value {
+    let keys: BTreeSet<_> = current.iter().map(|v| &v.0).collect();
+    let mut rows: Vec<_> = array(previous)
+        .iter()
+        .filter(|row| !keys.contains(&key(row)))
+        .cloned()
+        .collect();
+    let skip = rows
+        .len()
+        .saturating_sub(20_usize.saturating_sub(current.len()));
+    rows.extend(current.into_iter().map(|v| v.1));
+    Value::Array(rows.into_iter().skip(skip).collect())
+}
+
+fn local_expiry(reason: &str) -> bool {
+    matches!(
+        reason,
+        UNREGISTERED
+            | READ_FAILED
+            | ATTACHMENT_FAILED
+            | AUTOMATED
+            | REGISTERED_MACHINE
+            | SUPERSEDED
+            | "editorial-action"
+    ) || UNRESOLVABLE.contains(&reason)
+        || BUDGET_REASONS.contains(&reason)
+}
+
+fn can_expire(reason: &str, category: &str, registered: bool, evidence: &Value) -> bool {
+    reason != SUPERSEDED
+        && !registered
+        && evidence["sender_registered"] != true
+        && !THREAD_EVIDENCE.iter().any(|&flag| truth(&evidence[flag]))
+        && (matches!(category, "bulk" | "editorial-info")
+            || (reason == UNREGISTERED
+                && category == "person"
+                && evidence["evidence_checked"] == true))
+}
+
+// Only dated inbound observations can cover a different message in the
+// conversation. Keep the request and its hydrated observation paired with
+// their respective thread IDs.
+fn reply_observations(rows: &[Value], now: i64) -> BTreeMap<String, (i64, Value)> {
+    let mut latest = BTreeMap::new();
+    for task in rows
+        .iter()
+        .filter(|row| row["kind"] == "reply" && inbound_task_state(row, true))
+    {
+        let inputs = &task["request"]["inputs"];
+        let hydrated = &task["data"]["thread_inputs"];
+        for source in [inputs, hydrated] {
+            let thread = s(crate::fallback(&[
+                &source["thread_id"],
+                &inputs["thread_id"],
+            ]));
+            if !thread.is_empty()
+                && let Some(at) = crate::gates::instant_micros(&source["mailbox_observation"]["at"])
+                && at <= now
+            {
+                let record = latest
+                    .entry(thread.to_owned())
+                    .or_insert_with(|| (at, task["id"].clone()));
+                if at > record.0 {
+                    *record = (at, task["id"].clone());
+                }
+            }
+        }
+    }
+    latest
+}
+
+impl Intake<'_> {
+    fn reads_paused(&self) -> bool {
+        self.paused_status.is_some() && self.reads.probe_for.is_none()
+    }
+
+    fn read_thread(&mut self, box_: &mut impl Mailbox, conversation: &str) -> StageResult<Value> {
+        self.reads.attempts += 1;
+        let probe_for = self.reads.probe_for.take();
+        let thread = box_.read(Read::Thread(conversation.to_owned()))?;
+        self.reads.successes.push(conversation.to_owned());
+        if probe_for.is_some_and(|id| id != conversation) {
+            self.paused_status = None;
+        }
+        Ok(thread)
+    }
+
+    fn deferral_details(&self) -> Value {
+        let reason = match self.paused_status {
+            Some(status) => string(format!("Thread reads paused after HTTP {status}")),
+            None => string("Tick time budget exhausted"),
+        };
+        let mut details = object([("category_reason", reason)]);
+        if matches!(self.paused_status, Some(401 | 403)) {
+            details["auth_deferred"] = true.into();
+        }
+        details
+    }
+
+    fn failure_fields(&mut self, error: &StageError, m: &Value, kind: ReadKind) -> Value {
+        let attachment = kind == ReadKind::Attachment;
+        let bounce = matches!(kind, ReadKind::Bounce { .. });
+        let mut failure = object([]);
+        let mut cooldown = failure_cooldown(error, attachment);
+        if let Some(status) = error.status() {
+            failure["read_failure_status"] = status.into();
+        }
+        if auth_failed(&failure) {
+            let conversation = s(&m["conversationId"]);
+            // Failed boundary replays are retried from the historical bounce.
+            let prior = if bounce {
+                Some(m)
+            } else {
+                self.retained.get(&key(m)).copied()
+            }
+            .filter(|row| row["conversationId"] == m["conversationId"] && auth_failed(row));
+            let changed =
+                prior.is_some_and(|row| row["read_failure_status"].as_i64() != error.status());
+            // An intervening healthy tick cannot reclassify a mailbox pause.
+            let isolated = !changed
+                && prior.is_some_and(|row| {
+                    row["read_denial_continued"] == true
+                        || number(&row["read_failure_cooldown"]) == RECHECK
+                });
+            let other_success = self.reads.other_success(conversation);
+            self.reads
+                .denied_at
+                .insert(conversation.into(), self.reads.successes.len());
+            let can_continue = match kind {
+                ReadKind::Thread => true,
+                ReadKind::Bounce { .. } => error.status() == Some(403),
+                ReadKind::Sent | ReadKind::Attachment => prior.is_some(),
+            };
+            if isolated && !bounce && other_success {
+                cooldown = RECHECK;
+            } else if other_success
+                && !changed
+                && !self.reads.continued_after_denial
+                && can_continue
+            {
+                // All bounce lookups share the one-denial allowance with threads.
+                self.reads.continued_after_denial = true;
+                if isolated {
+                    cooldown = RECHECK;
+                } else {
+                    failure["read_denial_continued"] = true.into();
+                }
+            } else {
+                self.paused_status = error.status();
+                // A bounce reached on the extra read has seen no success either.
+                let bounce_probe =
+                    bounce && self.reads.continued_after_denial && self.reads.successes.is_empty();
+                let quiet_retry = (kind == ReadKind::Thread || bounce)
+                    && (self.reads.attempts == 1 || bounce_probe)
+                    && !changed
+                    && prior.is_some();
+                let backoff = quiet_retry
+                    && prior.is_some_and(|row| {
+                        let already_isolated = number(&row["read_failure_cooldown"]) == RECHECK;
+                        match kind {
+                            // Keep established isolation. A prior continuation
+                            // alone could be the start of a mailbox outage.
+                            ReadKind::Thread => already_isolated,
+                            ReadKind::Bounce { sole_pending } => {
+                                error.status() == Some(403)
+                                    && (already_isolated
+                                        || row["read_quiet_retry"] == true
+                                        || sole_pending && isolated)
+                            }
+                            ReadKind::Sent | ReadKind::Attachment => false,
+                        }
+                    });
+                if backoff {
+                    cooldown = RECHECK;
+                } else {
+                    // A change of status can request another lead read, but
+                    // only a matching quiet retry counts toward backoff.
+                    if quiet_retry {
+                        failure["read_quiet_retry"] = true.into();
+                        if let Some(row) = prior.filter(|row| row["read_quiet_retry"] == true) {
+                            // A lone denial is our only recovery signal. Slow
+                            // down when another conversation is also failing.
+                            if self.reads.multiple_denials {
+                                // Check for restored credentials more often than persistent 403s.
+                                let limit = if error.status() == Some(401) {
+                                    3600.
+                                } else {
+                                    AUTH_BACKOFF_LIMIT
+                                };
+                                cooldown = (retry_delay(row) * 2.).min(limit);
+                            }
+                            if kind == ReadKind::Thread {
+                                self.reads.probe_for = Some(conversation.into());
+                                self.reads.continued_after_denial = true;
+                            }
+                        }
+                    }
+                    if !bounce && prior.is_some() {
+                        failure["read_denial_continued"] = self.reads.probe_for.is_some().into();
+                    }
+                }
+            }
+            if kind == ReadKind::Thread && cooldown == RECHECK && other_success {
+                failure["read_isolation_confirmed"] = true.into();
+            }
+        } else if error.status() == Some(429) {
+            self.paused_status = Some(429);
+        }
+        if attachment || bounce || cooldown == RECHECK || auth_failed(&failure) {
+            failure["read_failure_cooldown"] = (cooldown as i64).into();
+        }
+        failure
+    }
+
+    fn report_error(&mut self, error: StageError, message: Option<&Value>, bounce: bool) {
+        if self.retry_error.is_some() {
+            return;
+        }
+        // Track only the reported error. Throttling is independent of reporting.
+        if let Some(m) = message {
+            let k = key(m);
+            let prior = if bounce {
+                Some(m)
+            } else {
+                self.retained.get(&k).copied()
+            };
+            let auth = matches!(error.status(), Some(401 | 403));
+            let quiet = auth && self.reads.successes.is_empty();
+            let changed = auth
+                && prior.is_some_and(|p| {
+                    auth_failed(p) && p["read_failure_status"].as_i64() != error.status()
+                });
+            let row = if bounce {
+                Some(self.bounce_failures.entry(k).or_insert_with(|| object([])))
+            } else {
+                self.pending.iter_mut().find(|v| v.0 == k).map(|v| &mut v.1)
+            };
+            if let Some(row) = row {
+                // A busy tick can release the row without rearming its
+                // transition alarm. Only emitted alarms advance either clock.
+                let transition = quiet
+                    && prior.is_some_and(|p| {
+                        (row["read_quiet_retry"] == true && p["read_quiet_retry"] != true)
+                            || (bounce && p["read_denial_continued"] == true)
+                    })
+                    && row["read_transition_reported_at"]
+                        .as_f64()
+                        .is_none_or(|at| number(&self.clock) - at >= FAILURE_REPORT);
+                let same_alarm = prior.is_some_and(auth_failed)
+                    && row["read_mailbox_alarm_status"].as_i64() == error.status();
+                let mailbox_alarm = changed || transition || quiet && !same_alarm;
+                if !mailbox_alarm
+                    && row["read_error_reported_at"]
+                        .as_f64()
+                        .is_some_and(|at| number(&self.clock) - at < FAILURE_REPORT)
+                {
+                    return;
+                }
+                row["read_error_reported_at"] = self.clock.clone();
+                if transition {
+                    row["read_transition_reported_at"] = self.clock.clone();
+                }
+                // A status change and the first confirmed pause of the new
+                // cause are distinct alarms even within a day.
+                if quiet && !changed {
+                    row["read_mailbox_alarm_status"] = row["read_failure_status"].clone();
+                } else {
+                    remove(row, "read_mailbox_alarm_status");
+                }
+            }
+        }
+        self.retry_error = Some(error);
+    }
+
     fn in_window(&self, m: &Value) -> bool {
         let Some(received) = crate::gates::instant_micros(&m["receivedDateTime"]) else {
             return false;
         };
-        if UNRESOLVABLE.contains(&s(&m["intake_reason"]))
-            && m["expires_at"]
-                .as_f64()
-                .unwrap_or((received + AGE) as f64 / 1e6)
-                < self.now as f64 / 1e6
-        {
-            return false;
-        }
         received <= self.now
-            && (self.live.is_none_or(|v| v <= received) || self.retained.contains(&key(m)))
+            && (self.live.is_none_or(|v| v <= received) || self.retained.contains_key(&key(m)))
     }
     fn remember(
         &mut self,
         m: &Value,
-        reason: &str,
-        details: Value,
+        mut reason: &str,
+        mut details: Value,
         handled: bool,
         mut extra: Value,
     ) -> StageResult<()> {
@@ -90,11 +625,58 @@ impl Intake {
         if self.pending.iter().any(|v| v.0 == k) && !handled {
             return Ok(());
         }
-        if UNRESOLVABLE.contains(&reason) {
-            let expires = instant(&m["receivedDateTime"]) + AGE;
-            if expires < self.now {
+        // A later projection of the same ID may lack the original thread.
+        let prior = self.retained.get(&k);
+        if !handled
+            && let Some(row) = prior
+            && row["conversationId"] == m["conversationId"]
+            && row.get("read_error_reported_at").is_some()
+        {
+            merge(&mut extra, &fields(row, &REPORT_FIELDS));
+        }
+        for flag in THREAD_EVIDENCE {
+            if truth(&m[flag]) || prior.is_some_and(|row| truth(&row[flag])) {
+                extra[flag] = true.into();
+            }
+        }
+        if reason == "owner-controlled"
+            && extra.get("owner_ids").is_none()
+            && m.get("owner_ids").is_some()
+        {
+            extra["owner_ids"] = m["owner_ids"].clone();
+        }
+        if matches!(reason, UNREGISTERED | SUPERSEDED | AGED) {
+            for name in ["evidence_checked", "sender_registered", "aged_from"] {
+                if let Some(value) = m.get(name)
+                    && extra.get(name).is_none()
+                {
+                    extra[name] = value.clone();
+                }
+            }
+        }
+        if local_expiry(reason) && instant(&m["receivedDateTime"]) < self.now - AGE {
+            let registered = self.registered.contains(&address(&m["from"]));
+            let current = self.triage.classify(m, Some(reason));
+            if registered || ATTENTION_CATEGORIES.contains(&s(&current["category"])) {
+                details = current;
+            } else if details.get("category").is_none() {
+                details = if m.get("category").is_some() {
+                    fields(m, &ANNOTATIONS)
+                } else {
+                    current
+                };
+            }
+            if can_expire(reason, s(&details["category"]), registered, &extra) {
                 return Ok(());
             }
+            // An old checked_at alone does not establish a negative evidence check.
+            extra["aged_from"] = string(reason);
+            extra["checked_at"] = self.clock.clone();
+            reason = AGED;
+            details["category_reason"] = string("Inbound message is older than 14 days");
+        }
+        if UNRESOLVABLE.contains(&reason) {
+            let expires = instant(&m["receivedDateTime"]) + AGE;
             let mut v = object([("checked_at", self.clock.clone())]);
             merge(&mut v, &extra);
             v["expires_at"] = outreach_canon::float(expires as f64 / 1e6)?;
@@ -117,11 +699,23 @@ impl Intake {
         remove(&mut self.no_task, &digest(&message_key(m))?);
         if handled {
             self.pending.retain(|v| v.0 != k);
+            self.exits.retain(|v| v.0 != k);
             insert(&mut self.covered, k, row);
         } else {
             insert(&mut self.pending, k, row);
         }
         Ok(())
+    }
+    fn record_exit(&mut self, m: &Value, reason: &str, evidence: Value) {
+        let mut row = object([
+            ("id", m["id"].clone()),
+            ("internetMessageId", m["internetMessageId"].clone()),
+            ("conversationId", m["conversationId"].clone()),
+            ("receivedDateTime", m["receivedDateTime"].clone()),
+            ("reason", string(reason)),
+        ]);
+        merge(&mut row, &evidence);
+        insert(&mut self.exits, key(m), row);
     }
     fn no_task(&mut self, m: &Value, reason: &str, evidence: Value) -> StageResult<()> {
         self.pending.retain(|v| v.0 != key(m));
@@ -134,40 +728,172 @@ impl Intake {
             ]);
             merge(&mut row, &evidence);
             self.no_task[&digest(&message_key(m))?] = row;
+        } else {
+            self.record_exit(m, reason, evidence);
         }
         Ok(())
     }
     fn covered(&mut self, m: &Value, r: &Replay<'_>) -> StageResult<bool> {
-        let Some(identity) = crate::ingest::message_id(&m["internetMessageId"]) else {
-            return Ok(false);
-        };
-        let groups = self
-            .coverage
-            .get_or_insert_with(|| coverage(r.rows("tasks"), true));
-        let Some(row) = groups.get(&identity).and_then(|v| v.first()) else {
-            return Ok(false);
-        };
-        let task = row["task_id"].clone();
+        let k = key(m);
+        let retained = self
+            .retained
+            .get(&k)
+            .is_some_and(|row| row["conversationId"] == m["conversationId"])
+            || m["intake_reason"] == AGED;
+        if let Some(identity) = crate::ingest::message_id(&m["internetMessageId"]) {
+            let groups = self
+                .coverage
+                .get_or_insert_with(|| coverage(r.rows("tasks"), true));
+            if let Some(row) = groups.get(&identity).and_then(|v| v.first()) {
+                let task = row["task_id"].clone();
+                self.mark_covered(m, task)?;
+                return Ok(true);
+            }
+            if retained
+                && let Some(prior) = self
+                    .covered
+                    .iter()
+                    .find(|v| v.0 == k)
+                    .map(|v| &v.1)
+                    .or_else(|| self.previous_covered.get(&k).copied())
+                && truth(&prior["task_id"])
+            {
+                self.mark_covered(m, prior["task_id"].clone())?;
+                return Ok(true);
+            }
+        }
+        // A partial readback can select an older retained message. Check the
+        // latest eligible observation before staging and at the checkpoint.
+        if retained
+            && let Some((at, task)) = self
+                .observations
+                .get_or_insert_with(|| reply_observations(r.rows("tasks"), self.now))
+                .get(s(&m["conversationId"]))
+            && *at >= instant(&m["receivedDateTime"])
+        {
+            let task = task.clone();
+            self.mark_covered(m, task)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn mark_covered(&mut self, m: &Value, task: Value) -> StageResult<()> {
         let mut details = category(
             "covered",
             &format!("Inbound message is covered by task {}", s(&task)),
         );
         details["task_id"] = task;
-        self.remember(m, "covered", details, true, object([]))?;
-        Ok(true)
+        self.remember(m, "covered", details, true, object([]))
+    }
+    fn superseded(
+        &mut self,
+        m: &Value,
+        prior: &Value,
+        readback: &Readback,
+        reason: &'static str,
+        r: &Replay<'_>,
+    ) -> StageResult<()> {
+        if self.covered(m, r)? {
+            return Ok(());
+        }
+        let k = key(m);
+        let retained = self.retained.contains_key(&k);
+        if !retained && readback.actual_keys.contains(&k) {
+            // Matching and the attachment pass can still stage the selected message.
+            if self.registered.contains(&address(&m["from"]))
+                && !self.retained.contains_key(&canonical(&readback.selected)?)
+            {
+                self.fresh_predecessors.push((m.clone(), reason));
+                return Ok(());
+            }
+            return self.no_task(m, reason, object([("selected", readback.selected.clone())]));
+        }
+        self.retain_predecessor(m, prior, readback)
+    }
+    fn retain_predecessor(
+        &mut self,
+        m: &Value,
+        prior: &Value,
+        readback: &Readback,
+    ) -> StageResult<()> {
+        let k = key(m);
+        let present = readback.actual_keys.contains(&k);
+        let mut evidence = object([]);
+        if let Some(sent) = &readback.sent {
+            if (present || self.retained.contains_key(&k))
+                && sent.at > instant(&m["receivedDateTime"])
+            {
+                return self.no_task(m, ANSWERED, object([("sent", sent.id.clone())]));
+            }
+            evidence["thread_has_sent"] = true.into();
+        }
+        if !present {
+            self.remember(prior, MISSING_READBACK, object([]), false, evidence)
+        } else {
+            evidence["checked_at"] = self.clock.clone();
+            evidence["sender_registered"] = (prior["sender_registered"] == true
+                || self.registered.contains(&address(&prior["from"])))
+            .into();
+            self.remember(prior, SUPERSEDED, object([]), false, evidence)
+        }
     }
     fn defer(&mut self, m: &Value, reason: &str, details: Value) -> StageResult<()> {
-        if let Some(hold) = self.holds.get(s(&m["conversationId"])).cloned() {
+        let failure = fields(
+            m,
+            &[
+                "read_failed_at",
+                "read_failure_cooldown",
+                "read_failure_status",
+                "read_denial_continued",
+                "read_quiet_retry",
+                "read_isolation_confirmed",
+            ],
+        );
+        self.defer_with_failure(m, reason, details, failure)
+    }
+    fn read_failed(&mut self, m: &Value, mut failure: Value) -> StageResult<()> {
+        if !self.holds.contains_key(s(&m["conversationId"]))
+            && !INTAKE_HOLDS.contains(&s(&m["intake_reason"]))
+            && m["intake_reason"] != SUPERSEDED
+        {
+            failure["checked_at"] = self.clock.clone();
+            return self.remember(m, READ_FAILED, object([]), false, failure);
+        }
+        // Preserve the operator hold and its last successful check separately.
+        failure["read_failed_at"] = self.clock.clone();
+        self.defer_with_failure(m, READ_FAILED, object([]), failure)
+    }
+    fn defer_with_failure(
+        &mut self,
+        m: &Value,
+        reason: &str,
+        details: Value,
+        mut failure: Value,
+    ) -> StageResult<()> {
+        if m["intake_reason"] != SUPERSEDED
+            && let Some(mut hold) = self.holds.get(s(&m["conversationId"])).cloned()
+        {
+            merge(&mut hold, &failure);
             self.remember(m, ATTACHMENTS, object([]), false, hold)
-        } else if truth(&m["intake_reason"]) && !m["checked_at"].is_null() {
+        } else if truth(&m["intake_reason"])
+            && (!m["checked_at"].is_null() || failure.get("read_failed_at").is_some())
+        {
+            if !m["checked_at"].is_null() {
+                failure["checked_at"] = m["checked_at"].clone();
+            }
             self.remember(
                 m,
                 s(&m["intake_reason"]),
                 fields(m, &ANNOTATIONS),
                 false,
-                object([("checked_at", m["checked_at"].clone())]),
+                failure,
             )
         } else {
+            let reason = if m["intake_reason"] == READ_FAILED {
+                READ_FAILED
+            } else {
+                reason
+            };
             self.remember(m, reason, details, false, object([]))
         }
     }
@@ -211,6 +937,11 @@ impl Intake {
             ],
         );
         v["intake_reason"] = string("machine_notice");
+        if incomplete_machine(m)
+            && let Some(report) = self.bounce_failures.get(&key(m))
+        {
+            merge(&mut v, report);
+        }
         self.notices.push(present(v));
     }
     fn bounce(&mut self, m: &Value) {
@@ -238,24 +969,115 @@ impl Intake {
                 crate::fallback(&[&m["original_recipient"], &m["recipient"]]).clone()
             });
         v["intake_reason"] = string("bounce");
+        if (!truth(&recipient) || incomplete_machine(m))
+            && let Some(report) = self.bounce_failures.get(&key(m))
+        {
+            merge(&mut v, report);
+        }
         v["reason"] = string("bounce");
         v["recipient"] = recipient.clone();
         v["original_recipient"] = recipient;
         self.bounces.push(present(v));
     }
-    fn enrich(&self, m: &Value, box_: &mut impl Mailbox, incomplete: bool) -> StageResult<Value> {
-        if (!incomplete && !m["body"].is_null())
-            || !truth(&m["conversationId"])
-            || (!truth(&m["internetMessageId"]) && !truth(&m["id"]))
-            || !box_.supports("research_thread")
-        {
+    fn finish_bounces(
+        &mut self,
+        old_machine: &mut Vec<RetainedMachine<'_>>,
+        new_bounces: &[Value],
+        now: f64,
+        box_: &mut impl Mailbox,
+        ports: &mut impl DeliveryPorts,
+    ) -> StageResult<()> {
+        // Retry historical recipient lookups only after current reply work.
+        let enriched: BTreeMap<_, _> = new_bounces
+            .iter()
+            .filter(|m| bounce_recipient(m, &self.account).is_some())
+            .map(|m| (key(m), m))
+            .collect();
+        // Last source of due reads. A repeated bounce can use an otherwise
+        // unused probe after every non-repeat has had its turn.
+        let repeat = |row: &Value| self.reads.probe_for.is_some() && repeated_refusal(row);
+        old_machine.sort_by(|a, b| {
+            repeat(a.row)
+                .cmp(&repeat(b.row))
+                .then_with(|| bounce_priority(a.row).total_cmp(&bounce_priority(b.row)))
+        });
+        let sole_pending = old_machine
+            .iter()
+            .filter(|item| {
+                needs_evidence(item.row)
+                    && can_enrich(item.row, box_)
+                    && !enriched.contains_key(&key(item.row))
+            })
+            .take(2)
+            .count()
+            == 1;
+        for item in old_machine.drain(..) {
+            let m = item.row;
+            let k = key(m);
+            let result = if !needs_evidence(m) {
+                m.clone()
+            } else if let Some(replay) = enriched.get(&k) {
+                let mut result = m.clone();
+                merge(&mut result, &present((*replay).clone()));
+                result
+            } else if can_enrich(m, box_)
+                && !self
+                    .bounce_failures
+                    .get(&k)
+                    .is_some_and(|row| read_paused(row, now))
+                && ports.allow("mailbox-intake", &digest(&message_key(m))?)
+            {
+                self.enrich(m, box_, sole_pending, incomplete_machine(m))?
+            } else {
+                m.clone()
+            };
+            if failure(m) || failure(&result) {
+                self.bounce(&result);
+            } else {
+                self.notice(&result, item.count_notice);
+            }
+        }
+        for m in new_bounces {
+            self.bounce(enriched.get(&key(m)).copied().unwrap_or(m));
+        }
+        Ok(())
+    }
+
+    fn enrich(
+        &mut self,
+        m: &Value,
+        box_: &mut impl Mailbox,
+        sole_pending: bool,
+        incomplete: bool,
+    ) -> StageResult<Value> {
+        if self.reads_paused() || (!incomplete && !m["body"].is_null()) || !can_enrich(m, box_) {
             return Ok(m.clone());
         }
-        let thread = match box_.read(Read::Thread(s(&m["conversationId"]).into())) {
+        let k = key(m);
+        let mut retry = self
+            .bounce_failures
+            .remove(&k)
+            .map(|row| fields(&row, &REPORT_FIELDS))
+            .unwrap_or_else(|| object([]));
+        let thread = match self.read_thread(box_, s(&m["conversationId"])) {
             Ok(thread) => thread,
-            Err(e) if !e.is_interruption() => return Ok(m.clone()),
+            Err(e) if !e.is_interruption() => {
+                retry["read_failed_at"] = self.clock.clone();
+                merge(
+                    &mut retry,
+                    &self.failure_fields(&e, m, ReadKind::Bounce { sole_pending }),
+                );
+                self.bounce_failures.insert(k, retry);
+                if mailbox_failure(&e).is_some() {
+                    self.report_error(e, Some(m), true);
+                }
+                return Ok(m.clone());
+            }
             Err(e) => return Err(e),
         };
+        if truth(&retry) {
+            self.bounce_failures.insert(k, retry);
+        }
         let mut enriched = m.clone();
         if let Some(row) = array(&thread).iter().find(|v| {
             (truth(&m["internetMessageId"]) && v["internetMessageId"] == m["internetMessageId"])
@@ -276,6 +1098,13 @@ impl Intake {
     ) -> StageResult<()> {
         let (m, latest, mut request, upload) = selection;
         let i = &request["inputs"];
+        if let Some(prior) = self.retained.get(&key(m)).copied()
+            && prior["intake_reason"] == ATTACHMENT_FAILED
+            && prior["conversationId"] == i["thread_id"]
+            && read_paused(prior, r.now)
+        {
+            return self.defer(prior, ATTACHMENT_FAILED, object([]));
+        }
         let identity = object([
             ("thread_id", i["thread_id"].clone()),
             (
@@ -299,6 +1128,14 @@ impl Intake {
                 if self.coverage.is_some() {
                     self.coverage = Some(coverage(r.rows("tasks"), true));
                 }
+                if let Some(observations) = self.observations.as_mut() {
+                    let inputs = &request["inputs"];
+                    let thread = s(&inputs["thread_id"]);
+                    let at = instant(&inputs["mailbox_observation"]["at"]);
+                    if observations.get(thread).is_none_or(|v| at > v.0) {
+                        observations.insert(thread.to_owned(), (at, request["id"].clone()));
+                    }
+                }
             }
             Ok(false) => uploads.push((m.clone(), latest.clone(), request)),
             Err(error) if error.is_a("UnsupportedThreadAttachments") => {
@@ -311,9 +1148,11 @@ impl Intake {
                 self.remember(m, ATTACHMENTS, object([]), false, hold)?;
             }
             Err(error) if !error.is_interruption() => {
+                let mut failure = self.failure_fields(&error, m, ReadKind::Attachment);
+                failure["read_failed_at"] = self.clock.clone();
                 self.remember(
                     m,
-                    "thread attachment preservation failed; retained",
+                    ATTACHMENT_FAILED,
                     object([(
                         "category_reason",
                         string(format!(
@@ -322,8 +1161,9 @@ impl Intake {
                         )),
                     )]),
                     false,
-                    object([]),
+                    failure,
                 )?;
+                self.report_error(error, Some(m), false);
             }
             Err(error) => return Err(error),
         }
@@ -344,12 +1184,18 @@ impl Intake {
             if self.covered(&latest, r)? {
                 continue;
             }
-            if !ready {
-                self.defer(
-                    &m,
-                    "tick budget; retained",
-                    object([("category_reason", string("Tick time budget exhausted"))]),
-                )?;
+            // The thread projection lacks the previous attachment failure.
+            if (!ready || self.paused_status.is_some() || self.budget <= 0)
+                && let Some(prior) = self.retained.get(&key(&m)).copied()
+                && prior["conversationId"] == m["conversationId"]
+                && prior["intake_reason"] == ATTACHMENT_FAILED
+                && auth_failed(prior)
+            {
+                self.defer(prior, ATTACHMENT_FAILED, object([]))?;
+                continue;
+            }
+            if !ready || self.paused_status.is_some() {
+                self.defer(&m, BUDGET_REASONS[0], self.deferral_details())?;
             } else if self.budget <= 0 {
                 self.defer(
                     &m,
@@ -562,7 +1408,7 @@ pub fn advance(
         box_.settings()["reconciled"] == true,
         "Mailbox boundary is not reconciled",
     )?;
-    let previous = r.state("mailbox");
+    let mut previous = r.state("mailbox");
     let live = box_.settings()["live_since"].clone();
     let replay = truth(&previous["through"]) && truth(&live) && !truth(&previous["intake_audited"]);
     let since = if replay {
@@ -581,13 +1427,42 @@ pub fn advance(
         since: s(&since).into(),
         through: cutoff.clone(),
     })?;
-    let mut incoming: Vec<_> = array(&previous["unmapped"])
-        .iter()
-        .cloned()
-        .map(present)
-        .collect();
+    // All views of the retained rows, including retry and coverage lookups,
+    // see the same non-null fields. Preserve first position and last value.
+    for bucket in ["unmapped", "machine_notices", "bounces"] {
+        if let Some(rows) = previous[bucket].as_array_mut() {
+            for row in rows {
+                *row = present(std::mem::take(row));
+            }
+        }
+    }
+    // Discard undated retries before they can shadow a dated Inbox copy or hold its thread.
+    if let Some(rows) = previous["unmapped"].as_array_mut() {
+        rows.retain(|m| !s(&m["receivedDateTime"]).is_empty());
+    }
+    if let Some(rows) = previous["covered"].as_array_mut() {
+        let mut unique = vec![];
+        for m in rows.drain(..) {
+            insert(&mut unique, key(&m), present(m));
+        }
+        rows.extend(unique.into_iter().map(|(_, m)| m));
+    }
+    let mut incoming = array(&previous["unmapped"]).to_vec();
     incoming.extend_from_slice(array(&inbox));
     let persons = crate::registry::people(&r.environment.tables)?;
+    let controlled = &r.environment.tables["decisions"]["owner_controlled_threads"];
+    let controlled_ids: BTreeSet<_> = persons
+        .iter()
+        .filter(|p| {
+            array(controlled)
+                .iter()
+                .any(|v| casefold(s(v)) == casefold(s(&p["name"])))
+                || array(&p["records"])
+                    .iter()
+                    .any(|v| v["owner_controlled"] == true || v["hub"]["owner_controlled"] == true)
+        })
+        .map(|p| s(&p["id"]))
+        .collect();
     let sent = if box_.supports("sent_snapshot") {
         box_.read(Read::SentSnapshot)?
     } else {
@@ -601,6 +1476,20 @@ pub fn advance(
         r.rows("tasks"),
         &sent,
     );
+    let mut latest_sent_by_thread = BTreeMap::<_, SentMessage>::new();
+    for item in array(&sent) {
+        let conversation = s(&item["conversationId"]);
+        if !conversation.is_empty()
+            && !truth(&item["isDraft"])
+            && address(&item["from"]) == account
+            && let Some(sent) = SentMessage::new(item)
+            && latest_sent_by_thread
+                .get(conversation)
+                .is_none_or(|latest| sent.at > latest.at)
+        {
+            latest_sent_by_thread.insert(conversation, sent);
+        }
+    }
     let mut no_task = object([]);
     let mut retained: Vec<_> = previous["no_task"]
         .as_object()
@@ -620,9 +1509,18 @@ pub fn advance(
         now,
         clock: r.clock_value.clone(),
         live: truth(&live).then(|| instant(&live)),
-        retained: array(&previous["unmapped"]).iter().map(key).collect(),
+        retained: array(&previous["unmapped"])
+            .iter()
+            .map(|m| (key(m), m))
+            .collect(),
+        registered: persons
+            .iter()
+            .flat_map(|p| array(&p["emails"]).iter().map(|v| s(v).to_owned()))
+            .collect(),
         pending: vec![],
+        fresh_predecessors: vec![],
         covered: vec![],
+        exits: vec![],
         no_task,
         holds: array(&previous["unmapped"])
             .iter()
@@ -644,139 +1542,369 @@ pub fn advance(
         notice_count: previous["machine_notice_count"].as_i64().unwrap_or(0),
         bounces: vec![],
         bounce_keys: BTreeSet::new(),
+        bounce_failures: BTreeMap::new(),
         triage,
         budget: cfg["automation"]["max_new_tasks_per_tick"]
             .as_i64()
             .unwrap_or(4),
         account: account.clone(),
         coverage: None,
+        previous_covered: array(&previous["covered"])
+            .iter()
+            .map(|row| (key(row), row))
+            .collect(),
+        observations: None,
+        paused_status: None,
+        reads: ThreadReads::default(),
+        retry_error: None,
     };
-    // Replacing an existing key keeps its original position in Python's map.
-    for m in array(&previous["covered"]) {
-        insert(&mut state.covered, key(m), present(m.clone()));
-    }
-    // Only the legacy catch-all bucket contributes new notices to the count.
+    // Incomplete notices share historical NDR retry clocks and are never
+    // counted twice. Only the legacy catch-all bucket can add to the count.
+    let mut old_machine = vec![];
     for bucket in ["machine_notices", "bounces"] {
+        let count_notice = bucket == "bounces";
         for m in array(&previous[bucket]) {
-            let incomplete = !truth(&m["receivedDateTime"]) || !truth(&m["internetMessageId"]);
-            if bucket == "machine_notices" && !incomplete {
-                state.notice(m, false);
+            if !incomplete_machine(m) && (!count_notice || !failure(m)) {
+                state.notice(m, count_notice);
                 continue;
             }
-            let failed = failure(m);
-            let message = if incomplete
-                || (failed && !truth(&m["original_recipient"]) && !truth(&m["recipient"]))
-            {
-                state.enrich(m, box_, incomplete)?
-            } else {
-                m.clone()
-            };
-            if failed || (incomplete && failure(&message)) {
-                state.bounce(&message);
-            } else {
-                state.notice(&message, bucket == "bounces");
+            if m.get("read_failed_at").is_some() || m.get("read_error_reported_at").is_some() {
+                state.bounce_failures.insert(
+                    key(m),
+                    fields(
+                        m,
+                        &[
+                            "read_error_reported_at",
+                            "read_mailbox_alarm_status",
+                            "read_transition_reported_at",
+                            "read_failed_at",
+                            "read_failure_status",
+                            "read_failure_cooldown",
+                            "read_denial_continued",
+                            "read_quiet_retry",
+                        ],
+                    ),
+                );
             }
+            old_machine.push(RetainedMachine {
+                row: m,
+                count_notice,
+            });
         }
     }
-    if !options.previous.is_empty() {
-        incoming.sort_by_key(|m| {
-            options
-                .previous
-                .iter()
-                .position(|v| digest(&message_key(m)).ok().as_ref() == Some(v))
-                .unwrap_or(options.previous.len())
-        });
-    }
-    let registered: BTreeSet<_> = persons
+    let mut new_bounces = vec![];
+    let mut denied = state
+        .retained
+        .values()
+        .copied()
+        .chain(old_machine.iter().map(|item| item.row))
+        .filter(|row| auth_failed(row) && row["read_isolation_confirmed"] != true)
+        .filter_map(|row| row["conversationId"].as_str());
+    state.reads.multiple_denials = denied
+        .next()
+        .is_some_and(|first| denied.any(|id| id != first));
+    incoming.retain(|m| state.in_window(m) && !truth(&m["isDraft"]));
+    let identities = incoming
         .iter()
-        .flat_map(|p| array(&p["emails"]).iter().map(|v| s(v).to_owned()))
-        .collect();
-    let mut first = vec![];
-    let mut rest = vec![];
-    for m in incoming {
-        if state.in_window(&m) {
-            if registered.contains(&address(&m["from"])) {
-                first.push(m);
-            } else {
-                rest.push(m);
+        .map(|m| digest(&message_key(m)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let routine_rechecks: BTreeSet<_> = state
+        .retained
+        .iter()
+        .filter_map(|(k, m)| {
+            if m["intake_reason"] == SUPERSEDED {
+                return Some(k.clone());
             }
-        }
-    }
-    let boundary = first.len();
-    let unregistered = rest.clone();
-    first.extend(rest);
+            if m["intake_reason"] != "owner-controlled"
+                || latest_sent_by_thread
+                    .get(s(&m["conversationId"]))
+                    .is_some_and(|sent| sent.at > instant(&m["receivedDateTime"]))
+            {
+                return None;
+            }
+            let owners = array(&m["owner_ids"]);
+            let controlled = if owners.is_empty() {
+                // Legacy rows can still establish a directly controlled sender.
+                let sender = address(&m["from"]);
+                persons.iter().any(|p| {
+                    controlled_ids.contains(s(&p["id"]))
+                        && array(&p["emails"]).iter().any(|a| a == &sender)
+                })
+            } else {
+                owners.iter().any(|id| controlled_ids.contains(s(id)))
+            };
+            controlled.then(|| k.clone())
+        })
+        .collect();
+    let [fresh, retries, arrivals, retained] = intake_order(
+        incoming.iter().zip(&identities).map(|(m, id)| {
+            let k = key(m);
+            let prior = state.retained.get(&k).copied();
+            (
+                id.as_str(),
+                state.registered.contains(&address(&m["from"])),
+                state.retained.contains_key(&k)
+                    || state.holds.contains_key(s(&m["conversationId"])),
+                match prior {
+                    _ if routine_rechecks.contains(&k) => ReadPriority::Routine,
+                    Some(row)
+                        if auth_failed(row) && number(&row["read_failure_cooldown"]) == RECHECK =>
+                    {
+                        ReadPriority::Isolated
+                    }
+                    Some(row) if auth_backoff(row) => ReadPriority::Backoff,
+                    Some(row) if auth_failed(row) && row["read_denial_continued"].is_boolean() => {
+                        ReadPriority::Repeat
+                    }
+                    Some(row) if auth_failed(row) => ReadPriority::AuthRetry,
+                    Some(row) if row["auth_deferred"] == true => ReadPriority::Resume,
+                    _ => ReadPriority::Normal,
+                },
+                prior.filter(|row| auth_failed(row)).and_then(last_attempt),
+            )
+        }),
+        options.previous.iter().map(String::as_str),
+    );
+    let fresh_registered: BTreeSet<_> = fresh
+        .iter()
+        .filter(|&&i| state.registered.contains(&address(&incoming[i]["from"])))
+        .map(|&i| key(&incoming[i]))
+        .filter(|k| !state.retained.contains_key(k))
+        .collect();
+    let fresh_end = fresh.len();
+    let registered_end = fresh_end + retries.len();
+    let arrivals_end = registered_end + arrivals.len();
+    let others = arrivals.into_iter().chain(retained);
+    let unregistered: Vec<_> = fresh
+        .iter()
+        .copied()
+        .chain(others.clone())
+        .filter(|&i| !state.registered.contains(&address(&incoming[i]["from"])))
+        .map(|i| incoming[i].clone())
+        .collect();
     let mut subject_index = super::subjects::Index::new();
     let mut uploads = vec![];
     let mut listings = object([]);
-    let mut seen: BTreeMap<String, Value> = BTreeMap::new();
-    for (index, m) in first.into_iter().enumerate() {
-        if index == boundary {
-            state.uploads(&mut uploads, r, box_, inputs, &mut listings, ports)?;
-        }
+    let mut seen: BTreeMap<String, Readback> = BTreeMap::new();
+    let mut failed_threads = BTreeMap::<String, Value>::new();
+    let mut awaiting_readback = BTreeMap::<&str, Vec<&Value>>::new();
+    let mut order = fresh.into_iter().chain(retries).chain(others).enumerate();
+    let mut waiting_for_success = std::collections::VecDeque::new();
+    let mut after_bounces = false;
+    loop {
+        let i = if let Some((index, i)) = order.next() {
+            if [fresh_end, registered_end, arrivals_end].contains(&index) {
+                state.uploads(&mut uploads, r, box_, inputs, &mut listings, ports)?;
+            }
+            i
+        } else {
+            // Even the last historical lookup can be the first successful
+            // read. Revisit sleeping rows at most once.
+            if !after_bounces {
+                state.uploads(&mut uploads, r, box_, inputs, &mut listings, ports)?;
+                state.finish_bounces(&mut old_machine, &new_bounces, r.now, box_, ports)?;
+                after_bounces = true;
+            }
+            let Some(i) = waiting_for_success.pop_front() else {
+                break;
+            };
+            i
+        };
+        let m = std::mem::take(&mut incoming[i]);
         let k = message_key(&m);
-        let identity = digest(&k)?;
-        if state.no_task.get(&identity).is_some() || truth(&m["isDraft"]) {
+        let identity = &identities[i];
+        if state.no_task.get(identity).is_some() {
             continue;
         }
-        if !ports.allow("mailbox-intake", &identity) {
-            state.defer(
-                &m,
-                "tick budget; retained",
-                object([("category_reason", string("Tick time budget exhausted"))]),
-            )?;
+        // Local dispositions must still make progress after the last timed read.
+        let failed = failure(&m);
+        let prior = state
+            .retained
+            .get(&key(&m))
+            .copied()
+            .filter(|row| row["conversationId"] == m["conversationId"])
+            .unwrap_or(&m);
+        let reason = s(&prior["intake_reason"]);
+        if !failed && reason == AGED {
+            let checked = prior
+                .get("checked_at")
+                .filter(|v| v.is_number())
+                .unwrap_or(&r.clock_value);
+            if r.now - number(checked) < AUDIT_SECONDS {
+                state.remember(
+                    prior,
+                    AGED,
+                    fields(prior, &ANNOTATIONS),
+                    false,
+                    object([("checked_at", checked.clone())]),
+                )?;
+            } else {
+                state.record_exit(
+                    prior,
+                    "90-day AGED retention limit",
+                    object([("aged_from", prior["aged_from"].clone())]),
+                );
+            }
             continue;
         }
-        if failure(&m) {
-            let enriched = state.enrich(&m, box_, false)?;
-            state.bounce(&enriched);
-            continue;
+        let conversation = s(&m["conversationId"]);
+        if !failed && reason == SUPERSEDED {
+            if state.covered(prior, r)? {
+                continue;
+            }
+            if let Some(answer) = latest_sent_by_thread.get(conversation)
+                && answer.at > instant(&prior["receivedDateTime"])
+            {
+                state.no_task(prior, ANSWERED, object([("sent", answer.id.clone())]))?;
+                continue;
+            }
         }
-        if triage::confirmation(s(&m["subject"])) {
+        if !failed && !INTAKE_HOLDS.contains(&reason) && triage::confirmation(s(&m["subject"])) {
             let editorial = state.triage.classify(&m, Some(""));
             if editorial["category"] == "editorial-action" {
                 state.remember(&m, "editorial-action", editorial, false, object([]))?;
                 continue;
             }
         }
-        if machine(&address(&m["from"])) {
-            let counted = truth(&previous["through"])
-                && !truth(&m["intake_reason"])
-                && instant(&m["receivedDateTime"]) <= instant(&previous["through"]);
-            state.notice(&m, !counted);
+        if !failed {
+            let sender = address(&m["from"]);
+            if machine(&sender) {
+                if state.registered.contains(&sender) {
+                    if INTAKE_HOLDS.contains(&reason) {
+                        state.defer(prior, reason, object([]))?;
+                    } else {
+                        state.remember(prior, REGISTERED_MACHINE, object([]), false, object([]))?;
+                    }
+                    continue;
+                }
+                if !ATTENTION_CATEGORIES.contains(&s(&prior["category"]))
+                    && !INTAKE_HOLDS.contains(&reason)
+                    && !THREAD_EVIDENCE.iter().any(|&flag| truth(&prior[flag]))
+                {
+                    let counted = truth(&previous["through"])
+                        && reason.is_empty()
+                        && instant(&m["receivedDateTime"]) <= instant(&previous["through"]);
+                    state.notice(&m, !counted);
+                    continue;
+                }
+            }
+            let old = instant(&m["receivedDateTime"]) < now - AGE;
+            if old && local_expiry(reason) {
+                state.remember(prior, reason, object([]), false, object([]))?;
+                continue;
+            }
+            if let Some(details) = state.excluded(&m) {
+                if INTAKE_HOLDS.contains(&reason) {
+                    state.defer(prior, reason, object([]))?;
+                    continue;
+                }
+                let reason = match reason {
+                    "" | "tick budget; retained" | "bounded; retained" => AUTOMATED,
+                    other => other,
+                };
+                state.remember(&m, reason, details, false, object([]))?;
+                continue;
+            }
+            // A completed read needs no additional budget for other rows.
+            if let Some(readback) = seen.get(conversation) {
+                if readback.selected != k && !state.pending.iter().any(|v| v.0 == key(&m)) {
+                    state.superseded(
+                        &m,
+                        prior,
+                        readback,
+                        "another incoming message selected for this conversation",
+                        r,
+                    )?;
+                }
+                continue;
+            }
+            if state.pending.iter().any(|(id, row)| {
+                row["intake_reason"] == MISSING_READBACK
+                    && row["conversationId"] == m["conversationId"]
+                    && *id == key(&m)
+            }) {
+                continue;
+            }
+            if let Some(failure) = failed_threads.get(conversation) {
+                state.read_failed(prior, failure.clone())?;
+                continue;
+            }
+            if !conversation.is_empty()
+                && let Some(&row) = state.retained.get(&key(&m))
+                && row["conversationId"] == m["conversationId"]
+            {
+                let waiting = awaiting_readback
+                    .entry(s(&row["conversationId"]))
+                    .or_default();
+                if !waiting.iter().any(|earlier| std::ptr::eq(*earlier, row)) {
+                    waiting.push(row);
+                }
+            }
+            // A recovery can wake a speculative retry after the short interval.
+            // Confirmed six-hour isolation always keeps its own clock.
+            let waiting = reason == READ_FAILED
+                && auth_failed(prior)
+                && prior["read_isolation_confirmed"] != true
+                && ((retry_delay(prior) == RECHECK
+                    && state.registered.contains(&address(&prior["from"])))
+                    || (auth_backoff(prior)
+                        && last_attempt(prior).is_some_and(|at| r.now - at >= FAILURE_RECHECK)));
+            if read_paused(prior, r.now) && !(waiting && state.reads.other_success(conversation)) {
+                if waiting && !after_bounces {
+                    incoming[i] = m;
+                    waiting_for_success.push_back(i);
+                } else {
+                    state.defer(prior, BUDGET_REASONS[0], object([]))?;
+                }
+                continue;
+            }
+            if reason == SUPERSEDED && state.holds.contains_key(conversation) {
+                state.defer(prior, BUDGET_REASONS[0], object([]))?;
+                continue;
+            }
+            if routine_rechecks.contains(&key(&m))
+                && !prior["checked_at"].is_null()
+                && r.now - number(&prior["checked_at"]) < RECHECK
+            {
+                state.defer(prior, reason, object([]))?;
+                continue;
+            }
+        }
+        // A boundary replay can supply a recipient, but must not move a
+        // previously failed lookup ahead of untried historical bounces.
+        if failed && state.bounce_failures.contains_key(&key(&m)) {
+            new_bounces.push(m);
             continue;
         }
-        if let Some(details) = state.excluded(&m) {
-            state.remember(
-                &m,
-                if truth(&m["intake_reason"]) {
-                    s(&m["intake_reason"])
-                } else {
-                    "automated or bulk mail"
-                },
-                details,
-                false,
-                object([]),
-            )?;
+        let ready = ports.allow("mailbox-intake", identity);
+        if failed {
+            new_bounces.push(if ready {
+                state.enrich(&m, box_, false, false)?
+            } else {
+                m
+            });
+            continue;
+        }
+        if !ready
+            || state.reads_paused()
+            || state.reads.probe_for.is_some() && repeated_refusal(prior)
+        {
+            state.defer(prior, BUDGET_REASONS[0], state.deferral_details())?;
             continue;
         }
         if address(&m["from"]) == account {
             state.no_task(&m, "mailbox owner is the sender", object([]))?;
             continue;
         }
-        let reason = s(&m["intake_reason"]);
-        let checked = number(&m["checked_at"]);
-        if UNRESOLVABLE.contains(&reason) && !m["checked_at"].is_null() && r.now - checked < RECHECK
+        let checked = number(&prior["checked_at"]);
+        if UNRESOLVABLE.contains(&reason)
+            && !prior["checked_at"].is_null()
+            && r.now - checked < RECHECK
         {
-            state.remember(
-                &m,
-                reason,
-                fields(&m, &ANNOTATIONS),
-                false,
-                object([("checked_at", m["checked_at"].clone())]),
-            )?;
+            state.defer(prior, reason, object([]))?;
             continue;
         }
-        let conversation = s(&m["conversationId"]).to_owned();
+        let conversation = conversation.to_owned();
         if conversation.is_empty() {
             state.remember(
                 &m,
@@ -793,22 +1921,9 @@ pub fn advance(
             state.remember(&m, ATTACHMENTS, object([]), false, hold)?;
             continue;
         }
-        if let Some(selected) = seen.get(&conversation) {
-            if !state.pending.iter().any(|v| v.0 == key(&m))
-                && k != *selected
-                && !state.covered(&m, r)?
-            {
-                state.no_task(
-                    &m,
-                    "another incoming message selected for this conversation",
-                    object([("selected", selected.clone())]),
-                )?;
-            }
-            continue;
-        }
         if state.budget <= 0 {
             state.defer(
-                &m,
+                prior,
                 "bounded; retained",
                 object([(
                     "category_reason",
@@ -817,10 +1932,13 @@ pub fn advance(
             )?;
             continue;
         }
-        if [UNREGISTERED, REFUSAL, AGED].contains(&reason)
-            && !m["checked_at"].is_null()
+        let changed = reason == UNREGISTERED
+            && (prior["sender_registered"] == true)
+                != state.registered.contains(&address(&prior["from"]));
+        if [UNREGISTERED, REFUSAL].contains(&reason)
+            && !prior["checked_at"].is_null()
             && r.now - checked < RECHECK
-            && (reason != UNREGISTERED || !registered.contains(&address(&m["from"])))
+            && !changed
         {
             if reason == UNREGISTERED
                 && instant(&m["receivedDateTime"]) >= now - AGE
@@ -828,16 +1946,10 @@ pub fn advance(
             {
                 continue;
             }
-            state.remember(
-                &m,
-                reason,
-                fields(&m, &ANNOTATIONS),
-                false,
-                object([("checked_at", m["checked_at"].clone())]),
-            )?;
+            state.defer(prior, reason, object([]))?;
             continue;
         }
-        let thread = match box_.read(Read::Thread(conversation.clone())) {
+        let thread = match state.read_thread(box_, &conversation) {
             Ok(v) => v,
             Err(e) if e.is_a("UnsupportedThreadAttachments") => {
                 let hold = object([
@@ -846,6 +1958,16 @@ pub fn advance(
                 ]);
                 state.holds.insert(conversation.clone(), hold.clone());
                 state.remember(&m, ATTACHMENTS, object([]), false, hold)?;
+                continue;
+            }
+            Err(e)
+                if !e.is_interruption()
+                    && (e.is_a("OSError") || e.is_a("HTTPException") || e.is_a("ValueError")) =>
+            {
+                let failure = state.failure_fields(&e, prior, ReadKind::Thread);
+                failed_threads.insert(conversation, failure.clone());
+                state.read_failed(prior, failure)?;
+                state.report_error(e, Some(prior), false);
                 continue;
             }
             Err(e) => return Err(e),
@@ -863,30 +1985,104 @@ pub fn advance(
             })
             .cloned()
             .collect();
-        if !actual.iter().any(|v| message_key(v) == k) {
-            state.remember(
-                &m,
-                "Inbox message missing from conversation readback; retained",
-                object([]),
-                false,
-                object([]),
-            )?;
-            continue;
+        let sent: Vec<_> = array(&thread)
+            .iter()
+            .filter(|v| !truth(&v["isDraft"]) && address(&v["from"]) == account)
+            .collect();
+        let mut evidence = object([]);
+        if !sent.is_empty() {
+            evidence["thread_has_sent"] = true.into();
         }
+        let actual_keys: BTreeSet<_> = actual.iter().map(key).collect();
         let latest = actual
             .iter()
             .rev()
             .max_by_key(|v| instant(&v["receivedDateTime"]))
             .cloned()
             .unwrap_or(Value::Null);
+        let selected_prior = state
+            .retained
+            .get(&key(&latest))
+            .copied()
+            .filter(|row| row["conversationId"] == m["conversationId"]);
+        // A missing successor still gives us the predecessor's recheck.
+        // Only reuse this partial read when the selection cannot stage.
+        if !actual_keys.contains(&key(&m))
+            && !selected_prior.is_some_and(|row| row["intake_reason"] == SUPERSEDED)
+        {
+            state.remember(&m, MISSING_READBACK, object([]), false, evidence)?;
+            continue;
+        }
         let latest_key = message_key(&latest);
-        seen.insert(conversation.clone(), latest_key.clone());
-        if k != latest_key && !state.covered(&m, r)? {
-            state.no_task(
+        if actual.iter().any(|v| {
+            message_key(v) != latest_key && state.registered.contains(&address(&v["from"]))
+        }) {
+            evidence["superseded_registered"] = true.into();
+        }
+        let latest_sent = sent
+            .iter()
+            .rev()
+            .filter(|v| truth(&v["sentDateTime"]))
+            .max_by_key(|v| instant(&v["sentDateTime"]))
+            .copied();
+        let answer = latest_sent.and_then(SentMessage::new);
+        let newest = latest_sent_by_thread
+            .get(conversation.as_str())
+            .filter(|snapshot| answer.as_ref().is_none_or(|m| snapshot.at > m.at))
+            .cloned()
+            .or_else(|| answer.clone());
+        let readback = seen.entry(conversation.clone()).or_insert(Readback {
+            selected: latest_key,
+            sent: newest,
+            actual_keys,
+        });
+        // A later group can complete a read after an earlier cooldown was queued.
+        for earlier in awaiting_readback
+            .remove(conversation.as_str())
+            .into_iter()
+            .flatten()
+        {
+            let earlier_key = key(earlier);
+            if message_key(earlier) != k
+                && let Some(index) = state.pending.iter().position(|row| row.0 == earlier_key)
+            {
+                state.pending.remove(index);
+                if message_key(earlier) != readback.selected {
+                    state.superseded(
+                        earlier,
+                        earlier,
+                        readback,
+                        "another incoming message selected for this conversation",
+                        r,
+                    )?;
+                }
+            }
+        }
+        if k != readback.selected {
+            state.superseded(
                 &m,
+                prior,
+                readback,
                 "newer incoming message selected for this conversation",
-                object([("selected", latest_key)]),
+                r,
             )?;
+        }
+        // A partial recheck can omit the successor. It cannot make a
+        // previously superseded message eligible for a reply again.
+        if let Some(prior) = selected_prior {
+            if prior["intake_reason"] == AGED {
+                continue;
+            }
+            if prior["intake_reason"] == SUPERSEDED {
+                state.superseded(
+                    &latest,
+                    prior,
+                    readback,
+                    "newer incoming message selected for this conversation",
+                    r,
+                )?;
+                continue;
+            }
         }
         let sender = address(&latest["from"]);
         if !truth(&latest["internetMessageId"]) {
@@ -895,7 +2091,7 @@ pub fn advance(
                 "missing Internet Message-ID",
                 object([]),
                 false,
-                object([]),
+                evidence,
             )?;
             continue;
         }
@@ -906,15 +2102,12 @@ pub fn advance(
             .iter()
             .find(|p| array(&p["emails"]).iter().any(|a| a == &sender))
             .cloned();
-        let sent: Vec<_> = array(&thread)
-            .iter()
-            .filter(|v| !truth(&v["isDraft"]) && address(&v["from"]) == account)
-            .collect();
         let mut linked = Value::Null;
+        let mut evidence_checked = true;
         if person.is_none() && box_.supports("match_inbound_sent") {
             match if box_.supports("native_matching") {
                 subject_index.link(
-                    (&latest, &options.datetime, &identity),
+                    (&latest, &options.datetime, identity),
                     (&persons, &mut state.triage.subjects, &unregistered),
                     r,
                     box_,
@@ -940,11 +2133,23 @@ pub fn advance(
                         s(&e.summary["intake_reason"]),
                         object([("category_reason", e.summary["message"].clone())]),
                         false,
-                        object([]),
+                        evidence,
                     )?;
                     continue;
                 }
-                Err(e) if !e.is_interruption() => {}
+                Err(e) if !e.is_interruption() => {
+                    if mailbox_failure(&e).is_some() {
+                        evidence["checked_at"] = r.clock_value.clone();
+                        merge(
+                            &mut evidence,
+                            &state.failure_fields(&e, &latest, ReadKind::Sent),
+                        );
+                        state.remember(&latest, READ_FAILED, object([]), false, evidence)?;
+                        state.report_error(e, Some(&latest), false);
+                        continue;
+                    }
+                    evidence_checked = false;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -961,30 +2166,17 @@ pub fn advance(
             } else {
                 object([])
             };
-            state.remember(
-                &latest,
-                UNREGISTERED,
-                details,
-                false,
-                object([("checked_at", r.clock_value.clone())]),
-            )?;
+            evidence["checked_at"] = r.clock_value.clone();
+            evidence["evidence_checked"] = evidence_checked.into();
+            evidence["sender_registered"] = state.registered.contains(&sender).into();
+            state.remember(&latest, UNREGISTERED, details, false, evidence)?;
             continue;
         }
         let person = person.unwrap_or(Value::Null);
-        let latest_sent = sent
-            .iter()
-            .rev()
-            .filter(|v| truth(&v["sentDateTime"]))
-            .max_by_key(|v| instant(&v["sentDateTime"]))
-            .copied();
-        if let Some(sent) = latest_sent
-            && instant(&sent["sentDateTime"]) > instant(&latest["receivedDateTime"])
+        if let Some(sent) = &answer
+            && sent.at > instant(&latest["receivedDateTime"])
         {
-            state.no_task(
-                &latest,
-                "answered by a later Sent Items message in this conversation",
-                object([("sent", sent["internetMessageId"].clone())]),
-            )?;
+            state.no_task(&latest, ANSWERED, object([("sent", sent.id.clone())]))?;
             continue;
         }
         let mut contacts = contacts(array(&thread), &account);
@@ -1008,20 +2200,34 @@ pub fn advance(
         }
         owners.sort_by(|a, b| s(a).cmp(s(b)));
         owners.dedup();
-        let controlled = &r.environment.tables["decisions"]["owner_controlled_threads"];
-        let owner_controlled = persons
-            .iter()
-            .filter(|p| owners.contains(&p["id"]))
-            .any(|p| {
-                array(controlled)
-                    .iter()
-                    .any(|v| casefold(s(v)) == casefold(s(&p["name"])))
-                    || array(&p["records"]).iter().any(|v| {
-                        v["owner_controlled"] == true || v["hub"]["owner_controlled"] == true
-                    })
-            });
-        if owner_controlled {
+        if owners.iter().any(|id| controlled_ids.contains(s(id))) {
             for inbound in &actual {
+                let inbound_key = key(inbound);
+                // A new linked alias takes the hold. Its registered Inbox
+                // predecessors keep their own superseded disposition.
+                if !linked.is_null()
+                    && selected_prior.is_none()
+                    && fresh_registered.contains(&inbound_key)
+                {
+                    continue;
+                }
+                if message_key(inbound) != readback.selected
+                    && let Some(prior) = state.retained.get(&inbound_key).copied()
+                {
+                    if prior["intake_reason"] != AGED
+                        && !state.pending.iter().any(|v| v.0 == inbound_key)
+                        && message_key(inbound) != k
+                    {
+                        state.superseded(
+                            inbound,
+                            prior,
+                            readback,
+                            "another incoming message selected for this conversation",
+                            r,
+                        )?;
+                    }
+                    continue;
+                }
                 if latest_sent.is_none_or(|v| {
                     instant(&inbound["receivedDateTime"]) >= instant(&v["sentDateTime"])
                 }) {
@@ -1030,7 +2236,10 @@ pub fn advance(
                         "owner-controlled",
                         object([]),
                         false,
-                        object([("checked_at", r.clock_value.clone())]),
+                        object([
+                            ("checked_at", r.clock_value.clone()),
+                            ("owner_ids", Value::Array(owners.clone())),
+                        ]),
                     )?;
                 }
             }
@@ -1120,7 +2329,13 @@ pub fn advance(
             let context = if box_.supports("sent_messages_to") {
                 match box_.read(Read::SentTo(sender.clone())) {
                     Ok(value) => value,
-                    Err(e) if !e.is_interruption() => Value::Null,
+                    Err(e) if !e.is_interruption() => {
+                        if let Some(status) = mailbox_failure(&e) {
+                            state.paused_status = Some(status);
+                            state.report_error(e, None, false);
+                        }
+                        Value::Null
+                    }
                     Err(e) => return Err(e),
                 }
             } else {
@@ -1185,6 +2400,68 @@ pub fn advance(
         }
     }
     state.uploads(&mut uploads, r, box_, inputs, &mut listings, ports)?;
+    // Another priority group can stage a covering reply after the retained row.
+    let mut candidates: Vec<_> = state
+        .pending
+        .iter()
+        .filter(|(k, m)| m["intake_reason"] == AGED || state.retained.contains_key(k))
+        .cloned()
+        .collect();
+    let mut included: BTreeSet<_> = candidates.iter().map(|(k, _)| k.clone()).collect();
+    for row in array(&previous["unmapped"]) {
+        let k = key(row);
+        if included.insert(k.clone()) && state.in_window(row) && !truth(&row["isDraft"]) {
+            candidates.push((k, row.clone()));
+        }
+    }
+    for (_, m) in candidates {
+        state.covered(&m, r)?;
+    }
+    for (m, reason) in std::mem::take(&mut state.fresh_predecessors) {
+        let k = key(&m);
+        if state
+            .pending
+            .iter()
+            .chain(&state.covered)
+            .any(|row| row.0 == k)
+        {
+            continue;
+        }
+        let readback = &seen[s(&m["conversationId"])];
+        let selected = canonical(&readback.selected)?;
+        if state.pending.iter().any(|(id, row)| {
+            *id == selected
+                && row["conversationId"] == m["conversationId"]
+                && !state.registered.contains(&address(&row["from"]))
+        }) {
+            state.retain_predecessor(&m, &m, readback)?;
+        } else {
+            state.no_task(
+                &m,
+                reason,
+                object([("selected", readback.selected.clone())]),
+            )?;
+        }
+    }
+    // A local lead can consume no read. Only a successful different
+    // conversation after this tick's repeated denial proves isolation.
+    for (k, row) in &mut state.pending {
+        let id = s(&row["conversationId"]);
+        if failed_threads.contains_key(id)
+            && state.reads.other_success(id)
+            && auth_failed(row)
+            && state.retained.get(k).is_some_and(|prior| {
+                prior["conversationId"] == row["conversationId"]
+                    && prior["read_quiet_retry"] == true
+                    && prior["read_failure_status"] == row["read_failure_status"]
+            })
+        {
+            row["read_failure_cooldown"] = (RECHECK as i64).into();
+            row["read_isolation_confirmed"] = true.into();
+            remove(row, "read_denial_continued");
+            remove(row, "read_quiet_retry");
+        }
+    }
     // Canonical identity also orders the [conversation, time] fallback against
     // string IDs. Reserve space for undated evidence before trimming old dates.
     state
@@ -1199,35 +2476,160 @@ pub fn advance(
             .notices
             .drain(undated..undated + state.notices.len() - 20);
     }
-    let covered_skip = state.covered.len().saturating_sub(20);
-    r.set_state(
-        "mailbox",
-        object([
-            ("through", string(cutoff)),
-            ("account", string(account)),
-            (
-                "unmapped",
-                Value::Array(state.pending.into_iter().map(|v| v.1).collect()),
-            ),
-            ("bounce_count", state.bounces.len().into()),
-            ("bounces", Value::Array(state.bounces)),
-            ("intake_audited", true.into()),
-            ("no_task", state.no_task),
-            (
-                "covered",
-                Value::Array(
-                    state
-                        .covered
-                        .into_iter()
-                        .skip(covered_skip)
-                        .map(|v| v.1)
-                        .collect(),
-                ),
-            ),
-            ("machine_notice_count", state.notice_count.into()),
-            ("machine_notices", Value::Array(state.notices)),
-        ]),
-    )?;
+    let exits = audit_history(&previous["exit_audit"], state.exits);
+    let mut payload = object([
+        ("through", string(cutoff)),
+        ("account", string(account)),
+        (
+            "unmapped",
+            Value::Array(state.pending.into_iter().map(|v| v.1).collect()),
+        ),
+        ("bounce_count", state.bounces.len().into()),
+        ("bounces", Value::Array(state.bounces)),
+        ("intake_audited", true.into()),
+        ("no_task", state.no_task),
+        (
+            "covered",
+            audit_history(&previous["covered"], state.covered),
+        ),
+        ("machine_notice_count", state.notice_count.into()),
+        ("machine_notices", Value::Array(state.notices)),
+    ]);
+    if truth(&exits) {
+        payload["exit_audit"] = exits;
+    }
+    r.set_state("mailbox", payload)?;
     ports.save(&r.tables)?;
-    Ok(())
+    state.retry_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod regressions;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intake_order_prioritizes_previous_deferrals_within_each_group() {
+        use ReadPriority::*;
+        let groups = intake_order(
+            [
+                ("old-alias", false, true, Normal),
+                ("old-known", true, true, Normal),
+                ("fresh", true, false, Normal),
+                ("alias", false, false, Normal),
+                ("retry", true, true, Normal),
+                ("delayed", false, true, Normal),
+                ("next", true, false, Normal),
+                ("visitor", false, false, Normal),
+                ("owner", true, true, Routine),
+                ("denied", true, true, AuthRetry),
+                ("paused-alias", false, true, Resume),
+                ("paused-known", true, true, Resume),
+                ("denied-alias", false, true, AuthRetry),
+            ]
+            .map(|(key, registered, retained, priority)| {
+                (key, registered, retained, priority, None)
+            }),
+            [
+                "denied",
+                "owner",
+                "delayed",
+                "visitor",
+                "retry",
+                "old-known",
+                "absent",
+            ],
+        );
+        assert_eq!(
+            groups,
+            [
+                vec![11, 2, 6, 10],
+                vec![4, 1, 9],
+                vec![7, 3],
+                vec![5, 0, 8, 12]
+            ]
+        );
+    }
+
+    #[test]
+    fn intake_order_keeps_both_observations_of_a_retained_boundary_id() {
+        let retained = BTreeSet::from(["replay", "retry"]);
+        let candidates = ["retry", "replay", "fresh", "replay"];
+        let groups = intake_order(
+            candidates.map(|id| (id, true, retained.contains(id), ReadPriority::Normal, None)),
+            ["replay"],
+        );
+        assert_eq!(groups, [vec![2], vec![1, 3, 0], vec![], vec![]]);
+    }
+
+    #[test]
+    fn expiry_requires_a_completed_check_or_an_informational_category() {
+        let checked = object([
+            ("evidence_checked", true.into()),
+            ("sender_registered", false.into()),
+        ]);
+        let registered = object([
+            ("evidence_checked", true.into()),
+            ("sender_registered", true.into()),
+        ]);
+        // Legacy alias, known sender without history, later registration, service notice.
+        assert!(!can_expire(UNREGISTERED, "person", false, &object([])));
+        assert!(!can_expire(
+            UNREGISTERED,
+            "known-contact",
+            true,
+            &registered
+        ));
+        assert!(!can_expire(UNREGISTERED, "person", true, &checked));
+        assert!(!can_expire(AUTOMATED, "service-notice", false, &object([])));
+        assert!(can_expire(UNREGISTERED, "person", false, &checked));
+        assert!(!can_expire(UNREGISTERED, "likely-contact", false, &checked));
+        for category in ["bulk", "editorial-info"] {
+            assert!(can_expire(AUTOMATED, category, false, &object([])));
+            assert!(!can_expire(AUTOMATED, category, true, &object([])));
+        }
+        for flag in THREAD_EVIDENCE {
+            let mut linked = checked.clone();
+            linked[flag] = true.into();
+            assert!(!can_expire(UNREGISTERED, "person", false, &linked));
+        }
+    }
+
+    #[test]
+    fn legacy_http_client_errors_without_recorded_bases_are_recoverable() {
+        let error = |name: &str| StageError {
+            summary: object([("type", string(name))]),
+        };
+        for kind in [
+            "IncompleteRead",
+            "RemoteDisconnected",
+            "NotConnected",
+            "InvalidURL",
+            "UnknownProtocol",
+            "UnknownTransferEncoding",
+            "UnimplementedFileMode",
+            "ImproperConnectionState",
+            "CannotSendRequest",
+            "CannotSendHeader",
+            "ResponseNotReady",
+            "BadStatusLine",
+            "LineTooLong",
+        ] {
+            assert!(error(kind).is_a("HTTPException"), "{kind}");
+            assert!(error(kind).is_a("Exception"), "{kind}");
+        }
+        for parent in [
+            "OSError",
+            "ConnectionError",
+            "ConnectionResetError",
+            "BadStatusLine",
+        ] {
+            assert!(error("RemoteDisconnected").is_a(parent), "{parent}");
+        }
+        assert!(error("CannotSendRequest").is_a("ImproperConnectionState"));
+        assert!(!error("IncompleteRead").is_a("OSError"));
+        assert!(!error("HTTPError").is_a("HTTPException"));
+    }
 }

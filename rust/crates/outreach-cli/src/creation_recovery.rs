@@ -267,6 +267,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.intake-order.v1" {
+        use outreach_core::mailbox::ReadPriority;
+        let rows = request["candidates"]
+            .as_array()
+            .ok_or("missing candidates")?;
+        let previous = request["previous"].as_array().ok_or("missing deferrals")?;
+        let candidates = rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row["key"].as_str().ok_or("missing message key")?,
+                    row["registered"].as_bool().ok_or("missing registration")?,
+                    row["retained"].as_bool().ok_or("missing retention")?,
+                    if row["owner_recheck"] == true {
+                        ReadPriority::Routine
+                    } else if row["isolated"] == true {
+                        ReadPriority::Isolated
+                    } else if row["backoff"] == true {
+                        ReadPriority::Backoff
+                    } else if row["repeat_denial"] == true {
+                        ReadPriority::Repeat
+                    } else if row["auth_retry"] == true {
+                        ReadPriority::AuthRetry
+                    } else if row["auth_deferred"] == true {
+                        ReadPriority::Resume
+                    } else {
+                        ReadPriority::Normal
+                    },
+                    row["last_attempt"].as_f64(),
+                ))
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        let order =
+            outreach_core::mailbox::intake_order(candidates, previous.iter().map(outreach_core::s));
+        println!(
+            "{}",
+            dumps(&Value::from(order.to_vec()), SerializeOptions::default())?
+        );
+        return Ok(());
+    }
     if request["schema"] == "outreach.admission-order.v1" {
         let keys = outreach_core::array(&request["groups"]);
         let order = outreach_core::admission::group_turns(

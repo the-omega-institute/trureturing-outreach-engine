@@ -4,7 +4,7 @@ import base64
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
-from http.client import IncompleteRead, RemoteDisconnected
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -61,7 +61,7 @@ def raise_error(value):
     if value['type'] == 'UnsupportedThreadAttachments': raise mailbox.UnsupportedThreadAttachments(value['attachments'])
     if value['type'] == 'SentSubjectsDeferred': raise mailbox.SentSubjectsDeferred(value['intake_reason'], value['message'])
     if value['type'] == 'UnparseableEvidence': raise __import__('managed.prior_work_evidence',fromlist=['UnparseableEvidence']).UnparseableEvidence(value['message'])
-    classes = {'FileNotFoundError':FileNotFoundError, 'PermissionError':PermissionError, 'TimeoutError' : TimeoutError, 'ValueError': ValueError, 'GateError': GateError, 'InvalidPackage': publication.InvalidPackage,
+    classes = {'HTTPException':HTTPException, 'FileNotFoundError':FileNotFoundError, 'PermissionError':PermissionError, 'TimeoutError' : TimeoutError, 'ValueError': ValueError, 'GateError': GateError, 'InvalidPackage': publication.InvalidPackage,
                'SystemExit': SystemExit, 'KeyboardInterrupt': KeyboardInterrupt, 'TypeError': TypeError, 'ConnectionError': ConnectionError, 'KeyError': KeyError, 'NotSent': __import__('managed.transports', fromlist=['NotSent']).NotSent, 'DefiniteRejection': __import__('managed.transports', fromlist=['DefiniteRejection']).DefiniteRejection, 'ProcessDeath': type('ProcessDeath', (BaseException,), {}), 'RuntimeError': RuntimeError, 'OSError': OSError, 'AssertionError': AssertionError, 'Stopped': type('Stopped', (BaseException,), {}), 'RemoteDisconnected': RemoteDisconnected,
                'SyntheticOrdinaryError': type('SyntheticOrdinaryError', (Exception,), {})}
     if value['type'] not in classes and value.get('bases'):
@@ -195,6 +195,8 @@ def execute(case, *, capture=False):
                 # Delivery selects original readback handles through the pure
                 # Rust journal reducer, including on the legacy non-journal path.
                 request = json.loads(kw.get('input', '{}'))
+                if case['stage'] == 'intake' and request.get('schema') == 'outreach.intake-order.v1':
+                    return native_run(args, *a, **kw)
                 if case['stage'] == 'admission' and request.get('schema') in {
                         'outreach.uplift-recovery.v2', 'outreach.source-notes.v2', 'outreach.legacy-source-pin.v3'}:
                     return native_run(args, *a, **kw)

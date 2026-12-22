@@ -7,6 +7,7 @@ an unsupported session. All reads use the server, including Sent and Drafts.
 from . import recording
 
 import base64
+import binascii
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -98,6 +99,9 @@ SENT_SUBJECT_FIELDS = ('id', 'sentDateTime', 'toRecipients', 'ccRecipients', 'su
                        'internetMessageId', 'conversationId')
 
 
+PAGINATION_LIMIT = 'Mailbox scan incomplete; preserve the cursor and inspect pagination'
+
+
 class Graph:
     BASE = 'https://graph.microsoft.com/v1.0'
 
@@ -179,7 +183,7 @@ class Graph:
             if before_next is not None and not before_next():
                 raise DraftsScanDeferred
             path = link[len(self.BASE):]
-        raise ValueError('Mailbox scan incomplete; preserve the cursor and inspect pagination')
+        raise ValueError(PAGINATION_LIMIT)
 
     def mime(self, path, content):
         require(path=='/me/messages', 'MIME creation is limited to mailbox drafts')
@@ -1606,13 +1610,91 @@ def _bounce_recipient(message, account):
 
 
 UNREGISTERED='unregistered sender, no link to our Sent'
+AUTOMATED='automated or bulk mail'
 UNSUPPORTED_ATTACHMENTS='unsupported thread attachments; operator selection needed'
 REFUSAL_BLOCKED='active refusal; retained'
 AGED='older than 14 days'
+READ_FAILED='thread read failed; retained'
+REGISTERED_MACHINE='registered machine sender; operator review'
+SUPERSEDED='superseded; awaiting selected message'
+MISSING_READBACK='Inbox message missing from conversation readback; retained'
+ATTACHMENT_FAILED='thread attachment preservation failed; retained'
+ANSWERED='answered by a later Sent Items message in this conversation'
+BUDGET_REASONS={'tick budget; retained', 'bounded; retained'}
+THREAD_EVIDENCE=('thread_has_sent', 'superseded_registered')
+INTAKE_HOLDS={UNSUPPORTED_ATTACHMENTS, REFUSAL_BLOCKED, 'owner-controlled', AGED}
 UNMAPPED_RECHECK_SECONDS=6*3600
+READ_FAILURE_RECHECK_SECONDS=15*60
+AUTH_BACKOFF_LIMIT=4*3600  # Distinct from the six-hour isolation marker.
+READ_FAILURE_REPORT_SECONDS=24*3600
+AGED_RETENTION_SECONDS=90*86400
 MAX_INBOUND_AGE=timedelta(days=14)
-UNRESOLVABLE_INBOUND = {'missing conversation identity', 'missing Internet Message-ID',
-                        'Inbox message missing from conversation readback; retained'}
+UNRESOLVABLE_INBOUND = {'missing conversation identity', 'missing Internet Message-ID', MISSING_READBACK}
+LOCAL_EXPIRY = {UNREGISTERED, READ_FAILED, ATTACHMENT_FAILED, AUTOMATED, REGISTERED_MACHINE,
+                SUPERSEDED, 'editorial-action'} | UNRESOLVABLE_INBOUND | BUDGET_REASONS
+ATTENTION_CATEGORIES = {'editorial-action', 'service-notice', 'linked-reply', 'known-contact', 'likely-contact'}
+
+
+def _mailbox_failure(exc):
+    return isinstance(exc, HTTPError) and exc.code in (401, 403, 429)
+
+
+def _auth_failed(row):
+    return row.get('read_failure_status') in (401, 403)
+
+
+def _failure_cooldown(exc, *, attachment=False):
+    if (isinstance(exc, HTTPError) and exc.code in (400, 404, 410)
+            or isinstance(exc, GateError)
+            or type(exc) is ValueError and str(exc) == PAGINATION_LIMIT
+            or attachment and isinstance(exc, binascii.Error)):
+        return UNMAPPED_RECHECK_SECONDS
+    return READ_FAILURE_RECHECK_SECONDS
+
+
+REPORT_FIELDS = ('read_error_reported_at', 'read_mailbox_alarm_status', 'read_transition_reported_at')
+
+
+def _last_attempt(row):
+    at = row.get('checked_at' if row.get('intake_reason') == READ_FAILED else 'read_failed_at')
+    return at if type(at) in (int, float) else None
+
+
+def _retry_delay(row):
+    delay = row.get('read_failure_cooldown')
+    if delay == UNMAPPED_RECHECK_SECONDS or (_auth_failed(row) and type(delay) in (int, float)
+                                            and READ_FAILURE_RECHECK_SECONDS <= delay <= AUTH_BACKOFF_LIMIT):
+        return delay
+    return READ_FAILURE_RECHECK_SECONDS
+
+
+def _read_paused(row, now):
+    at = _last_attempt(row)
+    return at is not None and now-at < _retry_delay(row)
+
+
+def _auth_backoff(row):
+    return READ_FAILURE_RECHECK_SECONDS < _retry_delay(row) < UNMAPPED_RECHECK_SECONDS
+
+
+def _repeated_refusal(row):
+    return (_auth_failed(row) and _retry_delay(row) != UNMAPPED_RECHECK_SECONDS and
+            (isinstance(row.get('read_denial_continued'), bool) or row.get('read_quiet_retry') is True))
+
+
+def _bounce_priority(row):
+    # Legacy bounces only have a report time. It affects ordering, never the cooldown.
+    for field in ('read_failed_at', 'read_error_reported_at'):
+        if type(row.get(field)) in (int, float):
+            return row[field]
+    return float('-inf')
+
+
+def _can_expire(reason, category, registered, evidence):
+    return (reason != SUPERSEDED and not registered and evidence.get('sender_registered') is not True
+            and not any(evidence.get(flag) for flag in THREAD_EVIDENCE)
+            and (category in {'bulk', 'editorial-info'} or
+                 (reason == UNREGISTERED and category == 'person' and evidence.get('evidence_checked') is True)))
 
 
 def recent_no_task(no_task, now):
@@ -1657,16 +1739,52 @@ def observe_safely(ledger, observe, messages, **evidence):
         isolate(ledger, observe, messages, **evidence)
 
 
+def _intake_order(messages, message_key, registered_addresses, retained, attachment_holds, deferred,
+                  routine_rechecks):
+    """Use the same Rust ordering as native intake without passing message content."""
+    from .note_chain import call_native
+    if not messages:
+        return [], [], [], []
+    candidates = []
+    for m in messages:
+        key = message_key(m)
+        prior = retained.get(key, {})
+        candidates.append({'key': digest(key),
+                           'registered': address(m.get('from')) in registered_addresses,
+                           'owner_recheck': key in routine_rechecks,
+                           'auth_retry': _auth_failed(prior),
+                           'last_attempt': _last_attempt(prior) if _auth_failed(prior) else None,
+                           'backoff': _auth_backoff(prior),
+                           'isolated': (_auth_failed(prior) and
+                                        prior.get('read_failure_cooldown') == UNMAPPED_RECHECK_SECONDS),
+                           'repeat_denial': (_auth_failed(prior) and
+                                             isinstance(prior.get('read_denial_continued'), bool)),
+                           'auth_deferred': prior.get('auth_deferred') is True,
+                           'retained': key in retained or m.get('conversationId') in attachment_holds})
+    groups = call_native({'schema': 'outreach.intake-order.v1', 'candidates': candidates,
+                          'previous': deferred}, program='outreach-creation-recovery', label='Intake order')
+    require(len(groups) == 4 and sorted(i for group in groups for i in group) == list(range(len(messages))),
+            'Invalid native intake order')
+    return tuple([messages[i] for i in group] for group in groups)
+
+
 @recording.stage_frame('intake')
 def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=None):
     """Actual Inbox -> one immutable reply task per current incoming message."""
     if mailbox is None or config['paused'] or not config['kinds'].get('reply'):return
+    # Match the native tick. Retain previous for ordering and rebuild pending
+    # from denied units, even when this scan fails before the first admission.
+    tick=getattr(ledger,'tick',None)
+    deferred=tick.previous.get('mailbox-intake',[]) if tick else []
+    if tick:
+        tick.pending.pop('mailbox-intake', None)
     from pathlib import Path
     from .mailbox_triage import (ANNOTATION_FIELDS, EDITORIAL_CONFIRMATION, SENT_SUBJECT_WINDOW,
                                  Triage, bulk_reason, category, recipients, subject_requirement)
     from .pipeline import request
     from .registry import people
-    from .thread_staging import active_inbound_tasks, inbound_tasks, normalize_message_id
+    from .thread_staging import (FINISHED_INBOUND_STATES, INBOUND_STATES,
+                                 active_inbound_tasks, inbound_tasks, normalize_message_id)
     tasks=ledger.tasks;db=tasks.db
     account=mailbox.verify_owner()
     require(mailbox.settings.get('reconciled') is True, 'Mailbox boundary is not reconciled')
@@ -1683,23 +1801,39 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
     incoming=mailbox.messages('inbox',{'$filter':'receivedDateTime ge '+since+' and receivedDateTime le '+cutoff})
     def present(row):
         return {k:v for k,v in row.items() if v is not None}
-    retained=[present(m) for m in previous.get('unmapped') or []]
-    incoming=[*retained,*incoming]
+    # Discard undated retries before they can shadow a dated Inbox copy or hold its thread.
+    retained_rows=[present(m) for m in previous.get('unmapped') or []
+                   if isinstance(m, dict) and isinstance(received := m.get('receivedDateTime'), str) and received]
+    incoming=[*retained_rows,*incoming]
     observe_safely(ledger, observe, incoming)
     persons=people(root)
     snapshot=_adapter_method(mailbox,'sent_snapshot')
-    triage=Triage(root,config,(),account,snapshot() if snapshot else (),persons=persons)
+    sent_snapshot = snapshot() if snapshot else ()
+    triage=Triage(root,config,(),account,sent_snapshot,persons=persons)
+    latest_sent_by_thread = {}
+    for item in sent_snapshot:
+        conversation = item.get('conversationId')
+        if (conversation and not item.get('isDraft') and address(item.get('from')) == account
+                and item.get('sentDateTime')):
+            at = instant(item['sentDateTime'])
+            if conversation not in latest_sent_by_thread or at > latest_sent_by_thread[conversation][0]:
+                latest_sent_by_thread[conversation] = (at, item.get('internetMessageId') or item.get('id'))
     triage.index_sent_tasks(db)
     decisions_path=Path(root)/'tables/decisions.json'
     controlled=json.loads(decisions_path.read_text()).get('owner_controlled_threads',[]) if decisions_path.exists() else []
     controlled={name.casefold() for name in controlled}
+    controlled_ids={p['id'] for p in persons if p['name'].casefold() in controlled or
+                    any(r.get('owner_controlled') is True or r.get('hub',{}).get('owner_controlled') is True
+                        for r in p['records'])}
+    registered_addresses={email for person in persons for email in person['emails']}
     revision=revision or source_head()
     pending={};bounces=[];bounce_keys=set();seen={}
     no_task=recent_no_task(previous.get('no_task') or {}, now)
+    exit_events={}
     live_start=instant(live_since) if live_since else None
     attachment_holds={m['conversationId']:{'checked_at':m['checked_at'],
                                          'attachment_issues':m['attachment_issues']}
-                      for m in retained
+                      for m in retained_rows
                       if m.get('conversationId') and m.get('intake_reason')==UNSUPPORTED_ATTACHMENTS and
                       m.get('checked_at') is not None and 'attachment_issues' in m}
     notices=[];notice_keys=set();notice_count=previous.get('machine_notice_count') or 0
@@ -1708,24 +1842,20 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         identity=message.get('internetMessageId')
         return normalize_message_id(identity) or identity or message.get('id') or (
             message.get('conversationId'),message.get('receivedDateTime'))
-    covered={message_key(m):present(m) for m in previous.get('covered') or []}
+    previous_covered={message_key(m):present(m) for m in previous.get('covered') or []}
+    covered={}
     coverage=None
+    observations=None
 
-    retained_keys = {message_key(m) for m in retained}
+    retained = {message_key(m): m for m in retained_rows}
 
     def in_window(message):
         received=message.get('receivedDateTime')
         if not received:
             return False
         received_at=instant(received)
-        if message.get('intake_reason') in UNRESOLVABLE_INBOUND:
-            expires_at = message.get('expires_at')
-            if expires_at is None:
-                expires_at = (received_at + MAX_INBOUND_AGE).timestamp()
-            if expires_at < now.timestamp():
-                return False
         return received_at <= now and (live_start is None or live_start <= received_at
-                                       or message_key(message) in retained_keys)
+                                       or message_key(message) in retained)
 
     def record_no_task(message, reason, **evidence):
         key=message_key(message)
@@ -1734,16 +1864,49 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             no_task[digest(key)]={'reason':reason, 'receivedDateTime':message['receivedDateTime'],
                                  'internetMessageId':message.get('internetMessageId'),
                                  'remote_id':message.get('id'), **evidence}
+        else:
+            record_exit(message, reason, **evidence)
+
+    def record_exit(message, reason, **evidence):
+        fields={name:message.get(name) for name in
+                ('id','internetMessageId','conversationId','receivedDateTime')}
+        exit_events[message_key(message)] = {**fields, 'reason':reason, **evidence}
 
     def remember(message,reason,*,details=None,handled=False,**extra):
         fields={'id','internetMessageId','conversationId','from','toRecipients','ccRecipients',
                 'subject','receivedDateTime','sentDateTime','internetMessageHeaders'}
         key=message_key(message)
         if key in pending and not handled:return
+        # A later projection of the same ID may lack the original thread.
+        prior=retained.get(key, {})
+        if (not handled and prior.get('conversationId') == message.get('conversationId')
+                and 'read_error_reported_at' in prior):
+            extra.update({k: prior[k] for k in REPORT_FIELDS if k in prior})
+        for flag in THREAD_EVIDENCE:
+            if prior.get(flag) or message.get(flag):
+                extra[flag]=True
+        if reason=='owner-controlled' and 'owner_ids' in message:
+            extra.setdefault('owner_ids', message['owner_ids'])
+        if reason in {UNREGISTERED, SUPERSEDED, AGED}:
+            for name in ('evidence_checked', 'sender_registered', 'aged_from'):
+                if name in message:
+                    extra.setdefault(name, message[name])
+        if reason in LOCAL_EXPIRY and instant(message['receivedDateTime']) < now-MAX_INBOUND_AGE:
+            registered = address(message.get('from')) in registered_addresses
+            current = triage.classify(message, intake_reason=reason)
+            if registered or current['category'] in ATTENTION_CATEGORIES:
+                details = current
+            elif 'category' not in (details or {}):
+                details = ({k:message[k] for k in ANNOTATION_FIELDS if k in message}
+                           if 'category' in message else current)
+            if _can_expire(reason, details['category'], registered, extra):
+                return
+            # A legacy checked_at alone proves nothing about the thread.
+            extra.update(aged_from=reason, checked_at=tasks.clock())
+            reason=AGED
+            details={**details, 'category_reason':'Inbound message is older than 14 days'}
         if reason in UNRESOLVABLE_INBOUND:
             expires_at = (instant(message['receivedDateTime']) + MAX_INBOUND_AGE).timestamp()
-            if expires_at < now.timestamp():
-                return
             extra = {'checked_at': tasks.clock(), **extra, 'expires_at': expires_at}
         annotation={} if details and 'category' in details else triage.classify(message,intake_reason=reason)
         if reason==UNSUPPORTED_ATTACHMENTS:
@@ -1753,29 +1916,110 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         no_task.pop(digest(key),None)
         if handled:
             pending.pop(key,None)
+            exit_events.pop(key,None)
             covered[key]=row
         else:
             pending[key]=row
     def remember_covered(message):
-        nonlocal coverage
+        nonlocal coverage, observations
         identity=normalize_message_id(message.get('internetMessageId'))
-        if not identity:return False
-        if coverage is None:coverage=active_inbound_tasks(tasks, include_finished=True)
-        group=coverage.get(identity)
-        if not group:return False
-        task_id=group[0]['task_id']
+        task_id = None
+        if identity:
+            if coverage is None:coverage=active_inbound_tasks(tasks, include_finished=True)
+            if group := coverage.get(identity):
+                task_id = group[0]['task_id']
+        # A partial readback can select a retained message older than a reply
+        # already in the ledger. Check this before staging as well as at save.
+        prior = retained.get(message_key(message))
+        retained_here = prior is not None and prior.get('conversationId') == message.get('conversationId')
+        if not task_id and (retained_here or message.get('intake_reason') == AGED):
+            if identity:
+                task_id = (covered.get(identity) or previous_covered.get(identity, {})).get('task_id')
+            if observations is None:observations = reply_observations()
+            latest = observations.get(message.get('conversationId'))
+            if not task_id and latest and latest[0] >= instant(message['receivedDateTime']):
+                task_id = latest[1]
+        if not task_id:return False
         remember(message,'covered',handled=True,
                  details=category('covered',f'Inbound message is covered by task {task_id}',task_id=task_id))
         return True
-    def defer(message,reason,*,details=None):
+
+    def reply_observations():
+        # Project only the dates and thread IDs, then update as tasks stage.
+        states = INBOUND_STATES | FINISHED_INBOUND_STATES
+        latest = {}
+        for task_id, thread, at, hydrated, resolved_at in db.execute(f"""
+            SELECT id, json_extract(request, '$.inputs.thread_id'),
+                   json_extract(request, '$.inputs.mailbox_observation.at'),
+                   json_extract(data, '$.thread_inputs.thread_id'),
+                   json_extract(data, '$.thread_inputs.mailbox_observation.at')
+            FROM tasks WHERE kind='reply' AND state IN ({','.join('?' for _ in states)}) ORDER BY rowid
+        """, tuple(states)):
+            for conversation, stamp in ((thread, at), (hydrated or thread, resolved_at)):
+                if not conversation or not stamp:continue
+                try:
+                    observed = instant(stamp)
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if observed <= now and (conversation not in latest or observed > latest[conversation][0]):
+                    latest[conversation] = (observed, task_id)
+        return latest
+
+    def defer(message,reason,*,details=None,failed=None):
         hold=attachment_holds.get(message.get('conversationId'))
-        if hold is not None:
-            remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
-        elif message.get('intake_reason') and message.get('checked_at') is not None:
-            remember(message,message['intake_reason'],checked_at=message['checked_at'],
+        # Failed rechecks must not replace an operator hold or reset its clock.
+        failure = {k:message[k] for k in ('read_failed_at', 'read_failure_cooldown', 'read_failure_status',
+                                         'read_denial_continued', 'read_quiet_retry', 'read_isolation_confirmed')
+                   if k in message}
+        if failed is not None:
+            failure = dict(failed)
+            if (hold is None and message.get('intake_reason') not in INTAKE_HOLDS
+                    and message.get('intake_reason') != SUPERSEDED):
+                remember(message, READ_FAILED, checked_at=tasks.clock(), **failure)
+                return
+            failure['read_failed_at'] = tasks.clock()
+        if hold is not None and message.get('intake_reason') != SUPERSEDED:
+            remember(message,UNSUPPORTED_ATTACHMENTS,**hold,**failure)
+        elif message.get('intake_reason') and (message.get('checked_at') is not None or 'read_failed_at' in failure):
+            if message.get('checked_at') is not None:
+                failure['checked_at'] = message['checked_at']
+            remember(message,message['intake_reason'],**failure,
                      details={k:message[k] for k in ANNOTATION_FIELDS if k in message})
         else:
-            remember(message,reason,details=details)
+            remember(message, READ_FAILED if message.get('intake_reason') == READ_FAILED else reason, details=details)
+
+    # A newly selected alias may still match Sent or stage during the upload pass.
+    fresh_predecessors = {}
+
+    def retain_predecessor(message, prior):
+        _, sent, actual_keys = seen[message['conversationId']]
+        key = message_key(message)
+        evidence = {'thread_has_sent':True} if sent else {}
+        if sent and (key in actual_keys or key in retained) and sent[0] > instant(message['receivedDateTime']):
+            record_no_task(message, ANSWERED, sent=sent[1])
+        elif key not in actual_keys:
+            remember(prior, MISSING_READBACK, **evidence)
+        else:
+            remember(prior, SUPERSEDED, checked_at=tasks.clock(),
+                     sender_registered=(prior.get('sender_registered') is True or
+                                        address(prior.get('from')) in registered_addresses), **evidence)
+
+    def superseded(message, prior, reason):
+        selected, _, actual_keys = seen[message['conversationId']]
+        if remember_covered(message):
+            return
+        key = message_key(message)
+        if key in retained or key not in actual_keys:
+            retain_predecessor(message, prior)
+        elif selected not in retained and address(message.get('from')) in registered_addresses:
+            fresh_predecessors[key] = (message, reason)
+        else:
+            record_no_task(message, reason, selected=selected)
+    bounce_failures = {}
+
+    def incomplete_machine(message):
+        return not (message.get('receivedDateTime') and message.get('internetMessageId'))
+
     def remember_bounce(message):
         key=message_key(message)
         if key in bounce_keys:return
@@ -1789,6 +2033,8 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             dsn[name.casefold()]=value.strip()
         if dsn:remember_copy['dsn_fields']=dsn
         recipient=_bounce_recipient(message,account) or message.get('original_recipient') or message.get('recipient')
+        if not recipient or incomplete_machine(message):
+            remember_copy.update(bounce_failures.get(key, {}))
         remember_copy.update({'intake_reason':'bounce', 'reason':'bounce', 'recipient':recipient,
                               'original_recipient':recipient})
         bounces.append(present(remember_copy))
@@ -1798,61 +2044,214 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         if key in notice_keys:return
         notice_keys.add(key)
         notice_count+=int(count)
-        notices.append({**{k:v for k,v in message.items() if v is not None and k in
-                          {'id','internetMessageId','conversationId','from','subject','receivedDateTime'}},
-                        'intake_reason':'machine_notice'})
-    def enrich_bounce(message, *, incomplete=False):
+        row={k:v for k,v in message.items() if v is not None and k in
+             {'id','internetMessageId','conversationId','from','subject','receivedDateTime'}}
+        if incomplete_machine(message):
+            row.update(bounce_failures.get(key, {}))
+        notices.append({**row, 'intake_reason':'machine_notice'})
+
+    retry_error = None
+    paused_status = None
+    continued_after_denial = False
+    read_attempts = 0
+    probe_for = None
+    successes = []
+    denied_at = {}
+
+    def deferral_details():
+        reason = f'Thread reads paused after HTTP {paused_status}' if paused_status else 'Tick time budget exhausted'
+        return {'category_reason': reason, **({'auth_deferred': True} if paused_status in (401, 403) else {})}
+
+    def read_thread(research, conversation):
+        nonlocal read_attempts, probe_for, paused_status
+        read_attempts += 1
+        # Spend the one allowance before calling the adapter. Any failure
+        # leaves the original pause in force.
+        denied, probe_for = probe_for, None
+        thread = research(conversation)
+        successes.append(conversation)
+        if denied is not None and denied != conversation:
+            paused_status = None
+        return thread
+
+    def other_success(conversation):
+        # A successful read of the item's own thread cannot corroborate its attachment.
+        return any(successes[i] != conversation for i in range(denied_at.get(conversation, 0), len(successes)))
+
+    def failure_fields(exc, message, *, kind, sole_pending=False):
+        nonlocal paused_status, continued_after_denial, probe_for
+        attachment = kind == 'attachment'
+        bounce = kind == 'bounce'
+        failure = {'read_failure_status': exc.code} if isinstance(exc, HTTPError) else {}
+        cooldown = _failure_cooldown(exc, attachment=attachment)
+        if _auth_failed(failure):
+            conversation = message.get('conversationId')
+            # Failed boundary replays are retried from the historical bounce.
+            prior = message if bounce else retained.get(message_key(message), {})
+            previous_status = (prior.get('read_failure_status')
+                               if prior.get('conversationId') == conversation and _auth_failed(prior) else None)
+            changed = previous_status is not None and previous_status != exc.code
+            # An intervening healthy tick cannot reclassify a mailbox pause.
+            isolated = (previous_status == exc.code and
+                        (prior.get('read_denial_continued') is True or
+                         prior.get('read_failure_cooldown') == UNMAPPED_RECHECK_SECONDS))
+            corroborated = other_success(conversation)
+            denied_at[conversation] = len(successes)
+            can_continue = exc.code == 403 if bounce else kind == 'thread' or previous_status is not None
+            if isolated and not bounce and corroborated:
+                cooldown = UNMAPPED_RECHECK_SECONDS
+            elif corroborated and not changed and not continued_after_denial and can_continue:
+                # All bounce lookups share the one-denial allowance with threads.
+                continued_after_denial = True
+                if isolated:
+                    cooldown = UNMAPPED_RECHECK_SECONDS
+                else:
+                    failure['read_denial_continued'] = True
+            else:
+                paused_status = exc.code
+                # A bounce reached on the single extra read has seen no
+                # success either. Keep its own retry clock moving.
+                bounce_probe = bounce and continued_after_denial and not successes
+                quiet_retry = (kind in ('thread', 'bounce') and (read_attempts == 1 or bounce_probe)
+                               and previous_status == exc.code)
+                # A prior continuation can be the start of an outage. Only
+                # renew an established isolation without a successful read.
+                already_isolated = prior.get('read_failure_cooldown') == UNMAPPED_RECHECK_SECONDS
+                repeated = prior.get('read_quiet_retry') is True
+                if quiet_retry and (kind == 'thread' and already_isolated or
+                                    bounce and exc.code == 403 and (already_isolated or repeated or sole_pending and isolated)):
+                    cooldown = UNMAPPED_RECHECK_SECONDS
+                else:
+                    # A changed status may request another lead read, but only
+                    # a matching quiet retry counts toward backoff.
+                    if quiet_retry:
+                        failure['read_quiet_retry'] = True
+                        if repeated:
+                            # Keep a lone recovery signal on the short clock.
+                            if multiple_denials:
+                                limit = 3600 if exc.code == 401 else AUTH_BACKOFF_LIMIT
+                                cooldown = min(_retry_delay(prior) * 2, limit)
+                            if kind == 'thread':
+                                probe_for = conversation
+                                continued_after_denial = True
+                    if not bounce and previous_status is not None:
+                        failure['read_denial_continued'] = probe_for is not None
+            if kind == 'thread' and cooldown == UNMAPPED_RECHECK_SECONDS and corroborated:
+                failure['read_isolation_confirmed'] = True
+        elif _mailbox_failure(exc):
+            paused_status = exc.code
+        if attachment or bounce or cooldown == UNMAPPED_RECHECK_SECONDS or _auth_failed(failure):
+            failure['read_failure_cooldown'] = cooldown
+        return failure
+
+    def report_error(exc, row=None, *, bounce=None):
+        nonlocal retry_error
+        if retry_error is not None:
+            return
+        # A suppressed report still throttles reads. Retry and reporting use
+        # separate clocks so a persistent failure cannot renew its own silence.
+        if row is not None:
+            reported = row.get('read_error_reported_at')
+            clock = tasks.clock()
+            prior = bounce if bounce is not None else retained.get(message_key(row), {})
+            quiet = _auth_failed(row) and not successes
+            changed = _auth_failed(row) and _auth_failed(prior) and prior['read_failure_status'] != exc.code
+            # A busy release must not rearm the transition alarm.
+            first_pause = row.get('read_quiet_retry') is True and prior.get('read_quiet_retry') is not True
+            interrupted = bounce is not None and prior.get('read_denial_continued') is True
+            last = row.get('read_transition_reported_at')
+            transition = (quiet and (first_pause or interrupted)
+                          and (type(last) not in (int, float) or clock-last >= READ_FAILURE_REPORT_SECONDS))
+            same_alarm = _auth_failed(prior) and row.get('read_mailbox_alarm_status') == row.get('read_failure_status')
+            mailbox_alarm = changed or transition or quiet and not same_alarm
+            if not mailbox_alarm and isinstance(reported, (int, float)) and clock-reported < READ_FAILURE_REPORT_SECONDS:
+                return
+            row['read_error_reported_at'] = clock
+            if transition:
+                row['read_transition_reported_at'] = clock
+            # Report the first confirmed pause separately from a status change.
+            if quiet and not changed:
+                row['read_mailbox_alarm_status'] = exc.code
+            else:
+                row.pop('read_mailbox_alarm_status', None)
+        retry_error = exc
+
+    def can_enrich(message):
+        return (message.get('conversationId') and (message.get('internetMessageId') or message.get('id'))
+                and _adapter_method(mailbox, 'research_thread') is not None)
+
+    def enrich_bounce(message, *, incomplete=False, sole_pending=False):
         # The Inbox cursor projection omits body text. Fetch one complete
         # machine message when the adapter supports it so Final-Recipient and
         # ordinary bounce prose can identify the failed address.
-        if ((not incomplete and message.get('body') is not None) or not message.get('conversationId')
-                or not (message.get('internetMessageId') or message.get('id'))):
+        if ((paused_status and probe_for is None) or (not incomplete and message.get('body') is not None)
+                or not can_enrich(message)):
             return message
-        research=_adapter_method(mailbox,'research_thread')
-        if research is None:
-            return message
+        key = message_key(message)
+        prior = bounce_failures.pop(key, {})
+        retry = {k: prior[k] for k in REPORT_FIELDS if k in prior}
+        if retry:
+            bounce_failures[key] = retry
         try:
-            rows=research(message.get('conversationId'))
+            rows=read_thread(mailbox.research_thread, message['conversationId'])
             for row in rows:
                 if ((message.get('internetMessageId') and row.get('internetMessageId')==message['internetMessageId'])
                         or (message.get('id') and row.get('id')==message['id'])):
                     return {**message, **present(row)}
-        except Exception:
-            pass
+        except Exception as exc:
+            retry.update(read_failed_at=tasks.clock(),
+                         **failure_fields(exc, message, kind='bounce', sole_pending=sole_pending))
+            bounce_failures[key] = retry
+            if _mailbox_failure(exc):
+                report_error(exc, retry, bounce=message)
         return message
 
-    # Only an exact readback can fill missing metadata or recover NDR evidence.
-    # Old catch-all rows have not yet contributed to the cumulative notice count.
+    # Incomplete metadata uses the same budget, pause and retry clocks as
+    # historical NDRs. Only the old catch-all bucket can add to the count.
+    old_machine=[];new_bounces=[]
     for bucket in ('machine_notices', 'bounces'):
-        for item in previous.get(bucket) or []:
-            item=present(item)
-            incomplete=not (item.get('receivedDateTime') and item.get('internetMessageId'))
-            if bucket=='machine_notices' and not incomplete:
-                remember_notice(item, count=False)
+        for raw in previous.get(bucket) or []:
+            item = present(raw)
+            count = bucket == 'bounces'
+            if not incomplete_machine(item) and (not count or not _delivery_failure(item)):
+                remember_notice(item, count=count)
                 continue
-            failure=_delivery_failure(item)
-            if incomplete or (failure and not (item.get('original_recipient') or item.get('recipient'))):
-                item=enrich_bounce(item, incomplete=incomplete)
-            if failure or (incomplete and _delivery_failure(item)):
-                remember_bounce(item)
-            else:
-                remember_notice(item, count=bucket=='bounces')
+            old_machine.append((item, count))
+            if 'read_failed_at' in item or 'read_error_reported_at' in item:
+                bounce_failures[message_key(item)] = {
+                    k: item[k] for k in (*REPORT_FIELDS,
+                                         'read_failed_at', 'read_failure_status',
+                                         'read_failure_cooldown', 'read_denial_continued', 'read_quiet_retry') if k in item}
+
+    denied = (row['conversationId'] for rows in (retained.values(), (m for m, _ in old_machine)) for row in rows
+              if _auth_failed(row) and row.get('read_isolation_confirmed') is not True
+              and isinstance(row.get('conversationId'), str))
+    first_denial = next(denied, None)
+    multiple_denials = any(conversation != first_denial for conversation in denied)
 
     def excluded(message):
         return inbound_excluded(message, triage)
     from .tick import unit
-    tick=getattr(ledger,'tick',None)
-    deferred=tick.previous.get('mailbox-intake',[]) if tick else []
-    if deferred:
-        priority={key:i for i,key in enumerate(deferred)}
-        incoming.sort(key=lambda m:priority.get(digest(message_key(m)),len(priority)))
-    registered_addresses={email for person in persons for email in person['emails']}
-    registered, unregistered = [], []
-    for message in incoming:
-        if not in_window(message):
+    routine_rechecks = set()
+    for key, row in retained.items():
+        if row.get('intake_reason') == SUPERSEDED:
+            routine_rechecks.add(key)
             continue
-        group = registered if address(message.get('from')) in registered_addresses else unregistered
-        group.append(message)
+        if row.get('intake_reason') != 'owner-controlled':
+            continue
+        latest = latest_sent_by_thread.get(row.get('conversationId'))
+        if latest and latest[0] > instant(row['receivedDateTime']):
+            continue
+        # A legacy hold can establish ownership from the sender alone.
+        owners = row.get('owner_ids') or [p['id'] for p in persons if address(row.get('from')) in p['emails']]
+        if controlled_ids.intersection(owners):
+            routine_rechecks.add(key)
+    fresh, retries, arrivals, backlog = _intake_order(
+        [m for m in incoming if in_window(m) and not m.get('isDraft')],
+        message_key, registered_addresses, retained, attachment_holds, deferred, routine_rechecks)
+    fresh_registered = {message_key(m) for m in fresh
+                        if address(m.get('from')) in registered_addresses} - retained.keys()
+    unregistered = [m for m in fresh + arrivals + backlog if address(m.get('from')) not in registered_addresses]
 
     if isinstance(mailbox, GraphMailbox):
         mailbox._sent_subject_index = None
@@ -1886,6 +2285,11 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         nonlocal budget
         inputs=value['inputs']
         link={k:inputs[k] for k in ('thread_id','latest_inbound_message_id')}
+        prior = retained.get(message_key(message))
+        if (prior and prior.get('intake_reason') == ATTACHMENT_FAILED
+                and prior.get('conversationId') == link['thread_id'] and _read_paused(prior, tasks.clock())):
+            defer(prior, ATTACHMENT_FAILED)
+            return
         try:
             ready=preserve_attachments(inputs['thread'],ledger,link,fetch=fetch,listings=listings,upload=upload)
         except UnsupportedThreadAttachments as exc:
@@ -1894,12 +2298,19 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
             return
         except Exception as exc:
-            remember(message,'thread attachment preservation failed; retained',
+            remember(message, ATTACHMENT_FAILED, read_failed_at=tasks.clock(),
+                     **failure_fields(exc, message, kind='attachment'),
                      details={'category_reason':f'Thread attachment preservation failed ({type(exc).__name__})'})
+            report_error(exc, pending.get(message_key(message)))
             return
         if ready:
             row=tasks.add(value)
             if coverage is not None:coverage.update(inbound_tasks([row]))
+            if observations is not None:
+                thread = inputs['thread_id']
+                at = instant(inputs['mailbox_observation']['at'])
+                if thread not in observations or at > observations[thread][0]:
+                    observations[thread] = (at, row['id'])
             budget-=1
         else:
             uploads.append((message,latest,value))
@@ -1909,54 +2320,186 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             with unit(ledger,'mailbox-intake',digest(message_key(message)),'mailbox-intake') as ready:
                 if remember_covered(latest):
                     continue
-                if not ready:
-                    defer(message,'tick budget; retained',details={'category_reason':'Tick time budget exhausted'})
+                # The thread projection lacks the previous attachment failure.
+                if paused_status or not ready or budget <= 0:
+                    prior = retained.get(message_key(message))
+                    if (prior and prior.get('conversationId') == message.get('conversationId')
+                            and prior.get('intake_reason') == ATTACHMENT_FAILED and _auth_failed(prior)):
+                        defer(prior, ATTACHMENT_FAILED)
+                        continue
+                if paused_status or not ready:
+                    defer(message,'tick budget; retained',details=deferral_details())
                 elif budget<=0:
                     defer(message,'bounded; retained',details={'category_reason':'New reply task limit reached for this tick'})
                 else:
                     stage(message,latest,value,upload=True)
         uploads.clear()
 
-    for index,message in enumerate(registered + unregistered):
-        if index == len(registered):
-            # Finish registered replies with attachments before unregistered threads.
-            stage_uploads()
+    failed_threads = {}
+    awaiting_readback = defaultdict(dict)
+    registered_end = len(fresh) + len(retries)
+    waiting_for_success = []
+
+    def ordered_messages():
+        for index, message in enumerate(fresh + retries + arrivals + backlog):
+            if index in (len(fresh), registered_end, registered_end + len(arrivals)):
+                # Finish each group's uploads before the next can consume its slots.
+                stage_uploads()
+            yield message, False
+        stage_uploads()
+        # Historical recipient lookups can each require a complete thread read.
+        # An inclusive boundary replay may already have supplied the missing DSN.
+        enriched = {message_key(m): m for m in new_bounces if _bounce_recipient(m, account)}
+        def needs_evidence(item):
+            return incomplete_machine(item) or not (item.get('original_recipient') or item.get('recipient'))
+        sole_pending = sum(1 for item, _ in old_machine
+                           if needs_evidence(item) and can_enrich(item) and message_key(item) not in enriched) == 1
+        # This is the last source of due reads. Let a repeated bounce take
+        # an unused probe only after every non-repeat has had its turn.
+        def bounce_order(entry):
+            item, _ = entry
+            return probe_for is not None and _repeated_refusal(item), _bounce_priority(item)
+        for item, count in sorted(old_machine, key=bounce_order):
+            key = message_key(item)
+            result = item
+            if needs_evidence(item):
+                if key in enriched:
+                    result = {**item, **present(enriched[key])}
+                elif can_enrich(item) and not _read_paused(bounce_failures.get(key, {}), tasks.clock()):
+                    with unit(ledger,'mailbox-intake',digest(key),'mailbox-intake') as ready:
+                        if ready:
+                            result = enrich_bounce(item, incomplete=incomplete_machine(item), sole_pending=sole_pending)
+            if _delivery_failure(item) or _delivery_failure(result):
+                remember_bounce(result)
+            else:
+                remember_notice(result, count=count)
+        for item in new_bounces:
+            remember_bounce(enriched.get(message_key(item), item))
+        # A historical lookup may be the first successful read of the tick.
+        for message in waiting_for_success:
+            yield message, True
+
+    for message, after_bounces in ordered_messages():
         key=message_key(message)
         identity=digest(key)
-        if identity in no_task or message.get('isDraft'):continue
-        with unit(ledger,'mailbox-intake',identity,'mailbox-intake') as ready:
-            if not ready:
-                defer(message,'tick budget; retained',details={'category_reason':'Tick time budget exhausted'})
+        if identity in no_task:continue
+        # Local dispositions must still make progress after the last timed read.
+        # Delivery failures and machine notices retain their separate accounting.
+        failure = _delivery_failure(message)
+        prior = retained.get(key, message)
+        if prior.get('conversationId') != message.get('conversationId'):
+            prior = message
+        reason = prior.get('intake_reason')
+        if not failure and reason == AGED:
+            checked = prior.get('checked_at')
+            if type(checked) not in (int, float):
+                checked = tasks.clock()
+            if tasks.clock()-checked < AGED_RETENTION_SECONDS:
+                remember(prior, AGED, checked_at=checked,
+                         details={k:prior[k] for k in ANNOTATION_FIELDS if k in prior})
+            else:
+                record_exit(prior, '90-day AGED retention limit', aged_from=prior.get('aged_from'))
+            continue
+        conversation = message.get('conversationId')
+        if not failure and reason == SUPERSEDED:
+            if remember_covered(prior):
                 continue
-            if _delivery_failure(message):
-                remember_bounce(enrich_bounce(message));continue
-            if EDITORIAL_CONFIRMATION.search(message.get('subject') or ''):
-                editorial = triage.classify(message, intake_reason='')
-                if editorial['category'] == 'editorial-action':
-                    remember(message, 'editorial-action', details=editorial)
+            answer = latest_sent_by_thread.get(conversation)
+            if answer and answer[0] > instant(prior['receivedDateTime']):
+                record_no_task(prior, ANSWERED, sent=answer[1])
+                continue
+        if not failure and reason not in INTAKE_HOLDS and EDITORIAL_CONFIRMATION.search(message.get('subject') or ''):
+            editorial = triage.classify(message, intake_reason='')
+            if editorial['category'] == 'editorial-action':
+                remember(message, 'editorial-action', details=editorial)
+                continue
+        if not failure:
+            sender = address(message.get('from'))
+            if _machine_sender(sender):
+                if sender in registered_addresses:
+                    if reason in INTAKE_HOLDS:
+                        defer(prior, reason)
+                    else:
+                        remember(prior, REGISTERED_MACHINE)
                     continue
-            if _machine_sender(address(message.get('from',{}))):
-                # The inclusive Inbox cursor can repeat its boundary messages.
-                # All previously scanned rows except retained unmapped work
-                # have already contributed to the cumulative notice count.
-                counted=(previous.get('through') and not message.get('intake_reason') and
-                         instant(message['receivedDateTime'])<=instant(previous['through']))
-                remember_notice(message, count=not counted);continue
+                if (prior.get('category') not in ATTENTION_CATEGORIES and reason not in INTAKE_HOLDS
+                        and not any(prior.get(flag) for flag in THREAD_EVIDENCE)):
+                    # A boundary replay without a retained reason was counted before.
+                    counted=(previous.get('through') and not reason and
+                             instant(message['receivedDateTime'])<=instant(previous['through']))
+                    remember_notice(message, count=not counted)
+                    continue
+            old = instant(message['receivedDateTime']) < now-MAX_INBOUND_AGE
+            if old and reason in LOCAL_EXPIRY:
+                remember(prior, reason)
+                continue
             if details := excluded(message):
-                reason = message.get('intake_reason') or 'automated or bulk mail'
+                if reason in INTAKE_HOLDS:
+                    defer(prior, reason)
+                    continue
+                if not reason or reason in BUDGET_REASONS:
+                    reason = AUTOMATED
                 remember(message,reason,details=details)
+                continue
+            # A completed read needs no additional budget, even for a different
+            # row from the same conversation at the end of the time slice.
+            if conversation in seen:
+                if seen[conversation][0] != key and key not in pending:
+                    superseded(message, prior, 'another incoming message selected for this conversation')
+                continue
+            if (key in pending and pending[key]['intake_reason'] == MISSING_READBACK
+                    and pending[key].get('conversationId') == conversation):
+                continue
+            if conversation in failed_threads:
+                defer(prior, READ_FAILED, failed=failed_threads[conversation])
+                continue
+            if conversation and key in retained:
+                awaiting_readback[conversation][key] = prior
+            # Recovery cancels speculative backoff after the short retry
+            # interval. Confirmed six-hour isolation keeps its own clock.
+            clock = tasks.clock()
+            attempt = _last_attempt(prior)
+            waiting = (reason == READ_FAILED and _auth_failed(prior)
+                       and prior.get('read_isolation_confirmed') is not True
+                       and (_retry_delay(prior) == UNMAPPED_RECHECK_SECONDS and address(prior.get('from')) in registered_addresses
+                            or _auth_backoff(prior) and attempt is not None
+                            and clock-attempt >= READ_FAILURE_RECHECK_SECONDS))
+            if _read_paused(prior, clock) and not (waiting and other_success(conversation)):
+                if waiting and not after_bounces:
+                    waiting_for_success.append(message)
+                else:
+                    defer(prior, 'tick budget; retained')
+                continue
+            if reason == SUPERSEDED and conversation in attachment_holds:
+                defer(prior, 'tick budget; retained')
+                continue
+            if (key in routine_rechecks and
+                    prior.get('checked_at') is not None and
+                    tasks.clock()-prior['checked_at']<UNMAPPED_RECHECK_SECONDS):
+                defer(prior, reason)
+                continue
+        # A replay may carry a recipient, but a failed lookup belongs to the
+        # historical pass, behind the bounces that have not had a chance yet.
+        if failure and key in bounce_failures:
+            new_bounces.append(message)
+            continue
+        with unit(ledger,'mailbox-intake',identity,'mailbox-intake') as ready:
+            if failure:
+                new_bounces.append(enrich_bounce(message) if ready else message)
+                continue
+            # Keep the extra read for the first due non-repeat, including an
+            # expired isolation. Skipped rows retain their own attempt clocks.
+            if not ready or (paused_status and (probe_for is None or _repeated_refusal(prior))):
+                defer(prior, 'tick budget; retained', details=deferral_details())
                 continue
             if address(message.get('from',{})) == account:
                 record_no_task(message,'mailbox owner is the sender')
                 continue
-            reason=message.get('intake_reason')
-            checked_at=message.get('checked_at')
+            checked_at=prior.get('checked_at')
             if (reason in UNRESOLVABLE_INBOUND and checked_at is not None
                     and tasks.clock()-checked_at<UNMAPPED_RECHECK_SECONDS):
-                remember(message,reason,checked_at=checked_at,
-                         details={k:message[k] for k in ANNOTATION_FIELDS if k in message})
+                defer(prior, reason)
                 continue
-            conversation=message.get('conversationId')
             if not conversation:
                 remember(message,'missing conversation identity')
                 continue
@@ -1964,57 +2507,85 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             if hold is not None and tasks.clock()-hold['checked_at']<UNMAPPED_RECHECK_SECONDS:
                 remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
                 continue
-            if conversation in seen:
-                if key not in pending and key != seen[conversation] and not remember_covered(message):
-                    record_no_task(message,'another incoming message selected for this conversation',
-                                   selected=seen[conversation])
-                continue
             if budget<=0:
-                defer(message,'bounded; retained',details={'category_reason':'New reply task limit reached for this tick'})
+                defer(prior,'bounded; retained',details={'category_reason':'New reply task limit reached for this tick'})
                 continue
-            # Unregistered senders are retained for later mapping. Re-reading
-            # their threads every tick cost ~200 s for 98 messages on
-            # 2026-11-08; recheck them only after a pause, or at once when
-            # the sender has since been registered.
-            if reason in {UNREGISTERED,REFUSAL_BLOCKED,AGED} and checked_at is not None:
-                sender0=address(message.get('from',{}))
-                if (tasks.clock()-checked_at<UNMAPPED_RECHECK_SECONDS and
-                        (reason!=UNREGISTERED or sender0 not in registered_addresses)):
-                    if (reason==UNREGISTERED and message.get('receivedDateTime')
-                            and instant(message['receivedDateTime']) >= now-MAX_INBOUND_AGE
-                            and remember_covered(message)):
-                        continue
-                    remember(message,reason,checked_at=checked_at,
-                             details={k:message[k] for k in ANNOTATION_FIELDS if k in message})
+            # Legacy UNREGISTERED rows predate the flag. Wake them on registration.
+            changed = (reason == UNREGISTERED and (prior.get('sender_registered') is True)
+                       != (address(prior.get('from')) in registered_addresses))
+            if (reason in {UNREGISTERED, REFUSAL_BLOCKED} and checked_at is not None
+                    and tasks.clock()-checked_at < UNMAPPED_RECHECK_SECONDS and not changed):
+                if reason == UNREGISTERED and remember_covered(message):
                     continue
+                defer(prior, reason)
+                continue
             try:
-                thread=mailbox.research_thread(conversation)
+                thread=read_thread(mailbox.research_thread, conversation)
             except UnsupportedThreadAttachments as exc:
                 hold={'checked_at':tasks.clock(),'attachment_issues':exc.attachments}
                 attachment_holds[conversation]=hold
                 remember(message,UNSUPPORTED_ATTACHMENTS,**hold)
+                continue
+            except (OSError, HTTPException, ValueError) as exc:
+                # Persist the Inbox projection with the cursor, including first
+                # observations. Report the first error after the checkpoint.
+                failed_threads[conversation] = failure_fields(exc, prior, kind='thread')
+                defer(prior, READ_FAILED, failed=failed_threads[conversation])
+                report_error(exc, pending.get(key))
                 continue
             attachment_holds.pop(conversation,None)
             observe_safely(ledger, observe, thread, complete_thread=True)
             actual=[m for m in thread if not m.get('isDraft') and in_window(m) and
                     address(m.get('from',{})) != account and not _delivery_failure(m)
                     and not _machine_sender(address(m.get('from',{}))) and not excluded(m)]
-            if not any(message_key(m)==key for m in actual):
-                remember(message,'Inbox message missing from conversation readback; retained')
+            sent=[m for m in thread if not m.get('isDraft') and address(m.get('from',{}))==account]
+            evidence={'thread_has_sent':True} if sent else {}
+            actual_keys = {message_key(m) for m in actual}
+            latest=max(actual,key=lambda m:instant(m['receivedDateTime']),default=None)
+            selected_prior = retained.get(message_key(latest)) if latest else None
+            if selected_prior and selected_prior.get('conversationId') != conversation:
+                selected_prior = None
+            # A missing successor still gives us the predecessor's recheck.
+            # Only reuse this partial read when the selection cannot stage.
+            if key not in actual_keys and (not selected_prior or selected_prior.get('intake_reason') != SUPERSEDED):
+                remember(message, MISSING_READBACK, **evidence)
                 continue
-            latest=max(actual,key=lambda m:instant(m['receivedDateTime']))
             latest_key=message_key(latest)
-            seen[conversation]=latest_key
-            if key != latest_key and not remember_covered(message):
-                record_no_task(message,'newer incoming message selected for this conversation',selected=latest_key)
+            latest_sent=max((m for m in sent if m.get('sentDateTime')),
+                            key=lambda m:instant(m['sentDateTime']), default=None)
+            answer = ((instant(latest_sent['sentDateTime']), latest_sent.get('internetMessageId') or latest_sent.get('id'))
+                      if latest_sent else None)
+            snapshot_answer = latest_sent_by_thread.get(conversation)
+            newest = snapshot_answer if snapshot_answer and (not answer or snapshot_answer[0] > answer[0]) else answer
+            seen[conversation]=(latest_key, newest, actual_keys)
+            # A later priority group can complete a read after we already
+            # queued a cooldown for the selected row or its predecessors.
+            for earlier_key, earlier in awaiting_readback.pop(conversation, {}).items():
+                if earlier_key == key or earlier_key not in pending:
+                    continue
+                del pending[earlier_key]
+                if earlier_key != latest_key:
+                    superseded(earlier, earlier, 'another incoming message selected for this conversation')
+            if key != latest_key:
+                superseded(message, prior, 'newer incoming message selected for this conversation')
+            # A partial recheck can omit the successor. It cannot make a
+            # previously superseded message eligible for a reply again.
+            if selected_prior:
+                if selected_prior.get('intake_reason') == AGED:
+                    continue
+                if selected_prior.get('intake_reason') == SUPERSEDED:
+                    superseded(latest, selected_prior, 'newer incoming message selected for this conversation')
+                    continue
             sender=address(latest.get('from',{}))
+            if any(message_key(m)!=latest_key and address(m.get('from')) in registered_addresses for m in actual):
+                evidence['superseded_registered']=True
             if not latest.get('internetMessageId'):
-                remember(latest,'missing Internet Message-ID')
+                remember(latest,'missing Internet Message-ID',**evidence)
                 continue
             if remember_covered(latest):continue
             person=next((p for p in persons if sender in p['emails']),None)
-            sent=[m for m in thread if not m.get('isDraft') and address(m.get('from',{}))==account]
             linked=None
+            evidence_checked=True
             if person is None:
                 matcher=_adapter_method(mailbox,'match_inbound_sent')
                 if matcher is not None:
@@ -2025,22 +2596,26 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
                         else:
                             linked=matcher(latest,persons,now=now)
                     except SentSubjectsDeferred as exc:
-                        remember(latest,exc.intake_reason,details={'category_reason':str(exc)})
+                        remember(latest,exc.intake_reason,details={'category_reason':str(exc)},**evidence)
                         continue
-                    except Exception:linked=None
+                    except Exception as exc:
+                        if _mailbox_failure(exc):
+                            remember(latest, READ_FAILED, checked_at=tasks.clock(), **evidence,
+                                     **failure_fields(exc, latest, kind='sent'))
+                            report_error(exc, pending.get(latest_key))
+                            continue
+                        evidence_checked=False
                 if linked is not None:
                     person=linked['person']
             known_without_current_sent=bool(person is not None and not sent and _has_registry_history(person))
             if person is None or (not sent and not known_without_current_sent and linked is None):
                 if instant(latest['receivedDateTime']) >= now-MAX_INBOUND_AGE and remember_covered(latest):continue
                 details={'category_reason':'Registered sender has no current thread Sent mail or registry history'} if person else None
-                remember(latest,UNREGISTERED,checked_at=tasks.clock(),details=details)
+                remember(latest,UNREGISTERED,checked_at=tasks.clock(),details=details,
+                         sender_registered=sender in registered_addresses, evidence_checked=evidence_checked, **evidence)
                 continue
-            latest_sent=max((m for m in sent if m.get('sentDateTime')),
-                            key=lambda m:instant(m['sentDateTime']), default=None)
-            if latest_sent is not None and instant(latest_sent['sentDateTime']) > instant(latest['receivedDateTime']):
-                record_no_task(latest,'answered by a later Sent Items message in this conversation',
-                               sent=latest_sent.get('internetMessageId'))
+            if answer and answer[0] > instant(latest['receivedDateTime']):
+                record_no_task(latest, ANSWERED, sent=answer[1])
                 continue
             contacts={address(value) for m in thread for value in
                       [m.get('from',{}),*m.get('toRecipients',[]),*m.get('ccRecipients',[])]}
@@ -2051,12 +2626,20 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             contacts.discard(account)  # the mailbox owner is not a correspondent
             owners=sorted({p['id'] for p in persons if contacts & set(p['emails'])})
             if person['id'] not in owners:owners.append(person['id']);owners.sort()
-            owner_controlled=any(p['name'].casefold() in controlled for p in persons if p['id'] in owners) or any(r.get('owner_controlled') is True or r.get('hub',{}).get('owner_controlled') is True
-                                 for p in persons if p['id'] in owners for r in p['records'])
-            if owner_controlled:
+            if controlled_ids.intersection(owners):
                 for inbound in actual:
+                    inbound_key = message_key(inbound)
+                    # A new linked alias takes the hold. Its registered Inbox
+                    # predecessors keep their own superseded disposition.
+                    if linked is not None and selected_prior is None and inbound_key in fresh_registered:
+                        continue
+                    if inbound_key != latest_key and inbound_key in retained:
+                        if (inbound_key not in pending and inbound_key != key
+                                and retained[inbound_key].get('intake_reason') != AGED):
+                            superseded(inbound, retained[inbound_key], 'another incoming message selected for this conversation')
+                        continue
                     if latest_sent is None or instant(inbound['receivedDateTime']) >= instant(latest_sent['sentDateTime']):
-                        remember(inbound,'owner-controlled',checked_at=tasks.clock())
+                        remember(inbound,'owner-controlled',checked_at=tasks.clock(),owner_ids=owners)
                 continue
             details={}
             if linked:
@@ -2088,7 +2671,11 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
                 context=None
                 if prior is not None:
                     try:context=prior(sender)
-                    except Exception:context=None
+                    except Exception as exc:
+                        if _mailbox_failure(exc):
+                            paused_status = exc.code
+                            report_error(exc)
+                        context=None
                 inputs['prior_context']=context if context else 'registry-only'
                 inputs['instructions']=('This is a new conversation from a known correspondent. The current '
                                         'conversation has no Sent item; use the prior context when present and '
@@ -2115,6 +2702,34 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
             else:
                 stage(latest,latest,value,upload=False)
     stage_uploads()
+    # Another priority group can stage a covering reply after the retained row.
+    candidates = {key: row for key, row in pending.items() if row['intake_reason'] == AGED or key in retained}
+    for key, row in retained.items():
+        if key not in candidates and in_window(row) and not row.get('isDraft'):
+            candidates[key] = row
+    for row in candidates.values():
+        remember_covered(row)
+    for key, (message, reason) in fresh_predecessors.items():
+        if key in pending or key in covered:
+            continue
+        selected, _, _ = seen[message['conversationId']]
+        successor = pending.get(selected)
+        if (successor and successor.get('conversationId') == message['conversationId']
+                and address(successor.get('from')) not in registered_addresses):
+            retain_predecessor(message, message)
+        else:
+            record_no_task(message, reason, selected=selected)
+    # A local lead can consume no read. Only a successful different
+    # conversation after this tick's repeated denial proves isolation.
+    for key, row in pending.items():
+        conversation = row.get('conversationId')
+        prior = retained.get(key, {})
+        if (conversation in failed_threads and other_success(conversation) and _auth_failed(row)
+                and prior.get('conversationId') == conversation and prior.get('read_quiet_retry') is True
+                and prior.get('read_failure_status') == row['read_failure_status']):
+            row.update(read_failure_cooldown=UNMAPPED_RECHECK_SECONDS, read_isolation_confirmed=True)
+            row.pop('read_denial_continued', None)
+            row.pop('read_quiet_retry', None)
     # The fallback message key is a tuple, so compare its canonical JSON just
     # like the Rust writer. Keep undated evidence even when the sample is full.
     notices.sort(key=lambda m:(m.get('receivedDateTime') or '', canonical(message_key(m))))
@@ -2123,11 +2738,19 @@ def intake(ledger, config, root, mailbox, revision=None, now=None, *, observe=No
         del notices[undated:undated+len(notices)-20]
     # Advance only after the entire paginated window was read and all observed
     # work was persisted. Unknown/owner-controlled mail remains in the inventory.
+    # Keep all new audit records through this checkpoint, then roll back to 20.
+    def history(prior, current):
+        old = [row for row in prior if message_key(row) not in current]
+        return (old + list(current.values()))[-max(20, len(current)):]
+    exits = history(previous.get('exit_audit') or [], exit_events)
     db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
                ('mailbox',canonical({'through':cutoff,'account':account,'unmapped':list(pending.values()),'bounces':bounces,
                                      'intake_audited':True,'no_task':no_task,
-                                     'covered':list(covered.values())[-20:],
+                                     'covered':history(previous_covered.values(), covered),
+                                     **({'exit_audit':exits} if exits else {}),
                                      'bounce_count':len(bounces),
                                      'machine_notice_count':notice_count,
                                      'machine_notices':notices})))
     ledger.save()
+    if retry_error is not None:
+        raise retry_error

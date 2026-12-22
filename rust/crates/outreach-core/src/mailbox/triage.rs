@@ -20,10 +20,13 @@ fn matches(pattern: &str, text: &str) -> bool {
     crate::regex(pattern).is_ok_and(|r| r.is_match(text))
 }
 pub fn confirmation(subject: &str) -> bool {
-    matches(
+    use std::sync::LazyLock;
+    static CONFIRMATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(
         r"(?i)\b(?:confirm|verify)\b|\b(?:authorship|co[- ]authorship)\s+(?:confirmation|verification)\b|\b(?:confirmation|verification)\s+(?:required|request(?:ed)?)\b|\b(?:request|reminder)\b[^\n]{0,80}\b(?:confirmation|verification)\b|请(?:确认|验证)|(?:确认|验证)(?:共同)?作者",
-        subject,
-    )
+    ).expect("editorial confirmation")
+    });
+    CONFIRMATION.is_match(subject)
 }
 fn editorial_action(subject: &str) -> bool {
     matches(

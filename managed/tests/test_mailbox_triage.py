@@ -263,6 +263,73 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(reason['sent'], answer['internetMessageId'])
         self.assertFalse(self.reply_tasks())
 
+    def test_only_undated_sent_leaves_question_unanswered(self):
+        incoming = message('question', AUTHOR, 'A question')
+        sent = sent_message('undated', 'Earlier reply', None)
+        sent['conversationId'] = incoming['conversationId']
+        self.threads[incoming['conversationId']] = [incoming, sent]
+        self.box.messages.return_value = [incoming]
+        mailbox.intake(self.ledger, self.config, self.root, self.box, revision='b' * 40, now=NOW)
+        task, = self.reply_tasks()
+        self.assertEqual(task['request']['inputs']['latest_inbound_message_id'], incoming['internetMessageId'])
+        self.assertNotIn('latest_sent_message_id', task['request']['inputs'])
+
+    def check_undated_retained(self, saved, *relisted, expected=()):
+        self.ledger.tasks.clock = lambda: NOW.timestamp()
+        self.record_sent_history(AUTHOR, COLLEAGUE)
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('mailbox', canonical({
+            'through': '2026-11-18T09:00:00Z', 'intake_audited': True,
+            'unmapped': [{**saved, 'checked_at': NOW.timestamp() - 60}]})))
+        fresh = message('fresh', COLLEAGUE, 'A new question', minute=5)
+        self.box.messages.return_value = [*relisted, fresh]
+        self.threads['fresh'] = [fresh]
+        mailbox.intake(self.ledger, self.config, self.root, self.box, revision='b' * 40, now=NOW)
+        state = json.loads(self.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0])
+        self.assertEqual(state['through'], '2026-11-18T10:00:00Z')
+        self.assertEqual(state['unmapped'], [])
+        self.assertFalse(state.get('exit_audit'))
+        self.assertCountEqual([r['request']['inputs']['latest_inbound_message_id'] for r in self.reply_tasks()],
+                              [fresh['internetMessageId'], *expected])
+        return state
+
+    def test_undated_retained_owner_with_sent_snapshot(self):
+        self.table('decisions', {'owner_controlled_threads': ['Writer Fixture']})
+        held = message('held', AUTHOR, 'A question')
+        self.box.sent = [{**sent_message('prior', 'Earlier letter'), 'conversationId': 'held'}]
+        self.check_undated_retained({**held, 'receivedDateTime': None, 'intake_reason': 'owner-controlled'})
+        self.box.research_thread.assert_called_once_with('fresh')
+
+    def test_undated_retained_superseded_relisted_with_answer(self):
+        incoming = message('question', AUTHOR, 'A question')
+        answer = {**sent_message('answer', 'A reply', '2026-11-18T09:02:00Z'), 'conversationId': 'question'}
+        self.box.sent = [answer]
+        self.threads['question'] = [incoming, answer]
+        saved = {**incoming, 'intake_reason': mailbox.SUPERSEDED}
+        del saved['receivedDateTime']
+        state = self.check_undated_retained(saved, incoming)
+        reason, = state['no_task'].values()
+        self.assertEqual((reason['reason'], reason['receivedDateTime'], reason['sent']),
+                         (mailbox.ANSWERED, incoming['receivedDateTime'], answer['internetMessageId']))
+
+    def check_undated_retry(self, status):
+        incoming = message('retry', AUTHOR, 'A question')
+        self.threads['retry'] = [incoming]
+        saved = {**incoming, 'receivedDateTime': None, 'intake_reason': mailbox.READ_FAILED,
+                 'read_failure_status': status, 'read_failure_cooldown': 900}
+        self.check_undated_retained(saved, incoming, expected=[incoming['internetMessageId']])
+
+    def test_undated_retained_401_relisted_during_cooldown(self):
+        self.check_undated_retry(401)
+
+    def test_undated_retained_403_relisted_during_cooldown(self):
+        self.check_undated_retry(403)
+
+    def test_undated_retained_non_string_cannot_hold_attachments(self):
+        held = message('held', COLLEAGUE, 'Previous question')
+        self.check_undated_retained({**held, 'conversationId': 'fresh', 'receivedDateTime': 42,
+                                     'intake_reason': mailbox.UNSUPPORTED_ATTACHMENTS, 'attachment_issues': []})
+
     def test_unresolvable_readback_checks_are_spaced_and_expire(self):
         incoming = message('missing-readback', AUTHOR, 'A question')
         self.box.messages.return_value = [incoming]
@@ -285,7 +352,9 @@ class TriageTests(unittest.TestCase):
         row, = tick(later)['unmapped']
         self.assertEqual(row['checked_at'], later.timestamp())
         self.assertEqual(self.box.research_thread.call_count, 2)
-        self.assertEqual(tick(NOW + timedelta(days=14))['unmapped'], [])
+        aged, = tick(NOW + timedelta(days=14))['unmapped']
+        self.assertEqual((aged['intake_reason'], aged['aged_from']), (mailbox.AGED, row['intake_reason']))
+        self.assertEqual(aged['category'], 'known-contact')
         self.assertEqual(self.box.research_thread.call_count, 2)
 
     def test_no_task_prunes_old_history_and_work_caps_newest_entries(self):
@@ -866,6 +935,10 @@ class TriageTests(unittest.TestCase):
                 'conversationId': 'manual', 'sentDateTime': '2026-11-18T09:10:00Z',
                 'toRecipients': [addr(AUTHOR)]}
         self.threads['manual'].append(sent)
+        # With no new Inbox message, a manual Sent reply becomes visible at
+        # the next scheduled owner recheck.
+        checked = self.inventory()['mailbox_needs_classification'][0]['checked_at']
+        self.ledger.tasks.clock = lambda: checked + mailbox.UNMAPPED_RECHECK_SECONDS
         self.tick()
         self.assertEqual(self.inventory()['mailbox_needs_classification'], [])
         self.assertEqual(self.reply_tasks(), [])

@@ -222,6 +222,25 @@ class AttachmentIntakeTests(unittest.TestCase):
         with self.assertRaisesRegex(GateError, 'Unrelated mailbox boundary failure'):
             self.tick()
         self.assertEqual(self.ledger.tasks.all(), [])
+        state = json.loads(self.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0])
+        self.assertEqual(state['through'], '2026-11-18T10:00:00Z')
+        self.assertEqual([m['intake_reason'] for m in state['unmapped']],
+                         [mailbox.READ_FAILED] * 3)
+
+    def test_pagination_limit_checkpoints_bad_rows_and_stages_good_thread(self):
+        self.box.graph.pages.side_effect = ValueError(mailbox.PAGINATION_LIMIT)
+        with self.assertRaisesRegex(ValueError, 'inspect pagination'):
+            self.tick()
+        state = json.loads(self.ledger.tasks.db.execute(
+            "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0])
+        self.assertEqual(state['through'], '2026-11-18T10:00:00Z')
+        self.assertEqual([(m['id'], m['intake_reason']) for m in state['unmapped']],
+                         [('blocked-1', mailbox.READ_FAILED), ('blocked-2', mailbox.READ_FAILED)])
+        self.assertEqual([m['read_failure_cooldown'] for m in state['unmapped']], [21600, 21600])
+        self.assertEqual(self.box.thread.call_count, 2)
+        task, = self.ledger.tasks.all()
+        self.assertEqual(task['request']['inputs']['thread_id'], 'good-thread')
 
     def prepare_files(self, *payloads):
         remote = AttachmentReleases()
@@ -332,7 +351,8 @@ class AttachmentIntakeTests(unittest.TestCase):
         remote = self.prepare_files(b'a')
         remote.digestless = True
         remote.corrupt = True
-        self.tick()
+        with self.assertRaisesRegex(mailbox.GateError, 'Thread attachment input readback differs'):
+            self.tick()
         self.assertEqual(self.ledger.tasks.all(), [])
         self.assertEqual(self.retained()[0]['intake_reason'], 'thread attachment preservation failed; retained')
         self.assertIn('GateError', self.retained()[0]['category_reason'])
@@ -340,6 +360,7 @@ class AttachmentIntakeTests(unittest.TestCase):
             "SELECT 1 FROM pipeline_state WHERE key LIKE 'mailbox-attachments:%'").fetchone())
         remote.corrupt = False
         remote.calls.clear()
+        self.time += mailbox.UNMAPPED_RECHECK_SECONDS
         self.tick()
         self.assertEqual([op for op, _ in remote.calls], ['lookup', 'list', 'download'])
         self.assertEqual(self.selected()[0]['bytes'], 1)

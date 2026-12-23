@@ -254,6 +254,7 @@ cp prompt.txt "$HOME/seen"
         local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote)
 
     def test_private_release_staged_before_proxy_302(self):
+        self.row.update(kind='mathesis', request=request(kind='mathesis'))
         ref = self.release_fixture()
         self.row['request']['inputs']['selected'].extend([
             dict(ref, repository='fixture/elsewhere', name='foreign'),
@@ -270,6 +271,13 @@ cp prompt.txt "$HOME/seen"
                                        sha256=ref['sha256'], path='assets/' + ref['release_tag'] + '/' + ref['name'])])
         self.assertIn('Only for Release inputs absent from this list', text)
         self.assertIn('verify and use', text)
+        preamble = ' '.join(text.split(local_run.LOCAL_OUTPUT, 1)[0].split())
+        self.assertIn('Never include inputs in deliverables.', preamble)
+        self.assertIn('When a Mathesis handoff reuses the approved note PDF and source archive unchanged', preamble)
+        self.assertIn('copy those staged files byte for byte into deliverables/', preamble)
+        self.assertIn('names the workflow specifies', preamble)
+        self.assertIn("each copy's SHA-256 matches the listed input hash", preamble)
+        self.assertIn("If the task's revision rule requires a repack, follow that rule instead.", preamble)
         self.assertIn('over-cap=1', log.getvalue())
         self.assertNotIn(ref['name'], log.getvalue())
         self.assertEqual(list(self.remote.iterdir()), [])
@@ -590,6 +598,8 @@ esac
                 row['request']['policy_revision'] = 'a' * 40
             config = {'github': {'service': 'api-github-pat', 'user_service_id': 'synthetic'}}
             text = local_run.prompt(row, config, None, {'service': 'fixture'})
+            self.assertIn('Never include inputs in deliverables.', text)
+            self.assertNotIn('When a Mathesis handoff reuses', text)
             self.assertIn(local_run.LOCAL_OUTPUT + control.task_prompt(row, config['github'], None), text)
             self.assertEqual(text.count('nyxid proxy request api-github-pat '), 6)
             self.assertEqual(text.count('--via-service "$user_service_id"'), 6)

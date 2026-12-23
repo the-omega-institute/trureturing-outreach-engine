@@ -66,6 +66,13 @@ use browser download URLs or read raw credentials. If bytes are unavailable
 apply the staging failure rules below.
 """
 
+MATHESIS_HANDOFF = """When a Mathesis handoff reuses the approved note PDF and source
+archive unchanged, make an exception and copy those staged files byte for byte
+into deliverables/ under the names the workflow specifies and check that each
+copy's SHA-256 matches the listed input hash.
+If the task's revision rule requires a repack, follow that rule instead.
+"""
+
 NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
 KEYCHAIN_RESTART_STATUS = 75
 
@@ -281,7 +288,10 @@ def prompt(row, config, capacity, remote=None):
         route = 'nyxid proxy request ' + (service or default.group(1))
         task, count = command.subn(lambda m: f'{route} {m.group(2)}{via} --output json', task, count=3)
         require(count == 3, 'Incomplete CMA GitHub read route')
-        return REMOTE_RUNTIME.format(route=route, via=via) + LOCAL_OUTPUT + task
+        runtime = REMOTE_RUNTIME.format(route=route, via=via)
+        if row['kind'] == 'mathesis':
+            runtime += MATHESIS_HANDOFF
+        return runtime + LOCAL_OUTPUT + task
     preamble = LOCAL_RUNTIME + LOCAL_OUTPUT if row['request'].get('policy_revision') else PREAMBLE
     return preamble + control.task_prompt(row, config.get('github'), capacity)
 

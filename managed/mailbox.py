@@ -911,13 +911,15 @@ class GraphMailbox:
         return self._owner_receipt_messages({'saved_replies':candidates},account,recipient,
                                             incoming.get('conversationId'))
 
-    def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None, source_date='receivedDateTime'):
+    def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None,
+                                    source_date='receivedDateTime', handled_inbound=None):
         """Block a reply when a recipient wrote again in another conversation.
 
         Exchange may file a Gmail reply as a new conversation. A draft written
         against the older thread would then ignore the newest message. A later
-        Sent handles that message. While saving an owner draft, a saved owner
-        reply in that separate conversation also covers it.
+        Sent handles that message. Automatic replies also recognize an exact
+        reviewed no-reply decision. A saved owner reply in the separate
+        conversation covers it only while saving an owner draft.
         """
         if self.settings.get('cross_conversation_guard') is not True:
             return
@@ -953,8 +955,10 @@ class GraphMailbox:
                         or not row.get('receivedDateTime')):
                     continue
                 at = instant(row['receivedDateTime'])
+                handled = (handled_inbound or {}).get(row.get('conversationId'), {})
                 from .owner_drafts import native
                 require(at <= since or any(sent > at for sent in replied)
+                        or handled.get(row.get('internetMessageId')) is True
                         or (owner_draft is not None and native('covered', context=owner_draft,
                             rows=self._owner_coverage_rows(owner_draft,rows,row,account,recipient),
                             incoming=row, account=account, recipient=recipient)),
@@ -1039,7 +1043,8 @@ class GraphMailbox:
             outgoing = source_date == 'sentDateTime'
             require(latest['internetMessageId'] == packet['latest_inbound_message_id'],
                     'A newer incoming message requires a new reply/review')
-            self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'), source_date)
+            self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'),
+                                              source_date, request.get('handled_inbound'))
             exception = reply_recipient_exception(packet, latest, account, rows,
                                                   self.settings.get('team_addresses', ()), converted)
             from .registry import mail_thread_contacts

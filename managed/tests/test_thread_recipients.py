@@ -9,7 +9,7 @@ from unittest.mock import Mock
 from fixture_config import use_example_config
 from managed import delivery, mailbox, registry
 from managed.queue import digest
-from managed.transports import Submission
+from managed.transports import Readback, Submission
 import test_automation as scenarios
 
 
@@ -442,6 +442,95 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         reads = box.recipient_history.call_count
         self.assert_held(self.deliver(row, box), box)
         self.assertEqual(box.recipient_history.call_count, reads)
+
+    def add_inbound(self, message):
+        request = scenarios.request('reply-' + message['id'], 'contact-a', 'reply')
+        request['inputs'] = {'automation_contract': 1, 'thread_id': message['conversationId'],
+                             'latest_inbound_message_id': message['internetMessageId']}
+        return self.ledger.tasks.add(request)
+
+    def test_no_reply_requires_exact_current_review_and_message_in_its_conversation(self):
+        row, reviewed, box = self.prepare(route='auto')
+        tasks = self.ledger.tasks
+        remark = self.add_inbound(self.newer)
+        approved = self.review(remark, self.result(remark, outcome='no-reply', route='none'))
+        packet = reviewed['data']['result']['packet']
+
+        def preflight():
+            return box.preflight(packet, delivery._mailbox_request(tasks.get(row['id']), tasks))
+
+        self.assertTrue(preflight()['complete'])
+        for change in ({'conversationId': 'elsewhere'}, {'internetMessageId': '<different>'},
+                       {'internetMessageId': None}):
+            self.history[:] = [{**self.newer, **change}]
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'another conversation'):
+                preflight()
+        self.history[:] = [self.newer]
+        changed = copy.deepcopy(approved['data'])
+        changed['result']['report'] += ' Edited after review.'
+        stale = tasks.update(approved['id'], approved['revision'], 'no-reply', changed)
+        with self.assertRaisesRegex(ValueError, 'another conversation'):
+            preflight()
+        tasks.update(stale['id'], stale['revision'], 'no-reply', approved['data'])
+        self.assertTrue(preflight()['complete'])
+        # A new task for this same inbound reopens the question.
+        self.add_inbound({**self.newer, 'id': 'restaged'})
+        with self.assertRaisesRegex(ValueError, 'another conversation'):
+            preflight()
+
+    def test_no_reply_does_not_change_owner_draft_coverage(self):
+        row, _, box = self.prepare()
+        remark = self.add_inbound(self.newer)
+        self.review(remark, self.result(remark, outcome='no-reply', route='none'))
+        self.route()
+        self.assert_held(self.deliver(row, box), box)
+
+    def test_auto_replies_recover_in_order_after_separate_no_reply_pass(self):
+        first, _, box = self.prepare(route='auto')
+        second = self.add_inbound(self.newer)
+        result = self.result(second)
+        result['packet'].update(thread_id=self.newer['conversationId'],
+                                latest_inbound_message_id=self.newer['internetMessageId'])
+        self.review(second, result)
+        self.route()
+        remark = {**self.newer, 'id': 'remark', 'conversationId': 'thread-3',
+                  'internetMessageId': '<remark@example.invalid>', 'receivedDateTime': '2026-11-03T08:00:00Z'}
+        self.history.append(remark)
+        box.thread = Mock(side_effect=lambda thread: [self.newer if thread == 'thread-2' else incoming()])
+        tasks = self.ledger.tasks
+        third = self.add_inbound(remark)
+        judgment = self.result(third, outcome='no-reply', route='none')
+        third = tasks.update(third['id'], third['revision'], 'awaiting-review', {'result': judgment})
+        self.assert_held(self.deliver(first, box), box)
+        held = tasks.get(second['id'])
+        self.assert_held(held, box)
+
+        self.review(third, judgment)
+        self.route()
+        self.assertEqual(tasks.get(third['id'])['state'], 'no-reply')
+        reads = box.recipient_history.call_count
+        self.assertEqual(self.deliver(second, box), held)
+        self.assertEqual(box.recipient_history.call_count, reads)
+        now = held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        tasks.clock = lambda: now
+        self.assertEqual(self.deliver(second, box)['state'], 'awaiting-mailbox')
+        self.assert_held(tasks.get(first['id']), box)
+        # Only the next ordinary pass can submit. The first reply still needs
+        # Sent evidence for the second request, even though the remark is closed.
+        self.deliver(second, box)
+        box.submit.assert_called_once()
+        self.assertEqual(box.submit.call_args.args[0]['thread_id'], 'thread-2')
+        self.history.append({'folder': 'sentitems', 'conversationId': 'thread-2',
+                             'sentDateTime': '2026-11-03T09:00:00Z'})
+        box.lookup = Mock(side_effect=lambda packet, key: Readback(key, digest(packet), 'sent', 'fixture:sent'))
+        now += 2 * delivery.OWNER_DRAFT_RECHECK_SECONDS - 1
+        self.assertEqual(self.deliver(first, box)['state'], 'held')
+        now += 1
+        self.assertEqual(self.deliver(first, box)['state'], 'awaiting-mailbox')
+        box.submit.assert_called_once()
+        self.deliver(first, box)
+        self.assertEqual([c.args[0]['thread_id'] for c in box.submit.call_args_list], ['thread-2', 'thread-1'])
+        box.save_draft.assert_not_called()
 
     def test_owner_cross_conversation_held_draft_retries_once_covered(self):
         row, reviewed, box = self.prepare()

@@ -369,7 +369,13 @@ stale-draft conflict observations retain their separate read-only recovery path:
 those observations are required before a reviewer can rebind the workflow. They
 never authorize mail; the current gates still precede any subsequent write.
 
-The cross-conversation newer-incoming blocker has one owner-draft exception.
+For an automatic reply, a newer incoming message in another conversation is
+handled if the latest reply task for that conversation and Internet Message-ID
+has an explicit `no-reply` outcome and an exact PASS for the current workflow.
+The task must be `approved` or routed to `no-reply`. A pending restage or a
+held task keeps the block. Other messages from the same recipient still need
+their own coverage.
+
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after
 the message and addressed to that recipient. Drafts metadata qualifies only
@@ -381,12 +387,12 @@ actual Drafts folder id. Deleted, sent or moved drafts do not cover anything.
 Creation time comes from Graph, or the receipt's own creation/sent time when
 Graph omits it. Receipt observation time (`at`) and intent time never establish
 coverage. An unsaved intent, a different conversation or an older/equal creation
-time does not count. Existing later Sent coverage still applies. Automatic sends retain
-the existing check. Same-conversation freshness and refusal checks apply to every
+time does not count. A later Sent message still covers either route.
+Same-conversation freshness and refusal checks apply to every
 letter. Delivery checks reply-all for ordinary replies and the planned To and Cc
 for converted paper-held replies.
 
-On an enabled, unpaused delivery pass, an owner reply held with
+On an enabled, unpaused delivery pass, an automatic or owner reply held with
 `hold_kind: delivery-terminal` solely for `A newer incoming message from … in
 another conversation requires a new reply/review` can re-enter delivery without
 another review when its PASS still binds the exact result and current workflow.
@@ -400,7 +406,7 @@ a held continuation with no later reply remains eligible under the other
 recovery gates.
 Read-only preflight must succeed
 before releasing the hold; uncovered or uncertain evidence retains it unchanged.
-The full current delivery gates and fresh preflight still precede saving.
+The full current delivery gates and fresh preflight still precede sending or saving.
 This applies to historical held rows as well as newly held letters. Recovery
 runs after ordinary send/save work and blocked-row observations. At most four
 due rows are inspected per tick, with a durable recheck interval keyed
@@ -408,9 +414,10 @@ by task id, revision and hold reason. New holds install a 30-minute delay immedi
 unchanged holds double that interval on each check up to 24 hours. A changed
 binding starts again at 30 minutes. The schedule is removed when the row leaves `held`;
 unchanged rows that are not due cause no recovery Graph reads. A successful
-check releases the hold; a later ordinary delivery pass repeats all gates and
-saves the original reviewed letter to Drafts for the owner.
-Other terminal holds and automatic letters retain their existing recovery rules.
+check restores the reviewed route, `awaiting-mailbox` for automatic replies or
+`owner-draft` for owner replies. A later ordinary delivery pass repeats all
+gates before submitting the letter or saving it to Drafts for the owner.
+Other terminal holds retain their existing recovery rules.
 
 Each due recovery row costs at most one ordinary read-only preflight: owner
 verification (cached), the current conversation, and per-recipient Inbox/Sent/

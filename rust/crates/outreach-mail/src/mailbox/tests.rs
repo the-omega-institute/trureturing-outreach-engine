@@ -1366,25 +1366,33 @@ fn genuine_inbound_thread_index_matches_python_and_long_values_stay_raw() {
 }
 
 #[test]
-fn cross_conversation_guard_holds_task_through_core() {
-    let case = parsed(include_str!(
+fn cross_conversation_auto_reply_recovers_only_after_the_newer_message_is_handled() {
+    let mut case = parsed(include_str!(
         "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_non_home_domain_with_similar_suffix_still_auto_sends-1.json"
     ));
-    let p = &case["initial_rows"]["tasks"]["rows"][0]["data"]["result"]["packet"];
+    let original = case["initial_rows"]["tasks"]["rows"][0].clone();
+    let p = &original["data"]["result"]["packet"];
     let source = inbound(p);
     let mut newer = source.clone();
     newer["id"] = "newer".into();
+    newer["internetMessageId"] = "<remark@example.invalid>".into();
     newer["conversationId"] = "another-thread".into();
     newer["receivedDateTime"] = "2033-05-18T03:31:00Z".into();
-    let mut b = box_with(vec![
-        response(object([("mail", p["sender"].clone())])),
-        page(vec![source]),
-        page(vec![newer]),
-        page(vec![]),
-        page(vec![]),
-    ]);
-    b.settings["cross_conversation_guard"] = true.into();
-    let (tables, _) = core_delivery(&case, &mut b, false);
+    let check = |case: &Value, sent: Vec<Value>| {
+        let mut b = box_with(vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![source.clone()]),
+            page(vec![newer.clone()]),
+            page(sent),
+            page(vec![]),
+        ]);
+        b.settings["cross_conversation_guard"] = true.into();
+        let (tables, _) = core_delivery(case, &mut b, false);
+        assert!(array(&tables["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+        tables
+    };
+    let tables = check(&case, vec![]);
     let task = &tables["tasks"]["rows"][0];
     assert_eq!(task["state"], "held");
     assert_eq!(task["data"]["hold_kind"], "delivery-terminal");
@@ -1395,8 +1403,52 @@ fn cross_conversation_guard_holds_task_through_core() {
             s(&p["to"][0])
         )
     );
-    assert!(array(&tables["attempts"]["rows"]).is_empty());
-    assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    case["initial_rows"] = tables;
+    case["now"] = 2_000_001_800.into();
+    let mut remark = parsed(
+        r#"{
+        "id":"remark","kind":"reply","state":"awaiting-review",
+        "request":{"inputs":{"thread_id":"old-thread"}},
+        "data":{"result":{"outcome":"no-reply","routing":{"mail":"none"}},
+                "review":{"verdict":"PASS","binding":{"task_id":"remark"}}}
+    }"#,
+    );
+    remark["request"]["workflow_hash"] = case["workflow"].clone();
+    remark["data"]["review"]["binding"]["workflow_hash"] = case["workflow"].clone();
+    remark["data"]["review"]["binding"]["result_hash"] =
+        outreach_canon::digest(&remark["data"]["result"])
+            .unwrap()
+            .into();
+    remark["data"]["thread_inputs"] = object([
+        ("thread_id", newer["conversationId"].clone()),
+        (
+            "latest_inbound_message_id",
+            newer["internetMessageId"].clone(),
+        ),
+    ]);
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(remark);
+    // A stale PASS left on a pending or held task cannot release this letter.
+    for state in ["queued", "running", "awaiting-review", "bounced", "held"] {
+        case["initial_rows"]["tasks"]["rows"][1]["state"] = state.into();
+        assert_eq!(check(&case, vec![])["tasks"]["rows"][0]["state"], "held");
+    }
+    let mut sent = message(p);
+    sent["isDraft"] = false.into();
+    sent["conversationId"] = newer["conversationId"].clone();
+    assert_eq!(
+        check(&case, vec![sent])["tasks"]["rows"][0]["state"],
+        "awaiting-mailbox"
+    );
+    for state in ["approved", "no-reply"] {
+        case["initial_rows"]["tasks"]["rows"][1]["state"] = state.into();
+        let recovered = check(&case, vec![]);
+        let row = &recovered["tasks"]["rows"][0];
+        assert_eq!(row["state"], "awaiting-mailbox");
+        assert_eq!(row["data"], original["data"]);
+    }
 }
 
 #[test]

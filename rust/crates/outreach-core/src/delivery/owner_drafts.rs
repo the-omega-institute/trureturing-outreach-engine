@@ -20,6 +20,34 @@ pub fn held_candidate(row: &Value) -> bool {
         && row["data"]["hold_kind"] == "delivery-terminal"
         && newer_elsewhere(s(&row["data"]["hold_reason"]))
 }
+/// The newest task for each exact inbound owns the decision. Restaging it
+/// must not inherit an earlier PASS while the new reply is still pending.
+pub(super) fn handled_inbound(rows: &[Value], workflow: &Value) -> Result<Value> {
+    let mut handled = object([]);
+    let mut seen = BTreeSet::new();
+    for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        // Read only the effective target, without cloning thread bodies.
+        let input = |key: &str| {
+            row["data"]["thread_inputs"]
+                .get(key)
+                .unwrap_or(&row["request"]["inputs"][key])
+        };
+        let thread = input("thread_id");
+        let message = input("latest_inbound_message_id");
+        if !nonempty(thread)
+            || !nonempty(message)
+            || input("reply_source_direction") == "outgoing"
+            || !seen.insert((s(thread), s(message)))
+            || !matches!(s(&row["state"]), "approved" | "no-reply")
+            || row["data"]["result"]["outcome"] != "no-reply"
+            || !transitions::review_current(row, workflow)?
+        {
+            continue;
+        }
+        handled[s(thread)][s(message)] = true.into();
+    }
+    Ok(handled)
+}
 pub fn recovery_binding(row: &Value) -> Value {
     object([
         ("revision", row["revision"].clone()),
@@ -103,7 +131,7 @@ pub fn conflict(row: &Value, peers: &[Value]) -> bool {
                     && p["thread_id"] == target["thread_id"]))
     })
 }
-/// Select only untouched owner letters with the original exact PASS.
+/// Select only untouched letters with the original exact PASS and a mail route.
 pub fn recover(
     row: &Value,
     attempts: &[Value],
@@ -111,7 +139,7 @@ pub fn recover(
 ) -> outreach_canon::Result<Option<Value>> {
     let d = &row["data"];
     if !held_candidate(row)
-        || route(row) != "owner-draft"
+        || !matches!(route(row), "owner-draft" | "awaiting-mailbox")
         || [
             "draft_receipt",
             "draft_intent",
@@ -531,6 +559,7 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
     match s(&q["operation"]) {
         "close" => Ok(close(q).unwrap_or_else(|e| object([("error", string(e.to_string()))]))),
         "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
+        "handled-inbound" => handled_inbound(array(&q["rows"]), &q["workflow"]),
         "context" => context(array(&q["rows"])),
         "coverage-receipts" => Ok(coverage_receipts(
             &q["context"],
@@ -566,8 +595,9 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
                     }
                     match recover(row, array(&q["attempts"]), &q["workflows"][s(&row["kind"])]) {
                         Ok(Some(data)) => {
+                            let state = route(row);
                             let mut reserved = peer(row);
-                            reserved["state"] = string("owner-draft");
+                            reserved["state"] = string(state);
                             if let Some(p) = peers.iter_mut().find(|p| p["id"] == row["id"]) {
                                 *p = reserved;
                             } else {
@@ -576,7 +606,7 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
                             edits.push(object([
                                 ("id", row["id"].clone()),
                                 ("revision", row["revision"].clone()),
-                                ("state", string("owner-draft")),
+                                ("state", string(state)),
                                 ("data", data),
                             ]));
                         }

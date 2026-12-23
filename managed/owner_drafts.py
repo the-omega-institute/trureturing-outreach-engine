@@ -131,6 +131,29 @@ def context_rows(tasks, kind='reply'):
     return result
 
 
+def handled_inbound(tasks):
+    """Project reply targets in arrival order, with review evidence only for no-reply."""
+    from .control import workflow
+    def field(key):
+        return f"""CASE WHEN json_type(data,'$.thread_inputs.{key}') IS NOT NULL
+                    THEN json_extract(data,'$.thread_inputs.{key}')
+                    ELSE json_extract(request,'$.inputs.{key}') END"""
+    rows = [tasks._decode(r) for r in tasks.db.execute(f"""
+        SELECT id,kind,state,
+          json_object('workflow_hash',json_extract(request,'$.workflow_hash'),'inputs',json_object(
+              'thread_id',{field('thread_id')},'latest_inbound_message_id',{field('latest_inbound_message_id')},
+              'reply_source_direction',{field('reply_source_direction')})) AS request,
+          CASE WHEN state IN ('approved','no-reply') AND json_extract(data,'$.result.outcome')='no-reply'
+               THEN json_object('result',json_extract(data,'$.result'),'review',json_extract(data,'$.review'),
+                                'workflow_binding',json_extract(data,'$.workflow_binding'))
+               ELSE '{{}}' END AS data
+        FROM tasks WHERE kind='reply' ORDER BY rowid
+    """)]
+    if not any(r['data'] for r in rows):
+        return {}
+    return native('handled-inbound', rows=rows, workflow=workflow('reply'))
+
+
 def recovery_binding(row):
     return {'revision': row['revision'], 'hold_reason': row['data']['hold_reason']}
 

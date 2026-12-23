@@ -71,6 +71,9 @@ jobs:
         run: cargo fmt --check
       - name: Build native creation-recovery admission used by the legacy adapter
         run: cargo build --locked --release --bin outreach-creation-recovery --bin outreach-note-chain
+      - name: Check mailbox intake against the native adapter
+        working-directory: .
+        run: python3 -m unittest discover -s managed/tests -p 'test_mailbox*.py'
       - name: Check workspace boundaries
         run: python3 check_architecture.py
       - name: Check vectors against Python

@@ -1,10 +1,13 @@
 """Recording boundaries and local replay for the new offline stages."""
 import contextlib
+import copy
 import hashlib
+from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +22,136 @@ from replay_mathesis import replay
 
 
 class IntakeIssuesReplayTests(unittest.TestCase):
+    def test_starvation_scenarios_match_native_intake(self):
+        from extract_intake_issues import extract_modules
+        with tempfile.TemporaryDirectory() as folder, patch('managed.location.example_config', return_value={}):
+            mapping = {}
+            count = extract_modules(['test_mailbox_starvation'], Path(folder), mapping)
+            self.assertTrue(mapping and all(mapping.values()))
+            for probe in ('p1', 'p2b', 'p3', 'p4', 'p6', 'p7', 'p8',
+                          'q1_401', 'q1_403', 'q1_json', 'q2f', 'q6', 'q8'):
+                self.assertTrue(any(f'.test_{probe}_' in name for name in mapping), probe)
+            recordings = {}
+            for probe, ticks in {'s1': 7, 's2': 4, 's6': 4, 'c1': 91, 'c2': 91,
+                                 'g': 5, 'b3': 5, 'c3': 6, 'd': 8, 'e': 10, 'a2': 7,
+                                 'j1': 5, 'j2': 9, 'j4': 5, 'h3': 5, 'h3b': 5,
+                                 'h1': 8, 'h2': 3, 'g6': 91, 'k1': 10, 'k1c': 10,
+                                 'k2': 91, 'k2c': 91, 'k3': 91, 'k3b': 91, 'k4': 15,
+                                 'quiet_401': 7, 'k1n': 10, 'l1': 4, 'l3': 3,
+                                 'quiet_isolation': 7, 'legacy_quiet': 1, 'failed_quiet': 3,
+                                 'alternating_visitor': 10, 'alternating_bounce': 10,
+                                 'n1': 12, 'n2': 40, 'n11': 26, 'n4': 36, 'n5b': 60, 'nprobe': 1,
+                                 'nbounce': 2, 'q9': 26, 'older_backoff': 1,
+                                 'incomplete_notice': 4}.items():
+                recorded = [ids for name, ids in mapping.items() if f'.test_{probe}_' in name]
+                self.assertEqual([len(ids) for ids in recorded], [ticks], probe)
+                recordings[probe] = recorded[0]
+            cases = [json.loads(path.read_text()) for path in sorted(Path(folder).glob('*.json'))]
+            self.assertEqual(len(cases), count)
+            # Legacy recordings predate the Python exception ancestry field.
+            template = next(case for case in cases if case['source_test'].endswith('.test_http_exception_on_retained'))
+            for error in (IncompleteRead(b'', 1), RemoteDisconnected('Connection closed')):
+                case = copy.deepcopy(template)
+                case['id'] += '-legacy-' + type(error).__name__
+                entry = next(entry for entry in case['script'] if 'error' in entry)
+                case['error'] = runner.error_value(error)
+                entry['error'] = dict(case['error'])
+                if isinstance(error, IncompleteRead):
+                    entry['error'].update(partial='', expected=1)
+                cases.append(case)
+            for case in cases:
+                runner.execute(case)
+            self.assert_native_replay(cases)
+            # Each mutation must be caught on its own, including fields that
+            # appear only in the checkpoint and do not change the return value.
+            by_id = {case['id']: case for case in cases}
+            for probe, tick, bucket, key, field, expected, wrong in [
+                ('s1', 2, 'unmapped', 'x', 'read_denial_continued', True, False),
+                ('s1', 3, 'unmapped', 'x', 'read_failure_cooldown', 21600, 900),
+                ('g', 1, 'bounces', 'b2', 'recipient', 'lost@example.org', None),
+                ('g', 1, 'bounces', 'b1', 'read_failure_cooldown', 900, 21600),
+                ('b3', 4, 'unmapped', 'x', 'read_failure_cooldown', 900, 21600),
+                ('c3', 4, 'unmapped', 'x', 'read_failure_status', 401, 403),
+                ('d', 2, 'unmapped', 'h0', 'auth_deferred', True, False),
+                ('e', 2, 'unmapped', 'g', 'checked_at', 1792498560, 1792472400),
+                ('a2', 5, 'unmapped', 'u', 'read_error_reported_at', 1792522560, 1792521600),
+                ('h3', 4, 'unmapped', 'x2', 'read_failure_cooldown', 900, 21600),
+                ('h3b', 4, 'unmapped', 'x1', 'read_failure_cooldown', 900, 21600),
+                ('h1', 5, 'bounces', 'b2', 'read_error_reported_at', 1792501440, 1792500480),
+                ('h2', 1, 'bounces', 'b0', 'read_failure_status', 403, 401),
+                ('g6', 2, 'bounces', 'b1', 'read_failure_cooldown', 21600, 900),
+                ('k1', 3, 'unmapped', 'g0', 'checked_at', 1792499520, 1792472400),
+                ('k1', 3, 'unmapped', 'o', 'checked_at', 1792499520, 1792472400),
+                ('k1c', 4, 'unmapped', 'r', 'read_failure_cooldown', 21600, 900),
+                ('k2', 4, 'unmapped', 'x', 'read_failure_cooldown', 21600, 900),
+                ('k2c', 4, 'unmapped', 'x', 'read_failure_cooldown', 21600, 900),
+                ('k3', 4, 'bounces', 'b1', 'read_error_reported_at', 1792498534, 1792500576),
+                ('k3', 3, 'bounces', 'b2', 'read_quiet_retry', True, False),
+                ('k3', 5, 'bounces', 'b2', 'read_failure_cooldown', 21600, 900),
+                ('k3b', 2, 'bounces', 'b1', 'read_failure_cooldown', 21600, 900),
+                ('k4', 6, 'unmapped', 'x', 'read_failure_cooldown', 21600, 900),
+                ('quiet_401', 3, 'unmapped', 'r', 'read_mailbox_alarm_status', 401, 403),
+                ('l1', 3, 'unmapped', 'r', 'read_failure_cooldown', 900, 21600),
+                ('l3', 2, 'unmapped', 'x', 'read_failure_cooldown', 900, 21600),
+                ('k1n', 3, 'unmapped', 'r', 'read_isolation_confirmed', True, False),
+                ('failed_quiet', 3, 'unmapped', 'r', 'read_failure_cooldown', 900, 21600),
+                ('quiet_isolation', 6, 'unmapped', 'x', 'read_isolation_confirmed', True, False),
+                ('alternating_visitor', 8, 'unmapped', 'v', 'read_transition_reported_at', 1792498560, 1792504320),
+                ('alternating_visitor', 10, 'unmapped', 'v', 'read_transition_reported_at', 1792584960, 1792498560),
+                ('alternating_bounce', 10, 'bounces', 'b1', 'read_transition_reported_at', 1792498560, 1792506240),
+                ('alternating_bounce', 10, 'bounces', 'b2', 'read_transition_reported_at', 1792500480, 1792506240),
+                ('n1', 9, 'unmapped', 'r1', 'read_failure_cooldown', 1800, 900),
+                ('n2', 8, 'unmapped', 'r2', 'read_isolation_confirmed', True, False),
+                ('n11', 25, 'unmapped', 'x', 'read_isolation_confirmed', True, False),
+                ('n4', 36, 'unmapped', 'p0', 'read_failure_cooldown', 3600, 900),
+                ('n5b', 60, 'unmapped', 'r', 'read_failure_cooldown', 14400, 21600),
+                ('n5b', 8, 'bounces', 'b1', 'read_failure_cooldown', 21600, 900),
+                ('nbounce', 2, 'bounces', 'old', 'recipient', 'lost@example.org', None),
+                ('incomplete_notice', 4, 'bounces', 'receipt', 'subject', 'Retained subject', None),
+                ('q9', 26, 'unmapped', 'v', 'intake_reason',
+                 'unregistered sender, no link to our Sent', 'thread read failed; retained'),
+            ]:
+                with self.subTest(probe=probe, field=field):
+                    altered = copy.deepcopy(by_id[recordings[probe][tick - 1]])
+                    rows = altered['expected_final_rows']['pipeline_state']['rows']
+                    mailbox = next(row['payload'] for row in rows if row['key'] == 'mailbox')
+                    item = next(row for row in mailbox[bucket] if row['id'] == key)
+                    self.assertEqual(item[field], expected)
+                    item[field] = wrong
+                    self.assert_native_replay([altered], different=1)
+            # Removing a recovery read must fail replay even when the other rows agree.
+            for probe, tick, key in [('l1', 4, 'r'), ('l3', 3, 'x'), ('legacy_quiet', 1, 'r'),
+                                     ('n1', 6, 'h'), ('n2', 8, 'v'), ('n11', 26, 'x'), ('nprobe', 1, 'x')]:
+                with self.subTest(probe=probe):
+                    altered = copy.deepcopy(by_id[recordings[probe][tick - 1]])
+                    script = altered['script']
+                    skipped, = [c for c in script if c['method'] == 'research_thread' and c['args'] == [key]]
+                    script.remove(skipped)
+                    self.assert_native_replay([altered], different=1)
+            # Replay the old first recovery tick. With the registered retry
+            # behind all other work the deadline cut it out of all three scripts.
+            for probe, expected, old in [
+                ('j1', ['r', 'g0', 'g1'], ['g0', 'g1', 'g2']),
+                ('j2', ['n1', 'r', 'v1x0', 'v1x1'], ['n1', 'v1x0', 'v1x1', 'v1x2']),
+                ('j4', ['r', 'o0', 'o1'], ['o0', 'o1', 'o2']),
+            ]:
+                with self.subTest(probe=probe):
+                    altered = copy.deepcopy(by_id[recordings[probe][1]])
+                    reads = [call for call in altered['script'] if call['method'] == 'research_thread']
+                    self.assertEqual([call['args'][0] for call in reads], expected)
+                    for call, key in zip(reads, old, strict=True):
+                        call['args'] = [key]
+                    self.assert_native_replay([altered], different=1)
+
+    def assert_native_replay(self, cases, *, different=0):
+        replayed = subprocess.run(
+            [str(ROOT / 'rust/target/debug/examples/scenarios'), '--jsonl'],
+            input=''.join(json.dumps(case) + '\n' for case in cases),
+            text=True, capture_output=True)
+        self.assertEqual(replayed.returncode, int(different > 0), replayed.stderr)
+        self.assertEqual(json.loads(replayed.stdout),
+                         {'equal': len(cases) - different, 'different': different, 'skipped': 0})
+
     def roundtrip(self,case,expected):
         binary=ROOT/'rust/target/debug/examples/scenarios'
         self.assertTrue(binary.is_file())

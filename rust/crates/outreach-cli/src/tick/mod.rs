@@ -798,6 +798,14 @@ pub fn run<T: ReadTransport + Send>(
                 }
                 "mailbox-intake" => {
                     if !absent && ports.allow("mailbox-intake", "mailbox") {
+                        // Keep previous for ordering, rebuild pending from denied units.
+                        if !truth(&env.config["paused"]) && truth(&env.config["kinds"]["reply"]) {
+                            budget
+                                .lock()
+                                .expect("budget")
+                                .pending
+                                .remove("mailbox-intake");
+                        }
                         outreach_core::mailbox::advance(
                             &mut replay,
                             &mut mailbox,

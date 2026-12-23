@@ -12,9 +12,12 @@ pub mod triage;
 use crate::mathesis_delivery::StageResult;
 use crate::{array, casefold, object, s, string, truth};
 pub use inbound::resolve;
-pub use intake::{Options, advance};
+pub use intake::{Options, ReadPriority, advance, intake_order};
 use outreach_canon::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+pub const PAGINATION_LIMIT: &str =
+    "Mailbox scan incomplete; preserve the cursor and inspect pagination";
 /// Read-only mailbox observations. Inbound matching is the existing Graph
 /// adapter's bounded message/header/subject lookup, never a write permission.
 pub enum Read {
@@ -101,16 +104,26 @@ pub(crate) fn machine(address: &str) -> bool {
     .contains(&casefold(address.trim().rsplit('@').next_back().unwrap_or("")).as_str())
 }
 pub(crate) fn failure(m: &Value) -> bool {
+    static SUBJECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"(?i)^\s*(?:Undeliverable|Delivery Status Notification|Mail delivery failed|Returned mail|Delivery has failed)\b").expect("delivery failure subject")
+    });
+    static RECIPIENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients)\s*:")
+            .expect("delivery failure recipient")
+    });
     let local = address(&m["from"])
         .split('@')
         .next()
         .unwrap_or("")
         .to_owned();
     let ndr = ["postmaster", "mailer-daemon", "mail delivery subsystem"];
-    ndr.contains(&local.as_str())||ndr.contains(&casefold(s(&m["from"]["emailAddress"]["name"]).trim()).as_str())
-    ||crate::regex(r"(?i)^\s*(?:Undeliverable|Delivery Status Notification|Mail delivery failed|Returned mail|Delivery has failed)\b").is_ok_and(|r|r.is_match(s(&m["subject"])))
-    ||["final-recipient","x-failed-recipients"].into_iter().any(|k|headers(m).contains_key(k)||m["dsn_fields"].get(k).is_some())
-    ||crate::regex(r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients)\s*:").is_ok_and(|r|r.is_match(s(&m["body"]["content"])))
+    ndr.contains(&local.as_str())
+        || ndr.contains(&casefold(s(&m["from"]["emailAddress"]["name"]).trim()).as_str())
+        || SUBJECT.is_match(s(&m["subject"]))
+        || ["final-recipient", "x-failed-recipients"]
+            .into_iter()
+            .any(|k| headers(m).contains_key(k) || m["dsn_fields"].get(k).is_some())
+        || RECIPIENT.is_match(s(&m["body"]["content"]))
 }
 pub(crate) fn message_key(m: &Value) -> Value {
     crate::ingest::message_id(&m["internetMessageId"])
@@ -171,35 +184,43 @@ pub(crate) fn coverage(rows: &[Value], finished: bool) -> BTreeMap<String, Vec<V
     out
 }
 
-pub(crate) fn inbound_ids(row: &Value, finished: bool) -> BTreeSet<String> {
+fn finished_inbound(state: &str) -> bool {
+    [
+        "verified",
+        "no-reply",
+        "answered-by-mail",
+        "question-closed",
+        "owner-discarded",
+    ]
+    .contains(&state)
+}
+
+fn inbound_task_state(row: &Value, finished: bool) -> bool {
     let state = s(&row["state"]);
-    let done = finished
-        && [
-            "verified",
-            "no-reply",
-            "answered-by-mail",
-            "question-closed",
-            "owner-discarded",
-        ]
-        .contains(&state);
-    if !done
-        && [
-            "verified",
-            "failed",
-            "no-reply",
-            "superseded",
-            "answered-by-mail",
-            "question-closed",
-            "handoff-ready",
-            "round-complete",
-            "submission-ready",
-            "revising",
-            "owner-discarded",
-        ]
-        .contains(&state)
-    {
+    if finished_inbound(state) {
+        return finished;
+    }
+    // Keep the positive list in sync with managed.thread_staging.INBOUND_STATES.
+    crate::collection::active(&row["state"])
+        || matches!(
+            state,
+            "queued"
+                | "awaiting-review"
+                | "approved"
+                | "bounced"
+                | "held"
+                | "awaiting-mailbox"
+                | "owner-draft"
+                | "awaiting-user"
+                | "decision-recorded"
+        )
+}
+
+pub(crate) fn inbound_ids(row: &Value, finished: bool) -> BTreeSet<String> {
+    if !inbound_task_state(row, finished) {
         return BTreeSet::new();
     }
+    let done = finished_inbound(s(&row["state"]));
     let i = &row["request"]["inputs"];
     let mut ids = vec![
         i["latest_inbound_message_id"].clone(),
@@ -215,4 +236,50 @@ pub(crate) fn inbound_ids(row: &Value, finished: bool) -> BTreeSet<String> {
         ids.extend_from_slice(array(&i["thread_ref"]["internetMessageIds"]));
     }
     ids.iter().filter_map(crate::ingest::message_id).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(state: &str) -> Value {
+        object([
+            ("state", string(state)),
+            ("kind", string("reply")),
+            ("request", object([("inputs", object([]))])),
+            ("data", object([])),
+        ])
+    }
+
+    #[test]
+    fn unlisted_inbound_state_does_not_cover_rows() {
+        for state in [
+            "unlisted",
+            "failed",
+            "superseded",
+            "revising",
+            "submission-ready",
+        ] {
+            assert!(!inbound_task_state(&task(state), true), "{state}");
+        }
+        for state in [
+            "queued",
+            "running",
+            "held",
+            "awaiting-user",
+            "decision-recorded",
+        ] {
+            assert!(inbound_task_state(&task(state), true), "{state}");
+        }
+        for state in [
+            "verified",
+            "no-reply",
+            "answered-by-mail",
+            "question-closed",
+            "owner-discarded",
+        ] {
+            assert!(inbound_task_state(&task(state), true), "{state}");
+            assert!(!inbound_task_state(&task(state), false), "{state}");
+        }
+    }
 }

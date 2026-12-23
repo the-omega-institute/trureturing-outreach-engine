@@ -112,6 +112,7 @@ jobs:
         run: |
           test -x rust/target/release/outreach-creation-recovery
           printf '%s\n' '{"schema":"outreach.creation-recovery.v1","entry":{},"recovery_seconds":null,"observed_at":null}' | rust/target/release/outreach-creation-recovery > /dev/null
+          printf '%s\n' '{"schema":"outreach.intake-order.v1","candidates":[],"previous":[]}' | rust/target/release/outreach-creation-recovery | jq -e '. == [[], [], [], []]' > /dev/null
       # A disabled helper must not seed an incomplete multi-binary cache.
       - name: Cache optional direct-note binary
         id: note-chain-cache

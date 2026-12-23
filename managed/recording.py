@@ -536,6 +536,9 @@ def stage_frame(name):
                     frame['options']['mailbox'] = box is not None
                     frame['options']['previous'] = list(getattr(getattr(ledger,'tick',None),'previous',{}).get('mailbox-intake',[]))
                     if name == 'intake':
+                        # A denied historical lookup records admission but no thread call.
+                        if _adapter_method(box, 'research_thread') is not None:
+                            frame['adapter_attributes']['mailbox']['research_thread'] = True
                         frame['revision'] = kwargs.get('revision') or (args[1] if len(args)>1 else None)
                         explicit_now = kwargs.get('now') or (args[2] if len(args)>2 else None)
                         if explicit_now: frame['datetime'] = explicit_now.isoformat()

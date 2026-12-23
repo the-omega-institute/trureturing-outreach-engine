@@ -279,6 +279,78 @@ reads.append(dict(provider='cma',method='GET',endpoint=config['cma']['token_base
     }
 }
 #[test]
+fn inbox_read_failure_clears_only_intake_deferrals() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let setup = Command::new("python3.12").args(["-c", r#"
+import json,sys
+from pathlib import Path
+from managed.tasks import Tasks
+root=Path(sys.argv[1])
+config=json.loads((root/'config.json').read_text())
+config.update(paused=False, mailbox_adapter='microsoft-graph')
+config['kinds']['reply']=True
+config['mailbox'].update(account='desk@example.org', live_since='2026-10-01T00:00:00Z')
+(root/'config.json').write_text(json.dumps(config))
+(root/'tables/operations.json').write_text(json.dumps({'processing_boundary':{'mailbox_reconciled':True}}))
+p=Tasks(root/'snapshot.sqlite3')
+p.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('tick_deferred',
+             json.dumps({'units':{'mailbox-intake':['retry'],'other':['keep']}})))
+p.close()
+reads=json.loads((root/'reads.json').read_text())
+reads.append(dict(provider='graph',method='GET',endpoint='https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName',
+                  status=200,json={'mail':'desk@example.org'}))
+(root/'reads.json').write_text(json.dumps(reads))
+"#]).arg(&temp.0).current_dir(engine()).output().unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let snapshot = temp.0.join("snapshot.sqlite3");
+    let before = fs::read(&snapshot).unwrap();
+    let result = tick(&temp.0, &[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    assert!(
+        report["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["endpoint"]
+                .as_str()
+                .is_some_and(|s| s.contains("/mailFolders/inbox/messages?"))),
+        "{:?}",
+        report["reads"]
+    );
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["stage"] == "mailbox-intake" && s["status"] == "unavailable-read")
+    );
+    let changes = report["transitions"].as_array().unwrap();
+    assert!(!changes.iter().any(|v| v["key"] == "[\"mailbox\"]"));
+    let queue = changes
+        .iter()
+        .find(|v| v["stage"] == "final-save" && v["key"] == "[\"tick_deferred\"]")
+        .unwrap();
+    let expected =
+        parse(r#"{"key":"tick_deferred","payload":{"units":{"other":["keep"]},"resume":null}}"#)
+            .unwrap();
+    assert_eq!(
+        queue["after_sha256"],
+        outreach_canon::digest(&expected).unwrap()
+    );
+    assert_eq!(fs::read(snapshot).unwrap(), before);
+}
+
+#[test]
 fn shadow_e2e_preserves_snapshot_private_files_and_original_handles() {
     let temp = Temp::new();
     fixture(&temp.0);

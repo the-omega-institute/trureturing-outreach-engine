@@ -356,7 +356,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> Graph<T, C, R> {
         }
         Err(error(
             "ValueError",
-            "Mailbox scan incomplete; preserve the cursor and inspect pagination",
+            outreach_core::mailbox::PAGINATION_LIMIT,
         ))
     }
     pub(crate) fn upload(

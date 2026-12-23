@@ -2,6 +2,7 @@
 use crate::{validation::*, *};
 use outreach_canon::{digest, python_eq};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub(crate) const UPLIFT_HOLD: &str = "Shortnote uplift needs the completed previous round";
 
@@ -669,10 +670,12 @@ pub fn stamp(v: &Value) -> Option<f64> {
 /// integer UTC coordinates for reply supersession; timestamp() is a separate
 /// float projection used by the sent-note index.
 pub fn instant_micros(v: &Value) -> Option<i64> {
+    static DATETIME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex(r"^(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-W\d{2}(?:-\d)?|\d{4}W\d{2}\d?)(?s:.)(.+)$")
+            .expect("ISO date and time")
+    });
     let raw = v.as_str()?.replace('Z', "+00:00");
-    let re =
-        regex(r"^(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-W\d{2}(?:-\d)?|\d{4}W\d{2}\d?)(?s:.)(.+)$").ok()?;
-    let c = re.captures(&raw)?;
+    let c = DATETIME.captures(&raw)?;
     let day = iso_day(&c[1])?;
     let time = &c[2];
     let index = time.find(['+', '-'])?;
@@ -966,6 +969,54 @@ pub fn note_revisions(row: &Value, rows: &[Value], tables: &Value, metadata: &Va
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod instant_tests {
+    use super::*;
+
+    #[test]
+    fn instant_micros_preserves_dates_zones_and_fractional_precision() {
+        for (raw, expected) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("19700101 0530+0530", 0),
+            ("1970-01-01\n00:00Z", 0),
+            ("1970-W01-4T00+00", 0),
+            ("1970W014T000000Z", 0),
+            ("1970-W01T00Z", -259_200_000_000),
+            ("1969-12-31T23:59:59.9999999Z", -1),
+            ("1970-01-01T00:00:01,2+00:00:01.5", -300_000),
+            ("1970-01-01T00:00:00+00:00:00.9", 0),
+            // Offset limits apply to the total, unlike wall-clock limits.
+            ("1970-01-01T00:00:00-00:60", 3_600_000_000),
+        ] {
+            assert_eq!(instant_micros(&string(raw)), Some(expected), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn instant_micros_rejects_missing_zones_and_invalid_fields() {
+        assert_eq!(instant_micros(&Value::Null), None);
+        for raw in [
+            "1970-01-01",
+            "1970-01-01T00:00:00",
+            "1970-01-01T00:00:00z",
+            "1970-01-01T00:00+",
+            "1970-02-29T00Z",
+            "2021W531T00Z",
+            "1970-01-01T24:00Z",
+            "1970-01-01T23:60Z",
+            "1970-01-01T23:59:60Z",
+            "19700101T123Z",
+            "1970-01-01T0:00Z",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00,123456xZ",
+            "1970-01-01T00+23:60",
+            "1970-01-01T00-24:00",
+        ] {
+            assert_eq!(instant_micros(&string(raw)), None, "{raw:?}");
+        }
+    }
 }
 
 #[cfg(test)]

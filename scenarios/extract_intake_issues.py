@@ -82,8 +82,16 @@ def main():
         if json.loads(path.read_text())['stage'] in {'intake','inbound','formalization','prior-work'}: path.unlink()
     for key in list(mapping):
         mapping[key] = [v for v in mapping[key] if not v.startswith(('intake-','inbound-','formalization-','prior-work-'))]
+    total = extract_modules(MODULES, out, mapping)
+    mapping_path.write_text(json.dumps(mapping,indent=2)+'\n')
+    from test_review_regressions import extract as review_regressions
+    review_regressions()
+    print(json.dumps({'new_scenarios':total,'converted_tests':sum(any(v.startswith(('intake-','inbound-','formalization-','prior-work-')) for v in values) for values in mapping.values())}))
+
+
+def extract_modules(modules, out, mapping):
     total = 0
-    for module in MODULES:
+    for module in modules:
         mod = importlib.import_module(module)
         if module=='test_automation':
             for value in vars(mod.AutomationTests).values():
@@ -110,6 +118,10 @@ def main():
                 if stage in {'intake','inbound'}:
                     case['adapter_attributes']['mailbox']={'settings':copy.deepcopy(getattr(box,'settings',{})), 'graph_mailbox':isinstance(box,mailbox.GraphMailbox),'native_matching':getattr(getattr(box,'match_inbound_sent',None),'__func__',None) is mailbox.GraphMailbox.match_inbound_sent, **{k:mailbox._adapter_method(box,k) is not None for k in FEATURES}}
                 if stage=='intake':
+                    # A denied budget can leave the script with no thread call
+                    # even though the adapter supports historical lookups.
+                    if mailbox._adapter_method(box, 'research_thread') is not None:
+                        case['adapter_attributes']['mailbox']['research_thread'] = True
                     case.update(revision=kwargs.get('revision') or 'b'*40,datetime=(kwargs.get('now') or datetime.fromtimestamp(NOW,timezone.utc)).isoformat())
                 if stage=='inbound': case['row']=copy.deepcopy(cfg)
                 frame={'admissions':[],'_errors':{}}; token=recording._STAGE.set(frame); depth+=1
@@ -224,9 +236,6 @@ def main():
                 hooks.enter_context(patch.object(formalization_requests,'advance',formal));hooks.enter_context(patch.object(prior_work_issues,'advance',prior))
                 result=unittest.TestResult();test.run(result)
                 if result.errors or result.failures:raise AssertionError(identity+'\n'+str(result.errors+result.failures))
-    mapping_path.write_text(json.dumps(mapping,indent=2)+'\n')
-    from test_review_regressions import extract as review_regressions
-    review_regressions()
-    print(json.dumps({'new_scenarios':total,'converted_tests':sum(any(v.startswith(('intake-','inbound-','formalization-','prior-work-')) for v in values) for values in mapping.values())}))
+    return total
 
 if __name__=='__main__':main()

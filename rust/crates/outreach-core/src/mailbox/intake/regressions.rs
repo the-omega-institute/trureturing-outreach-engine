@@ -238,6 +238,18 @@ impl Mail {
     }
 }
 
+#[test]
+fn covered_checkpoint_keeps_first_position_and_last_value() {
+    let mut mail = Mail::new();
+    let row = |id, task| object([("id", string(id)), ("task_id", string(task))]);
+    mail.state["covered"] = Value::Array(vec![row("z", "old"), row("a", "other"), row("z", "new")]);
+    mail.tick(0, 4).unwrap();
+    assert_eq!(
+        array(&mail.state["covered"]),
+        [row("z", "new"), row("a", "other")]
+    );
+}
+
 fn check_undated_retained(mail: &mut Mail, saved: Value, reason: &str) {
     mail.state["through"] = string(FIRST);
     mail.seed(saved, reason, 1);

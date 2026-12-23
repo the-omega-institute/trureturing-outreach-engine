@@ -288,6 +288,7 @@ dependencies = [
 name = "outreach-core"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "outreach-canon",
  "outreach-model",
  "regex",

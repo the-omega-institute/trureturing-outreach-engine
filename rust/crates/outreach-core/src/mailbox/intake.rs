@@ -5,6 +5,7 @@ use crate::{
     ingest::Replay,
     mathesis_delivery::{DeliveryPorts, StageError},
 };
+use indexmap::IndexMap;
 use outreach_canon::{Value, canonical, digest};
 use unicode_normalization::UnicodeNormalization;
 const UNREGISTERED: &str = "unregistered sender, no link to our Sent";
@@ -290,9 +291,10 @@ struct Intake<'a> {
     retained: BTreeMap<String, &'a Value>,
     registered: BTreeSet<String>,
     fresh_predecessors: Vec<(Value, &'static str)>,
-    pending: Vec<(String, Value)>,
-    covered: Vec<(String, Value)>,
-    exits: Vec<(String, Value)>,
+    // Checkpoint order is observable. Replacing a row keeps its first position.
+    pending: IndexMap<String, Value>,
+    covered: IndexMap<String, Value>,
+    exits: IndexMap<String, Value>,
     no_task: Value,
     holds: BTreeMap<String, Value>,
     notices: Vec<Value>,
@@ -320,29 +322,21 @@ fn present(mut row: Value) -> Value {
     }
     row
 }
-fn insert(rows: &mut Vec<(String, Value)>, key: String, value: Value) {
-    if let Some(old) = rows.iter_mut().find(|v| v.0 == key) {
-        old.1 = value;
-    } else {
-        rows.push((key, value));
-    }
-}
 fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
 }
 
 // Keep every new record for one checkpoint, then roll history back to 20.
-fn audit_history(previous: &Value, current: Vec<(String, Value)>) -> Value {
-    let keys: BTreeSet<_> = current.iter().map(|v| &v.0).collect();
+fn audit_history(previous: &Value, current: IndexMap<String, Value>) -> Value {
     let mut rows: Vec<_> = array(previous)
         .iter()
-        .filter(|row| !keys.contains(&key(row)))
+        .filter(|row| !current.contains_key(&key(row)))
         .cloned()
         .collect();
     let skip = rows
         .len()
         .saturating_sub(20_usize.saturating_sub(current.len()));
-    rows.extend(current.into_iter().map(|v| v.1));
+    rows.extend(current.into_values());
     Value::Array(rows.into_iter().skip(skip).collect())
 }
 
@@ -567,7 +561,7 @@ impl Intake<'_> {
             let row = if bounce {
                 Some(self.bounce_failures.entry(k).or_insert_with(|| object([])))
             } else {
-                self.pending.iter_mut().find(|v| v.0 == k).map(|v| &mut v.1)
+                self.pending.get_mut(&k)
             };
             if let Some(row) = row {
                 // A busy tick can release the row without rearming its
@@ -622,7 +616,7 @@ impl Intake<'_> {
         mut extra: Value,
     ) -> StageResult<()> {
         let k = key(m);
-        if self.pending.iter().any(|v| v.0 == k) && !handled {
+        if !handled && self.pending.contains_key(&k) {
             return Ok(());
         }
         // A later projection of the same ID may lack the original thread.
@@ -698,11 +692,11 @@ impl Intake<'_> {
         merge(&mut row, &extra);
         remove(&mut self.no_task, &digest(&message_key(m))?);
         if handled {
-            self.pending.retain(|v| v.0 != k);
-            self.exits.retain(|v| v.0 != k);
-            insert(&mut self.covered, k, row);
+            self.pending.shift_remove(&k);
+            self.exits.shift_remove(&k);
+            self.covered.insert(k, row);
         } else {
-            insert(&mut self.pending, k, row);
+            self.pending.insert(k, row);
         }
         Ok(())
     }
@@ -715,10 +709,10 @@ impl Intake<'_> {
             ("reason", string(reason)),
         ]);
         merge(&mut row, &evidence);
-        insert(&mut self.exits, key(m), row);
+        self.exits.insert(key(m), row);
     }
     fn no_task(&mut self, m: &Value, reason: &str, evidence: Value) -> StageResult<()> {
-        self.pending.retain(|v| v.0 != key(m));
+        self.pending.shift_remove(&key(m));
         if instant(&m["receivedDateTime"]) >= self.now - AGE {
             let mut row = object([
                 ("reason", string(reason)),
@@ -752,9 +746,7 @@ impl Intake<'_> {
             if retained
                 && let Some(prior) = self
                     .covered
-                    .iter()
-                    .find(|v| v.0 == k)
-                    .map(|v| &v.1)
+                    .get(&k)
                     .or_else(|| self.previous_covered.get(&k).copied())
                 && truth(&prior["task_id"])
             {
@@ -945,6 +937,12 @@ impl Intake<'_> {
         self.notices.push(present(v));
     }
     fn bounce(&mut self, m: &Value) {
+        static DSN_FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
+            crate::regex(
+                r"(?im)^\s*(Final-Recipient|Original-Recipient|X-Failed-Recipients)\s*:\s*([^\n]+)",
+            )
+            .expect("delivery status recipient field")
+        });
         if !self.bounce_keys.insert(key(m)) {
             return;
         }
@@ -953,12 +951,8 @@ impl Intake<'_> {
             .as_object()
             .map(|_| m["dsn_fields"].clone())
             .unwrap_or(object([]));
-        if let Ok(r) = crate::regex(
-            r"(?im)^\s*(Final-Recipient|Original-Recipient|X-Failed-Recipients)\s*:\s*([^\n]+)",
-        ) {
-            for c in r.captures_iter(s(&m["body"]["content"])) {
-                dsn[casefold(&c[1])] = string(c[2].trim());
-            }
+        for c in DSN_FIELD.captures_iter(s(&m["body"]["content"])) {
+            dsn[casefold(&c[1])] = string(c[2].trim());
         }
         if truth(&dsn) {
             v["dsn_fields"] = dsn;
@@ -1220,6 +1214,20 @@ impl Intake<'_> {
     }
 }
 fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
+    const EMAIL: &str = r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}";
+    static BODY_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| {
+        [
+            format!(
+                r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({EMAIL})"
+            ),
+            format!(r"(?i)Your message to\s+<?({EMAIL})>?\s+couldn['’]t be delivered"),
+            format!(r"(?i)<?({EMAIL})>?\s+wasn['’]t found at"),
+            format!(r"(?i)<?({EMAIL})>?[^\n]{{0,160}}\bUser unknown\b"),
+        ]
+        .map(|pattern| crate::regex(&pattern).expect("bounce recipient"))
+    });
+    static ADDRESS: LazyLock<regex::Regex> =
+        LazyLock::new(|| crate::regex(&format!("(?i){EMAIL}")).expect("recipient address"));
     let mut headers = m["dsn_fields"]
         .as_object()
         .map(|_| m["dsn_fields"].clone())
@@ -1237,23 +1245,12 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
             values.push(s(&headers[k]).to_owned());
         }
     }
-    let email = r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}";
     let text = s(&m["body"]["content"]);
-    for pattern in [
-        format!(
-            r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({email})"
-        ),
-        format!(r"(?i)Your message to\s+<?({email})>?\s+couldn['’]t be delivered"),
-        format!(r"(?i)<?({email})>?\s+wasn['’]t found at"),
-        format!(r"(?i)<?({email})>?[^\n]{{0,160}}\bUser unknown\b"),
-    ] {
-        if let Ok(r) = crate::regex(&pattern) {
-            values.extend(r.captures_iter(text).map(|c| c[1].to_owned()));
-        }
+    for pattern in BODY_PATTERNS.iter() {
+        values.extend(pattern.captures_iter(text).map(|c| c[1].to_owned()));
     }
-    let re = crate::regex(&format!("(?i){email}")).ok()?;
     for value in values {
-        for m_ in re.find_iter(&value) {
+        for m_ in ADDRESS.find_iter(&value) {
             let candidate = m_.as_str().trim_matches('.').to_lowercase();
             if candidate != account.to_lowercase()
                 && candidate != address(&m["from"])
@@ -1274,12 +1271,13 @@ fn history(person: &Value) -> bool {
     })
 }
 fn name_tokens(text: &str) -> Vec<String> {
+    static WORD: LazyLock<regex::Regex> =
+        LazyLock::new(|| crate::regex(r"[^\W\d_]+").expect("name word"));
     let normalized: String = casefold(text)
         .nfkd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
         .collect();
-    let mut words: Vec<_> = crate::regex(r"[^\W\d_]+")
-        .expect("regex")
+    let mut words: Vec<_> = WORD
         .find_iter(&normalized)
         .map(|m| m.as_str().to_owned())
         .collect();
@@ -1316,17 +1314,15 @@ fn names_match(left: &str, right: &str) -> bool {
     middle(&a[1..a.len() - 1], &b[1..b.len() - 1])
 }
 fn registrable(email: &str) -> Option<String> {
+    static LABEL: LazyLock<regex::Regex> =
+        LazyLock::new(|| crate::regex(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$").expect("domain label"));
     let domain = email
         .rsplit_once('@')?
         .1
         .trim_end_matches('.')
         .to_lowercase();
     let labels: Vec<_> = domain.split('.').collect();
-    if labels.len() < 2
-        || labels.iter().any(|v| {
-            !crate::regex(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$").is_ok_and(|r| r.is_match(v))
-        })
-    {
+    if labels.len() < 2 || labels.iter().any(|v| !LABEL.is_match(v)) {
         return None;
     }
     let rules: BTreeSet<_> = include_str!("../../../../../managed/public_suffix_list.dat")
@@ -1441,11 +1437,11 @@ pub fn advance(
         rows.retain(|m| !s(&m["receivedDateTime"]).is_empty());
     }
     if let Some(rows) = previous["covered"].as_array_mut() {
-        let mut unique = vec![];
+        let mut unique = IndexMap::new();
         for m in rows.drain(..) {
-            insert(&mut unique, key(&m), present(m));
+            unique.insert(key(&m), present(m));
         }
-        rows.extend(unique.into_iter().map(|(_, m)| m));
+        rows.extend(unique.into_values());
     }
     let mut incoming = array(&previous["unmapped"]).to_vec();
     incoming.extend_from_slice(array(&inbox));
@@ -1517,10 +1513,10 @@ pub fn advance(
             .iter()
             .flat_map(|p| array(&p["emails"]).iter().map(|v| s(v).to_owned()))
             .collect(),
-        pending: vec![],
+        pending: IndexMap::new(),
         fresh_predecessors: vec![],
-        covered: vec![],
-        exits: vec![],
+        covered: IndexMap::new(),
+        exits: IndexMap::new(),
         no_task,
         holds: array(&previous["unmapped"])
             .iter()
@@ -1687,7 +1683,7 @@ pub fn advance(
     let mut listings = object([]);
     let mut seen: BTreeMap<String, Readback> = BTreeMap::new();
     let mut failed_threads = BTreeMap::<String, Value>::new();
-    let mut awaiting_readback = BTreeMap::<&str, Vec<&Value>>::new();
+    let mut awaiting_readback = BTreeMap::<&str, IndexMap<String, &Value>>::new();
     let mut order = fresh.into_iter().chain(retries).chain(others).enumerate();
     let mut waiting_for_success = std::collections::VecDeque::new();
     let mut after_bounces = false;
@@ -1718,9 +1714,10 @@ pub fn advance(
         }
         // Local dispositions must still make progress after the last timed read.
         let failed = failure(&m);
+        let row_key = key(&m);
         let prior = state
             .retained
-            .get(&key(&m))
+            .get(&row_key)
             .copied()
             .filter(|row| row["conversationId"] == m["conversationId"])
             .unwrap_or(&m);
@@ -1807,7 +1804,7 @@ pub fn advance(
             }
             // A completed read needs no additional budget for other rows.
             if let Some(readback) = seen.get(conversation) {
-                if readback.selected != k && !state.pending.iter().any(|v| v.0 == key(&m)) {
+                if readback.selected != k && !state.pending.contains_key(&row_key) {
                     state.superseded(
                         &m,
                         prior,
@@ -1818,10 +1815,9 @@ pub fn advance(
                 }
                 continue;
             }
-            if state.pending.iter().any(|(id, row)| {
+            if state.pending.get(&row_key).is_some_and(|row| {
                 row["intake_reason"] == MISSING_READBACK
                     && row["conversationId"] == m["conversationId"]
-                    && *id == key(&m)
             }) {
                 continue;
             }
@@ -1830,15 +1826,13 @@ pub fn advance(
                 continue;
             }
             if !conversation.is_empty()
-                && let Some(&row) = state.retained.get(&key(&m))
+                && let Some(&row) = state.retained.get(&row_key)
                 && row["conversationId"] == m["conversationId"]
             {
-                let waiting = awaiting_readback
+                awaiting_readback
                     .entry(s(&row["conversationId"]))
-                    .or_default();
-                if !waiting.iter().any(|earlier| std::ptr::eq(*earlier, row)) {
-                    waiting.push(row);
-                }
+                    .or_default()
+                    .insert(row_key.clone(), row);
             }
             // A recovery can wake a speculative retry after the short interval.
             // Confirmed six-hour isolation always keeps its own clock.
@@ -1862,7 +1856,7 @@ pub fn advance(
                 state.defer(prior, BUDGET_REASONS[0], object([]))?;
                 continue;
             }
-            if routine_rechecks.contains(&key(&m))
+            if routine_rechecks.contains(&row_key)
                 && !prior["checked_at"].is_null()
                 && r.now - number(&prior["checked_at"]) < RECHECK
             {
@@ -1872,7 +1866,7 @@ pub fn advance(
         }
         // A boundary replay can supply a recipient, but must not move a
         // previously failed lookup ahead of untried historical bounces.
-        if failed && state.bounce_failures.contains_key(&key(&m)) {
+        if failed && state.bounce_failures.contains_key(&row_key) {
             new_bounces.push(m);
             continue;
         }
@@ -2007,7 +2001,7 @@ pub fn advance(
             .filter(|row| row["conversationId"] == m["conversationId"]);
         // A missing successor still gives us the predecessor's recheck.
         // Only reuse this partial read when the selection cannot stage.
-        if !actual_keys.contains(&key(&m))
+        if !actual_keys.contains(&row_key)
             && !selected_prior.is_some_and(|row| row["intake_reason"] == SUPERSEDED)
         {
             state.remember(&m, MISSING_READBACK, object([]), false, evidence)?;
@@ -2037,25 +2031,23 @@ pub fn advance(
             actual_keys,
         });
         // A later group can complete a read after an earlier cooldown was queued.
-        for earlier in awaiting_readback
+        for (earlier_key, earlier) in awaiting_readback
             .remove(conversation.as_str())
             .into_iter()
             .flatten()
         {
-            let earlier_key = key(earlier);
-            if message_key(earlier) != k
-                && let Some(index) = state.pending.iter().position(|row| row.0 == earlier_key)
-            {
-                state.pending.remove(index);
-                if message_key(earlier) != readback.selected {
-                    state.superseded(
-                        earlier,
-                        earlier,
-                        readback,
-                        "another incoming message selected for this conversation",
-                        r,
-                    )?;
-                }
+            let earlier_id = message_key(earlier);
+            if earlier_id == k || state.pending.shift_remove(&earlier_key).is_none() {
+                continue;
+            }
+            if earlier_id != readback.selected {
+                state.superseded(
+                    earlier,
+                    earlier,
+                    readback,
+                    "another incoming message selected for this conversation",
+                    r,
+                )?;
             }
         }
         if k != readback.selected {
@@ -2215,7 +2207,7 @@ pub fn advance(
                     && let Some(prior) = state.retained.get(&inbound_key).copied()
                 {
                     if prior["intake_reason"] != AGED
-                        && !state.pending.iter().any(|v| v.0 == inbound_key)
+                        && !state.pending.contains_key(&inbound_key)
                         && message_key(inbound) != k
                     {
                         state.superseded(
@@ -2404,8 +2396,8 @@ pub fn advance(
     let mut candidates: Vec<_> = state
         .pending
         .iter()
-        .filter(|(k, m)| m["intake_reason"] == AGED || state.retained.contains_key(k))
-        .cloned()
+        .filter(|(k, m)| m["intake_reason"] == AGED || state.retained.contains_key(*k))
+        .map(|(k, m)| (k.clone(), m.clone()))
         .collect();
     let mut included: BTreeSet<_> = candidates.iter().map(|(k, _)| k.clone()).collect();
     for row in array(&previous["unmapped"]) {
@@ -2419,19 +2411,13 @@ pub fn advance(
     }
     for (m, reason) in std::mem::take(&mut state.fresh_predecessors) {
         let k = key(&m);
-        if state
-            .pending
-            .iter()
-            .chain(&state.covered)
-            .any(|row| row.0 == k)
-        {
+        if state.pending.contains_key(&k) || state.covered.contains_key(&k) {
             continue;
         }
         let readback = &seen[s(&m["conversationId"])];
         let selected = canonical(&readback.selected)?;
-        if state.pending.iter().any(|(id, row)| {
-            *id == selected
-                && row["conversationId"] == m["conversationId"]
+        if state.pending.get(&selected).is_some_and(|row| {
+            row["conversationId"] == m["conversationId"]
                 && !state.registered.contains(&address(&row["from"]))
         }) {
             state.retain_predecessor(&m, &m, readback)?;
@@ -2482,7 +2468,7 @@ pub fn advance(
         ("account", string(account)),
         (
             "unmapped",
-            Value::Array(state.pending.into_iter().map(|v| v.1).collect()),
+            Value::Array(state.pending.into_values().collect()),
         ),
         ("bounce_count", state.bounces.len().into()),
         ("bounces", Value::Array(state.bounces)),

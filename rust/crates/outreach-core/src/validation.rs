@@ -2,6 +2,7 @@
 use crate::{array, object, s, string, text::whitespace, *};
 use outreach_canon::{canonical, python_eq};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn require(ok: bool, message: impl Into<String>) -> Result<()> {
@@ -360,7 +361,9 @@ pub fn packet(v: &Value) -> Result<()> {
     Ok(())
 }
 pub fn iso_day(s: &str) -> Option<i64> {
-    if let Some(c) = regex(r"^(\d{4})-?W(\d{2})(?:-?(\d))?$").ok()?.captures(s) {
+    static WEEK_DATE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex(r"^(\d{4})-?W(\d{2})(?:-?(\d))?$").expect("ISO week date"));
+    if let Some(c) = WEEK_DATE.captures(s) {
         if (s.as_bytes().get(4) == Some(&b'-') && ![8, 10].contains(&s.len()))
             || (s.as_bytes().get(4) == Some(&b'W') && ![7, 8].contains(&s.len()))
         {
@@ -638,4 +641,48 @@ pub fn pending_requests(result: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::iso_day;
+
+    #[test]
+    fn iso_day_accepts_calendar_compact_and_week_dates() {
+        for (raw, ordinal) in [
+            ("0001-01-01", 1),
+            ("19700101", 719_163),
+            ("2000-02-29", 730_179),
+            ("1970-W01", 719_160),
+            ("1970W01", 719_160),
+            ("1970W014", 719_163),
+            ("2020-W53-7", 737_793),
+            ("9999-W52-5", 3_652_059),
+        ] {
+            assert_eq!(iso_day(raw), Some(ordinal), "{raw}");
+        }
+    }
+
+    #[test]
+    fn iso_day_rejects_invalid_dates_and_mixed_separators() {
+        for raw in [
+            "0000-01-01",
+            "19000229",
+            "2000-00-01",
+            "2000-13-01",
+            "2000-01-00",
+            "2000-04-31",
+            "2000-1-01",
+            "2000-0101",
+            "2020-W00",
+            "2021W53",
+            "2020-W01-0",
+            "2020W018",
+            "2020-W011",
+            "2020W01-1",
+            "9999-W52-6",
+        ] {
+            assert_eq!(iso_day(raw), None, "{raw}");
+        }
+    }
 }

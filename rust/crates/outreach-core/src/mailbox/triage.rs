@@ -16,11 +16,7 @@ pub fn category(label: &str, reason: &str) -> Value {
         ("category_reason", string(reason)),
     ])
 }
-fn matches(pattern: &str, text: &str) -> bool {
-    crate::regex(pattern).is_ok_and(|r| r.is_match(text))
-}
 pub fn confirmation(subject: &str) -> bool {
-    use std::sync::LazyLock;
     static CONFIRMATION: LazyLock<regex::Regex> = LazyLock::new(|| {
         crate::regex(
         r"(?i)\b(?:confirm|verify)\b|\b(?:authorship|co[- ]authorship)\s+(?:confirmation|verification)\b|\b(?:confirmation|verification)\s+(?:required|request(?:ed)?)\b|\b(?:request|reminder)\b[^\n]{0,80}\b(?:confirmation|verification)\b|请(?:确认|验证)|(?:确认|验证)(?:共同)?作者",
@@ -29,19 +25,23 @@ pub fn confirmation(subject: &str) -> bool {
     CONFIRMATION.is_match(subject)
 }
 fn editorial_action(subject: &str) -> bool {
-    matches(
-        r"(?i)\b(?:decisions?|confirm(?: your)? authorship|co[- ]authorship|requires? action|please edit|incomplete|revisions?|revis(?:e|ed)|reject(?:ed|ion)?|accept(?:ed|ance)?|proofs?)\b",
-        subject,
-    )
+    static ACTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"(?i)\b(?:decisions?|confirm(?: your)? authorship|co[- ]authorship|requires? action|please edit|incomplete|revisions?|revis(?:e|ed)|reject(?:ed|ion)?|accept(?:ed|ance)?|proofs?)\b")
+            .expect("editorial action")
+    });
+    ACTION.is_match(subject)
 }
+pub(super) static REPLY_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::regex(r"(?i)^\s*(?:(?:re|fw|fwd|aw|回复|答复)\s*[:：]\s*)+").expect("reply prefix")
+});
 pub fn normalized(subject: &str) -> String {
-    casefold(&compact(
-        &crate::regex(r"(?i)^\s*(?:(?:re|fw|fwd|aw|回复|答复)\s*[:：]\s*)+")
-            .expect("regex")
-            .replace(subject, ""),
-    ))
+    casefold(&compact(&REPLY_PREFIX.replace(subject, "")))
 }
 pub fn bulk(sender: &str, headers: &BTreeMap<String, String>) -> Option<String> {
+    static NO_REPLY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"(?i)(?:^|[._+-])(?:do[._+-]?not|no|auto)[._+-]?reply|(?:do[._+-]?not|no|auto)[._+-]?reply(?:$|[._+-])")
+            .expect("automated sender")
+    });
     for label in [
         "list-unsubscribe",
         "list-id",
@@ -92,10 +92,7 @@ pub fn bulk(sender: &str, headers: &BTreeMap<String, String>) -> Option<String> 
         "announcement",
     ];
     if local == "intellisys"
-        || matches(
-            r"(?i)(?:^|[._+-])(?:do[._+-]?not|no|auto)[._+-]?reply|(?:do[._+-]?not|no|auto)[._+-]?reply(?:$|[._+-])",
-            local,
-        )
+        || NO_REPLY.is_match(local)
         || local.split(['.', '_', '+', '-']).any(|token| {
             automated
                 .iter()
@@ -117,8 +114,9 @@ fn domain_matches(domain: &str, suffixes: &Value) -> bool {
         .any(|v| domain == s(v) || domain.ends_with(&format!(".{}", s(v))))
 }
 fn names(text: &str) -> Vec<String> {
-    let mut result = crate::regex(r"[^\W_]+")
-        .expect("regex")
+    static NAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| crate::regex(r"[^\W_]+").expect("name token"));
+    let mut result = NAME
         .find_iter(&name_key(text))
         .map(|m| m.as_str().to_owned())
         .collect::<Vec<_>>();
@@ -126,15 +124,20 @@ fn names(text: &str) -> Vec<String> {
     result
 }
 fn manuscript_ids(text: &str) -> Vec<String> {
-    let mut ids =
+    static LABELED: LazyLock<regex::Regex> = LazyLock::new(|| {
         crate::regex(r"(?i)\bmanuscript\s*(?:id|no\.?|number|#)\s*[:#]?\s*([\w]+(?:[./-][\w]+)*)")
-            .expect("regex")
-            .captures_iter(text)
-            .filter(|c| c[1].chars().any(|c| c.is_numeric()))
-            .map(|c| c[1].into())
-            .collect::<Vec<_>>();
-    let r=crate::regex(r"(?i)(?:arxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|[a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d[a-z0-9]*(?:[.-][a-z0-9]+)*)\b").expect("regex");
-    for m in r.find_iter(text) {
+            .expect("labeled manuscript ID")
+    });
+    static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"(?i)(?:arxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|[a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d[a-z0-9]*(?:[.-][a-z0-9]+)*)\b")
+            .expect("manuscript identifier")
+    });
+    let mut ids = LABELED
+        .captures_iter(text)
+        .filter(|c| c[1].chars().any(|c| c.is_numeric()))
+        .map(|c| c[1].into())
+        .collect::<Vec<_>>();
+    for m in IDENTIFIER.find_iter(text) {
         if m.start() == 0
             || !text[..m.start()]
                 .chars()
@@ -164,6 +167,9 @@ impl Triage {
         rows: &[Value],
         sent: &Value,
     ) -> Self {
+        static JOINT: LazyLock<regex::Regex> = LazyLock::new(|| {
+            crate::regex(r"(?i)\b(?:joint manuscript|co-?authors?)\b").expect("joint manuscript")
+        });
         let mut t = Self {
             persons,
             account: account.into(),
@@ -183,9 +189,7 @@ impl Triage {
                     }
                     for id in ids {
                         let entry = t.manuscripts.entry(casefold(&id)).or_default();
-                        if truth(&event["joint_manuscript"])
-                            || matches(r"(?i)\b(?:joint manuscript|co-?authors?)\b", summary)
-                        {
+                        if truth(&event["joint_manuscript"]) || JOINT.is_match(summary) {
                             entry.insert(s(&person["id"]).into());
                         }
                         for p in array(&event["coauthor_contact_ids"]) {

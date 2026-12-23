@@ -122,6 +122,9 @@ fn verified(
     Ok(true)
 }
 fn previous(r: &Replay<'_>, conversation: &Value) -> Value {
+    static RELEASE_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"^outreach-input-[a-f0-9]{32}$").expect("input release tag")
+    });
     let mut index = object([]);
     for row in r.rows("tasks") {
         if row["kind"] != "reply" || row["request"]["inputs"]["thread_id"] != *conversation {
@@ -132,10 +135,9 @@ fn previous(r: &Replay<'_>, conversation: &Value) -> Value {
                 let v = &a["selected_input"];
                 let sha = s(&v["sha256"]);
                 if truth(&a["id"])
-                    && crate::regex(r"^[a-f0-9]{64}$").is_ok_and(|r| r.is_match(sha))
+                    && crate::validation::hex(&v["sha256"], 64)
                     && v["name"] == format!("attachment-{sha}")
-                    && crate::regex(r"^outreach-input-[a-f0-9]{32}$")
-                        .is_ok_and(|r| r.is_match(s(&v["release_tag"])))
+                    && RELEASE_TAG.is_match(s(&v["release_tag"]))
                     && v["bytes"]
                         .as_u64()
                         .is_some_and(|n| n > 0 && n <= 30 * 1024 * 1024)

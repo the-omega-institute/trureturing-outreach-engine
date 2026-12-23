@@ -9,6 +9,7 @@ publish.workspace = true
 outreach-model.workspace = true
 outreach-canon.workspace = true
 regex.workspace = true
+indexmap.workspace = true
 unicode-normalization.workspace = true
 
 [lints]

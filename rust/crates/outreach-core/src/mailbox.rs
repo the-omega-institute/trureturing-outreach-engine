@@ -15,6 +15,7 @@ pub use inbound::resolve;
 pub use intake::{Options, ReadPriority, advance, intake_order};
 use outreach_canon::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 pub const PAGINATION_LIMIT: &str =
     "Mailbox scan incomplete; preserve the cursor and inspect pagination";
 /// Read-only mailbox observations. Inbound matching is the existing Graph
@@ -103,7 +104,6 @@ pub(crate) fn machine(address: &str) -> bool {
     .contains(&casefold(address.trim().rsplit('@').next_back().unwrap_or("")).as_str())
 }
 pub(crate) fn failure(m: &Value) -> bool {
-    use std::sync::LazyLock;
     static SUBJECT: LazyLock<regex::Regex> = LazyLock::new(|| {
         crate::regex(r"(?i)^\s*(?:Undeliverable|Delivery Status Notification|Mail delivery failed|Returned mail|Delivery has failed)\b").expect("delivery failure subject")
     });

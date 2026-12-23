@@ -3,6 +3,7 @@ use crate::{
     ingest::Replay,
     mathesis_delivery::{DeliveryPorts, StageError},
 };
+use indexmap::IndexMap;
 pub fn stamp(micros: i64) -> String {
     let day = micros.div_euclid(86_400_000_000) + 719163;
     let mut year = (day / 366 + 1).max(1);
@@ -172,22 +173,16 @@ fn registered(sent: &Value, persons: &[Value], account: &str) -> Option<Value> {
     None
 }
 pub fn requirement(m: &Value) -> Option<&'static str> {
+    static WORD: LazyLock<regex::Regex> =
+        LazyLock::new(|| crate::regex(r"\b\w+\b").expect("subject word"));
     let subject = s(&m["subject"]);
-    let prefix =
-        crate::regex(r"(?i)^\s*(?:(?:re|fw|fwd|aw|回复|答复)\s*[:：]\s*)+").expect("regex");
-    if !prefix.is_match(subject) {
+    if !triage::REPLY_PREFIX.is_match(subject) {
         return Some(
             "Sent subject matches but the inbound subject lacks a reply or forward prefix",
         );
     }
     let normalized = triage::normalized(subject);
-    if normalized.chars().count() < 16
-        || crate::regex(r"\b\w+\b")
-            .expect("regex")
-            .find_iter(&normalized)
-            .count()
-            < 3
-    {
+    if normalized.chars().count() < 16 || WORD.find_iter(&normalized).count() < 3 {
         return Some("Sent subject matches but has fewer than 16 characters or 3 words");
     }
     None
@@ -216,9 +211,8 @@ pub fn sent_match(
             .find(|p| p["id"] == *owner || array(&p["records"]).iter().any(|v| v["id"] == *owner))
             .cloned()
     };
-    let mut unique = vec![];
-    let mut keys = vec![];
-    for (i, record) in previous.iter().enumerate() {
+    let mut unique = IndexMap::<_, &Value>::new();
+    for (i, record) in previous.into_iter().enumerate() {
         if received - instant(&record["sent"]["sentDateTime"]) > 90 * 86400 * 1_000_000 {
             continue;
         }
@@ -228,16 +222,14 @@ pub fn sent_match(
         } else {
             format!("index:{i}")
         };
-        if let Some(index) = keys.iter().position(|v| *v == key) {
-            let old: &Value = unique[index];
+        if let Some(old) = unique.get_mut(&key) {
             if registered_owner(&record["owner"]).is_some()
                 && registered_owner(&old["owner"]).is_none()
             {
-                unique[index] = record;
+                *old = record;
             }
         } else {
-            keys.push(key);
-            unique.push(*record);
+            unique.insert(key, record);
         }
     }
     if unique.len() != 1 {
@@ -288,13 +280,15 @@ impl Index {
         box_: &mut impl Mailbox,
         ports: &mut impl DeliveryPorts,
     ) -> StageResult<Value> {
+        static MESSAGE_ID: LazyLock<regex::Regex> =
+            LazyLock::new(|| crate::regex(r"<[^<>\s]+>|[^\s,<>]+@[^\s,<>]+").expect("message ID"));
         let (m, datetime, identity) = selection;
         let (persons, subjects, incoming) = context;
         let account = crate::registry::address(&box_.settings()["account"]);
         let h = headers(m);
         for name in ["in-reply-to", "references"] {
             if let Some(text) = h.get(name) {
-                for value in crate::regex(r"<[^<>\s]+>|[^\s,<>]+@[^\s,<>]+")?.find_iter(text) {
+                for value in MESSAGE_ID.find_iter(text) {
                     let id = value.as_str();
                     let id = if id.starts_with('<') {
                         id.to_owned()
@@ -381,5 +375,22 @@ impl Index {
             );
         }
         Ok(sent_match(m, persons, &account, array(&subjects[subject])).1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_sent_id_prefers_first_registered_owner() {
+        let at = string("2024-01-01T00:00:00Z");
+        let incoming = object([("receivedDateTime", at.clone())]);
+        let persons = [object([("id", string("a"))]), object([("id", string("b"))])];
+        let sent = object([("id", string("same")), ("sentDateTime", at)]);
+        let candidates =
+            ["unknown", "b", "a"].map(|id| object([("sent", sent.clone()), ("owner", string(id))]));
+        let (details, _) = sent_match(&incoming, &persons, "", &candidates);
+        assert_eq!(details.unwrap()["contact_id"], "b");
     }
 }

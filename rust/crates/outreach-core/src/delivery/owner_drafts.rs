@@ -86,27 +86,29 @@ fn unresolved_selection<'a>(
 /// Offline inventory of persistent participant holds, before live Inbox/Sent checks.
 pub fn restage_counts(rows: &[Value]) -> Value {
     let mut history = BTreeSet::new();
-    let mut counts = BTreeMap::<_, (usize, usize)>::new();
+    let mut counts = BTreeMap::<_, (usize, usize, usize)>::new();
     for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
         let open = crate::mailbox::inbound_task_state(row, false);
         let Some((owner, registry)) = unresolved_selection(row, open, &mut history) else {
             continue;
         };
         let key = (owner.as_str(), registry.as_str());
+        let (failed, held, other_open) = counts.entry(key).or_default();
         match s(&row["state"]) {
-            "failed" => counts.entry(key).or_default().0 += 1,
-            "held" => counts.entry(key).or_default().1 += 1,
-            _ => (),
+            "failed" => *failed += 1,
+            "held" => *held += 1,
+            _ => *other_open += 1,
         }
     }
     let groups = counts
         .into_iter()
-        .map(|((owner, registry), (failed, held))| {
+        .map(|((owner, registry), (failed, held, other_open))| {
             object([
                 ("owner", owner.into()),
                 ("registry_thread", registry.into()),
                 ("newest_failed", failed.into()),
                 ("held", held.into()),
+                ("other_open", other_open.into()),
             ])
         });
     object([
@@ -933,6 +935,38 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restage_counts_include_older_open_selections_but_only_the_newest_failure() {
+        let selection = outreach_canon::parse(
+            r#"{"kind":"reply","request":{"owner":"contact-a",
+                "inputs":{"thread_record":{"id":"history"}}}}"#,
+        )
+        .unwrap();
+        let rows = [
+            "failed",
+            "credit-wait",
+            "held",
+            "queued",
+            "running",
+            "verified",
+            "failed",
+        ]
+        .map(|state| {
+            let mut row = selection.clone();
+            row["state"] = string(state);
+            row
+        });
+        assert_eq!(
+            restage_counts(&rows)["rows"],
+            outreach_canon::parse(
+                r#"[{"owner":"contact-a","registry_thread":"history",
+                    "newest_failed":1,"held":1,"other_open":3}]"#
+            )
+            .unwrap()
+        );
+    }
+
     #[test]
     fn open_claims_include_the_effective_target_and_staged_ids() {
         let mut row = outreach_canon::parse(

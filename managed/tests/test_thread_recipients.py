@@ -1,5 +1,6 @@
 """Mailbox evidence permits only the documented reply recipient exceptions."""
 import copy
+import hmac
 import json
 from pathlib import Path
 import tempfile
@@ -7,11 +8,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fixture_config import use_example_config
-from managed import delivery, mailbox, owner_drafts, registry, thread_staging
+from managed import automation, control, delivery, mailbox, owner_drafts, registry, thread_staging
 from managed.queue import canonical, digest
 from managed.tasks import newer_reply
 from managed.transports import Readback, Submission
 import test_automation as scenarios
+from test_review_binding import sign
 
 
 def participant(address, name=''):
@@ -697,7 +699,7 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         self.assertEqual(box.submit.call_args.args[0]['thread_id'], 'thread-1')
         self.assertEqual(tasks.get(first['id']), previous)
 
-    def test_late_owner_question_blocks_newer_no_reply_snapshot(self):
+    def late_owner_question(self):
         row, reviewed, box = self.prepare(route='auto')
         tasks = self.ledger.tasks
         earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>',
@@ -720,9 +722,89 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         waiting = tasks.get(first['id'])
         self.assertEqual(waiting['state'], 'awaiting-user')
         self.assertTrue(newer_reply(routed, waiting))
+        return row, reviewed, box, waiting, routed
+
+    def test_late_owner_question_blocks_newer_no_reply_snapshot(self):
+        row, _, box, waiting, routed = self.late_owner_question()
+        tasks = self.ledger.tasks
         self.assert_claim(self.deliver(row, box), box, waiting)
-        self.assertEqual(tasks.get(first['id']), waiting)
+        self.assertEqual(tasks.get(waiting['id']), waiting)
         self.assertEqual(tasks.get(routed['id']), routed)
+
+    def test_stage_inbound_carries_held_answer_to_latest_message(self):
+        row, reviewed, box, waiting, routed = self.late_owner_question()
+        tasks = self.ledger.tasks
+        answer = {'schema_version': 1, 'task_id': waiting['id'], 'result_hash': digest(waiting['data']['result']),
+                  'answers': {'meeting': 'Decline.'}, 'evidence_ref': 'fixture:late-answer',
+                  'reviewer': 'local-claude-loop'}
+        answer['signature'] = hmac.digest(b'secret', canonical(answer).encode(), 'sha256').hex()
+        tasks.decision(answer, 'secret')
+        automation.reconcile(self.ledger, self.cfg, self.root, revision='b' * 40)
+        child = tasks.get(tasks.get(waiting['id'])['data']['continuation_id'])
+        self.assertEqual(child['request']['inputs']['automation_parent']['purpose'], 'user-answer')
+        self.assertEqual(child['request']['inputs']['user_answers'], [answer])
+        with self.assertRaisesRegex(ValueError, 'task ' + child['id']):
+            self.preflight_auto(reviewed, box)
+
+        # The answer targets the older inbound. Its reply fails same-conversation freshness.
+        result = self.result(child)
+        result['packet'].update(thread_id='thread-2', latest_inbound_message_id=self.history[0]['internetMessageId'])
+        self.review(child, result)
+        self.route()
+        box.thread = Mock(side_effect=lambda thread: self.history if thread == 'thread-2' else [incoming()])
+        held = self.deliver(row, box)
+        self.assert_claim(held, box, child)
+        child = tasks.get(child['id'])
+        self.assertEqual(child['state'], 'held')
+        self.assertEqual(child['data']['hold_kind'], 'delivery-terminal')
+        self.assertEqual(child['data']['hold_reason'], 'A newer incoming message requires a new reply/review')
+        with self.assertRaisesRegex(ValueError, 'task ' + child['id']):
+            self.preflight_auto(reviewed, box)
+
+        # Stage a new request. Only coordinator hydration can establish strict supersession.
+        latest = self.newer['internetMessageId']
+        with (patch('managed.thread_staging.source_head', return_value='b' * 40),
+              patch.object(self.remote, 'ensure', create=True)):
+            staged = thread_staging.stage_inbound(latest, 'contact-a', 'Consider the recorded owner answer.',
+                                                  self.root, self.remote, self.folder)
+        self.assertEqual(self.ledger.ingest(), [])
+        task_id = json.loads(self.remote.assets[staged['asset']])['id']
+        self.assertNotIn('user_answers', tasks.get(task_id)['request']['inputs'])
+        self.assertEqual(tasks.get(child['id']), child)
+        box.conversation_for_message = Mock(return_value='thread-2')
+        box.research_thread = Mock(return_value=copy.deepcopy(self.history))
+        box.reply_drafts = Mock(return_value=[])
+        box.recipient_history = Mock(return_value=self.history)
+        cma = scenarios.CMA()
+        with patch.object(control, 'ROOT', self.root):
+            control.advance(self.ledger, cma, self.cfg, self.folder, revision='b' * 40, mailbox=box)
+        old = tasks.get(child['id'])
+        self.assertEqual(old['state'], 'superseded')
+        self.assertEqual(old['data']['superseded_by'], task_id)
+        successor = tasks.get(task_id)
+        self.assertEqual(successor['state'], 'running')
+        self.assertEqual(successor['data']['thread_inputs']['latest_inbound_message_id'], latest)
+        self.assertEqual(successor['request']['inputs']['user_answers'], [answer])
+        self.assertTrue(successor['request']['inputs']['user_decision_ever'])
+        self.assertIn(answer['evidence_ref'], next(iter(cma.commands.values()))['prompt'])
+        self.assertEqual(tasks.get(routed['id']), routed)
+        with self.assertRaisesRegex(ValueError, 'another conversation'):
+            self.preflight_auto(reviewed, box)
+
+        # Keep the hydrated snapshot with the result for a fresh, independent review.
+        result = self.result(successor, outcome='no-reply', route='none')
+        control.validate_result(result, successor)
+        pending = tasks.update(task_id, successor['revision'], 'awaiting-review',
+                               {**successor['data'], 'result': result})
+        tasks.verdict(sign(tasks.review_binding(pending)), 'secret')
+        self.route()
+        self.assertEqual(tasks.get(task_id)['state'], 'no-reply')
+        tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        self.assertEqual(self.deliver(row, box)['state'], 'awaiting-mailbox')
+        box.submit.assert_not_called()
+        self.deliver(row, box)
+        box.submit.assert_called_once()
+        self.assertEqual(box.submit.call_args.args[0]['thread_id'], 'thread-1')
 
     def test_older_open_reply_blocks_snapshot_extension_across_batches(self):
         row, reviewed, box = self.prepare(route='auto')

@@ -424,6 +424,43 @@ cross-conversation hold names the claiming task ID. Inspect that task's
 selection and resolution state. The diagnostic omits addresses, message IDs
 and message content.
 
+If the owner answers a question about the first message after the second
+has routed to `no-reply`, the new `user-answer` task claims the first message.
+Delivery holds its reply as stale (`delivery-terminal`) because the second
+message has already arrived. The continuation keeps its claim even while
+held, so the automatic letter in the other conversation can stay held too.
+
+Restage only if the cross-conversation hold names the unsent `user-answer`
+continuation and delivery has placed the continuation itself in `held` with
+`hold_kind: delivery-terminal`. Do not restage while the continuation is
+`awaiting-review` or otherwise eligible to proceed. Restaging would supersede
+that work.
+
+Once you confirm both holds, restage the **latest incoming
+message in the continuation’s conversation**. Use its Internet Message-ID,
+the registered owner ID and instructions specific to the held task to avoid
+replaying a previous request.
+
+```sh
+python3.12 -m managed.control stage-inbound --message-id "$LATEST_MESSAGE_ID" \
+  --owner "$OWNER" --instructions "Consider the recorded owner answer from $HELD_TASK."
+```
+
+When the coordinator loads the conversation and confirms a strictly later
+incoming message, it transfers only the answers in `inputs.user_answers`.
+Answers stored only in `data.carried_user_answers` do not transfer. Before
+relying on the transfer, confirm that all answers are in the held
+continuation’s `inputs.user_answers`. Re-submit any missing answers through
+the `decide` step when the new task is `awaiting-user`.
+
+After hydration, verify that the original continuation is
+`superseded`, its `superseded_by` names the new task and the new request
+contains the recorded `inputs.user_answers`. If any check fails, leave the
+hold in place and inspect the conversation and dates. Review the new result
+with those answers. Staging alone does not release the other letter. A fresh
+`no-reply` decision covering both messages or later Sent evidence can clear
+the block at the next due delivery recheck.
+
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after
 the message and addressed to that recipient. Drafts metadata qualifies only
@@ -503,13 +540,15 @@ in place. The command needs no private configuration, performs no network
 calls and writes only to stdout. Keep the output private.
 
 Each entry in `rows` identifies an `owner` and `registry_thread` with at least
-one unresolved selection. Both counts require a frozen `thread_record` and
+one unresolved selection. All three counts require a frozen `thread_record` and
 no effective Graph `thread_id`.
 
 - `newest_failed` counts a failed selection only if it is the last reply
   inserted for that pair. A later resolved or terminal reply for the pair
   replaces it. Update time and inherited queue priority do not affect the order.
 - `held` counts every unresolved held selection, including older ones.
+- `other_open` counts every other unfinished selection, including older ones
+  in states such as `credit-wait`, `queued`, `running` or `awaiting-review`.
 
 These counts measure the participant safeguard. They exclude ordinary mailbox
 intake and `stage-inbound` claims on specific message IDs. The command reports

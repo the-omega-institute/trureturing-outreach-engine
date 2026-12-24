@@ -5470,7 +5470,7 @@ def _main(argv=None):
                                                 help='Aggregate status without loading task payloads')
     commands.add_parser('reviews');commands.add_parser('work');commands.add_parser('tick')
     commands.add_parser('owner-draft-recovery', help='Read-only eligible held owner replies; no Graph reads or writes')
-    p=commands.add_parser('no-reply-restages', help='Count unresolved failed and held stage-thread replies on a ledger copy')
+    p=commands.add_parser('no-reply-restages', help='Count unresolved stage-thread replies on a ledger copy')
     p.add_argument('--ledger', type=Path, required=True)
     p=commands.add_parser('recover-uplifts', help='Count short-note recovery outcomes on a read-only ledger copy')
     p.add_argument('--dry-run', action='store_true', required=True)

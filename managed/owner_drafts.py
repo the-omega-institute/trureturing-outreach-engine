@@ -131,27 +131,107 @@ def context_rows(tasks, kind='reply'):
     return result
 
 
-def handled_inbound(tasks):
-    """Project reply targets in arrival order, with review evidence only for no-reply."""
-    from .control import workflow
+def _inbound_rows(tasks):
+    """Read newest first and fetch bulky review evidence only for the newest target."""
+    from .thread_staging import INBOUND_STATES, inbound_tasks, normalize_message_id
+
     def field(key):
         return f"""CASE WHEN json_type(data,'$.thread_inputs.{key}') IS NOT NULL
                     THEN json_extract(data,'$.thread_inputs.{key}')
                     ELSE json_extract(request,'$.inputs.{key}') END"""
-    rows = [tasks._decode(r) for r in tasks.db.execute(f"""
+
+    targets = tasks.db.execute(f"""
         SELECT id,kind,state,
           json_object('workflow_hash',json_extract(request,'$.workflow_hash'),'inputs',json_object(
               'thread_id',{field('thread_id')},'latest_inbound_message_id',{field('latest_inbound_message_id')},
-              'reply_source_direction',{field('reply_source_direction')})) AS request,
-          CASE WHEN state IN ('approved','no-reply') AND json_extract(data,'$.result.outcome')='no-reply'
-               THEN json_object('result',json_extract(data,'$.result'),'review',json_extract(data,'$.review'),
-                                'workflow_binding',json_extract(data,'$.workflow_binding'))
-               ELSE '{{}}' END AS data
-        FROM tasks WHERE kind='reply' ORDER BY rowid
-    """)]
-    if not any(r['data'] for r in rows):
+              'reply_source_direction',{field('reply_source_direction')},
+              'thread_ref',json_object('internetMessageIds',
+                  json_extract(request,'$.inputs.thread_ref.internetMessageIds')))) AS request,
+          '{{}}' AS data
+        FROM tasks WHERE kind='reply' ORDER BY rowid DESC
+    """)
+    # Project only the binding fields and message metadata. Hash the original
+    # result before trimming it, even if a single report exceeds the wire bound.
+    evidence = """
+        SELECT json_extract(data,'$.result') AS result,
+          json_object('review',json_object(
+              'verdict',json_extract(data,'$.review.verdict'),
+              'binding',json_object('task_id',json_extract(data,'$.review.binding.task_id'),
+                  'workflow_hash',json_extract(data,'$.review.binding.workflow_hash'),
+                  'result_hash',json_extract(data,'$.review.binding.result_hash')),
+              'rebind_workflow_hash',json_extract(data,'$.review.rebind_workflow_hash')),
+              'workflow_binding',json_object('workflow_hash',json_extract(data,'$.workflow_binding.workflow_hash'),
+                  'legacy_hash',json_extract(data,'$.workflow_binding.legacy_hash'))) AS binding,
+          (SELECT json_group_array(json_object(
+              'internetMessageId',json_extract(m.value,'$.internetMessageId'),
+              'conversationId',json_extract(m.value,'$.conversationId'),
+              'receivedDateTime',json_extract(m.value,'$.receivedDateTime'),
+              'from',json_object('emailAddress',json_object('address',json_extract(m.value,'$.from.emailAddress.address'))),
+              'isDraft',json_extract(m.value,'$.isDraft'),'folder',json_extract(m.value,'$.folder')))
+           FROM json_each(CASE
+             WHEN json_type(data,'$.thread_inputs.thread')='array' THEN json_extract(data,'$.thread_inputs.thread')
+             WHEN json_type(data,'$.thread_inputs.thread') IS NULL AND json_type(request,'$.inputs.thread')='array'
+             THEN json_extract(request,'$.inputs.thread') ELSE '[]' END) AS m WHERE m.type='object') AS thread
+        FROM tasks WHERE id=? AND json_extract(data,'$.result.outcome')='no-reply'
+    """
+    projected = set()
+    for target in targets:
+        row = tasks._decode(target)
+        inputs = row['request']['inputs']
+        if row['state'] in INBOUND_STATES:
+            ids = set(inbound_tasks([row]))
+        else:
+            inputs.pop('thread_ref')
+            latest = normalize_message_id(inputs['latest_inbound_message_id'])
+            ids = {latest} if latest else set()
+        if ids <= projected:
+            continue
+        projected.update(ids)
+        if row['state'] == 'no-reply':
+            record = tasks.db.execute(evidence, (row['id'],)).fetchone()
+            if record:
+                result = json.loads(record['result'])
+                row['result_digest'] = digest(result)
+                row['data'] = {**json.loads(record['binding']), 'result': {'outcome': result['outcome']}}
+                inputs['thread'] = json.loads(record['thread'])
+        yield row
+
+
+def _inbound_batches(tasks):
+    # Reserve room for the envelope and repeated IDs from newer batches.
+    rows, size = [], 0
+    for row in _inbound_rows(tasks):
+        cost = len(json.dumps(row, ensure_ascii=True)) + 1
+        if rows and size + cost > INPUT_BOUND // 2:
+            yield rows
+            rows, size = [], 0
+        rows.append(row)
+        size += cost
+    if rows:
+        yield rows
+
+
+def handled_inbound(tasks):
+    """Run the same newest-first Rust walk across bounded SQLite projections."""
+    from .control import workflow
+    from .thread_staging import normalize_message_id
+    if not tasks.db.execute("SELECT 1 FROM tasks WHERE kind='reply' AND state='no-reply' LIMIT 1").fetchone():
         return {}
-    return native('handled-inbound', rows=rows, workflow=workflow('reply'))
+    current = workflow('reply')
+    claimed, handled = set(), {}
+    for rows in _inbound_batches(tasks):
+        # Only keys this batch might grant need to cross the boundary again.
+        newer = set()
+        for row in rows:
+            if row['data']:
+                inputs = row['request']['inputs']
+                ids = [inputs['latest_inbound_message_id'], *(m['internetMessageId'] for m in inputs['thread'])]
+                newer.update(claimed.intersection(map(normalize_message_id, ids)))
+        result = native('handled-inbound-batch', rows=rows[::-1], workflow=current, newer=sorted(newer))
+        claimed.update(result['claimed'])
+        for thread, messages in result['handled'].items():
+            handled.setdefault(thread, {}).update(messages)
+    return handled
 
 
 def recovery_binding(row):

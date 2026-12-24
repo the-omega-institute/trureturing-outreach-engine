@@ -369,12 +369,22 @@ stale-draft conflict observations retain their separate read-only recovery path:
 those observations are required before a reviewer can rebind the workflow. They
 never authorize mail; the current gates still precede any subsequent write.
 
-For an automatic reply, a newer incoming message in another conversation is
-handled if the latest reply task for that conversation and Internet Message-ID
-has an explicit `no-reply` outcome and an exact PASS for the current workflow.
-The task must be `approved` or routed to `no-reply`. A pending restage or a
-held task keeps the block. Other messages from the same recipient still need
-their own coverage.
+For automatic replies, the most recently added reply task for each normalized
+Internet Message-ID owns the decision, even before its conversation is known.
+Delivery checks the effective `latest_inbound_message_id` and, for unfinished
+tasks, the original `thread_ref.internetMessageIds`. A queued or held
+`stage-inbound` request therefore reopens the message immediately. An
+`approved` task still has to pass routing. Only a task routed to `no-reply`
+with that outcome and a current PASS bound to its exact result and workflow
+can clear the block in the matching conversation.
+
+The same decision covers earlier incoming messages in that conversation
+when the reviewed thread snapshot contains both them and the selected inbound.
+Their receipt times must be no later than the selected inbound's receipt time.
+The live Inbox must confirm the receipt time and any sender recorded in the
+snapshot. A later restage of any of those messages takes precedence. Messages
+absent from the snapshot, in another conversation or without a usable Internet
+Message-ID still need separate coverage.
 
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after

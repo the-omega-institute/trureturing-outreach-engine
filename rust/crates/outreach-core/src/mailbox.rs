@@ -195,7 +195,7 @@ fn finished_inbound(state: &str) -> bool {
     .contains(&state)
 }
 
-fn inbound_task_state(row: &Value, finished: bool) -> bool {
+pub(crate) fn inbound_task_state(row: &Value, finished: bool) -> bool {
     let state = s(&row["state"]);
     if finished_inbound(state) {
         return finished;

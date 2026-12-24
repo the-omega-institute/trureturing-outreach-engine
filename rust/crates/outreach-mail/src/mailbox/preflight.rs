@@ -291,7 +291,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     let at = checked_instant(&r["receivedDateTime"])?;
                     if at <= since
                         || replied.iter().any(|sent| *sent > at)
-                        || handled[s(&r["conversationId"])][s(&r["internetMessageId"])] == true
+                        || delivery::owner_drafts::handles_inbound(handled, r, at)
                     {
                         continue;
                     }

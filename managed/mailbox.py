@@ -917,12 +917,14 @@ class GraphMailbox:
 
         Exchange may file a Gmail reply as a new conversation. A draft written
         against the older thread would then ignore the newest message. A later
-        Sent handles that message. Automatic replies also recognize an exact
-        reviewed no-reply decision. A saved owner reply in the separate
-        conversation covers it only while saving an owner draft.
+        Sent handles that message. Automatic replies also recognize a routed
+        no-reply and earlier messages in its reviewed snapshot. A saved owner
+        reply in the separate conversation covers it only while saving an owner draft.
         """
         if self.settings.get('cross_conversation_guard') is not True:
             return
+        from .owner_drafts import native
+        from .thread_staging import normalize_message_id
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
         since = instant(latest[source_date])
         primary = {a.casefold() for a in packet['to']}
@@ -956,9 +958,11 @@ class GraphMailbox:
                     continue
                 at = instant(row['receivedDateTime'])
                 handled = (handled_inbound or {}).get(row.get('conversationId'), {})
-                from .owner_drafts import native
+                evidence = handled.get(normalize_message_id(row.get('internetMessageId')))
                 require(at <= since or any(sent > at for sent in replied)
-                        or handled.get(row.get('internetMessageId')) is True
+                        or evidence is True
+                        or (isinstance(evidence, dict) and instant(evidence['receivedDateTime']) == at
+                            and evidence['sender'] in ('', recipient))
                         or (owner_draft is not None and native('covered', context=owner_draft,
                             rows=self._owner_coverage_rows(owner_draft,rows,row,account,recipient),
                             incoming=row, account=account, recipient=recipient)),

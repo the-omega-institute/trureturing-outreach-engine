@@ -1365,34 +1365,34 @@ fn genuine_inbound_thread_index_matches_python_and_long_values_stay_raw() {
     assert!(crate::mime::child_index("invalid!", now, 0).is_none());
 }
 
-#[test]
-fn cross_conversation_auto_reply_recovers_only_after_the_newer_message_is_handled() {
+fn check_auto_reply(case: &Value, inbox: Vec<Value>, sent: Vec<Value>) -> Value {
+    let p = &case["initial_rows"]["tasks"]["rows"][0]["data"]["result"]["packet"];
+    let mut b = box_with(vec![
+        response(object([("mail", p["sender"].clone())])),
+        page(vec![inbound(p)]),
+        page(inbox),
+        page(sent),
+        page(vec![]),
+    ]);
+    b.settings["cross_conversation_guard"] = true.into();
+    let (tables, _) = core_delivery(case, &mut b, false);
+    assert!(array(&tables["attempts"]["rows"]).is_empty());
+    assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    tables
+}
+
+fn held_auto_reply() -> (Value, Value, Value) {
     let mut case = parsed(include_str!(
         "../../../../../scenarios/cases/delivery-test_automation-AutomationTests-test_non_home_domain_with_similar_suffix_still_auto_sends-1.json"
     ));
     let original = case["initial_rows"]["tasks"]["rows"][0].clone();
     let p = &original["data"]["result"]["packet"];
-    let source = inbound(p);
-    let mut newer = source.clone();
+    let mut newer = inbound(p);
     newer["id"] = "newer".into();
     newer["internetMessageId"] = "<remark@example.invalid>".into();
     newer["conversationId"] = "another-thread".into();
     newer["receivedDateTime"] = "2033-05-18T03:31:00Z".into();
-    let check = |case: &Value, sent: Vec<Value>| {
-        let mut b = box_with(vec![
-            response(object([("mail", p["sender"].clone())])),
-            page(vec![source.clone()]),
-            page(vec![newer.clone()]),
-            page(sent),
-            page(vec![]),
-        ]);
-        b.settings["cross_conversation_guard"] = true.into();
-        let (tables, _) = core_delivery(case, &mut b, false);
-        assert!(array(&tables["attempts"]["rows"]).is_empty());
-        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
-        tables
-    };
-    let tables = check(&case, vec![]);
+    let tables = check_auto_reply(&case, vec![newer.clone()], vec![]);
     let task = &tables["tasks"]["rows"][0];
     assert_eq!(task["state"], "held");
     assert_eq!(task["data"]["hold_kind"], "delivery-terminal");
@@ -1407,7 +1407,7 @@ fn cross_conversation_auto_reply_recovers_only_after_the_newer_message_is_handle
     case["now"] = 2_000_001_800.into();
     let mut remark = parsed(
         r#"{
-        "id":"remark","kind":"reply","state":"awaiting-review",
+        "id":"remark","kind":"reply","state":"no-reply",
         "request":{"inputs":{"thread_id":"old-thread"}},
         "data":{"result":{"outcome":"no-reply","routing":{"mail":"none"}},
                 "review":{"verdict":"PASS","binding":{"task_id":"remark"}}}
@@ -1430,25 +1430,178 @@ fn cross_conversation_auto_reply_recovers_only_after_the_newer_message_is_handle
         .as_array_mut()
         .unwrap()
         .push(remark);
+    (case, newer, original)
+}
+
+#[test]
+fn cross_conversation_auto_reply_recovers_only_after_the_newer_message_is_handled() {
+    let (mut case, newer, original) = held_auto_reply();
+    let recovered = check_auto_reply(&case, vec![newer.clone()], vec![]);
+    let row = &recovered["tasks"]["rows"][0];
+    assert_eq!(row["state"], "awaiting-mailbox");
+    assert_eq!(row["data"], original["data"]);
+    // A full ledger must hash its own result even if a projected digest is supplied.
+    let mut tampered = case.clone();
+    let remark = &mut tampered["initial_rows"]["tasks"]["rows"][1];
+    remark["result_digest"] = remark["data"]["review"]["binding"]["result_hash"].clone();
+    remark["data"]["result"]["report"] = "Edited after review.".into();
+    assert_eq!(
+        check_auto_reply(&tampered, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"],
+        "held"
+    );
+    let mut sent = message(&original["data"]["result"]["packet"]);
     // A stale PASS left on a pending or held task cannot release this letter.
-    for state in ["queued", "running", "awaiting-review", "bounced", "held"] {
+    for state in [
+        "queued",
+        "running",
+        "awaiting-review",
+        "bounced",
+        "held",
+        "approved",
+        "superseded",
+    ] {
         case["initial_rows"]["tasks"]["rows"][1]["state"] = state.into();
-        assert_eq!(check(&case, vec![])["tasks"]["rows"][0]["state"], "held");
+        assert_eq!(
+            check_auto_reply(&case, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"],
+            "held",
+            "{state}"
+        );
     }
-    let mut sent = message(p);
     sent["isDraft"] = false.into();
     sent["conversationId"] = newer["conversationId"].clone();
     assert_eq!(
-        check(&case, vec![sent])["tasks"]["rows"][0]["state"],
+        check_auto_reply(&case, vec![newer], vec![sent])["tasks"]["rows"][0]["state"],
         "awaiting-mailbox"
     );
-    for state in ["approved", "no-reply"] {
-        case["initial_rows"]["tasks"]["rows"][1]["state"] = state.into();
-        let recovered = check(&case, vec![]);
-        let row = &recovered["tasks"]["rows"][0];
-        assert_eq!(row["state"], "awaiting-mailbox");
-        assert_eq!(row["data"], original["data"]);
+}
+
+#[test]
+fn cross_conversation_no_reply_requires_matching_conversation_and_normalized_message_id() {
+    let (case, mut newer, _) = held_auto_reply();
+    for (field, value) in [
+        ("conversationId", "unrelated"),
+        ("internetMessageId", "<different@example.invalid>"),
+        ("internetMessageId", "graph-object-id"),
+    ] {
+        let mut other = newer.clone();
+        other[field] = value.into();
+        assert_eq!(
+            check_auto_reply(&case, vec![other], vec![])["tasks"]["rows"][0]["state"],
+            "held",
+            "{field}"
+        );
     }
+    newer["internetMessageId"] = " remark@example.invalid ".into();
+    assert_eq!(
+        check_auto_reply(&case, vec![newer], vec![])["tasks"]["rows"][0]["state"],
+        "awaiting-mailbox"
+    );
+}
+
+#[test]
+fn cross_conversation_later_reply_owns_the_decision_even_when_the_thread_differs() {
+    let (mut case, newer, _) = held_auto_reply();
+    let later = parsed(
+        r#"{
+        "id":"replacement","kind":"reply","state":"queued",
+        "request":{"inputs":{"thread_id":"another-thread","latest_inbound_message_id":"<remark@example.invalid>"}},
+        "data":{"queue_order":1}
+    }"#,
+    );
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(later);
+    for thread in ["another-thread", "unrelated"] {
+        case["initial_rows"]["tasks"]["rows"][2]["request"]["inputs"]["thread_id"] = thread.into();
+        assert_eq!(
+            check_auto_reply(&case, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"],
+            "held",
+            "{thread}"
+        );
+    }
+}
+
+fn staged_inbound(id: &str) -> Value {
+    let mut staged = parsed(
+        r#"{
+        "id":"restaged","kind":"reply","state":"queued",
+        "request":{"inputs":{"thread_ref":{"inbound":true}}},"data":{}
+    }"#,
+    );
+    staged["request"]["inputs"]["thread_ref"]["internetMessageIds"] = vec![id].into();
+    staged
+}
+
+#[test]
+fn cross_conversation_queued_and_held_stage_inbound_restages_block_before_hydration() {
+    let (mut case, newer, _) = held_auto_reply();
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(staged_inbound(" remark@example.invalid "));
+    for state in ["queued", "held"] {
+        let restage = &mut case["initial_rows"]["tasks"]["rows"][2];
+        restage["state"] = state.into();
+        if state == "held" {
+            restage["data"]["reason"] = "Synthetic admission hold".into();
+        }
+        assert_eq!(
+            check_auto_reply(&case, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"],
+            "held",
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn cross_conversation_no_reply_covers_only_earlier_inbox_messages_in_its_snapshot() {
+    let (mut case, newer, original) = held_auto_reply();
+    let mut earlier = newer.clone();
+    earlier["id"] = "earlier".into();
+    earlier["internetMessageId"] = "<earlier@example.invalid>".into();
+    earlier["receivedDateTime"] = "2033-05-18T03:30:30Z".into();
+    let inbox = vec![earlier, newer];
+    let check = |case: &Value| {
+        check_auto_reply(case, inbox.clone(), vec![])["tasks"]["rows"][0]["state"].clone()
+    };
+    assert_eq!(check(&case), "held");
+    case["initial_rows"]["tasks"]["rows"][1]["data"]["thread_inputs"]["thread"] =
+        inbox.clone().into();
+    assert_eq!(check(&case), "awaiting-mailbox");
+    for (field, value) in [
+        ("conversationId", "unrelated".into()),
+        (
+            "from",
+            message(&original["data"]["result"]["packet"])["from"].clone(),
+        ),
+        ("folder", "sentitems".into()),
+        ("folder", "drafts".into()),
+        ("receivedDateTime", "2033-05-18T03:30:31Z".into()),
+        ("receivedDateTime", "2033-05-18T03:31:01Z".into()),
+        ("receivedDateTime", Value::Null),
+        ("isDraft", true.into()),
+    ] {
+        let mut changed = case.clone();
+        changed["initial_rows"]["tasks"]["rows"][1]["data"]["thread_inputs"]["thread"][0][field] =
+            value;
+        assert_eq!(check(&changed), "held", "{field}");
+    }
+    // Membership alone cannot cover a message received after the selected one.
+    let mut late = inbox.clone();
+    late[0]["receivedDateTime"] = "2033-05-18T03:31:01Z".into();
+    let mut after = case.clone();
+    after["initial_rows"]["tasks"]["rows"][1]["data"]["thread_inputs"]["thread"] =
+        late.clone().into();
+    assert_eq!(
+        check_auto_reply(&after, late, vec![])["tasks"]["rows"][0]["state"],
+        "held"
+    );
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(staged_inbound("earlier@example.invalid"));
+    assert_eq!(check(&case), "held");
 }
 
 #[test]

@@ -23,8 +23,17 @@ pub fn agent_hold(row: &Value) -> bool {
         && row["data"]["result"]["outcome"] == "hold"
 }
 pub fn review_current(row: &Value, hash: &Value) -> Result<bool> {
+    review_current_with_digest(row, hash, || digest(&row["data"]["result"]))
+}
+/// Projected evidence supplies the digest of the complete, untrimmed result.
+/// Ledger callers always compute it from their own row through review_current.
+pub(crate) fn review_current_with_digest(
+    row: &Value,
+    hash: &Value,
+    result_digest: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
     Ok(review_binds_request(row)
-        && row["data"]["review"]["binding"]["result_hash"] == digest(&row["data"]["result"])?
+        && row["data"]["review"]["binding"]["result_hash"] == result_digest()?
         && crate::reviews::matches_workflow(row, hash))
 }
 fn review_binds_request(row: &Value) -> bool {

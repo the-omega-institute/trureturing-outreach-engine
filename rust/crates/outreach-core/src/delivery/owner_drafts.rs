@@ -1,6 +1,7 @@
 //! Saved engine replies cover separate exchanges only while preparing an owner
 //! draft. Receipt evidence always needs a fresh live Drafts observation.
 use super::*;
+use crate::ingest::message_id;
 use crate::validation::{nonempty, require};
 use outreach_canon::{EnvelopeKind, verify_typed_envelope};
 use std::collections::BTreeMap;
@@ -20,34 +21,93 @@ pub fn held_candidate(row: &Value) -> bool {
         && row["data"]["hold_kind"] == "delivery-terminal"
         && newer_elsewhere(s(&row["data"]["hold_reason"]))
 }
-/// The newest task for each exact inbound owns the decision. Restaging it
-/// must not inherit an earlier PASS while the new reply is still pending.
+/// Walk physical arrival order backwards. A staged selection owns its IDs
+/// before hydration, even when we don't know its conversation yet.
 pub(super) fn handled_inbound(rows: &[Value], workflow: &Value) -> Result<Value> {
+    handled_batch(rows, &mut BTreeSet::new(), |row| {
+        transitions::review_current(row, workflow)
+    })
+}
+
+fn handled_batch(
+    rows: &[Value],
+    seen: &mut BTreeSet<String>,
+    reviewed: impl Fn(&Value) -> Result<bool>,
+) -> Result<Value> {
     let mut handled = object([]);
-    let mut seen = BTreeSet::new();
     for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        if crate::mailbox::inbound_task_state(row, false) {
+            seen.extend(
+                array(&row["request"]["inputs"]["thread_ref"]["internetMessageIds"])
+                    .iter()
+                    .filter_map(message_id),
+            );
+        }
         // Read only the effective target, without cloning thread bodies.
         let input = |key: &str| {
             row["data"]["thread_inputs"]
                 .get(key)
                 .unwrap_or(&row["request"]["inputs"][key])
         };
+        let Some(message) = message_id(input("latest_inbound_message_id")) else {
+            continue;
+        };
         let thread = input("thread_id");
-        let message = input("latest_inbound_message_id");
-        if !nonempty(thread)
-            || !nonempty(message)
+        if !seen.insert(message.clone())
+            || row["state"] != "no-reply"
+            || !nonempty(thread)
             || input("reply_source_direction") == "outgoing"
-            || !seen.insert((s(thread), s(message)))
-            || !matches!(s(&row["state"]), "approved" | "no-reply")
             || row["data"]["result"]["outcome"] != "no-reply"
-            || !transitions::review_current(row, workflow)?
+            || !reviewed(row)?
         {
             continue;
         }
-        handled[s(thread)][s(message)] = true.into();
+        let covered = &mut handled[s(thread)];
+        covered[&message] = true.into();
+
+        // Intake selects one latest inbound per conversation. Only extend
+        // that decision to dated messages actually in this task's snapshot.
+        let snapshot = array(input("thread")).iter().filter(|m| {
+            m["conversationId"] == *thread
+                && !truth(&m["isDraft"])
+                && (m["folder"].is_null() || m["folder"] == "inbox")
+        });
+        let Some(cutoff) = snapshot
+            .clone()
+            .filter(|m| message_id(&m["internetMessageId"]).as_ref() == Some(&message))
+            .filter_map(|m| gates::instant_micros(&m["receivedDateTime"]))
+            .min()
+        else {
+            continue;
+        };
+        for item in snapshot {
+            if let Some(id) = message_id(&item["internetMessageId"])
+                && gates::instant_micros(&item["receivedDateTime"]).is_some_and(|at| at <= cutoff)
+                && seen.insert(id.clone())
+            {
+                // Graph thread reads include Sent mail and may omit the folder.
+                covered[&id] = object([
+                    ("receivedDateTime", item["receivedDateTime"].clone()),
+                    ("sender", string(address(&item["from"]))),
+                ]);
+            }
+        }
     }
     Ok(handled)
 }
+
+/// Exact decisions need the conversation and normalized ID. For earlier
+/// messages also bind the live Inbox row to its snapshot evidence.
+pub fn handles_inbound(handled: &Value, incoming: &Value, received: i64) -> bool {
+    let Some(id) = message_id(&incoming["internetMessageId"]) else {
+        return false;
+    };
+    let evidence = &handled[s(&incoming["conversationId"])][&id];
+    evidence == true
+        || (gates::instant_micros(&evidence["receivedDateTime"]) == Some(received)
+            && (evidence["sender"] == "" || evidence["sender"] == address(&incoming["from"])))
+}
+
 pub fn recovery_binding(row: &Value) -> Value {
     object([
         ("revision", row["revision"].clone()),
@@ -560,6 +620,28 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
         "close" => Ok(close(q).unwrap_or_else(|e| object([("error", string(e.to_string()))]))),
         "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
         "handled-inbound" => handled_inbound(array(&q["rows"]), &q["workflow"]),
+        "handled-inbound-batch" => {
+            // Bounded adapter batches carry forward all claims, including
+            // unresolved restages that contributed no positive decision.
+            let mut seen = q["newer"]
+                .as_array()
+                .and_then(|ids| ids.iter().map(message_id).collect::<Option<BTreeSet<_>>>())
+                .ok_or_else(|| outreach_canon::Error::new("Invalid newer inbound claims"))?;
+            let handled = handled_batch(array(&q["rows"]), &mut seen, |row| {
+                transitions::review_current_with_digest(row, &q["workflow"], || {
+                    let hash = &row["result_digest"];
+                    require(
+                        crate::validation::hex(hash, 64),
+                        "Missing projected result digest",
+                    )?;
+                    Ok(s(hash).to_owned())
+                })
+            })?;
+            Ok(object([
+                ("handled", handled),
+                ("claimed", seen.into_iter().map(string).collect()),
+            ]))
+        }
         "context" => context(array(&q["rows"])),
         "coverage-receipts" => Ok(coverage_receipts(
             &q["context"],

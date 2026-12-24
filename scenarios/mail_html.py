@@ -157,6 +157,25 @@ def extract():
     quoted('visible-url', '<a href="http://example.invalid">http://example.invalid</a> '
            '<a href="mail&#116;o&colon;a@example.invalid">Contact</a>', 'Different plain alternative.',
            'http://example.invalid Contact' + mail)
+
+    target = 'https://www.example.org/Atlas'
+    url = 'https://example.org/Atlas'
+    empty = f'<a href="{target}"></a>'
+    linked = f'<a href="{url}">{url}</a>'
+    pair = empty + linked
+    prefix = f'<{target}> {url}'
+    quoted('split-equal', f'<a href="{url}"></a>' + linked, url, f'<{url}> {url}')
+    quoted('split-different', 'Index: ' + pair, 'Index: ' + url, 'Index: ' + prefix)
+    quoted('split-after-non-space', 'Index:' + pair, 'Index:' + url, 'Index:' + prefix)
+    quoted('split-self-closing', f'<a href="{target}"/>' + linked, prefix, prefix)
+    # Compare exact suffixes to expose stale empty anchors and blank-line differences.
+    for name, content in [
+            ('two-empty-anchors', '<a href="https://other.example.org/Atlas"></a>' + pair),
+            ('spacer', f'<div><a href="{target}">{url}</a></div><div>&nbsp;</div><div>{pair}</div>')]:
+        case('quoted-split-' + name, 'quote-suffixes',
+             source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}},
+             source_text='Different plain alternative.')
+
     for limit in (0, 64, mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES):
         quoted(f'cap-{limit}-original', links, projected, projected, max_quoted_html_bytes=limit)
         quoted(f'cap-{limit}-changed', links, projected, wrong, max_quoted_html_bytes=limit)

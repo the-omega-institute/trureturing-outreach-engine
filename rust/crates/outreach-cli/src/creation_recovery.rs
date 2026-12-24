@@ -434,8 +434,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == "outreach.zenodo-readback.v1" {
-        let action =
-            outreach_core::creation_recovery::readback(&request["entry"], &request["record"]);
+        let action = outreach_core::creation_recovery::readback(&request);
         let response = object([
             ("schema", request["schema"].clone()),
             ("action", action.into()),
@@ -558,6 +557,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &request["entry"],
         &request["delivery"],
         &request["failure"],
+        &request["zenodo_request"],
     );
     println!(
         "{}",

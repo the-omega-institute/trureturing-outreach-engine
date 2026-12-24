@@ -499,6 +499,33 @@ class ZenodoHTTPError(RuntimeError):
         super().__init__(f'Zenodo {method} returned HTTP {code}; retained the receipt for recovery')
 
 
+def zenodo_request_class(method, path):
+    """Return only fixed labels, even for absolute bucket links and query URLs."""
+    try:
+        parts = urlsplit(path).path.strip('/').removeprefix('api/').split('/')
+    except ValueError:
+        return 'other'
+    if '' in parts:
+        return 'other'
+    match method, parts:
+        case 'GET', _:
+            return 'read'
+        case 'PUT', ['deposit', 'depositions', _]:
+            return 'deposition-metadata'
+        case 'DELETE', ['deposit', 'depositions', _, 'files', _]:
+            return 'deposition-file-delete'
+        case 'PUT', ['files', _, _]:
+            return 'bucket-file'
+        case 'POST', ['deposit', 'depositions', _, 'actions', 'publish']:
+            return 'publish'
+        case 'POST', ['deposit', 'depositions', _, 'actions', 'newversion']:
+            return 'newversion'
+        case 'POST', ['deposit', 'depositions']:
+            return 'create'
+        case _:
+            return 'other'
+
+
 class DiscoveryDeadline(TimeoutError):
     pass
 
@@ -530,9 +557,20 @@ def discovery_timeout():
     return min(30, remaining_time().get('remaining_ms', 30000) / 1000)
 
 
+def zenodo_request(zenodo, method, path, *args):
+    """Tag transport failures from both the client and injected ports."""
+    try:
+        return zenodo.request(method, path, *args)
+    except (ZenodoHTTPError, URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+        error.zenodo_class = zenodo_class(error)
+        if not hasattr(error, 'zenodo_request'):
+            error.zenodo_request = zenodo_request_class(method, path)
+        raise
+
+
 def discovery_read(zenodo, path):
     remaining_time()
-    record = zenodo.request('GET', path)
+    record = zenodo_request(zenodo, 'GET', path)
     remaining_time()
     return record
 
@@ -649,6 +687,7 @@ class Zenodo:
                 return json.loads(raw) if raw else None
             except HTTPError as exc:
                 error = ZenodoHTTPError(method, exc.code, exc.headers)
+                error.zenodo_request = zenodo_request_class(method, path)
                 retry_after = error.headers.get('retry-after')
                 exc.close()
                 if error.code in (429, 503):
@@ -663,6 +702,7 @@ class Zenodo:
             except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
                 error = TimeoutError() if zenodo_class(exc) == 'timeout' else ConnectionResetError()
                 error.zenodo_class = zenodo_class(exc)
+                error.zenodo_request = zenodo_request_class(method, path)
             failures += 1
 
 
@@ -839,14 +879,21 @@ def zenodo_metadata(note):
             'prereserve_doi': True}
 
 
+def remote_files(record):
+    return {f['filename']: f for f in record.get('files', [])}
+
+
+def check_remote_file(remote, name, data):
+    if remote[name].get('checksum', '').removeprefix('md5:') != hashlib.md5(data).hexdigest():
+        raise ValueError('Zenodo uploaded file differs: ' + name)
+
+
 def check_remote_files(record, package, directory):
-    remote = {f['filename']: f for f in record.get('files', [])}
+    remote = remote_files(record)
     if set(remote) != set(package['files']):
         raise ValueError('Zenodo file inventory differs from this note version')
     for name in package['files']:
-        checksum = hashlib.md5((Path(directory) / name).read_bytes()).hexdigest()
-        if remote[name].get('checksum', '').removeprefix('md5:') != checksum:
-            raise ValueError('Zenodo uploaded file differs: ' + name)
+        check_remote_file(remote, name, (Path(directory) / name).read_bytes())
 
 
 def remote_note_identity(actual, note):
@@ -980,6 +1027,7 @@ def discover_creation(note, package, directory, state, entry, previous, save, ze
         save(state)
         error = RuntimeError('Zenodo recovery needs_attention: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
         error.zenodo_class = entry['discovery'].get('error_class')
+        error.zenodo_request = 'other' if error.zenodo_class == 'reducer' else 'read'
         raise error from None
 
     token = _discovery_deadline.set(started + budget / 1000)
@@ -1270,15 +1318,10 @@ def publication_fits(deadline, operation='request'):
 
 
 def publication_request(zenodo, *args, deadline=None, acquired_draft=False, phase=None):
-    """Tag only failures from the Zenodo transport, including injected ports."""
     if not publication_fits(deadline):
         raise DeliveryBudgetExhausted('Insufficient time for Zenodo request',
                                       acquired_draft=acquired_draft, phase=phase)
-    try:
-        return zenodo.request(*args)
-    except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
-        error.zenodo_class = zenodo_class(error)
-        raise
+    return zenodo_request(zenodo, *args)
 
 
 def create_deposition(metadata, state, entry, previous, save, zenodo, note):
@@ -1345,6 +1388,7 @@ def create_deposition(metadata, state, entry, previous, save, zenodo, note):
             save(state)
             error = RuntimeError('Zenodo new-version recovery needs_attention')
             error.zenodo_class = entry['discovery'].get('error_class')
+            error.zenodo_request = 'other' if error.zenodo_class == 'reducer' else 'read'
             raise error
     else:
         record = response
@@ -1459,20 +1503,72 @@ def publish(package, directory, state, save, zenodo, recover_record=None, reuse_
         return publication_request(zenodo, *args, deadline=drain_deadline,
                                    acquired_draft=not had_record, phase=entry['phase'])
 
+    def readback_action(record=None, **failure):
+        observed = {key: record.get(key) for key in ('id', 'submitted')} if isinstance(record, dict) else {}
+        return recovery_policy('outreach.zenodo-readback.v1', entry={'record_id': entry['record_id']},
+                               record=observed, **failure).get('action')
+
+    def confirm_put(error, name, data):
+        if readback_action(failure=error.zenodo_class, zenodo_request=error.zenodo_request) != 'read':
+            return None
+        # Use the single-attempt GET plan, including through the rate wrapper.
+        token = _zenodo_probe.set(True)
+        try:
+            observed = request('GET', path)
+        finally:
+            _zenodo_probe.reset(token)
+        if readback_action(observed) != 'upload':
+            return None
+        if name is None:
+            check_remote_metadata(observed, note)
+            # The earlier POST may have a different date. Use this PUT's payload
+            # and keep the title and creator-name normalization applied above.
+            for key, expected in data['metadata'].items():
+                if key == 'title':
+                    continue
+                actual = observed['metadata'][key]
+                if key == 'creators':
+                    # Supplied values were checked above. Reject stale extra attributes too.
+                    if any(found.keys() != sent.keys() for found, sent in zip(actual, expected, strict=True)):
+                        return None
+                    continue
+                if key == 'prereserve_doi' and isinstance(actual, dict):
+                    # Zenodo expands the request flag into a DOI reservation.
+                    if str(actual.get('recid', observed['id'])) != str(observed['id']):
+                        return None
+                    doi = actual.get('doi')
+                    actual = isinstance(doi, str) and bool(doi.strip())
+                if type(actual) is not type(expected) or actual != expected:
+                    return None
+        else:
+            check_remote_file(remote_files(observed), name, data)
+        return observed
+
+    def upload_put(target, data, *, name=None):
+        try:
+            return request('PUT', target, data)
+        except (ZenodoHTTPError, URLError, TimeoutError) as error:
+            try:
+                confirmed = confirm_put(error, name, data)
+            except Exception:
+                # An unavailable, late or inconclusive read must leave the PUT failure intact.
+                confirmed = None
+            if confirmed is None:
+                raise
+            return confirmed
+
     record = request('GET', path)
-    observed = {key: record.get(key) for key in ('id', 'submitted')} if isinstance(record, dict) else {}
-    action = recovery_policy('outreach.zenodo-readback.v1', entry={'record_id': entry['record_id']},
-                             record=observed).get('action')
+    action = readback_action(record)
     if action not in ('upload', 'verify'):
         raise ValueError('Zenodo receipt identity or submission state differs')
     if action == 'upload':
-        record = request('PUT', path, {'metadata': metadata})
+        record = upload_put(path, {'metadata': metadata})
         # A new Zenodo version inherits old files. Replace its draft file set only.
         for old in record.get('files', []):
             request('DELETE', f"{path}/files/{quote(str(old['id']), safe='')}")
         bucket = record['links']['bucket']
         for name in package['files']:
-            request('PUT', bucket + '/' + quote(name), (Path(directory) / name).read_bytes())
+            upload_put(bucket + '/' + quote(name), (Path(directory) / name).read_bytes(), name=name)
         record = request('GET', path)
         check_remote_files(record, package, directory)
         check_remote_metadata(record, note)

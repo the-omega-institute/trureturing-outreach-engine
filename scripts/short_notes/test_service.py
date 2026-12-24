@@ -721,6 +721,39 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.ci()[1]['processed'], 1)
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions')), 1)
 
+    def test_budget_refusing_put_readback_records_the_504_and_increments_the_streak(self):
+        note = metadata()['id']
+        self.catalog = catalog(note)
+        job = self.enqueue(note)
+        fits = w.publication_fits
+        refused = []
+
+        def limit_readback(deadline, operation='request'):
+            if w._zenodo_probe.get():
+                refused.append(operation)
+                return False
+            return fits(deadline, operation)
+
+        with patch.object(w, 'publication_fits', side_effect=limit_readback):
+            for attempt in (1, 2):
+                error = w.ZenodoHTTPError('PUT', 504)
+                self.zenodo.fail_metadata = error
+                result = s.drain(self.catalog, self.gh, self.zenodo, self.pages, retry_failed=attempt > 1)
+                self.assertEqual(refused, ['request'] * attempt)
+                self.assertEqual((result['processed'], result['remaining']), (0, 0))
+                failure, = result['failed']
+                self.assertEqual((failure['request'], failure['error']), (job['request'], str(error)))
+                self.assertEqual((failure['zenodo_class'], failure['zenodo_request']), (504, 'deposition-metadata'))
+                state = self.state(note)
+                entry, = state['versions'].values()
+                self.assertEqual(entry['phase'], 'uploading')
+                delivery = state['deliveries'][job['request']]
+                self.assertEqual((delivery['status'], delivery['attempts']), ('failed', attempt))
+                self.assertEqual((delivery['zenodo_class'], delivery['zenodo_request']), (504, 'deposition-metadata'))
+                self.assertEqual(delivery['zenodo_record_id'], entry['record_id'])
+                self.assertEqual(delivery['zenodo_transient_failures'], attempt)
+        self.assertEqual([method for method, _ in self.zenodo.calls], ['POST', 'GET', 'PUT', 'GET', 'PUT'])
+
     def test_budget_after_adoption_does_not_strand_a_previously_failed_request(self):
         self.catalog = catalog('alpha')
         self.enqueue()
@@ -746,7 +779,7 @@ class ServiceTests(unittest.TestCase):
         self.catalog = catalog('alpha')
         self.enqueue()
         path = '/deposit/depositions/1'
-        self.zenodo.fail_after = ('PUT', path)
+        self.zenodo.fail_metadata = ConnectionResetError()
         self.assertEqual(self.ci()[0], 1)
         self.age_creation(7200)
         state = self.state()
@@ -788,17 +821,12 @@ class ServiceTests(unittest.TestCase):
     def test_deferred_manual_retry_does_not_requeue_an_existing_permanent_upload_failure(self):
         self.catalog = catalog('alpha')
         self.enqueue()
-        original = self.zenodo.request
-
-        def refused(method, path, data=None):
-            if method == 'PUT':
-                raise w.ZenodoHTTPError(method, 403)
-            return original(method, path, data)
-
-        with patch.object(self.zenodo, 'request', side_effect=refused):
-            self.assertEqual(self.ci()[0], 1)
+        self.zenodo.fail_metadata = w.ZenodoHTTPError('PUT', 403)
+        self.assertEqual(self.ci()[0], 1)
         before = self.state()
         self.assertEqual(before['versions']['1']['phase'], 'uploading')
+        delivery, = before['deliveries'].values()
+        self.assertEqual((delivery['zenodo_class'], delivery['zenodo_request']), (403, 'deposition-metadata'))
         result = s.drain(self.catalog, self.gh, self.zenodo, self.pages, retry_failed=True, budget_seconds=80)
         self.assertEqual((result['processed'], result['failed']), (0, []))
         self.assertEqual(self.state(), before)
@@ -809,20 +837,14 @@ class ServiceTests(unittest.TestCase):
         self.enqueue('alpha')
         self.enqueue('beta')
         policy = w.recovery_policy
-        request_port = self.zenodo.request
+        self.zenodo.fail_metadata = w.ZenodoHTTPError('PUT', 504)
 
         def unavailable(schema, **fields):
             if 'failure' in fields:
                 raise RuntimeError('synthetic private policy failure')
             return policy(schema, **fields)
 
-        def fail_upload(method, path, data=None):
-            if (method, path) == ('PUT', '/deposit/depositions/1'):
-                raise w.ZenodoHTTPError(method, 504)
-            return request_port(method, path, data)
-
-        with (patch.object(w, 'recovery_policy', side_effect=unavailable),
-              patch.object(self.zenodo, 'request', side_effect=fail_upload)):
+        with patch.object(w, 'recovery_policy', side_effect=unavailable):
             code, result, public = self.ci()
         self.assertEqual((code, result['processed']), (1, 1))
         self.assertEqual([failure['id'] for failure in result['failed']], ['alpha'])
@@ -912,6 +934,50 @@ class ServiceTests(unittest.TestCase):
         assets = self.gh.releases['outreach-control']
         name, = [name for name in assets if name.startswith('zenodo-rate-')]
         return json.loads(assets[name])
+
+    def test_put_readback_checkpoints_get_rate_errors_without_replacing_the_put_failure(self):
+        first = metadata()['id']
+        later = first + '-later'
+        self.catalog = catalog(first, later)
+        job = self.enqueue(first)
+        self.enqueue(later)
+        staged = self.gh
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.gh, self.pages, self.zenodo = copy.deepcopy(staged), FakeGitHub(), FakeZenodo()
+                error = w.ZenodoHTTPError('PUT', 504)
+                self.zenodo.fail_metadata = error
+                original = self.zenodo.request
+
+                def limited(method, path, data=None):
+                    if w._zenodo_probe.get():
+                        raise w.ZenodoHTTPError(method, status)
+                    return original(method, path, data)
+
+                with (patch.object(self.zenodo, 'request', side_effect=limited) as send,
+                      patch.object(s, 'mark_delivery', wraps=s.mark_delivery) as mark):
+                    result = s.drain(self.catalog, self.gh, self.zenodo, self.pages)
+                self.assertIs(mark.call_args_list[0].args[-1], error)
+                failure, = result['failed']
+                self.assertEqual((failure['request'], failure['error']), (job['request'], str(error)))
+                delivery = self.state(first)['deliveries'][job['request']]
+                self.assertEqual((delivery['zenodo_class'], delivery['zenodo_request']), (504, 'deposition-metadata'))
+                rate = self.rate_state()
+                self.assertEqual(rate['diagnostics'], result['zenodo_diagnostics'])
+                diagnostic, = rate['diagnostics']
+                self.assertEqual((diagnostic['zenodo_class'], diagnostic['method'], diagnostic['endpoint']),
+                                 (status, 'GET', 'deposition-read'))
+                if status == 429:
+                    self.assertEqual(send.call_count, 4)
+                    self.assertEqual(rate['consecutive_429'], 1)
+                    self.assertEqual(rate['not_before'], result['zenodo_cooldown_until'])
+                    self.assertEqual((result['processed'], result['remaining']), (0, 1))
+                    self.assertIsNone(self.state(later))
+                else:
+                    # A 503 is diagnostic only. Only a 429 stops the account.
+                    self.assertIsNone(rate['not_before'])
+                    self.assertEqual((result['processed'], result['remaining']), (1, 0))
+                    self.assertIn('publication', self.state(later))
 
     def test_zenodo_outcome_vectors_through_real_transport(self):
         cases = w.read(s.ROOT / 'rust/vectors/zenodo.json')['vectors']
@@ -1515,21 +1581,14 @@ class ServiceTests(unittest.TestCase):
     def test_scheduled_upload_reuses_the_original_handle_after_capped_backoff(self):
         self.catalog = catalog('alpha')
         self.enqueue()
-        original = self.zenodo.request
         failures = [w.ZenodoHTTPError('PUT', 429), w.ZenodoHTTPError('PUT', 504),
                     TimeoutError('private'), ConnectionResetError('private')]
         stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-        def interrupted(method, path, data=None):
-            result = original(method, path, data)
-            if method == 'PUT' and '/files/' in path and failures:
-                raise failures.pop(0)
-            return result
-
-        self.zenodo.request = interrupted
         with (patch.object(s, 'datetime', wraps=datetime) as clock,
               patch.object(w, 'now', side_effect=lambda: stamp.isoformat())):
             for attempt, label in enumerate([429, 504, 'timeout', 'reset'], start=1):
+                self.zenodo.fail_upload = failures.pop(0)
                 clock.now.return_value = stamp
                 code, result, public = self.ci()
                 self.assertEqual((code, result['processed']), (1, 0))
@@ -1544,6 +1603,9 @@ class ServiceTests(unittest.TestCase):
                 entry = receipt['versions']['1']
                 self.assertEqual((entry['record_id'], entry['phase']), (1, 'uploading'))
                 delivery, = receipt['deliveries'].values()
+                self.assertEqual(delivery['zenodo_request'], 'bucket-file')
+                self.assertEqual(result['failed'][0]['zenodo_request'], 'bucket-file')
+                self.assertFalse(any('zenodo_request' in line for line in public))
                 self.assertEqual(delivery['zenodo_record_id'], entry['record_id'])
                 self.assertEqual(delivery['zenodo_transient_failures'], attempt)
                 calls = list(self.zenodo.calls)
@@ -1562,7 +1624,7 @@ class ServiceTests(unittest.TestCase):
     def test_scheduled_legacy_upload_only_accepts_the_original_transient_error_format(self):
         self.catalog = catalog('alpha')
         self.enqueue()
-        self.zenodo.fail_after = ('PUT', '/deposit/depositions/1')
+        self.zenodo.fail_metadata = ConnectionResetError()
         self.assertEqual(self.ci()[0], 1)
         self.age_creation(7200)
         state = self.state()
@@ -1586,7 +1648,7 @@ class ServiceTests(unittest.TestCase):
     def test_queued_sibling_cannot_bypass_a_failed_upload_clock(self):
         self.catalog = catalog('alpha')
         original = self.enqueue()['request']
-        self.zenodo.fail_after = ('PUT', '/deposit/depositions/1')
+        self.zenodo.fail_metadata = ConnectionResetError()
         self.assertEqual(self.ci()[0], 1)
         s.enqueue(self.catalog, {**request('alpha', 1), 'recover_record': 1}, self.gh)
         calls = list(self.zenodo.calls)
@@ -1604,7 +1666,7 @@ class ServiceTests(unittest.TestCase):
     def test_scheduled_upload_refuses_a_changed_record_or_unknown_submission_state(self):
         self.catalog = catalog('alpha')
         self.enqueue()
-        self.zenodo.fail_after = ('PUT', '/deposit/depositions/1')
+        self.zenodo.fail_metadata = ConnectionResetError()
         self.assertEqual(self.ci()[0], 1)
         self.age_creation(7200)
         state = self.state()
@@ -1651,6 +1713,7 @@ class ServiceTests(unittest.TestCase):
         for attempt, label in enumerate(list(failures), start=1):
             code, result, public = self.ci()
             self.assertEqual((code, result['processed']), (1, 0))
+            self.assertEqual(result['failed'][0]['zenodo_request'], 'read')
             if label == 429:
                 self.assertTrue(public[0].startswith('notes zenodo_class=429 method=GET endpoint=depositions-list '))
                 stamp += timedelta(hours=1)

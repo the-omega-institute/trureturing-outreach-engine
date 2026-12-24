@@ -20,8 +20,8 @@ def _request(operation, evidence):
     return {'schema': 'outreach.owner-drafts.v1', 'operation': operation, **evidence}
 
 
-def native(operation, **evidence):
-    return call_native(_request(operation, evidence),
+def native(operation, *args, **evidence):
+    return call_native(_request(operation, evidence), *args,
                        program='outreach-creation-recovery', label='Owner-draft', input_bound=INPUT_BOUND)
 
 

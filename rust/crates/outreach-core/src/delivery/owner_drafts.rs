@@ -64,9 +64,59 @@ impl<'a> PendingReplies<'a> {
     }
 }
 
+/// Visit replies newest first. Even a resolved or terminal replacement retires
+/// an older failure, while every unfinished selection protects its participants.
+fn unresolved_selection<'a>(
+    row: &'a Value,
+    open: bool,
+    history: &mut BTreeSet<(&'a str, &'a str)>,
+) -> Option<(&'a Value, &'a Value)> {
+    let request = &row["request"];
+    let inputs = &request["inputs"];
+    let record = &inputs["thread_record"];
+    let registry = fallback(&[&inputs["thread_ref"]["thread_id"], &record["id"]]);
+    let owner = &request["owner"];
+    let newest = !nonempty(owner) || !nonempty(registry) || history.insert((s(owner), s(registry)));
+    (record.is_object()
+        && !nonempty(input(row, "thread_id"))
+        && (open || (row["state"] == "failed" && newest)))
+        .then_some((owner, registry))
+}
+
+/// Offline inventory of persistent participant holds, before live Inbox/Sent checks.
+pub fn restage_counts(rows: &[Value]) -> Value {
+    let mut history = BTreeSet::new();
+    let mut counts = BTreeMap::<_, (usize, usize)>::new();
+    for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        let open = crate::mailbox::inbound_task_state(row, false);
+        let Some((owner, registry)) = unresolved_selection(row, open, &mut history) else {
+            continue;
+        };
+        let key = (owner.as_str(), registry.as_str());
+        match s(&row["state"]) {
+            "failed" => counts.entry(key).or_default().0 += 1,
+            "held" => counts.entry(key).or_default().1 += 1,
+            _ => (),
+        }
+    }
+    let groups = counts
+        .into_iter()
+        .map(|((owner, registry), (failed, held))| {
+            object([
+                ("owner", owner.into()),
+                ("registry_thread", registry.into()),
+                ("newest_failed", failed.into()),
+                ("held", held.into()),
+            ])
+        });
+    object([
+        ("read_only", true.into()),
+        ("coverage_checked", false.into()),
+        ("rows", groups.collect()),
+    ])
+}
+
 /// Index every open claimant, even if a different task owns the exact ID.
-/// A failed historical selection also protects its participants until a later
-/// reply for that owner and registry record takes its place.
 fn pending_replies(rows: &[Value]) -> PendingReplies<'_> {
     let mut pending = PendingReplies::default();
     let mut history = BTreeSet::new();
@@ -75,20 +125,11 @@ fn pending_replies(rows: &[Value]) -> PendingReplies<'_> {
         if open {
             pending.add_open(row);
         }
-        let request = &row["request"];
-        let inputs = &request["inputs"];
-        let record = &inputs["thread_record"];
-        let registry = fallback(&[&inputs["thread_ref"]["thread_id"], &record["id"]]);
-        let owner = &request["owner"];
-        let newest =
-            !nonempty(owner) || !nonempty(registry) || history.insert((s(owner), s(registry)));
-        if !record.is_object()
-            || nonempty(input(row, "thread_id"))
-            || !(open || (row["state"] == "failed" && newest))
-        {
+        let Some((owner, _)) = unresolved_selection(row, open, &mut history) else {
             continue;
-        }
+        };
         // Registry IDs cannot be compared to Graph conversation IDs.
+        let record = &row["request"]["inputs"]["thread_record"];
         let mut addresses = crate::builders::thread_addresses(record)
             .filter_map(|a| crate::registry::email(a).ok())
             .peekable();
@@ -120,6 +161,15 @@ pub(super) fn handled_inbound<'a>(
 // A normalized ID is claimed exactly once. A no-reply decision consumes
 // the ID without attributing a restage to it, including across batches.
 type Claims = BTreeMap<String, Option<String>>;
+
+// An earlier task can reach the owner after the newer no-reply has routed.
+// A later source message cannot resolve an owner question, answer or draft.
+fn snapshot_supersedes(review: &Value, claimant: &Value) -> bool {
+    !matches!(
+        s(&claimant["state"]),
+        "awaiting-user" | "decision-recorded" | "owner-draft"
+    ) && ingest::newer_reply(review, claimant)
+}
 
 /// Walk physical arrival order backwards. A staged selection owns its IDs
 /// before hydration, even if resolution failed before learning a conversation.
@@ -206,7 +256,7 @@ fn handled_batch(
                         .get(&id)
                         .into_iter()
                         .flatten()
-                        .find(|other| !ingest::newer_reply(row, other))
+                        .find(|other| !snapshot_supersedes(row, other))
                         .map(|other| s(&other["id"]))
                 }),
             };

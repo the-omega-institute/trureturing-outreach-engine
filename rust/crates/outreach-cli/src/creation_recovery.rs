@@ -110,7 +110,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if request["schema"] == "outreach.owner-drafts.v1" {
-        let response = outreach_core::delivery::owner_drafts::request(&request)?;
+        use outreach_core::delivery::owner_drafts;
+        let response = if request["operation"] == "restage-counts" {
+            let path = std::env::args_os()
+                .nth(1)
+                .ok_or("Missing ledger snapshot")?;
+            let ledger = outreach_ledger::Ledger::open(std::path::Path::new(&path))?;
+            owner_drafts::restage_counts(&ledger.reply_selections()?)
+        } else {
+            owner_drafts::request(&request)?
+        };
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

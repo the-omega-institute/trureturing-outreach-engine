@@ -1675,8 +1675,7 @@ fn cross_conversation_unresolved_stage_thread_blocks_only_its_participants() {
     assert_eq!(check(&case), "awaiting-mailbox");
 }
 
-#[test]
-fn cross_conversation_newer_review_covers_the_earlier_held_reply_in_its_snapshot() {
+fn auto_reply_with_earlier_claim() -> (Value, Vec<Value>, Value) {
     let (mut case, newer, original) = held_auto_reply();
     let mut earlier = newer.clone();
     earlier["id"] = "earlier".into();
@@ -1685,7 +1684,7 @@ fn cross_conversation_newer_review_covers_the_earlier_held_reply_in_its_snapshot
     let inbox = vec![earlier, newer];
     let previous = parsed(
         r#"{
-        "id":"earlier-reply","kind":"reply","state":"held",
+        "id":"earlier-reply","kind":"reply","state":"held","revision":1,
         "request":{"inputs":{"thread_id":"another-thread",
             "latest_inbound_message_id":"<earlier@example.invalid>"}},
         "data":{"hold_kind":"delivery-terminal",
@@ -1696,7 +1695,40 @@ fn cross_conversation_newer_review_covers_the_earlier_held_reply_in_its_snapshot
         .as_array_mut()
         .unwrap();
     rows[1]["data"]["thread_inputs"]["thread"] = inbox.clone().into();
-    rows.insert(1, previous.clone());
+    rows.insert(1, previous);
+    (case, inbox, original)
+}
+
+#[test]
+fn cross_conversation_newer_review_cannot_cover_an_earlier_owner_action() {
+    let (mut case, inbox, _) = auto_reply_with_earlier_claim();
+    let rows = &mut case["initial_rows"]["tasks"]["rows"];
+    rows[1]["data"] = object([]);
+    assert!(outreach_core::ingest::newer_reply(&rows[2], &rows[1]));
+    for state in [
+        "queued",
+        "running",
+        "awaiting-user",
+        "decision-recorded",
+        "owner-draft",
+    ] {
+        case["initial_rows"]["tasks"]["rows"][1]["state"] = state.into();
+        let tables = check_auto_reply(&case, inbox.clone(), vec![]);
+        let letter = &tables["tasks"]["rows"][0];
+        if matches!(state, "queued" | "running") {
+            assert_eq!(letter["state"], "awaiting-mailbox", "{state}");
+        } else {
+            assert_eq!(letter["state"], "held", "{state}");
+            assert_claim(letter, "earlier-reply");
+            assert_eq!(tables["tasks"]["rows"][1]["state"], state);
+        }
+    }
+}
+
+#[test]
+fn cross_conversation_newer_review_covers_the_earlier_held_reply_in_its_snapshot() {
+    let (mut case, inbox, original) = auto_reply_with_earlier_claim();
+    let previous = case["initial_rows"]["tasks"]["rows"][1].clone();
     let tables = check_auto_reply(&case, inbox.clone(), vec![]);
     assert_eq!(tables["tasks"]["rows"][0]["state"], "awaiting-mailbox");
     assert_eq!(tables["tasks"]["rows"][0]["data"], original["data"]);

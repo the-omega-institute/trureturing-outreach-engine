@@ -407,12 +407,17 @@ Their receipt times must be no later than the selected inbound's receipt time.
 The live Inbox must confirm the receipt time and any sender recorded in the
 snapshot. Every unfinished task claiming that ID must predate the reviewed
 task and satisfy `newer_reply(reviewed, claimant)`. This requires a strictly
-later source message in the same conversation. For example, a second inbound
-can put the first automatic reply on a terminal hold. A reviewed `no-reply`
-for the second inbound can then cover both messages without changing the
-first task. A later restage, a claimant in another conversation, or tied or
-missing source times still block that extension. Messages absent from the
-snapshot or without a usable Internet Message-ID still need separate coverage.
+later source message in the same conversation. A claimant in `awaiting-user`,
+`decision-recorded` or `owner-draft` still excludes its message, even if it
+entered that state after the newer task routed to `no-reply`. The owner’s
+question, recorded answer or draft needs its own resolution.
+
+For example, a second inbound can put the first automatic reply on a terminal
+hold. A reviewed `no-reply` for the second inbound can then cover both messages
+without changing the first task. The same applies while the earlier task is
+queued or running. A later restage, a claimant in another conversation, or
+tied or missing source times still block that extension. Messages absent from
+the snapshot or without a usable Internet Message-ID still need separate coverage.
 
 When a historical selection or a restage prevents that release, the
 cross-conversation hold names the claiming task ID. Inspect that task's
@@ -483,8 +488,36 @@ evidence only; cross-conversation reply coverage still requires a reply. Receipt
 context is selected in SQLite and projected to identities, recipients, hashes
 and creation times before native serialization; unrelated ledger data is absent.
 
-Before deployment, list historical rows that pass the recovery policy with the
-read-only inspection command:
+Before deployment, count persistent `stage-thread` holds on a checkpointed,
+standalone copy of the private ledger. From the engine root, set `SNAPSHOT`
+to the copy’s path and run
+
+```sh
+(cd rust && cargo build --locked --release --bin outreach-creation-recovery)
+python3.12 -m managed.control no-reply-restages --ledger "$SNAPSHOT"
+```
+
+The Rust reader opens SQLite read-only and immutable. It rejects copies with
+`-wal` or `-journal` sidecars. Use a consistent backup and leave live files
+in place. The command needs no private configuration, performs no network
+calls and writes only to stdout. Keep the output private.
+
+Each entry in `rows` identifies an `owner` and `registry_thread` with at least
+one unresolved selection. Both counts require a frozen `thread_record` and
+no effective Graph `thread_id`.
+
+- `newest_failed` counts a failed selection only if it is the last reply
+  inserted for that pair. A later resolved or terminal reply for the pair
+  replaces it. Update time and inherited queue priority do not affect the order.
+- `held` counts every unresolved held selection, including older ones.
+
+These counts measure the participant safeguard. They exclude ordinary mailbox
+intake and `stage-inbound` claims on specific message IDs. The command reports
+`coverage_checked: false` because live Inbox and Sent evidence still determines
+which letters would be held.
+
+List historical rows that pass the recovery policy with the read-only
+inspection command
 
 ```sh
 python3.12 -m managed.control owner-draft-recovery

@@ -697,6 +697,33 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         self.assertEqual(box.submit.call_args.args[0]['thread_id'], 'thread-1')
         self.assertEqual(tasks.get(first['id']), previous)
 
+    def test_late_owner_question_blocks_newer_no_reply_snapshot(self):
+        row, reviewed, box = self.prepare(route='auto')
+        tasks = self.ledger.tasks
+        earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>',
+                   'receivedDateTime': '2026-11-03T00:30:00Z',
+                   'body': {'contentType': 'text', 'content': 'Can we meet?'}}
+        self.history[:] = [earlier, self.newer]
+        first = self.add_inbound(earlier, [earlier])
+        routed = self.routed_no_reply(self.newer, self.history)
+        self.assertEqual(tasks.get(first['id'])['state'], 'queued')
+        self.assertTrue(newer_reply(routed, first))
+        self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+        first = tasks.update(first['id'], first['revision'], 'running', {})
+        self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+
+        # The newer task already closed before the earlier task asked the owner.
+        questions = [{'id': 'meeting', 'question': 'Accept the meeting?', 'source_quote': 'Can we meet?',
+                      'evidence_ref': 'fixture:complete-latest-message'}]
+        self.review(first, self.result(first, 'needs-decision', 'owner', questions))
+        self.route()
+        waiting = tasks.get(first['id'])
+        self.assertEqual(waiting['state'], 'awaiting-user')
+        self.assertTrue(newer_reply(routed, waiting))
+        self.assert_claim(self.deliver(row, box), box, waiting)
+        self.assertEqual(tasks.get(first['id']), waiting)
+        self.assertEqual(tasks.get(routed['id']), routed)
+
     def test_older_open_reply_blocks_snapshot_extension_across_batches(self):
         row, reviewed, box = self.prepare(route='auto')
         # Earlier task, tied receipt times. The snapshot alone would cover
@@ -744,14 +771,19 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         for i in range(10):
             self.add_inbound({**earlier, 'id': f'duplicate-{i}'})
         routed = self.routed_no_reply(self.newer, self.history)
-        for thread, covered in [('other', False), ('thread-2', True)]:
-            staged = tasks.update(staged['id'], staged['revision'], 'held',
+        for state, thread, covered in [('held', 'other', False), ('held', 'thread-2', True),
+                                       ('awaiting-user', 'thread-2', False),
+                                       ('decision-recorded', 'thread-2', False),
+                                       ('owner-draft', 'thread-2', False)]:
+            staged = tasks.update(staged['id'], staged['revision'], state,
                                   {'thread_inputs': {**hydrated, 'thread_id': thread}})
+            self.assertEqual(newer_reply(routed, staged), thread == 'thread-2')
             expected = owner_drafts.native('handled-inbound', rows=tasks.all(),
                                            workflow=routed['request']['workflow_hash'])
-            self.assertEqual(earlier['internetMessageId'] in expected['thread-2'], covered)
-            with (self.subTest(thread=thread), patch.object(owner_drafts, 'INPUT_BOUND', 2500),
+            with (self.subTest(state=state, thread=thread), patch.object(owner_drafts, 'INPUT_BOUND', 2500),
                   patch.object(owner_drafts, 'native', wraps=owner_drafts.native) as native):
+                self.assertIs(expected['thread-2'][self.newer['internetMessageId']], True)
+                self.assertEqual(earlier['internetMessageId'] in expected['thread-2'], covered)
                 self.assertEqual(owner_drafts.handled_inbound(tasks), expected)
                 self.assertGreater(sum(bool(call.kwargs['open']) for call in native.call_args_list), 1)
                 self.assertNotIn('x' * 8000, str(native.call_args_list))

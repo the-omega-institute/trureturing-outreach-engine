@@ -444,6 +444,11 @@ impl Ledger {
     pub fn pool_rows(&self) -> Result<Vec<Value>> {
         self.projected_rows(include_str!("pool_rows.sql"), false)
     }
+    /// Preserve physical arrival order and all replacements, including resolved
+    /// and terminal replies. No participant addresses, reports or thread bodies.
+    pub fn reply_selections(&self) -> Result<Vec<Value>> {
+        self.json_rows(include_str!("reply_selections.sql"))
+    }
     fn projected_rows(&self, sql: &str, owner: bool) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare(sql)?;
         let mut rows = stmt.query([])?;

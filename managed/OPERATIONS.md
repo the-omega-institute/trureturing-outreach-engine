@@ -371,20 +371,39 @@ never authorize mail; the current gates still precede any subsequent write.
 
 For automatic replies, the most recently added reply task for each normalized
 Internet Message-ID owns the decision, even before its conversation is known.
-Delivery checks the effective `latest_inbound_message_id` and, for unfinished
-tasks, the original `thread_ref.internetMessageIds`. A queued or held
-`stage-inbound` request therefore reopens the message immediately. An
-`approved` task still has to pass routing. Only a task routed to `no-reply`
-with that outcome and a current PASS bound to its exact result and workflow
-can clear the block in the matching conversation.
+Delivery checks the effective `latest_inbound_message_id`. A `no-reply`
+decision can clear the block only in the matching conversation, after routing
+to `no-reply` with that outcome and a current PASS bound to the exact result
+and workflow. An `approved` task still has to pass routing.
+
+Both staging commands can reopen work before Graph hydration.
+
+- `stage-inbound` immediately claims the selected Internet Message-ID in
+  `thread_ref.internetMessageIds`, including while queued or held.
+- `stage-thread` also claims its recorded IDs, but `last_in` and `last_out`
+  can predate the new message or contain only local ROWIDs. While a reply task
+  with a `thread_record` is unfinished and lacks an effective Graph `thread_id`,
+  delivery ignores `no-reply` coverage for the frozen correspondent,
+  co-correspondents and `mail_match.emails`. This includes `credit-wait`.
+  The registry ID in `thread_ref.thread_id` does not establish a Graph
+  conversation. If the record has no usable addresses, this safeguard applies
+  to automatic replies with the same task owner.
+
+Unfinished tasks retain their original `thread_ref.internetMessageIds`.
+If either selection fails before hydration, its explicit IDs still take
+precedence over older decisions until newer work claims them. The broader
+participant safeguard ends on hydration or when the task leaves the unfinished
+states. A later actual Sent message still provides independent coverage.
 
 The same decision covers earlier incoming messages in that conversation
 when the reviewed thread snapshot contains both them and the selected inbound.
 Their receipt times must be no later than the selected inbound's receipt time.
 The live Inbox must confirm the receipt time and any sender recorded in the
-snapshot. A later restage of any of those messages takes precedence. Messages
-absent from the snapshot, in another conversation or without a usable Internet
-Message-ID still need separate coverage.
+snapshot. The snapshot cannot cover an ID claimed by any unfinished reply
+task, even an older one that is `held` or `awaiting-mailbox`. A later restage
+also takes precedence. Messages absent from the snapshot, in another
+conversation or without a usable Internet Message-ID still need separate
+coverage.
 
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after

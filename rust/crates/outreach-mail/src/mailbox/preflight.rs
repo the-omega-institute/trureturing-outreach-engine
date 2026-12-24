@@ -224,6 +224,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         }
         let owner_draft = &request["owner_draft"];
         let handled = &request["handled_inbound"];
+        let unresolved = array(&request["unresolved_reply_recipients"]);
         let team: BTreeSet<_> = array(&self.settings["team_addresses"])
             .iter()
             .map(|a| folded(s(a)))
@@ -237,6 +238,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .filter(|a| a != account && !team.contains(a))
             .collect();
         for recipient in wanted {
+            let allow_no_reply = !unresolved.iter().any(|a| a == &recipient);
             let history = self.history(&recipient, false)?;
             let rows = array(&history);
             let replied: Vec<_> = rows
@@ -291,7 +293,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     let at = checked_instant(&r["receivedDateTime"])?;
                     if at <= since
                         || replied.iter().any(|sent| *sent > at)
-                        || delivery::owner_drafts::handles_inbound(handled, r, at)
+                        || (allow_no_reply
+                            && delivery::owner_drafts::handles_inbound(handled, r, at))
                     {
                         continue;
                     }

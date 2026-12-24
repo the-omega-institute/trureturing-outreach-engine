@@ -1534,13 +1534,13 @@ fn staged_inbound(id: &str) -> Value {
 }
 
 #[test]
-fn cross_conversation_queued_and_held_stage_inbound_restages_block_before_hydration() {
+fn cross_conversation_stage_inbound_claim_survives_failure_until_replaced() {
     let (mut case, newer, _) = held_auto_reply();
     case["initial_rows"]["tasks"]["rows"]
         .as_array_mut()
         .unwrap()
         .push(staged_inbound(" remark@example.invalid "));
-    for state in ["queued", "held"] {
+    for state in ["queued", "held", "failed"] {
         let restage = &mut case["initial_rows"]["tasks"]["rows"][2];
         restage["state"] = state.into();
         if state == "held" {
@@ -1552,6 +1552,75 @@ fn cross_conversation_queued_and_held_stage_inbound_restages_block_before_hydrat
             "{state}"
         );
     }
+    // A later exact decision can still replace the failed selection.
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    assert_eq!(
+        check_auto_reply(&case, vec![newer], vec![])["tasks"]["rows"][0]["state"],
+        "awaiting-mailbox"
+    );
+}
+
+#[test]
+fn cross_conversation_unresolved_stage_thread_blocks_only_its_participants() {
+    let (mut case, newer, original) = held_auto_reply();
+    let check = |case: &Value| {
+        check_auto_reply(case, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"].clone()
+    };
+    let mut staged = parsed(
+        r#"{
+        "id":"historical","kind":"reply","state":"queued","data":{},
+        "request":{"owner":"contact-a","inputs":{
+            "thread_record":{"id":"history"},
+            "thread_ref":{"thread_id":"history","internetMessageIds":["<older@example.invalid>"]}
+        }}
+    }"#,
+    );
+    let recipient = s(&newer["from"]["emailAddress"]["address"]).to_uppercase();
+    let participant = object([("email", format!(" {recipient} ").into())]);
+    staged["request"]["inputs"]["thread_record"]["correspondent"] = participant.clone();
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(staged);
+    assert_eq!(check(&case), "held");
+    let mut sent = message(&original["data"]["result"]["packet"]);
+    sent["isDraft"] = false.into();
+    sent["conversationId"] = newer["conversationId"].clone();
+    assert_eq!(
+        check_auto_reply(&case, vec![newer.clone()], vec![sent])["tasks"]["rows"][0]["state"],
+        "awaiting-mailbox"
+    );
+
+    let staged = &mut case["initial_rows"]["tasks"]["rows"][2];
+    staged["state"] = "credit-wait".into();
+    let inputs = &mut staged["request"]["inputs"];
+    inputs["thread_ref"]["internetMessageIds"] = Value::Array(vec![]);
+    inputs["thread_record"]["last_in"] = object([("ROWID", 42.into())]);
+    inputs["thread_record"]["correspondent"]["email"] = "other@example.invalid".into();
+    assert_eq!(check(&case), "awaiting-mailbox");
+    for field in ["co_correspondents", "mail_match"] {
+        let mut changed = case.clone();
+        let record =
+            &mut changed["initial_rows"]["tasks"]["rows"][2]["request"]["inputs"]["thread_record"];
+        record[field] = if field == "mail_match" {
+            object([("emails", vec![recipient.clone()].into())])
+        } else {
+            vec![participant.clone()].into()
+        };
+        assert_eq!(check(&changed), "held", "{field}");
+        changed["initial_rows"]["tasks"]["rows"][2]["data"]["thread_inputs"] =
+            object([("thread_id", "resolved-elsewhere".into())]);
+        assert_eq!(check(&changed), "awaiting-mailbox");
+    }
+    // Older records can lack addresses. Scope that fallback to the same owner.
+    case["initial_rows"]["tasks"]["rows"][2]["request"]["inputs"]["thread_record"] =
+        object([("id", "history".into())]);
+    assert_eq!(check(&case), "held");
+    case["initial_rows"]["tasks"]["rows"][2]["request"]["owner"] = "other".into();
+    assert_eq!(check(&case), "awaiting-mailbox");
 }
 
 #[test]
@@ -1569,6 +1638,16 @@ fn cross_conversation_no_reply_covers_only_earlier_inbox_messages_in_its_snapsho
     case["initial_rows"]["tasks"]["rows"][1]["data"]["thread_inputs"]["thread"] =
         inbox.clone().into();
     assert_eq!(check(&case), "awaiting-mailbox");
+    let mut open = case.clone();
+    let mut previous = staged_inbound(" earlier@example.invalid ");
+    previous["state"] = "held".into();
+    open["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, previous);
+    assert_eq!(check(&open), "held");
+    open["initial_rows"]["tasks"]["rows"][1]["state"] = "superseded".into();
+    assert_eq!(check(&open), "awaiting-mailbox");
     for (field, value) in [
         ("conversationId", "unrelated".into()),
         (

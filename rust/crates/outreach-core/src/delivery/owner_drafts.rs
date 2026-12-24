@@ -21,42 +21,89 @@ pub fn held_candidate(row: &Value) -> bool {
         && row["data"]["hold_kind"] == "delivery-terminal"
         && newer_elsewhere(s(&row["data"]["hold_reason"]))
 }
-/// Walk physical arrival order backwards. A staged selection owns its IDs
-/// before hydration, even when we don't know its conversation yet.
-pub(super) fn handled_inbound(rows: &[Value], workflow: &Value) -> Result<Value> {
-    handled_batch(rows, &mut BTreeSet::new(), |row| {
-        transitions::review_current(row, workflow)
-    })
+// Match effective_inputs without copying potentially large thread bodies.
+fn input<'a>(row: &'a Value, key: &str) -> &'a Value {
+    row["data"]["thread_inputs"]
+        .get(key)
+        .unwrap_or(&row["request"]["inputs"][key])
 }
 
+fn referenced_ids(row: &Value) -> impl Iterator<Item = String> {
+    array(&row["request"]["inputs"]["thread_ref"]["internetMessageIds"])
+        .iter()
+        .filter_map(message_id)
+}
+
+#[derive(Default)]
+pub(super) struct PendingReplies {
+    ids: BTreeSet<String>,
+    pub(super) recipients: BTreeSet<String>,
+    pub(super) unaddressed_owners: BTreeSet<String>,
+}
+
+/// Open work can predate a reviewed snapshot. Collect it independently of
+/// creation order, without changing the newest-task rule for exact decisions.
+fn pending_replies(rows: &[Value]) -> PendingReplies {
+    let mut pending = PendingReplies::default();
+    for row in rows
+        .iter()
+        .filter(|r| r["kind"] == "reply" && crate::mailbox::inbound_task_state(r, false))
+    {
+        pending.ids.extend(referenced_ids(row));
+        pending
+            .ids
+            .extend(message_id(input(row, "latest_inbound_message_id")));
+        let request = &row["request"];
+        let record = &request["inputs"]["thread_record"];
+        if record.is_object() && !nonempty(input(row, "thread_id")) {
+            // A registry thread_id is not a Graph conversation. Even the
+            // record's latest known receipt can predate the reopened message.
+            let mut addresses = crate::builders::thread_addresses(record)
+                .filter_map(|a| crate::registry::email(a).ok())
+                .peekable();
+            // An ID-only record can be scoped to the owner of the letter.
+            if addresses.peek().is_none() && nonempty(&request["owner"]) {
+                pending
+                    .unaddressed_owners
+                    .insert(s(&request["owner"]).to_owned());
+            }
+            pending.recipients.extend(addresses);
+        }
+    }
+    pending
+}
+
+pub(super) fn handled_inbound(rows: &[Value], workflow: &Value) -> Result<(Value, PendingReplies)> {
+    let pending = pending_replies(rows);
+    let handled = handled_batch(rows, &mut BTreeSet::new(), &pending.ids, |row| {
+        transitions::review_current(row, workflow)
+    })?;
+    Ok((handled, pending))
+}
+
+/// Walk physical arrival order backwards. A staged selection owns its IDs
+/// before hydration, even if resolution failed before learning a conversation.
 fn handled_batch(
     rows: &[Value],
     seen: &mut BTreeSet<String>,
+    open: &BTreeSet<String>,
     reviewed: impl Fn(&Value) -> Result<bool>,
 ) -> Result<Value> {
     let mut handled = object([]);
     for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
-        if crate::mailbox::inbound_task_state(row, false) {
-            seen.extend(
-                array(&row["request"]["inputs"]["thread_ref"]["internetMessageIds"])
-                    .iter()
-                    .filter_map(message_id),
-            );
+        let thread = input(row, "thread_id");
+        if crate::mailbox::inbound_task_state(row, false)
+            || (row["state"] == "failed" && !nonempty(thread))
+        {
+            seen.extend(referenced_ids(row));
         }
-        // Read only the effective target, without cloning thread bodies.
-        let input = |key: &str| {
-            row["data"]["thread_inputs"]
-                .get(key)
-                .unwrap_or(&row["request"]["inputs"][key])
-        };
-        let Some(message) = message_id(input("latest_inbound_message_id")) else {
+        let Some(message) = message_id(input(row, "latest_inbound_message_id")) else {
             continue;
         };
-        let thread = input("thread_id");
         if !seen.insert(message.clone())
             || row["state"] != "no-reply"
             || !nonempty(thread)
-            || input("reply_source_direction") == "outgoing"
+            || input(row, "reply_source_direction") == "outgoing"
             || row["data"]["result"]["outcome"] != "no-reply"
             || !reviewed(row)?
         {
@@ -67,7 +114,7 @@ fn handled_batch(
 
         // Intake selects one latest inbound per conversation. Only extend
         // that decision to dated messages actually in this task's snapshot.
-        let snapshot = array(input("thread")).iter().filter(|m| {
+        let snapshot = array(input(row, "thread")).iter().filter(|m| {
             m["conversationId"] == *thread
                 && !truth(&m["isDraft"])
                 && (m["folder"].is_null() || m["folder"] == "inbox")
@@ -82,6 +129,7 @@ fn handled_batch(
         };
         for item in snapshot {
             if let Some(id) = message_id(&item["internetMessageId"])
+                && !open.contains(&id)
                 && gates::instant_micros(&item["receivedDateTime"]).is_some_and(|at| at <= cutoff)
                 && seen.insert(id.clone())
             {
@@ -615,19 +663,28 @@ fn close(q: &Value) -> Result<Value> {
     ]))
 }
 
+fn inbound_claims(ids: &Value, label: &str) -> Result<BTreeSet<String>> {
+    ids.as_array()
+        .and_then(|ids| ids.iter().map(message_id).collect::<Option<_>>())
+        .ok_or_else(|| outreach_canon::Error::new(format!("Invalid {label} inbound claims")))
+}
+
 pub fn request(q: &Value) -> outreach_canon::Result<Value> {
     match s(&q["operation"]) {
         "close" => Ok(close(q).unwrap_or_else(|e| object([("error", string(e.to_string()))]))),
         "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
-        "handled-inbound" => handled_inbound(array(&q["rows"]), &q["workflow"]),
+        "handled-inbound" => Ok(handled_inbound(array(&q["rows"]), &q["workflow"])?.0),
         "handled-inbound-batch" => {
             // Bounded adapter batches carry forward all claims, including
             // unresolved restages that contributed no positive decision.
-            let mut seen = q["newer"]
-                .as_array()
-                .and_then(|ids| ids.iter().map(message_id).collect::<Option<BTreeSet<_>>>())
-                .ok_or_else(|| outreach_canon::Error::new("Invalid newer inbound claims"))?;
-            let handled = handled_batch(array(&q["rows"]), &mut seen, |row| {
+            let mut seen = inbound_claims(&q["newer"], "newer")?;
+            let rows = array(&q["rows"]);
+            let mut pending = pending_replies(rows);
+            // Older open tasks can live in another projection batch.
+            if let Some(open) = q.get("open") {
+                pending.ids.extend(inbound_claims(open, "open")?);
+            }
+            let handled = handled_batch(rows, &mut seen, &pending.ids, |row| {
                 transitions::review_current_with_digest(row, &q["workflow"], || {
                     let hash = &row["result_digest"];
                     require(
@@ -640,6 +697,14 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
             Ok(object([
                 ("handled", handled),
                 ("claimed", seen.into_iter().map(string).collect()),
+                (
+                    "recipients",
+                    pending.recipients.into_iter().map(string).collect(),
+                ),
+                (
+                    "unaddressed_owners",
+                    pending.unaddressed_owners.into_iter().map(string).collect(),
+                ),
             ]))
         }
         "context" => context(array(&q["rows"])),
@@ -709,6 +774,46 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_claims_include_the_effective_target_and_staged_ids() {
+        let mut row = outreach_canon::parse(
+            r#"{
+            "kind":"reply","state":"held",
+            "request":{"inputs":{"latest_inbound_message_id":"obsolete@example.invalid",
+                "thread_ref":{"internetMessageIds":[" ref@example.invalid ","ROWID"]}}},
+            "data":{"thread_inputs":{"latest_inbound_message_id":"earlier@example.invalid"}}
+        }"#,
+        )
+        .unwrap();
+        for state in ["held", "awaiting-mailbox"] {
+            row["state"] = string(state);
+            let pending = pending_replies(std::slice::from_ref(&row));
+            assert_eq!(
+                pending.ids,
+                BTreeSet::from([
+                    "<earlier@example.invalid>".into(),
+                    "<ref@example.invalid>".into()
+                ])
+            );
+        }
+        row["state"] = string("failed");
+        assert!(pending_replies(&[row]).ids.is_empty());
+    }
+
+    #[test]
+    fn projected_claims_reject_unusable_message_ids() {
+        let mut q = object([
+            ("operation", string("handled-inbound-batch")),
+            ("newer", Value::Array(vec![])),
+            ("open", Value::Array(vec![])),
+        ]);
+        for key in ["open", "newer"] {
+            q[key] = vec![string("ROWID")].into();
+            assert!(request(&q).is_err());
+            q[key] = Value::Array(vec![]);
+        }
+    }
+
     fn fixture() -> (Value, Value, Value) {
         let p = object([
             ("sender", string("sender@example.invalid")),

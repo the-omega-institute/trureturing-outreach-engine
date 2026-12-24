@@ -4560,5 +4560,43 @@
   ],
   "test_mailbox_triage.TriageTests.test_undated_retained_superseded_relisted_with_answer": [
     "intake-test_mailbox_triage-TriageTests-test_undated_retained_superseded_relisted_with_answer-1"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_auto_replies_recover_in_order_after_separate_no_reply_pass": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-3",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-4",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-5",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-6",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_replies_recover_in_order_after_separate_no_reply_pass-7"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_failed_stage_inbound_restage_blocks_until_a_new_decision": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_failed_stage_inbound_restage_blocks_until_a_new_decision-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_failed_stage_inbound_restage_blocks_until_a_new_decision-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_failed_stage_inbound_restage_blocks_until_a_new_decision-3"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_held_stage_inbound_restage_blocks_recovery_and_send": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_held_stage_inbound_restage_blocks_recovery_and_send-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_held_stage_inbound_restage_blocks_recovery_and_send-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_held_stage_inbound_restage_blocks_recovery_and_send-3"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_no_reply_does_not_change_owner_draft_coverage": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_no_reply_does_not_change_owner_draft_coverage-1"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_older_open_reply_blocks_snapshot_extension_across_batches": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_older_open_reply_blocks_snapshot_extension_across_batches-1"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_queued_stage_inbound_restage_blocks_recovery_and_send": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_queued_stage_inbound_restage_blocks_recovery_and_send-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_queued_stage_inbound_restage_blocks_recovery_and_send-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_queued_stage_inbound_restage_blocks_recovery_and_send-3"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_stage_thread_rowid_only_blocks_until_resolved": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_rowid_only_blocks_until_resolved-1"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_stage_thread_stale_selection_blocks_recovery_and_send": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-3"
   ]
 }

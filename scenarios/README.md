@@ -56,6 +56,21 @@ Native-only tests retain local subprocess/writer injection and the synthetic
 creation times and eight-receipt read limit in both adapters. The extractor
 preserves fixtures for other phases that share a source test.
 
+Automatic reply cases exercise the native `handled-inbound-batch` operation in
+Python replay and compare preflight requests, effects and ledger changes with
+the full Rust walk. They cover recovery after a reviewed `no-reply`, queued,
+held and failed `stage-inbound` selections, historical selections with stale
+IDs or only a ROWID, open tasks for earlier messages in a snapshot and
+unchanged owner-draft coverage. Refresh these cases with
+
+```sh
+python3.12 scenarios/extract_pool_delivery.py \
+  --test stage_inbound_restage_blocks --test test_stage_thread_stale_selection \
+  --test test_stage_thread_rowid_only --test test_older_open_reply_blocks \
+  --test test_auto_replies_recover_in_order_after_separate_no_reply_pass \
+  --test test_no_reply_does_not_change_owner_draft_coverage
+```
+
 Round-three cases use the production triage-parent structure, including terminal
 continuations and recorded restage decisions. They cover live confirmation of
 header-only drafts, the shared eight-message read bound, retryable unsent
@@ -124,10 +139,10 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,347 scenarios**, including 36 admission cases, 220 collection
+There are **3,394 scenarios**, including 36 admission cases, 220 collection
 cases and 284 pure mail presentation cases in `mail-html.json`. The Python
 runner also checks 95 native note-chain contracts and 23 bridge sequences,
-for **3,465 checks** in total. Refresh the mail presentation cases with
+for **3,512 checks** in total. Refresh the mail presentation cases with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
 `mail_html_scenarios` example without changing the core dependency graph. The
@@ -165,7 +180,7 @@ formalization requests and prior-work issues. The original source suites are:
 | `test_draft_revision` | 22 | 53 |
 | `test_stale_owner_draft` | 31 | 99 |
 | `test_thread_staging` | 34 | 61 |
-| `test_thread_recipients` | 5 | 5 |
+| `test_thread_recipients` | 24 | 62 |
 | `test_reviewer_edit` | 1 | 5 |
 | `test_engine_split.MathesisOnceTest` | 2 | 5 |
 | Independent-review regressions | 3 | 49 |

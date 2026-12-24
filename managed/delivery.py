@@ -149,17 +149,19 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
 
 def _mailbox_request(row, tasks):
     from .thread_staging import effective_inputs
-    from .owner_drafts import native, context_rows, handled_inbound
+    from .owner_drafts import native, context_rows, inbound_context
     request={**row['request'],'inputs':effective_inputs(row)}
     request.pop('owner_draft',None)
     request.pop('handled_inbound',None)
+    request.pop('unresolved_reply_recipients',None)
     if row['state']=='owner-draft':
         request['owner_draft']=native('context',rows=context_rows(tasks))
         introductions=context_rows(tasks,kind='firstcontact')
         if introductions:
             request['owner_draft']['introduction_drafts']=native('context',rows=introductions)['saved_replies']
-    elif row['kind']=='reply' and (handled:=handled_inbound(tasks)):
-        request['handled_inbound']=handled
+    elif row['kind']=='reply':
+        packet = row['data'].get('packet_override') or row['data']['result']['packet']
+        request.update(inbound_context(tasks, request['owner'], _packet_addresses(packet)))
     return request
 
 

@@ -72,6 +72,15 @@ fn operator(s: &str) -> String {
         format!("\nOperator instructions: {s}")
     }
 }
+/// The frozen addresses used both to stage a historical selection and to
+/// protect its participants until Graph resolves the conversation.
+pub(crate) fn thread_addresses(record: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(&record["correspondent"])
+        .chain(array(&record["co_correspondents"]))
+        .map(|person| &person["email"])
+        .filter(|email| truth(email))
+        .chain(array(&record["mail_match"]["emails"]))
+}
 pub fn thread(
     id: &str,
     kind: &str,
@@ -88,17 +97,9 @@ pub fn thread(
         .find(|r| r["id"] == id)
         .ok_or_else(|| Error::new(format!("Unknown historical thread: {id}")))?;
     let persons = crate::registry::people(&env.tables)?;
-    let mut addresses = BTreeSet::new();
-    for person in
-        std::iter::once(&record["correspondent"]).chain(array(&record["co_correspondents"]))
-    {
-        if truth(&person["email"]) {
-            addresses.insert(crate::registry::email(&person["email"])?);
-        }
-    }
-    for a in array(&record["mail_match"]["emails"]) {
-        addresses.insert(crate::registry::email(a)?);
-    }
+    let addresses = thread_addresses(record)
+        .map(crate::registry::email)
+        .collect::<Result<BTreeSet<_>>>()?;
     let primary = crate::registry::email(&record["correspondent"]["email"])?;
     let person = persons
         .iter()

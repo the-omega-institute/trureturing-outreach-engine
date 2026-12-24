@@ -174,12 +174,14 @@ fn num(v: &Value) -> f64 {
 fn check(ok: bool, reason: &str) -> StageResult<()> {
     Ok(validation::require(ok, reason)?)
 }
-fn packet(row: &Value) -> Value {
+fn packet_ref(row: &Value) -> &Value {
     fallback(&[
         &row["data"]["packet_override"],
         &row["data"]["result"]["packet"],
     ])
-    .clone()
+}
+fn packet(row: &Value) -> Value {
+    packet_ref(row).clone()
 }
 fn addresses(packet: &Value) -> BTreeSet<String> {
     array(&packet["to"])
@@ -792,6 +794,7 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
     request["inputs"] = results::effective_inputs(row);
     remove(&mut request, "owner_draft");
     remove(&mut request, "handled_inbound");
+    remove(&mut request, "unresolved_reply_recipients");
     if row["state"] == "owner-draft" {
         let projected = rows
             .iter()
@@ -811,9 +814,17 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
                 owner_drafts::context(&introductions)?["saved_replies"].clone();
         }
     } else if row["kind"] == "reply" {
-        let handled = owner_drafts::handled_inbound(rows, &(r.environment.workflow)("reply")?)?;
-        if truth(&handled) {
+        let (handled, mut pending) =
+            owner_drafts::handled_inbound(rows, &(r.environment.workflow)("reply")?)?;
+        if truth(&handled) && !pending.unaddressed_owners.contains(s(&request["owner"])) {
             request["handled_inbound"] = handled;
+            // Keep unrelated historical participants out of this mailbox call.
+            let recipients = addresses(packet_ref(row));
+            pending.recipients.retain(|a| recipients.contains(a));
+            if !pending.recipients.is_empty() {
+                request["unresolved_reply_recipients"] =
+                    pending.recipients.into_iter().map(string).collect();
+            }
         }
     }
     Ok(request)

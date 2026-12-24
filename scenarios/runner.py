@@ -227,7 +227,8 @@ def execute(case, *, capture=False):
                         and request.get('operation') in {'pending', 'submission-budget'}):
                     return native_run(args, *a, **kw)
                 if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.owner-drafts.v1'
-                        and request.get('operation') in {'context', 'covered', 'recover', 'defer', 'handled-inbound'}):
+                        and request.get('operation') in {'context', 'covered', 'recover', 'defer',
+                                                         'handled-inbound', 'handled-inbound-batch'}):
                     return native_run(args, *a, **kw)
                 if (case['stage'] == 'delivery' and request.get('schema') == 'outreach.shortnote-reopen.v1'
                         and request.get('operation') == 'attachment-gate'):

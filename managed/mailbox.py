@@ -912,13 +912,15 @@ class GraphMailbox:
                                             incoming.get('conversationId'))
 
     def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None,
-                                    source_date='receivedDateTime', handled_inbound=None):
+                                    source_date='receivedDateTime', handled_inbound=None,
+                                    unresolved_reply_recipients=()):
         """Block a reply when a recipient wrote again in another conversation.
 
         Exchange may file a Gmail reply as a new conversation. A draft written
         against the older thread would then ignore the newest message. A later
         Sent handles that message. Automatic replies also recognize a routed
-        no-reply and earlier messages in its reviewed snapshot. A saved owner
+        no-reply and earlier messages in its reviewed snapshot unless this
+        recipient has an unresolved historical selection. A saved owner
         reply in the separate conversation covers it only while saving an owner draft.
         """
         if self.settings.get('cross_conversation_guard') is not True:
@@ -929,6 +931,7 @@ class GraphMailbox:
         since = instant(latest[source_date])
         primary = {a.casefold() for a in packet['to']}
         for recipient in sorted({a.casefold() for a in packet['to'] + packet['cc']} - team - {account}):
+            decisions = {} if recipient in unresolved_reply_recipients else (handled_inbound or {})
             rows = self.recipient_history(recipient)
             replied = [instant(r['sentDateTime']) for r in rows
                        if r.get('folder') == 'sentitems' and not r.get('isDraft') and r.get('sentDateTime')]
@@ -957,7 +960,7 @@ class GraphMailbox:
                         or not row.get('receivedDateTime')):
                     continue
                 at = instant(row['receivedDateTime'])
-                handled = (handled_inbound or {}).get(row.get('conversationId'), {})
+                handled = decisions.get(row.get('conversationId'), {})
                 evidence = handled.get(normalize_message_id(row.get('internetMessageId')))
                 require(at <= since or any(sent > at for sent in replied)
                         or evidence is True
@@ -1048,7 +1051,8 @@ class GraphMailbox:
             require(latest['internetMessageId'] == packet['latest_inbound_message_id'],
                     'A newer incoming message requires a new reply/review')
             self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'),
-                                              source_date, request.get('handled_inbound'))
+                                              source_date, request.get('handled_inbound'),
+                                              request.get('unresolved_reply_recipients', ()))
             exception = reply_recipient_exception(packet, latest, account, rows,
                                                   self.settings.get('team_addresses', ()), converted)
             from .registry import mail_thread_contacts

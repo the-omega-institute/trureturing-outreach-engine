@@ -1,4 +1,5 @@
 """Mechanical SQLite/evidence adapter to Rust's owner-draft policy."""
+from collections import deque
 import json
 import sys
 from urllib.error import HTTPError
@@ -131,8 +132,8 @@ def context_rows(tasks, kind='reply'):
     return result
 
 
-def _inbound_rows(tasks):
-    """Read newest first and fetch bulky review evidence only for the newest target."""
+def _inbound_targets(tasks):
+    """Index open IDs across all batches, retaining only compact target metadata."""
     from .thread_staging import INBOUND_STATES, inbound_tasks, normalize_message_id
 
     def field(key):
@@ -142,14 +143,55 @@ def _inbound_rows(tasks):
 
     targets = tasks.db.execute(f"""
         SELECT id,kind,state,
-          json_object('workflow_hash',json_extract(request,'$.workflow_hash'),'inputs',json_object(
+          json_object('workflow_hash',json_extract(request,'$.workflow_hash'),
+              'owner',json_extract(request,'$.owner'),'inputs',json_object(
               'thread_id',{field('thread_id')},'latest_inbound_message_id',{field('latest_inbound_message_id')},
               'reply_source_direction',{field('reply_source_direction')},
+              'thread_record',CASE WHEN json_type(request,'$.inputs.thread_record')='object' THEN
+                  json_object('correspondent',json_object('email',
+                      json_extract(request,'$.inputs.thread_record.correspondent.email')),
+                    'co_correspondents',json((SELECT json_group_array(json_object('email',json_extract(c.value,'$.email')))
+                      FROM json_each(request,'$.inputs.thread_record.co_correspondents') AS c WHERE c.type='object'
+                      AND json_type(request,'$.inputs.thread_record.co_correspondents')='array')),
+                    'mail_match',json_object('emails',json_extract(request,'$.inputs.thread_record.mail_match.emails')))
+                  END,
               'thread_ref',json_object('internetMessageIds',
                   json_extract(request,'$.inputs.thread_ref.internetMessageIds')))) AS request,
           '{{}}' AS data
         FROM tasks WHERE kind='reply' ORDER BY rowid DESC
     """)
+    projected, open_ids, rows = set(), set(), deque()
+    for target in targets:
+        row = tasks._decode(target)
+        inputs = row['request']['inputs']
+        unfinished = row['state'] in INBOUND_STATES
+        resolved = isinstance(inputs['thread_id'], str) and inputs['thread_id'].strip()
+        historical = unfinished and not resolved and inputs['thread_record'] is not None
+        if not historical:
+            inputs.pop('thread_record')
+            row['request'].pop('owner')
+        if unfinished:
+            ids = set(inbound_tasks([row]))
+            open_ids.update(ids)
+        else:
+            latest = normalize_message_id(inputs['latest_inbound_message_id'])
+            ids = {latest} if latest else set()
+            if row['state'] == 'failed' and not resolved:
+                refs = inputs['thread_ref']['internetMessageIds']
+                if isinstance(refs, list):
+                    ids.update(filter(None, map(normalize_message_id, refs)))
+            else:
+                inputs.pop('thread_ref')
+        # A historical record can have only a ROWID, or repeat known IDs.
+        # Its participants still matter independently of ID ownership.
+        if ids <= projected and not historical:
+            continue
+        projected.update(ids)
+        rows.append(row)
+    return rows, open_ids
+
+
+def _inbound_rows(tasks, targets):
     # Project only the binding fields and message metadata. Hash the original
     # result before trimming it, even if a single report exceeds the wire bound.
     evidence = """
@@ -174,33 +216,23 @@ def _inbound_rows(tasks):
              THEN json_extract(request,'$.inputs.thread') ELSE '[]' END) AS m WHERE m.type='object') AS thread
         FROM tasks WHERE id=? AND json_extract(data,'$.result.outcome')='no-reply'
     """
-    projected = set()
-    for target in targets:
-        row = tasks._decode(target)
-        inputs = row['request']['inputs']
-        if row['state'] in INBOUND_STATES:
-            ids = set(inbound_tasks([row]))
-        else:
-            inputs.pop('thread_ref')
-            latest = normalize_message_id(inputs['latest_inbound_message_id'])
-            ids = {latest} if latest else set()
-        if ids <= projected:
-            continue
-        projected.update(ids)
+    # Do not retain projected snapshots from already processed batches.
+    while targets:
+        row = targets.popleft()
         if row['state'] == 'no-reply':
             record = tasks.db.execute(evidence, (row['id'],)).fetchone()
             if record:
                 result = json.loads(record['result'])
                 row['result_digest'] = digest(result)
                 row['data'] = {**json.loads(record['binding']), 'result': {'outcome': result['outcome']}}
-                inputs['thread'] = json.loads(record['thread'])
+                row['request']['inputs']['thread'] = json.loads(record['thread'])
         yield row
 
 
-def _inbound_batches(tasks):
-    # Reserve room for the envelope and repeated IDs from newer batches.
+def _inbound_batches(tasks, targets):
+    # Reserve room for the envelope and repeated newer or open IDs.
     rows, size = [], 0
-    for row in _inbound_rows(tasks):
+    for row in _inbound_rows(tasks, targets):
         cost = len(json.dumps(row, ensure_ascii=True)) + 1
         if rows and size + cost > INPUT_BOUND // 2:
             yield rows
@@ -211,27 +243,43 @@ def _inbound_batches(tasks):
         yield rows
 
 
-def handled_inbound(tasks):
+def inbound_context(tasks, owner, recipients):
     """Run the same newest-first Rust walk across bounded SQLite projections."""
     from .control import workflow
     from .thread_staging import normalize_message_id
     if not tasks.db.execute("SELECT 1 FROM tasks WHERE kind='reply' AND state='no-reply' LIMIT 1").fetchone():
         return {}
     current = workflow('reply')
-    claimed, handled = set(), {}
-    for rows in _inbound_batches(tasks):
+    targets, open_ids = _inbound_targets(tasks)
+    claimed, handled, unresolved = set(), {}, set()
+    for rows in _inbound_batches(tasks, targets):
         # Only keys this batch might grant need to cross the boundary again.
-        newer = set()
+        candidates = set()
         for row in rows:
             if row['data']:
                 inputs = row['request']['inputs']
                 ids = [inputs['latest_inbound_message_id'], *(m['internetMessageId'] for m in inputs['thread'])]
-                newer.update(claimed.intersection(map(normalize_message_id, ids)))
-        result = native('handled-inbound-batch', rows=rows[::-1], workflow=current, newer=sorted(newer))
+                candidates.update(map(normalize_message_id, ids))
+        newer = claimed & candidates
+        result = native('handled-inbound-batch', rows=rows[::-1], workflow=current, newer=sorted(newer),
+                        open=sorted((open_ids & candidates) - newer))
+        if owner in result['unaddressed_owners']:
+            return {}
+        unresolved.update(recipients.intersection(result['recipients']))
         claimed.update(result['claimed'])
         for thread, messages in result['handled'].items():
             handled.setdefault(thread, {}).update(messages)
-    return handled
+    if not handled:
+        return {}
+    context = {'handled_inbound': handled}
+    if unresolved:
+        context['unresolved_reply_recipients'] = sorted(unresolved)
+    return context
+
+
+def handled_inbound(tasks):
+    """Message decisions alone, for comparison with the native full-ledger walk."""
+    return inbound_context(tasks, None, set()).get('handled_inbound', {})
 
 
 def recovery_binding(row):

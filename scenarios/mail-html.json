@@ -223,6 +223,134 @@
     "expected": false
   },
   {
+    "id": "quoted-attached",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<HTTPS://example.invalid>\n\n____\n\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-detached",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel <https://example.invalid>\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-standalone",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\n<mailto:a@example.invalid>\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-other-scheme",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<ftp://example.invalid>\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-target-with-spaces",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<https://example.invalid extra>\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-rule-with-text",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\n____x\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-merged-lines",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel Next.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-missing-header",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
+    "id": "owner-keeps-target",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<https://example.invalid>\nNext.",
+      "expected": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext.",
+      "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-multiline-field",
+    "op": "letter-match",
+    "input": {
+      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSubject: Early <source@example.invalid>\nSent: \nTo: \nSubject: Topic<https://example.invalid>\n\nLabel\nNext.",
+      "expected": "Reviewed.",
+      "html_letter": true,
+      "quote_suffixes": [
+        "\n\n________________________________\nFrom: Source\nSubject: Early <source@example.invalid>\nSent: \nTo: \nSubject: Topic\n\nLabel\nNext.",
+        "\n\n________________________________\nFrom: Source Subject: Early <source@example.invalid>\nSent: \nTo: \nSubject: Topic \nLabel\n________________________________\nNext."
+      ]
+    },
+    "expected": false
+  },
+  {
     "id": "html-paragraph-merge",
     "op": "letter-match",
     "input": {
@@ -2448,7 +2576,7 @@
     },
     "expected": [
       "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal projection differs.",
-      "\n\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \n\nVisible\nsource."
+      "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \n\nVisible\nsource."
     ]
   },
   {
@@ -2488,7 +2616,7 @@
     },
     "expected": [
       "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ\n\nOriginal λ\nline.",
-      "\n\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \nλ & β"
+      "\n\n________________________________\nFrom: Professor <Example> <source@example.invalid>\nSent: Wednesday, May 18, 2033 11:30 AM\nTo: owner@example.invalid\nCc: Copy <copy@example.invalid>\nSubject: A < B & λ \nλ & β"
     ]
   },
   {

@@ -29,6 +29,7 @@ _STYLE = re.compile(
 _QUOTE = re.compile(
     r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
+_QUOTED_TARGET = re.compile(r'([^\s<>])<(?ai:https?|mailto):[^\s<>]+>')
 
 
 def validate_style(style):
@@ -76,16 +77,37 @@ def normalize_html_text(text):
     return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
 
 
+def _quoted_lines(lines):
+    """Fold blank/rule lines and appended targets, keeping labels and line boundaries."""
+    return [_QUOTED_TARGET.sub(r'\1', line) for line in lines if line.strip('_')]
+
+
+def _quote_matches(actual, suffixes):
+    # Require agreement on the whole header. HTML flattens embedded newlines
+    # in field values, so a stray "Subject:" in a name cannot end it early.
+    observed = iter(actual.split('\n'))
+    sources = [iter(suffix.split('\n')) for suffix in suffixes]
+    if next(observed) != QUOTE_SEPARATOR or any(next(s) != QUOTE_SEPARATOR for s in sources):
+        return False
+    for line in observed:
+        if any(next(s, None) != line for s in sources):
+            return False
+        if line.startswith('Subject:'):
+            body = _quoted_lines(observed)
+            return any(body == _quoted_lines(s) for s in sources)
+    return False
+
+
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
     normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
     actual, expected = normalize(actual), normalize(expected)
-    if actual == expected:
-        return True
-    # Only exact, recomputed source suffixes are eligible. Never recognize a
-    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
-    return any(suffix and actual.endswith('\n' + suffix)
-               and normalize(actual[:-len(suffix)]) == expected
-               for suffix in map(normalize, quote_suffixes))
+    if not quote_suffixes:
+        return actual == expected
+    if not actual.startswith(expected + '\n'):
+        return False
+    quote = actual[len(expected):].lstrip('\n')
+    suffixes = list(map(normalize, quote_suffixes))
+    return bool(quote) and (quote in suffixes or html_letter and _quote_matches(quote, suffixes))
 
 
 def is_html_letter(message):
@@ -368,7 +390,8 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
                    max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
     from .firstcontact_history import _body_text
     plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
-    return plain, _body_text(html, True)
+    # Preserve the engine's own <hr> as part of the exact header in both alternatives.
+    return plain, _body_text(html, True, rule=QUOTE_SEPARATOR)
 
 
 def draft_bodies(body, source, source_text, *, quote_source: bool,

@@ -1834,6 +1834,86 @@ fn python_parity_small_and_empty_attachment_readback_failures_remove_created_dra
 }
 
 #[test]
+fn python_parity_exchange_quote_projection_at_creation() {
+    use crate::presentation::{HTML_FORMAT_HEADER, HTML_QUOTED};
+    let mut p = reply_packet();
+    p["body"] = "Reviewed word.\n\nSecond paragraph.".into();
+    let mut source = inbound(&p);
+    source["subject"] = "Source topic".into();
+    source["sentDateTime"] = "2033-05-18T03:30:00Z".into();
+    source["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"copy@example.invalid"}}]"#);
+    // Force verification against the filtered HTML, independently of the plain alternative.
+    source["body"]["content"] = "Different plain alternative.".into();
+    let mut html = html_source(source.clone());
+    html["body"]["content"] = concat!(
+        "<div>Quoted word.</div><hr>",
+        r#"<div><a href="mailto:sender@example.invalid">Contact</a> "#,
+        r#"<a href="http://old.example.invalid">www.example.invalid</a></div>"#,
+        r#"<div><a href="https://notice.example.invalid">Safety notice</a></div>"#,
+    )
+    .into();
+    let projection = concat!(
+        "Reviewed word.\n\nSecond paragraph.\n\n________________________________\n",
+        "From: author@example.invalid\nSent: Wednesday, May 18, 2033 11:30 AM\n",
+        "To: sender@example.invalid\nCc: copy@example.invalid\nSubject: Source topic\n\n",
+        "Quoted word.\n\n________________________________\n\n",
+        "Contact<mailto:sender@example.invalid> www.example.invalid<http://old.example.invalid>\n\n",
+        "Safety notice<https://notice.example.invalid>",
+    );
+    for (before, after) in [
+        ("", ""),
+        ("Reviewed", "Edited"),
+        ("Cc: copy", "Cc: other"),
+        (
+            "Subject: Source topic",
+            "Subject: Source topic<https://other.invalid>",
+        ),
+        ("Quoted", "Changed"),
+        ("Contact", "Changed"),
+    ] {
+        let accepted = before.is_empty();
+        let mut observed = message(&p);
+        observed["body"]["content"] = projection.replacen(before, after, 1).into();
+        observed["internetMessageHeaders"]
+            .as_array_mut()
+            .expect("headers")
+            .push(object([
+                ("name", HTML_FORMAT_HEADER.into()),
+                ("value", HTML_QUOTED.into()),
+            ]));
+        let mut responses = vec![
+            page(vec![source.clone()]),
+            response(html.clone()),
+            response(object([("id", observed["id"].clone())])),
+            response(observed.clone()),
+        ];
+        if accepted {
+            responses.push(page(vec![attachment(&p)]));
+        } else {
+            responses.extend([response(observed), response(object([]))]);
+        }
+        parity_with_kwargs(
+            "create_draft",
+            vec![p.clone(), "stable-attempt".into()],
+            object([("quote_source", true.into())]),
+            responses,
+            |b| {
+                let result = b.create(&p, "stable-attempt", None, true);
+                assert_eq!(result.is_ok(), accepted, "changing {before:?}: {result:?}");
+                if let Err(e) = &result {
+                    assert_eq!(
+                        e.summary["message"],
+                        "Created draft differs from the reviewed packet; do not send"
+                    );
+                    assert_eq!(b.graph.transport.calls.last().unwrap()["method"], "DELETE");
+                }
+                result
+            },
+        );
+    }
+}
+
+#[test]
 fn python_parity_engine_quote_is_recomputed_for_the_exact_source() {
     use crate::presentation::{HTML_FORMAT_HEADER, HTML_QUOTED};
     let mut p = reply_packet();

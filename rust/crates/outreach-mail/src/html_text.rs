@@ -72,6 +72,10 @@ fn data(out: &mut String, text: &str) {
 }
 
 pub fn html_text(content: &str) -> String {
+    project(content, None)
+}
+
+pub(crate) fn project(content: &str, rule: Option<&str>) -> String {
     static TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?is)<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#,
@@ -99,6 +103,13 @@ pub fn html_text(content: &str) -> String {
         } else if !closing && ["head", "script", "style"].contains(&tag.as_str()) {
             hidden = Some(tag);
         } else if !closing && tag == "br" {
+            out.push('\n');
+        } else if !closing
+            && tag == "hr"
+            && let Some(rule) = rule
+        {
+            line_break(&mut out, 1);
+            out.push_str(rule);
             out.push('\n');
         } else if tag == "p" {
             line_break(&mut out, 2);

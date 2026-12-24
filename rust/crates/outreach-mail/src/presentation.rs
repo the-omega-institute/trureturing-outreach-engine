@@ -2,7 +2,7 @@
 use crate::*;
 pub use outreach_core::delivery::mathesis::reviewed_html;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, sync::LazyLock};
 
 pub const DEFAULT_HTML_STYLE: &str = "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)";
 pub const QUOTE_SEPARATOR: &str = "________________________________";
@@ -97,6 +97,45 @@ pub fn normalize_html_text(text: &str) -> String {
         .into()
 }
 
+// Exchange appends targets to anchor labels and adds spacing around banners
+// and rules. Keep the label and every nonblank line boundary. The extra ASCII
+// separators are whitespace in Python's re module.
+fn quoted_lines<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = Cow<'a, str>> {
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([^\s\x1c-\x1f<>])<(?i-u:https?|mailto):[^\s\x1c-\x1f<>]+>")
+            .expect("constant regex")
+    });
+    lines
+        .filter(|line| !line.trim_matches('_').is_empty())
+        .map(|line| TARGET.replace_all(line, "$1"))
+}
+
+fn quote_matches(actual: &str, suffixes: &[String]) -> bool {
+    // Both recomputed alternatives must agree on the entire header before
+    // allowing projection differences. HTML flattens embedded newlines in
+    // field values, so a stray "Subject:" in a name cannot end it early.
+    let mut observed = actual.split('\n');
+    let mut sources: Vec<_> = suffixes.iter().map(|s| s.split('\n')).collect();
+    if observed.next() != Some(QUOTE_SEPARATOR)
+        || !sources
+            .iter_mut()
+            .all(|s| s.next() == Some(QUOTE_SEPARATOR))
+    {
+        return false;
+    }
+    for line in observed.by_ref() {
+        if !sources.iter_mut().all(|s| s.next() == Some(line)) {
+            return false;
+        }
+        if line.starts_with("Subject:") {
+            return sources
+                .into_iter()
+                .any(|source| quoted_lines(observed.clone()).eq(quoted_lines(source)));
+        }
+    }
+    false
+}
+
 pub fn letter_matches(
     actual: &str,
     expected: &str,
@@ -112,13 +151,19 @@ pub fn letter_matches(
     };
     let actual = normalize(actual);
     let expected = normalize(expected);
-    actual == expected
-        || quote_suffixes.iter().any(|suffix| {
-            let suffix = normalize(suffix);
-            !suffix.is_empty()
-                && actual.ends_with(&format!("\n{suffix}"))
-                && normalize(&actual[..actual.len() - suffix.len()]) == expected
-        })
+    if quote_suffixes.is_empty() {
+        return actual == expected;
+    }
+    let Some(rest) = actual
+        .strip_prefix(&expected)
+        .and_then(|s| s.strip_prefix('\n'))
+    else {
+        return false;
+    };
+    let quote = rest.trim_start_matches('\n');
+    let suffixes: Vec<_> = quote_suffixes.iter().map(|s| normalize(s)).collect();
+    !quote.is_empty()
+        && (suffixes.iter().any(|s| s == quote) || html_letter && quote_matches(quote, &suffixes))
 }
 
 /// Explicit modern fixed offsets shared with Python; no host zone or DST data.
@@ -631,7 +676,11 @@ pub fn quote_suffixes(
 ) -> StageResult<Vec<String>> {
     let (plain, html) =
         reply_bodies_bounded("", source, source_text, style, display_timezone, limit)?;
-    Ok(vec![plain, html_text(&html)])
+    // Preserve the engine's own <hr> as part of the exact header in both alternatives.
+    Ok(vec![
+        plain,
+        crate::html_text::project(&html, Some(QUOTE_SEPARATOR)),
+    ])
 }
 pub fn reply_bodies_bounded(
     body: &str,

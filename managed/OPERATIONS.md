@@ -2300,15 +2300,27 @@ spaces at paragraph edges. This does not rewrite packet bytes or hashes.
 Unmarked legacy plain-text letters
 retain exact comparison after the existing CRLF/trailing-newline handling.
 
-Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
-Only `html-quoted-v1` permits a quote suffix: the source identity is checked and
-both its plain alternative and the visible projection of its rendered, filtered
-HTML alternative are recomputed for that exact source.
-The suffix must match under the HTML normalization; generic email-header patterns
-never truncate letter comparisons. Failed creation/readback removes the newly
-created draft after checking that its immutable ID still denotes a draft,
-regardless of attachment size. A failed cleanup retains an explicit error and
-operation handle.
+Owner drafts and unquoted letters compare the full letter, including any pasted
+From/Sent/To blocks. Only `html-quoted-v1` permits a quote. After checking the
+source identity, the adapter recomputes both the plain quote and the visible
+text of the filtered HTML quote. The complete reviewed letter and the exact
+source header must match under the HTML normalization above. The header starts
+with 32 underscores and includes From, Sent, To, optional Cc and Subject in
+order. A generic header pattern never ends the reviewed letter.
+
+Exchange can project third-party HTML differently from the local converter.
+Only below that matched Subject line, compare the two projections one nonblank
+line at a time. Ignore blank lines and lines consisting only of underscores
+(rendered `<hr>` rules). Remove a single `<http:…>`, `<https:…>` or `<mailto:…>` target
+immediately attached to a label, preserving the label. Schemes are
+case-insensitive and targets must be nonempty with no whitespace or nested
+angle brackets. Standalone targets and targets separated by a space remain
+content. This permits extra spacing around rules and before sender banners.
+Every other character and the order and boundaries of nonblank lines must match.
+
+Failed creation/readback removes the newly created draft after checking that
+its immutable ID still denotes a draft, regardless of attachment size. A failed
+cleanup retains an explicit error and operation handle.
 
 Follow-up: the quote suffix is recomputed at readback from the current
 configuration and code. Changing `mail.display_timezone`, `mail.html_style` or

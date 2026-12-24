@@ -348,6 +348,36 @@ class MailHTMLTests(unittest.TestCase):
         self.assertEqual(fresh.lookup(self.packet, 'filtered-source').content_hash, digest(self.packet))
         self.assertIn('Visible &amp; 🙂', self.graph.mimes[-1].get_body(preferencelist=('html',)).get_content())
 
+    def test_exchange_quote_projection_at_creation_and_recovery(self):
+        self.packet['body'] = 'Reviewed word.\n\nSecond paragraph.'
+        self.graph.inbound['body']['content'] = 'Different plain alternative.'
+        self.graph.inbound_html = (
+            '<div>Quoted word.</div><hr>'
+            '<div><a href="mailto:sender@example.invalid">Contact</a> '
+            '<a href="http://old.example.invalid">www.example.invalid</a></div>'
+            '<div><a href="https://notice.example.invalid/LearnAboutSenderIdentification">'
+            'Safety notice</a></div>')
+        draft = self.box.create_draft(self.packet, 'projected', quote_source=True)
+        text = draft['body']['content']
+        self.assertIn(QUOTE_SEPARATOR + '\nFrom: author@example.invalid\nSent:', text)
+        self.assertIn('Quoted word.\n\n' + QUOTE_SEPARATOR + '\n\n'
+                      'Contact<mailto:sender@example.invalid> www.example.invalid<http://old.example.invalid>\n\n'
+                      'Safety notice<https://notice.example.invalid/LearnAboutSenderIdentification>', text)
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertTrue(fresh.matches(draft, self.packet))
+        for original, change in [
+                ('Reviewed', 'Edited'), ('Reviewed', 'Reviewed<https://other.invalid>'),
+                ('word.\n\nSecond', 'word.\nSecond'), (QUOTE_SEPARATOR, '___'),
+                (QUOTE_SEPARATOR + '\n', ''), ('From: author', 'From: other'),
+                ('Sent: Sunday', 'Sent: Monday'), ('To: sender', 'To: other'),
+                ('Subject: Original topic', 'Subject: Original topic<https://other.invalid>'),
+                ('Quoted', 'Changed'), ('Contact', 'Changed'),
+                ('Safety notice', 'Safety notice!')]:
+            with self.subTest(original=original, change=change):
+                self.assertIn(original, text)
+                draft['body']['content'] = text.replace(original, change, 1)
+                self.assertFalse(fresh.matches(draft, self.packet))
+
     def test_quote_cap_falls_back_and_new_recipients_receive_no_source(self):
         self.graph.inbound_html = '<p>' + '🙂' * 100 + '</p>'
         self.graph.inbound['body']['content'] = 'Plain source.'

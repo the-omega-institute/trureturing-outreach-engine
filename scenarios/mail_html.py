@@ -94,6 +94,28 @@ def extract():
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
     case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    header = '\n\n' + mail_html.QUOTE_SEPARATOR + '\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\n'
+    suffix = header + 'Label\nNext.'
+    for name, body in [
+            ('attached', 'Label<HTTPS://example.invalid>\n\n____\n\nNext.'),
+            ('detached', 'Label <https://example.invalid>\nNext.'),
+            ('standalone', 'Label\n<mailto:a@example.invalid>\nNext.'),
+            ('other-scheme', 'Label<ftp://example.invalid>\nNext.'),
+            ('target-with-spaces', 'Label<https://example.invalid extra>\nNext.'),
+            ('rule-with-text', 'Label\n____x\nNext.'),
+            ('merged-lines', 'Label Next.')]:
+        case('quoted-' + name, 'letter-match', text='Reviewed.' + header + body,
+             expected='Reviewed.', html_letter=True, quote_suffixes=[suffix])
+    case('quoted-missing-header', 'letter-match', text='Reviewed.', expected='Reviewed.',
+         html_letter=True, quote_suffixes=[suffix])
+    case('owner-keeps-target', 'letter-match', text='Reviewed.' + header + 'Label<https://example.invalid>\nNext.',
+         expected='Reviewed.' + suffix, html_letter=True)
+    multiline = mail_html.quote_suffixes({
+        'from': {'emailAddress': {'name': 'Source\nSubject: Early', 'address': 'source@example.invalid'}},
+        'subject': 'Topic', 'body': {'contentType': 'html', 'content': 'Label<hr>Next.'}}, 'Label\nNext.')
+    case('quoted-multiline-field', 'letter-match',
+         text='Reviewed.' + multiline[0].replace('Topic', 'Topic<https://example.invalid>'),
+         expected='Reviewed.', html_letter=True, quote_suffixes=multiline)
     for name, actual, expected in [('paragraph-merge', 'A\nB', 'A\n\nB'),
                                     ('paragraph-split', 'A\n\nB', 'A\nB'),
                                     ('blank-run', 'A\n\nB', 'A\n\n\n\nB'),

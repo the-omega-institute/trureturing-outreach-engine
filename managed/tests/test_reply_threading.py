@@ -10,6 +10,7 @@ import unittest
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from managed import mailbox
+from managed.firstcontact_history import _HTMLBody
 from managed.queue import GateError
 from managed.transports import NotSent
 
@@ -18,15 +19,42 @@ def participant(value):
     return {'emailAddress':{'address':value}}
 
 
-def exchange_text(content):
-    """Model empty Outlook paragraphs as one blank line in Graph's text view.
+class _ExchangeBody(_HTMLBody):
+    """Model the rule, anchor and sender-banner projection in Graph's text view."""
+    link = None
 
-    The history extractor's literal BR appends an extra newline after a P block.
-    Exchange treats an empty DIV/BR as a paragraph break, just like an empty P.
-    """
-    from managed.firstcontact_history import _body_text
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if self.hidden:
+            return
+        if tag == 'hr':
+            self._break(2)
+            self.parts.append('_' * 32)
+            # Outlook's reply rule directly precedes the From line.
+            self._break(1 if dict(attrs).get('tabindex') == '-1' else 2)
+        elif tag == 'a':
+            href = dict(attrs).get('href') or ''
+            if href.endswith('/LearnAboutSenderIdentification'):
+                self._break(2)
+            self.link = len(self.parts), href
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.link:
+            start, href = self.link
+            self.link = None
+            label = ''.join(self.parts[start:])
+            if href and label and label != href:
+                self.parts.append(f'<{href}>')
+        super().handle_endtag(tag)
+
+
+def exchange_text(content):
+    """Exchange treats an empty DIV/BR as a paragraph break, just like an empty P."""
     content = re.sub(r'<div\b[^>]*>\s*<br\s*/?>\s*</div>', '<p></p>', content, flags=re.I)
-    return _body_text(content, True).lstrip('\n')
+    parser = _ExchangeBody(strip_quotes=False)
+    parser.feed(content)
+    parser.close()
+    return ''.join(parser.parts).replace('\r\n', '\n').replace('\r', '\n').strip('\n')
 
 
 class DraftGraph:

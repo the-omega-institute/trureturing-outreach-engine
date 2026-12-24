@@ -124,18 +124,18 @@ per-Agent estimates, both ceilings including 16 Agents, review reservations,
 same-tick completion, cache freshness, nullable and missing fields,
 404/422/timeout fallback and persistent OOM cooldowns, with explicit telemetry.
 
-There are **3,283 scenarios**, including 33 admission cases, 214 collection
-cases and 245 pure mail presentation cases in `mail-html.json`. The Python
+There are **3,318 scenarios**, including 36 admission cases, 220 collection
+cases and 255 pure mail presentation cases in `mail-html.json`. The Python
 runner also checks 95 native note-chain contracts and 23 bridge sequences,
-for **3,401 checks** in total. Refresh the mail presentation cases with
+for **3,436 checks** in total. Refresh the mail presentation cases with
 `python3.12 scenarios/mail_html.py --extract`. Its outputs come from the Python
 production helpers, then both runners check them; Rust invokes the mail crate's
 `mail_html_scenarios` example without changing the core dependency graph. The
 cases cover paragraph/line-break rendering, escaping, literal URLs, Unicode,
 strict style/zone rejection, fixed-offset time conversion, noon/midnight and
 date boundaries, source HTML preservation, owner drafts without quotes, exact
-engine-send Outlook quotes, legacy reviewed-text extraction and whitespace
-normalization. The adapter's native fake-Graph
+engine-send Outlook headers, Exchange's projection of quoted originals,
+legacy reviewed-text extraction and whitespace normalization. The adapter's native fake-Graph
 tests additionally parse both MIME parts and verify readback/receipt behavior.
 
 Python runs every case before the Rust comparison,

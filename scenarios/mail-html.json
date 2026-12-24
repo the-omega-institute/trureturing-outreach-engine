@@ -732,6 +732,113 @@
     "expected": true
   },
   {
+    "id": "quoted-split-equal",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.org/Atlas\"></a><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a>"
+        }
+      },
+      "source_text": "https://example.org/Atlas",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n<https://example.org/Atlas> https://example.org/Atlas",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-split-different",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Index: <a href=\"https://www.example.org/Atlas\"></a><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a>"
+        }
+      },
+      "source_text": "Index: https://example.org/Atlas",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nIndex: <https://www.example.org/Atlas> https://example.org/Atlas",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-split-after-non-space",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Index:<a href=\"https://www.example.org/Atlas\"></a><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a>"
+        }
+      },
+      "source_text": "Index:https://example.org/Atlas",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nIndex:<https://www.example.org/Atlas> https://example.org/Atlas",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-split-self-closing",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://www.example.org/Atlas\"/><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a>"
+        }
+      },
+      "source_text": "<https://www.example.org/Atlas> https://example.org/Atlas",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n<https://www.example.org/Atlas> https://example.org/Atlas",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-split-two-empty-anchors",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://other.example.org/Atlas\"></a><a href=\"https://www.example.org/Atlas\"></a><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a>"
+        }
+      },
+      "source_text": "Different plain alternative."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nDifferent plain alternative.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nhttps://example.org/Atlas",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \n\n<https://www.example.org/Atlas> https://example.org/Atlas"
+    ]
+  },
+  {
+    "id": "quoted-split-spacer",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div><a href=\"https://www.example.org/Atlas\">https://example.org/Atlas</a></div><div>&nbsp;</div><div><a href=\"https://www.example.org/Atlas\"></a><a href=\"https://example.org/Atlas\">https://example.org/Atlas</a></div>"
+        }
+      },
+      "source_text": "Different plain alternative."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nDifferent plain alternative.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nhttps://example.org/Atlas\nhttps://example.org/Atlas",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nhttps://example.org/Atlas<https://www.example.org/Atlas>\nhttps://example.org/Atlas",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \n\nhttps://example.org/Atlas<https://www.example.org/Atlas>\n\n<https://www.example.org/Atlas> https://example.org/Atlas"
+    ]
+  },
+  {
     "id": "quoted-cap-0-original",
     "op": "quote-match",
     "input": {

@@ -31,6 +31,7 @@ _QUOTE = re.compile(
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
 _QUOTED_TARGET = re.compile(r'<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>')
 _QUOTED_HREF = re.compile(r'(?ai:https?|mailto):[^\s<>]+')
+_WEB_URL = re.compile(r'(?ai:https?)://[^\s<>]+')
 
 
 def validate_style(style):
@@ -415,37 +416,82 @@ def _anchor_href(token):
 def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
                    display_timezone=DEFAULT_DISPLAY_TIMEZONE,
                    max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
-    """Plain first, then the visible and optional label<href> projections of the bounded HTML."""
+    """Plain first, then visible text, attached targets and split links from the bounded HTML."""
     from .firstcontact_history import _HTMLBody, _body_text
     plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
-    targets = {}
+    attached, prefixed = [], []
 
     class QuoteBody(_HTMLBody):
         anchor = None
+        empty_anchor = None
+        has_prefix = False
+
+        def handle_data(self, data):
+            # A character reference can decode to empty text without advancing the visible position.
+            if not data:
+                return
+            # Preserve Outlook's standalone &nbsp; spacer only for byte-identical
+            # projection output. Blank lines are ignored by HTML quote matching.
+            if not self.hidden and data == '\xa0' and self.parts and self.parts[-1].endswith('\n'):
+                prefixed.append((len(self.parts), '\n'))
+            super().handle_data(data)
+
+        def handle_startendtag(self, tag, attrs):
+            # HTMLParser otherwise turns a self-closing tag into an empty pair.
+            if tag == 'a':
+                self.anchor = self.empty_anchor = None
+            else:
+                super().handle_startendtag(tag, attrs)
 
         def handle_starttag(self, tag, attrs):
             super().handle_starttag(tag, attrs)
             if tag == 'a' and not self.hidden:
                 href = _anchor_href(self.get_starttag_text())
-                self.anchor = (len(self.parts), href) if href else None
+                self.anchor = (len(self.parts), href, self.empty_anchor) if href else None
+                self.empty_anchor = None
+
+        def _can_prefix(self, start):
+            # Otherwise Index:<target> URL could also mean a link on "Index:".
+            while start and not self.parts[start - 1]:
+                start -= 1
+            return not start or self.parts[start - 1][-1].isspace()
 
         def handle_endtag(self, tag):
             if tag == 'a' and self.anchor and not self.hidden:
-                start, href = self.anchor
+                start, href, previous = self.anchor
                 self.anchor = None
                 label = ''.join(self.parts[start:])
-                if label != href and re.search(r'[^\s<>]\Z', label):
-                    targets[len(self.parts)] = f'<{href}>'
+                # Exchange can split a link into an empty target anchor and
+                # a self-linked URL at the very same visible position.
+                if not label:
+                    self.empty_anchor = (start, href)
+                elif label == href:
+                    if (previous and previous[0] == start and self._can_prefix(start)
+                            and _WEB_URL.fullmatch(previous[1]) and _WEB_URL.fullmatch(label)):
+                        self.has_prefix = True
+                        prefixed.append((start, f'<{previous[1]}> '))
+                elif re.search(r'[^\s<>]\Z', label):
+                    target = (len(self.parts), f'<{href}>')
+                    attached.append(target)
+                    prefixed.append(target)
             super().handle_endtag(tag)
 
     parser = QuoteBody(strip_quotes=False, rule=QUOTE_SEPARATOR)
     parser.feed(html)
     parser.close()
-    visible = _body_text(''.join(parser.parts), False)
-    if not targets:
-        return plain, visible
-    linked = ''.join(part + targets.get(i, '') for i, part in enumerate(parser.parts, 1))
-    return plain, visible, _body_text(linked, False)
+
+    def project(insertions):
+        parts = ['', *parser.parts]
+        for offset, target in insertions:
+            parts[offset] += target
+        return _body_text(''.join(parts), False)
+
+    suffixes = [plain, _body_text(''.join(parser.parts), False)]
+    if attached:
+        suffixes.append(project(attached))
+    if parser.has_prefix:
+        suffixes.append(project(prefixed))
+    return tuple(suffixes)
 
 
 def draft_bodies(body, source, source_text, *, quote_source: bool,

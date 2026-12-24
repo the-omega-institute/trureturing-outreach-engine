@@ -57,16 +57,16 @@ fn line_break(out: &mut String, count: usize) {
     }
 }
 
+// Python str.isspace() includes four additional ASCII separators.
+fn whitespace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
 fn data(out: &mut String, text: &str) {
     static SPACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[ \t\r\n\x0c]+").expect("constant regex"));
-    let text = unescape(text);
-    let text = SPACE.replace_all(&text, " ");
-    if text
-        .chars()
-        .any(|c| !(c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)))
-        || !out.is_empty() && !out.ends_with('\n')
-    {
+    let text = SPACE.replace_all(text, " ");
+    if text.chars().any(|c| !whitespace(c)) || !out.is_empty() && !out.ends_with('\n') {
         out.push_str(&text);
     }
 }
@@ -75,9 +75,11 @@ pub fn html_text(content: &str) -> String {
     project(content, None).0
 }
 
-/// Quote readback also accepts Exchange's `label<href>` projection. Construct
-/// that alternative at closing anchors, never by guessing from visible text.
-pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<String>) {
+/// Construct complete linked projections at rendered anchor boundaries.
+pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>) {
+    static WEB_URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?i-u:https?)://[^\s\x1c-\x1f<>]+\z").expect("constant regex")
+    });
     static TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?is)<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9_.:-]*)(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>"#,
@@ -86,14 +88,22 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<Stri
     });
     let mut out = String::new();
     let mut anchor = None;
-    let mut linked = String::new();
-    let mut copied = 0;
+    let mut empty_anchor = None;
+    let mut attached = Vec::new();
+    let mut prefixed = Vec::new();
+    let mut has_prefix = false;
     let mut previous = 0;
     let mut hidden: Option<String> = None;
     for c in TAGS.captures_iter(content) {
         let token = c.get(0).expect("whole token");
         if hidden.is_none() {
-            data(&mut out, &content[previous..token.start()]);
+            let text = unescape(&content[previous..token.start()]);
+            // Preserve Outlook's standalone &nbsp; spacer only for byte-identical
+            // projection output. Blank lines are ignored by HTML quote matching.
+            if rule.is_some() && text == "\u{a0}" && out.ends_with('\n') {
+                prefixed.push((out.len(), "\n".to_owned()));
+            }
+            data(&mut out, &text);
         }
         previous = token.end();
         let Some(tag) = c.get(2) else {
@@ -111,19 +121,30 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<Stri
             out.push('\n');
         } else if tag == "a" && rule.is_some() {
             if !closing {
-                anchor = presentation::anchor_href(token.as_str()).map(|href| (out.len(), href));
-            } else if let Some((start, href)) = anchor.take() {
+                let prior = empty_anchor.take();
+                anchor =
+                    presentation::anchor_href(token.as_str()).map(|href| (out.len(), href, prior));
+            } else if let Some((start, href, prior)) = anchor.take() {
                 let label = &out[start..];
-                if label != href
-                    && label.ends_with(|c: char| {
-                        !c.is_whitespace() && !matches!(c, '\u{1c}'..='\u{1f}' | '<' | '>')
-                    })
-                {
-                    linked.push_str(&out[copied..]);
-                    linked.push('<');
-                    linked.push_str(&href);
-                    linked.push('>');
-                    copied = out.len();
+                // Exchange can split a link into an empty target anchor and
+                // a self-linked URL at the very same visible position.
+                if label.is_empty() {
+                    empty_anchor = Some((start, href));
+                } else if label == href {
+                    // Otherwise Index:<target> URL could also mean a link on "Index:".
+                    if let Some((offset, target)) = prior
+                        && offset == start
+                        && out[..start].chars().next_back().is_none_or(whitespace)
+                        && WEB_URL.is_match(&target)
+                        && WEB_URL.is_match(label)
+                    {
+                        has_prefix = true;
+                        prefixed.push((start, format!("<{target}> ")));
+                    }
+                } else if label.ends_with(|c| !whitespace(c) && !matches!(c, '<' | '>')) {
+                    let target = (out.len(), format!("<{href}>"));
+                    prefixed.push(target.clone());
+                    attached.push(target);
                 }
             }
         } else if !closing
@@ -140,7 +161,7 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<Stri
         }
     }
     if hidden.is_none() {
-        data(&mut out, &content[previous..]);
+        data(&mut out, &unescape(&content[previous..]));
     }
     let finish = |text: &str| {
         text.replace("\r\n", "\n")
@@ -148,9 +169,24 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<Stri
             .trim_end_matches('\n')
             .to_owned()
     };
-    let projected = (!linked.is_empty()).then(|| {
+    let project = |insertions: &[(usize, String)]| {
+        let mut linked = String::new();
+        let mut copied = 0;
+        for (offset, target) in insertions {
+            debug_assert!(*offset >= copied);
+            linked.push_str(&out[copied..*offset]);
+            linked.push_str(target);
+            copied = *offset;
+        }
         linked.push_str(&out[copied..]);
         finish(&linked)
-    });
+    };
+    let mut projected = Vec::new();
+    if !attached.is_empty() {
+        projected.push(project(&attached));
+    }
+    if has_prefix {
+        projected.push(project(&prefixed));
+    }
     (finish(&out), projected)
 }

@@ -382,6 +382,86 @@ class MailHTMLTests(unittest.TestCase):
                 draft['body']['content'] = text.replace(original, change, 1)
                 self.assertFalse(fresh.matches(draft, self.packet))
 
+    def test_exchange_target_before_visible_url_at_creation_and_recovery(self):
+        self.packet['body'] = 'The seed order is ready.'
+        target = 'https://www.example.org/Seeds/'
+        label = 'https://example.org/Seeds/'
+        other = 'https://example.org/Tools/'
+        projected = f'Spring list\nSeeds: <{target}> {label}\nTools: <{other}> {other}\n\nEnd of list.'
+        self.graph.inbound['body']['content'] = projected
+        self.graph.inbound_html = (
+            '<div>Spring list</div>'
+            f'<div>Seeds: <a href="{target}"></a><a href="{label}"><span>{label}</span></a></div>'
+            f'<div><span>Tools: <a href="{other}"></a></span><span><a href="{other}">{other}</a></span></div>'
+            '<div>&nbsp;</div><div>End of list.</div>')
+        text = (self.packet['body'] + '\n' + QUOTE_SEPARATOR + '\nFrom: author@example.invalid'
+                '\nSent: Sunday, November 1, 2026 1:00 PM\nTo: sender@example.invalid'
+                '\nSubject: Original topic\n\n' + projected)
+        with patch('test_reply_threading.exchange_text', return_value=text):
+            draft = self.box.create_draft(self.packet, 'url-prefix', quote_source=True)
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertTrue(fresh.matches(draft, self.packet))
+        suffixes = fresh._quote_suffixes(draft, self.packet)
+        self.assertIn(normalize_html_text(suffixes[0]), map(normalize_html_text, suffixes[1:]))
+        for original, change in [
+                ('seed order', 'tool order'), ('Spring list', 'Autumn list'),
+                (target, target.replace('/Seeds', '/Weeds')), (label, other),
+                (f'<{target}> {label}\nTools: <{other}>', f'<{other}> {label}\nTools: <{target}>'),
+                (f'<{target}> {label}', f'{label} <{target}>'),
+                ('End of list.', 'Another item.\nEnd of list.')]:
+            with self.subTest(change=change):
+                draft['body']['content'] = text.replace(original, change, 1)
+                self.assertFalse(fresh.matches(draft, self.packet))
+
+    def test_prefixed_url_requires_the_rendered_target_at_that_position(self):
+        target = 'https://www.example.org/Map?a=1&b=2'
+        label = 'https://example.org/Map'
+        href = 'https://www.example.org/Map?a=1&amp;b=2'
+        empty = f'<a href="{href}"></a>'
+        linked = f'<a href="{label}">{label}</a>'
+        single = f'Index: <a href="{href}">{label}</a>'
+        projected = f'Index: <{target}> {label}'
+        attached = f'Index: {label}<{target}>'
+
+        def matches(fragment, body):
+            source = {'body': {'contentType': 'html', 'content': fragment}}
+            suffixes = quote_suffixes(source, body)
+            # The plain projection agrees even in the forged cases.
+            return letter_matches('Letter' + suffixes[0], 'Letter', html_letter=True, quote_suffixes=suffixes)
+
+        self.assertTrue(matches(single, attached))
+        self.assertTrue(matches(single + '<br>Index: ' + empty + linked, attached + '\n' + projected))
+        self.assertTrue(matches('Index: ' + empty + '&#127;' + linked, projected))
+        for space in (' ', '\xa0', '\u2003', '\x1c', '\x1d', '\x1e', '\x1f'):
+            with self.subTest(space=space):
+                self.assertTrue(matches('Index:' + space + empty + linked, f'Index:{space}<{target}> {label}'))
+        for fragment, body in [
+                (single, projected),
+                ('Index:<span>&#127;</span>' + empty + linked, f'Index:<{target}> {label}'),
+                ('Index: ' + empty + linked, projected.replace('&b=2', '&b=3')),
+                ('Index: ' + linked, projected),
+                (empty + 'Index: ' + linked, projected),
+                ('Index: ' + empty + '<br>' + linked, f'Index:\n<{target}> {label}'),
+                (f'Index: <a href="{href}"/>' + linked, projected)]:
+            with self.subTest(fragment=fragment, body=body):
+                self.assertFalse(matches(fragment, body))
+
+    def test_moved_label_prefix_requires_a_whitespace_boundary(self):
+        target = 'https://t.example.org/a'
+        label = 'https://l.example.org/b'
+
+        def suffixes(fragment):
+            return quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, 'Plain alternative.')
+
+        forged_text = suffixes(f'<a href="{target}">Index:</a> {label}')[2]
+        self.assertTrue(forged_text.endswith(f'Index:<{target}> {label}'))
+        for fragment in [
+                f'Index:<a href="{target}">{label}</a>',
+                f'Index:<a href="{target}"></a><a href="{label}">{label}</a>']:
+            with self.subTest(fragment=fragment):
+                self.assertFalse(letter_matches('Letter' + forged_text, 'Letter',
+                                                html_letter=True, quote_suffixes=suffixes(fragment)))
+
     def test_quoted_targets_must_match_the_rendered_anchor_at_its_label(self):
         source = {'body': {'contentType': 'html', 'content': (
             '<div><A title="a>b" HREF=\'HT&#9;TPS://example.invalid/Doc?a=1&amp;b=2\'><b>Doc</b></A> '

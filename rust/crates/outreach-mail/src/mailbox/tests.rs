@@ -2344,6 +2344,111 @@ fn python_parity_exchange_quote_projection_at_creation() {
 }
 
 #[test]
+fn exchange_target_before_visible_url() {
+    use crate::presentation::*;
+    let target = "https://www.example.org/Seeds/";
+    let label = "https://example.org/Seeds/";
+    let other = "https://example.org/Tools/";
+    let projected =
+        format!("Spring list\nSeeds: <{target}> {label}\nTools: <{other}> {other}\n\nEnd of list.");
+    let fragment = format!(
+        "<div>Spring list</div>\
+         <div>Seeds: <a href=\"{target}\"></a><a href=\"{label}\"><span>{label}</span></a></div>\
+         <div><span>Tools: <a href=\"{other}\"></a></span><span><a href=\"{other}\">{other}</a></span></div>\
+         <div>&nbsp;</div><div>End of list.</div>"
+    );
+    let suffixes = link_suffixes(&fragment, &projected);
+    let text = format!("Reviewed.{}", suffixes[0]);
+    let matches = |text: &str| letter_matches(text, "Reviewed.", true, &suffixes);
+    assert!(matches(&text));
+    assert_eq!(
+        normalize_html_text(&suffixes[2]),
+        normalize_html_text(&suffixes[0])
+    );
+    for changed in [
+        text.replace("Reviewed.", "Edited."),
+        text.replace("Spring list", "Autumn list"),
+        text.replace(target, "https://www.example.org/Weeds/"),
+        text.replace(label, other),
+        text.replace(
+            &format!("<{target}> {label}\nTools: <{other}>"),
+            &format!("<{other}> {label}\nTools: <{target}>"),
+        ),
+        text.replace(
+            &format!("<{target}> {label}"),
+            &format!("{label} <{target}>"),
+        ),
+        format!("{text}\nAnother item."),
+    ] {
+        assert!(!matches(&changed), "{changed}");
+    }
+    // A conflicting target in the plain source cannot authorize itself.
+    let mut forged = suffixes;
+    forged[0] = forged[0].replace(target, label);
+    let text = format!("Reviewed.{}", forged[0]);
+    assert!(!letter_matches(&text, "Reviewed.", true, &forged));
+}
+
+fn link_suffixes(fragment: &str, plain: &str) -> Vec<String> {
+    use crate::presentation::*;
+    let mut source = html_source(inbound(&reply_packet()));
+    source["body"]["content"] = fragment.into();
+    quote_suffixes(
+        &source,
+        plain,
+        DEFAULT_HTML_STYLE,
+        DEFAULT_DISPLAY_TIMEZONE,
+        DEFAULT_MAX_QUOTED_HTML_BYTES,
+    )
+    .expect("HTML quote")
+}
+
+#[test]
+fn moved_label_prefix_requires_whitespace_boundary() {
+    use crate::presentation::letter_matches;
+    let target = "https://t.example.org/a";
+    let label = "https://l.example.org/b";
+    let single = format!(r#"<a href="{target}">{label}</a>"#);
+    let empty = format!(r#"<a href="{target}"></a>"#);
+    let linked = format!(r#"<a href="{label}">{label}</a>"#);
+    let split = format!("{empty}{linked}");
+    let forged = format!(r#"<a href="{target}">Index:</a> {label}"#);
+    let moved = &link_suffixes(&forged, "Plain alternative.")[2];
+    assert!(moved.ends_with(&format!("Index:<{target}> {label}")));
+    for link in [&single, &split] {
+        let suffixes = link_suffixes(&format!("Index:{link}"), "Plain alternative.");
+        assert!(
+            !letter_matches(&format!("Letter{moved}"), "Letter", true, &suffixes),
+            "{link}"
+        );
+    }
+
+    let matches = |fragment: &str, body: &str| {
+        let suffixes = link_suffixes(fragment, body);
+        letter_matches(&format!("Letter{}", suffixes[0]), "Letter", true, &suffixes)
+    };
+    let prefix = format!("Index: <{target}> {label}");
+    let attached = format!("Index: {label}<{target}>");
+    assert!(matches(&format!("Index: {single}"), &attached));
+    assert!(!matches(&format!("Index: {single}"), &prefix));
+    assert!(matches(&format!("Index: {empty}&#127;{linked}"), &prefix));
+    assert!(!matches(
+        &format!("Index:<span>&#127;</span>{split}"),
+        &format!("Index:<{target}> {label}"),
+    ));
+    assert!(matches(
+        &format!("Index: {single}<br>Index: {split}"),
+        &format!("{attached}\n{prefix}"),
+    ));
+    for space in [' ', '\u{a0}', '\u{2003}', '\x1c', '\x1d', '\x1e', '\x1f'] {
+        assert!(matches(
+            &format!("Index:{space}{split}"),
+            &format!("Index:{space}<{target}> {label}")
+        ));
+    }
+}
+
+#[test]
 fn quoted_targets_must_match_the_rendered_anchor_at_its_label() {
     use crate::presentation::*;
     let mut source = html_source(inbound(&reply_packet()));

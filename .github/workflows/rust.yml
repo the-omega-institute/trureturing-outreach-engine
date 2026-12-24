@@ -17,8 +17,9 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # PR #100: 1,198 s measured through the interrupted cargo-deny install.
-    # Budget ~20.5 min cold + ~14.5 min for cache I/O, audit and runner variance.
+    # The 55-minute timeout covers a cold build and the full workspace test run
+    # with headroom for a cold cache on hosted runners. The crash-recovery
+    # suite alone took about 8 minutes (484 s) locally.
     timeout-minutes: 55
     env:
       CARGO_DENY_VERSION: '0.20.2'

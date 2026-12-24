@@ -223,23 +223,10 @@
     "expected": false
   },
   {
-    "id": "quoted-attached",
+    "id": "quoted-unlinked",
     "op": "letter-match",
     "input": {
       "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<HTTPS://example.invalid>\n\n____\n\nNext.",
-      "expected": "Reviewed.",
-      "html_letter": true,
-      "quote_suffixes": [
-        "\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext."
-      ]
-    },
-    "expected": true
-  },
-  {
-    "id": "quoted-detached",
-    "op": "letter-match",
-    "input": {
-      "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel <https://example.invalid>\nNext.",
       "expected": "Reviewed.",
       "html_letter": true,
       "quote_suffixes": [
@@ -333,6 +320,522 @@
       "text": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel<https://example.invalid>\nNext.",
       "expected": "Reviewed.\n\n________________________________\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\nLabel\nNext.",
       "html_letter": true
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-attached",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"HTTPS://example.invalid\">Label</a><hr>Next."
+        }
+      },
+      "source_text": "Label\nNext.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<HTTPS://example.invalid>\n\n____\n\nNext.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-detached",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"HTTPS://example.invalid\">Label</a><hr>Next."
+        }
+      },
+      "source_text": "Label\nNext.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel <HTTPS://example.invalid>\nNext.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-rewritten",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"HTTPS://example.invalid\">Label</a><hr>Next."
+        }
+      },
+      "source_text": "Label\nNext.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://safelinks.example.invalid/redirect>\nNext.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relocated",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"HTTPS://example.invalid\">Label</a><hr>Next."
+        }
+      },
+      "source_text": "Label\nNext.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel\nNext.<HTTPS://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-multiple",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-labels",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc Contact\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-swapped",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<mailto:a@example.invalid> Contact<https://example.invalid/Doc?a=1&b=2>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-path-case",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-query",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=3> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-extra",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site<https://example.invalid/Doc?a=1&b=2>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-duplicate",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid><mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-per-char",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nV<https://a.invalid>i<https://b.invalid>sit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-plain-conflict",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://other.invalid> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://other.invalid> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-plain-unlinked",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Visit our site"
+        }
+      },
+      "source_text": "Visit our site<https://example.invalid/Doc?a=1&b=2>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nVisit our site<https://example.invalid/Doc?a=1&b=2>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-filtered",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"java&#115;cript:x\">Label</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-hidden",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<script><a href=\"https://example.invalid\">X</a></script>Label"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-attribute",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div title=\"href=https://example.invalid\">Label</div>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-empty-anchor",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Label<a href=\"https://example.invalid\"></a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-self-closing",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.invalid\"/>Label</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-duplicate-href",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.invalid\" href=\"https://other.invalid\">Label</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-unsupported",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"ftp://example.invalid\">Label</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<ftp://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-custom-end-tag",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.invalid\">La</a-b>bel</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLabel<https://example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-premature-end",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.invalid\">La</a-b>bel</a>"
+        }
+      },
+      "source_text": "Label",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nLa<https://example.invalid>bel",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-visible-url",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"http://example.invalid\">http://example.invalid</a> <a href=\"mail&#116;o&colon;a@example.invalid\">Contact</a>"
+        }
+      },
+      "source_text": "Different plain alternative.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nhttp://example.invalid Contact<mailto:a@example.invalid>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-cap-0-original",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 0
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-cap-0-changed",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://other.invalid> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 0
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-cap-64-original",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 64
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-cap-64-changed",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://other.invalid> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 64
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-cap-262144-original",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 262144
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-cap-262144-changed",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<A title=\"a>b\" HREF=\"https://example.invalid/Doc?a=1&amp;b=2\"><b>Doc</b></A> <a href=mailto:a@example.invalid>Contact</a><br>Visit our site"
+        }
+      },
+      "source_text": "Doc<https://example.invalid/Doc?a=1&b=2> Contact<mailto:a@example.invalid>\nVisit our site",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<https://other.invalid> Contact<mailto:a@example.invalid>\nVisit our site",
+      "expected": "Reviewed.",
+      "max_quoted_html_bytes": 262144
     },
     "expected": false
   },

@@ -2309,14 +2309,32 @@ with 32 underscores and includes From, Sent, To, optional Cc and Subject in
 order. A generic header pattern never ends the reviewed letter.
 
 Exchange can project third-party HTML differently from the local converter.
-Only below that matched Subject line, compare the two projections one nonblank
-line at a time. Ignore blank lines and lines consisting only of underscores
-(rendered `<hr>` rules). Remove a single `<http:…>`, `<https:…>` or `<mailto:…>` target
-immediately attached to a label, preserving the label. Schemes are
-case-insensitive and targets must be nonempty with no whitespace or nested
-angle brackets. Standalone targets and targets separated by a space remain
-content. This permits extra spacing around rules and before sender banners.
-Every other character and the order and boundaries of nonblank lines must match.
+Below the matched Subject line, the comparison ignores blank lines and lines
+consisting entirely of underscores (rendered `<hr>` rules). This permits
+extra spacing around rules and sender banners. The order, boundaries and
+content of all other lines must match a complete recomputed projection.
+
+The adapter checks both the visible HTML text and Exchange's `label<href>`
+form. It builds the latter from the filtered HTML actually included in the
+reply, appending each target at the end of its own anchor label, including
+multiple anchors on one line. A label must differ from the URL and end in a
+non-whitespace character other than `<` or `>`. The anchor must have one
+`href`. The fragment's URL normalization decodes HTML entities once and
+removes characters U+0000 through U+0020. Only `http:`, `https:` and `mailto:`
+qualify, with a nonempty remainder free of whitespace and angle brackets.
+Scheme recognition ignores ASCII case. The projected target must then match
+exactly, including case, path and query.
+
+An angle-bracketed URI in the quoted body requires an HTML-derived match,
+even if the plain alternative contains the same URI. No targets are stripped
+from readback. Added, moved, reordered or changed targets reject the draft.
+A rewrite such as Microsoft Safe Links also rejects it. When the size cap
+selects escaped plain text, any literal `<href>` in that text must stay
+unchanged. The discarded HTML cannot authorize a target.
+
+Known limitations include `label <href>` with a space and targets on a line of
+their own. Neither form is accepted as an anchor projection. The offline
+fixtures model the directly attached form only.
 
 Failed creation/readback removes the newly created draft after checking that
 its immutable ID still denotes a draft, regardless of attachment size. A failed

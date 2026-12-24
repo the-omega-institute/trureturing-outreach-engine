@@ -1870,6 +1870,14 @@ fn python_parity_exchange_quote_projection_at_creation() {
         ),
         ("Quoted", "Changed"),
         ("Contact", "Changed"),
+        ("mailto:sender", "mailto:other"),
+        ("http://old.", "http://new."),
+        (
+            "Quoted word.",
+            "Quoted word.<https://notice.example.invalid>",
+        ),
+        ("Quoted", "Q<https://a.invalid>u<https://b.invalid>oted"),
+        ("Contact<", "Contact <"),
     ] {
         let accepted = before.is_empty();
         let mut observed = message(&p);
@@ -1910,6 +1918,76 @@ fn python_parity_exchange_quote_projection_at_creation() {
                 result
             },
         );
+    }
+}
+
+#[test]
+fn quoted_targets_must_match_the_rendered_anchor_at_its_label() {
+    use crate::presentation::*;
+    let mut source = html_source(inbound(&reply_packet()));
+    source["body"]["content"] = concat!(
+        r#"<div><A title="a>b" HREF='HT&#9;TPS://example.invalid/Doc?a=1&amp;b=2'><b>Doc</b></A> "#,
+        r#"<a href=mailto:a@example.invalid>Contact</a> Site</div>"#,
+        r#"<script><a href="https://hidden.invalid">Hidden</a></script>"#,
+    )
+    .into();
+    let doc = "<HTTPS://example.invalid/Doc?a=1&b=2>";
+    let mail = "<mailto:a@example.invalid>";
+    let projected = format!("Doc{doc} Contact{mail} Site");
+    let conflict = format!("Doc<https://wrong.invalid> Contact{mail} Site");
+    let suffixes = quote_suffixes(
+        &source,
+        &conflict,
+        DEFAULT_HTML_STYLE,
+        DEFAULT_DISPLAY_TIMEZONE,
+        DEFAULT_MAX_QUOTED_HTML_BYTES,
+    )
+    .expect("filtered HTML quote");
+    let matches = |body: &str| {
+        let text = format!("Letter{}", suffixes[0].replace(&conflict, body));
+        letter_matches(&text, "Letter", true, &suffixes)
+    };
+    assert!(matches(&projected));
+    assert!(matches("Doc Contact Site"));
+    for changed in [
+        conflict.clone(),
+        projected.replace("/Doc", "/doc"),
+        projected.replace("&b=2", "&b=3"),
+        format!("Doc{mail} Contact{doc} Site"),
+        format!("D{doc}oc Contact{mail} Site"),
+        format!("{projected}{doc}"),
+        format!("{projected}<https://hidden.invalid>"),
+        format!("Doc {doc} Contact{mail} Site"),
+    ] {
+        assert!(!matches(&changed), "{changed}");
+    }
+}
+
+#[test]
+fn quoted_targets_in_escaped_fallback_are_literal_text() {
+    use crate::presentation::*;
+    let mut source = html_source(inbound(&reply_packet()));
+    source["body"]["content"] =
+        r#"<p><a href="https://html.example.invalid">Original HTML over the limit</a></p>"#.into();
+    for limit in [0, 64] {
+        let suffixes = quote_suffixes(
+            &source,
+            "Visit<https://text.example.invalid>",
+            DEFAULT_HTML_STYLE,
+            DEFAULT_DISPLAY_TIMEZONE,
+            limit,
+        )
+        .expect("escaped plain quote");
+        let text = format!("Letter{}", suffixes[0]);
+        assert!(letter_matches(&text, "Letter", true, &suffixes));
+        for replacement in [
+            "",
+            "<https://html.example.invalid>",
+            "<https://other.invalid>",
+        ] {
+            let changed = text.replace("<https://text.example.invalid>", replacement);
+            assert!(!letter_matches(&changed, "Letter", true, &suffixes));
+        }
     }
 }
 

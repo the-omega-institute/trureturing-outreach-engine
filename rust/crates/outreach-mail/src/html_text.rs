@@ -72,17 +72,22 @@ fn data(out: &mut String, text: &str) {
 }
 
 pub fn html_text(content: &str) -> String {
-    project(content, None)
+    project(content, None).0
 }
 
-pub(crate) fn project(content: &str, rule: Option<&str>) -> String {
+/// Quote readback also accepts Exchange's `label<href>` projection. Construct
+/// that alternative at closing anchors, never by guessing from visible text.
+pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Option<String>) {
     static TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?is)<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#,
+            r#"(?is)<!--.*?-->|<![^>]*>|<\s*(/?)\s*([a-z][a-z0-9_.:-]*)(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>"#,
         )
         .expect("constant regex")
     });
     let mut out = String::new();
+    let mut anchor = None;
+    let mut linked = String::new();
+    let mut copied = 0;
     let mut previous = 0;
     let mut hidden: Option<String> = None;
     for c in TAGS.captures_iter(content) {
@@ -104,6 +109,23 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> String {
             hidden = Some(tag);
         } else if !closing && tag == "br" {
             out.push('\n');
+        } else if tag == "a" && rule.is_some() {
+            if !closing {
+                anchor = presentation::anchor_href(token.as_str()).map(|href| (out.len(), href));
+            } else if let Some((start, href)) = anchor.take() {
+                let label = &out[start..];
+                if label != href
+                    && label.ends_with(|c: char| {
+                        !c.is_whitespace() && !matches!(c, '\u{1c}'..='\u{1f}' | '<' | '>')
+                    })
+                {
+                    linked.push_str(&out[copied..]);
+                    linked.push('<');
+                    linked.push_str(&href);
+                    linked.push('>');
+                    copied = out.len();
+                }
+            }
         } else if !closing
             && tag == "hr"
             && let Some(rule) = rule
@@ -120,8 +142,15 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> String {
     if hidden.is_none() {
         data(&mut out, &content[previous..]);
     }
-    out.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .trim_end_matches('\n')
-        .into()
+    let finish = |text: &str| {
+        text.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim_end_matches('\n')
+            .to_owned()
+    };
+    let projected = (!linked.is_empty()).then(|| {
+        linked.push_str(&out[copied..]);
+        finish(&linked)
+    });
+    (finish(&out), projected)
 }

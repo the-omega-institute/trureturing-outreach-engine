@@ -29,6 +29,8 @@ _STYLE = re.compile(
 _QUOTE = re.compile(
     r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
+_QUOTED_TARGET = re.compile(r'<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>')
+_QUOTED_HREF = re.compile(r'(?ai:https?|mailto):[^\s<>]+')
 
 
 def validate_style(style):
@@ -76,16 +78,46 @@ def normalize_html_text(text):
     return re.sub(r'\n{2,}', '\n\n', text).strip('\n')
 
 
+def _quoted_lines(lines):
+    return [line for line in lines if line.strip('_')]
+
+
+def _quote_matches(actual, suffixes):
+    # Require agreement on the whole header. HTML flattens embedded newlines
+    # in field values, so a stray "Subject:" in a name cannot end it early.
+    observed = iter(actual.split('\n'))
+    sources = [iter(suffix.split('\n')) for suffix in suffixes]
+    if next(observed) != QUOTE_SEPARATOR or any(next(s) != QUOTE_SEPARATOR for s in sources):
+        return False
+    for line in observed:
+        if any(next(s, None) != line for s in sources):
+            return False
+        if line.startswith('Subject:'):
+            body = _quoted_lines(observed)
+            # A plain source may itself contain rewritten targets. Only the
+            # rendered HTML can vouch for their values and label positions.
+            if any(_QUOTED_TARGET.search(line) for line in body):
+                sources = sources[1:]
+            return any(body == _quoted_lines(s) for s in sources)
+    return False
+
+
 def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
     normalize = normalize_html_text if html_letter else lambda t: t.replace('\r\n', '\n').rstrip('\n')
     actual, expected = normalize(actual), normalize(expected)
-    if actual == expected:
-        return True
-    # Only exact, recomputed source suffixes are eligible. Never recognize a
-    # generic From/Sent/To pattern in the reviewed letter or an owner draft.
-    return any(suffix and actual.endswith('\n' + suffix)
-               and normalize(actual[:-len(suffix)]) == expected
-               for suffix in map(normalize, quote_suffixes))
+    if not quote_suffixes:
+        return actual == expected
+    if not actual.startswith(expected + '\n'):
+        return False
+    quote = actual[len(expected):].lstrip('\n')
+    if not quote:
+        return False
+    suffixes = list(map(normalize, quote_suffixes))
+    if not html_letter:
+        return quote in suffixes
+    # Recomputed quotes always have a separate HTML alternative and must
+    # agree on the entire header, even on an exact plain-text match.
+    return (suffixes == [quote] and not _QUOTED_TARGET.search(quote)) or _quote_matches(quote, suffixes)
 
 
 def is_html_letter(message):
@@ -228,8 +260,12 @@ def _tag(content, start):
     return None
 
 
+def _decoded_url(value):
+    return ''.join(c for c in unescape(value) if ord(c) > 32)
+
+
 def _url(value):
-    return ''.join(c for c in unescape(value.strip('\"\'')) if ord(c) > 32).lower()
+    return _decoded_url(value.strip('\"\'')).lower()
 
 
 def html_fragment(content):
@@ -363,12 +399,53 @@ def reply_bodies(body, source, source_text, style=DEFAULT_HTML_STYLE,
     return plain, html
 
 
+def _anchor_href(token):
+    """Decode the filtered href once, preserving case in paths and queries."""
+    parsed = _tag(token, 0)
+    if not parsed or parsed[:3] != (len(token), 'a', False):
+        return None
+    hrefs = [value for _, _, name, value in parsed[3] if name == 'href']
+    if len(hrefs) != 1:
+        return None
+    raw = hrefs[0]
+    href = _decoded_url(raw[1:-1] if raw.startswith(('"', "'")) else raw)
+    return href if _QUOTED_HREF.fullmatch(href) else None
+
+
 def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
                    display_timezone=DEFAULT_DISPLAY_TIMEZONE,
                    max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
-    from .firstcontact_history import _body_text
+    """Plain first, then the visible and optional label<href> projections of the bounded HTML."""
+    from .firstcontact_history import _HTMLBody, _body_text
     plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
-    return plain, _body_text(html, True)
+    targets = {}
+
+    class QuoteBody(_HTMLBody):
+        anchor = None
+
+        def handle_starttag(self, tag, attrs):
+            super().handle_starttag(tag, attrs)
+            if tag == 'a' and not self.hidden:
+                href = _anchor_href(self.get_starttag_text())
+                self.anchor = (len(self.parts), href) if href else None
+
+        def handle_endtag(self, tag):
+            if tag == 'a' and self.anchor and not self.hidden:
+                start, href = self.anchor
+                self.anchor = None
+                label = ''.join(self.parts[start:])
+                if label != href and re.search(r'[^\s<>]\Z', label):
+                    targets[len(self.parts)] = f'<{href}>'
+            super().handle_endtag(tag)
+
+    parser = QuoteBody(strip_quotes=False, rule=QUOTE_SEPARATOR)
+    parser.feed(html)
+    parser.close()
+    visible = _body_text(''.join(parser.parts), False)
+    if not targets:
+        return plain, visible
+    linked = ''.join(part + targets.get(i, '') for i, part in enumerate(parser.parts, 1))
+    return plain, visible, _body_text(linked, False)
 
 
 def draft_bodies(body, source, source_text, *, quote_source: bool,

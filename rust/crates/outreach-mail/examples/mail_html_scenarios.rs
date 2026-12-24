@@ -33,18 +33,31 @@ fn execute(case: &Value) -> Value {
             "mail-settings" => mail_settings(&input["config"]),
             "can-quote" => Ok(can_quote(&input["source"], array(&input["recipients"])).into()),
             "html-text" => Ok(html_text(s(&input["text"])).into()),
-            "quote-suffixes" => quote_suffixes(
-                &input["source"],
-                s(&input["source_text"]),
-                style,
-                zone,
-                input
-                    .get("max_quoted_html_bytes")
-                    .map(validate_quote_limit)
-                    .transpose()?
-                    .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
-            )
-            .map(|v| v.into_iter().map(Value::from).collect::<Vec<_>>().into()),
+            "quote-suffixes" | "quote-match" => {
+                let suffixes = quote_suffixes(
+                    &input["source"],
+                    s(&input["source_text"]),
+                    style,
+                    zone,
+                    input
+                        .get("max_quoted_html_bytes")
+                        .map(validate_quote_limit)
+                        .transpose()?
+                        .unwrap_or(DEFAULT_MAX_QUOTED_HTML_BYTES),
+                )?;
+                if case["op"] == "quote-match" {
+                    Ok(
+                        letter_matches(s(&input["text"]), s(&input["expected"]), true, &suffixes)
+                            .into(),
+                    )
+                } else {
+                    Ok(suffixes
+                        .into_iter()
+                        .map(Value::from)
+                        .collect::<Vec<_>>()
+                        .into())
+                }
+            }
             "reviewed" => Ok(reviewed_text(s(&input["text"])).into()),
             "normalized" => Ok(normalized_reviewed_text(s(&input["text"])).into()),
             "reviewed-html" => Ok(reviewed_html(s(&input["text"])).into()),

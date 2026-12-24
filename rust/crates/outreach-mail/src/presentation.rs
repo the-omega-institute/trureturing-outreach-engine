@@ -2,7 +2,7 @@
 use crate::*;
 pub use outreach_core::delivery::mathesis::reviewed_html;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 pub const DEFAULT_HTML_STYLE: &str = "font-family:Aptos,Aptos_EmbeddedFont,Aptos_MSFontService,Calibri,Helvetica,sans-serif; font-size:12pt; color:rgb(0,0,0)";
 pub const QUOTE_SEPARATOR: &str = "________________________________";
@@ -97,6 +97,44 @@ pub fn normalize_html_text(text: &str) -> String {
         .into()
 }
 
+fn quoted_lines<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    lines.filter(|line| !line.trim_matches('_').is_empty())
+}
+
+static QUOTED_TARGET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>").expect("constant regex"));
+
+fn quote_matches(actual: &str, suffixes: &[String]) -> bool {
+    // Both recomputed alternatives must agree on the entire header before
+    // allowing projection differences. HTML flattens embedded newlines in
+    // field values, so a stray "Subject:" in a name cannot end it early.
+    let mut observed = actual.split('\n');
+    let mut sources: Vec<_> = suffixes.iter().map(|s| s.split('\n')).collect();
+    if observed.next() != Some(QUOTE_SEPARATOR)
+        || !sources
+            .iter_mut()
+            .all(|s| s.next() == Some(QUOTE_SEPARATOR))
+    {
+        return false;
+    }
+    for line in observed.by_ref() {
+        if !sources.iter_mut().all(|s| s.next() == Some(line)) {
+            return false;
+        }
+        if line.starts_with("Subject:") {
+            // The plain source can itself contain projected (or rewritten)
+            // targets. Only the rendered HTML can vouch for their positions
+            // and exact values. Never strip anything from the readback.
+            let requires_html = observed.clone().any(|line| QUOTED_TARGET.is_match(line));
+            return sources
+                .into_iter()
+                .skip(usize::from(requires_html))
+                .any(|source| quoted_lines(observed.clone()).eq(quoted_lines(source)));
+        }
+    }
+    false
+}
+
 pub fn letter_matches(
     actual: &str,
     expected: &str,
@@ -112,13 +150,27 @@ pub fn letter_matches(
     };
     let actual = normalize(actual);
     let expected = normalize(expected);
-    actual == expected
-        || quote_suffixes.iter().any(|suffix| {
-            let suffix = normalize(suffix);
-            !suffix.is_empty()
-                && actual.ends_with(&format!("\n{suffix}"))
-                && normalize(&actual[..actual.len() - suffix.len()]) == expected
-        })
+    if quote_suffixes.is_empty() {
+        return actual == expected;
+    }
+    let Some(rest) = actual
+        .strip_prefix(&expected)
+        .and_then(|s| s.strip_prefix('\n'))
+    else {
+        return false;
+    };
+    let quote = rest.trim_start_matches('\n');
+    if quote.is_empty() {
+        return false;
+    }
+    let suffixes: Vec<_> = quote_suffixes.iter().map(|s| normalize(s)).collect();
+    if !html_letter {
+        return suffixes.iter().any(|s| s == quote);
+    }
+    // A single caller-supplied suffix has no separate HTML alternative.
+    // Recomputed quotes always require agreement across the source headers.
+    (suffixes.len() == 1 && quote == suffixes[0] && !QUOTED_TARGET.is_match(quote))
+        || quote_matches(quote, &suffixes)
 }
 
 /// Explicit modern fixed offsets shared with Python; no host zone or DST data.
@@ -292,12 +344,13 @@ pub fn normalized_reviewed_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+fn decoded_url(value: &str) -> String {
+    let mut url = crate::html_text::unescape(value);
+    url.retain(|c| c > '\u{20}');
+    url
+}
 fn url(value: &str) -> String {
-    crate::html_text::unescape(value.trim_matches(['\"', '\'']))
-        .chars()
-        .filter(|c| *c > '\u{20}')
-        .flat_map(char::to_lowercase)
-        .collect()
+    decoded_url(value.trim_matches(['\"', '\''])).to_lowercase()
 }
 pub use crate::html_text::html_text;
 
@@ -351,7 +404,35 @@ struct FragmentTag<'a> {
     end: usize,
     name: String,
     closing: bool,
+    self_closing: bool,
     attrs: Vec<FragmentAttribute<'a>>,
+}
+
+/// Read the actual, filtered attribute with the fragment tokenizer. Decode
+/// entities once and preserve case throughout the URL, including its path.
+pub(crate) fn anchor_href(token: &str) -> Option<String> {
+    static HREF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?i-u:https?|mailto):[^\s\x1c-\x1f<>]+\z").expect("constant regex")
+    });
+    let tag = fragment_tag(token, 0)?;
+    if tag.name != "a" || tag.closing || tag.self_closing || tag.end != token.len() {
+        return None;
+    }
+    let mut hrefs = tag
+        .attrs
+        .iter()
+        .filter(|a| a.name.eq_ignore_ascii_case("href"));
+    let raw = hrefs.next()?.value;
+    if hrefs.next().is_some() {
+        return None;
+    }
+    let value = if raw.starts_with(['"', '\'']) {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let href = decoded_url(value);
+    HREF.is_match(&href).then_some(href)
 }
 
 /// Follow HTML's attribute value boundaries and slash recovery (<p/onload=x>).
@@ -381,6 +462,7 @@ fn fragment_tag(content: &str, start: usize) -> Option<FragmentTag<'_>> {
                     end: i + 2,
                     name,
                     closing,
+                    self_closing: true,
                     attrs,
                 });
             }
@@ -392,6 +474,7 @@ fn fragment_tag(content: &str, start: usize) -> Option<FragmentTag<'_>> {
                 end: i + 1,
                 name,
                 closing,
+                self_closing: false,
                 attrs,
             });
         }
@@ -631,7 +714,12 @@ pub fn quote_suffixes(
 ) -> StageResult<Vec<String>> {
     let (plain, html) =
         reply_bodies_bounded("", source, source_text, style, display_timezone, limit)?;
-    Ok(vec![plain, html_text(&html)])
+    // The plain alternative is first. Both visible projections come from
+    // the actual bounded HTML, including the escaped-text fallback.
+    let (visible, linked) = crate::html_text::project(&html, Some(QUOTE_SEPARATOR));
+    let mut suffixes = vec![plain, visible];
+    suffixes.extend(linked);
+    Ok(suffixes)
 }
 pub fn reply_bodies_bounded(
     body: &str,

@@ -1834,6 +1834,164 @@ fn python_parity_small_and_empty_attachment_readback_failures_remove_created_dra
 }
 
 #[test]
+fn python_parity_exchange_quote_projection_at_creation() {
+    use crate::presentation::{HTML_FORMAT_HEADER, HTML_QUOTED};
+    let mut p = reply_packet();
+    p["body"] = "Reviewed word.\n\nSecond paragraph.".into();
+    let mut source = inbound(&p);
+    source["subject"] = "Source topic".into();
+    source["sentDateTime"] = "2033-05-18T03:30:00Z".into();
+    source["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"copy@example.invalid"}}]"#);
+    // Force verification against the filtered HTML, independently of the plain alternative.
+    source["body"]["content"] = "Different plain alternative.".into();
+    let mut html = html_source(source.clone());
+    html["body"]["content"] = concat!(
+        "<div>Quoted word.</div><hr>",
+        r#"<div><a href="mailto:sender@example.invalid">Contact</a> "#,
+        r#"<a href="http://old.example.invalid">www.example.invalid</a></div>"#,
+        r#"<div><a href="https://notice.example.invalid">Safety notice</a></div>"#,
+    )
+    .into();
+    let projection = concat!(
+        "Reviewed word.\n\nSecond paragraph.\n\n________________________________\n",
+        "From: author@example.invalid\nSent: Wednesday, May 18, 2033 11:30 AM\n",
+        "To: sender@example.invalid\nCc: copy@example.invalid\nSubject: Source topic\n\n",
+        "Quoted word.\n\n________________________________\n\n",
+        "Contact<mailto:sender@example.invalid> www.example.invalid<http://old.example.invalid>\n\n",
+        "Safety notice<https://notice.example.invalid>",
+    );
+    for (before, after) in [
+        ("", ""),
+        ("Reviewed", "Edited"),
+        ("Cc: copy", "Cc: other"),
+        (
+            "Subject: Source topic",
+            "Subject: Source topic<https://other.invalid>",
+        ),
+        ("Quoted", "Changed"),
+        ("Contact", "Changed"),
+        ("mailto:sender", "mailto:other"),
+        ("http://old.", "http://new."),
+        (
+            "Quoted word.",
+            "Quoted word.<https://notice.example.invalid>",
+        ),
+        ("Quoted", "Q<https://a.invalid>u<https://b.invalid>oted"),
+        ("Contact<", "Contact <"),
+    ] {
+        let accepted = before.is_empty();
+        let mut observed = message(&p);
+        observed["body"]["content"] = projection.replacen(before, after, 1).into();
+        observed["internetMessageHeaders"]
+            .as_array_mut()
+            .expect("headers")
+            .push(object([
+                ("name", HTML_FORMAT_HEADER.into()),
+                ("value", HTML_QUOTED.into()),
+            ]));
+        let mut responses = vec![
+            page(vec![source.clone()]),
+            response(html.clone()),
+            response(object([("id", observed["id"].clone())])),
+            response(observed.clone()),
+        ];
+        if accepted {
+            responses.push(page(vec![attachment(&p)]));
+        } else {
+            responses.extend([response(observed), response(object([]))]);
+        }
+        parity_with_kwargs(
+            "create_draft",
+            vec![p.clone(), "stable-attempt".into()],
+            object([("quote_source", true.into())]),
+            responses,
+            |b| {
+                let result = b.create(&p, "stable-attempt", None, true);
+                assert_eq!(result.is_ok(), accepted, "changing {before:?}: {result:?}");
+                if let Err(e) = &result {
+                    assert_eq!(
+                        e.summary["message"],
+                        "Created draft differs from the reviewed packet; do not send"
+                    );
+                    assert_eq!(b.graph.transport.calls.last().unwrap()["method"], "DELETE");
+                }
+                result
+            },
+        );
+    }
+}
+
+#[test]
+fn quoted_targets_must_match_the_rendered_anchor_at_its_label() {
+    use crate::presentation::*;
+    let mut source = html_source(inbound(&reply_packet()));
+    source["body"]["content"] = concat!(
+        r#"<div><A title="a>b" HREF='HT&#9;TPS://example.invalid/Doc?a=1&amp;b=2'><b>Doc</b></A> "#,
+        r#"<a href=mailto:a@example.invalid>Contact</a> Site</div>"#,
+        r#"<script><a href="https://hidden.invalid">Hidden</a></script>"#,
+    )
+    .into();
+    let doc = "<HTTPS://example.invalid/Doc?a=1&b=2>";
+    let mail = "<mailto:a@example.invalid>";
+    let projected = format!("Doc{doc} Contact{mail} Site");
+    let conflict = format!("Doc<https://wrong.invalid> Contact{mail} Site");
+    let suffixes = quote_suffixes(
+        &source,
+        &conflict,
+        DEFAULT_HTML_STYLE,
+        DEFAULT_DISPLAY_TIMEZONE,
+        DEFAULT_MAX_QUOTED_HTML_BYTES,
+    )
+    .expect("filtered HTML quote");
+    let matches = |body: &str| {
+        let text = format!("Letter{}", suffixes[0].replace(&conflict, body));
+        letter_matches(&text, "Letter", true, &suffixes)
+    };
+    assert!(matches(&projected));
+    assert!(matches("Doc Contact Site"));
+    for changed in [
+        conflict.clone(),
+        projected.replace("/Doc", "/doc"),
+        projected.replace("&b=2", "&b=3"),
+        format!("Doc{mail} Contact{doc} Site"),
+        format!("D{doc}oc Contact{mail} Site"),
+        format!("{projected}{doc}"),
+        format!("{projected}<https://hidden.invalid>"),
+        format!("Doc {doc} Contact{mail} Site"),
+    ] {
+        assert!(!matches(&changed), "{changed}");
+    }
+}
+
+#[test]
+fn quoted_targets_in_escaped_fallback_are_literal_text() {
+    use crate::presentation::*;
+    let mut source = html_source(inbound(&reply_packet()));
+    source["body"]["content"] =
+        r#"<p><a href="https://html.example.invalid">Original HTML over the limit</a></p>"#.into();
+    for limit in [0, 64] {
+        let suffixes = quote_suffixes(
+            &source,
+            "Visit<https://text.example.invalid>",
+            DEFAULT_HTML_STYLE,
+            DEFAULT_DISPLAY_TIMEZONE,
+            limit,
+        )
+        .expect("escaped plain quote");
+        let text = format!("Letter{}", suffixes[0]);
+        assert!(letter_matches(&text, "Letter", true, &suffixes));
+        for replacement in [
+            "",
+            "<https://html.example.invalid>",
+            "<https://other.invalid>",
+        ] {
+            let changed = text.replace("<https://text.example.invalid>", replacement);
+            assert!(!letter_matches(&changed, "Letter", true, &suffixes));
+        }
+    }
+}
+
+#[test]
 fn python_parity_engine_quote_is_recomputed_for_the_exact_source() {
     use crate::presentation::{HTML_FORMAT_HEADER, HTML_QUOTED};
     let mut p = reply_packet();

@@ -108,9 +108,10 @@ class _HTMLBody(HTMLParser):
     """Keep visible line breaks and optionally stop at a marked quote."""
     BLOCKS = {'div': 1, 'p': 2, 'li': 1, 'tr': 1, 'table': 1, 'blockquote': 1}
 
-    def __init__(self, strip_quotes):
+    def __init__(self, strip_quotes, rule=None):
         super().__init__()
         self.parts = []
+        self.rule = rule
         self.hidden = None
         self.strip_quotes = strip_quotes
         self.quoted = False
@@ -137,6 +138,9 @@ class _HTMLBody(HTMLParser):
             self.hidden = tag
         elif tag == 'br':
             self.parts.append('\n')
+        elif tag == 'hr' and self.rule is not None:
+            self._break(1)
+            self.parts.extend((self.rule, '\n'))
         elif tag in self.BLOCKS:
             self._break(self.BLOCKS[tag])
 
@@ -166,9 +170,9 @@ def _body_content(message):
     return None, False
 
 
-def _body_text(content, html, *, strip_quotes=False):
+def _body_text(content, html, *, strip_quotes=False, rule=None):
     if html:
-        parser = _HTMLBody(strip_quotes)
+        parser = _HTMLBody(strip_quotes, rule)
         parser.feed(content)
         parser.close()
         content = ''.join(parser.parts)

@@ -29,10 +29,14 @@ def execute(case):
         if case['op'] == 'html-text':
             from managed.firstcontact_history import _body_text
             return _body_text(value['text'], True)
-        if case['op'] == 'quote-suffixes':
-            return list(mail_html.quote_suffixes(value['source'], value['source_text'], style,
+        if case['op'] in ('quote-suffixes', 'quote-match'):
+            suffixes = mail_html.quote_suffixes(value['source'], value['source_text'], style,
                         value.get('display_timezone', mail_html.DEFAULT_DISPLAY_TIMEZONE),
-                        value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES)))
+                        value.get('max_quoted_html_bytes', mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES))
+            if case['op'] == 'quote-match':
+                return mail_html.letter_matches(value['text'], value['expected'], html_letter=True,
+                                                quote_suffixes=suffixes)
+            return list(suffixes)
         if case['op'] == 'reviewed':
             return mail_html.reviewed_text(value['text'])
         if case['op'] == 'normalized':
@@ -94,6 +98,75 @@ def extract():
     case('reviewed-headers-are-content', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.' + pasted, html_letter=True)
     case('engine-exact-suffix', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted])
     case('engine-other-suffix-is-edit', 'letter-match', text='Reviewed.' + pasted, expected='Reviewed.', html_letter=True, quote_suffixes=[pasted + 'Different.'])
+    header = '\n\n' + mail_html.QUOTE_SEPARATOR + '\nFrom: Source\nSent: Date\nTo: Owner\nSubject: Topic\n\n'
+    suffix = header + 'Label\nNext.'
+    for name, body in [
+            ('unlinked', 'Label<HTTPS://example.invalid>\n\n____\n\nNext.'),
+            ('standalone', 'Label\n<mailto:a@example.invalid>\nNext.'),
+            ('other-scheme', 'Label<ftp://example.invalid>\nNext.'),
+            ('target-with-spaces', 'Label<https://example.invalid extra>\nNext.'),
+            ('rule-with-text', 'Label\n____x\nNext.'),
+            ('merged-lines', 'Label Next.')]:
+        case('quoted-' + name, 'letter-match', text='Reviewed.' + header + body,
+             expected='Reviewed.', html_letter=True, quote_suffixes=[suffix])
+    case('quoted-missing-header', 'letter-match', text='Reviewed.', expected='Reviewed.',
+         html_letter=True, quote_suffixes=[suffix])
+    case('owner-keeps-target', 'letter-match', text='Reviewed.' + header + 'Label<https://example.invalid>\nNext.',
+         expected='Reviewed.' + suffix, html_letter=True)
+
+    # Recompute the bounded, filtered fragment independently in each adapter.
+    def quoted(name, content, plain, observed, **settings):
+        source = {'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}}
+        prefix = 'Reviewed.\n\n' + mail_html.QUOTE_SEPARATOR + '\nFrom:\nSent:\nTo:\nSubject: Topic\n\n'
+        case('quoted-' + name, 'quote-match', source=source, source_text=plain,
+             text=prefix + observed, expected='Reviewed.', **settings)
+
+    label = '<a href="HTTPS://example.invalid">Label</a><hr>Next.'
+    for name, text in [('attached', 'Label<HTTPS://example.invalid>\n\n____\n\nNext.'),
+                       ('detached', 'Label <HTTPS://example.invalid>\nNext.'),
+                       ('rewritten', 'Label<https://safelinks.example.invalid/redirect>\nNext.'),
+                       ('relocated', 'Label\nNext.<HTTPS://example.invalid>')]:
+        quoted(name, label, 'Label\nNext.', text)
+    doc = '<https://example.invalid/Doc?a=1&b=2>'
+    mail = '<mailto:a@example.invalid>'
+    links = ('<A title="a>b" HREF="https://example.invalid/Doc?a=1&amp;b=2"><b>Doc</b></A> '
+             '<a href=mailto:a@example.invalid>Contact</a><br>Visit our site')
+    projected = f'Doc{doc} Contact{mail}\nVisit our site'
+    for name, text in [('multiple', projected), ('labels', 'Doc Contact\nVisit our site'),
+                       ('swapped', f'Doc{mail} Contact{doc}\nVisit our site'),
+                       ('path-case', projected.replace('/Doc', '/doc')),
+                       ('query', projected.replace('&b=2', '&b=3')),
+                       ('extra', projected + doc), ('duplicate', projected.replace(mail, mail + mail)),
+                       ('per-char', projected.replace('Visit', 'V<https://a.invalid>i<https://b.invalid>sit'))]:
+        quoted(name, links, 'Different plain alternative.', text)
+    wrong = projected.replace(doc, '<https://other.invalid>')
+    quoted('plain-conflict', links, wrong, wrong)
+    quoted('plain-unlinked', 'Visit our site', 'Visit our site' + doc, 'Visit our site' + doc)
+    for name, content in [('filtered', '<a href="java&#115;cript:x">Label</a>'),
+                          ('hidden', '<script><a href="https://example.invalid">X</a></script>Label'),
+                          ('attribute', '<div title="href=https://example.invalid">Label</div>'),
+                          ('empty-anchor', 'Label<a href="https://example.invalid"></a>'),
+                          ('self-closing', '<a href="https://example.invalid"/>Label</a>'),
+                          ('duplicate-href', '<a href="https://example.invalid" href="https://other.invalid">Label</a>'),
+                          ('unsupported', '<a href="ftp://example.invalid">Label</a>')]:
+        target = '<ftp://example.invalid>' if name == 'unsupported' else '<https://example.invalid>'
+        quoted(name, content, 'Label', 'Label' + target)
+    custom_tag = '<a href="https://example.invalid">La</a-b>bel</a>'
+    quoted('custom-end-tag', custom_tag, 'Label', 'Label<https://example.invalid>')
+    quoted('premature-end', custom_tag, 'Label', 'La<https://example.invalid>bel')
+    quoted('visible-url', '<a href="http://example.invalid">http://example.invalid</a> '
+           '<a href="mail&#116;o&colon;a@example.invalid">Contact</a>', 'Different plain alternative.',
+           'http://example.invalid Contact' + mail)
+    for limit in (0, 64, mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES):
+        quoted(f'cap-{limit}-original', links, projected, projected, max_quoted_html_bytes=limit)
+        quoted(f'cap-{limit}-changed', links, projected, wrong, max_quoted_html_bytes=limit)
+
+    multiline = mail_html.quote_suffixes({
+        'from': {'emailAddress': {'name': 'Source\nSubject: Early', 'address': 'source@example.invalid'}},
+        'subject': 'Topic', 'body': {'contentType': 'html', 'content': 'Label<hr>Next.'}}, 'Label\nNext.')
+    case('quoted-multiline-field', 'letter-match',
+         text='Reviewed.' + multiline[0].replace('Topic', 'Topic<https://example.invalid>'),
+         expected='Reviewed.', html_letter=True, quote_suffixes=multiline)
     for name, actual, expected in [('paragraph-merge', 'A\nB', 'A\n\nB'),
                                     ('paragraph-split', 'A\n\nB', 'A\nB'),
                                     ('blank-run', 'A\n\nB', 'A\n\n\n\nB'),

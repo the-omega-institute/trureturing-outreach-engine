@@ -2300,15 +2300,45 @@ spaces at paragraph edges. This does not rewrite packet bytes or hashes.
 Unmarked legacy plain-text letters
 retain exact comparison after the existing CRLF/trailing-newline handling.
 
-Owner drafts compare the full letter, including any pasted From/Sent/To blocks.
-Only `html-quoted-v1` permits a quote suffix: the source identity is checked and
-both its plain alternative and the visible projection of its rendered, filtered
-HTML alternative are recomputed for that exact source.
-The suffix must match under the HTML normalization; generic email-header patterns
-never truncate letter comparisons. Failed creation/readback removes the newly
-created draft after checking that its immutable ID still denotes a draft,
-regardless of attachment size. A failed cleanup retains an explicit error and
-operation handle.
+Owner drafts and unquoted letters compare the full letter, including any pasted
+From/Sent/To blocks. Only `html-quoted-v1` permits a quote. After checking the
+source identity, the adapter recomputes both the plain quote and the visible
+text of the filtered HTML quote. The complete reviewed letter and the exact
+source header must match under the HTML normalization above. The header starts
+with 32 underscores and includes From, Sent, To, optional Cc and Subject in
+order. A generic header pattern never ends the reviewed letter.
+
+Exchange can project third-party HTML differently from the local converter.
+Below the matched Subject line, the comparison ignores blank lines and lines
+consisting entirely of underscores (rendered `<hr>` rules). This permits
+extra spacing around rules and sender banners. The order, boundaries and
+content of all other lines must match a complete recomputed projection.
+
+The adapter checks both the visible HTML text and Exchange's `label<href>`
+form. It builds the latter from the filtered HTML actually included in the
+reply, appending each target at the end of its own anchor label, including
+multiple anchors on one line. A label must differ from the URL and end in a
+non-whitespace character other than `<` or `>`. The anchor must have one
+`href`. The fragment's URL normalization decodes HTML entities once and
+removes characters U+0000 through U+0020. Only `http:`, `https:` and `mailto:`
+qualify, with a nonempty remainder free of whitespace and angle brackets.
+Scheme recognition ignores ASCII case. The projected target must then match
+exactly, including case, path and query.
+
+An angle-bracketed URI in the quoted body requires an HTML-derived match,
+even if the plain alternative contains the same URI. No targets are stripped
+from readback. Added, moved, reordered or changed targets reject the draft.
+A rewrite such as Microsoft Safe Links also rejects it. When the size cap
+selects escaped plain text, any literal `<href>` in that text must stay
+unchanged. The discarded HTML cannot authorize a target.
+
+Known limitations include `label <href>` with a space and targets on a line of
+their own. Neither form is accepted as an anchor projection. The offline
+fixtures model the directly attached form only.
+
+Failed creation/readback removes the newly created draft after checking that
+its immutable ID still denotes a draft, regardless of attachment size. A failed
+cleanup retains an explicit error and operation handle.
 
 Follow-up: the quote suffix is recomputed at readback from the current
 configuration and code. Changing `mail.display_timezone`, `mail.html_style` or

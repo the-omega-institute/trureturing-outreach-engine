@@ -1596,7 +1596,15 @@ inventories stay parked for explicit inspection.
 Scheduled drains also resume a failed publication in `uploading` after a
 transient Zenodo failure. Only the latest failed publish request for the
 revision can resume automatically. A new failure records `zenodo_class`,
-`zenodo_record_id` and `zenodo_transient_failures` in its delivery receipt.
+`zenodo_request`, `zenodo_record_id` and `zenodo_transient_failures` in its delivery receipt.
+The request label distinguishes `deposition-metadata` from `bucket-file` without
+storing the request URL. After a PUT returns HTTP 502 or 504 or times out, the
+worker makes one GET if the drain budget permits. The same unsubmitted draft
+must confirm every field sent by the metadata PUT, including its publication
+date, description, keywords and related identifiers. For a file PUT, the draft
+must confirm the filename and checksum. If the check fails or the budget
+prevents it, the original PUT failure counts toward the retry streak. The full
+inventory check still precedes publication.
 The ID must match the retained version. The worker reopens the immutable request and package, reads the
 same deposition and checks its ID and submission state before upload. A
 submitted record goes through publication verification. The grace period

@@ -672,7 +672,8 @@ def mark_delivery(gh, row, status, error=None):
                 entry = state.get('versions', {}).get(str(value['revision']), {})
                 try:
                     policy = w.recovery_policy('outreach.creation-recovery.v1', entry=entry, delivery=previous,
-                                               failure=error.zenodo_class)
+                                               failure=error.zenodo_class,
+                                               zenodo_request=getattr(error, 'zenodo_request', 'other'))
                     fields = policy['failure_fields']
                     if not isinstance(fields, dict) or 'zenodo_class' not in fields:
                         raise ValueError('Missing native failure classification')
@@ -788,7 +789,7 @@ class ZenodoRun:
         if self.plan['stop']:
             raise RuntimeError('Zenodo cooling down')
         errors = getattr(self.client, 'rate_errors', [])
-        token = w._zenodo_probe.set(self.probe)
+        token = w._zenodo_probe.set(self.probe or w._zenodo_probe.get())
         try:
             result = self.client.request(method, path, *args)
         except w.ZenodoHTTPError as error:
@@ -945,8 +946,9 @@ def drain(catalog, gh, zenodo, pages, limit=10, retry_failed=False, budget_secon
             except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile) as error:
                 receipt = mark_delivery(gh, row, 'failed', error)['deliveries'][row['request']]
                 failure = {'id': row['id'], 'request': row['request'], 'error': str(error)[:500]}
-                if 'zenodo_class' in receipt:
-                    failure['zenodo_class'] = receipt['zenodo_class']
+                for key in ('zenodo_class', 'zenodo_request'):
+                    if key in receipt:
+                        failure[key] = receipt[key]
                 failed.append(failure)
     finally:
         run.checkpoint()

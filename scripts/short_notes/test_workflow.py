@@ -1,6 +1,7 @@
 """Exercise delivery/recovery boundaries without creating remote publications."""
 import base64
 import copy
+from datetime import date
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, unquote, parse_qs
 import zipfile
 
+import service
 import workflow as w
 
 
@@ -30,6 +32,8 @@ class FakeZenodo:
     def __init__(self):
         self.records, self.calls = {}, []
         self.fail_after = None
+        self.fail_metadata = None
+        self.fail_upload = None
 
     def record(self, number, meta):
         number = int(number)
@@ -55,6 +59,9 @@ class FakeZenodo:
                     if 'status' not in query or row['submitted'] == (query['status'][0] == 'published')]
             result = rows[(page - 1) * size:page * size]
         elif parts[0] == 'files' and method == 'PUT':
+            if self.fail_upload:
+                error, self.fail_upload = self.fail_upload, None
+                raise error
             record = self.records[int(parts[1])]
             name = unquote(parts[2])
             file = {'id': name, 'filename': name, 'checksum': hashlib.md5(data).hexdigest()}
@@ -64,6 +71,9 @@ class FakeZenodo:
             record = self.records[int(parts[2])]
             result = record
             if method == 'PUT':
+                if self.fail_metadata:
+                    error, self.fail_metadata = self.fail_metadata, None
+                    raise error
                 reserved = record['metadata'].get('prereserve_doi')
                 record['metadata'] = copy.deepcopy(data['metadata'])
                 record['metadata']['prereserve_doi'] = reserved
@@ -353,8 +363,10 @@ class WorkflowTests(unittest.TestCase):
         self.deliver()
         package, folder = self.package(2)
         self.zenodo.fail_after = ('POST', '/deposit/depositions/1/actions/newversion')
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(TimeoutError) as raised:
             w.publish(package, folder, self.saved, self.save, self.zenodo)
+        self.assertEqual(raised.exception.zenodo_request, 'newversion')
+        self.assertEqual(self.zenodo.calls[-1][0], 'POST')
         with self.assertRaisesRegex(RuntimeError, 'Uncertain'):
             w.publish(package, folder, self.saved, self.save, self.zenodo)
         state = w.publish(package, folder, self.saved, self.save, self.zenodo, recover_record=2)
@@ -2011,13 +2023,327 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(state['versions']['1']['phase'], 'published')
         self.assertEqual(self.zenodo.calls.count(('POST', '/deposit/depositions/1/actions/publish')), 1)
 
-    def test_upload_interruption_reuses_same_draft(self):
+    def interrupted_first_draft(self):
         package, folder = self.package()
-        self.zenodo.fail_after = ('PUT', '/files/1/note-v1.pdf')
+        self.zenodo.fail_upload = TimeoutError()
         with self.assertRaises(TimeoutError):
             w.publish(package, folder, None, self.save, self.zenodo)
+        entry, = self.saved['versions'].values()
+        self.assertEqual(entry['phase'], 'uploading')
+        self.zenodo.calls.clear()
+        return package, folder, self.zenodo.records[entry['record_id']]
+
+    def test_upload_interruption_reuses_same_draft(self):
+        package, folder, draft = self.interrupted_first_draft()
         w.publish(package, folder, self.saved, self.save, self.zenodo)
+        self.assertTrue(draft['submitted'])
         self.assertEqual(len(self.zenodo.records), 1)
+
+    def test_zenodo_request_class_uses_only_method_and_path_shape(self):
+        digits = ''.join(map(str, reversed(range(10))))
+        base = '/deposit/depositions'
+        draft = f'{base}/{digits}'
+        bucket = f'https://example.invalid/api/files/b-{digits}/artifact%20{digits}?key={digits}'
+        for method, path, expected in [
+                ('PUT', draft, 'deposition-metadata'),
+                ('DELETE', draft + '/files/' + digits, 'deposition-file-delete'),
+                ('PUT', bucket, 'bucket-file'),
+                ('POST', draft + '/actions/publish', 'publish'),
+                ('POST', '/api' + draft + '/actions/newversion', 'newversion'),
+                ('POST', base, 'create'),
+                ('GET', base + '?page=' + digits, 'read'),
+                ('GET', self.zenodo.base + draft, 'read'),
+                ('PUT', draft + '/actions/publish', 'other'),
+                ('POST', bucket, 'other'),
+                ('DELETE', draft + '?next=/files/' + digits, 'other')]:
+            with self.subTest(method=method, expected=expected):
+                label = w.zenodo_request_class(method, path)
+                self.assertEqual(label, expected)
+                self.assertNotRegex(label, r'\d')
+                error = w.ZenodoHTTPError(method, 504)
+                with (patch.object(self.zenodo, 'request', side_effect=error),
+                      self.assertRaises(w.ZenodoHTTPError) as raised):
+                    w.publication_request(self.zenodo, method, path)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(error.zenodo_request, expected)
+
+    def test_metadata_put_504_reads_back_new_version_before_replacing_inherited_files(self):
+        self.deliver()
+        self.zenodo.calls.clear()
+        original = self.zenodo.request
+
+        def applied(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'PUT' and isinstance(data, dict):
+                raise w.ZenodoHTTPError(method, 504)
+            return result
+
+        with patch.object(self.zenodo, 'request', side_effect=applied):
+            state = self.deliver(2)
+        entry = state['versions']['2']
+        self.assertEqual(entry['phase'], 'published')
+        draft = f"/deposit/depositions/{entry['record_id']}"
+        calls = self.zenodo.calls
+        self.assertEqual(calls.count(('PUT', draft)), 1)
+        index = calls.index(('PUT', draft))
+        self.assertEqual(calls[index + 1], ('GET', draft))
+        self.assertEqual([method for method, _ in calls[index + 2:]],
+                         ['DELETE', 'DELETE', 'PUT', 'PUT', 'GET', 'POST', 'GET'])
+
+    def test_unapplied_metadata_put_cannot_confirm_an_older_first_draft(self):
+        created, retried = date(2026, 11, 1), date(2026, 11, 3)
+        with patch.object(w, 'date', wraps=date) as clock:
+            clock.today.return_value = created
+            package, folder, draft = self.interrupted_first_draft()
+            receipt = copy.deepcopy(self.saved)
+            self.assertEqual(draft['metadata']['publication_date'], created.isoformat())
+            path = f"/deposit/depositions/{draft['id']}"
+
+            clock.today.return_value = retried
+            for error in (w.ZenodoHTTPError('PUT', 504), TimeoutError()):
+                with self.subTest(error=type(error).__name__):
+                    self.save(receipt)
+                    zenodo = copy.deepcopy(self.zenodo)
+                    zenodo.fail_metadata = error
+                    with (patch.object(zenodo, 'request', wraps=zenodo.request) as send,
+                          self.assertRaises(type(error)) as raised):
+                        w.publish(package, folder, self.saved, self.save, zenodo)
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(error.zenodo_request, 'deposition-metadata')
+                    self.assertEqual(zenodo.calls, [('GET', path), ('PUT', path), ('GET', path)])
+                    sent = send.call_args_list[1].args[2]['metadata']
+                    self.assertEqual(sent['publication_date'], retried.isoformat())
+                    self.assertEqual(zenodo.records, self.zenodo.records)
+                    self.assertEqual(self.saved, receipt)
+
+    def test_unapplied_metadata_put_rejects_a_single_stale_field(self):
+        clock = self.enterContext(patch.object(w, 'date', wraps=date))
+        clock.today.return_value = date(2026, 11, 1)
+        package, folder, draft = self.interrupted_first_draft()
+        receipt = copy.deepcopy(self.saved)
+        expected = draft['metadata']
+        cases = [('description', expected['description'] + ' '),
+                 ('keywords', expected['keywords'][1:]),
+                 ('related_identifiers', []),
+                 ('creators', [{**expected['creators'][0], 'affiliation': 'stale'}]),
+                 ('publication_date', None),
+                 ('prereserve_doi', {}),
+                 ('prereserve_doi', {'doi': True}),
+                 ('prereserve_doi', {**expected['prereserve_doi'], 'recid': draft['id'] + 1})]
+        for index, (field, stale) in enumerate(cases):
+            with self.subTest(field=field, case=index):
+                self.save(receipt)
+                zenodo = copy.deepcopy(self.zenodo)
+                record = zenodo.records[draft['id']]
+                if stale is None:
+                    del record['metadata'][field]
+                else:
+                    record['metadata'][field] = stale
+                w.check_remote_metadata(record, package['metadata'])
+                error = w.ZenodoHTTPError('PUT', 504)
+                zenodo.fail_metadata = error
+                with self.assertRaises(w.ZenodoHTTPError) as raised:
+                    w.publish(package, folder, self.saved, self.save, zenodo)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(error.zenodo_request, 'deposition-metadata')
+                self.assertEqual(self.saved, receipt)
+                self.assertFalse(record['submitted'])
+                self.assertEqual([method for method, _ in zenodo.calls], ['GET', 'PUT', 'GET'])
+
+    def test_metadata_readback_after_midnight_uses_sent_date_and_normalized_text(self):
+        package, folder = self.package(title='An example – proof', abstract='A < B & B < C')
+        original = self.zenodo.request
+
+        def applied(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'PUT' and isinstance(data, dict):
+                clock.today.return_value = date(2026, 11, 2)
+                draft, = self.zenodo.records.values()
+                actual = draft['metadata']
+                actual['title'] = actual['title'].replace('–', '-')
+                creator, = actual['creators']
+                family, given = creator['name'].split(', ')
+                creator['name'] = f'{given} {family}'
+                raise w.ZenodoHTTPError(method, 504)
+            return result
+
+        with (patch.object(w, 'date', wraps=date) as clock,
+              patch.object(self.zenodo, 'request', side_effect=applied)):
+            clock.today.return_value = date(2026, 11, 1)
+            state = w.publish(package, folder, None, self.save, self.zenodo, reserve_only=True)
+        entry, = state['versions'].values()
+        self.assertEqual(entry['phase'], 'doi-reserved')
+        self.assertEqual(self.zenodo.records[entry['record_id']]['metadata']['publication_date'], '2026-11-01')
+        self.assertEqual([method for method, _ in self.zenodo.calls],
+                         ['POST', 'GET', 'PUT', 'GET', 'PUT', 'PUT', 'GET'])
+
+    def test_bucket_put_504_reads_back_each_checksum_before_the_full_inventory(self):
+        package, folder = self.package()
+        original = self.zenodo.request
+
+        def applied(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'PUT' and isinstance(data, bytes):
+                record, = self.zenodo.records.values()
+                if len(record['files']) == 1:
+                    record['files'][0]['checksum'] = 'md5:' + result['checksum']
+                raise w.ZenodoHTTPError(method, 504)
+            return result
+
+        with patch.object(self.zenodo, 'request', side_effect=applied):
+            state = w.publish(package, folder, None, self.save, self.zenodo)
+        entry, = state['versions'].values()
+        self.assertEqual(entry['phase'], 'published')
+        draft = f"/deposit/depositions/{entry['record_id']}"
+        self.assertEqual([method for method, _ in self.zenodo.calls],
+                         ['POST', 'GET', 'PUT', 'PUT', 'GET', 'PUT', 'GET', 'GET', 'POST', 'GET'])
+        self.assertTrue(all(path == draft for method, path in self.zenodo.calls if method == 'GET'))
+
+    def test_unapplied_bucket_put_preserves_the_exception_and_delivery_receipt(self):
+        package, folder = self.package()
+        error = w.ZenodoHTTPError('PUT', 504)
+        self.zenodo.fail_upload = error
+        with self.assertRaises(w.ZenodoHTTPError) as raised:
+            w.publish(package, folder, None, self.save, self.zenodo)
+        self.assertIs(raised.exception, error)
+        self.assertEqual(str(error), 'Zenodo PUT returned HTTP 504; retained the receipt for recovery')
+        self.assertEqual(error.zenodo_request, 'bucket-file')
+        entry, = self.saved['versions'].values()
+        self.assertEqual(entry['phase'], 'uploading')
+        self.assertIn(entry['record_id'], self.zenodo.records)
+        self.assertEqual([method for method, _ in self.zenodo.calls], ['POST', 'GET', 'PUT', 'PUT', 'GET'])
+
+        gh = FakeGitHub()
+        tag = w.tag_for(self.saved['id'])
+        gh.create(tag, package['metadata']['title'])
+        gh.save_state(tag, self.saved)
+        row = {'id': self.saved['id'], 'request': 'synthetic',
+               'operation': {'action': 'publish', 'revision': package['metadata']['revision']}}
+        service.mark_delivery(gh, row, 'failed', raised.exception)
+        saved = w.release_state(gh.release(tag), self.saved['id'])
+        body = w.recovery_policy('outreach.receipt-state.v1', state=saved)['body']
+        self.assertEqual(json.loads(body), saved)
+        self.assertEqual(saved['versions'], self.saved['versions'])
+        delivery, = saved['deliveries'].values()
+        self.assertEqual(delivery['error'], str(error))
+        self.assertEqual(delivery['zenodo_class'], 504)
+        self.assertEqual(delivery['zenodo_request'], 'bucket-file')
+        self.assertEqual(delivery['zenodo_record_id'], entry['record_id'])
+        self.assertEqual(delivery['zenodo_transient_failures'], 1)
+
+    def test_ambiguous_put_readback_requires_matching_evidence_on_the_same_draft(self):
+        package, folder = self.package()
+        for mismatch in ('metadata', 'checksum', 'filename', 'id', 'submitted'):
+            with self.subTest(mismatch=mismatch):
+                zenodo = FakeZenodo()
+                error = w.ZenodoHTTPError('PUT', 504)
+                original = zenodo.request
+                bucket = mismatch in ('checksum', 'filename')
+
+                def unconfirmed(method, path, data=None):
+                    result = original(method, path, data)
+                    if method == 'PUT' and isinstance(data, bytes) == bucket:
+                        record, = zenodo.records.values()
+                        if bucket:
+                            record['files'][0][mismatch] = 'different'
+                        elif mismatch == 'metadata':
+                            record['metadata']['license'] = 'different'
+                        elif mismatch == 'id':
+                            record['id'] += 1
+                        else:
+                            record['submitted'] = True
+                        raise error
+                    return result
+
+                with (patch.object(zenodo, 'request', side_effect=unconfirmed),
+                      self.assertRaises(w.ZenodoHTTPError) as raised):
+                    w.publish(package, folder, None, self.save, zenodo)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(error.zenodo_request, 'bucket-file' if bucket else 'deposition-metadata')
+                self.assertEqual([method for method, _ in zenodo.calls],
+                                 ['POST', 'GET', 'PUT'] + (['PUT'] if bucket else []) + ['GET'])
+
+    def test_gateway_error_and_transport_timeouts_can_confirm_applied_uploads(self):
+        package, folder = self.package()
+        failures = [w.ZenodoHTTPError('PUT', 502), TimeoutError(), URLError(TimeoutError())]
+        original = self.zenodo.request
+
+        def interrupted(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'PUT':
+                raise failures.pop(0)
+            return result
+
+        with patch.object(self.zenodo, 'request', side_effect=interrupted):
+            state = w.publish(package, folder, None, self.save, self.zenodo)
+        self.assertIn('publication', state)
+        self.assertEqual(failures, [])
+        self.assertEqual([method for method, _ in self.zenodo.calls],
+                         ['POST', 'GET', 'PUT', 'GET', 'PUT', 'GET', 'PUT', 'GET', 'GET', 'POST', 'GET'])
+
+    def test_put_readback_respects_the_drain_deadline_and_preserves_the_put_error(self):
+        package, folder = self.package()
+        original = self.zenodo.request
+        error = w.ZenodoHTTPError('PUT', 504)
+
+        def slow(method, path, data=None):
+            result = original(method, path, data)
+            if method == 'PUT':
+                clock.monotonic.return_value = 11
+                raise error
+            return result
+
+        with (patch.object(w, 'time', wraps=w.time) as clock,
+              patch.object(self.zenodo, 'request', side_effect=slow),
+              self.assertRaises(w.ZenodoHTTPError) as raised):
+            clock.monotonic.return_value = 0
+            w.publish(package, folder, None, self.save, self.zenodo, drain_deadline=100)
+        self.assertIs(raised.exception, error)
+        self.assertEqual([method for method, _ in self.zenodo.calls], ['POST', 'GET', 'PUT'])
+
+    def test_failed_readback_is_one_http_get_and_does_not_replace_the_put_error(self):
+        package, folder = self.package()
+        run = service.ZenodoRun(FakeGitHub(), w.Zenodo('synthetic'))
+        draft = self.zenodo.record(len(self.zenodo.records) + 1, w.zenodo_metadata(package['metadata']))
+        replies = [io.BytesIO(w.encode(draft)), io.BytesIO(w.encode(draft)),
+                   HTTPError(run.base, 504, 'gateway', {}, io.BytesIO()),
+                   HTTPError(run.base, 502, 'gateway', {}, io.BytesIO())]
+        with (patch.object(w.recording, 'open', side_effect=replies) as send,
+              patch.object(w, 'time', wraps=w.time),
+              patch.object(w.time, 'sleep') as pause,
+              self.assertRaises(w.ZenodoHTTPError) as raised):
+            w.publish(package, folder, None, self.save, run)
+        self.assertEqual(raised.exception.code, 504)
+        self.assertEqual(raised.exception.zenodo_request, 'deposition-metadata')
+        requests = [call.args[2] for call in send.call_args_list]
+        self.assertEqual([req.get_method() for req in requests], ['POST', 'GET', 'PUT', 'GET'])
+        self.assertEqual(requests[-1].full_url, requests[-2].full_url)
+        pause.assert_not_called()
+        self.assertFalse(w._zenodo_probe.get())
+
+    def test_other_upload_errors_and_post_failures_never_read_back_inline(self):
+        package, folder = self.package()
+        for stage, error in [('create', w.ZenodoHTTPError('POST', 504)),
+                             ('publish', w.ZenodoHTTPError('POST', 502)),
+                             ('deposition-metadata', w.ZenodoHTTPError('PUT', 503)),
+                             ('bucket-file', w.ZenodoHTTPError('PUT', 429)),
+                             ('bucket-file', ConnectionResetError())]:
+            with self.subTest(stage=stage, error=type(error).__name__):
+                zenodo = FakeZenodo()
+                original = zenodo.request
+
+                def interrupted(method, path, data=None):
+                    result = original(method, path, data)
+                    if w.zenodo_request_class(method, path) == stage:
+                        raise error
+                    return result
+
+                with (patch.object(zenodo, 'request', side_effect=interrupted),
+                      self.assertRaises(type(error)) as raised):
+                    w.publish(package, folder, None, self.save, zenodo)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(error.zenodo_request, stage)
+                self.assertEqual(w.zenodo_request_class(*zenodo.calls[-1]), stage)
 
     def test_metadata_normalizes_only_title_and_creator_punctuation_and_nfc(self):
         note = {**metadata(), 'title': 'Döring’s “example” – café',
@@ -2109,8 +2435,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_recovery_cannot_override_a_retained_draft_id(self):
         package, folder = self.package()
-        self.zenodo.fail_after = ('PUT', '/deposit/depositions/1')
-        with self.assertRaises(TimeoutError):
+        self.zenodo.fail_metadata = ConnectionResetError()
+        with self.assertRaises(ConnectionResetError):
             w.publish(package, folder, None, self.save, self.zenodo)
         before = list(self.zenodo.calls)
         with self.assertRaisesRegex(ValueError, 'retain the recorded'):
@@ -2125,8 +2451,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_reuse_cannot_override_the_earlier_retained_draft_id(self):
         package, folder = self.package()
-        self.zenodo.fail_after = ('PUT', '/deposit/depositions/1')
-        with self.assertRaises(TimeoutError):
+        self.zenodo.fail_metadata = ConnectionResetError()
+        with self.assertRaises(ConnectionResetError):
             w.publish(package, folder, None, self.save, self.zenodo)
         corrected, corrected_folder = self.package(2)
         before = list(self.zenodo.calls)
@@ -2137,7 +2463,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_corrected_artifacts_explicitly_reuse_the_unpublished_draft(self):
         package, folder = self.package()
-        self.zenodo.fail_after = ('PUT', '/files/1/note-v1.pdf')
+        self.zenodo.fail_upload = TimeoutError()
         with self.assertRaises(TimeoutError):
             w.publish(package, folder, None, self.save, self.zenodo)
         corrected, corrected_folder = self.package(2)
@@ -2175,7 +2501,7 @@ class WorkflowTests(unittest.TestCase):
     def test_reusing_a_later_draft_keeps_the_existing_published_concept(self):
         self.deliver()
         package, folder = self.package(2)
-        self.zenodo.fail_after = ('PUT', '/files/2/note-v2.pdf')
+        self.zenodo.fail_upload = TimeoutError()
         with self.assertRaises(TimeoutError):
             w.publish(package, folder, self.saved, self.save, self.zenodo)
         corrected, corrected_folder = self.package(3)

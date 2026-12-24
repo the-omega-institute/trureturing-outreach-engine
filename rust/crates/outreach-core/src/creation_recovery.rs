@@ -25,12 +25,22 @@ fn deposition_id(value: &Value) -> Option<String> {
     (!id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
-/// A retained ID can only be resumed through a fresh GET of that exact
-/// deposition. An unknown submission state cannot authorize an upload.
-pub fn readback(entry: &Value, record: &Value) -> &'static str {
-    let Some(expected) = deposition_id(&entry["record_id"]) else {
+/// Only ambiguous upload PUTs warrant an extra GET. Every observation must
+/// identify the retained deposition before it can authorize further writes.
+pub fn readback(input: &Value) -> &'static str {
+    let Some(expected) = deposition_id(&input["entry"]["record_id"]) else {
         return "reject";
     };
+    if let Some(failure) = input.get("failure") {
+        return match (input["zenodo_request"].as_str(), Failure::parse(failure)) {
+            (
+                Some("deposition-metadata" | "bucket-file"),
+                Some(Failure::Http(502 | 504) | Failure::Timeout),
+            ) => "read",
+            _ => "reject",
+        };
+    }
+    let record = &input["record"];
     if deposition_id(&record["id"]) != Some(expected) {
         return "reject";
     }
@@ -423,11 +433,25 @@ fn upload_failures(entry: &Value, delivery: &Value) -> Option<u64> {
 
 /// A replacement delivery receipt carries the streak for this exact request
 /// and deposition only. A different failure ends the streak.
-pub fn delivery_failure(entry: &Value, previous: &Value, class: &Value) -> Value {
+pub fn delivery_failure(entry: &Value, previous: &Value, class: &Value, request: &Value) -> Value {
     let Some(failure) = Failure::parse(class) else {
         return object([]);
     };
     let mut fields = object([("zenodo_class", failure.class())]);
+    if !request.is_null() {
+        fields["zenodo_request"] = match request.as_str() {
+            Some(
+                "deposition-metadata"
+                | "deposition-file-delete"
+                | "bucket-file"
+                | "publish"
+                | "newversion"
+                | "create"
+                | "read",
+            ) => request.clone(),
+            _ => "other".into(),
+        };
+    }
     if failure.transient()
         && entry["phase"] == "uploading"
         && deposition_id(&entry["record_id"]).is_some()
@@ -633,6 +657,51 @@ mod tests {
     }
 
     #[test]
+    fn only_ambiguous_upload_puts_admit_a_read() {
+        let entry = object([("record_id", u64::MAX.into())]);
+        for request in [
+            "deposition-metadata",
+            "bucket-file",
+            "deposition-file-delete",
+            "create",
+            "publish",
+            "newversion",
+            "read",
+            "other",
+        ] {
+            let put = matches!(request, "deposition-metadata" | "bucket-file");
+            for (failure, ambiguous) in [
+                (502.into(), true),
+                (504.into(), true),
+                ("timeout".into(), true),
+                (429.into(), false),
+                (500.into(), false),
+                (503.into(), false),
+                ("reset".into(), false),
+                ("reducer".into(), false),
+            ] {
+                let input = object([
+                    ("entry", entry.clone()),
+                    ("zenodo_request", request.into()),
+                    ("failure", failure),
+                ]);
+                assert_eq!(
+                    readback(&input),
+                    if put && ambiguous { "read" } else { "reject" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_request_is_optional_and_never_copies_unknown_labels() {
+        let fields = |request| delivery_failure(&Value::Null, &Value::Null, &504.into(), &request);
+        assert_eq!(fields(Value::Null), object([("zenodo_class", 504.into())]));
+        assert_eq!(fields("publish".into())["zenodo_request"], "publish");
+        assert_eq!(fields("files/opaque".into())["zenodo_request"], "other");
+    }
+
+    #[test]
     fn uploads_need_a_transient_failure_for_the_same_retained_handle() {
         let entry =
             parse(r#"{"phase":"uploading","record_id":1,"requested_at":"2026-01-01T00:00:00Z"}"#);
@@ -652,7 +721,8 @@ mod tests {
             invalid["error"] = error.into();
             assert!(!due_at(&invalid, "2026-01-02T02:00:00Z"));
         }
-        let fields = delivery_failure(&entry, &delivery, &"reset".into());
+        let fields = delivery_failure(&entry, &delivery, &"reset".into(), &"bucket-file".into());
+        assert_eq!(fields["zenodo_request"], "bucket-file");
         delivery
             .as_object_mut()
             .unwrap()

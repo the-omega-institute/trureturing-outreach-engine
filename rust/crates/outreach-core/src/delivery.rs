@@ -794,6 +794,7 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
     request["inputs"] = results::effective_inputs(row);
     remove(&mut request, "owner_draft");
     remove(&mut request, "handled_inbound");
+    remove(&mut request, "blocked_inbound");
     remove(&mut request, "unresolved_reply_recipients");
     if row["state"] == "owner-draft" {
         let projected = rows
@@ -814,16 +815,19 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
                 owner_drafts::context(&introductions)?["saved_replies"].clone();
         }
     } else if row["kind"] == "reply" {
-        let (handled, mut pending) =
+        let (handled, pending) =
             owner_drafts::handled_inbound(rows, &(r.environment.workflow)("reply")?)?;
-        if truth(&handled) && !pending.unaddressed_owners.contains(s(&request["owner"])) {
+        if truth(&pending.blocked) {
+            request["blocked_inbound"] = pending.blocked;
+        }
+        if truth(&handled) {
             request["handled_inbound"] = handled;
             // Keep unrelated historical participants out of this mailbox call.
-            let recipients = addresses(packet_ref(row));
-            pending.recipients.retain(|a| recipients.contains(a));
-            if !pending.recipients.is_empty() {
-                request["unresolved_reply_recipients"] =
-                    pending.recipients.into_iter().map(string).collect();
+            let fallback = pending.unaddressed_owners.get(s(&request["owner"]));
+            for recipient in addresses(packet_ref(row)) {
+                if let Some(task) = pending.recipients.get(&recipient).or(fallback) {
+                    request["unresolved_reply_recipients"][&recipient] = string(task);
+                }
             }
         }
     }
@@ -1106,8 +1110,19 @@ fn recover_held_owner_drafts(
                 if terminal_error(&e) {
                     return Err(e);
                 }
+                let reason = error_text(&e);
                 if e.summary["type"] != "GateError" {
                     recovery_fault(&row["id"], s(&e.summary["type"]));
+                } else if edit["state"] == "awaiting-mailbox"
+                    && owner_drafts::changed_claim(&row, &reason)
+                {
+                    let mut held = row["data"].clone();
+                    held["hold_reason"] = string(reason);
+                    held["last_error"] = held["hold_reason"].clone();
+                    r.update(&row, "held", held)?;
+                    let updated = r.task(&row["id"])?;
+                    defer_held_owner(r, &updated)?;
+                    ports.save(&r.tables)?;
                 }
             }
         }

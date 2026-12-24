@@ -913,7 +913,7 @@ class GraphMailbox:
 
     def _require_no_newer_elsewhere(self, packet, latest, account, owner_draft=None,
                                     source_date='receivedDateTime', handled_inbound=None,
-                                    unresolved_reply_recipients=()):
+                                    unresolved_reply_recipients=(), blocked_inbound=None):
         """Block a reply when a recipient wrote again in another conversation.
 
         Exchange may file a Gmail reply as a new conversation. A draft written
@@ -925,13 +925,13 @@ class GraphMailbox:
         """
         if self.settings.get('cross_conversation_guard') is not True:
             return
-        from .owner_drafts import native
+        from .owner_drafts import CLAIM_PREFIX, PREFIX, SUFFIX, native
         from .thread_staging import normalize_message_id
         team = {a.casefold() for a in self.settings.get('team_addresses', ())}
         since = instant(latest[source_date])
         primary = {a.casefold() for a in packet['to']}
         for recipient in sorted({a.casefold() for a in packet['to'] + packet['cc']} - team - {account}):
-            decisions = {} if recipient in unresolved_reply_recipients else (handled_inbound or {})
+            historical = recipient in unresolved_reply_recipients
             rows = self.recipient_history(recipient)
             replied = [instant(r['sentDateTime']) for r in rows
                        if r.get('folder') == 'sentitems' and not r.get('isDraft') and r.get('sentDateTime')]
@@ -960,17 +960,22 @@ class GraphMailbox:
                         or not row.get('receivedDateTime')):
                     continue
                 at = instant(row['receivedDateTime'])
-                handled = decisions.get(row.get('conversationId'), {})
-                evidence = handled.get(normalize_message_id(row.get('internetMessageId')))
-                require(at <= since or any(sent > at for sent in replied)
-                        or evidence is True
-                        or (isinstance(evidence, dict) and instant(evidence['receivedDateTime']) == at
-                            and evidence['sender'] in ('', recipient))
-                        or (owner_draft is not None and native('covered', context=owner_draft,
-                            rows=self._owner_coverage_rows(owner_draft,rows,row,account,recipient),
-                            incoming=row, account=account, recipient=recipient)),
-                        'A newer incoming message from ' + recipient +
-                        ' in another conversation requires a new reply/review')
+                if at <= since or any(sent > at for sent in replied):
+                    continue
+                conversation = row.get('conversationId')
+                identity = normalize_message_id(row.get('internetMessageId'))
+                evidence = (handled_inbound or {}).get(conversation, {}).get(identity)
+                reviewed = (evidence is True or (isinstance(evidence, dict)
+                            and instant(evidence['receivedDateTime']) == at and evidence['sender'] in ('', recipient)))
+                if reviewed and not historical:
+                    continue
+                task = (unresolved_reply_recipients.get(recipient)
+                        if reviewed and isinstance(unresolved_reply_recipients, dict)
+                        else (blocked_inbound or {}).get(conversation, {}).get(identity))
+                require(owner_draft is not None and native('covered', context=owner_draft,
+                        rows=self._owner_coverage_rows(owner_draft,rows,row,account,recipient),
+                        incoming=row, account=account, recipient=recipient),
+                        (CLAIM_PREFIX + task if task else PREFIX + recipient) + SUFFIX)
 
     def _require_mathesis_not_introduced(self, packet, rows, account, context=None, exclude=None, *, converted=False):
         """Refuse a reply that would introduce Mathesis to someone a second time."""
@@ -1052,7 +1057,8 @@ class GraphMailbox:
                     'A newer incoming message requires a new reply/review')
             self._require_no_newer_elsewhere(packet, latest, account, request.get('owner_draft'),
                                               source_date, request.get('handled_inbound'),
-                                              request.get('unresolved_reply_recipients', ()))
+                                              request.get('unresolved_reply_recipients', ()),
+                                              request.get('blocked_inbound'))
             exception = reply_recipient_exception(packet, latest, account, rows,
                                                   self.settings.get('team_addresses', ()), converted)
             from .registry import mail_thread_contacts

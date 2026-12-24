@@ -1546,17 +1546,69 @@ fn cross_conversation_stage_inbound_claim_survives_failure_until_replaced() {
         if state == "held" {
             restage["data"]["reason"] = "Synthetic admission hold".into();
         }
-        assert_eq!(
-            check_auto_reply(&case, vec![newer.clone()], vec![])["tasks"]["rows"][0]["state"],
-            "held",
-            "{state}"
-        );
+        let tables = check_auto_reply(&case, vec![newer.clone()], vec![]);
+        let held = &tables["tasks"]["rows"][0];
+        assert_eq!(held["state"], "held", "{state}");
+        assert_claim(held, "restaged");
     }
     // A later exact decision can still replace the failed selection.
     case["initial_rows"]["tasks"]["rows"]
         .as_array_mut()
         .unwrap()
         .swap(1, 2);
+    assert_eq!(
+        check_auto_reply(&case, vec![newer], vec![])["tasks"]["rows"][0]["state"],
+        "awaiting-mailbox"
+    );
+}
+
+fn assert_claim(held: &Value, id: &str) {
+    let reason = s(&held["data"]["hold_reason"]);
+    assert!(reason.contains(&format!("task {id}")), "{reason}");
+    assert!(!reason.contains('@'), "{reason}");
+    assert_eq!(held["data"]["last_error"], reason);
+    assert!(delivery::owner_drafts::held_candidate(held));
+}
+
+#[test]
+fn cross_conversation_failed_history_needs_a_newer_selection_for_the_same_owner_and_record() {
+    let (mut case, newer, _) = held_auto_reply();
+    let mut failed = parsed(
+        r#"{
+        "id":"failed-history","kind":"reply","state":"failed","data":{},
+        "request":{"owner":"contact-a","inputs":{
+            "thread_record":{"id":"history"},
+            "thread_ref":{"thread_id":"history","internetMessageIds":[]}
+        }}
+    }"#,
+    );
+    failed["request"]["inputs"]["thread_record"]["correspondent"]["email"] =
+        newer["from"]["emailAddress"]["address"].clone();
+    let rows = case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap();
+    rows.push(failed);
+    let replacement = parsed(
+        r#"{"id":"replacement","kind":"reply","state":"verified","data":{},
+             "request":{"owner":"contact-a","inputs":{
+                 "thread_ref":{"thread_id":"history"},"thread_id":"resolved"}}}"#,
+    );
+    for (owner, registry) in [("contact-b", "history"), ("contact-a", "other")] {
+        let mut unrelated = replacement.clone();
+        unrelated["request"]["owner"] = owner.into();
+        unrelated["request"]["inputs"]["thread_ref"]["thread_id"] = registry.into();
+        let mut changed = case.clone();
+        changed["initial_rows"]["tasks"]["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(unrelated);
+        let tables = check_auto_reply(&changed, vec![newer.clone()], vec![]);
+        assert_claim(&tables["tasks"]["rows"][0], "failed-history");
+    }
+    case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(replacement);
     assert_eq!(
         check_auto_reply(&case, vec![newer], vec![])["tasks"]["rows"][0]["state"],
         "awaiting-mailbox"
@@ -1621,6 +1673,60 @@ fn cross_conversation_unresolved_stage_thread_blocks_only_its_participants() {
     assert_eq!(check(&case), "held");
     case["initial_rows"]["tasks"]["rows"][2]["request"]["owner"] = "other".into();
     assert_eq!(check(&case), "awaiting-mailbox");
+}
+
+#[test]
+fn cross_conversation_newer_review_covers_the_earlier_held_reply_in_its_snapshot() {
+    let (mut case, newer, original) = held_auto_reply();
+    let mut earlier = newer.clone();
+    earlier["id"] = "earlier".into();
+    earlier["internetMessageId"] = "<earlier@example.invalid>".into();
+    earlier["receivedDateTime"] = "2033-05-18T03:30:30Z".into();
+    let inbox = vec![earlier, newer];
+    let previous = parsed(
+        r#"{
+        "id":"earlier-reply","kind":"reply","state":"held",
+        "request":{"inputs":{"thread_id":"another-thread",
+            "latest_inbound_message_id":"<earlier@example.invalid>"}},
+        "data":{"hold_kind":"delivery-terminal",
+                "hold_reason":"A newer incoming message requires a new reply/review"}
+    }"#,
+    );
+    let rows = case["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap();
+    rows[1]["data"]["thread_inputs"]["thread"] = inbox.clone().into();
+    rows.insert(1, previous.clone());
+    let tables = check_auto_reply(&case, inbox.clone(), vec![]);
+    assert_eq!(tables["tasks"]["rows"][0]["state"], "awaiting-mailbox");
+    assert_eq!(tables["tasks"]["rows"][0]["data"], original["data"]);
+    assert_eq!(tables["tasks"]["rows"][1], previous);
+
+    // A later restage, another claimant in a different conversation, and
+    // simultaneous receipts all lack the required supersession.
+    let mut restaged = case.clone();
+    restaged["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    let tables = check_auto_reply(&restaged, inbox.clone(), vec![]);
+    assert_claim(&tables["tasks"]["rows"][0], "earlier-reply");
+    let mut other = previous;
+    other["id"] = "other-claim".into();
+    other["request"]["inputs"]["thread_id"] = "unrelated".into();
+    let mut multiple = case.clone();
+    multiple["initial_rows"]["tasks"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, other);
+    let tables = check_auto_reply(&multiple, inbox.clone(), vec![]);
+    assert_claim(&tables["tasks"]["rows"][0], "other-claim");
+    let mut tied = inbox;
+    tied[0]["receivedDateTime"] = tied[1]["receivedDateTime"].clone();
+    case["initial_rows"]["tasks"]["rows"][2]["data"]["thread_inputs"]["thread"] =
+        tied.clone().into();
+    let tables = check_auto_reply(&case, tied, vec![]);
+    assert_claim(&tables["tasks"]["rows"][0], "earlier-reply");
 }
 
 #[test]

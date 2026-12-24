@@ -1729,64 +1729,59 @@ pub fn newer_reply(new: &Value, old: &Value) -> bool {
     if new["kind"] != old["kind"] || !["reply", "research"].contains(&s(&old["kind"])) {
         return false;
     }
-    let target = |r: &Value| {
-        let mut packet = fallback(&[
-            &r["data"]["packet_override"],
-            &r["data"]["result"]["packet"],
-        ])
-        .clone();
-        if !packet.is_object() {
-            packet = object([]);
-        }
-        for (k, v) in crate::results::effective_inputs(r)
-            .as_object()
-            .into_iter()
-            .flatten()
-        {
-            packet[k] = v.clone();
-        }
-        packet
-    };
-    let latest = target(new);
-    let previous = target(old);
-    if !truth(&latest["thread_id"])
-        || !python_eq(&latest["thread_id"], &previous["thread_id"])
-        || !truth(&latest["latest_inbound_message_id"])
-        || !truth(&previous["latest_inbound_message_id"])
-        || python_eq(
-            &latest["latest_inbound_message_id"],
-            &previous["latest_inbound_message_id"],
-        )
+    // Only these correspondence fields participate. Borrow them in the
+    // same order as the packet + effective_inputs overlay so each older
+    // claimant can be checked without cloning the reviewed thread bodies.
+    fn target<'a>(row: &'a Value, key: &str) -> &'a Value {
+        row["data"]["thread_inputs"]
+            .get(key)
+            .or_else(|| row["request"]["inputs"].get(key))
+            .unwrap_or_else(|| {
+                &fallback(&[
+                    &row["data"]["packet_override"],
+                    &row["data"]["result"]["packet"],
+                ])[key]
+            })
+    }
+    let thread = target(new, "thread_id");
+    let latest = target(new, "latest_inbound_message_id");
+    let previous = target(old, "latest_inbound_message_id");
+    if !truth(thread)
+        || !python_eq(thread, target(old, "thread_id"))
+        || !truth(latest)
+        || !truth(previous)
+        || python_eq(latest, previous)
     {
         return false;
     }
-    let message_time = |i: &Value, date_field: &str| {
-        for m in array(&latest["thread"]).iter().chain(array(&i["thread"])) {
-            if python_eq(&m["internetMessageId"], &i["latest_inbound_message_id"])
+    let message_time = |row: &Value, id: &Value, date_field: &str| {
+        for m in array(target(new, "thread"))
+            .iter()
+            .chain(array(target(row, "thread")))
+        {
+            if python_eq(&m["internetMessageId"], id)
                 && !truth(&m["isDraft"])
-                && python_eq(&m["conversationId"], &i["thread_id"])
+                && python_eq(&m["conversationId"], thread)
             {
                 return crate::gates::instant_micros(&m[date_field]);
             }
         }
-        if python_eq(
-            &i["mailbox_observation"]["message_id"],
-            &i["latest_inbound_message_id"],
-        ) {
-            crate::gates::instant_micros(&i["mailbox_observation"]["at"])
+        let observation = target(row, "mailbox_observation");
+        if python_eq(&observation["message_id"], id) {
+            crate::gates::instant_micros(&observation["at"])
         } else {
             None
         }
     };
-    let previous_date = if !previous["converted_firstcontact"].is_null()
-        && previous["reply_source_direction"] == "outgoing"
+    let previous_date = if !target(old, "converted_firstcontact").is_null()
+        && target(old, "reply_source_direction") == "outgoing"
     {
         "sentDateTime"
     } else {
         "receivedDateTime"
     };
-    message_time(&latest, "receivedDateTime")
-        .zip(message_time(&previous, previous_date))
+    message_time(new, latest, "receivedDateTime")
+        .zip(message_time(old, previous, previous_date))
         .is_some_and(|(a, b)| a > b)
 }
 fn live_reference(row: &Value, e: &Value) -> bool {

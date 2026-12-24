@@ -4598,5 +4598,16 @@
     "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-1",
     "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-2",
     "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_stage_thread_stale_selection_blocks_recovery_and_send-3"
-  ]
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_auto_reply_recovers_after_newer_no_reply_covers_held_inbound": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_reply_recovers_after_newer_no_reply_covers_held_inbound-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_reply_recovers_after_newer_no_reply_covers_held_inbound-2",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_auto_reply_recovers_after_newer_no_reply_covers_held_inbound-3"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_failed_stage_thread_blocks_until_same_owner_and_record_are_replaced": [
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_failed_stage_thread_blocks_until_same_owner_and_record_are_replaced-1",
+    "delivery-test_thread_recipients-OwnerDraftCrossConversationTests-test_failed_stage_thread_blocks_until_same_owner_and_record_are_replaced-2"
+  ],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_snapshot_checks_all_open_claimants_and_retains_their_own_dated_evidence": [],
+  "test_thread_recipients.OwnerDraftCrossConversationTests.test_snapshot_supersession_preserves_the_reviewed_message_observation": []
 }

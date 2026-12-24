@@ -1,5 +1,5 @@
 """Mechanical SQLite/evidence adapter to Rust's owner-draft policy."""
-from collections import deque
+from collections import defaultdict, deque
 import json
 import sys
 from urllib.error import HTTPError
@@ -12,11 +12,16 @@ RECOVERY_LANE = 'held-owner-draft'
 RECEIPT_READ_LIMIT = 8
 INPUT_BOUND = 32 * 1024 * 1024
 PREFIX = 'A newer incoming message from '
+CLAIM_PREFIX = 'A newer incoming message claimed by task '
 SUFFIX = ' in another conversation requires a new reply/review'
 
 
+def _request(operation, evidence):
+    return {'schema': 'outreach.owner-drafts.v1', 'operation': operation, **evidence}
+
+
 def native(operation, **evidence):
-    return call_native({'schema': 'outreach.owner-drafts.v1', 'operation': operation, **evidence},
+    return call_native(_request(operation, evidence),
                        program='outreach-creation-recovery', label='Owner-draft', input_bound=INPUT_BOUND)
 
 
@@ -133,7 +138,7 @@ def context_rows(tasks, kind='reply'):
 
 
 def _inbound_targets(tasks):
-    """Index open IDs across all batches, retaining only compact target metadata."""
+    """Index all open claimants, including ones outside a snapshot's batch."""
     from .thread_staging import INBOUND_STATES, inbound_tasks, normalize_message_id
 
     def field(key):
@@ -148,31 +153,49 @@ def _inbound_targets(tasks):
               'thread_id',{field('thread_id')},'latest_inbound_message_id',{field('latest_inbound_message_id')},
               'reply_source_direction',{field('reply_source_direction')},
               'thread_record',CASE WHEN json_type(request,'$.inputs.thread_record')='object' THEN
-                  json_object('correspondent',json_object('email',
+                  json_object('id',json_extract(request,'$.inputs.thread_record.id'),
+                    'correspondent',json_object('email',
                       json_extract(request,'$.inputs.thread_record.correspondent.email')),
                     'co_correspondents',json((SELECT json_group_array(json_object('email',json_extract(c.value,'$.email')))
                       FROM json_each(request,'$.inputs.thread_record.co_correspondents') AS c WHERE c.type='object'
                       AND json_type(request,'$.inputs.thread_record.co_correspondents')='array')),
                     'mail_match',json_object('emails',json_extract(request,'$.inputs.thread_record.mail_match.emails')))
                   END,
-              'thread_ref',json_object('internetMessageIds',
+              'thread_ref',json_object('thread_id',json_extract(request,'$.inputs.thread_ref.thread_id'),
+                  'internetMessageIds',
                   json_extract(request,'$.inputs.thread_ref.internetMessageIds')))) AS request,
           '{{}}' AS data
         FROM tasks WHERE kind='reply' ORDER BY rowid DESC
     """)
-    projected, open_ids, rows = set(), set(), deque()
-    for target in targets:
+    projected, decisions, history = set(), set(), set()
+    open_ids, rows = defaultdict(list), deque()
+    for position, target in enumerate(targets):
         row = tasks._decode(target)
         inputs = row['request']['inputs']
         unfinished = row['state'] in INBOUND_STATES
         resolved = isinstance(inputs['thread_id'], str) and inputs['thread_id'].strip()
-        historical = unfinished and not resolved and inputs['thread_record'] is not None
+        # Index even hydrated and terminal replacements that have no message
+        # to project. Registry IDs and Graph thread IDs are separate domains.
+        owner = row['request']['owner']
+        registry = inputs['thread_ref']['thread_id'] or (inputs['thread_record'] or {}).get('id')
+        newest = True
+        if all(isinstance(v, str) and v.strip() for v in (owner, registry)):
+            newest = (owner, registry) not in history
+            history.add((owner, registry))
+        historical = (not resolved and inputs['thread_record'] is not None
+                      and (unfinished or (row['state'] == 'failed' and newest)))
         if not historical:
             inputs.pop('thread_record')
+            inputs['thread_ref'].pop('thread_id')
             row['request'].pop('owner')
+        if row['state'] != 'no-reply':
+            row['request'].pop('workflow_hash')
         if unfinished:
             ids = set(inbound_tasks([row]))
-            open_ids.update(ids)
+            if not historical and not inputs['thread_ref']['internetMessageIds']:
+                inputs.pop('thread_ref')
+            for identity in ids:
+                open_ids[identity].append((position, row))
         else:
             latest = normalize_message_id(inputs['latest_inbound_message_id'])
             ids = {latest} if latest else set()
@@ -182,20 +205,43 @@ def _inbound_targets(tasks):
                     ids.update(filter(None, map(normalize_message_id, refs)))
             else:
                 inputs.pop('thread_ref')
-        # A historical record can have only a ROWID, or repeat known IDs.
-        # Its participants still matter independently of ID ownership.
-        if ids <= projected and not historical:
+        # Keep one reviewed target even behind a restage so Rust can attribute
+        # the withheld release. Never load all obsolete reports for the ID.
+        decision = row['state'] == 'no-reply' and not ids <= decisions
+        if decision:
+            decisions.update(ids)
+        # Keep open rows in physical order too. An older duplicate can
+        # exclude a snapshot even if the newer claimant is superseded.
+        if ids <= projected and not historical and not decision and not (unfinished and ids):
             continue
         projected.update(ids)
         rows.append(row)
     return rows, open_ids
 
 
+def _target_field(key, suffix=''):
+    """Match newer_reply's hydrated, frozen and packet precedence, including explicit nulls."""
+    return f"""CASE WHEN json_type(data,'$.thread_inputs.{key}') IS NOT NULL
+                    THEN json_extract(data,'$.thread_inputs.{key}{suffix}')
+               WHEN json_type(request,'$.inputs.{key}') IS NOT NULL
+                    THEN json_extract(request,'$.inputs.{key}{suffix}')
+               WHEN json_type(data,'$.packet_override')='object'
+                    AND json_extract(data,'$.packet_override')<>'{{}}'
+                    THEN json_extract(data,'$.packet_override.{key}{suffix}')
+               ELSE json_extract(data,'$.result.packet.{key}{suffix}') END"""
+
+
+def _target_observation():
+    return f"""json_object('message_id',{_target_field('mailbox_observation', '.message_id')},
+                          'at',{_target_field('mailbox_observation', '.at')})"""
+
+
 def _inbound_rows(tasks, targets):
     # Project only the binding fields and message metadata. Hash the original
     # result before trimming it, even if a single report exceeds the wire bound.
-    evidence = """
+    evidence = f"""
         SELECT json_extract(data,'$.result') AS result,
+          {_target_observation()} AS observation,
           json_object('review',json_object(
               'verdict',json_extract(data,'$.review.verdict'),
               'binding',json_object('task_id',json_extract(data,'$.review.binding.task_id'),
@@ -208,6 +254,7 @@ def _inbound_rows(tasks, targets):
               'internetMessageId',json_extract(m.value,'$.internetMessageId'),
               'conversationId',json_extract(m.value,'$.conversationId'),
               'receivedDateTime',json_extract(m.value,'$.receivedDateTime'),
+              'sentDateTime',json_extract(m.value,'$.sentDateTime'),
               'from',json_object('emailAddress',json_object('address',json_extract(m.value,'$.from.emailAddress.address'))),
               'isDraft',json_extract(m.value,'$.isDraft'),'folder',json_extract(m.value,'$.folder')))
            FROM json_each(CASE
@@ -226,6 +273,9 @@ def _inbound_rows(tasks, targets):
                 row['result_digest'] = digest(result)
                 row['data'] = {**json.loads(record['binding']), 'result': {'outcome': result['outcome']}}
                 row['request']['inputs']['thread'] = json.loads(record['thread'])
+                observation = json.loads(record['observation'])
+                if observation['message_id']:
+                    row['request']['inputs']['mailbox_observation'] = observation
         yield row
 
 
@@ -243,37 +293,122 @@ def _inbound_batches(tasks, targets):
         yield rows
 
 
+def _open_evidence(tasks, row):
+    """Supply newer_reply's fallback target without copying a packet or thread body."""
+    if row['data']:
+        return
+    # The selected message can be absent from the later snapshot when a
+    # staged task claims several IDs. Preserve its own dated evidence too.
+    target = tasks.db.execute(f"""
+        WITH target AS (SELECT {_target_field('thread_id')} AS conversation,
+            {_target_field('latest_inbound_message_id')} AS latest, {_target_field('thread')} AS messages,
+            {_target_field('reply_source_direction')} AS direction,
+            {_target_field('converted_firstcontact')} IS NOT NULL AS converted,
+            {_target_observation()} AS observation FROM tasks WHERE id=?)
+        SELECT json_object('thread_id',conversation,'latest_inbound_message_id',latest,
+            'reply_source_direction',direction,'converted_firstcontact',CASE WHEN converted THEN 1 END,
+            'mailbox_observation',CASE WHEN json_extract(observation,'$.message_id') IS NOT NULL
+                THEN json(observation) END,
+            'thread',json((SELECT json_group_array(json_object(
+                'internetMessageId',latest,'conversationId',conversation,
+                'receivedDateTime',json_extract(m.value,'$.receivedDateTime'),
+                'sentDateTime',json_extract(m.value,'$.sentDateTime'),'isDraft',json_extract(m.value,'$.isDraft')))
+                FROM json_each(messages) AS m WHERE m.type='object'
+                AND json_extract(m.value,'$.internetMessageId')=latest
+                AND json_extract(m.value,'$.conversationId')=conversation)))
+        FROM target
+    """, (row['id'],)).fetchone()
+    # Keep packet-only fields out of the effective input IDs used for claims.
+    inputs = row['request']['inputs']
+    for key in ('thread_id', 'latest_inbound_message_id', 'reply_source_direction'):
+        if inputs.get(key) is None:
+            inputs.pop(key, None)
+    row['data']['packet_override'] = {k: v for k, v in json.loads(target[0]).items()
+                                      if k not in inputs and v not in (None, [])}
+
+
+def _inbound_results(tasks, rows, workflow, open_ids, claimed):
+    """Repeat only the claims that can affect this batch of reviews."""
+    from .thread_staging import normalize_message_id
+    candidates, snapshots = set(), set()
+    for row in rows:
+        if row['state'] == 'no-reply' and row['data']:
+            inputs = row['request']['inputs']
+            latest = normalize_message_id(inputs['latest_inbound_message_id'])
+            candidates.add(latest)
+            snapshots.update({normalize_message_id(m['internetMessageId']) for m in inputs['thread']} - {latest})
+    newer = {key: claimed[key] for key in claimed.keys() & (candidates | snapshots)}
+    batch = {row['id'] for row in rows}
+    extra = {}
+    for identity in snapshots - newer.keys():
+        for position, row in open_ids.get(identity, ()):
+            _open_evidence(tasks, row)
+            if row['id'] not in batch:
+                # Only its original batch needs the owner and participants.
+                inputs = row['request']['inputs'].copy()
+                inputs.pop('thread_record', None)
+                extra[position] = {**row, 'request': {'inputs': inputs}}
+    remaining = deque(extra[key] for key in sorted(extra))
+    operation = 'handled-inbound-batch'
+    while True:
+        evidence = dict(rows=rows[::-1], workflow=workflow, newer=newer.copy(), open=[])
+        if remaining:
+            budget = INPUT_BOUND - len(canonical(_request(operation, evidence)).encode())
+            while remaining:
+                cost = len(canonical(remaining[0]).encode()) + (1 if evidence['open'] else 0)
+                if cost > budget:
+                    break
+                evidence['open'].append(remaining.popleft())
+                budget -= cost
+            if remaining and len(rows) > 1:
+                for row in rows:
+                    yield from _inbound_results(tasks, [row], workflow, open_ids, claimed)
+                return
+            require(evidence['open'], 'Owner-draft input exceeds bound')
+        result = native(operation, **evidence)
+        if not remaining:
+            # Repeated inputs are not new claims in the ledger walk.
+            for identity in newer:
+                result['claimed'].pop(identity, None)
+            yield result
+            return
+        # One snapshot can have more open claimants than fit in one call.
+        # Keep Rust's vetoes local to that snapshot; older exact decisions
+        # must still be evaluated in their original physical order.
+        for messages in (result['blocked'] or {}).values():
+            newer.update(messages)
+
+
 def inbound_context(tasks, owner, recipients):
     """Run the same newest-first Rust walk across bounded SQLite projections."""
     from .control import workflow
-    from .thread_staging import normalize_message_id
     if not tasks.db.execute("SELECT 1 FROM tasks WHERE kind='reply' AND state='no-reply' LIMIT 1").fetchone():
         return {}
     current = workflow('reply')
     targets, open_ids = _inbound_targets(tasks)
-    claimed, handled, unresolved = set(), {}, set()
+    claimed, handled, blocked, unresolved = {}, {}, {}, {}
+    fallback = None
     for rows in _inbound_batches(tasks, targets):
-        # Only keys this batch might grant need to cross the boundary again.
-        candidates = set()
-        for row in rows:
-            if row['data']:
-                inputs = row['request']['inputs']
-                ids = [inputs['latest_inbound_message_id'], *(m['internetMessageId'] for m in inputs['thread'])]
-                candidates.update(map(normalize_message_id, ids))
-        newer = claimed & candidates
-        result = native('handled-inbound-batch', rows=rows[::-1], workflow=current, newer=sorted(newer),
-                        open=sorted((open_ids & candidates) - newer))
-        if owner in result['unaddressed_owners']:
-            return {}
-        unresolved.update(recipients.intersection(result['recipients']))
-        claimed.update(result['claimed'])
-        for thread, messages in result['handled'].items():
-            handled.setdefault(thread, {}).update(messages)
-    if not handled:
-        return {}
-    context = {'handled_inbound': handled}
-    if unresolved:
-        context['unresolved_reply_recipients'] = sorted(unresolved)
+        for result in _inbound_results(tasks, rows, current, open_ids, claimed):
+            for key, task in result['claimed'].items():
+                claimed.setdefault(key, task)
+            fallback = fallback or result['unaddressed_owners'].get(owner)
+            for recipient in recipients.intersection(result['recipients']):
+                unresolved.setdefault(recipient, result['recipients'][recipient])
+            for thread, messages in result['handled'].items():
+                handled.setdefault(thread, {}).update(messages)
+            for thread, messages in (result['blocked'] or {}).items():
+                blocked.setdefault(thread, {}).update(messages)
+    context = {}
+    if blocked:
+        context['blocked_inbound'] = blocked
+    if handled:
+        context['handled_inbound'] = handled
+        if fallback:
+            for recipient in recipients:
+                unresolved.setdefault(recipient, fallback)
+        if unresolved:
+            context['unresolved_reply_recipients'] = unresolved
     return context
 
 
@@ -286,11 +421,21 @@ def recovery_binding(row):
     return {'revision': row['revision'], 'hold_reason': row['data']['hold_reason']}
 
 
+def newer_elsewhere(reason):
+    return reason.startswith((PREFIX, CLAIM_PREFIX)) and reason.endswith(SUFFIX)
+
+
+def changed_claim(row, reason):
+    old = row['data'].get('hold_reason', '')
+    return (old != reason and newer_elsewhere(reason)
+            and (reason.startswith(CLAIM_PREFIX) or old.startswith(CLAIM_PREFIX)))
+
+
 def defer_held(tasks, row):
     reason = row['data'].get('hold_reason', '')
     if (row['kind']=='reply' and row['state']=='held'
             and row['data'].get('hold_kind')=='delivery-terminal'
-            and reason.startswith(PREFIX) and reason.endswith(SUFFIX)):
+            and newer_elsewhere(reason)):
         key = 'recheck:' + RECOVERY_LANE + ':' + row['id']
         saved = tasks.db.execute('SELECT payload FROM pipeline_state WHERE key=?', (key,)).fetchone()
         schedule_row = {'revision': row['revision'], 'data': {'hold_reason': reason}}
@@ -309,9 +454,10 @@ def held_rows(tasks):
     return (tasks._decode(r) for r in tasks.db.execute("""
         SELECT rowid AS queue_order,* FROM tasks WHERE kind='reply' AND state='held'
           AND json_extract(data,'$.hold_kind')='delivery-terminal'
-          AND substr(json_extract(data,'$.hold_reason'),1,?)=?
+          AND (substr(json_extract(data,'$.hold_reason'),1,?)=?
+               OR substr(json_extract(data,'$.hold_reason'),1,?)=?)
           AND substr(json_extract(data,'$.hold_reason'),-?)=? ORDER BY rowid
-    """, (len(PREFIX), PREFIX, len(SUFFIX), SUFFIX)))
+    """, (len(PREFIX), PREFIX, len(CLAIM_PREFIX), CLAIM_PREFIX, len(SUFFIX), SUFFIX)))
 
 
 def peers(tasks):

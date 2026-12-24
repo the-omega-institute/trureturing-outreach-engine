@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from fixture_config import use_example_config
 from managed import delivery, mailbox, owner_drafts, registry, thread_staging
 from managed.queue import canonical, digest
+from managed.tasks import newer_reply
 from managed.transports import Readback, Submission
 import test_automation as scenarios
 
@@ -388,6 +389,14 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         box.save_draft.assert_not_called()
         box.submit.assert_not_called()
 
+    def assert_claim(self, row, box, claimant):
+        self.assert_held(row, box)
+        reason = row['data']['hold_reason']
+        self.assertIn('task ' + claimant['id'], reason)
+        self.assertNotIn('@', reason)
+        self.assertEqual(row['data']['last_error'], reason)
+        self.assertIn(row['id'], [r['id'] for r in owner_drafts.held_rows(self.ledger.tasks)])
+
     def assert_saved(self, row, reviewed, box):
         self.assertEqual(row['state'], 'owner-draft')
         self.assertEqual(row['data']['draft_receipt']['remote_id'], 'saved-original')
@@ -534,11 +543,12 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         self.assertNotIn('thread_inputs', restaged['data'])
         self.assertNotIn('thread_id', restaged['request']['inputs'])
         self.assertNotIn('latest_inbound_message_id', restaged['request']['inputs'])
-        with self.assertRaisesRegex(ValueError, 'another conversation'):
+        with self.assertRaisesRegex(ValueError, 'task ' + restaged['id']):
             self.preflight_auto(reviewed, box)
         tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
-        self.assert_held(self.deliver(row, box), box)
-        self.assert_held(self.deliver(row, box), box)
+        named = self.deliver(row, box)
+        self.assert_claim(named, box, restaged)
+        self.assertEqual(self.deliver(row, box), named)
         self.assertEqual(tasks.get(restaged['id']), restaged)
 
     def test_queued_stage_inbound_restage_blocks_recovery_and_send(self):
@@ -563,8 +573,9 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         staged = self.stage_thread(last_in={'message_id': 'older@example.invalid'})
         self.assertEqual(staged['request']['inputs']['thread_ref']['internetMessageIds'], ['<older@example.invalid>'])
         tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
-        self.assert_held(self.deliver(row, box), box)
-        self.assert_held(self.deliver(row, box), box)
+        named = self.deliver(row, box)
+        self.assert_claim(named, box, staged)
+        self.assertEqual(self.deliver(row, box), named)
         self.assertEqual(tasks.get(staged['id']), staged)
         # Actual later Sent evidence remains independent of the reviewed decision.
         self.history.append({'folder': 'sentitems', 'conversationId': 'thread-2',
@@ -578,10 +589,33 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
         self.assertEqual(staged['request']['inputs']['thread_ref']['internetMessageIds'], [])
         tasks = self.ledger.tasks
         waiting = tasks.update(staged['id'], staged['revision'], 'credit-wait', {})
-        self.assert_held(self.deliver(row, box), box)
+        self.assert_claim(self.deliver(row, box), box, staged)
         tasks.update(staged['id'], waiting['revision'], 'held', {
             'thread_inputs': {'thread_id': 'resolved-elsewhere', 'latest_inbound_message_id': 'older@example.invalid'}})
         self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+
+    def test_failed_stage_thread_blocks_until_same_owner_and_record_are_replaced(self):
+        row, reviewed, box = self.prepare(route='auto')
+        self.routed_no_reply(self.newer)
+        staged = self.stage_thread()
+        tasks = self.ledger.tasks
+        tasks.update(staged['id'], staged['revision'], 'failed', {'reason': 'Synthetic resolution failure'})
+        held = self.deliver(row, box)
+        self.assert_claim(held, box, staged)
+        for owner, record in [('contact-b', 'history'), ('contact-a', 'unrelated'), ('contact-a', 'history')]:
+            request = scenarios.request(owner + '-' + record, owner, 'reply')
+            request['inputs'] = {'thread_ref': {'thread_id': record}, 'thread_id': 'resolved'}
+            replacement = tasks.add(request)
+            tasks.update(replacement['id'], replacement['revision'], 'verified', {})
+            with self.subTest(owner=owner, record=record), patch.object(owner_drafts, 'INPUT_BOUND', 2400):
+                if owner == 'contact-a' and record == 'history':
+                    self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'task ' + staged['id']):
+                        self.preflight_auto(reviewed, box)
+        tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        self.assertEqual(self.deliver(row, box)['state'], 'awaiting-mailbox')
+        box.submit.assert_not_called()
 
     def test_stage_thread_recipient_scope_and_compact_projection_across_batches(self):
         _, reviewed, box = self.prepare(route='auto')
@@ -604,8 +638,8 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
                 context = delivery._mailbox_request(tasks.get(reviewed['id']), tasks)
                 packet = reviewed['data']['result']['packet']
                 if extra:
-                    self.assertEqual(context['unresolved_reply_recipients'], ['author@example.invalid'])
-                    with self.assertRaisesRegex(ValueError, 'another conversation'):
+                    self.assertEqual(context['unresolved_reply_recipients'], {'author@example.invalid': staged['id']})
+                    with self.assertRaisesRegex(ValueError, 'task ' + staged['id']):
                         box.preflight(packet, context)
                 else:
                     self.assertNotIn('unresolved_reply_recipients', context)
@@ -624,36 +658,138 @@ class OwnerDraftCrossConversationTests(unittest.TestCase):
                                  'thread_ref': {'thread_id': 'history', 'internetMessageIds': ['older@example.invalid']}}
             self.ledger.tasks.add(request)
             if owner == 'contact-a':
-                with self.assertRaisesRegex(ValueError, 'another conversation'):
+                with self.assertRaisesRegex(ValueError, 'task ' + request['id']):
                     self.preflight_auto(reviewed, box)
             else:
                 self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
 
-    def test_older_open_reply_blocks_snapshot_extension_across_batches(self):
+    def test_auto_reply_recovers_after_newer_no_reply_covers_held_inbound(self):
         row, reviewed, box = self.prepare(route='auto')
         earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>',
                    'receivedDateTime': '2026-11-03T00:30:00Z'}
+        first = self.add_inbound(earlier, [earlier])
+        result = self.result(first)
+        result['packet'].update(thread_id='thread-2', latest_inbound_message_id=earlier['internetMessageId'])
+        self.review(first, result)
+        self.route()
+        self.history[:] = [earlier, self.newer]
+        box.thread = Mock(side_effect=lambda thread: self.history if thread == 'thread-2' else [incoming()])
+        held = self.deliver(row, box)
+        self.assert_held(held, box)
+        tasks = self.ledger.tasks
+        previous = tasks.get(first['id'])
+        self.assertEqual(previous['state'], 'held')
+        self.assertEqual(previous['data']['hold_kind'], 'delivery-terminal')
+        self.assertEqual(previous['data']['hold_reason'], 'A newer incoming message requires a new reply/review')
+
+        routed = self.routed_no_reply(self.newer, self.history)
+        self.assertTrue(newer_reply(routed, previous))
+        expected = owner_drafts.native('handled-inbound', rows=tasks.all(), workflow=routed['request']['workflow_hash'])
+        self.assertIn(earlier['internetMessageId'], expected['thread-2'])
+        with patch.object(owner_drafts, 'INPUT_BOUND', 3000):
+            self.assertEqual(owner_drafts.handled_inbound(tasks), expected)
+            self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+        tasks.clock = lambda: held['updated'] + delivery.OWNER_DRAFT_RECHECK_SECONDS + 1
+        self.assertEqual(self.deliver(row, box)['state'], 'awaiting-mailbox')
+        box.submit.assert_not_called()
+        self.deliver(row, box)
+        box.submit.assert_called_once()
+        self.assertEqual(box.submit.call_args.args[0]['thread_id'], 'thread-1')
+        self.assertEqual(tasks.get(first['id']), previous)
+
+    def test_older_open_reply_blocks_snapshot_extension_across_batches(self):
+        row, reviewed, box = self.prepare(route='auto')
+        # Earlier task, tied receipt times. The snapshot alone would cover
+        # both, but newer_reply cannot establish strict supersession.
+        earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>'}
         self.history[:] = [earlier, self.newer]
         tasks = self.ledger.tasks
         first = self.add_inbound(earlier)
         first = tasks.update(first['id'], first['revision'], 'held', {'reason': 'Synthetic hold.'})
         routed = self.routed_no_reply(self.newer, self.history)
-        self.assert_held(self.deliver(row, box), box)
+        self.assertFalse(newer_reply(routed, first))
+        self.assert_claim(self.deliver(row, box), box, first)
         for state in ('held', 'awaiting-mailbox', 'superseded'):
             first = tasks.update(first['id'], first['revision'], state, first['data'])
             expected = owner_drafts.native('handled-inbound', rows=tasks.all(),
                                            workflow=routed['request']['workflow_hash'])
             self.assertIs(expected['thread-2'][self.newer['internetMessageId']], True)
             self.assertEqual(earlier['internetMessageId'] in expected['thread-2'], state == 'superseded')
-            with (self.subTest(state=state), patch.object(owner_drafts, 'INPUT_BOUND', 3000),
+            with (self.subTest(state=state), patch.object(owner_drafts, 'INPUT_BOUND', 2400),
                   patch.object(owner_drafts, 'native', wraps=owner_drafts.native) as native):
                 self.assertEqual(owner_drafts.handled_inbound(tasks), expected)
                 self.assertGreater(native.call_count, 1)
                 if state == 'superseded':
                     self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
                 else:
-                    with self.assertRaisesRegex(ValueError, 'another conversation'):
+                    with self.assertRaisesRegex(ValueError, 'task ' + first['id']):
                         self.preflight_auto(reviewed, box)
+
+    def test_snapshot_checks_all_open_claimants_and_retains_their_own_dated_evidence(self):
+        _, reviewed, box = self.prepare(route='auto')
+        tasks = self.ledger.tasks
+        earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>',
+                   'receivedDateTime': '2026-11-03T00:30:00Z'}
+        self.history[:] = [earlier, self.newer]
+        # An older hydrated selection also owns the referenced ID. Its
+        # selected message is dated only in its own, potentially large thread.
+        selected = {**earlier, 'internetMessageId': '<selected@example.invalid>',
+                    'body': {'content': 'x' * 8000}}
+        request = scenarios.request('selected', 'contact-a', 'reply')
+        request['inputs'] = {'thread_ref': {'internetMessageIds': [' earlier@example.invalid ']}}
+        staged = tasks.add(request)
+        hydrated = {'thread_id': 'thread-2', 'latest_inbound_message_id': selected['internetMessageId'],
+                    'thread': [selected]}
+        staged = tasks.update(staged['id'], staged['revision'], 'held', {'thread_inputs': hydrated})
+        for i in range(10):
+            self.add_inbound({**earlier, 'id': f'duplicate-{i}'})
+        routed = self.routed_no_reply(self.newer, self.history)
+        for thread, covered in [('other', False), ('thread-2', True)]:
+            staged = tasks.update(staged['id'], staged['revision'], 'held',
+                                  {'thread_inputs': {**hydrated, 'thread_id': thread}})
+            expected = owner_drafts.native('handled-inbound', rows=tasks.all(),
+                                           workflow=routed['request']['workflow_hash'])
+            self.assertEqual(earlier['internetMessageId'] in expected['thread-2'], covered)
+            with (self.subTest(thread=thread), patch.object(owner_drafts, 'INPUT_BOUND', 2500),
+                  patch.object(owner_drafts, 'native', wraps=owner_drafts.native) as native):
+                self.assertEqual(owner_drafts.handled_inbound(tasks), expected)
+                self.assertGreater(sum(bool(call.kwargs['open']) for call in native.call_args_list), 1)
+                self.assertNotIn('x' * 8000, str(native.call_args_list))
+                if covered:
+                    self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'task selected'):
+                        self.preflight_auto(reviewed, box)
+        # Reopening the selected message also withholds the extension when
+        # the live Inbox happens to return the earlier message first.
+        later = self.stage_inbound(self.newer['internetMessageId'])
+        with self.assertRaisesRegex(ValueError, 'task ' + later['id']):
+            self.preflight_auto(reviewed, box)
+
+    def test_snapshot_supersession_preserves_the_reviewed_message_observation(self):
+        _, reviewed, box = self.prepare(route='auto')
+        tasks = self.ledger.tasks
+        earlier = {**self.newer, 'id': 'earlier', 'internetMessageId': '<earlier@example.invalid>',
+                   'receivedDateTime': '2026-11-03T00:30:00Z'}
+        self.history[:] = [earlier, self.newer]
+        first = self.add_inbound(earlier)
+        # The normalized ID matches the snapshot. newer_reply also needs
+        # the observation when the raw forms differ.
+        raw = self.newer['internetMessageId'].strip('<>')
+        routed = self.routed_no_reply({**self.newer, 'internetMessageId': raw}, self.history)
+        self.assertFalse(newer_reply(routed, first))
+        with self.assertRaisesRegex(ValueError, 'task ' + first['id']):
+            self.preflight_auto(reviewed, box)
+        observed = {'message_id': raw, 'at': self.newer['receivedDateTime'], 'evidence_ref': 'x' * 8000}
+        routed = tasks.update(routed['id'], routed['revision'], 'no-reply',
+                              {**routed['data'], 'thread_inputs': {'mailbox_observation': observed}})
+        self.assertTrue(newer_reply(routed, first))
+        expected = owner_drafts.native('handled-inbound', rows=tasks.all(),
+                                       workflow=routed['request']['workflow_hash'])
+        self.assertIn(earlier['internetMessageId'], expected['thread-2'])
+        with patch.object(owner_drafts, 'INPUT_BOUND', 2500):
+            self.assertEqual(owner_drafts.handled_inbound(tasks), expected)
+            self.assertTrue(self.preflight_auto(reviewed, box)['complete'])
 
     def test_no_reply_covers_only_earlier_inbox_messages_in_its_thread_snapshot(self):
         _, reviewed, box = self.prepare(route='auto')

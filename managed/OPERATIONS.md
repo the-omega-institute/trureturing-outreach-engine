@@ -391,19 +391,33 @@ Both staging commands can reopen work before Graph hydration.
 
 Unfinished tasks retain their original `thread_ref.internetMessageIds`.
 If either selection fails before hydration, its explicit IDs still take
-precedence over older decisions until newer work claims them. The broader
-participant safeguard ends on hydration or when the task leaves the unfinished
-states. A later actual Sent message still provides independent coverage.
+precedence over older decisions until newer work claims them. A failed
+`stage-thread` selection also protects its participants while it is the newest
+reply for that owner and registry thread, even with only a ROWID. A later
+reply for the same owner and registry thread replaces that failed selection.
+Delivery matches the frozen `thread_ref.thread_id`, falling back to
+`thread_record.id`. A different record for the same owner or a different
+owner on that record cannot lift the hold. Hydration ends the participant
+safeguard for that task. A later actual Sent message still provides
+independent coverage.
 
 The same decision covers earlier incoming messages in that conversation
 when the reviewed thread snapshot contains both them and the selected inbound.
 Their receipt times must be no later than the selected inbound's receipt time.
 The live Inbox must confirm the receipt time and any sender recorded in the
-snapshot. The snapshot cannot cover an ID claimed by any unfinished reply
-task, even an older one that is `held` or `awaiting-mailbox`. A later restage
-also takes precedence. Messages absent from the snapshot, in another
-conversation or without a usable Internet Message-ID still need separate
-coverage.
+snapshot. Every unfinished task claiming that ID must predate the reviewed
+task and satisfy `newer_reply(reviewed, claimant)`. This requires a strictly
+later source message in the same conversation. For example, a second inbound
+can put the first automatic reply on a terminal hold. A reviewed `no-reply`
+for the second inbound can then cover both messages without changing the
+first task. A later restage, a claimant in another conversation, or tied or
+missing source times still block that extension. Messages absent from the
+snapshot or without a usable Internet Message-ID still need separate coverage.
+
+When a historical selection or a restage prevents that release, the
+cross-conversation hold names the claiming task ID. Inspect that task's
+selection and resolution state. The diagnostic omits addresses, message IDs
+and message content.
 
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after
@@ -422,9 +436,10 @@ letter. Delivery checks reply-all for ordinary replies and the planned To and Cc
 for converted paper-held replies.
 
 On an enabled, unpaused delivery pass, an automatic or owner reply held with
-`hold_kind: delivery-terminal` solely for `A newer incoming message from … in
-another conversation requires a new reply/review` can re-enter delivery without
-another review when its PASS still binds the exact result and current workflow.
+`hold_kind: delivery-terminal` solely for a newer inbound in another
+conversation can re-enter delivery without another review when its PASS still
+binds the exact result and current workflow. This includes the original
+`from …` holds and the `claimed by task …` holds.
 This recovery requires no saved draft, draft intent, revision, stale-draft
 conflict, send receipt or automatic attempt. A held row is excluded if another
 non-terminal reply targets the same conversation, any later-created reply targets
@@ -434,7 +449,8 @@ decision names the new continuation. The later reply excludes the older letter;
 a held continuation with no later reply remains eligible under the other
 recovery gates.
 Read-only preflight must succeed
-before releasing the hold; uncovered or uncertain evidence retains it unchanged.
+before releasing the hold. Uncertain evidence leaves it unchanged. A confirmed
+change of claimant updates the hold reason and restarts the recheck interval.
 The full current delivery gates and fresh preflight still precede sending or saving.
 This applies to historical held rows as well as newly held letters. Recovery
 runs after ordinary send/save work and blocked-row observations. At most four

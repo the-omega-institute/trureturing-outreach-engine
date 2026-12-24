@@ -66,7 +66,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 latest["internetMessageId"] == p["latest_inbound_message_id"],
                 "A newer incoming message requires a new reply/review",
             )?;
-            self.no_newer(p, latest, &account, &request["owner_draft"], date)?;
+            self.no_newer(p, latest, &account, request, date)?;
             if let Some(exception) = recipient_exception(
                 p,
                 latest,
@@ -216,12 +216,15 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         p: &Value,
         latest: &Value,
         account: &str,
-        owner_draft: &Value,
+        request: &Value,
         source_date: &str,
     ) -> StageResult<()> {
         if self.settings["cross_conversation_guard"] != true {
             return Ok(());
         }
+        let owner_draft = &request["owner_draft"];
+        let handled = &request["handled_inbound"];
+        let unresolved = &request["unresolved_reply_recipients"];
         let team: BTreeSet<_> = array(&self.settings["team_addresses"])
             .iter()
             .map(|a| folded(s(a)))
@@ -235,6 +238,9 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             .filter(|a| a != account && !team.contains(a))
             .collect();
         for recipient in wanted {
+            let historical = unresolved.get(&recipient);
+            let allow_no_reply =
+                historical.is_none() && !array(unresolved).iter().any(|a| a == &recipient);
             let history = self.history(&recipient, false)?;
             let rows = array(&history);
             let replied: Vec<_> = rows
@@ -287,10 +293,14 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     && !s(&r["receivedDateTime"]).is_empty()
                 {
                     let at = checked_instant(&r["receivedDateTime"])?;
-                    let covered = if at > since
-                        && !replied.iter().any(|sent| *sent > at)
-                        && owner_draft.is_object()
-                    {
+                    if at <= since || replied.iter().any(|sent| *sent > at) {
+                        continue;
+                    }
+                    let reviewed = delivery::owner_drafts::handles_inbound(handled, r, at);
+                    if allow_no_reply && reviewed {
+                        continue;
+                    }
+                    let covered = if owner_draft.is_object() {
                         let candidates = delivery::owner_drafts::coverage_receipts(
                             owner_draft,
                             rows,
@@ -315,12 +325,17 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     } else {
                         false
                     };
-                    check(
-                        at <= since || replied.iter().any(|sent| *sent > at) || covered,
-                        &format!(
-                            "A newer incoming message from {recipient} in another conversation requires a new reply/review"
-                        ),
-                    )?;
+                    if !covered {
+                        let claimant = if reviewed {
+                            historical
+                        } else {
+                            delivery::owner_drafts::inbound_claim(&request["blocked_inbound"], r)
+                        };
+                        return Err(error(
+                            "GateError",
+                            &delivery::owner_drafts::hold_reason(&recipient, claimant),
+                        ));
+                    }
                 }
             }
         }

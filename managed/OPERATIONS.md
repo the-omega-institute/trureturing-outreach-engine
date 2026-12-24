@@ -369,7 +369,61 @@ stale-draft conflict observations retain their separate read-only recovery path:
 those observations are required before a reviewer can rebind the workflow. They
 never authorize mail; the current gates still precede any subsequent write.
 
-The cross-conversation newer-incoming blocker has one owner-draft exception.
+For automatic replies, the most recently added reply task for each normalized
+Internet Message-ID owns the decision, even before its conversation is known.
+Delivery checks the effective `latest_inbound_message_id`. A `no-reply`
+decision can clear the block only in the matching conversation, after routing
+to `no-reply` with that outcome and a current PASS bound to the exact result
+and workflow. An `approved` task still has to pass routing.
+
+Both staging commands can reopen work before Graph hydration.
+
+- `stage-inbound` immediately claims the selected Internet Message-ID in
+  `thread_ref.internetMessageIds`, including while queued or held.
+- `stage-thread` also claims its recorded IDs, but `last_in` and `last_out`
+  can predate the new message or contain only local ROWIDs. While a reply task
+  with a `thread_record` is unfinished and lacks an effective Graph `thread_id`,
+  delivery ignores `no-reply` coverage for the frozen correspondent,
+  co-correspondents and `mail_match.emails`. This includes `credit-wait`.
+  The registry ID in `thread_ref.thread_id` does not establish a Graph
+  conversation. If the record has no usable addresses, this safeguard applies
+  to automatic replies with the same task owner.
+
+Unfinished tasks retain their original `thread_ref.internetMessageIds`.
+If either selection fails before hydration, its explicit IDs still take
+precedence over older decisions until newer work claims them. A failed
+`stage-thread` selection also protects its participants while it is the newest
+reply for that owner and registry thread, even with only a ROWID. A later
+reply for the same owner and registry thread replaces that failed selection.
+Delivery matches the frozen `thread_ref.thread_id`, falling back to
+`thread_record.id`. A different record for the same owner or a different
+owner on that record cannot lift the hold. Hydration ends the participant
+safeguard for that task. A later actual Sent message still provides
+independent coverage.
+
+The same decision covers earlier incoming messages in that conversation
+when the reviewed thread snapshot contains both them and the selected inbound.
+Their receipt times must be no later than the selected inbound's receipt time.
+The live Inbox must confirm the receipt time and any sender recorded in the
+snapshot. Every unfinished task claiming that ID must predate the reviewed
+task and satisfy `newer_reply(reviewed, claimant)`. This requires a strictly
+later source message in the same conversation. A claimant in `awaiting-user`,
+`decision-recorded` or `owner-draft` still excludes its message, even if it
+entered that state after the newer task routed to `no-reply`. The owner’s
+question, recorded answer or draft needs its own resolution.
+
+For example, a second inbound can put the first automatic reply on a terminal
+hold. A reviewed `no-reply` for the second inbound can then cover both messages
+without changing the first task. The same applies while the earlier task is
+queued or running. A later restage, a claimant in another conversation, or
+tied or missing source times still block that extension. Messages absent from
+the snapshot or without a usable Internet Message-ID still need separate coverage.
+
+When a historical selection or a restage prevents that release, the
+cross-conversation hold names the claiming task ID. Inspect that task's
+selection and resolution state. The diagnostic omits addresses, message IDs
+and message content.
+
 When saving an unsaved owner reply, a newer message in another conversation is
 covered by our saved reply draft in that conversation, created strictly after
 the message and addressed to that recipient. Drafts metadata qualifies only
@@ -381,15 +435,16 @@ actual Drafts folder id. Deleted, sent or moved drafts do not cover anything.
 Creation time comes from Graph, or the receipt's own creation/sent time when
 Graph omits it. Receipt observation time (`at`) and intent time never establish
 coverage. An unsaved intent, a different conversation or an older/equal creation
-time does not count. Existing later Sent coverage still applies. Automatic sends retain
-the existing check. Same-conversation freshness and refusal checks apply to every
+time does not count. A later Sent message still covers either route.
+Same-conversation freshness and refusal checks apply to every
 letter. Delivery checks reply-all for ordinary replies and the planned To and Cc
 for converted paper-held replies.
 
-On an enabled, unpaused delivery pass, an owner reply held with
-`hold_kind: delivery-terminal` solely for `A newer incoming message from … in
-another conversation requires a new reply/review` can re-enter delivery without
-another review when its PASS still binds the exact result and current workflow.
+On an enabled, unpaused delivery pass, an automatic or owner reply held with
+`hold_kind: delivery-terminal` solely for a newer inbound in another
+conversation can re-enter delivery without another review when its PASS still
+binds the exact result and current workflow. This includes the original
+`from …` holds and the `claimed by task …` holds.
 This recovery requires no saved draft, draft intent, revision, stale-draft
 conflict, send receipt or automatic attempt. A held row is excluded if another
 non-terminal reply targets the same conversation, any later-created reply targets
@@ -399,8 +454,9 @@ decision names the new continuation. The later reply excludes the older letter;
 a held continuation with no later reply remains eligible under the other
 recovery gates.
 Read-only preflight must succeed
-before releasing the hold; uncovered or uncertain evidence retains it unchanged.
-The full current delivery gates and fresh preflight still precede saving.
+before releasing the hold. Uncertain evidence leaves it unchanged. A confirmed
+change of claimant updates the hold reason and restarts the recheck interval.
+The full current delivery gates and fresh preflight still precede sending or saving.
 This applies to historical held rows as well as newly held letters. Recovery
 runs after ordinary send/save work and blocked-row observations. At most four
 due rows are inspected per tick, with a durable recheck interval keyed
@@ -408,9 +464,10 @@ by task id, revision and hold reason. New holds install a 30-minute delay immedi
 unchanged holds double that interval on each check up to 24 hours. A changed
 binding starts again at 30 minutes. The schedule is removed when the row leaves `held`;
 unchanged rows that are not due cause no recovery Graph reads. A successful
-check releases the hold; a later ordinary delivery pass repeats all gates and
-saves the original reviewed letter to Drafts for the owner.
-Other terminal holds and automatic letters retain their existing recovery rules.
+check restores the reviewed route, `awaiting-mailbox` for automatic replies or
+`owner-draft` for owner replies. A later ordinary delivery pass repeats all
+gates before submitting the letter or saving it to Drafts for the owner.
+Other terminal holds retain their existing recovery rules.
 
 Each due recovery row costs at most one ordinary read-only preflight: owner
 verification (cached), the current conversation, and per-recipient Inbox/Sent/
@@ -431,8 +488,36 @@ evidence only; cross-conversation reply coverage still requires a reply. Receipt
 context is selected in SQLite and projected to identities, recipients, hashes
 and creation times before native serialization; unrelated ledger data is absent.
 
-Before deployment, list historical rows that pass the recovery policy with the
-read-only inspection command:
+Before deployment, count persistent `stage-thread` holds on a checkpointed,
+standalone copy of the private ledger. From the engine root, set `SNAPSHOT`
+to the copy’s path and run
+
+```sh
+(cd rust && cargo build --locked --release --bin outreach-creation-recovery)
+python3.12 -m managed.control no-reply-restages --ledger "$SNAPSHOT"
+```
+
+The Rust reader opens SQLite read-only and immutable. It rejects copies with
+`-wal` or `-journal` sidecars. Use a consistent backup and leave live files
+in place. The command needs no private configuration, performs no network
+calls and writes only to stdout. Keep the output private.
+
+Each entry in `rows` identifies an `owner` and `registry_thread` with at least
+one unresolved selection. Both counts require a frozen `thread_record` and
+no effective Graph `thread_id`.
+
+- `newest_failed` counts a failed selection only if it is the last reply
+  inserted for that pair. A later resolved or terminal reply for the pair
+  replaces it. Update time and inherited queue priority do not affect the order.
+- `held` counts every unresolved held selection, including older ones.
+
+These counts measure the participant safeguard. They exclude ordinary mailbox
+intake and `stage-inbound` claims on specific message IDs. The command reports
+`coverage_checked: false` because live Inbox and Sent evidence still determines
+which letters would be held.
+
+List historical rows that pass the recovery policy with the read-only
+inspection command
 
 ```sh
 python3.12 -m managed.control owner-draft-recovery

@@ -131,8 +131,8 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
         return True
     if blocker.startswith('Mathesis was already introduced to this correspondent'):
         return True
-    if (blocker.startswith('A newer incoming message from ')
-            and blocker.endswith(' in another conversation requires a new reply/review')):
+    from .owner_drafts import newer_elsewhere
+    if newer_elsewhere(blocker):
         return True
     if blocker == 'A server draft already exists; preserve the user draft':
         # Correlated copies remain on their existing recovery path. If this
@@ -149,14 +149,20 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
 
 def _mailbox_request(row, tasks):
     from .thread_staging import effective_inputs
-    from .owner_drafts import native, context_rows
+    from .owner_drafts import native, context_rows, inbound_context
     request={**row['request'],'inputs':effective_inputs(row)}
     request.pop('owner_draft',None)
+    request.pop('handled_inbound',None)
+    request.pop('blocked_inbound',None)
+    request.pop('unresolved_reply_recipients',None)
     if row['state']=='owner-draft':
         request['owner_draft']=native('context',rows=context_rows(tasks))
         introductions=context_rows(tasks,kind='firstcontact')
         if introductions:
             request['owner_draft']['introduction_drafts']=native('context',rows=introductions)['saved_replies']
+    elif row['kind']=='reply':
+        packet = row['data'].get('packet_override') or row['data']['result']['packet']
+        request.update(inbound_context(tasks, request['owner'], _packet_addresses(packet)))
     return request
 
 
@@ -1103,6 +1109,7 @@ def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantine
         return
     for error in selected['faults']:owner_drafts.fault(error['id'],error['type'])
     for edit in selected['edits']:
+        current = None
         try:
             current=tasks.get(edit['id'])
             require(current['revision']==edit['revision'],'Stale task writer')
@@ -1114,7 +1121,14 @@ def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantine
                 mailbox.preflight(packet,_mailbox_request(candidate,tasks))
             tasks.update(edit['id'],edit['revision'],edit['state'],edit['data'])
             recheck.clear(tasks,owner_drafts.RECOVERY_LANE,edit['id'])
-        except GateError:
+        except GateError as exc:
+            reason = str(exc)
+            if (current and edit['state'] == 'awaiting-mailbox'
+                    and owner_drafts.changed_claim(current, reason)):
+                updated = tasks.update(edit['id'], edit['revision'], 'held',
+                                       {**current['data'], 'hold_reason': reason, 'last_error': reason})
+                owner_drafts.defer_held(tasks, updated)
+                ledger.save()
             continue
         except Exception as exc:
             owner_drafts.fault(edit['id'],type(exc).__name__)

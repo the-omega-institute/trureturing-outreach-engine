@@ -5470,6 +5470,8 @@ def _main(argv=None):
                                                 help='Aggregate status without loading task payloads')
     commands.add_parser('reviews');commands.add_parser('work');commands.add_parser('tick')
     commands.add_parser('owner-draft-recovery', help='Read-only eligible held owner replies; no Graph reads or writes')
+    p=commands.add_parser('no-reply-restages', help='Count unresolved failed and held stage-thread replies on a ledger copy')
+    p.add_argument('--ledger', type=Path, required=True)
     p=commands.add_parser('recover-uplifts', help='Count short-note recovery outcomes on a read-only ledger copy')
     p.add_argument('--dry-run', action='store_true', required=True)
     p.add_argument('--ledger', type=Path, required=True)
@@ -5518,6 +5520,17 @@ def _main(argv=None):
     p=commands.add_parser('stage-inbound');p.add_argument('--message-id',required=True);p.add_argument('--owner');p.add_argument('--instructions',default='')
     p=commands.add_parser('stage-mathesis');p.add_argument('--task',required=True);p.add_argument('--directory',type=Path,required=True);p.add_argument('--decisions',type=Path,required=True)
     args=parser.parse_args(argv);tick=Tick() if args.action=='tick' else None
+    if args.action == 'no-reply-restages':
+        from .owner_drafts import native
+        if args.output:
+            parser.error(args.action + ' writes only to stdout')
+        try:
+            counts = native('restage-counts', args.ledger)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            print('Restage counts unavailable. Check the standalone snapshot and release helper.', file=sys.stderr)
+            return 1
+        print(canonical(counts))
+        return
     if args.action in ('recover-uplifts', 'recover-legacy-pins'):
         if args.output:
             parser.error(args.action + ' writes only to stdout')
@@ -5915,7 +5928,7 @@ def main(argv=None):
     from .run_log import public_run
 
     argv = list(argv if argv is not None else sys.argv[1:])
-    if argv[:1] in (['recover-uplifts'], ['recover-legacy-pins']):
+    if argv[:1] in (['recover-uplifts'], ['recover-legacy-pins'], ['no-reply-restages']):
         # This local inspection must never upload hosted run logs.
         return _main(argv)
     tick = 'tick' in argv

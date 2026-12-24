@@ -1,18 +1,22 @@
 //! Saved engine replies cover separate exchanges only while preparing an owner
 //! draft. Receipt evidence always needs a fresh live Drafts observation.
 use super::*;
+use crate::ingest::message_id;
 use crate::validation::{nonempty, require};
 use outreach_canon::{EnvelopeKind, verify_typed_envelope};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 pub const RECOVERY_LIMIT: usize = 4;
 pub const RECHECK_SECONDS: f64 = 1800.;
 pub const MAX_RECHECK_SECONDS: f64 = 86400.;
 pub const RECEIPT_READ_LIMIT: usize = 8;
 
+const CLAIM_PREFIX: &str = "A newer incoming message claimed by task ";
+const HOLD_SUFFIX: &str = " in another conversation requires a new reply/review";
+
 pub fn newer_elsewhere(reason: &str) -> bool {
-    reason.starts_with("A newer incoming message from ")
-        && reason.ends_with(" in another conversation requires a new reply/review")
+    (reason.starts_with("A newer incoming message from ") || reason.starts_with(CLAIM_PREFIX))
+        && reason.ends_with(HOLD_SUFFIX)
 }
 pub fn held_candidate(row: &Value) -> bool {
     row["kind"] == "reply"
@@ -20,6 +24,281 @@ pub fn held_candidate(row: &Value) -> bool {
         && row["data"]["hold_kind"] == "delivery-terminal"
         && newer_elsewhere(s(&row["data"]["hold_reason"]))
 }
+
+/// Keep the previous reason on an inconclusive read. Only a change to or
+/// from a named claim warrants rebinding the held letter's recheck.
+pub(super) fn changed_claim(row: &Value, reason: &str) -> bool {
+    let old = s(&row["data"]["hold_reason"]);
+    old != reason
+        && newer_elsewhere(reason)
+        && (reason.starts_with(CLAIM_PREFIX) || old.starts_with(CLAIM_PREFIX))
+}
+
+// Match effective_inputs without copying potentially large thread bodies.
+fn input<'a>(row: &'a Value, key: &str) -> &'a Value {
+    row["data"]["thread_inputs"]
+        .get(key)
+        .unwrap_or(&row["request"]["inputs"][key])
+}
+
+fn referenced_ids(row: &Value) -> impl Iterator<Item = String> {
+    array(&row["request"]["inputs"]["thread_ref"]["internetMessageIds"])
+        .iter()
+        .filter_map(message_id)
+}
+
+#[derive(Default)]
+pub(super) struct PendingReplies<'a> {
+    ids: BTreeMap<String, Vec<&'a Value>>,
+    pub(super) recipients: BTreeMap<String, String>,
+    pub(super) unaddressed_owners: BTreeMap<String, String>,
+    pub(super) blocked: Value,
+}
+
+impl<'a> PendingReplies<'a> {
+    fn add_open(&mut self, row: &'a Value) {
+        let latest = message_id(input(row, "latest_inbound_message_id"));
+        for id in referenced_ids(row).chain(latest).collect::<BTreeSet<_>>() {
+            self.ids.entry(id).or_default().push(row);
+        }
+    }
+}
+
+/// Visit replies newest first. Even a resolved or terminal replacement retires
+/// an older failure, while every unfinished selection protects its participants.
+fn unresolved_selection<'a>(
+    row: &'a Value,
+    open: bool,
+    history: &mut BTreeSet<(&'a str, &'a str)>,
+) -> Option<(&'a Value, &'a Value)> {
+    let request = &row["request"];
+    let inputs = &request["inputs"];
+    let record = &inputs["thread_record"];
+    let registry = fallback(&[&inputs["thread_ref"]["thread_id"], &record["id"]]);
+    let owner = &request["owner"];
+    let newest = !nonempty(owner) || !nonempty(registry) || history.insert((s(owner), s(registry)));
+    (record.is_object()
+        && !nonempty(input(row, "thread_id"))
+        && (open || (row["state"] == "failed" && newest)))
+        .then_some((owner, registry))
+}
+
+/// Offline inventory of persistent participant holds, before live Inbox/Sent checks.
+pub fn restage_counts(rows: &[Value]) -> Value {
+    let mut history = BTreeSet::new();
+    let mut counts = BTreeMap::<_, (usize, usize)>::new();
+    for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        let open = crate::mailbox::inbound_task_state(row, false);
+        let Some((owner, registry)) = unresolved_selection(row, open, &mut history) else {
+            continue;
+        };
+        let key = (owner.as_str(), registry.as_str());
+        match s(&row["state"]) {
+            "failed" => counts.entry(key).or_default().0 += 1,
+            "held" => counts.entry(key).or_default().1 += 1,
+            _ => (),
+        }
+    }
+    let groups = counts
+        .into_iter()
+        .map(|((owner, registry), (failed, held))| {
+            object([
+                ("owner", owner.into()),
+                ("registry_thread", registry.into()),
+                ("newest_failed", failed.into()),
+                ("held", held.into()),
+            ])
+        });
+    object([
+        ("read_only", true.into()),
+        ("coverage_checked", false.into()),
+        ("rows", groups.collect()),
+    ])
+}
+
+/// Index every open claimant, even if a different task owns the exact ID.
+fn pending_replies(rows: &[Value]) -> PendingReplies<'_> {
+    let mut pending = PendingReplies::default();
+    let mut history = BTreeSet::new();
+    for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        let open = crate::mailbox::inbound_task_state(row, false);
+        if open {
+            pending.add_open(row);
+        }
+        let Some((owner, _)) = unresolved_selection(row, open, &mut history) else {
+            continue;
+        };
+        // Registry IDs cannot be compared to Graph conversation IDs.
+        let record = &row["request"]["inputs"]["thread_record"];
+        let mut addresses = crate::builders::thread_addresses(record)
+            .filter_map(|a| crate::registry::email(a).ok())
+            .peekable();
+        let task = || s(&row["id"]).to_owned();
+        if addresses.peek().is_none() && nonempty(owner) {
+            pending
+                .unaddressed_owners
+                .entry(s(owner).to_owned())
+                .or_insert_with(task);
+        }
+        for address in addresses {
+            pending.recipients.entry(address).or_insert_with(task);
+        }
+    }
+    pending
+}
+
+pub(super) fn handled_inbound<'a>(
+    rows: &'a [Value],
+    workflow: &Value,
+) -> Result<(Value, PendingReplies<'a>)> {
+    let mut pending = pending_replies(rows);
+    let handled = handled_batch(rows, &mut Claims::new(), &mut pending, |row| {
+        transitions::review_current(row, workflow)
+    })?;
+    Ok((handled, pending))
+}
+
+// A normalized ID is claimed exactly once. A no-reply decision consumes
+// the ID without attributing a restage to it, including across batches.
+type Claims = BTreeMap<String, Option<String>>;
+
+// An earlier task can reach the owner after the newer no-reply has routed.
+// A later source message cannot resolve an owner question, answer or draft.
+fn snapshot_supersedes(review: &Value, claimant: &Value) -> bool {
+    !matches!(
+        s(&claimant["state"]),
+        "awaiting-user" | "decision-recorded" | "owner-draft"
+    ) && ingest::newer_reply(review, claimant)
+}
+
+/// Walk physical arrival order backwards. A staged selection owns its IDs
+/// before hydration, even if resolution failed before learning a conversation.
+fn handled_batch(
+    rows: &[Value],
+    seen: &mut Claims,
+    pending: &mut PendingReplies<'_>,
+    reviewed: impl Fn(&Value) -> Result<bool>,
+) -> Result<Value> {
+    let mut handled = object([]);
+    // Match the projection's one review per normalized target. A restage
+    // can hide that review, but cannot revive an even older one.
+    let mut decisions = BTreeSet::new();
+    for row in rows.iter().rev().filter(|r| r["kind"] == "reply") {
+        let thread = input(row, "thread_id");
+        let task = || s(&row["id"]).to_owned();
+        if crate::mailbox::inbound_task_state(row, false)
+            || (row["state"] == "failed" && !nonempty(thread))
+        {
+            for id in referenced_ids(row) {
+                seen.entry(id).or_insert_with(|| Some(task()));
+            }
+        }
+        let Some(message) = message_id(input(row, "latest_inbound_message_id")) else {
+            continue;
+        };
+        let claimant = match seen.entry(message.clone()) {
+            Entry::Occupied(entry) => {
+                let Some(id) = entry.get() else { continue };
+                Some(id.clone())
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((row["state"] != "no-reply").then(task));
+                None
+            }
+        };
+        if row["state"] != "no-reply"
+            || !decisions.insert(message.clone())
+            || !nonempty(thread)
+            || input(row, "reply_source_direction") == "outgoing"
+            || row["data"]["result"]["outcome"] != "no-reply"
+            || !reviewed(row)?
+        {
+            continue;
+        }
+        if let Some(id) = &claimant {
+            pending.blocked[s(thread)][&message] = string(id);
+        } else {
+            handled[s(thread)][&message] = true.into();
+        }
+
+        // Intake selects one latest inbound per conversation. Only extend
+        // that decision to dated messages actually in this task's snapshot.
+        let snapshot = array(input(row, "thread")).iter().filter(|m| {
+            m["conversationId"] == *thread
+                && !truth(&m["isDraft"])
+                && (m["folder"].is_null() || m["folder"] == "inbox")
+        });
+        let Some(cutoff) = snapshot
+            .clone()
+            .filter(|m| message_id(&m["internetMessageId"]).as_ref() == Some(&message))
+            .filter_map(|m| gates::instant_micros(&m["receivedDateTime"]))
+            .min()
+        else {
+            continue;
+        };
+        for item in snapshot {
+            let Some(id) = message_id(&item["internetMessageId"]) else {
+                continue;
+            };
+            if id == message
+                || gates::instant_micros(&item["receivedDateTime"]).is_none_or(|at| at > cutoff)
+            {
+                continue;
+            }
+            // An unseen ID has no later claimant. Every older open task
+            // must be superseded by this review's dated conversation.
+            let blocker = match seen.get(&id) {
+                Some(None) => continue,
+                Some(Some(task)) => Some(task.as_str()),
+                None => claimant.as_deref().or_else(|| {
+                    pending
+                        .ids
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .find(|other| !snapshot_supersedes(row, other))
+                        .map(|other| s(&other["id"]))
+                }),
+            };
+            if let Some(task) = blocker {
+                pending.blocked[s(thread)][&id] = string(task);
+                continue;
+            }
+            seen.insert(id.clone(), None);
+            // Graph thread reads include Sent mail and may omit the folder.
+            handled[s(thread)][&id] = object([
+                ("receivedDateTime", item["receivedDateTime"].clone()),
+                ("sender", string(address(&item["from"]))),
+            ]);
+        }
+    }
+    Ok(handled)
+}
+
+pub fn inbound_claim<'a>(blocked: &'a Value, incoming: &Value) -> Option<&'a Value> {
+    let id = message_id(&incoming["internetMessageId"])?;
+    blocked[s(&incoming["conversationId"])].get(&id)
+}
+
+pub fn hold_reason(recipient: &str, claimant: Option<&Value>) -> String {
+    match claimant.and_then(Value::as_str) {
+        Some(id) => format!("{CLAIM_PREFIX}{id}{HOLD_SUFFIX}"),
+        None => format!("A newer incoming message from {recipient}{HOLD_SUFFIX}"),
+    }
+}
+
+/// Exact decisions need the conversation and normalized ID. For earlier
+/// messages also bind the live Inbox row to its snapshot evidence.
+pub fn handles_inbound(handled: &Value, incoming: &Value, received: i64) -> bool {
+    let Some(id) = message_id(&incoming["internetMessageId"]) else {
+        return false;
+    };
+    let evidence = &handled[s(&incoming["conversationId"])][&id];
+    evidence == true
+        || (gates::instant_micros(&evidence["receivedDateTime"]) == Some(received)
+            && (evidence["sender"] == "" || evidence["sender"] == address(&incoming["from"])))
+}
+
 pub fn recovery_binding(row: &Value) -> Value {
     object([
         ("revision", row["revision"].clone()),
@@ -103,7 +382,7 @@ pub fn conflict(row: &Value, peers: &[Value]) -> bool {
                     && p["thread_id"] == target["thread_id"]))
     })
 }
-/// Select only untouched owner letters with the original exact PASS.
+/// Select only untouched letters with the original exact PASS and a mail route.
 pub fn recover(
     row: &Value,
     attempts: &[Value],
@@ -111,7 +390,7 @@ pub fn recover(
 ) -> outreach_canon::Result<Option<Value>> {
     let d = &row["data"];
     if !held_candidate(row)
-        || route(row) != "owner-draft"
+        || !matches!(route(row), "owner-draft" | "awaiting-mailbox")
         || [
             "draft_receipt",
             "draft_intent",
@@ -527,10 +806,66 @@ fn close(q: &Value) -> Result<Value> {
     ]))
 }
 
+fn inbound_claims(claims: &Value) -> Result<Claims> {
+    let values = claims
+        .as_object()
+        .ok_or_else(|| outreach_canon::Error::new("Invalid newer inbound claims"))?;
+    values
+        .iter()
+        .map(|(id, task)| {
+            require(
+                id.contains('@') && id.starts_with('<') && (task.is_null() || nonempty(task)),
+                "Invalid newer inbound claim",
+            )?;
+            Ok((id.clone(), task.as_str().map(str::to_owned)))
+        })
+        .collect()
+}
+
 pub fn request(q: &Value) -> outreach_canon::Result<Value> {
     match s(&q["operation"]) {
         "close" => Ok(close(q).unwrap_or_else(|e| object([("error", string(e.to_string()))]))),
         "defer" => deferred(&q["row"], &q["saved"], num(&q["now"])),
+        "handled-inbound" => Ok(handled_inbound(array(&q["rows"]), &q["workflow"])?.0),
+        "handled-inbound-batch" => {
+            // Carry the owner of a claim across projection boundaries. Only
+            // open rows targeting candidates in this batch need to be repeated.
+            let mut seen = inbound_claims(&q["newer"])?;
+            let rows = array(&q["rows"]);
+            let mut pending = pending_replies(rows);
+            require(q["open"].is_array(), "Invalid open inbound claims")?;
+            for row in array(&q["open"]) {
+                require(
+                    row["kind"] == "reply"
+                        && nonempty(&row["id"])
+                        && crate::mailbox::inbound_task_state(row, false)
+                        && (message_id(input(row, "latest_inbound_message_id")).is_some()
+                            || referenced_ids(row).next().is_some()),
+                    "Invalid open inbound claim",
+                )?;
+                pending.add_open(row);
+            }
+            let handled = handled_batch(rows, &mut seen, &mut pending, |row| {
+                transitions::review_current_with_digest(row, &q["workflow"], || {
+                    let hash = &row["result_digest"];
+                    require(
+                        crate::validation::hex(hash, 64),
+                        "Missing projected result digest",
+                    )?;
+                    Ok(s(hash).to_owned())
+                })
+            })?;
+            Ok(object([
+                ("handled", handled),
+                ("claimed", seen.into_iter().collect()),
+                ("blocked", pending.blocked),
+                ("recipients", pending.recipients.into_iter().collect()),
+                (
+                    "unaddressed_owners",
+                    pending.unaddressed_owners.into_iter().collect(),
+                ),
+            ]))
+        }
         "context" => context(array(&q["rows"])),
         "coverage-receipts" => Ok(coverage_receipts(
             &q["context"],
@@ -566,8 +901,9 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
                     }
                     match recover(row, array(&q["attempts"]), &q["workflows"][s(&row["kind"])]) {
                         Ok(Some(data)) => {
+                            let state = route(row);
                             let mut reserved = peer(row);
-                            reserved["state"] = string("owner-draft");
+                            reserved["state"] = string(state);
                             if let Some(p) = peers.iter_mut().find(|p| p["id"] == row["id"]) {
                                 *p = reserved;
                             } else {
@@ -576,7 +912,7 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
                             edits.push(object([
                                 ("id", row["id"].clone()),
                                 ("revision", row["revision"].clone()),
-                                ("state", string("owner-draft")),
+                                ("state", string(state)),
                                 ("data", data),
                             ]));
                         }
@@ -597,6 +933,47 @@ pub fn request(q: &Value) -> outreach_canon::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_claims_include_the_effective_target_and_staged_ids() {
+        let mut row = outreach_canon::parse(
+            r#"{
+            "kind":"reply","state":"held",
+            "request":{"inputs":{"latest_inbound_message_id":"obsolete@example.invalid",
+                "thread_ref":{"internetMessageIds":[" ref@example.invalid ","ROWID"]}}},
+            "data":{"thread_inputs":{"latest_inbound_message_id":"earlier@example.invalid"}}
+        }"#,
+        )
+        .unwrap();
+        for state in ["held", "awaiting-mailbox"] {
+            row["state"] = string(state);
+            let pending = pending_replies(std::slice::from_ref(&row));
+            assert_eq!(
+                pending.ids.into_keys().collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    "<earlier@example.invalid>".into(),
+                    "<ref@example.invalid>".into()
+                ])
+            );
+        }
+        row["state"] = string("failed");
+        assert!(pending_replies(&[row]).ids.is_empty());
+    }
+
+    #[test]
+    fn projected_claims_reject_unusable_message_ids() {
+        let mut q = object([
+            ("operation", string("handled-inbound-batch")),
+            ("newer", object([])),
+            ("open", Value::Array(vec![])),
+        ]);
+        assert!(request(&q).is_ok());
+        q["newer"]["ROWID"] = string("newer");
+        assert!(request(&q).is_err());
+        q["newer"] = object([]);
+        q["open"] = vec![string("ROWID")].into();
+        assert!(request(&q).is_err());
+    }
+
     fn fixture() -> (Value, Value, Value) {
         let p = object([
             ("sender", string("sender@example.invalid")),

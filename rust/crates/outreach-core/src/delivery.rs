@@ -174,12 +174,14 @@ fn num(v: &Value) -> f64 {
 fn check(ok: bool, reason: &str) -> StageResult<()> {
     Ok(validation::require(ok, reason)?)
 }
-fn packet(row: &Value) -> Value {
+fn packet_ref(row: &Value) -> &Value {
     fallback(&[
         &row["data"]["packet_override"],
         &row["data"]["result"]["packet"],
     ])
-    .clone()
+}
+fn packet(row: &Value) -> Value {
+    packet_ref(row).clone()
 }
 fn addresses(packet: &Value) -> BTreeSet<String> {
     array(&packet["to"])
@@ -391,8 +393,7 @@ fn terminal(
         || text.starts_with("Current conversation has an active table-3 refusal: ")
         || text == REFUSAL_INVITATION_BLOCKER
         || text.starts_with("Mathesis was already introduced to this correspondent")
-        || (text.starts_with("A newer incoming message from ")
-            && text.ends_with(" in another conversation requires a new reply/review"))
+        || owner_drafts::newer_elsewhere(&text)
     {
         return true;
     }
@@ -787,10 +788,14 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     }
     Ok(())
 }
-fn preflight_request(row: &Value, rows: &[Value]) -> outreach_canon::Result<Value> {
+fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Value> {
+    let rows = r.rows("tasks");
     let mut request = row["request"].clone();
     request["inputs"] = results::effective_inputs(row);
     remove(&mut request, "owner_draft");
+    remove(&mut request, "handled_inbound");
+    remove(&mut request, "blocked_inbound");
+    remove(&mut request, "unresolved_reply_recipients");
     if row["state"] == "owner-draft" {
         let projected = rows
             .iter()
@@ -808,6 +813,22 @@ fn preflight_request(row: &Value, rows: &[Value]) -> outreach_canon::Result<Valu
         if !introductions.is_empty() {
             request["owner_draft"]["introduction_drafts"] =
                 owner_drafts::context(&introductions)?["saved_replies"].clone();
+        }
+    } else if row["kind"] == "reply" {
+        let (handled, pending) =
+            owner_drafts::handled_inbound(rows, &(r.environment.workflow)("reply")?)?;
+        if truth(&pending.blocked) {
+            request["blocked_inbound"] = pending.blocked;
+        }
+        if truth(&handled) {
+            request["handled_inbound"] = handled;
+            // Keep unrelated historical participants out of this mailbox call.
+            let fallback = pending.unaddressed_owners.get(s(&request["owner"]));
+            for recipient in addresses(packet_ref(row)) {
+                if let Some(task) = pending.recipients.get(&recipient).or(fallback) {
+                    request["unresolved_reply_recipients"][&recipient] = string(task);
+                }
+            }
         }
     }
     Ok(request)
@@ -1067,7 +1088,7 @@ fn recover_held_owner_drafts(
             let current = r.task(&row["id"])?;
             check(current["revision"] == row["revision"], "Stale task writer")?;
             let mut candidate = current;
-            candidate["state"] = string("owner-draft");
+            candidate["state"] = edit["state"].clone();
             candidate["data"] = data.clone();
             deterministic_gates(&candidate, r.environment)?;
             if !ports.allow("delivery", s(&row["id"])) {
@@ -1075,10 +1096,10 @@ fn recover_held_owner_drafts(
             }
             box_.observe(MailboxRead::Preflight {
                 packet: packet(&candidate),
-                request: preflight_request(&candidate, r.rows("tasks"))?,
+                request: preflight_request(&candidate, r)?,
                 allow_draft: None,
             })?;
-            r.update(&row, "owner-draft", data)?;
+            r.update(&row, s(&edit["state"]), data)?;
             r.clear_state(&format!("recheck:held-owner-draft:{}", s(&row["id"])))?;
             Ok(true)
         })();
@@ -1089,8 +1110,19 @@ fn recover_held_owner_drafts(
                 if terminal_error(&e) {
                     return Err(e);
                 }
+                let reason = error_text(&e);
                 if e.summary["type"] != "GateError" {
                     recovery_fault(&row["id"], s(&e.summary["type"]));
+                } else if edit["state"] == "awaiting-mailbox"
+                    && owner_drafts::changed_claim(&row, &reason)
+                {
+                    let mut held = row["data"].clone();
+                    held["hold_reason"] = string(reason);
+                    held["last_error"] = held["hold_reason"].clone();
+                    r.update(&row, "held", held)?;
+                    let updated = r.task(&row["id"])?;
+                    defer_held_owner(r, &updated)?;
+                    ports.save(&r.tables)?;
                 }
             }
         }
@@ -1597,7 +1629,7 @@ fn advance_inner(
                 )?;
                 data = row["data"].clone();
             }
-            let request = preflight_request(&row, r.rows("tasks"))?;
+            let request = preflight_request(&row, r)?;
             checking = true;
             let mut refreshed = false;
             let read = || MailboxRead::Preflight {

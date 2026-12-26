@@ -1,5 +1,6 @@
 """Synthetic Graph/MIME coverage of presentation, review binding and owner edits."""
 import copy
+from html import escape
 import io
 import json
 from pathlib import Path
@@ -16,6 +17,12 @@ from managed.mail_html import (DEFAULT_HTML_STYLE, QUOTE_SEPARATOR, html_fragmen
                                DEFAULT_MAX_QUOTED_HTML_BYTES, draft_bodies, letter_matches, quote_suffixes)
 from managed.queue import GateError, digest
 from test_reply_threading import DraftGraph, exchange_text
+
+
+def plain_quote_matches(fragment, plain):
+    """Make the plain source agree with the readback, even for altered targets."""
+    suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, plain)
+    return letter_matches('Letter' + suffixes[0], 'Letter', html_letter=True, quote_suffixes=suffixes)
 
 
 class MailHTMLTests(unittest.TestCase):
@@ -461,6 +468,82 @@ class MailHTMLTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertFalse(letter_matches('Letter' + forged_text, 'Letter',
                                                 html_letter=True, quote_suffixes=suffixes(fragment)))
+
+    def test_exchange_relative_href_at_creation_and_recovery(self):
+        path = 'docs/paper1_2000.pdf'
+        target = f'<{path}>'
+        projected = (f'A. Example, B. Example, Sample title, Example Journal{target} 1 (2000) 1--2.\n'
+                     'Index<https://example.org/Index>')
+        self.graph.inbound['body']['content'] = projected
+        self.graph.inbound_html = (
+            '<div class="citation">A. Example, <b>B. Example</b>, Sample title, '
+            f'<a href="{path}" id="sample-link">Example Journal</a>'
+            ' 1 (2000) 1--2.</div><div><a href="https://example.org/Index">Index</a></div>')
+        draft = self.box.create_draft(self.packet, 'relative-href', quote_source=True)
+        text = draft['body']['content']
+        self.assertIn(projected, text)
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertTrue(fresh.matches(draft, self.packet))
+        for changed in (text.replace('paper1', 'paper2'),
+                        text.replace('Example Journal' + target, 'Example' + target + ' Journal'),
+                        text.replace(target, '')):
+            with self.subTest(changed=changed):
+                draft['body']['content'] = changed
+                self.assertFalse(fresh.matches(draft, self.packet))
+
+    def test_visible_angle_brackets_preserve_the_plain_list_projection(self):
+        fragment = '<ul><li>item one</li></ul><p>use {} here</p>'
+        for prose in ('vector<int>', '(<g>)', '<1/2>', '<www.example.org>'):
+            with self.subTest(prose=prose):
+                self.assertTrue(plain_quote_matches(fragment.format(escape(prose)), f'* item one\nuse {prose} here'))
+
+    def test_relative_targets_require_html_even_when_the_plain_source_agrees(self):
+        bare = '<a href="file">Doc</a> here'
+        self.assertTrue(plain_quote_matches(bare, 'Doc<file> here'))
+        self.assertFalse(plain_quote_matches(bare, 'Doc<file2> here'))
+        self.assertFalse(plain_quote_matches('vector&lt;int&gt; Doc here', 'vector<int> Doc<file> here'))
+        self.assertFalse(plain_quote_matches('<ul><li>Doc&lt;https://example.org&gt;</li></ul>',
+                                             '* Doc<https://example.org>'))
+        link = '<a href="../Papers/Doc%20One.pdf">Doc</a> here'
+        target = '<../Papers/Doc%20One.pdf>'
+        self.assertTrue(plain_quote_matches(link, f'Doc{target} here'))
+        self.assertFalse(plain_quote_matches(link, f'Doc{target.lower()} here'))
+        self.assertFalse(plain_quote_matches(link, f'Doc here{target}'))
+        for plain in (f'Doc {target} here', 'Doc <Doc.pdf> here', 'Doc<file> here', 'Doc<dir/%40user> here'):
+            with self.subTest(plain=plain):
+                self.assertFalse(plain_quote_matches('Doc here', plain))
+        self.assertTrue(plain_quote_matches('Doc here', 'Doc<dir/@user> here'))
+        for plain in ('Author <name@example.org>', 'Author<name@example.org>', 'A < B', 'See <section>'):
+            with self.subTest(plain=plain):
+                self.assertTrue(plain_quote_matches('Different HTML.', plain))
+
+    def test_relative_href_boundaries(self):
+        def suffixes(href):
+            return quote_suffixes({'body': {'contentType': 'html', 'content': f'<a href="{href}">Doc</a>'}},
+                                  'Different plain alternative.')
+
+        for path in ('file', 'Doc.pdf', './Doc', '../Papers/Doc', '2/a_b-~.%2f%3A'):
+            with self.subTest(path=path):
+                self.assertTrue(suffixes(path)[-1].endswith(f'Doc<{path}>'))
+        for href in ('', '/Papers/Doc', '//cdn.example.org/x', '?q=1', '#x', 'x?q=1', 'x#p',
+                     'Papers/a:b', 'Docs/λ', '.hidden', '_doc', '~doc', '-doc', '%41', 'a%', 'a%2', 'a%GG',
+                     'a@b', 'a b', 'a&#9;b', 'a&nbsp;b', 'a&lt;b', 'a&gt;b',
+                     'javascript:x', 'data:text/plain,x', 'FTP://example.org', 'x+1.2-test:foo'):
+            with self.subTest(href=href):
+                self.assertEqual(len(suffixes(href)), 2)
+
+    def test_unrendered_relative_hrefs_preserve_matching_plain_source(self):
+        for href in ('/papers/x.pdf', 'docs/x.pdf?dl=1', '?q=1', '//cdn.example.org/x',
+                     'docs/λ.pdf', 'docs/a:b', 'docs/x.pdf#p2'):
+            with self.subTest(href=href):
+                html = f'<p>See <a href="{href}">Doc</a> now</p>'
+                self.assertTrue(plain_quote_matches(html, f'See Doc<{href}> now'))
+
+    def test_unrendered_hrefs_do_not_change_absolute_link_projection(self):
+        for href in ('//cdn.example.org/x', '?q=1'):
+            with self.subTest(href=href):
+                html = f'<a href="https://example.org/A">A</a> and <a href="{href}">X</a>'
+                self.assertTrue(plain_quote_matches(html, 'A<https://example.org/A> and X'))
 
     def test_quoted_targets_must_match_the_rendered_anchor_at_its_label(self):
         source = {'body': {'contentType': 'html', 'content': (

@@ -29,8 +29,11 @@ _STYLE = re.compile(
 _QUOTE = re.compile(
     r'^[ \t]*(?:_{20,}|-----Original Message-----)[ \t]*\n(?=[ \t\n]*From:)|'
     r'^[ \t]*From:[^\n]*\n[ \t]*(?:Sent|Date):[^\n]*\n[ \t]*To:', re.M)
-_QUOTED_TARGET = re.compile(r'<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>')
+_SCHEME_TARGET = re.compile(r'<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>')
+# Capture the href after a label, or a detached path or filename.
+_RELATIVE_TARGET = re.compile(r'[^\s<>]<([^<>]+)>|<([^<>/]+/[^<>]*|[^<>.]+\.[^<>]+)>')
 _QUOTED_HREF = re.compile(r'(?ai:https?|mailto):[^\s<>]+')
+_RELATIVE_HREF = re.compile(r'(?:[A-Za-z0-9]|\.\.?/)(?:[A-Za-z0-9._~/-]|%[0-9A-Fa-f]{2})*')
 _WEB_URL = re.compile(r'(?ai:https?)://[^\s<>]+')
 
 
@@ -83,6 +86,14 @@ def _quoted_lines(lines):
     return [line for line in lines if line.strip('_')]
 
 
+def _requires_html(text, visible=''):
+    # Keep the plain source for visible prose such as vector<int> and for
+    # relative hrefs the HTML renderer cannot attach. Always check schemes.
+    return (_SCHEME_TARGET.search(text) is not None
+            or any(_RELATIVE_HREF.fullmatch(match[1] or match[2]) and match[0] not in visible
+                   for match in _RELATIVE_TARGET.finditer(text)))
+
+
 def _quote_matches(actual, suffixes):
     # Require agreement on the whole header. HTML flattens embedded newlines
     # in field values, so a stray "Subject:" in a name cannot end it early.
@@ -97,7 +108,8 @@ def _quote_matches(actual, suffixes):
             body = _quoted_lines(observed)
             # A plain source may itself contain rewritten targets. Only the
             # rendered HTML can vouch for their values and label positions.
-            if any(_QUOTED_TARGET.search(line) for line in body):
+            visible = suffixes[1] if len(suffixes) > 1 else ''
+            if any(_requires_html(line, visible) for line in body):
                 sources = sources[1:]
             return any(body == _quoted_lines(s) for s in sources)
     return False
@@ -118,7 +130,7 @@ def letter_matches(actual, expected, *, html_letter=False, quote_suffixes=()):
         return quote in suffixes
     # Recomputed quotes always have a separate HTML alternative and must
     # agree on the entire header, even on an exact plain-text match.
-    return (suffixes == [quote] and not _QUOTED_TARGET.search(quote)) or _quote_matches(quote, suffixes)
+    return (suffixes == [quote] and not _requires_html(quote)) or _quote_matches(quote, suffixes)
 
 
 def is_html_letter(message):
@@ -261,12 +273,12 @@ def _tag(content, start):
     return None
 
 
-def _decoded_url(value):
-    return ''.join(c for c in unescape(value) if ord(c) > 32)
+def _strip_url_controls(value):
+    return ''.join(c for c in value if ord(c) > 32)
 
 
 def _url(value):
-    return _decoded_url(value.strip('\"\'')).lower()
+    return _strip_url_controls(unescape(value.strip('\"\''))).lower()
 
 
 def html_fragment(content):
@@ -409,7 +421,11 @@ def _anchor_href(token):
     if len(hrefs) != 1:
         return None
     raw = hrefs[0]
-    href = _decoded_url(raw[1:-1] if raw.startswith(('"', "'")) else raw)
+    href = unescape(raw[1:-1] if raw.startswith(('"', "'")) else raw)
+    # Project paths verbatim. Only the existing schemes tolerate embedded spaces.
+    if _RELATIVE_HREF.fullmatch(href):
+        return href
+    href = _strip_url_controls(href)
     return href if _QUOTED_HREF.fullmatch(href) else None
 
 

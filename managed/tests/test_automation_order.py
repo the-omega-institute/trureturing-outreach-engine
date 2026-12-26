@@ -42,7 +42,8 @@ def old_branch(row, max_revisions=3):
         return 'guard'
     if row['state'] in {'bounced', 'decision-recorded'} and not data.get('continuation_id'):
         count = effective_inputs(row).get('review_revisions', 0)
-        if isinstance(count, (int, float)) and count + int(row['state'] == 'bounced') > max_revisions:
+        if (row['state'] == 'bounced' and isinstance(count, (int, float)) and count + 1 > max_revisions
+                and not data.get('review', {}).get('operator_reopen')):
             return None
         return 'revision'
     if (row['state'] in automation.REVIEWED and data.get('review', {}).get('verdict') == 'PASS'
@@ -127,8 +128,8 @@ class AutomationOrderingTests(unittest.TestCase):
                                 item['data']['thread_inputs'] = {'review_revisions': count}
                             rows.append(item)
                             try:
-                                excluded = (effective_inputs(item).get('review_revisions', 0)
-                                            + int(state == 'bounced') > limit)
+                                excluded = (state == 'bounced'
+                                            and effective_inputs(item).get('review_revisions', 0) + 1 > limit)
                             except TypeError:
                                 excluded = False
                             if not excluded:

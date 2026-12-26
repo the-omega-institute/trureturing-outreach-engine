@@ -88,9 +88,11 @@ Automation candidate selection and priority/fairness ordering live in
 helper under `outreach.automation-order.v1`. `managed.automation_order` supplies
 only scheduling fields and persists the returned rotation and fairness turn;
 the existing Python reconciliation branches still own continuation effects.
-Revisions exceeding the configured review limit are excluded using effective
-thread inputs; malformed counters remain candidates for the original branch to
-validate. Unknown submission rounds also remain candidates so their original
+The configured review limit applies to bounced rows using effective thread
+inputs. An operator reopen permits one more revision. A recorded user answer
+can continue at any count without consuming another revision. Malformed
+counters remain candidates for the original branch to validate. Unknown
+submission rounds also remain candidates so their original
 error occurs only when the row is reached. The adapter fails closed on helper
 errors and preserves stderr for diagnosis.
 Mail revisions precede guard continuations and other candidates. After an urgent

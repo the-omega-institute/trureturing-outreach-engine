@@ -1,6 +1,7 @@
 //! Policy for an operator's signed return of an exact short note to its writer.
+use crate::digest::feedback_points;
 use crate::ingest::unstarted;
-use crate::{array, gates, object, s, string, truth, validation::require};
+use crate::{array, automation, gates, object, s, string, text, truth, validation::require};
 use outreach_canon::{
     EnvelopeKind, Result, SerializeOptions, Value, digest, dumps, parse_unique, sha256,
     verify_typed_envelope,
@@ -30,22 +31,181 @@ pub fn retryable(error: &str) -> bool {
     .contains(&error)
 }
 
+fn starts_line(reason: &str, offset: usize) -> bool {
+    reason[..offset]
+        .chars()
+        .rev()
+        .take_while(|&c| !text::line_break(c))
+        .all(text::whitespace)
+}
+
 pub fn reason(value: &Value) -> Result<()> {
+    let reason = s(value);
     require(
-        value.as_str().is_some_and(|reason| {
-            !reason.trim_matches(crate::text::whitespace).is_empty()
-                && reason.chars().count() <= REASON_LIMIT
-        }),
+        !reason.trim_matches(text::whitespace).is_empty() && reason.chars().count() <= REASON_LIMIT,
         "Short-note reopen needs a reason of 1 to 300 characters",
+    )?;
+    // The separator before the review also makes a final "N." a feedback point.
+    require(
+        feedback_points(&format!("{reason}\n")).all(|point| starts_line(reason, point.start())),
+        "Short-note reopen list numbers must start a line. Move each item to a new line \
+         or rephrase mid-line references, e.g. 'Lemma 4, its proof'.",
     )
 }
 
-pub fn target(row: &Value) -> Result<()> {
+fn target(row: &Value, max_revisions: &Value) -> Result<()> {
+    let data = &row["data"];
     require(
         row["kind"] == "shortnote"
-            && row["state"] == "handoff-ready"
-            && row["data"]["review"]["verdict"] == "PASS",
-        "Short-note reopen requires a handoff-ready short note with PASS",
+            && ((row["state"] == "handoff-ready" && data["review"]["verdict"] == "PASS")
+                || (row["state"] == "bounced" && data["review"]["verdict"] == "BOUNCE")),
+        "Short-note reopen requires a handoff-ready short note with PASS or an exhausted short note with BOUNCE",
+    )?;
+    require(
+        !truth(&data["continuation_id"]) && !truth(&data["successor"]),
+        "Short note is no longer the head of its result line (existing continuation or successor)",
+    )?;
+    if row["state"] == "bounced" {
+        require(
+            !truth(&data["review"]["operator_reopen"]),
+            "Short note is already reopened for revision",
+        )?;
+        require(
+            !max_revisions.is_null(),
+            "Reopening a bounced short note requires a configured automation.max_revisions",
+        )?;
+        let limit = automation::revision_limit(max_revisions)?;
+        require(
+            automation::revisions_exhausted(row, limit),
+            "Short-note review revisions are not exhausted. Automatic revision is still available.",
+        )?;
+    }
+    Ok(())
+}
+
+fn reopened_review(row: &Value, envelope: &Value, event: &str) -> Result<Value> {
+    let previous = &row["data"]["review"];
+    let mut review = if row["state"] == "bounced" {
+        let mut review = previous.clone();
+        // The original signature covers the unmodified review in control_events.
+        if let Some(fields) = review.as_object_mut()
+            && fields.shift_remove("signature").is_some()
+        {
+            review["signed_review_hash"] = string(digest(previous)?);
+        }
+        review["operator_reason"] = envelope["reason"].clone();
+        review
+    } else {
+        object([
+            ("verdict", string("BOUNCE")),
+            ("reason", envelope["reason"].clone()),
+            ("reviewer", string("operator")),
+            ("binding", previous["binding"].clone()),
+        ])
+    };
+    review["operator_reopen"] = string(event);
+    Ok(review)
+}
+
+// The digest's \d accepts every Unicode decimal digit. Each contiguous run
+// consists of one or more ordered sets of 0..9.
+fn ascii_digit(digit: char) -> char {
+    if digit.is_ascii_digit() {
+        return digit;
+    }
+    static DECIMAL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| crate::regex(r"\d").expect("decimal digit"));
+    let code = u32::from(digit);
+    let mut start = code;
+    while let Some(prev) = char::from_u32(start - 1)
+        && DECIMAL.is_match(prev.encode_utf8(&mut [0; 4]))
+    {
+        start -= 1;
+    }
+    char::from(b'0' + ((code - start) % 10) as u8)
+}
+
+// Compare and increment decimal labels as strings. A review number is text,
+// with no machine-integer bound, and must never wrap back to an earlier item.
+fn next_point(number: &mut String) {
+    let prefix = number.trim_end_matches('9').len();
+    let zeros = number.len() - prefix;
+    number.truncate(prefix);
+    let digit = number.pop().unwrap_or('0');
+    number.push(char::from(digit as u8 + 1));
+    number.extend(std::iter::repeat_n('0', zeros));
+}
+
+fn numbered_feedback(review: &str, operator: &str) -> String {
+    // Count the review verbatim and keep it last. Appending whitespace would
+    // turn a trailing reference like "see Section 2." into a feedback point.
+    let mut number = feedback_points(review)
+        .map(|m| {
+            m.as_str()
+                .chars()
+                .map(ascii_digit)
+                .skip_while(|&c| c == '0')
+                .collect::<String>()
+        })
+        .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .unwrap_or_default();
+    let mut combined = String::from("Operator request\n");
+    let mut cursor = 0;
+    // Older accepted requests may contain inline mathematical references.
+    for point in
+        feedback_points(&format!("{operator}\n")).filter(|p| starts_line(operator, p.start()))
+    {
+        combined.push_str(&operator[cursor..point.start()]);
+        next_point(&mut number);
+        combined.push_str(&number);
+        cursor = point.end();
+    }
+    if cursor == 0 {
+        next_point(&mut number);
+        combined.push_str(&number);
+        combined.push_str(". ");
+    }
+    combined.push_str(&operator[cursor..]);
+    combined.push_str("\n\nReview\n");
+    combined.push_str(review);
+    combined
+}
+
+/// Only the writer's feedback combines the two reasons. Keep the review
+/// attributed to its original reviewer in the ledger.
+pub(crate) fn feedback(review: &Value) -> Value {
+    let mut feedback = review.clone();
+    if truth(&review["operator_reopen"])
+        && let Some(fields) = feedback.as_object_mut()
+        && let Some(Value::String(reason)) = fields.shift_remove("operator_reason")
+    {
+        feedback["reason"] = string(numbered_feedback(s(&review["reason"]), &reason));
+    }
+    feedback
+}
+
+fn check_bounced_delivery(row: &Value, evidence: &Evidence<'_>) -> Result<()> {
+    let data = &row["data"];
+    require(
+        !truth(&data["mathesis_delivery"]) && !truth(&data["publication_loop"]),
+        "Bounced short note has Mathesis or publication evidence",
+    )?;
+    require(
+        ![
+            "draft_intent",
+            "draft_receipt",
+            "draft_revision_intent",
+            "sent_receipt",
+        ]
+        .iter()
+        .any(|key| truth(&data[*key]))
+            && !evidence.attempts.iter().any(|a| a["item"] == row["id"])
+            && !evidence.items.iter().any(|item| item["id"] == row["id"])
+            && !evidence
+                .journals
+                .iter()
+                .any(|entry| entry["task_id"] == row["id"]),
+        "Bounced short note has mail delivery evidence",
     )
 }
 
@@ -55,7 +215,6 @@ pub(crate) fn authorize(envelope: &Value, key: &[u8]) -> Result<String> {
         verify_typed_envelope(envelope, key, EnvelopeKind::ShortnoteReopen)?,
         "Invalid short-note reopen request or signature",
     )?;
-    reason(&envelope["reason"])?;
     digest(envelope)
 }
 
@@ -190,6 +349,9 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn publication_artifact(row: &Value) -> Option<&Value> {
+    if row["state"] == "bounced" {
+        return None;
+    }
     let artifacts = array(&row["data"]["result"]["artifacts"]);
     artifacts
         .iter()
@@ -353,6 +515,7 @@ pub(crate) fn attachment_gate(packet: &Value, states: &[Value], rows: &[Value]) 
 }
 
 pub(crate) struct Evidence<'a> {
+    pub max_revisions: &'a Value,
     pub rows: &'a [Value],
     pub states: &'a [Value],
     pub attempts: &'a [Value],
@@ -437,31 +600,38 @@ pub(crate) fn plan(
     event: &str,
     evidence: Evidence<'_>,
 ) -> Result<Plan> {
-    target(row)?;
+    // Apply today's input rules only to new controls, after the replay check.
+    reason(&envelope["reason"])?;
+    target(row, evidence.max_revisions)?;
     let data = &row["data"];
     let hash = crate::note_chain::result_hash(row)?;
     require(
-        row["revision"].is_i64()
+        row["id"] == envelope["task_id"]
+            && row["revision"].is_i64()
             && row["revision"] == envelope["revision"]
             && row["request_hash"] == envelope["request_hash"]
+            && data["result"].is_object()
             && envelope["result_hash"] == hash,
         "Short-note request, revision or result changed",
     )?;
-    require(
-        !truth(&data["continuation_id"]) && !truth(&data["successor"]),
-        "Short note is no longer the head of its result line",
-    )?;
     check_delivery(row)?;
+    let bounced = row["state"] == "bounced";
+    if bounced {
+        check_bounced_delivery(row, &evidence)?;
+    }
+    // Only a previously approved version can leave an attachment hold.
+    let hashes = if bounced {
+        vec![]
+    } else {
+        array(&data["result"]["artifacts"])
+            .iter()
+            .filter_map(|a| a["sha256"].as_str().map(string))
+            .collect()
+    };
     let ids = gates::problem_ids(row);
     let mut later = false;
     let mut plan = Plan {
-        review: object([
-            ("verdict", string("BOUNCE")),
-            ("reason", envelope["reason"].clone()),
-            ("reviewer", string("operator")),
-            ("binding", data["review"]["binding"].clone()),
-            ("operator_reopen", string(event)),
-        ]),
+        review: reopened_review(row, envelope, event)?,
         mathesis: vec![],
         mail: vec![],
         mail_linked: false,
@@ -469,14 +639,7 @@ pub(crate) fn plan(
         artifacts: object([
             ("task_id", row["id"].clone()),
             ("result_hash", string(&hash)),
-            (
-                "sha256",
-                array(&data["result"]["artifacts"])
-                    .iter()
-                    .filter_map(|a| a["sha256"].as_str().map(string))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
+            ("sha256", Value::Array(hashes)),
         ]),
     };
     add_checkpoint(row, &mut plan.publication_identities)?;
@@ -499,6 +662,7 @@ pub(crate) fn plan(
                 "Short note is no longer the head of its result line",
             )?,
             "mathesis" if linked(other, row, &hash, true)? => {
+                require(!bounced, "Bounced short note has a linked Mathesis task")?;
                 check_execution(other, pool)?;
                 check_delivery(other)?;
                 add_checkpoint(other, &mut plan.publication_identities)?;
@@ -513,6 +677,7 @@ pub(crate) fn plan(
                 let declared = declared_link(other, row, &hash, false)?;
                 let attached = !declared && selected_link(other, row);
                 if declared || attached {
+                    require(!bounced, "Bounced short note has linked mail")?;
                     check_mail(other, attached, &evidence, &barrier, &mut plan)?;
                 } else {
                     attachment_candidates.push(other);
@@ -523,19 +688,23 @@ pub(crate) fn plan(
     }
     for state in evidence.states {
         let selection = &state["payload"];
+        let has_doi = truth(&selection["decisions"]["doi"]);
         if s(&state["key"]).starts_with("publication-selection:")
-            && truth(&selection["decisions"]["doi"])
+            && (has_doi || (bounced && selection["package_id"].is_string()))
             && array(&data["result"]["artifacts"])
                 .iter()
                 .any(|a| a["sha256"] == selection["package_id"])
         {
-            return Err(outreach_canon::Error::new(
+            require(
+                !has_doi,
                 "Short-note version already has a public record or DOI",
-            ));
+            )?;
+            require(!bounced, "Bounced short note has a publication selection")?;
         }
     }
     for other in attachment_candidates {
         if attachment_link(other, row) {
+            require(!bounced, "Bounced short note has linked mail")?;
             check_mail(other, true, &evidence, &barrier, &mut plan)?;
         }
     }
@@ -556,8 +725,11 @@ pub fn request(input: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     if input["operation"] == "target" {
-        target(&input["row"])?;
+        target(&input["row"], &input["max_revisions"])?;
         return Ok(Value::Null);
+    }
+    if input["operation"] == "feedback" {
+        return Ok(feedback(&input["review"]));
     }
     if input["operation"] == "publication-identity" {
         let metadata = publication_metadata(&input["artifact"], s(&input["raw"]))?;
@@ -577,6 +749,7 @@ pub fn request(input: &Value) -> Result<Value> {
         envelope,
         &event,
         Evidence {
+            max_revisions: &input["max_revisions"],
             rows: array(&input["rows"]),
             states: array(&input["states"]),
             attempts: array(&input["attempts"]),
@@ -599,6 +772,7 @@ pub fn request(input: &Value) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(object([
+        ("writer_reason", feedback(&plan.review)["reason"].clone()),
         ("review", plan.review),
         ("mathesis", Value::Array(mathesis)),
         ("mail", Value::Array(plan.mail)),

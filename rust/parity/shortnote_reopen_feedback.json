@@ -1,0 +1,91 @@
+[
+  {
+    "review": "1. Correct the attribution.",
+    "operator": "Credit the invented lemma.",
+    "expected": "Operator request\n2. Credit the invented lemma.\n\nReview\n1. Correct the attribution.",
+    "review_items": ["1"],
+    "operator_items": ["2"]
+  },
+  {
+    "review": "1. Correct the attribution.",
+    "operator": "1. Check the citation π.\n1. Revise the abstract.",
+    "expected": "Operator request\n2. Check the citation π.\n3. Revise the abstract.\n\nReview\n1. Correct the attribution.",
+    "review_items": ["1"],
+    "operator_items": ["2", "3"]
+  },
+  {
+    "review": "1. Check the theorem. 9. Cite the proof.\n3. Fix the scope.",
+    "operator": "Also check\n  5. Lemma 2.1 and\n  8. the appendix.",
+    "expected": "Operator request\nAlso check\n  10. Lemma 2.1 and\n  11. the appendix.\n\nReview\n1. Check the theorem. 9. Cite the proof.\n3. Fix the scope.",
+    "review_items": ["1", "9", "3"],
+    "operator_items": ["10", "11"]
+  },
+  {
+    "review": "1. Correct the attribution.",
+    "operator": "  7. Correct Lemma 4, its proof omits a case.\r\n\t7. See item 1 above. Keep π and Lemma 2.1.",
+    "expected": "Operator request\n  2. Correct Lemma 4, its proof omits a case.\r\n\t3. See item 1 above. Keep π and Lemma 2.1.\n\nReview\n1. Correct the attribution.",
+    "review_items": ["1"],
+    "operator_items": ["2", "3"]
+  },
+  {
+    "review": "Check the proof.",
+    "operator": "9.\n5. Check the second case.",
+    "expected": "Operator request\n1.\n2. Check the second case.\n\nReview\nCheck the proof.",
+    "review_items": [],
+    "operator_items": ["1", "2"]
+  },
+  {
+    "review": "2. Check the proof.",
+    "operator": "First verify the scope.\u2028\u3000４. Preserve Lemma 3.2.\r9. Check Lemma 4 again.",
+    "expected": "Operator request\nFirst verify the scope.\u2028\u30003. Preserve Lemma 3.2.\r4. Check Lemma 4 again.\n\nReview\n2. Check the proof.",
+    "review_items": ["2"],
+    "operator_items": ["3", "4"]
+  },
+  {
+    "review": "1. Check the text.\u001c０９. Cite the example.",
+    "operator": "١.\tCredit the lemma.\r\n3. Update the caption.",
+    "expected": "Operator request\n10.\tCredit the lemma.\r\n11. Update the caption.\n\nReview\n1. Check the text.\u001c０９. Cite the example.",
+    "review_items": ["1", "０９"],
+    "operator_items": ["10", "11"]
+  },
+  {
+    "review": "1. Check the scope. 99999999999999999999. Correct the proof.",
+    "operator": "Review the appendix.",
+    "expected": "Operator request\n100000000000000000000. Review the appendix.\n\nReview\n1. Check the scope. 99999999999999999999. Correct the proof.",
+    "review_items": ["1", "99999999999999999999"],
+    "operator_items": ["100000000000000000000"]
+  },
+  {
+    "review": "Check the scope.",
+    "operator": "Revise the abstract.",
+    "expected": "Operator request\n1. Revise the abstract.\n\nReview\nCheck the scope.",
+    "review_items": [],
+    "operator_items": ["1"]
+  },
+  {
+    "review": "The proof of Lemma 5 fails; see Section 2.",
+    "operator": "Check the abstract.",
+    "expected": "Operator request\n1. Check the abstract.\n\nReview\nThe proof of Lemma 5 fails; see Section 2.",
+    "review_items": [],
+    "operator_items": ["1"]
+  },
+  {
+    "review": "1. Fix the bound for n = 3.",
+    "operator": "Check the abstract.",
+    "expected": "Operator request\n2. Check the abstract.\n\nReview\n1. Fix the bound for n = 3.",
+    "review_items": ["1"],
+    "operator_items": ["2"]
+  },
+  {
+    "review": "Check Lemma 12. Then see Section 20.",
+    "operator": "1. Check the abstract.\n12.",
+    "expected": "Operator request\n13. Check the abstract.\n14.\n\nReview\nCheck Lemma 12. Then see Section 20.",
+    "review_items": ["12"],
+    "operator_items": ["13", "14"]
+  },
+  {
+    "review": "1. Correct the attribution.",
+    "operator": "Check Lemma 4.",
+    "error": "Short-note reopen list numbers must start a line. Move each item to a new line or rephrase mid-line references, e.g. 'Lemma 4, its proof'."
+  }
+]

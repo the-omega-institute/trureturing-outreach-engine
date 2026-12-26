@@ -809,7 +809,7 @@ class Ledger:
             self.releases.preserve_task(path,artifact['release_tag'])
             verify_artifacts({'packet':{'artifact':artifact['name']},'artifacts':[artifact]},self.releases,temp)
 
-    def ingest(self,review_secret=None,mailbox=None):
+    def ingest(self,review_secret=None,mailbox=None,*,config=None):
         with unit(self,'setup','ingest-list') as ready:
             if not ready:
                 self.save(force=True);return []
@@ -868,7 +868,7 @@ class Ledger:
                     rederive_firstcontact(self.tasks, value, review_secret)
                 elif name.startswith('shortnote-reopen-'):
                     from .shortnote_reopen import ingest, Retryable
-                    try:ingest(self, value, review_secret)
+                    try:ingest(self, value, review_secret, config=config)
                     except Retryable as exc:
                         failed_this_tick.add(asset_digest)
                         errors.append({'asset':name, 'error':str(exc)})
@@ -5163,7 +5163,8 @@ def review_digest(work, root=ROOT):
         reason = (inputs.get('review_feedback') or {}).get('reason')
         feedback = 'feedback —'
         if isinstance(reason, str):
-            points = set(re.findall(r'(?:^|\s)(\d+)\.\s', reason))
+            # Adjacent labels can share whitespace, including a newline.
+            points = set(re.findall(r'(?<!\S)(\d+)\.\s', reason))
             passed = {audit['check'].split()[1] for audit in audits if isinstance(audit, dict)
                       and re.fullmatch(r'feedback \d+', audit.get('check', '')) and audit.get('status') == 'pass'}
             resolved, total = len(points & passed), len(points)
@@ -5296,7 +5297,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     except Exception as exc:
         connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
     with phase(ledger,'ingest'),finished(tick,'ingest'):
-        ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'),mailbox=mailbox)
+        ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'),mailbox=mailbox,config=config)
         migrate_workflows(ledger.tasks)
         migrate_home_recipients(ledger.tasks,config)
         ledger.save(force=True)  # Compatibility must survive before dependent effects.
@@ -5591,7 +5592,8 @@ def _main(argv=None):
             from . import shortnote_reopen
             shortnote_reopen.native('reason', reason=args.reason)
             ledger=operator_ledger(releases,folder,lambda tasks:
-                shortnote_reopen.native('target', row=tasks.get(args.task)))
+                shortnote_reopen.native('target', row=tasks.get(args.task),
+                                        max_revisions=shortnote_reopen.configured_limit(config)))
             try:
                 row=ledger.tasks.get(args.task)
                 envelope={'schema_version':1, 'action':args.action, 'task_id':row['id'],
@@ -5599,8 +5601,8 @@ def _main(argv=None):
                           'result_hash':digest(row['data'].get('result')), 'reason':args.reason}
                 secret=review_key()
                 value=sign_review(envelope,secret)
-                shortnote_reopen.preflight(ledger,value,secret)
-                result=stage(value,args.action,releases,folder)
+                preview=shortnote_reopen.preflight(ledger,value,secret,config=config)['writer_reason']
+                result={**stage(value,args.action,releases,folder), 'writer_reason':preview}
             finally:ledger.tasks.close()
         elif args.action=='owner-draft-close':
             require(args.reason.strip(),'Owner-draft close needs a reason')

@@ -1,22 +1,38 @@
-"""Run with python3.12 -m unittest discover -s managed/tests -p test_shortnote_reopen.py."""
+"""Run with python3 -m unittest managed.tests.test_shortnote_reopen or test discovery."""
 
 import base64
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from managed import control, delivery, shortnote_reopen
+from managed import automation, control, delivery, shortnote_reopen
 from managed.queue import Queue, canonical, digest
-from test_tasks import Releases, request
+from managed.tests.fixture_config import test_config
+from managed.tests.test_tasks import Releases, request, use_fixture_workflow_revisions
 
 
 KEY = 'invented-review-key'
 NOTE = 'shortnote-invented'
 REASON = 'Credit the invented lemma and revise the abstract.'
 ATTACHMENT = {'name': 'invented.pdf', 'content_b64': base64.b64encode(b'invented note').decode()}
+BOUNCE_CONFIG = {'automation': {'max_revisions': 3}}
+MID_LINE_ERROR = ("Short-note reopen list numbers must start a line. Move each item to a new line "
+                  "or rephrase mid-line references, e.g. 'Lemma 4, its proof'.")
+
+
+def setUpModule():
+    # The shared harnesses import siblings by their discovery names.
+    directory = str(Path(__file__).resolve().parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+        unittest.addModuleCleanup(sys.path.remove, directory)
 
 
 def envelope(note, **changes):
@@ -28,11 +44,15 @@ def envelope(note, **changes):
 
 
 class ShortnoteReopenTests(unittest.TestCase):
-    def fixture(self, kind='shortnote', state='handoff-ready', verdict='PASS', inputs=None, **data):
+    def ledger(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         ledger = control.Ledger(Releases(), folder)
         ledger.releases.send_journal_assets = lambda: []
         self.addCleanup(ledger.tasks.close)
+        return ledger
+
+    def fixture(self, kind='shortnote', state='handoff-ready', verdict='PASS', inputs=None, **data):
+        ledger = self.ledger()
         note = ledger.tasks.add({**request(NOTE, kind=kind), 'inputs': inputs or {}})
         artifact = {'name': 'note.pdf', 'role': 'note-pdf',
                     'sha256': hashlib.sha256(b'invented note').hexdigest()}
@@ -41,10 +61,12 @@ class ShortnoteReopenTests(unittest.TestCase):
         return ledger, note
 
     def add_linked(self, ledger, note, kind, state, link='pipeline', **data):
-        value = request(kind + '-invented', kind=kind)
+        value = request(NOTE + '-later' if kind == 'shortnote' else kind + '-invented', kind=kind)
         result = note['data']['result']
         links = {
             'pipeline': {'pipeline': {'note_task_id': NOTE, 'note_result_hash': digest(result)}},
+            'automation_parent': {'automation_parent': {'task_id': NOTE, 'result_hash': digest(result),
+                                                       'purpose': 'revision'}},
             'note': {'note': result},
             'note_sources': {'note_sources': [{'task_id': NOTE, 'result_hash': digest(result)}]},
             'attachment': {},
@@ -57,11 +79,320 @@ class ShortnoteReopenTests(unittest.TestCase):
         row = ledger.tasks.add({**value, 'inputs': links[link]})
         return ledger.tasks.update(row['id'], row['revision'], state, data)
 
-    def refused(self, ledger, value, message):
+    def refused(self, ledger, value, message, *, config=None):
         before = list(ledger.tasks.db.iterdump())
         with self.assertRaisesRegex(ValueError, message):
-            shortnote_reopen.ingest(ledger, value, KEY)
+            shortnote_reopen.ingest(ledger, value, KEY, config=config)
         self.assertEqual(list(ledger.tasks.db.iterdump()), before)
+
+    def bounce(self, tasks, row, reason):
+        result = {'task_id': row['id'], 'outcome': 'completed', 'formalization_gaps': [],
+                  'value_assessment': {'verdict': 'incremental', 'reasons': 'Synthetic check.'},
+                  'artifacts': [{'name': 'metadata.json', 'sha256': hashlib.sha256(b'invented').hexdigest()}]}
+        row = tasks.update(row['id'], row['revision'], 'awaiting-review', {'result': result})
+        return tasks.verdict(control.sign_review({
+            'binding': tasks.review_binding(row), 'reviewer': 'local-claude-loop',
+            'verdict': 'BOUNCE', 'reason': reason, 'evidence_ref': 'invented:review',
+        }, KEY), KEY)
+
+    def exhausted_note(self):
+        use_fixture_workflow_revisions(self)
+        ledger = self.ledger()
+        tasks = ledger.tasks
+        (ledger.folder / 'tables').mkdir()
+        for name in ('contacts', 'refusals'):
+            (ledger.folder / 'tables' / (name + '.json')).write_text(canonical({name: []}))
+        config = test_config()
+        config['automation']['max_revisions'] = 3
+
+        def tick():
+            automation.reconcile(ledger, config, ledger.folder, revision='b' * 40)
+
+        row = tasks.add({**request(NOTE, kind='shortnote'), 'inputs': {'review_revisions': 3}})
+        note = self.bounce(tasks, row, '1. Correct the attribution.')
+        return ledger, note, config, tick
+
+    def test_exhausted_bounce_gets_one_revision_per_signed_reopen(self):
+        ledger, note, config, tick = self.exhausted_note()
+        tasks = ledger.tasks
+        original = note['data']['review']
+        tick()
+        self.assertEqual(tasks.all(), [note])
+        value = envelope(note)
+        with patch('managed.publication.download') as download, \
+             patch.object(ledger.releases, 'send_journal_assets') as inventory:
+            shortnote_reopen.ingest(ledger, value, KEY, config=config)
+            download.assert_not_called()
+            inventory.assert_not_called()
+        reopened = tasks.get(NOTE)
+        self.assertEqual(reopened['state'], 'bounced')
+        self.assertEqual(reopened['revision'], note['revision'] + 1)
+        review = reopened['data']['review']
+        for key in ('verdict', 'reason', 'reviewer', 'binding', 'evidence_ref'):
+            self.assertEqual(review[key], original[key])
+        self.assertEqual(review['operator_reopen'], digest(value))
+        self.assertEqual(review['operator_reason'], REASON)
+        self.assertNotIn('signature', review)
+        self.assertEqual(review['signed_review_hash'], digest(original))
+        self.assertEqual(dict(tasks.db.execute('SELECT id,payload FROM control_events')),
+                         {digest(original): canonical(original), digest(value): canonical(value)})
+        self.assertFalse(tasks.db.execute(
+            "SELECT 1 FROM pipeline_state WHERE key LIKE 'shortnote-reopen-artifacts:%'").fetchone())
+        self.refused(ledger, envelope(reopened), 'already reopened', config=config)
+        before = list(tasks.db.iterdump())
+        shortnote_reopen.ingest(ledger, value, KEY)
+        shortnote_reopen.ingest(ledger, value, KEY, config={'automation': {'max_revisions': 10}})
+        self.assertEqual(list(tasks.db.iterdump()), before)
+
+        tick()
+        tick()
+        parent, child = tasks.all()
+        self.assertEqual(parent['state'], 'revising')
+        self.assertEqual(parent['data']['continuation_id'], child['id'])
+        self.assertEqual(child['state'], 'queued')
+        inputs = child['request']['inputs']
+        self.assertEqual(inputs['automation_parent'], {'purpose': 'revision', 'task_id': NOTE,
+                                                      'result_hash': digest(note['data']['result'])})
+        self.assertEqual(inputs['review_revisions'], 4)
+        self.assertEqual(inputs['previous_result'], note['data']['result'])
+        self.assertEqual(inputs['review_feedback']['reason'],
+                         'Operator request\n2. ' + REASON + '\n\nReview\n' + original['reason'])
+        self.assertNotIn('operator_reason', inputs['review_feedback'])
+        self.assertEqual(automation.parent_gate(child['request'], tasks), [parent])
+        second = self.bounce(tasks, child, '2. Correct the cross-reference.')
+        shortnote_reopen.ingest(ledger, value, KEY)
+        tick()
+        self.assertEqual(tasks.all(), [parent, second])
+        self.assertNotIn('operator_reopen', second['data']['review'])
+
+        instructions = '1. Check the reference.\n1. Correct the caption.'
+        shortnote_reopen.ingest(ledger, envelope(second, reason=instructions), KEY, config=config)
+        tick()
+        tick()
+        _, previous, last = tasks.all()
+        self.assertEqual(previous['data']['continuation_id'], last['id'])
+        self.assertEqual(last['request']['inputs']['review_revisions'], 5)
+        self.assertEqual(previous['data']['review']['operator_reason'], instructions)
+        self.assertEqual(last['request']['inputs']['review_feedback']['reason'],
+                         'Operator request\n3. Check the reference.\n4. Correct the caption.\n\nReview\n'
+                         '2. Correct the cross-reference.')
+
+    def test_operator_feedback_requires_separate_self_audit_entries(self):
+        cases = Path(__file__).resolve().parents[2] / 'rust/parity/shortnote_reopen_feedback.json'
+        for case in json.loads(cases.read_text()):
+            with self.subTest(review=case['review'], operator=case['operator']):
+                if 'error' in case:
+                    with self.assertRaises(ValueError) as error:
+                        shortnote_reopen.native('reason', reason=case['operator'])
+                    self.assertEqual(str(error.exception), case['error'])
+                    continue
+                self.assertEqual(re.findall(r'(?<!\S)(\d+)\.\s', case['review']), case['review_items'])
+                shortnote_reopen.native('reason', reason=case['operator'])
+                review = {'verdict': 'BOUNCE', 'reason': case['review'],
+                          'operator_reopen': 'invented-event', 'operator_reason': case['operator']}
+                feedback = shortnote_reopen.native('feedback', review=review)
+                self.assertEqual(feedback['reason'], case['expected'])
+                self.assertNotIn('operator_reason', feedback)
+                audits = [{'check': 'feedback ' + number, 'status': 'pass', 'note': 'note.tex:12'}
+                          for number in case['review_items']]
+                item = {'request': {'kind': 'shortnote', 'inputs': {'review_feedback': feedback}},
+                        'result': {'self_audit': audits}}
+                total = len(audits) + len(case['operator_items'])
+                with patch('managed.registry.people', return_value=[]):
+                    for number in case['operator_items']:
+                        row = control.review_digest({'reviews': [item]})['items'][0]
+                        self.assertEqual(row['feedback'], f'feedback {len(audits)}/{total}')
+                        self.assertIn(f'feedback unresolved: {total - len(audits)}/{total}', row['risk_flags'])
+                        audits.append({'check': 'feedback ' + number, 'status': 'pass', 'note': 'note.tex:24'})
+                    row = control.review_digest({'reviews': [item]})['items'][0]
+                    self.assertEqual(row['feedback'], f'feedback {total}/{total}')
+                    self.assertEqual(row['risk_flags'], [])
+
+    def test_mid_line_references_are_rejected_before_staging_and_on_ingest(self):
+        ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+        ledger.save(force=True)
+        for reason in ('Correct Lemma 4. Its proof omits a case. See item 1. above.',
+                       'Check Lemma 4.',
+                       '1. Check the abstract.\n2. See item 1. above.',
+                       'See Lemma ٤.\tCheck its proof.', '1. 2. Adjacent items.'):
+            with self.subTest(reason=reason), patch.object(control, 'load_config', return_value=test_config()), \
+                 patch.object(control, 'Releases', return_value=ledger.releases), \
+                 patch.object(control, 'review_key') as key, patch.object(control, 'stage') as stage:
+                with self.assertRaises(ValueError) as error:
+                    control.main(['shortnote-reopen', '--task', NOTE, '--reason', reason])
+                self.assertEqual(str(error.exception), MID_LINE_ERROR)
+                key.assert_not_called()
+                stage.assert_not_called()
+                signed = envelope(note, reason=reason)
+                before = list(ledger.tasks.db.iterdump())
+                with self.assertRaises(ValueError) as error:
+                    shortnote_reopen.ingest(ledger, signed, KEY, config=BOUNCE_CONFIG)
+                self.assertEqual(str(error.exception), MID_LINE_ERROR)
+                self.assertEqual(list(ledger.tasks.db.iterdump()), before)
+
+                # An event accepted before the validation rule still replays unchanged.
+                ledger.tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (digest(signed), canonical(signed)))
+                before = list(ledger.tasks.db.iterdump())
+                shortnote_reopen.ingest(ledger, signed, KEY)
+                self.assertEqual(list(ledger.tasks.db.iterdump()), before)
+
+    def test_reopened_child_pass_with_questions_continues_after_answer(self):
+        ledger, note, config, tick = self.exhausted_note()
+        tasks = ledger.tasks
+        reason = '  7. Correct Lemma 4, its proof omits a case.\r\n\t7. See item 1 above. Keep π and Lemma 2.1.'
+        ledger.save(force=True)
+        ledger.releases.ensure = lambda: None
+        with patch.object(control, 'Releases', return_value=ledger.releases), \
+             patch.object(control, 'load_config', return_value=config), \
+             patch.object(control, 'review_key', return_value=KEY), redirect_stdout(io.StringIO()) as output:
+            control.main(['shortnote-reopen', '--task', NOTE, '--reason', reason])
+        receipt = json.loads(output.getvalue())
+        signed = envelope(note, reason=reason)
+        self.assertEqual(receipt['sha256'], digest(signed))
+        self.assertEqual(ledger.releases.assets[receipt['asset']], canonical(signed).encode())
+        self.assertEqual(receipt['writer_reason'], 'Operator request\n'
+                         '  2. Correct Lemma 4, its proof omits a case.\r\n\t3. See item 1 above. Keep π and Lemma 2.1.'
+                         '\n\nReview\n1. Correct the attribution.')
+        self.assertEqual(ledger.ingest(KEY, config=config), [])
+        tick()
+        parent, child = tasks.all()
+        self.assertEqual(child['request']['inputs']['review_feedback']['reason'], receipt['writer_reason'])
+        self.assertEqual(child['request']['inputs']['review_revisions'], 4)
+        result = {'task_id': child['id'], 'outcome': 'needs-decision', 'artifacts': [],
+                  'routing': {'questions': [{'id': 'scope', 'question': 'Include the synthetic example?'}]}}
+        child = tasks.update(child['id'], child['revision'], 'awaiting-review', {'result': result})
+        child = tasks.verdict(control.sign_review({
+            'binding': tasks.review_binding(child), 'reviewer': 'local-claude-loop', 'verdict': 'PASS',
+            'reason': 'The question is warranted.', 'evidence_ref': 'invented:review',
+        }, KEY), KEY)
+        self.assertNotIn('operator_reopen', child['data']['review'])
+        self.assertEqual(automation.approved_route(child), 'awaiting-user')
+        tasks.update(child['id'], child['revision'], 'awaiting-user', child['data'])
+        tick()
+        self.assertEqual(len(tasks.all()), 2)
+        decision = control.sign_review({
+            'schema_version': 1, 'task_id': child['id'], 'result_hash': digest(result),
+            'reviewer': 'local-claude-loop', 'answers': {'scope': 'Include it.'}, 'evidence_ref': 'invented:answer',
+        }, KEY)
+        self.assertEqual(tasks.decision(decision, KEY)['state'], 'decision-recorded')
+        tick()
+        tick()
+        _, answered, continuation = tasks.all()
+        inputs = continuation['request']['inputs']
+        self.assertEqual(inputs['automation_parent']['purpose'], 'user-answer')
+        self.assertEqual(inputs['user_answers'], [decision])
+        self.assertEqual(inputs['review_revisions'], 4)
+        self.assertEqual(inputs['review_feedback'], child['data']['review'])
+        self.assertEqual(automation.parent_gate(continuation['request'], tasks), [answered, parent])
+        stopped = self.bounce(tasks, continuation, '1. Verify the synthetic example.')
+        tick()
+        self.assertEqual(tasks.all(), [parent, answered, stopped])
+
+    def test_bounced_reopen_requires_an_explicit_limit(self):
+        for config in (None, {}, {'automation': None}, {'automation': {}}, {'automation': {'max_revisions': None}}):
+            with self.subTest(config=config):
+                ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+                self.refused(ledger, envelope(note), r'requires.*automation\.max_revisions', config=config)
+        for limit in (0, 11, True, '3'):
+            with self.subTest(limit=limit):
+                ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+                self.refused(ledger, envelope(note), 'Bound review revisions', config={'automation': {'max_revisions': limit}})
+        ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+        value = envelope(note)
+        ledger.releases.assets['shortnote-reopen-' + digest(value) + '.json'] = canonical(value).encode()
+        self.assertIn('automation.max_revisions', ledger.ingest(KEY)[0]['error'])
+        self.assertEqual(ledger.tasks.get(NOTE), note)
+        self.assertEqual(ledger.ingest(KEY, config=BOUNCE_CONFIG), [])
+        self.assertEqual(ledger.tasks.get(NOTE)['data']['review']['operator_reopen'], digest(value))
+
+    def test_bounced_staging_and_ingest_use_the_configured_limit(self):
+        ledger, note = self.fixture(state='bounced', inputs={'review_revisions': 2},
+                                    review={'verdict': 'BOUNCE', 'reason': 'Fix the abstract.'})
+        config = test_config()
+        config['automation']['max_revisions'] = 2
+        ledger.save(force=True)
+        ledger.releases.ensure = lambda: None
+        with patch.object(control, 'Releases', return_value=ledger.releases), \
+             patch.object(control, 'load_config', return_value=config), \
+             patch.object(control, 'review_key', return_value=KEY), redirect_stdout(io.StringIO()) as output:
+            with patch.dict(config['automation'], max_revisions=None), \
+                 self.assertRaisesRegex(ValueError, r'automation\.max_revisions'):
+                control.main(['shortnote-reopen', '--task', NOTE, '--reason', REASON])
+            self.assertFalse(any(name.startswith('shortnote-reopen-') for name in ledger.releases.assets))
+            control.main(['shortnote-reopen', '--task', NOTE, '--reason', REASON])
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt['writer_reason'], 'Operator request\n1. ' + REASON + '\n\nReview\nFix the abstract.')
+        asset = receipt['asset']
+        self.assertEqual(json.loads(ledger.releases.assets[asset]), envelope(note))
+        self.assertEqual(ledger.tasks.get(NOTE), note)
+        self.assertIn('not exhausted', ledger.ingest(KEY, config={'automation': {'max_revisions': 3}})[0]['error'])
+        self.assertEqual(ledger.tasks.get(NOTE), note)
+        self.assertEqual(ledger.ingest(KEY, config=config), [])
+        self.assertEqual(ledger.tasks.get(NOTE)['data']['review']['operator_reopen'], digest(envelope(note)))
+
+    def test_refuses_ineligible_bounces_and_stale_reopens(self):
+        for count, changes, error in (
+                (2, {}, 'not exhausted'),
+                (3, {'continuation_id': 'shortnote-invented-later'}, 'continuation'),
+                (3, {'kind': 'research'}, 'short note'),
+                (3, {'thread_inputs': {'review_revisions': 2}}, 'not exhausted'),
+                (3, {'review': {'verdict': 'PASS'}}, 'BOUNCE')):
+            with self.subTest(count=count, changes=changes):
+                ledger, note = self.fixture(state='bounced', verdict='BOUNCE',
+                                            inputs={'review_revisions': count}, **changes)
+                self.refused(ledger, envelope(note), error, config=BOUNCE_CONFIG)
+        ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+        for change in ({'revision': 0}, {'result_hash': '0' * 64}, {'request_hash': '0' * 64}):
+            self.refused(ledger, envelope(note, **change), 'request, revision or result changed', config=BOUNCE_CONFIG)
+        self.refused(ledger, envelope(note, reason='é' * 301), 'reason of 1 to 300', config=BOUNCE_CONFIG)
+        self.refused(ledger, {**envelope(note), 'reason': 'Edited after signing'}, 'signature', config=BOUNCE_CONFIG)
+        shortnote_reopen.ingest(ledger, envelope(note, reason='é' * 300), KEY, config=BOUNCE_CONFIG)
+        self.assertEqual(ledger.tasks.get(NOTE)['data']['review']['operator_reason'], 'é' * 300)
+
+    def test_bounced_reopen_refuses_downstream_evidence_without_changing_it(self):
+        for data, linked, error in (
+                ({'doi': '10.5555/invented'}, None, 'public record or DOI'),
+                ({'publication_loop': {'phase': 'queued'}}, None, 'publication'),
+                ({'publication_loop': {'phase': 'pending'}}, None, 'Mathesis or publication evidence'),
+                ({'mathesis_delivery': {'phase': 'ready'}}, None, 'Mathesis or publication evidence'),
+                ({'draft_intent': {'key': 'invented'}}, None, 'mail delivery evidence'),
+                ({'draft_receipt': {'remote_id': 'invented'}}, None, 'mail delivery evidence'),
+                ({'draft_revision_intent': {'key': 'invented'}}, None, 'mail delivery evidence'),
+                ({'sent_receipt': {'remote_id': 'invented'}}, None, 'mail delivery evidence'),
+                ({'note_chain': {'phase': 'pending'}}, None, 'Mathesis delivery has already started'),
+                ({'successor': NOTE + '-later'}, None, 'no longer the head'),
+                ({}, ('shortnote', 'queued', 'automation_parent'), 'no longer the head'),
+                ({}, ('mathesis', 'queued', 'pipeline'), 'linked Mathesis task'),
+                ({}, ('firstcontact', 'verified', 'note_sources'), 'linked mail'),
+                ({}, ('reply', 'awaiting-mailbox', 'attachment'), 'linked mail')):
+            with self.subTest(data=data, linked=linked):
+                ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3}, **data)
+                if linked:
+                    packet = {'attachments': [ATTACHMENT]} if linked[2] == 'attachment' else {}
+                    self.add_linked(ledger, note, *linked, result={'packet': packet})
+                self.refused(ledger, envelope(note), error, config=BOUNCE_CONFIG)
+
+        for source in ('attempts', 'items', 'send-journal-quarantine', 'send-journal-resolved'):
+            with self.subTest(source=source):
+                ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+                db = ledger.tasks.db
+                # Isolate the two projections so an item cannot mask a missed attempt.
+                if source == 'attempts':
+                    db.execute('CREATE TABLE attempts(item TEXT PRIMARY KEY, status TEXT)')
+                    db.execute("INSERT INTO attempts VALUES(?, 'not-sent')", (NOTE,))
+                elif source == 'items':
+                    db.execute('CREATE TABLE items(id TEXT PRIMARY KEY, state TEXT)')
+                    db.execute("INSERT INTO items VALUES(?, 'sending')", (NOTE,))
+                else:
+                    payload = {'task_id': NOTE, 'asset': {'name': 'send-journal-invented.json'}}
+                    db.execute('INSERT INTO pipeline_state VALUES(?,?)', (source + ':invented', canonical(payload)))
+                self.refused(ledger, envelope(note), 'mail delivery evidence', config=BOUNCE_CONFIG)
+
+        ledger, note = self.fixture(state='bounced', verdict='BOUNCE', inputs={'review_revisions': 3})
+        selection = {'package_id': note['data']['result']['artifacts'][0]['sha256'], 'decisions': {}}
+        ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                ('publication-selection:invented', canonical(selection)))
+        self.refused(ledger, envelope(note), 'publication selection', config=BOUNCE_CONFIG)
 
     def test_refuses_ineligible_note_and_stale_or_invalid_envelope(self):
         for changes in ({'kind': 'research'}, {'state': 'approved'}, {'verdict': 'HOLD'}):

@@ -63,7 +63,7 @@ def run(config, folder):
         # request while still executing the current coordinator code.
         if not ledger.tasks.db.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone():
             stage(request, 'request', remote, folder)
-        require(not ledger.ingest(secret), 'Acceptance queue ingestion failed')
+        require(not ledger.ingest(secret, config=config), 'Acceptance queue ingestion failed')
         row = ledger.tasks.get(task_id)
         artifact = {'release_tag': 'outreach-task-' + task_id, 'name': source.name,
                     'sha256': delivery.TEST_SOURCE_SHA, 'bytes': source.stat().st_size, 'role': 'note-tex'}
@@ -83,7 +83,7 @@ def run(config, folder):
                       'evidence_ref': 'test-fixture:synthetic-review-v1; no human/Claude scientific review claimed'}
             review['signature'] = hmac.new(secret.encode(), canonical(review).encode(), hashlib.sha256).hexdigest()
             stage(review, 'review', remote, folder)
-            require(not ledger.ingest(secret), 'Synthetic review ingestion failed')
+            require(not ledger.ingest(secret, config=config), 'Synthetic review ingestion failed')
         row = ledger.tasks.get(task_id)
         envelope = {'schema_version': 1, 'task_id': task_id, 'result_hash': digest(result),
                     'workflow_hash': row['request']['workflow_hash'],
@@ -91,7 +91,7 @@ def run(config, folder):
                     'metadata': metadata, 'source': artifact, 'reviewer': row['data']['review']['reviewer']}
         envelope['signature'] = delivery.signature(envelope, secret)
         stage(envelope, 'mathesis', remote, folder)
-        require(not ledger.ingest(secret), 'Signed delivery ingestion failed')
+        require(not ledger.ingest(secret, config=config), 'Signed delivery ingestion failed')
         advance(ledger, None, config, folder)  # Routes PASS; production execution stays paused.
         test_config = copy.deepcopy(config)
         test_config.update(paused=False, kinds={'mathesis': True})
@@ -112,7 +112,7 @@ def run(config, folder):
     with tempfile.TemporaryDirectory(prefix='mathesis-replay-', dir=folder) as replay:
         ledger = Ledger(remote, replay)
         try:
-            require(not ledger.ingest(secret), 'Replayed queue ingestion failed')
+            require(not ledger.ingest(secret, config=config), 'Replayed queue ingestion failed')
             delivery.advance(ledger, test_config, ROOT, replay, client, secret)
             restored = ledger.tasks.get(task_id)
             require(restored['state'] == 'verified' and client.posts == posts, 'Replay attempted another POST')

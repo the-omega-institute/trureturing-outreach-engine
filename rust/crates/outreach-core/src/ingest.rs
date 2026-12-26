@@ -559,6 +559,7 @@ impl<'a> Replay<'a> {
             envelope,
             &event,
             Evidence {
+                max_revisions: &self.environment.config["automation"]["max_revisions"],
                 rows: self.rows("tasks"),
                 states: self.rows("pipeline_state"),
                 attempts: self.rows("attempts"),
@@ -1924,6 +1925,10 @@ mod revision_tests {
     const REDERIVE_KEY: &[u8] = b"synthetic-key";
 
     fn reopen_envelope(note: &Value) -> Result<Value> {
+        reopen_with_reason(note, "Credit the invented lemma.")
+    }
+
+    fn reopen_with_reason(note: &Value, reason: &str) -> Result<Value> {
         outreach_canon::sign_envelope(
             &object([
                 ("schema_version", 1.into()),
@@ -1932,7 +1937,7 @@ mod revision_tests {
                 ("revision", note["revision"].clone()),
                 ("request_hash", note["request_hash"].clone()),
                 ("result_hash", string(digest(&note["data"]["result"])?)),
-                ("reason", string("Credit the invented lemma.")),
+                ("reason", string(reason)),
             ]),
             REDERIVE_KEY,
         )
@@ -2498,6 +2503,480 @@ mod revision_tests {
         let before = replay.tables.clone();
         replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
         assert_eq!(replay.tables, before);
+        Ok(())
+    }
+
+    fn bounced_note(count: u8) -> Result<Value> {
+        let mut note = reopen_note()?;
+        note["state"] = string("bounced");
+        note["request"]["inputs"]["review_revisions"] = count.into();
+        note["data"]["review"] = object([
+            ("verdict", string("BOUNCE")),
+            ("reviewer", string("local-claude-loop")),
+            ("reason", string("1. Correct the attribution.")),
+        ]);
+        note["data"]["result"]["artifacts"][0]["name"] = string("metadata.json");
+        Ok(note)
+    }
+
+    fn reopen_preview(note: &Value, reason: &str) -> Result<Value> {
+        shortnote_reopen::request(&object([
+            ("operation", string("plan")),
+            ("row", note.clone()),
+            ("max_revisions", 3.into()),
+            ("key", string(std::str::from_utf8(REDERIVE_KEY).unwrap())),
+            ("envelope", reopen_with_reason(note, reason)?),
+        ]))
+    }
+
+    #[test]
+    fn mid_line_references_are_refused_without_rewriting_old_feedback() -> Result<()> {
+        let note = bounced_note(3)?;
+        let error = "Short-note reopen list numbers must start a line. Move each item to a new line \
+                     or rephrase mid-line references, e.g. 'Lemma 4, its proof'.";
+        for reason in [
+            "Correct Lemma 4. Its proof omits a case. See item 1. above.",
+            "1. Check the abstract.\n2. See item 1. above.",
+            "See Lemma ٤.\tCheck its proof.",
+            "1. 2. Adjacent items.",
+        ] {
+            assert_eq!(
+                shortnote_reopen::reason(&string(reason))
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(
+                reopen_preview(&note, reason).unwrap_err().to_string(),
+                error
+            );
+        }
+        let reason = "8. Correct Lemma 4. Its proof omits a case.";
+        let envelope = reopen_with_reason(&note, reason)?;
+        let replay = shortnote_reopen::request(&object([
+            ("operation", string("plan")),
+            ("key", string(std::str::from_utf8(REDERIVE_KEY).unwrap())),
+            ("seen", true.into()),
+            ("envelope", envelope.clone()),
+        ]))?;
+        assert_eq!(replay["replay"], true);
+        let mut old = note["data"]["review"].clone();
+        old["operator_reopen"] = string(digest(&envelope)?);
+        old["operator_reason"] = string(reason);
+        assert_eq!(
+            shortnote_reopen::feedback(&old)["reason"],
+            "Operator request\n2. Correct Lemma 4. Its proof omits a case.\n\nReview\n1. Correct the attribution."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_bounce_reopens_for_one_revision_and_stops_on_the_next_bounce() -> Result<()> {
+        let env = Environment {
+            config: object([("automation", object([("max_revisions", 3.into())]))]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| {
+            panic!("An unapproved note needs no publication download")
+        });
+        replay.restore()?;
+        let note = bounced_note(3)?;
+        replay.rows_mut("tasks")?.push(note.clone());
+        let schedule = |rows: &[Value]| automation::plan(rows, &[], &[], 3, false);
+        assert!(schedule(replay.rows("tasks"))?.order.is_empty());
+
+        let envelope = reopen_envelope(&note)?;
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        let parent = replay.task(&note["id"])?;
+        let review = &parent["data"]["review"];
+        assert_eq!(parent["state"], "bounced");
+        assert_eq!(parent["revision"], 3);
+        assert_eq!(review["verdict"], "BOUNCE");
+        assert_eq!(review["reason"], note["data"]["review"]["reason"]);
+        assert_eq!(review["reviewer"], note["data"]["review"]["reviewer"]);
+        assert_eq!(review["operator_reopen"], digest(&envelope)?);
+        assert_eq!(review["operator_reason"], envelope["reason"]);
+        assert!(replay.rows("pipeline_state").is_empty());
+        let before = replay.tables.clone();
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.tables, before);
+        assert_eq!(schedule(replay.rows("tasks"))?.order, [s(&note["id"])]);
+        assert_eq!(
+            automation::branch(&parent, &[], 3),
+            Some(automation::Branch::Revision)
+        );
+
+        // The managed coordinator registers the single candidate with this
+        // parent link. Exercise the actual request, parent and review gates.
+        let link = object([
+            ("task_id", note["id"].clone()),
+            ("result_hash", envelope["result_hash"].clone()),
+            ("purpose", string("revision")),
+        ]);
+        let feedback = shortnote_reopen::feedback(review);
+        assert_eq!(
+            feedback["reason"],
+            "Operator request\n2. Credit the invented lemma.\n\nReview\n1. Correct the attribution."
+        );
+        assert!(feedback.get("operator_reason").is_none());
+        let request = envelopes::build_request(
+            "shortnote",
+            &object([
+                ("parent", link.clone()),
+                ("review", review.clone()),
+                ("decision", Value::Null),
+            ]),
+            "invented-owner",
+            object([
+                ("automation_parent", link),
+                ("review_revisions", 4.into()),
+                ("review_feedback", feedback),
+                ("previous_result", note["data"]["result"].clone()),
+            ]),
+            &object([
+                ("source_revision", string("a".repeat(40))),
+                ("workflow_hash", string("b".repeat(64))),
+            ]),
+        )?;
+        replay.add_task(&request)?;
+        let mut data = parent["data"].clone();
+        data["continuation_id"] = request["id"].clone();
+        replay.update(&parent, "revising", data)?;
+        gates::parent(&request, replay.rows("tasks"), &env)?;
+        assert!(schedule(replay.rows("tasks"))?.order.is_empty());
+        let child = replay.task(&request["id"])?;
+        replay.update(
+            &child,
+            "awaiting-review",
+            object([("result", object([("task_id", child["id"].clone())]))]),
+        )?;
+        let child = replay.task(&request["id"])?;
+        let bounce = outreach_canon::sign_envelope(
+            &object([
+                (
+                    "binding",
+                    transitions::review_binding(&child, &replay.context())?,
+                ),
+                ("reviewer", string("local-claude-loop")),
+                ("verdict", string("BOUNCE")),
+                ("reason", string("Correct the cross-reference.")),
+                ("evidence_ref", string("invented:review")),
+            ]),
+            REDERIVE_KEY,
+        )?;
+        replay.apply("review-", &bounce, REDERIVE_KEY)?;
+        let stopped = replay.task(&request["id"])?;
+        assert_eq!(stopped["state"], "bounced");
+        assert_eq!(stopped["data"]["review"], bounce);
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        assert_eq!(replay.rows("tasks").len(), 2);
+        assert!(schedule(replay.rows("tasks"))?.order.is_empty());
+        replay.apply(
+            "shortnote-reopen-",
+            &reopen_envelope(&stopped)?,
+            REDERIVE_KEY,
+        )?;
+        assert_eq!(schedule(replay.rows("tasks"))?.order, [s(&request["id"])]);
+        Ok(())
+    }
+
+    #[test]
+    fn operator_feedback_requires_separate_self_audit_entries() -> Result<()> {
+        let cases = outreach_canon::parse(include_str!(
+            "../../../parity/shortnote_reopen_feedback.json"
+        ))?;
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut note = bounced_note(3)?;
+        for case in array(&cases) {
+            note["data"]["review"]["reason"] = case["review"].clone();
+            let operator = s(&case["operator"]);
+            if let Some(error) = case["error"].as_str() {
+                assert_eq!(
+                    reopen_preview(&note, operator).unwrap_err().to_string(),
+                    error
+                );
+                let envelope = reopen_with_reason(&note, operator)?;
+                let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+                replay.restore()?;
+                replay.control(&envelope)?;
+                let before = replay.tables.clone();
+                replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+                assert_eq!(replay.tables, before);
+                continue;
+            }
+            let plan = reopen_preview(&note, operator)?;
+            assert_eq!(plan["writer_reason"], case["expected"]);
+            assert_eq!(plan["review"]["operator_reason"], case["operator"]);
+            let feedback = shortnote_reopen::feedback(&plan["review"]);
+            assert_eq!(feedback["reason"], plan["writer_reason"]);
+            assert!(feedback.get("operator_reason").is_none());
+            let mut work = outreach_canon::parse(
+                r#"{"reviews":[{"request":{"kind":"shortnote","inputs":{}},"result":{"self_audit":[]}}]}"#,
+            )?;
+            work["reviews"][0]["request"]["inputs"]["review_feedback"] = feedback;
+            let review_items = array(&case["review_items"]);
+            let operator_items = array(&case["operator_items"]);
+            let total = review_items.len() + operator_items.len();
+            for resolved in review_items.len()..=total {
+                let audits = review_items
+                    .iter()
+                    .chain(operator_items)
+                    .take(resolved)
+                    .map(|number| {
+                        object([
+                            ("check", string(format!("feedback {}", s(number)))),
+                            ("status", string("pass")),
+                            ("note", string("note.tex:12")),
+                        ])
+                    })
+                    .collect();
+                work["reviews"][0]["result"]["self_audit"] = Value::Array(audits);
+                let digest = review_digest(&work, &env)?;
+                let item = &digest["items"][0];
+                assert_eq!(item["feedback"], format!("feedback {resolved}/{total}"));
+                let remaining = total - resolved;
+                if remaining > 0 {
+                    assert_eq!(
+                        item["risk_flags"][0],
+                        format!("feedback unresolved: {remaining}/{total}")
+                    );
+                } else {
+                    assert!(array(&item["risk_flags"]).is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_reopen_refused(
+        replay: &mut Replay<'_>,
+        envelope: &Value,
+        case: &str,
+        expected: &str,
+    ) {
+        let before = replay.tables.clone();
+        let err = replay
+            .apply("shortnote-reopen-", envelope, REDERIVE_KEY)
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{case}: {err}");
+        assert_eq!(replay.tables, before, "{case}");
+    }
+
+    #[test]
+    fn bounced_reopen_requires_an_explicit_limit() -> Result<()> {
+        let note = bounced_note(3)?;
+        let envelope = reopen_envelope(&note)?;
+        for (config, error) in [
+            (object([]), "automation.max_revisions"),
+            (
+                object([("automation", object([]))]),
+                "automation.max_revisions",
+            ),
+            (
+                object([("automation", object([("max_revisions", Value::Null)]))]),
+                "automation.max_revisions",
+            ),
+            (
+                object([("automation", object([("max_revisions", 0.into())]))]),
+                "Bound review revisions",
+            ),
+        ] {
+            let env = Environment {
+                config,
+                tables: object([]),
+                workflow: &|_| Ok(Value::Null),
+            };
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| unreachable!());
+            replay.restore()?;
+            replay.rows_mut("tasks")?.push(note.clone());
+            assert_reopen_refused(&mut replay, &envelope, "configured limit", error);
+        }
+        let mut probe = object([("operation", string("target")), ("row", note)]);
+        let error = shortnote_reopen::request(&probe).unwrap_err();
+        assert!(error.to_string().contains("automation.max_revisions"));
+        probe["row"] = reopen_note()?;
+        shortnote_reopen::request(&probe)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounced_reopen_checks_the_configured_limit_continuation_and_binding() -> Result<()> {
+        let env = Environment {
+            config: object([("automation", object([("max_revisions", 2.into())]))]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| unreachable!());
+        replay.restore()?;
+        let note = bounced_note(2)?;
+        let envelope = reopen_envelope(&note)?;
+        for (path, value, error) in [
+            (
+                "/request/inputs/review_revisions",
+                1.into(),
+                "not exhausted",
+            ),
+            ("/kind", string("research"), "short note"),
+            ("/revision", 5.into(), "request, revision or result changed"),
+            (
+                "/data/result",
+                object([]),
+                "request, revision or result changed",
+            ),
+            ("/data/review/verdict", string("PASS"), "BOUNCE"),
+        ] {
+            let mut changed = note.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            *replay.rows_mut("tasks")? = vec![changed];
+            assert_reopen_refused(&mut replay, &envelope, path, error);
+        }
+        for (field, value, error) in [
+            ("continuation_id", string("shortnote-later"), "continuation"),
+            ("successor", string("shortnote-later"), "no longer the head"),
+            ("doi", string("10.5555/invented"), "public record or DOI"),
+            (
+                "publication_loop",
+                object([("phase", string("pending"))]),
+                "Mathesis or publication evidence",
+            ),
+            (
+                "mathesis_delivery",
+                object([("phase", string("ready"))]),
+                "Mathesis or publication evidence",
+            ),
+            (
+                "note_chain",
+                object([("phase", string("pending"))]),
+                "Mathesis delivery has already started",
+            ),
+            (
+                "draft_intent",
+                object([("key", string("invented"))]),
+                "mail delivery evidence",
+            ),
+            (
+                "draft_receipt",
+                object([("remote_id", string("invented"))]),
+                "mail delivery evidence",
+            ),
+            (
+                "draft_revision_intent",
+                object([("key", string("invented"))]),
+                "mail delivery evidence",
+            ),
+            (
+                "sent_receipt",
+                object([("remote_id", string("invented"))]),
+                "mail delivery evidence",
+            ),
+        ] {
+            let mut changed = note.clone();
+            changed["data"][field] = value;
+            *replay.rows_mut("tasks")? = vec![changed];
+            assert_reopen_refused(&mut replay, &envelope, field, error);
+        }
+        *replay.rows_mut("tasks")? = vec![note.clone()];
+        let key = "publication-selection:invented";
+        let package_id = note["data"]["result"]["artifacts"][0]["sha256"].clone();
+        replay.set_state(
+            key,
+            object([("package_id", package_id), ("decisions", object([]))]),
+        )?;
+        assert_reopen_refused(&mut replay, &envelope, key, "publication selection");
+        replay.clear_state(key)?;
+        replay.apply("shortnote-reopen-", &envelope, REDERIVE_KEY)?;
+        let reopened = replay.task(&note["id"])?;
+        assert_reopen_refused(
+            &mut replay,
+            &reopen_envelope(&reopened)?,
+            "second control",
+            "already reopened",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounced_reopen_refuses_downstream_evidence_without_changing_it() -> Result<()> {
+        let env = Environment {
+            config: object([("automation", object([("max_revisions", 3.into())]))]),
+            tables: object([]),
+            workflow: &|_| Ok(Value::Null),
+        };
+        let note = bounced_note(3)?;
+        let envelope = reopen_envelope(&note)?;
+        let id = &note["id"];
+        for (table, row) in [
+            (
+                "attempts",
+                object([("item", id.clone()), ("status", string("not-sent"))]),
+            ),
+            (
+                "items",
+                object([("id", id.clone()), ("state", string("sending"))]),
+            ),
+        ] {
+            let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| unreachable!());
+            replay.restore()?;
+            replay.rows_mut("tasks")?.push(note.clone());
+            replay.tables[table]["rows"] = vec![row].into();
+            assert_reopen_refused(&mut replay, &envelope, table, "mail delivery evidence");
+        }
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| unreachable!());
+        replay.restore()?;
+        replay.rows_mut("tasks")?.push(note.clone());
+        for key in [
+            "send-journal-quarantine:invented",
+            "send-journal-resolved:invented",
+        ] {
+            replay.set_state(
+                key,
+                object([
+                    ("task_id", id.clone()),
+                    (
+                        "asset",
+                        object([("name", string("send-journal-invented.json"))]),
+                    ),
+                ]),
+            )?;
+            assert_reopen_refused(&mut replay, &envelope, key, "mail delivery evidence");
+            replay.clear_state(key)?;
+        }
+        for (kind, error) in [
+            ("shortnote", "no longer the head"),
+            ("mathesis", "linked Mathesis task"),
+            ("firstcontact", "linked mail"),
+            ("reply", "linked mail"),
+        ] {
+            let mut child = outreach_canon::parse(
+                r#"{"id":"invented-later","state":"queued","request":{"inputs":{}},"data":{}}"#,
+            )?;
+            child["kind"] = string(kind);
+            let link = object([
+                ("task_id", id.clone()),
+                ("result_hash", envelope["result_hash"].clone()),
+            ]);
+            match kind {
+                "shortnote" => {
+                    child["request"]["inputs"]["automation_parent"] = link;
+                    child["request"]["inputs"]["automation_parent"]["purpose"] = string("revision");
+                }
+                "mathesis" => child["request"]["inputs"]["pipeline"]["note_task_id"] = id.clone(),
+                "firstcontact" => child["request"]["inputs"]["note_sources"] = vec![link].into(),
+                "reply" => {
+                    child["data"]["result"]["packet"]["attachments"] = outreach_canon::parse(
+                        r#"[{"name":"invented.pdf","content_b64":"aW52ZW50ZWQgbm90ZQ=="}]"#,
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            *replay.rows_mut("tasks")? = vec![note.clone(), child];
+            assert_reopen_refused(&mut replay, &envelope, kind, error);
+        }
         Ok(())
     }
 

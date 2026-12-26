@@ -168,7 +168,7 @@ def python_replay(snapshot, directory, root, secret, *, passes=1, generation=0, 
                 stack.enter_context(redirect_stderr(io.StringIO()))
                 # Adapters alone are replaced. All field, result, signature,
                 # workflow, state and ingestion gates are the production code.
-                errors = [ledger.ingest(secret or None) for _ in range(passes)]
+                errors = [ledger.ingest(secret or None, config=config) for _ in range(passes)]
             return {'errors': errors, 'tables': logical_dump(raw_dump(ledger.tasks.db)), 'generation': ledger.generation}
         finally:
             ledger.tasks.close()

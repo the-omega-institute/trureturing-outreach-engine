@@ -645,21 +645,81 @@ class names. It continues after upload errors and exits nonzero after printing
 the JSON if any upload failed or no request was staged. Check the receipts
 and reconcile uncertain uploads before retrying.
 
-Return a PASSed short note for revision before its handoff is submitted or its
-version is sent or published.
+Use `shortnote-reopen` to return a PASSed short note for revision or to grant
+one more revision after a BOUNCE exhausts the automatic review budget.
 
 ```sh
 python3 -m managed.control shortnote-reopen --task shortnote-invented-id \
   --reason "Credit the cited lemma at its first use and fix the abstract."
 ```
 
-Supply the blocking items and fixes in at most 300 characters. The command
-stages a signed request for the exact task revision and result. At ingest the
-coordinator checks that the note is still the PASSed, handoff-ready head and
-that no Mathesis submission, publication request, DOI, or sent letter locks
-that version. Reconcile an outstanding mail attempt or saved owner draft
-before reopening. Linked Mathesis tasks with live or unretired execution
-make the request wait and retry each tick without counting as a rejection.
+Supply a nonblank reason of at most 300 characters. The command signs the task
+ID, request hash, current task revision, result hash and verbatim reason. Its
+JSON receipt includes `writer_reason`, the exact text the writer will receive
+in `inputs.review_feedback.reason`. The coordinator rejects an invalid signature,
+a missing result or a change to the bound task, revision, request or result.
+Replaying an accepted request has no effect.
+
+**Exhausted BOUNCE.** Target the `bounced` short note with a BOUNCE review at
+the head of its result line. The budget is exhausted when
+`inputs.review_revisions + 1 > automation.max_revisions`. If present,
+`data.thread_inputs.review_revisions` overrides the request's count.
+With a configured limit of 3, a note whose `review_revisions` is 3 qualifies
+and a note whose `review_revisions` is 2 continues automatically.
+
+Staging reads the local `automation.max_revisions`. Ingestion uses the
+coordinator's setting and rejects the request if a mismatch leaves automatic
+revisions available. Both checks require an explicit integer limit from 1 to 10.
+
+The coordinator also rejects a bounced note if any of the following apply.
+
+- It was already reopened, has a continuation or successor, or a later short
+  note shares a problem or result ID.
+- It has a note chain, Mathesis delivery evidence or a linked Mathesis task,
+  even one that is still queued.
+- It has a publication checkpoint, request, receipt, public record or DOI,
+  or a publication selection matches any of its artifact SHA-256 hashes,
+  even without a DOI.
+- It has a draft intent, draft receipt, draft revision intent or sent receipt,
+  or its task ID appears in a mail attempt, queue item or send journal.
+- A reply or first-contact letter links to the note through a reference,
+  selected input or matching attachment, even if the letter is unsent.
+
+The coordinator keeps the BOUNCE, reviewer and original reason in
+`data.review`. It removes the review signature from that amended copy and
+sets `signed_review_hash` to the ID of the original signed review in
+`control_events`. It records the signed reopen event digest in
+`operator_reopen` and the verbatim instruction in `operator_reason`.
+
+Start each numbered operator item on its own line. Indentation is allowed.
+On both reopen paths, staging and ingestion reject an inline number followed by a period
+and whitespace or the end of the reason. This includes a request ending in
+“Check Lemma 4.” Write “Check Lemma 4 again” or “See item 1 above” to keep
+mathematical references intact. A label such as “Lemma 2.1” can stay inline.
+
+For an exhausted BOUNCE, the writer sees `Operator request` first, then
+`Review` and the original review text verbatim. Operator items are numbered
+consecutively after the highest number the review counts, including inline
+references such as “Lemma 12.” followed by whitespace. If the review ends
+in “see Section 2.” with no trailing whitespace, the digest ignores that 2.
+The digest counts adjacent labels, including one that follows 'N.' and a line break.
+Numbering starts at 1 if the review counts no items. An unnumbered request
+becomes one item. Each item needs its own `feedback N` self-audit entry.
+
+The next eligible automation tick queues one continuation with purpose
+`revision` and increments the counter without resetting it. The limit applies
+only to bounces. If the revision passes review with questions, recording the
+answers queues a `user-answer` continuation on the next eligible tick and
+leaves the counter unchanged. A further BOUNCE stops again. To grant another
+round, sign a new request for the newly bounced task.
+
+**PASS before handoff.** The coordinator checks that the note is still the
+PASSed, handoff-ready head and that no Mathesis submission, publication
+request, DOI, or sent letter locks that version. Reconcile an outstanding
+mail attempt or saved owner draft before reopening. If a linked Mathesis task
+has a live or unretired execution, the coordinator retries the request each
+tick without counting it as a rejection.
+
 A successful reopen records an operator BOUNCE, queues one revision through
 the regular continuation path, and supersedes only linked Mathesis tasks
 that are queued and unstarted or have fully retired execution. The replacement
@@ -670,7 +730,6 @@ SHA-256 of each attachment against reopened versions. A matching attachment
 requires an approved, handoff-ready or verified short note containing those
 same bytes with a PASS bound to its current result. This permits unchanged
 artifacts in a revised PASSed note or shared artifacts in another PASSed note.
-Replaying the same request is a no-op.
 
 To keep slow finished-Agent cleanup from consuming admission capacity, configure
 `"advance": {"retire_budget_fraction": 0.5}` in the private data config. An empty

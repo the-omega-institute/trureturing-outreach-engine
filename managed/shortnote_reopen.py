@@ -74,10 +74,16 @@ def project(row, *, attachments=True):
     return projected
 
 
-def preflight(ledger, value, secret):
+def configured_limit(config):
+    """Pass missing settings through to the native BOUNCE gate."""
+    settings = config.get('automation') if isinstance(config, dict) else None
+    return settings.get('max_revisions') if isinstance(settings, dict) else None
+
+
+def preflight(ledger, value, secret, *, config=None):
     tasks = ledger.tasks
     seen = tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (digest(value),)).fetchone()
-    evidence = {}
+    evidence = {'max_revisions': configured_limit(config)}
     if not seen and isinstance(value.get('task_id'), str):
         evidence['row'] = tasks.get(value['task_id'])
         rows = tasks.of_kinds('shortnote', 'mathesis', 'reply', 'firstcontact')
@@ -89,9 +95,12 @@ def preflight(ledger, value, secret):
             "SELECT key,payload FROM pipeline_state WHERE key LIKE 'publication-selection:%' OR key='sandbox_pool'")]
         evidence['journals'] = [entry for _, entry in send_journal.entries(ledger)]
     plan = native('plan', envelope=value, key=secret, seen=bool(seen), **evidence)
+    if plan.get('replay'):
+        return plan
     # Let the native policy refuse stale controls and unreconciled executions
-    # before decoding any historical mail attachments.
-    if plan.get('artifacts', {}).get('sha256') and any(
+    # before decoding any historical mail attachments. A bounced note must
+    # also be checked for links even though it won't create an attachment hold.
+    if evidence['row']['data']['result'].get('artifacts') and any(
             isinstance(packet, dict) and packet.get('attachments')
             for row in rows if row['kind'] in {'reply', 'firstcontact'}
             for packet in mail_packets(row)):
@@ -141,11 +150,11 @@ def preflight(ledger, value, secret):
     return plan
 
 
-def ingest(ledger, value, secret):
+def ingest(ledger, value, secret, *, config=None):
     require(isinstance(value, dict), 'Invalid short-note reopen request')
     tasks = ledger.tasks
     with tasks.tx():
-        plan = preflight(ledger, value, secret)
+        plan = preflight(ledger, value, secret, config=config)
         if plan.get('replay'):
             return
         event = digest(value)

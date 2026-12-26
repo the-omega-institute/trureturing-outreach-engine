@@ -204,6 +204,16 @@ def generate(folder):
         work['reviews'].append({'binding': {'task_id': req['id'], 'task_revision': n+1}, 'request': req,
                                 'result': result, 'submission_review_requested': n % 2 == 0,
                                 'workflow_binding': {'legacy_hash': 'b'*64, 'workflow_hash': control.workflow(kind)} if n % 2 else {}})
+    # Compare both digest renderings before and after the operator's checks pass.
+    cases = json.loads(Path(__file__).with_name('shortnote_reopen_feedback.json').read_text())
+    for n, case in enumerate(cases):
+        if 'error' in case:
+            continue  # Rejected requests never reach the writer.
+        for stage, checks in [('partial', case['review_items']), ('full', case['review_items'] + case['operator_items'])]:
+            req = request(f'reopened-{n}-{stage}', kind='shortnote')
+            req['inputs']['review_feedback'] = {'reason': case['expected']}
+            audits = [{'check': 'feedback ' + number, 'status': 'pass', 'note': 'note.tex:12'} for number in checks]
+            work['reviews'].append({'request': req, 'result': {'self_audit': audits}})
     fixtures.append(('digest', root, *build(root, [], work)))
 
     # Grouped capacities, borrowing, followup lanes and correspondence ancestry.

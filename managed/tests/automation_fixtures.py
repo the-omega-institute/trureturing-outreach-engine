@@ -106,6 +106,13 @@ def matrix_rows():
                 if variant in (26, 27, 28):
                     data['continuation_id'] = {26: '', 27: 0, 28: None}[variant]
                 yield item
+    for name in ('synthetic-reopened', 'synthetic-already-revising'):
+        data = completed(name)
+        data['review'].update(verdict='BOUNCE', operator_reopen='a' * 64,
+                              operator_reason='Check the citation.')
+        if name == 'synthetic-already-revising':
+            data['continuation_id'] = 'synthetic-existing-child'
+        yield row(name, 'shortnote', 'bounced', {'review_revisions': 10}, data)
 
 
 def seed(tasks, rows):

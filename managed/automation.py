@@ -561,11 +561,15 @@ def reconcile(ledger, config, root, revision=None):
                 inputs = copy.deepcopy(effective_inputs(row))
                 attempt = inputs.get('revision_number', 0) + 1
                 bounces = inputs.get('review_revisions',0) + int(row['state']=='bounced')
-                if bounces > limit and not row['data'].get('review', {}).get('operator_reopen'):
+                if (row['state'] == 'bounced' and bounces > limit
+                        and not data.get('review', {}).get('operator_reopen')):
                     continue  # Exposed in work(), with the full review reason.
-                data = row['data']
+                feedback = data.get('review')
+                if row['kind'] == 'shortnote' and feedback and feedback.get('operator_reason'):
+                    from . import shortnote_reopen
+                    feedback = shortnote_reopen.native('feedback', review=feedback)
                 inputs.update(revision_number=attempt, review_revisions=bounces, previous_result=data['result'],
-                              review_feedback=data.get('review'))
+                              review_feedback=feedback)
                 if (inputs.get('user_decision_ever') or
                         (data['result'].get('packet') or {}).get('user_decision_ever') or
                         data['result'].get('routing',{}).get('mail')=='owner'):

@@ -516,7 +516,7 @@ class TickBudgetTests(unittest.TestCase):
         # 2026-12-05: with mail waiting, the reserves summed past the budget and
         # ingest ran 0 units on consecutive ticks, so signed reviews stayed unread.
         observed=[]
-        def observe(ledger,review_secret=None,mailbox=None):
+        def observe(ledger,review_secret=None,mailbox=None,*,config=None):
             tick=ledger.tick
             observed.append((tick.current,tick.allow('setup','ingest-list'),
                              tick.deadline-sum(tick.reserves[s] for s in ('advance','delivery'))<self.clock()))

@@ -33,6 +33,28 @@ fn input<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {
         .or_else(|| row["request"]["inputs"].get(key))
 }
 
+pub(crate) fn revision_limit(value: &Value) -> Result<u8> {
+    value
+        .as_u64()
+        .filter(|n| (1..=10).contains(n))
+        .map(|n| n as u8)
+        .ok_or_else(|| outreach_canon::Error::new("Bound review revisions to 1..10"))
+}
+
+/// Check the next bounce against the same limit for scheduling and signed reopen admission.
+/// Unsupported types stay candidates for the legacy branch to reject.
+pub(crate) fn revisions_exhausted(row: &Value, max_revisions: u8) -> bool {
+    let count = match input(row, "review_revisions") {
+        None => Some(0.),
+        Some(Value::Bool(v)) => Some(f64::from(u8::from(*v))),
+        // The limit is 1..10: integer rounding cannot cross its boundary.
+        // Parsing huge integers to infinity retains the comparison's sign.
+        Some(Value::Number(n)) => n.as_str().parse::<f64>().ok(),
+        _ => None,
+    };
+    count.is_some_and(|n| n + 1. > f64::from(max_revisions))
+}
+
 /// Branch-entry predicates, including the revision-limit no-op exit. Malformed
 /// rounds/counters stay candidates so the original branch owns their errors.
 /// Existence checks and creation budgets remain in the branch.
@@ -95,24 +117,13 @@ pub fn branch(row: &Value, rounds: &[Value], max_revisions: u8) -> Option<Branch
     {
         return Some(Branch::Guard);
     }
-    if ["bounced", "decision-recorded"].contains(&state) && !truth(&data["continuation_id"]) {
-        let count = match input(row, "review_revisions") {
-            None => Some(0.),
-            Some(Value::Bool(v)) => Some(f64::from(u8::from(*v))),
-            // The limit is 1..10: integer rounding cannot cross its boundary.
-            // Parsing huge integers to infinity retains the comparison's sign.
-            Some(Value::Number(n)) => n.as_str().parse::<f64>().ok(),
-            _ => None,
-        };
-        // Match inputs.get('review_revisions', 0) + int(state == 'bounced').
-        // Unsupported types stay included for the original branch to reject.
-        if truth(&data["review"]["operator_reopen"])
-            || count.is_none_or(|n| {
-                n + f64::from(u8::from(state == "bounced")) <= f64::from(max_revisions)
-            })
-        {
-            return Some(Branch::Revision);
-        }
+    if !truth(&data["continuation_id"])
+        && (state == "decision-recorded"
+            || state == "bounced"
+                && (truth(&data["review"]["operator_reopen"])
+                    || !revisions_exhausted(row, max_revisions)))
+    {
+        return Some(Branch::Revision);
     }
     if reviewed
         && pass
@@ -201,15 +212,11 @@ pub fn request(input: &Value) -> Result<Value> {
             && input["fair_turn"].is_boolean(),
         "Invalid automation ordering input",
     )?;
-    let max_revisions = input["max_revisions"]
-        .as_u64()
-        .filter(|n| (1..=10).contains(n));
-    require(max_revisions.is_some(), "Bound review revisions to 1..10")?;
     let plan = plan(
         array(&input["rows"]),
         array(&input["previous"]),
         array(&input["rounds"]),
-        max_revisions.unwrap_or_default() as u8,
+        revision_limit(&input["max_revisions"])?,
         input["fair_turn"] == true,
     )?;
     Ok(object([
@@ -277,12 +284,24 @@ mod tests {
             [
                 "bounce-at",
                 "decision-at",
+                "decision-over",
                 "thread-at",
                 "thread-null",
                 "thread-text"
             ]
         );
         assert_eq!(plan.order, plan.rotation);
+    }
+
+    #[test]
+    fn answered_shortnote_above_the_bounce_limit_can_continue_once() {
+        let mut child = revision("answered-note", "shortnote");
+        child["state"] = string("decision-recorded");
+        child["request"] = object([("inputs", object([("review_revisions", 4.into())]))]);
+        child["data"]["review"] = object([("verdict", string("PASS"))]);
+        assert_eq!(branch(&child, &[], 3), Some(Branch::Revision));
+        child["data"]["continuation_id"] = string("answer-continuation");
+        assert_eq!(branch(&child, &[], 3), None);
     }
 
     #[test]

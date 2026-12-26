@@ -1,9 +1,24 @@
 use crate::*;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+/// The writer and the digest must recognize exactly the same point numbers.
+pub(crate) fn feedback_points(reason: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    // Match CPython 3.12's Unicode 15.0 decimal digits and whitespace. Check
+    // the leading boundary without consuming a previous item's trailing space.
+    static POINT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex(r"([\d&&\p{Age:15.0}]+)\.[\s\x1c-\x1f]").expect("feedback point"));
+    POINT
+        .captures_iter(reason)
+        .map(|c| c.get(1).unwrap())
+        .filter(move |point| {
+            point.start() == 0 || reason[..point.start()].ends_with(text::whitespace)
+        })
+}
+
 pub fn review_digest(work: &Value, env: &Environment) -> Result<Value> {
     let persons = registry::digest_people(&env.tables)?;
     let mut items = Vec::new();
-    let points = regex(r"(?:^|\s)(\d+)\.\s")?;
     let feedback_check = regex(r"^feedback \d+$")?;
     if truth(&work["reviews"]) && !work["reviews"].is_array() {
         return Err(Error::new("Reviews must be a list"));
@@ -100,9 +115,8 @@ pub fn review_digest(work: &Value, env: &Environment) -> Result<Value> {
         let mut flags = Vec::new();
         let mut feedback = "feedback —".to_owned();
         if let Some(reason) = inputs["review_feedback"]["reason"].as_str() {
-            let points: BTreeSet<_> = points
-                .captures_iter(reason)
-                .map(|c| c[1].to_owned())
+            let points: BTreeSet<_> = feedback_points(reason)
+                .map(|m| m.as_str().to_owned())
                 .collect();
             let passed: BTreeSet<_> = array(&result["self_audit"])
                 .iter()

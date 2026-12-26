@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live Python signing and immutable-input ingestion differential tests. Synthetic only."""
 import copy
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import base64
 import io
@@ -17,7 +17,9 @@ import tempfile
 from unittest.mock import patch
 from ingestion import ENGINE, RUST, assets, build, compare, control, location, Tasks, canonical, digest, fingerprint, workflow_reader
 
+from managed import shortnote_reopen
 from managed.tasks import STATES
+from managed.tests.test_tasks import Releases
 
 KEY = 'public synthetic phase two key π'
 NOW = 2_000_000_000.0
@@ -34,6 +36,7 @@ def fixture(root):
     (root / 'tables').mkdir()
     config = location.example_config()
     config['paused'] = True
+    config['automation']['max_revisions'] = 2
     config['identity']['firstcontact_opening_terms'] = ['synthetic author', 'synthetic proof', control.FIRSTCONTACT_OPENING_PHRASE]
     config['identity']['firstcontact_signature'] = 'Synthetic Author\nSynthetic Test Affiliation'
     for name, value in {'config.json': config, 'tables/contacts.json': {'contacts': [
@@ -183,8 +186,15 @@ def fixture(root):
     tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',(journal_key,canonical(journal_entry)))
     journal_resolution = sign({'schema_version':1,'key':journal_key,'entry_hash':digest(journal_entry),
         'task_id':'journal-retire','reason':'Synthetic operator retirement; evidence retained'})
+    row = add('note-exhausted', 'shortnote', 'awaiting-review',
+              {'result': {**note, 'task_id': 'note-exhausted'}}, {'review_revisions': 2})
+    row = tasks.verdict(sign({**review, 'binding': tasks.review_binding(row), 'verdict': 'BOUNCE',
+                              'reason': '1. Correct the attribution.'}), KEY)
+    reopen = sign({'schema_version': 1, 'action': 'shortnote-reopen', 'task_id': row['id'],
+                   'revision': row['revision'], 'request_hash': row['request_hash'],
+                   'result_hash': digest(row['data']['result']), 'reason': '1. Check the citation π.\n1. Revise the abstract.'})
     envelopes = {'request': req, 'review': sign(review), 'decision': sign(decision), 'draft-revision': sign(draft),
-                 'owner-draft-close': draft_close, 'firstcontact-rederive': rederive,
+                 'owner-draft-close': draft_close, 'firstcontact-rederive': rederive, 'shortnote-reopen': reopen,
                  'submission-review': sign(sub), 'local-result': sign(local), 'prompt-requeue': prompt, 'failed-requeue': sign(failed),
                  'journal-resolution':journal_resolution, 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
     tasks.close()
@@ -206,6 +216,24 @@ def write_inputs(directory, values):
         target.write_bytes(raw)
     for n, (family, value) in enumerate(values):
         (directory / f'{family}-{n:04d}-{digest(value)}.json').write_text(canonical(value))
+
+
+def reopen_preview(snapshot, root, envelope):
+    """Stage against a synthetic Release and compare the receipt with the replayed writer input."""
+    releases = Releases()
+    releases.ensure = lambda: None
+    raw = snapshot.read_bytes()
+    releases.assets['state-synthetic.sqlite3'] = raw
+    releases.body.update(generation=7, snapshot={'name': 'state-synthetic.sqlite3',
+                                                 'sha256': hashlib.sha256(raw).hexdigest()})
+    with patch.object(control, 'Releases', return_value=releases), \
+         patch.object(control, 'load_config', return_value=json.loads((root / 'config.json').read_text())), \
+         patch.object(control, 'review_key', return_value=KEY), redirect_stdout(io.StringIO()) as output:
+        control.main(['shortnote-reopen', '--task', envelope['task_id'], '--reason', envelope['reason']])
+    receipt = json.loads(output.getvalue())
+    assert receipt['sha256'] == digest(envelope)
+    assert releases.assets[receipt['asset']] == canonical(envelope).encode()
+    return receipt['writer_reason']
 
 
 def sent_revision_snapshot(snapshot, path, review, envelope, *, repair, link, attachment_mode=None):
@@ -276,6 +304,17 @@ def main():
         root = folder / 'data'
         snapshot, envelopes, review, close, edit, rows = fixture(root)
         scenarios = [(f'family-{k}', [(k, v)]) for k, v in envelopes.items()]
+        reopen = envelopes['shortnote-reopen']
+        preview = reopen_preview(snapshot, root, reopen)
+        assert preview == 'Operator request\n2. Check the citation π.\n3. Revise the abstract.\n\nReview\n1. Correct the attribution.'
+        scenarios.append(('shortnote-reopen-replay', [('shortnote-reopen', reopen)] * 2))
+        unsigned_reopen = {k: v for k, v in reopen.items() if k != 'signature'}
+        invalid_reopens = {
+            'shortnote-reopen-mid-line': 'Correct Lemma 4. Its proof omits a case. See item 1. above.',
+            'shortnote-reopen-trailing-reference': 'Check Lemma 4.',
+        }
+        for label, reason in invalid_reopens.items():
+            scenarios.append((label, [('shortnote-reopen', sign({**unsigned_reopen, 'reason': reason}))]))
         resolution = envelopes['journal-resolution']
         scenarios.append(('journal-resolution-replay', [('journal-resolution', resolution)] * 2))
         for field, value in [('entry_hash','0'*64), ('task_id','unrelated-task'), ('reason','')]:
@@ -400,6 +439,24 @@ def main():
             directory = folder / label
             write_inputs(directory, values)
             expected, actual = compare(snapshot, directory, root, KEY, passes=4, generation=7, now=NOW)
+            if label in {'family-shortnote-reopen', 'shortnote-reopen-replay'}:
+                assert not any(expected['errors']), label
+                note = next(r for r in expected['tables']['tasks']['rows'] if r['id'] == reopen['task_id'])
+                assert note['state'] == 'bounced' and note['revision'] == reopen['revision'] + 1
+                amended = note['data']['review']
+                assert amended['operator_reopen'] == digest(reopen) and amended['operator_reason'] == reopen['reason']
+                assert shortnote_reopen.native('feedback', review=amended)['reason'] == preview
+                events = {r['id']: r['payload'] for r in expected['tables']['control_events']['rows']}
+                original = events[amended['signed_review_hash']]
+                assert 'signature' not in amended and digest(original) == amended['signed_review_hash']
+                assert original['reason'] == amended['reason'] == '1. Correct the attribution.'
+            if label in invalid_reopens:
+                assert expected['errors'][0][0]['error'] == (
+                    "Short-note reopen list numbers must start a line. Move each item to a new line "
+                    "or rephrase mid-line references, e.g. 'Lemma 4, its proof'.")
+                note = next(r for r in expected['tables']['tasks']['rows'] if r['id'] == reopen['task_id'])
+                assert note['revision'] == reopen['revision'] and 'operator_reopen' not in note['data']['review']
+                assert all(r['id'] != digest(values[0][1]) for r in expected['tables']['control_events']['rows'])
             if label == 'firstcontact-edit':
                 assert not expected['errors'][0], label
             if label in {'firstcontact-opening', 'firstcontact-plain', 'firstcontact-title', 'firstcontact-bare'}:
@@ -422,6 +479,27 @@ def main():
             cases += 1
             replay_passes += 4
             rejected += sum(len(e) for e in expected['errors'])
+        # Replay the exact staged control under missing and higher coordinator limits.
+        config_path = root / 'config.json'
+        original_config = config_path.read_bytes()
+        try:
+            for limit, error in [(None, 'automation.max_revisions'), (3, 'not exhausted')]:
+                config = json.loads(original_config)
+                if limit is None:
+                    del config['automation']['max_revisions']
+                else:
+                    config['automation']['max_revisions'] = limit
+                config_path.write_text(canonical(config))
+                expected, actual = compare(snapshot, folder / 'family-shortnote-reopen', root, KEY, generation=7, now=NOW)
+                assert canonical(expected) == canonical(actual), ('shortnote-reopen', limit)
+                assert error in expected['errors'][0][0]['error']
+                note = next(r for r in expected['tables']['tasks']['rows'] if r['id'] == reopen['task_id'])
+                assert note['revision'] == reopen['revision'] and 'operator_reopen' not in note['data']['review']
+                cases += 1
+                replay_passes += 1
+                rejected += 1
+        finally:
+            config_path.write_bytes(original_config)
         no_key = folder / 'no-key';write_inputs(no_key, list(envelopes.items()))
         expected, actual = compare(snapshot, no_key, root, '', passes=4, generation=7, now=NOW)
         assert canonical(expected) == canonical(actual), 'no-key replay'

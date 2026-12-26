@@ -703,7 +703,9 @@ class PipelineTests(unittest.TestCase):
              patch.object(control, 'load_config', return_value=test_config()), \
              patch.object(control, 'review_key', return_value='secret'), redirect_stdout(io.StringIO()) as output:
             control.main(['shortnote-reopen', '--task', note['id'], '--reason', reason])
-        asset = json.loads(output.getvalue())['asset']
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt['writer_reason'], reason)
+        asset = receipt['asset']
         envelope = json.loads(self.remote.assets[asset])
         self.assertEqual(asset, 'shortnote-reopen-' + digest(envelope) + '.json')
         self.assertEqual(tasks.get(note['id']), note)

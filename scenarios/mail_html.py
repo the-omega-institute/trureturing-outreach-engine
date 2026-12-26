@@ -176,6 +176,46 @@ def extract():
              source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}},
              source_text='Different plain alternative.')
 
+    path = 'docs/paper1_2000.pdf'
+    paper = f'<a href="{path}" id="sample-link">Example Journal</a> 1 (2000) 1--2.'
+    citation = paper + '<br><a href="https://example.org/Index">Index</a>'
+    readback = f'Example Journal<{path}> 1 (2000) 1--2.\nIndex<https://example.org/Index>'
+    for name, text in [('attached', readback), ('altered', readback.replace('paper1', 'paper2')),
+                       ('moved', readback.replace(f'<{path}> 1', f' 1<{path}>')),
+                       ('missing', readback.replace(f'<{path}>', ''))]:
+        quoted('relative-' + name, citation, readback, text)
+    # Isolate the plain-source check from any absolute target on another line.
+    conflict = 'Example Journal<docs/paper2_2000.pdf> 1 (2000) 1--2.'
+    quoted('relative-plain-conflict', paper, conflict, conflict)
+    for name, text in [('email', 'Author <name@example.org>'), ('less-than', 'A < B')]:
+        quoted('relative-' + name, 'Different HTML.', text, text)
+    bare = '<a href="file">Doc</a> here'
+    for name, content, text in [
+            ('visible-prose', '<ul><li>item one</li></ul><p>use vector&lt;int&gt; here</p>',
+             '* item one\nuse vector<int> here'),
+            ('file', bare, 'Doc<file> here'),
+            ('file-altered', bare, 'Doc<file2> here'),
+            ('file-unlinked', 'Doc here', 'Doc<file> here'),
+            ('file-after-prose', 'vector&lt;int&gt; Doc here', 'vector<int> Doc<file> here'),
+            ('visible-scheme', '<ul><li>Doc&lt;https://example.org&gt;</li></ul>', '* Doc<https://example.org>')]:
+        quoted('relative-' + name, content, text, text)
+    for name, href in [
+            ('root-path', '/papers/x.pdf'), ('path-query', 'docs/x.pdf?dl=1'),
+            ('query', '?q=1'), ('network-path', '//cdn.example.org/x'),
+            ('unicode', 'docs/λ.pdf'), ('colon', 'docs/a:b'), ('fragment', 'docs/x.pdf#p2')]:
+        content = f'<p>See <a href="{href}">Doc</a> now</p>'
+        text = f'See Doc<{href}> now'
+        quoted('relative-plain-' + name, content, text, text)
+    for name, href in [('network-path', '//cdn.example.org/x'), ('query', '?q=1')]:
+        content = f'<a href="https://example.org/A">A</a> and <a href="{href}">X</a>'
+        text = 'A<https://example.org/A> and X'
+        quoted('relative-' + name, content, text, text)
+    content = ('<a href="../Papers/Doc%20One.pdf">Doc</a> <a href="#x">Section</a> '
+               '<a href="data:text/plain,x">Data</a> <a href="javascript:x">Script</a>')
+    case('quoted-relative-path-and-fragment', 'quote-suffixes',
+         source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}},
+         source_text='Different plain alternative.')
+
     for limit in (0, 64, mail_html.DEFAULT_MAX_QUOTED_HTML_BYTES):
         quoted(f'cap-{limit}-original', links, projected, projected, max_quoted_html_bytes=limit)
         quoted(f'cap-{limit}-changed', links, projected, wrong, max_quoted_html_bytes=limit)

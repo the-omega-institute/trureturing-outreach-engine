@@ -2449,6 +2449,184 @@ fn moved_label_prefix_requires_whitespace_boundary() {
 }
 
 #[test]
+fn exchange_relative_href_must_stay_at_its_label() {
+    use crate::presentation::letter_matches;
+    let path = "docs/paper1_2000.pdf";
+    let target = format!("<{path}>");
+    let projected = format!(
+        "A. Example, B. Example, Sample title, Example Journal{target} 1 (2000) 1--2.\n\
+         Index<https://example.org/Index>"
+    );
+    let fragment = format!(
+        "<div class=\"citation\">A. Example, <b>B. Example</b>, Sample title, \
+         <a href=\"{path}\" id=\"sample-link\">Example Journal</a> \
+         1 (2000) 1--2.</div><div><a href=\"https://example.org/Index\">Index</a></div>"
+    );
+    let suffixes = link_suffixes(&fragment, &projected);
+    let text = format!("Reviewed.{}", suffixes[0]);
+    let matches = |text: &str| letter_matches(text, "Reviewed.", true, &suffixes);
+    assert!(matches(&text));
+    assert!(suffixes[2].ends_with(&projected));
+    for changed in [
+        text.replace("paper1", "paper2"),
+        text.replace(
+            &format!("Example Journal{target}"),
+            &format!("Example{target} Journal"),
+        ),
+        text.replace(&target, ""),
+    ] {
+        assert!(!matches(&changed), "{changed}");
+    }
+}
+
+fn plain_quote_matches(fragment: &str, plain: &str) -> bool {
+    let suffixes = link_suffixes(fragment, plain);
+    crate::presentation::letter_matches(
+        &format!("Letter{}", suffixes[0]),
+        "Letter",
+        true,
+        &suffixes,
+    )
+}
+
+#[test]
+fn visible_angle_brackets_preserve_the_plain_list_projection() {
+    for prose in ["vector<int>", "(<g>)", "<1/2>", "<www.example.org>"] {
+        let escaped = prose.replace('<', "&lt;").replace('>', "&gt;");
+        let html = format!("<ul><li>item one</li></ul><p>use {escaped} here</p>");
+        assert!(
+            plain_quote_matches(&html, &format!("* item one\nuse {prose} here")),
+            "{prose}"
+        );
+    }
+}
+
+#[test]
+fn relative_targets_require_html_even_when_the_plain_source_agrees() {
+    let bare = r#"<a href="file">Doc</a> here"#;
+    assert!(plain_quote_matches(bare, "Doc<file> here"));
+    assert!(!plain_quote_matches(bare, "Doc<file2> here"));
+    assert!(!plain_quote_matches(
+        "vector&lt;int&gt; Doc here",
+        "vector<int> Doc<file> here"
+    ));
+    assert!(!plain_quote_matches(
+        "<ul><li>Doc&lt;https://example.org&gt;</li></ul>",
+        "* Doc<https://example.org>",
+    ));
+    let link = r#"<a href="../Papers/Doc%20One.pdf">Doc</a> here"#;
+    let target = "<../Papers/Doc%20One.pdf>";
+    assert!(plain_quote_matches(link, &format!("Doc{target} here")));
+    assert!(!plain_quote_matches(
+        link,
+        &format!("Doc{} here", target.to_lowercase())
+    ));
+    assert!(!plain_quote_matches(link, &format!("Doc here{target}")));
+    for plain in [
+        &format!("Doc {target} here"),
+        "Doc <Doc.pdf> here",
+        "Doc<file> here",
+        "Doc<dir/%40user> here",
+    ] {
+        assert!(!plain_quote_matches("Doc here", plain), "{plain}");
+    }
+    assert!(plain_quote_matches("Doc here", "Doc<dir/@user> here"));
+    for plain in [
+        "Author <name@example.org>",
+        "Author<name@example.org>",
+        "A < B",
+        "See <section>",
+    ] {
+        assert!(plain_quote_matches("Different HTML.", plain), "{plain}");
+    }
+}
+
+#[test]
+fn relative_href_boundaries() {
+    let suffixes = |href: &str| {
+        link_suffixes(
+            &format!(r#"<a href="{href}">Doc</a>"#),
+            "Different plain alternative.",
+        )
+    };
+    for path in [
+        "file",
+        "Doc.pdf",
+        "./Doc",
+        "../Papers/Doc",
+        "2/a_b-~.%2f%3A",
+    ] {
+        assert!(
+            suffixes(path)
+                .last()
+                .unwrap()
+                .ends_with(&format!("Doc<{path}>"))
+        );
+    }
+    for href in [
+        "",
+        "/Papers/Doc",
+        "//cdn.example.org/x",
+        "?q=1",
+        "#x",
+        "x?q=1",
+        "x#p",
+        "Papers/a:b",
+        "Docs/λ",
+        ".hidden",
+        "_doc",
+        "~doc",
+        "-doc",
+        "%41",
+        "a%",
+        "a%2",
+        "a%GG",
+        "a@b",
+        "a b",
+        "a&#9;b",
+        "a&nbsp;b",
+        "a&lt;b",
+        "a&gt;b",
+        "javascript:x",
+        "data:text/plain,x",
+        "FTP://example.org",
+        "x+1.2-test:foo",
+    ] {
+        assert_eq!(suffixes(href).len(), 2, "{href}");
+    }
+}
+
+#[test]
+fn unrendered_relative_hrefs_preserve_matching_plain_source() {
+    for href in [
+        "/papers/x.pdf",
+        "docs/x.pdf?dl=1",
+        "?q=1",
+        "//cdn.example.org/x",
+        "docs/λ.pdf",
+        "docs/a:b",
+        "docs/x.pdf#p2",
+    ] {
+        let html = format!(r#"<p>See <a href="{href}">Doc</a> now</p>"#);
+        assert!(
+            plain_quote_matches(&html, &format!("See Doc<{href}> now")),
+            "{href}"
+        );
+    }
+}
+
+#[test]
+fn unrendered_hrefs_do_not_change_absolute_link_projection() {
+    for href in ["//cdn.example.org/x", "?q=1"] {
+        let html = format!(r#"<a href="https://example.org/A">A</a> and <a href="{href}">X</a>"#);
+        assert!(
+            plain_quote_matches(&html, "A<https://example.org/A> and X"),
+            "{href}"
+        );
+    }
+}
+
+#[test]
 fn quoted_targets_must_match_the_rendered_anchor_at_its_label() {
     use crate::presentation::*;
     let mut source = html_source(inbound(&reply_packet()));

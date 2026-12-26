@@ -839,6 +839,399 @@
     ]
   },
   {
+    "id": "quoted-relative-attached",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"docs/paper1_2000.pdf\" id=\"sample-link\">Example Journal</a> 1 (2000) 1--2.<br><a href=\"https://example.org/Index\">Index</a>"
+        }
+      },
+      "source_text": "Example Journal<docs/paper1_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nExample Journal<docs/paper1_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-altered",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"docs/paper1_2000.pdf\" id=\"sample-link\">Example Journal</a> 1 (2000) 1--2.<br><a href=\"https://example.org/Index\">Index</a>"
+        }
+      },
+      "source_text": "Example Journal<docs/paper1_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nExample Journal<docs/paper2_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-moved",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"docs/paper1_2000.pdf\" id=\"sample-link\">Example Journal</a> 1 (2000) 1--2.<br><a href=\"https://example.org/Index\">Index</a>"
+        }
+      },
+      "source_text": "Example Journal<docs/paper1_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nExample Journal 1<docs/paper1_2000.pdf> (2000) 1--2.\nIndex<https://example.org/Index>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-missing",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"docs/paper1_2000.pdf\" id=\"sample-link\">Example Journal</a> 1 (2000) 1--2.<br><a href=\"https://example.org/Index\">Index</a>"
+        }
+      },
+      "source_text": "Example Journal<docs/paper1_2000.pdf> 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nExample Journal 1 (2000) 1--2.\nIndex<https://example.org/Index>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-plain-conflict",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"docs/paper1_2000.pdf\" id=\"sample-link\">Example Journal</a> 1 (2000) 1--2."
+        }
+      },
+      "source_text": "Example Journal<docs/paper2_2000.pdf> 1 (2000) 1--2.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nExample Journal<docs/paper2_2000.pdf> 1 (2000) 1--2.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-email",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Different HTML."
+        }
+      },
+      "source_text": "Author <name@example.org>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nAuthor <name@example.org>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-less-than",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Different HTML."
+        }
+      },
+      "source_text": "A < B",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nA < B",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-visible-prose",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li>item one</li></ul><p>use vector&lt;int&gt; here</p>"
+        }
+      },
+      "source_text": "* item one\nuse vector<int> here",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* item one\nuse vector<int> here",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-file",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"file\">Doc</a> here"
+        }
+      },
+      "source_text": "Doc<file> here",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<file> here",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-file-altered",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"file\">Doc</a> here"
+        }
+      },
+      "source_text": "Doc<file2> here",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<file2> here",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-file-unlinked",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "Doc here"
+        }
+      },
+      "source_text": "Doc<file> here",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nDoc<file> here",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-file-after-prose",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "vector&lt;int&gt; Doc here"
+        }
+      },
+      "source_text": "vector<int> Doc<file> here",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nvector<int> Doc<file> here",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-visible-scheme",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li>Doc&lt;https://example.org&gt;</li></ul>"
+        }
+      },
+      "source_text": "* Doc<https://example.org>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* Doc<https://example.org>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-relative-plain-root-path",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"/papers/x.pdf\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc</papers/x.pdf> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc</papers/x.pdf> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-path-query",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"docs/x.pdf?dl=1\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<docs/x.pdf?dl=1> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<docs/x.pdf?dl=1> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-query",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"?q=1\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<?q=1> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<?q=1> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-network-path",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"//cdn.example.org/x\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<//cdn.example.org/x> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<//cdn.example.org/x> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-unicode",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"docs/λ.pdf\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<docs/λ.pdf> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<docs/λ.pdf> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-colon",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"docs/a:b\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<docs/a:b> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<docs/a:b> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-plain-fragment",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<p>See <a href=\"docs/x.pdf#p2\">Doc</a> now</p>"
+        }
+      },
+      "source_text": "See Doc<docs/x.pdf#p2> now",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nSee Doc<docs/x.pdf#p2> now",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-network-path",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.org/A\">A</a> and <a href=\"//cdn.example.org/x\">X</a>"
+        }
+      },
+      "source_text": "A<https://example.org/A> and X",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nA<https://example.org/A> and X",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-query",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"https://example.org/A\">A</a> and <a href=\"?q=1\">X</a>"
+        }
+      },
+      "source_text": "A<https://example.org/A> and X",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nA<https://example.org/A> and X",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-path-and-fragment",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<a href=\"../Papers/Doc%20One.pdf\">Doc</a> <a href=\"#x\">Section</a> <a href=\"data:text/plain,x\">Data</a> <a href=\"javascript:x\">Script</a>"
+        }
+      },
+      "source_text": "Different plain alternative."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nDifferent plain alternative.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nDoc Section Data Script",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nDoc<../Papers/Doc%20One.pdf> Section Data Script"
+    ]
+  },
+  {
     "id": "quoted-cap-0-original",
     "op": "quote-match",
     "input": {

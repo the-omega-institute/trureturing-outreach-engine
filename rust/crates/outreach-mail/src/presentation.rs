@@ -101,8 +101,27 @@ fn quoted_lines<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item 
     lines.filter(|line| !line.trim_matches('_').is_empty())
 }
 
-static QUOTED_TARGET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>").expect("constant regex"));
+static RELATIVE_HREF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[A-Za-z0-9]|\.\.?/)(?:[A-Za-z0-9._~/-]|%[0-9A-Fa-f]{2})*\z")
+        .expect("constant regex")
+});
+
+fn requires_html(text: &str, visible: &str) -> bool {
+    static SCHEME_TARGET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<[A-Za-z][A-Za-z0-9+.-]*:[^<>]*>").expect("constant regex"));
+    // Capture the href after a label, or a detached path or filename.
+    static RELATIVE_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[^\s\x1c-\x1f<>]<([^<>]+)>|<([^<>/]+/[^<>]*|[^<>.]+\.[^<>]+)>")
+            .expect("constant regex")
+    });
+    // Keep the plain source for visible prose such as vector<int> and for
+    // relative hrefs the HTML renderer cannot attach. Always check schemes.
+    SCHEME_TARGET.is_match(text)
+        || RELATIVE_TARGET.captures_iter(text).any(|target| {
+            let (token, [href]) = target.extract();
+            RELATIVE_HREF.is_match(href) && !visible.contains(token)
+        })
+}
 
 fn quote_matches(actual: &str, suffixes: &[String]) -> bool {
     // Both recomputed alternatives must agree on the entire header before
@@ -125,10 +144,11 @@ fn quote_matches(actual: &str, suffixes: &[String]) -> bool {
             // The plain source can itself contain projected (or rewritten)
             // targets. Only the rendered HTML can vouch for their positions
             // and exact values. Never strip anything from the readback.
-            let requires_html = observed.clone().any(|line| QUOTED_TARGET.is_match(line));
+            let visible = suffixes.get(1).map_or("", String::as_str);
+            let skip_plain = observed.clone().any(|line| requires_html(line, visible));
             return sources
                 .into_iter()
-                .skip(usize::from(requires_html))
+                .skip(usize::from(skip_plain))
                 .any(|source| quoted_lines(observed.clone()).eq(quoted_lines(source)));
         }
     }
@@ -169,7 +189,7 @@ pub fn letter_matches(
     }
     // A single caller-supplied suffix has no separate HTML alternative.
     // Recomputed quotes always require agreement across the source headers.
-    (suffixes.len() == 1 && quote == suffixes[0] && !QUOTED_TARGET.is_match(quote))
+    (suffixes.len() == 1 && quote == suffixes[0] && !requires_html(quote, ""))
         || quote_matches(quote, &suffixes)
 }
 
@@ -344,13 +364,12 @@ pub fn normalized_reviewed_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn decoded_url(value: &str) -> String {
-    let mut url = crate::html_text::unescape(value);
+fn strip_url_controls(mut url: String) -> String {
     url.retain(|c| c > '\u{20}');
     url
 }
 fn url(value: &str) -> String {
-    decoded_url(value.trim_matches(['\"', '\''])).to_lowercase()
+    strip_url_controls(crate::html_text::unescape(value.trim_matches(['\"', '\'']))).to_lowercase()
 }
 pub use crate::html_text::html_text;
 
@@ -431,7 +450,12 @@ pub(crate) fn anchor_href(token: &str) -> Option<String> {
     } else {
         raw
     };
-    let href = decoded_url(value);
+    let href = crate::html_text::unescape(value);
+    // Project paths verbatim. Only the existing schemes tolerate embedded spaces.
+    if RELATIVE_HREF.is_match(&href) {
+        return Some(href);
+    }
+    let href = strip_url_controls(href);
     HREF.is_match(&href).then_some(href)
 }
 

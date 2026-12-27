@@ -223,18 +223,23 @@ def public_run(entry, action, *, tick=False, persist=True, deadline=None):
                     seconds = {'submissions': 5, 'checkout': 60}.get(action)
                     if seconds is not None:
                         limit = time.monotonic() + seconds
-                        deadline = min(deadline, limit) if deadline is not None else limit
+                        # A failed checkout can spend its last seconds stopping Git.
+                        # Give its diagnostics the full upload allowance even then.
+                        if deadline is None or (action == 'checkout' and result != 0):
+                            deadline = limit
+                        else:
+                            deadline = min(deadline, limit)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError('Log upload deadline reached')
                     with (artifact_io_budget(time.monotonic, deadline)
                           if deadline is not None else nullcontext()):
                         _upload(path, tick)
                 except Exception as error:
-                    if action == 'checkout' and isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-                        # An unavailable diagnostic must not skip the coordinator tick.
-                        emit(f'log-upload timeout incident-{incident}')
-                    else:
-                        emit(f'log-upload failed incident-{incident}')
+                    timed_out = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                    outcome = 'timeout' if action == 'checkout' and timed_out else 'failed'
+                    emit(f'log-upload {outcome} incident-{incident}')
+                    # Unavailable checkout diagnostics must never skip the coordinator tick.
+                    if action != 'checkout':
                         result = result or 1
             if diagnostic:
                 emit(diagnostic)

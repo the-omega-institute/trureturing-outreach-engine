@@ -196,6 +196,34 @@ class CheckoutRetryTests(unittest.TestCase):
         self.assertEqual(len(self.commands('fetch')), 1)
         self.sleep.assert_not_called()
 
+    def test_retry_needs_a_full_low_speed_window_after_backoff_and_grace(self):
+        error = subprocess.CalledProcessError(128, 'git fetch')
+        self.fetch_results = [error, None]
+        self.fetch_seconds = [117.1]  # 29.9 seconds left after 1s backoff and 2s grace.
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            hosted.data_checkout(deadline=150)
+        self.assertIs(raised.exception, error)
+        self.sleep.assert_not_called()
+        self.assertEqual(len(self.commands('fetch')), 1)
+        self.assertEqual(self.commands('checkout'), [])
+
+    def test_retry_can_use_exactly_one_low_speed_window(self):
+        self.fetch_results = [subprocess.CalledProcessError(128, 'git fetch'), None]
+        self.fetch_seconds = [117]
+        hosted.data_checkout(deadline=150)
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual([call.kwargs['timeout'] for call in self.commands('fetch')], [148, 30])
+
+    def test_overslept_backoff_cannot_start_a_short_retry(self):
+        self.fetch_results = [subprocess.CalledProcessError(128, 'git fetch'), None]
+        self.fetch_seconds = [117]
+        self.sleep.side_effect = lambda seconds: self.advance(seconds + 1)
+        with self.assertRaises(TimeoutError):
+            hosted.data_checkout(deadline=150)
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual(len(self.commands('fetch')), 1)
+        self.assertEqual(self.commands('checkout'), [])
+
     def test_coordinator_rechecks_deadline_after_an_overslept_backoff(self):
         self.sleep.side_effect = lambda seconds: self.advance(150)
         self.fetch_results = [subprocess.CalledProcessError(128, 'git fetch'), None]
@@ -205,15 +233,52 @@ class CheckoutRetryTests(unittest.TestCase):
         self.assertEqual(len(self.commands('fetch')), 1)
         self.assertEqual(self.commands('checkout'), [])
 
-    def test_expired_checkout_cannot_start_git_or_a_fresh_log_budget(self):
+    def test_expired_checkout_skips_git_but_can_upload_the_failure(self):
         with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '0'}):
             lines = self.public_checkout(expected=1)
         self.releases.require_private.assert_not_called()
         self.run.assert_not_called()
+        self.upload.assert_called_once()
+        self.assertRegex(lines[0], r'^TimeoutError incident-[a-f0-9]{12}$')
+        self.assertEqual(lines[1:], ['checkout failed 60.000s'])
+
+    def test_fetch_timeout_and_grace_leave_a_bounded_private_log_upload(self):
+        diagnostic = b'fatal: synthetic fetch error at example.invalid\n'
+        retained = []
+
+        def stalled_fetch(*args, timeout, **kwargs):
+            os.write(2, diagnostic)
+            self.advance(timeout + hosted.TERMINATION_GRACE_SECONDS)
+            raise subprocess.TimeoutExpired('git fetch', timeout)
+
+        def retain(path):
+            retained.append((path.read_bytes(), control.artifact_io_timeout()))
+
+        self.releases.ensure.side_effect = lambda: self.advance(5)
+        self.releases.upload_retained.side_effect = retain
+        public = io.StringIO()
+        with patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1', 'OUTREACH_CHECKOUT_BUDGET_SECONDS': '150'}), \
+                patch.object(data_writes, 'network_git', side_effect=stalled_fetch) as fetch, \
+                redirect_stderr(public):
+            self.assertEqual(hosted.main('checkout'), 1)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs['timeout'], 148)
+        self.assertEqual(self.releases.require_private.call_count, 2)
+        (log, remaining), = retained
+        self.assertEqual(remaining, 55)  # Release preparation used 5 of the new 60 seconds.
+        self.assertIsNone(control.artifact_io_timeout())
+        self.assertIn(diagnostic, log)
+        self.assertNotIn('example.invalid', public.getvalue())
+        self.assertRegex(public.getvalue(), r'^checkout-fetch attempt=1 TimeoutExpired 150\.0s\n'
+                                            r'TimeoutExpired incident-[a-f0-9]{12}\ncheckout failed 155\.000s\n$')
+
+    def test_success_at_deadline_does_not_start_a_fresh_log_budget(self):
+        self.load.side_effect = lambda **kwargs: self.advance(150)
+        with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '150'}):
+            lines = self.public_checkout()
         self.upload.assert_not_called()
-        self.assertRegex(lines[0], r'^log-upload timeout incident-[a-f0-9]{12}$')
-        self.assertRegex(lines[1], r'^TimeoutError incident-[a-f0-9]{12}$')
-        self.assertEqual(lines[2:], ['checkout failed 0.000s'])
+        self.assertRegex(lines[-2], r'^log-upload timeout incident-[a-f0-9]{12}$')
+        self.assertEqual(lines[-1], 'checkout complete 150.000s')
 
     def test_invalid_checkout_budget_fails_before_private_lookup(self):
         for value in ('bad', 'nan', 'inf', '-1'):

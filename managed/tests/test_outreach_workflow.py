@@ -4,7 +4,7 @@ import unittest
 
 
 class OutreachWorkflowTests(unittest.TestCase):
-    def test_coordinator_records_job_start_and_limits_only_its_own_checkout(self):
+    def test_coordinator_records_job_start_and_bounds_checkout_and_cold_build(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/outreach-control.yml').read_text()
         coordinator, delivery = workflow.split('\n  delivery:', 1)
         first_step = coordinator.split('    steps:\n', 1)[1].split('\n      - ', 1)[0]
@@ -13,6 +13,9 @@ class OutreachWorkflowTests(unittest.TestCase):
         checkout = coordinator.split('name: Prepare data', 1)[1].split('\n      - ', 1)[0]
         self.assertIn("OUTREACH_CHECKOUT_BUDGET_SECONDS: '150'", checkout)
         self.assertIn('python3 -m managed.hosted checkout', checkout)
+        build = coordinator.split('name: Build native creation-recovery admission', 1)[1].split('\n      - ', 1)[0]
+        self.assertRegex(build, r'(?m)^        timeout-minutes: 5$')
+        self.assertIn('cargo build --locked --release --bin outreach-creation-recovery', build)
         self.assertNotIn('OUTREACH_COORDINATOR_JOB_STARTED_AT', delivery)
         self.assertNotIn('OUTREACH_CHECKOUT_BUDGET_SECONDS', delivery)
 

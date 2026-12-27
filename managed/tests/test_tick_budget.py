@@ -605,7 +605,7 @@ class TickBudgetTests(unittest.TestCase):
     def test_coordinator_charges_only_excess_preparation_to_shared_time(self):
         env = {'OUTREACH_COORDINATOR_JOB_STARTED_AT': '1000', 'OUTREACH_TICK_BUDGET_SECONDS': '540'}
         for elapsed, expected in [(-1, 540), (60, 540), (90, 540), (90.5, 539.5),
-                                  (150 + 86 + 60, 334), (630, 0), (700, 0)]:
+                                  (150 + 86 + 60, 334), (150 + 300 + 60, 120), (630, 0), (700, 0)]:
             with self.subTest(elapsed=elapsed), patch.dict('os.environ', env), \
                     patch('managed.tick.time.time', return_value=1000 + elapsed) as wall:
                 tick = Tick(clock=self.clock)

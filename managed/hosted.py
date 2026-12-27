@@ -16,7 +16,7 @@ from .location import DATA_BRANCH, DATA_REPO, DATA_ROOT, load_config
 from .process_groups import TERMINATION_GRACE_SECONDS
 from .run_log import OUTPUT, public_run, register_secret
 
-# One deadline covers the private check, Git, backoffs and retained log.
+# One deadline covers the private check, Git, backoffs and the success log.
 # The coordinator sets 150s. Other jobs allow up to half the 900s delivery
 # window, so a healthy full fetch can run longer than a typical checkout.
 CHECKOUT_BUDGET_SECONDS = 450
@@ -65,6 +65,9 @@ def data_checkout(deadline=None):
         recording.run(['git', 'remote', 'set-url', 'origin', url], cwd=DATA_ROOT, check=True, timeout=remaining())
     for attempt in range(len(CHECKOUT_FETCH_RETRY_DELAYS) + 1):
         timeout = remaining(CHECKOUT_FETCH_TIMEOUT, grace=TERMINATION_GRACE_SECONDS)
+        # Backoff can oversleep. Recheck the usable Git time before a retry.
+        if attempt and timeout < data_writes.FETCH_LOW_SPEED_SECONDS:
+            raise TimeoutError('Insufficient time for another data fetch')
         started = time.monotonic()
         outcome = 'failed'
         try:
@@ -79,7 +82,8 @@ def data_checkout(deadline=None):
             if attempt == len(CHECKOUT_FETCH_RETRY_DELAYS):
                 raise
             delay = CHECKOUT_FETCH_RETRY_DELAYS[attempt]
-            if deadline - time.monotonic() <= delay + TERMINATION_GRACE_SECONDS:
+            required = delay + data_writes.FETCH_LOW_SPEED_SECONDS + TERMINATION_GRACE_SECONDS
+            if deadline - time.monotonic() < required:
                 raise
         finally:
             emit = OUTPUT.get()

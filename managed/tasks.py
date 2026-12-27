@@ -455,6 +455,8 @@ class Tasks:
 
     def in_states(self, states, *, kinds=None):
         """Filter on ledger columns before decoding any request or execution data."""
+        require(not isinstance(states, str), 'states must be a non-string iterable')
+        require(not isinstance(kinds, str), 'kinds must be a non-string iterable')
         params = list(states)
         where = 'state IN (' + ','.join('?' for _ in params) + ')'
         if kinds is not None:

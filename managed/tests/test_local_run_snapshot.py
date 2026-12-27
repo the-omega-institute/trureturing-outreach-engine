@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from managed import control, local_run
-from managed.queue import canonical, digest
+from managed.queue import GateError, canonical, digest
 from managed.tasks import KINDS, Tasks
 from test_tasks import Releases
 
@@ -41,6 +41,8 @@ class LocalSnapshotTests(unittest.TestCase):
             self.add('middle', 'reply', 'revising', data={'continuation_id': 'z-reply'})
             self.add('missing', 'reply', 'revising', data={'continuation_id': 'absent'})
             self.add('cycle', 'reply', 'revising', data={'continuation_id': 'cycle'})
+            self.add('G', 'reply', 'revising', data={'continuation_id': 'H'})
+            self.add('H', 'reply', 'revising', data={'continuation_id': 'G'})
             recovery = {'suggested_exit': 'local-codex'}
             self.add('failed-note', 'shortnote', 'failed', at=1, data={'recovery': recovery})
             self.add('failed-reply', 'reply', 'failed', at=8, data={
@@ -127,6 +129,10 @@ class LocalSnapshotTests(unittest.TestCase):
         self.assertEqual(recovered['ordered'], [{'id': 'restart', 'revision': 2}])
         self.assertEqual(len(recovered['current']), len(self.rows))
 
+    def test_in_states_rejects_string_filters(self):
+        for states, kinds in [('queued', None), (('queued',), 'reply')]:
+            self.assertRaises(GateError, self.tasks.in_states, states, kinds=kinds)
+
     def test_list_and_failed_local_match_full_ledger_with_and_without_kinds(self):
         for failed in (False, True):
             for kinds in (None, {'reply', 'shortnote'}):
@@ -191,3 +197,8 @@ class LocalSnapshotTests(unittest.TestCase):
                 ('rewrite', True, 'not failed with suggested exit'), ('parent', True, 'not failed with suggested exit')]:
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
                 self.run_ids([key], takeover)
+
+        with self.assertRaisesRegex(GateError, '^Continuation cycle$'):
+            local_run.target(None, 'G', tasks=self.tasks)
+        with self.assertRaisesRegex(GateError, '^Continuation cycle$'):
+            local_run.target(self.rows, 'G')

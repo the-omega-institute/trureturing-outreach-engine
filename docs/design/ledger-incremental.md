@@ -11,7 +11,7 @@ The cutover inventory is explicit:
 | Consumer | Current dependency and required migration |
 | --- | --- |
 | `managed/control.py` | All ten `Ledger(...)` sites at the reviewed revision: `review_dry_run` (835), `requeue-large` (4213), `requeue-failed` (4220), shared `pool-clear-check`/`task-clear-check`/`independent-review-reset` (4239), `send-journal-resolve` (4260), live `exceptions` (4283), `stage-mathesis` (4311), `request-submission-review` (4324), `stage-draft-revision` (4335), and the shared tick/reviews/work/inspect path (4409). Migrate the shared `Ledger` boundary so none can keep downloading v1. Also migrate all `Releases` pointer/receipt/pruning paths. |
-| `managed/local_run.py` | Constructs `control.Ledger`; list reads all tasks and events. Use verified incremental **full** restore. |
+| `managed/local_run.py` | Constructs `control.Ledger`. `list` and `pool` select candidate rows by state and kind. `run` looks up targets by ID. For reservation recovery, the pool builds a map from the scalar columns `id`, `revision` and `request_hash` for all tasks. Use verified incremental **full** restore. |
 | `managed/thread_staging.py` | Constructs `Ledger` to inspect task/thread bindings. Use the same full restore. |
 | `managed/recording.py` | Reads pointer/snapshot receipts and captures saved generation/digest. Bind recording to the v2 index and logical root, retaining the separate core intent digest. |
 | `outreach-core/src/send_journal.rs::prune_coverage` | Explicit schema-version-1 predicate and snapshot history. Migrate coverage to retained v2 roots and their verified receipt rows. |
@@ -254,7 +254,11 @@ For comparison, with the previous provisional disjoint limits, `3 × (128 + 32 +
 
 ## Restore, operators and hosted transfer
 
-The second local slice implements an incremental **full restore** with a digest-verified cache in the caller-supplied private workspace. It has no operator/production caller yet. First fill downloads all material; later reads fetch only new segments, verify cached bytes on use and rebuild a full checked SQLite view. `local_run list` enumerates all tasks/events, and review/thread gates need coherent global state. Local material pruning pins retained roots; defer TaskView and coverage bitmaps. Do not infer absent rows from a partial download.
+The second local slice implements an incremental **full restore** with a digest-verified cache in the caller-supplied private workspace. It has no operator/production caller yet. First fill downloads all material; later reads fetch only new segments, verify cached bytes on use and rebuild a full checked SQLite view.
+
+On the restored snapshot, `local_run list` and `pool` read payloads and creation times for `queued` and `credit-wait` rows of the requested kinds. `list --failed-local` reads failed rows and checks the suggested exit. `run` looks up each requested ID and follows revision continuations unless `--takeover` targets the failed task itself. For reservation recovery, the pool maps every task ID to its revision and request hash, including tasks outside the selection.
+
+Review and thread gates need coherent global state. Local material pruning pins retained roots; defer TaskView and coverage bitmaps. Do not infer absent rows from a partial download.
 
 A fresh hosted runner still needs the complete closure: the current measured row frames total 566.14 MB before headers, with an estimated 94 base chunks. The aggregate-scaled synthetic layout used 90 base segments. Resolve the Release once, enumerate assets with one paginated listing and perform bounded parallel, paced downloads **by asset id**, following the reference `lean-cache-shards/run.mjs` transport pattern. Do not run one `gh release download --pattern` per segment: it repeatedly resolves the Release. Retry only failed downloads; stage, hash, flush and rename each verified cache entry. Revalidate a pinned closure or fail rather than mixing generations.
 

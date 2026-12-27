@@ -45,7 +45,9 @@ fn check_plan(plan: &Value, case: &Value) {
     } else {
         assert_eq!(
             array(&plan["cc"]),
-            ["briar@example.invalid", "celyn@example.invalid"]
+            ["briar@example.invalid", "celyn@example.invalid"],
+            "{}",
+            case["name"]
         );
         assert!(plan.get("excluded_cc").is_none());
     }
@@ -71,15 +73,14 @@ fn shared_cc_history_planning() -> Result<()> {
                 .unwrap()
                 .push(thread.clone());
         }
-        if let Some(message) = case.get("message") {
+        let messages = case
+            .get("message")
+            .map_or_else(|| array(&case["messages"]), std::slice::from_ref);
+        if !messages.is_empty() {
             let history = &mut input["rows"][0]["data"]["mailbox_history"];
             history["complete"] = true.into();
-            history["messages"] = vec![message.clone()].into();
-            history["recipient_addresses"]["briar@example.invalid"] = vec![
-                string("briar@example.invalid"),
-                string("prior@example.invalid"),
-            ]
-            .into();
+            history["messages"] = messages.to_vec().into();
+            history["recipient_addresses"] = fixture["recipient_addresses"].clone();
         }
         let edits = plan(&input)?;
         check_plan(&edits[0]["selection"]["converted_firstcontact"], case);

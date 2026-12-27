@@ -1013,13 +1013,24 @@ impl<'a> CcHistory<'a> {
             if truth(&message["isDraft"]) || message["direction"] == "draft" {
                 continue;
             }
-            let reason = match (s(&message["folder"]), s(&message["direction"])) {
-                ("sentitems", _) | ("", "outgoing") => SENT_HISTORY,
-                ("inbox", _) | ("", "incoming") => INBOX_HISTORY,
+            let addresses = array(&message["addresses"]);
+            match (s(&message["folder"]), s(&message["direction"])) {
+                ("sentitems", _) | ("", "outgoing") => {
+                    for address in addresses {
+                        history.insert(registry::address(address), SENT_HISTORY);
+                    }
+                }
+                ("inbox", _) | ("", "incoming") => {
+                    // The participant search also matches To and Cc. Preflight
+                    // checks Sent first and only counts Inbox for the sender.
+                    let sender = &message["sender"];
+                    if addresses.contains(sender) {
+                        history
+                            .entry(registry::address(sender))
+                            .or_insert(INBOX_HISTORY);
+                    }
+                }
                 _ => continue,
-            };
-            for address in array(&message["addresses"]) {
-                history.insert(registry::address(address), reason);
             }
         }
         // A second Cc may fail after the first-contact link has moved on.
@@ -1064,7 +1075,10 @@ impl<'a> CcHistory<'a> {
             if truth(&record["relationship"]["last_reply"]) {
                 return Some("registry-last-reply");
             }
-            if !array(&record["hub"]["threads"]).is_empty() {
+            if array(&record["hub"]["threads"])
+                .iter()
+                .any(|thread| registry::owns_hub_thread(aliases, record, thread))
+            {
                 return Some("registry-hub-thread");
             }
         }
@@ -1282,13 +1296,17 @@ fn select(
         if reasons.iter().any(|reason| reason != INDEX_REASON) {
             continue;
         }
-        let history_reason = history.reason(p, &observed);
+        let exclusion = match history.reason(p, &observed) {
+            Some(reason) => Some(reason),
+            None if !reasons.is_empty() => Some(INDEX_REASON),
+            None => registry::active_thread(p, tables)?.then_some("registry-active-thread"),
+        };
         seen.insert(s(&p["id"]));
-        if history_reason.is_some() || !reasons.is_empty() || registry::active_thread(p, tables)? {
+        if let Some(reason) = exclusion {
             excluded_cc.push(object([
                 ("email", string(a)),
                 ("name", p["name"].clone()),
-                ("reason", string(history_reason.unwrap_or(INDEX_REASON))),
+                ("reason", string(reason)),
             ]));
         } else if pending.contains(a) {
             pending_coauthor = true;

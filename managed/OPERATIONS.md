@@ -187,16 +187,26 @@ To contains the paper's authors who participate in the thread. Cc contains the
 remaining eligible paper coauthors with verified addresses and no recorded
 correspondence, including correspondence about a different paper. For Cc
 the planner checks all registered aliases. A `relationship.last_sent` or
-`relationship.last_reply` date alone is enough, as is a `hub.threads` entry
-even on a closed thread. The planner also checks existing registry gates,
-thread records with `last_out` or `last_in`, and Sent or Inbox observations
-in the first contact's saved mailbox history. Drafts alone do not establish
-correspondence. These checks leave To selection and delivery preflight
-unchanged.
+`relationship.last_reply` date alone is enough. A `hub.threads` entry counts
+even on a closed thread if its `correspondent_email` belongs to the contact.
+When that field is absent, the planner uses the contact row's email. It also
+checks registry gates and thread records with `last_out` or `last_in`.
+
+In the first contact's saved mailbox history, any matched address on a Sent
+message counts. An Inbox message counts only for the address in its `sender`
+field. An author who appears only in To or Cc on that message remains
+eligible. If both folders match the same address, Sent takes precedence.
+Drafts and older Inbox snapshots without a sender do not establish
+correspondence. To selection and fresh delivery preflight are unchanged.
 
 When the planner drops a coauthor for history, the new reply's
 `request.inputs.converted_firstcontact.excluded_cc` lists their `email`,
 `name` and `reason`. The field is absent when there are no such exclusions.
+The planner records `registry-active-thread` when an active thread is the
+only reason for exclusion. An ordinary registry preflight block retains
+`already-contacted-use-the-existing-thread` unless the planner has a more
+specific history reason.
+
 The drafter may credit these authors in the text. Keep them out of the
 salutation and recipient lists. They remain in `author_emails` so hydration
 can hold the conversion if a paper author in the conversation is missing

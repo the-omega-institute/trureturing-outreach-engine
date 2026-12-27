@@ -324,10 +324,10 @@ class PaperHeldConversionTests(unittest.TestCase):
                     tables['threads']['lines'].append(case['thread'])
                 root, ledger, config = self.fixture_ledger(tables)
                 prior = self.held(ledger, 'invented-held', CC_HISTORY['inputs'])
-                if 'message' in case:
-                    history = {'complete': True, 'messages': [case['message']],
-                               'recipient_addresses': {'briar@example.invalid': ['briar@example.invalid',
-                                                                                'prior@example.invalid']}}
+                messages = [case['message']] if 'message' in case else case.get('messages', [])
+                if messages:
+                    history = {'complete': True, 'messages': messages,
+                               'recipient_addresses': CC_HISTORY['recipient_addresses']}
                     ledger.tasks.update(prior['id'], prior['revision'], 'held',
                                         {**prior['data'], 'mailbox_history': history})
                 self.tick(root, ledger, config)

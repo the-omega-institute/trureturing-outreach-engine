@@ -428,9 +428,15 @@ class Tasks:
                 self.db.execute('SELECT generation FROM temp.task_rows_version').fetchone()[0],
                 self.db.execute('PRAGMA data_version').fetchone()[0])
     def get(self,task_id):
-        row=self.db.execute('SELECT rowid AS queue_order,* FROM tasks WHERE id=?',(task_id,)).fetchone()
-        require(row is not None,'Unknown task')
-        return self._decode(row)
+        row = self.find(task_id)
+        require(row is not None, 'Unknown task')
+        return row
+
+    def find(self, task_id):
+        """Let callers distinguish a missing link from a missing initial task."""
+        row = self.db.execute('SELECT rowid AS queue_order,* FROM tasks WHERE id=?', (task_id,)).fetchone()
+        return self._decode(row) if row is not None else None
+
     @staticmethod
     def _decode(row):
         result=dict(row)
@@ -446,6 +452,17 @@ class Tasks:
         marks=','.join('?' for _ in kinds)
         return [self._decode(row) for row in self.db.execute(
             f'SELECT rowid AS queue_order,* FROM tasks WHERE kind IN ({marks}) ORDER BY rowid',kinds)]
+
+    def in_states(self, states, *, kinds=None):
+        """Filter on ledger columns before decoding any request or execution data."""
+        params = list(states)
+        where = 'state IN (' + ','.join('?' for _ in params) + ')'
+        if kinds is not None:
+            kinds = tuple(kinds)
+            where += ' AND kind IN (' + ','.join('?' for _ in kinds) + ')'
+            params.extend(kinds)
+        return [self._decode(row) for row in self.db.execute(
+            f'SELECT rowid AS queue_order,* FROM tasks WHERE {where} ORDER BY rowid', params)]
 
     def counts(self,column='state'):
         require(column in {'state','kind'},'Unknown task count column')

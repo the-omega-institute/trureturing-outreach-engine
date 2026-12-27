@@ -1123,7 +1123,16 @@ The [legacy short-note pin repair](#legacy-short-note-source-pins) below
 covers one missing-path case. In a split checkout the local pool waits for
 the coordinator to replace a queued legacy short-note request before launch.
 
-The pool refreshes its selection when slots open. Both `pool` and `list`
+The pool refreshes its selection when slots open. On the restored snapshot,
+`pool` and `list` read task payloads for `queued` and `credit-wait` rows of the
+requested kinds. The usual unstarted and legacy pin checks still apply.
+`list --failed-local` reads failed rows and checks the suggested exit.
+`run` looks up each requested ID and follows registered revision continuations
+unless `--takeover` targets the failed task itself. For reservation recovery,
+the pool also reads the ID, revision and request hash of every task, including
+tasks outside its selection.
+
+Both `pool` and `list`
 (including `list --failed-local`) put `reply`, `research` and `firstcontact`
 first. Next come `mathesis` and `submission`, followed by every `shortnote`
 whose `note_round` is missing or differs from `draft`. Short-note drafts and

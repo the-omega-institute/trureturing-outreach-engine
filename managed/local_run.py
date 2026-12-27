@@ -75,6 +75,7 @@ If the task's revision rule requires a repack, follow that rule instead.
 
 NATIVE = ENGINE_ROOT / 'rust/target/release/outreach-local-run'
 KEYCHAIN_RESTART_STATUS = 75
+LOCAL_STATES = ('queued', 'credit-wait')
 
 
 class ReleaseInputError(RuntimeError):
@@ -111,11 +112,11 @@ RUN_INSTRUCTION=('Read prompt.txt in full and execute that task. Save the final 
                  'new_contact/alias_of). Fix any mismatch before you stop.')
 
 def executable(row):
-    return row['state'] in {'queued', 'credit-wait'} and unstarted(row)
+    return row['state'] in LOCAL_STATES and unstarted(row)
 
 
 def legacy_shortnote(row):
-    return (row['state'] in {'queued', 'credit-wait'} and row['kind'] == 'shortnote'
+    return (row['state'] in LOCAL_STATES and row['kind'] == 'shortnote'
             and 'policy_revision' not in row['request'])
 
 
@@ -154,9 +155,11 @@ def failed_execution_identity(row):
 
 
 def target(rows, task_id, takeover=False, *, tasks=None):
-    by_id = {r['id']: r for r in rows}
-    require(task_id in by_id, 'Unknown task')
-    row = by_id[task_id]
+    # A named run may start at a revising parent or an ineligible task. Look
+    # up each link without applying the pool's state or kind restrictions.
+    lookup = tasks.find if rows is None else {r['id']: r for r in rows}.get
+    row = lookup(task_id)
+    require(row is not None, 'Unknown task')
     if takeover:
         require(failed_local(row), 'Task is not failed with suggested exit local-codex')
         require(not row['data'].get('agent_id') or control.agent_retired(row['data']),
@@ -164,11 +167,11 @@ def target(rows, task_id, takeover=False, *, tasks=None):
         return row
     seen = set()
     while row['state'] == 'revising':
-        require(row['id'] not in seen, 'Continuation cycle')
         seen.add(row['id'])
         child = row['data'].get('continuation_id')
-        require(child in by_id, 'Revision has no queued continuation')
-        row = by_id[child]
+        require(child not in seen, 'Continuation cycle')
+        row = lookup(child) if isinstance(child, str) else None
+        require(row is not None, 'Revision has no queued continuation')
     require(executable(row), 'Task is not unstarted; CMA may already have admitted it')
     require(not awaiting_repin([row], tasks),
             'Legacy shortnote source pin; wait for coordinator re-pin')
@@ -880,11 +883,37 @@ def snapshot(releases, probe=None):
     with tempfile.TemporaryDirectory(prefix='outreach-local-') as folder:
         ledger = read(releases, folder, probe)
         try:
-            rows = ledger.tasks.all()
-            created = dict(ledger.tasks.db.execute('SELECT id, MIN(at) FROM task_events GROUP BY id'))
-            yield ledger, rows, created
+            yield ledger
         finally:
             ledger.tasks.close()  # Never save, ingest or claim from this local copy.
+
+
+def _creation_times(tasks, rows):
+    if not rows:
+        return {}
+    # Bind one array so a large backlog cannot exceed SQLite's parameter limit.
+    return dict(tasks.db.execute("""
+        SELECT id, MIN(at) FROM task_events
+        WHERE id IN (SELECT value FROM json_each(?)) GROUP BY id
+    """, (canonical([r['id'] for r in rows]),)))
+
+
+def _candidates(tasks, kinds, *, failed=False):
+    rows = tasks.in_states(('failed',) if failed else LOCAL_STATES, kinds=kinds)
+    created = _creation_times(tasks, rows)
+    if failed:
+        return failed_local_selection(rows, kinds, created)
+    return selection(rows, kinds, created, tasks=tasks)
+
+
+def _pool_selection(tasks, kinds):
+    selected = {r['id']: r for r in _candidates(tasks, kinds)}
+    # Rust reconciles reservations even for tasks that have left the queue
+    # or are outside this pool's kinds. Only the binding is needed for those.
+    current = {task_id: {'task_revision': revision, 'request_hash': request_hash}
+               for task_id, revision, request_hash in tasks.db.execute(
+                   'SELECT id, revision, request_hash FROM tasks ORDER BY rowid')}
+    return selected, current
 
 
 def failure_origin(error):
@@ -990,18 +1019,17 @@ def pool_adapter(args, kinds, releases, opts):
                     ok = None
                     if len(jobs) < args.max_parallel and not cancel.exists():
                         try:
-                            ledger, rows, created = stack.enter_context(snapshot(releases))
+                            ledger = stack.enter_context(snapshot(releases))
                             config = control.load_config(control.ROOT)
                             capacity = control.oracle_capacity_snapshot(ledger.tasks)
-                            selected = {r['id']: r for r in selection(rows, kinds, created, tasks=ledger.tasks)}
-                            current = {r['id']: {'task_revision': r['revision'], 'request_hash': r['request_hash']}
-                                       for r in rows}
+                            selected, current = _pool_selection(ledger.tasks, kinds)
                             ok = True
                         except Exception:
                             ok = False
                     ordered = [{'id': key, 'revision': row['revision']} for key, row in selected.items()]
                     send({'ordered': ordered, 'current': current, 'active': list(jobs), 'staged': staged,
                           'failed': failed, 'snapshot_ok': ok})
+                    del ordered, current
                     failed = []
                     step = json.loads(scheduler.stdout.readline())
                     remaining.clear()
@@ -1028,6 +1056,7 @@ def pool_adapter(args, kinds, releases, opts):
                                 if keychain_stop:
                                     cancel.touch()
                                     break
+                    del selected  # Release unassigned payloads before waiting for the next poll.
                     if keychain_stop:
                         break
                     if step.get('dispatch_feedback') is True:
@@ -1127,28 +1156,28 @@ def list_or_run(args, kinds, opts):
     releases = control.Releases()
     failed = False
     cleanup_error = None
-    def probe(tasks):
-        rows = tasks.all()
+    def targets(tasks):
+        selected = {}
         for task_id in args.task:
-            target(rows, task_id, args.takeover, tasks=tasks)
-    with snapshot(releases, probe if args.action == 'run' else None) as (ledger, rows, created):
+            row = target(None, task_id, args.takeover, tasks=tasks)
+            selected[row['id']] = row
+        return list(selected.values())
+    with snapshot(releases, targets if args.action == 'run' else None) as ledger:
         if args.action == 'list':
-            if args.failed_local:
-                for row in failed_local_selection(rows, kinds, created):
+            for row in _candidates(ledger.tasks, kinds, failed=args.failed_local):
+                if args.failed_local:
                     recovery = row['data'].get('recovery') or {}
                     print(row['id'], row['kind'], recovery.get('error_class', ''),
                           recovery.get('reason', row['data'].get('reason', '')), sep='\t')
-                return
-            for row in selection(rows, kinds, created, tasks=ledger.tasks):
-                print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
+                else:
+                    print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
             return
         config = control.load_config(control.ROOT)
-        selected = {r['id']: r for task_id in args.task
-                    for r in [target(rows, task_id, args.takeover, tasks=ledger.tasks)]}
+        selected = targets(ledger.tasks)
         capacity = control.oracle_capacity_snapshot(ledger.tasks)
         prepared = []
-        candidates = (list(selected.values()) if args.takeover else
-                      selection(list(selected.values()), created=created, tasks=ledger.tasks))
+        candidates = (selected if args.takeover else
+                      selection(selected, created=_creation_times(ledger.tasks, selected), tasks=ledger.tasks))
         for row in candidates:
             try:
                 prepared.append(prepare(row, ledger, config))

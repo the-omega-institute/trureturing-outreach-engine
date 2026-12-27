@@ -1344,9 +1344,10 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
                 .into_iter()
                 .find(|p| line.starts_with(p))
                 .unwrap_or("");
+            // An indented line can continue an echo, never start one.
             echo_prefix = line[prefix.len()..]
                 .split_once(':')
-                .is_some_and(|(name, _)| envelope(name))
+                .is_some_and(|(name, _)| !name.starts_with([' ', '\t']) && envelope(name))
                 .then_some(prefix);
             echo_prefix.is_none()
         });
@@ -1359,8 +1360,11 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
         .into_iter()
         .flatten()
         .map(|(_, v)| s(v));
-    // A server may report the base mailbox for a tagged recipient. Keep
-    // this one-way expansion local to notice matching, outside the plan.
+    // A server may add, remove or change a plus tag. Compare base mailboxes
+    // only for notices, preserving literal matches and the reviewed plan.
+    static REPORTED_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"\+[\w.!#$%&'*+/=?^`{|}~-]+@").expect("reported recipient plus tag")
+    });
     let untagged: Vec<_> = planned
         .iter()
         .filter_map(|a| {
@@ -1369,16 +1373,20 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
             (!name.is_empty() && !tag.is_empty()).then(|| format!("{name}@{domain}"))
         })
         .collect();
+    let mentions = |text: &str| {
+        planned
+            .iter()
+            .map(s)
+            .chain(untagged.iter().map(String::as_str))
+            .any(|address| whole_address(text, address))
+    };
     body.chain(headers)
         .chain(dsn)
         .filter(|value| value.contains('@'))
         .any(|value| {
             let text = casefold(value);
-            planned
-                .iter()
-                .map(s)
-                .chain(untagged.iter().map(String::as_str))
-                .any(|address| whole_address(&text, address))
+            mentions(&text)
+                || (text.contains('+') && mentions(&REPORTED_TAG.replace_all(&text, "@")))
         })
 }
 

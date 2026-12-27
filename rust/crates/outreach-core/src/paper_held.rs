@@ -1467,7 +1467,9 @@ mod tests {
                 "x.briar@example.invalid x_briar@example.invalid x-briar@example.invalid x+briar@example.invalid",
                 true,
             ),
-            ("briar+other@example.invalid", true),
+            ("x.briar+other@example.invalid", true),
+            ("briar+other@example.invalid.example.invalid", true),
+            ("Cc: briar+other@example.invalid", true),
             ("Cc: briar@example.invalid\r\n\t<new@example.invalid>", true),
             (">Cc: briar@example.invalid,\n> <new@example.invalid>", true),
             (
@@ -1482,6 +1484,19 @@ mod tests {
                 "Cc: new@example.invalid\nDiagnostic-Code: smtp;\n\t552 briar@example.invalid",
                 false,
             ),
+            (
+                "\tTo: old@example.invalid\n\tnew@example.invalid: 552 mailbox full",
+                false,
+            ),
+            (
+                ">   To: old@example.invalid\r\n>   new@example.invalid: 552 mailbox full",
+                false,
+            ),
+            (
+                ">\tCc: old@example.invalid\n>\tnew@example.invalid: 552 mailbox full",
+                false,
+            ),
+            ("briar+other@example.invalid", false),
             ("Unknown user: 'briar@example.invalid'", false),
             ("Quota exceeded: [BRIAR+NOTE@example.invalid]", false),
             ("Mailbox 'new@example.invalid' has been disabled", false),

@@ -160,6 +160,12 @@
     {"name": "diagnostic with apostrophe contradicts header", "cc": "fin'old@example.invalid", "patch": {
       "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
       "internetMessageHeaders": [{"name": "Final-Recipient", "value": "rfc822; old@example.invalid"}],
-      "body": {"contentType": "text", "content": "Your message to <fin'old@example.invalid> couldn't be delivered."}}}
+      "body": {"contentType": "text", "content": "Your message to <fin'old@example.invalid> couldn't be delivered."}}},
+    {"name": "indented To before an indented mailbox failure", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n  To: old@example.invalid\n  briar@example.invalid: 552 mailbox full"}}},
+    {"name": "planned Cc reported with a plus tag", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n552 briar+x@example.invalid: Mailbox full"}}}
   ]
 }

@@ -85,10 +85,11 @@ inbound delivery failure only when all three checks pass.
 3. The recipient is absent from both the reviewed To and Cc lists. If the
    body or a diagnostic header contains any complete address on either list,
    keep the notice, even when the provider names only one failed recipient
-   in its structured fields. A report of `name@example.invalid` also counts
-   for a planned `name+tag@example.invalid`. Ignore echoed original headers
-   such as `To`, `Cc` and `Received`, including quoted copies and their
-   folded continuation lines.
+   in its structured fields. For this check only, ignore plus tags on both
+   the planned and reported addresses. Ignore echoed original headers such
+   as `To`, `Cc` and `Received` and their folded continuation lines. A field
+   name must start in column zero after any quote prefix. An indented
+   `To:` in a failure list cannot start a folded header.
 
 An excluded notice and any attached original supply no participants, reply
 anchor, research material or quote. Refusal checks cover senders and recipients

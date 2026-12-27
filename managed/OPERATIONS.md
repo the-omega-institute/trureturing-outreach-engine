@@ -77,8 +77,29 @@ the new request and updates those links, the writer combines
 `inputs.user_answers`, deduplicates them and preserves `user_decision_ever`.
 The replacement requires its own review.
 
-**Manual handling is required** if To changes after a draft was saved or
-delivery was attempted, including a rejected attempt. A recipient error
+The same retirement checks apply when fresh delivery preflight finds earlier
+mail for a **Cc** coauthor. The reply must be `held` with
+`data.hold_kind` set to `delivery-terminal`. The entire `data.hold_reason`
+must match `Paper-held recipient ADDRESS: already-contacted-in-sent` or
+`Paper-held recipient ADDRESS: already-contacted-in-inbox`. The address must
+appear in the frozen Cc list and be absent from To. A history block on To
+stays held. Refusals, owner control and other blocks do not trigger this
+recovery. A new review cannot release the held packet.
+
+In the full private `python3 -m managed.control status` output, look in
+`tasks` for the retired reply. Its state becomes `superseded` and
+`data.reason` becomes `planned-recipient-history`. The blocked address is in
+`data.affected_addresses`. The original hold, request, result and review
+stay on this row. Until a reply slot opens, the first contact still points
+to this reply through `data.successor` and shows
+`data.paper_held_reply_outcome` as `superseded`. After staging, follow
+`data.successor` to the new queued reply. Its plan omits the blocked Cc
+even if the registry has no record of that exchange. If another Cc later
+fails, earlier mailbox exclusions for this source still apply. Keep these
+addresses and the full status output private.
+
+**Manual handling is required** for a To or Cc correction after a draft was
+saved or delivery was attempted, including a rejected attempt. A recipient error
 can persist on subsequent ticks. Preserve the draft ID, revision intent,
 attempt key and send journal. Reconcile Drafts and Sent against the original
 handles before considering a new letter. If delivery remains uncertain,
@@ -112,10 +133,20 @@ inbound delivery failure only when all three checks pass.
    body or a diagnostic header contains any complete address on either list,
    keep the notice, even when the provider names only one failed recipient
    in its structured fields. For this check only, ignore plus tags on both
-   the planned and reported addresses. Ignore echoed original headers such
-   as `To`, `Cc` and `Received` and their folded continuation lines. A field
-   name must start in column zero after any quote prefix. An indented
-   `To:` in a failure list cannot start a folded header.
+   the planned and reported addresses, including an empty tag such as
+   `briar+@example.invalid`.
+
+The notice check skips echoed original headers such as `To`, `Cc` and
+`Received` and their folded lines. In the body, a field name must start in
+column zero. For quoted lines the check ignores whitespace before the
+first `>` and removes **one** `>` and at most one following ASCII space.
+Any remaining indentation, including Unicode whitespace, or a second `>`
+prevents a field from opening. A fold must start with an ASCII space or
+tab after accounting for the quote marker. A folded `To`, `Cc`, `Bcc` or
+`Reply-To` line containing a 4xx or 5xx SMTP failure code or an enhanced
+failure status such as `5.2.2` is checked for planned recipients. This
+exception does not apply to `Received`. These rules err toward keeping
+the notice and holding for review, never toward sending.
 
 An excluded notice and any attached original supply no participants, reply
 anchor, research material or quote. Refusal checks cover senders and recipients
@@ -153,9 +184,35 @@ For a converted paper-held reply, use `inputs.converted_firstcontact.to` and
 precedence over P24's ordinary reply-all rule. The coordinator returns a result
 with different To or Cc recipients for revision before independent review.
 To contains the paper's authors who participate in the thread. Cc contains the
-remaining eligible paper coauthors with verified addresses. Hydration holds
-the conversion when the conversation contains a paper author omitted from
-To. When our Sent letter is latest, its Message-ID anchors the follow-up.
+remaining eligible paper coauthors with verified addresses and no recorded
+correspondence, including correspondence about a different paper. For Cc
+the planner checks all registered aliases. A `relationship.last_sent` or
+`relationship.last_reply` date alone is enough. A `hub.threads` entry counts
+even on a closed thread if its `correspondent_email` belongs to the contact.
+When that field is absent, the planner uses the contact row's email. It also
+checks registry gates and thread records with `last_out` or `last_in`.
+
+In the first contact's saved mailbox history, any matched address on a Sent
+message counts. An Inbox message counts only for the address in its `sender`
+field. An author who appears only in To or Cc on that message remains
+eligible. If both folders match the same address, Sent takes precedence.
+Drafts and older Inbox snapshots without a sender do not establish
+correspondence. To selection and fresh delivery preflight are unchanged.
+
+When the planner drops a coauthor for history, the new reply's
+`request.inputs.converted_firstcontact.excluded_cc` lists their `email`,
+`name` and `reason`. The field is absent when there are no such exclusions.
+The planner records `registry-active-thread` when an active thread is the
+only reason for exclusion. An ordinary registry preflight block retains
+`already-contacted-use-the-existing-thread` unless the planner has a more
+specific history reason.
+
+The drafter may credit these authors in the text. Keep them out of the
+salutation and recipient lists. They remain in `author_emails` so hydration
+can hold the conversion if a paper author in the conversation is missing
+from To.
+
+When our Sent letter is latest, its Message-ID anchors the follow-up.
 Quoting an inbound message requires every recipient to have participated
 in that message at the actual address used. A follow-up to a replacement
 absent from the message keeps the threading headers and omits the quote.

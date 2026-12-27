@@ -83,8 +83,8 @@ def resolve(row, mailbox, ledger, root, history):
         for message in mailbox.recipient_history(recipient):
             require(message.get('id') and message.get('conversationId'),
                     'Mailbox history message lacks a message/conversation identity')
-            participants = {address(v) for v in [message.get('from', {}),
-                            *message.get('toRecipients', []), *message.get('ccRecipients', [])]}
+            sender = address(message.get('from'))
+            participants = {sender, *_recipients(message, 'toRecipients'), *_recipients(message, 'ccRecipients')}
             matched = sorted(participants & set(history['addresses']))
             require(recipient in matched, 'Mailbox history returned a mismatched recipient')
             identity = message['id']
@@ -94,8 +94,8 @@ def resolve(row, mailbox, ledger, root, history):
             metadata = {k: message.get(k) for k in ('id', 'subject', 'conversationId', 'internetMessageId')}
             metadata.update(date=message.get('sentDateTime') or message.get('receivedDateTime')
                             or message.get('createdDateTime'), isDraft=draft,
-                            direction='draft' if draft else ('outgoing' if address(message.get('from', {})) == account else 'incoming'),
-                            folder=message.get('folder'), addresses=matched,
+                            direction='draft' if draft else ('outgoing' if sender == account else 'incoming'),
+                            folder=message.get('folder'), sender=sender, addresses=matched,
                             preview=(message.get('bodyPreview') or '')[:300])
             require(metadata['date'], 'Mailbox history message lacks a date')
             seen[identity] = metadata

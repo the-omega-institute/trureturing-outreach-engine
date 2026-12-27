@@ -8,6 +8,9 @@ pub(crate) const MESSAGE_ID_KEYS: [&str; 4] =
 const INDEX_REASON: &str = "already-contacted-use-the-existing-thread";
 const ABSENT_TO: &str = "plan includes a To author who is absent from the conversation";
 const STALE_PLAN: &str = "planned-address-superseded";
+const RECIPIENT_HISTORY: &str = "planned-recipient-history";
+const SENT_HISTORY: &str = "already-contacted-in-sent";
+const INBOX_HISTORY: &str = "already-contacted-in-inbox";
 
 fn index_contact(reason: &str) -> Option<&str> {
     let (address, reasons) = reason
@@ -427,6 +430,20 @@ fn conversion_enabled(config: &Value) -> bool {
         && config["kinds"]["firstcontact"] == true
 }
 
+// Never parse last_error, which may be truncated or describe a transient failure.
+fn history_block(data: &Value) -> Option<(String, &'static str)> {
+    let (raw, reason) = s(&data["hold_reason"])
+        .strip_prefix(RECIPIENT_BLOCK)?
+        .split_once(": ")?;
+    let reason = [SENT_HISTORY, INBOX_HISTORY]
+        .into_iter()
+        .find(|r| *r == reason)?;
+    if raw != raw.trim() {
+        return None;
+    }
+    Some((registry::email(&string(raw)).ok()?, reason))
+}
+
 /// Retire stale held replies before the writer rereads first-contact revisions.
 /// This operation never selects or stages a first contact.
 pub fn supersessions(input: &Value) -> Result<Value> {
@@ -464,12 +481,33 @@ pub fn supersessions(input: &Value) -> Result<Value> {
             continue;
         }
         let plan = &reply["request"]["inputs"]["converted_firstcontact"];
-        let affected: BTreeSet<_> = array(&plan["to"])
-            .iter()
-            .chain(array(&plan["cc"]))
-            .filter_map(|v| registry::email(v).ok())
-            .filter(|a| changes.contains_key(a))
-            .collect();
+        let (reason, affected) = if data["hold_kind"] == "delivery-terminal"
+            && let Some((address, _)) = history_block(data)
+        {
+            // A To history block is permanent, even if a different address
+            // has since gone stale. Require unambiguous Cc-only membership.
+            let recipients = |key: &str| {
+                array(&plan[key])
+                    .iter()
+                    .map(registry::email)
+                    .collect::<Result<BTreeSet<_>>>()
+            };
+            let (Ok(to), Ok(cc)) = (recipients("to"), recipients("cc")) else {
+                continue;
+            };
+            if to.is_empty() || to.contains(&address) || !cc.contains(&address) {
+                continue;
+            }
+            (RECIPIENT_HISTORY, BTreeSet::from([address]))
+        } else {
+            let stale = array(&plan["to"])
+                .iter()
+                .chain(array(&plan["cc"]))
+                .filter_map(|v| registry::email(v).ok())
+                .filter(|a| changes.contains_key(a))
+                .collect();
+            (STALE_PLAN, stale)
+        };
         if !affected.is_empty() {
             edits.push(object([
                 ("id", reply["id"].clone()),
@@ -477,7 +515,7 @@ pub fn supersessions(input: &Value) -> Result<Value> {
                 (
                     "supersede",
                     object([
-                        ("reason", string(STALE_PLAN)),
+                        ("reason", string(reason)),
                         (
                             "affected_addresses",
                             Value::Array(affected.into_iter().map(string).collect()),
@@ -513,11 +551,12 @@ pub fn plan(input: &Value) -> Result<Value> {
             .filter(|(_, id)| !id.is_empty()),
     );
     let records = array(&tables["threads"]["lines"]);
-    let superseded = replies
+    let superseded: BTreeSet<_> = replies
         .iter()
         .filter(|reply| unsent_superseded(reply) && !truth(&reply["send_pending"]))
         .map(|reply| s(&reply["id"]))
         .collect();
+    let history = CcHistory::new(records, replies, &superseded);
     let rows: Vec<_> = array(&input["rows"])
         .iter()
         .filter(|row| eligible(row, &superseded))
@@ -546,16 +585,8 @@ pub fn plan(input: &Value) -> Result<Value> {
             } else if truth(&row["staging_blocked"]) {
                 continue;
             } else {
-                select(
-                    row,
-                    tables,
-                    config,
-                    &people,
-                    index_contact(s(&row["data"]["reason"])),
-                    &pending,
-                    &changes,
-                )
-                .unwrap_or_else(|err| string(format!("row-error: {err}")))
+                select(row, tables, config, &people, &history, &pending, &changes)
+                    .unwrap_or_else(|err| string(format!("row-error: {err}")))
             };
         if selection.is_string() && selection == row["data"]["paper_held_conversion"] {
             continue;
@@ -613,7 +644,8 @@ pub fn plan(input: &Value) -> Result<Value> {
             if selection.get("successor").is_none() && !previous.is_empty() {
                 let mut sources = Vec::new();
                 for reply in replies.iter().filter(|reply| {
-                    previous.contains(s(&reply["id"])) && reply["data"]["reason"] == STALE_PLAN
+                    previous.contains(s(&reply["id"]))
+                        && matches!(s(&reply["data"]["reason"]), STALE_PLAN | RECIPIENT_HISTORY)
                 }) {
                     sources.push(object([
                         ("id", reply["id"].clone()),
@@ -950,12 +982,119 @@ pub fn recipient_check(input: &Value) -> Value {
     )
 }
 
+// Index thread evidence once for the batch. Only mailbox observations and
+// earlier history blocks depend on the particular first-contact source.
+struct CcHistory<'a> {
+    threaded: BTreeSet<String>,
+    retired: Vec<&'a Value>,
+}
+
+impl<'a> CcHistory<'a> {
+    fn new(threads: &[Value], replies: &'a [Value], superseded: &BTreeSet<&str>) -> Self {
+        // A closed thread need not appear in the active-thread gate.
+        let threaded = threads
+            .iter()
+            .filter(|t| truth(&t["last_in"]) || truth(&t["last_out"]))
+            .flat_map(|t| builders::thread_addresses(t).chain(t.get("correspondent_email")))
+            .map(registry::address)
+            .collect();
+        let retired = replies
+            .iter()
+            .filter(|r| {
+                r["data"]["reason"] == RECIPIENT_HISTORY && superseded.contains(s(&r["id"]))
+            })
+            .collect();
+        Self { threaded, retired }
+    }
+
+    fn observations(&self, row: &Value) -> BTreeMap<String, &'static str> {
+        let mut history = BTreeMap::new();
+        for message in array(&row["data"]["mailbox_history"]["messages"]) {
+            if truth(&message["isDraft"]) || message["direction"] == "draft" {
+                continue;
+            }
+            let addresses = array(&message["addresses"]);
+            match (s(&message["folder"]), s(&message["direction"])) {
+                ("sentitems", _) | ("", "outgoing") => {
+                    for address in addresses {
+                        history.insert(registry::address(address), SENT_HISTORY);
+                    }
+                }
+                ("inbox", _) | ("", "incoming") => {
+                    // The participant search also matches To and Cc. Preflight
+                    // checks Sent first and only counts Inbox for the sender.
+                    let sender = &message["sender"];
+                    if addresses.contains(sender) {
+                        history
+                            .entry(registry::address(sender))
+                            .or_insert(INBOX_HISTORY);
+                    }
+                }
+                _ => continue,
+            }
+        }
+        // A second Cc may fail after the first-contact link has moved on.
+        // Use the same source keys that group duplicate first contacts.
+        let keys = source_keys(&row["request"]["inputs"]);
+        for reply in &self.retired {
+            let prior = &reply["request"]["inputs"]["converted_firstcontact"];
+            if reply["id"] != row["data"]["successor"]
+                && prior["task_id"] != row["id"]
+                && keys.is_disjoint(&source_keys(prior))
+            {
+                continue;
+            }
+            let block = history_block(&reply["data"]);
+            for value in array(&reply["data"]["affected_addresses"]) {
+                let address = registry::address(value);
+                let reason = block
+                    .as_ref()
+                    .filter(|(a, _)| *a == address)
+                    .map_or(RECIPIENT_HISTORY, |(_, reason)| *reason);
+                history.insert(address, reason);
+            }
+        }
+        history
+    }
+
+    fn reason(
+        &self,
+        person: &Value,
+        observed: &BTreeMap<String, &'static str>,
+    ) -> Option<&'static str> {
+        let aliases = array(&person["emails"]);
+        if let Some(reason) = aliases.iter().find_map(|a| observed.get(s(a))) {
+            return Some(*reason);
+        }
+        // A relationship date or a hub thread is enough for Cc even without
+        // the message ID or receipt required by ordinary registry preflight.
+        for record in array(&person["records"]) {
+            if truth(&record["relationship"]["last_sent"]) {
+                return Some("registry-last-sent");
+            }
+            if truth(&record["relationship"]["last_reply"]) {
+                return Some("registry-last-reply");
+            }
+            if array(&record["hub"]["threads"])
+                .iter()
+                .any(|thread| registry::owns_hub_thread(aliases, record, thread))
+            {
+                return Some("registry-hub-thread");
+            }
+        }
+        aliases
+            .iter()
+            .any(|a| self.threaded.contains(s(a)))
+            .then_some("registry-thread-history")
+    }
+}
+
 fn select(
     row: &Value,
     tables: &Value,
     config: &Value,
     people: &[Value],
-    index: Option<&str>,
+    history: &CcHistory<'_>,
     pending: &BTreeSet<String>,
     changes: &AddressChanges,
 ) -> Result<Value> {
@@ -987,7 +1126,7 @@ fn select(
             }
         }
     }
-    if let Some(a) = index {
+    if let Some(a) = index_contact(s(&row["data"]["reason"])) {
         let address = registry::email(&string(a))?;
         if let Some(p) = person(&address) {
             contacted.insert(s(&p["id"]));
@@ -1137,7 +1276,9 @@ fn select(
             to_addresses.push(string(a));
         }
     }
+    let observed = history.observations(row);
     let mut cc = Vec::new();
+    let mut excluded_cc = Vec::new();
     let mut pending_coauthor = false;
     let mut seen = to_ids;
     for a in &recipients {
@@ -1152,12 +1293,24 @@ fn select(
             continue;
         }
         let reasons = registry::preflight(a, s(&p["name"]), tables, people)?;
-        if reasons.is_empty() && !registry::active_thread(p, tables)? {
-            if pending.contains(a) {
-                pending_coauthor = true;
-                continue;
-            }
-            seen.insert(s(&p["id"]));
+        if reasons.iter().any(|reason| reason != INDEX_REASON) {
+            continue;
+        }
+        let exclusion = match history.reason(p, &observed) {
+            Some(reason) => Some(reason),
+            None if !reasons.is_empty() => Some(INDEX_REASON),
+            None => registry::active_thread(p, tables)?.then_some("registry-active-thread"),
+        };
+        seen.insert(s(&p["id"]));
+        if let Some(reason) = exclusion {
+            excluded_cc.push(object([
+                ("email", string(a)),
+                ("name", p["name"].clone()),
+                ("reason", string(reason)),
+            ]));
+        } else if pending.contains(a) {
+            pending_coauthor = true;
+        } else {
             cc.push(string(a));
         }
     }
@@ -1180,6 +1333,9 @@ fn select(
             ),
         ),
     ]);
+    if !excluded_cc.is_empty() {
+        converted["excluded_cc"] = Value::Array(excluded_cc);
+    }
     for field in [
         "pipeline",
         "result_id",
@@ -1359,6 +1515,9 @@ fn clock(value: &Value) -> i64 {
         })
         .unwrap_or(i64::MIN)
 }
+
+#[cfg(test)]
+mod cc_history_tests;
 
 #[cfg(test)]
 mod tests {

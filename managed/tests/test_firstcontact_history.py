@@ -396,6 +396,16 @@ class FirstcontactHistoryTests(unittest.TestCase):
         self.assertEqual(history['messages'][0]['addresses'], ['b@example.invalid'])
         self.assertEqual(len(self.folder_requests('inbox')), 2)
 
+    def test_inbox_snapshot_keeps_the_sender_separate_from_a_copied_alias(self):
+        message = self.message(recipient='  Alden@EXAMPLE.INVALID  ')
+        message['ccRecipients'] = [addr('alias@example.invalid')]
+        self.graph.rows['inbox'] = [message]
+        history = firstcontact_history.snapshot(self.ledger.tasks.clock)
+        firstcontact_history.resolve({'request': self.req}, self.box, self.ledger, self.root, history)
+        saved, = history['messages']
+        self.assertEqual(saved['sender'], 'alden@example.invalid')
+        self.assertEqual(saved['addresses'], ['alias@example.invalid'])
+
     def test_prior_mail_on_alias_holds_before_drafting_and_forbids_cold_packet(self):
         self.graph.rows['inbox'] = [self.message()]
         row = self.tick(add=True)
@@ -405,6 +415,7 @@ class FirstcontactHistoryTests(unittest.TestCase):
         history = row['data']['mailbox_history']
         self.assertEqual(len(history['messages']), 1)  # shared-address query results deduplicate
         self.assertEqual(history['messages'][0]['direction'], 'incoming')
+        self.assertEqual(history['messages'][0]['sender'], 'alias@example.invalid')
         self.assertEqual(len(history['messages'][0]['preview']), 300)
         self.assertNotIn('PRIVATE FULL BODY', json.dumps(history))
         with patch.object(control, 'ROOT', self.root), self.assertRaises(GateError):

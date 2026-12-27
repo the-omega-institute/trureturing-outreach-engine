@@ -202,8 +202,16 @@ fn predecessor_evidence(evidence: &Value, field: &str, prior: &[Value]) -> bool 
     email(&parsed.as_ref().unwrap_or(evidence)[field]).is_ok_and(|a| prior.contains(&string(a)))
 }
 
+pub(crate) fn owns_hub_thread(aliases: &[Value], record: &Value, thread: &Value) -> bool {
+    let correspondent = thread
+        .get("correspondent_email")
+        .unwrap_or(&record["email"]);
+    aliases.contains(correspondent)
+}
+
 fn contacted_except(person: &Value, prior: &[Value]) -> bool {
-    let included = |a: &Value| array(&person["emails"]).contains(a) && !prior.contains(a);
+    let aliases = array(&person["emails"]);
+    let included = |a: &Value| aliases.contains(a) && !prior.contains(a);
     for row in array(&person["records"]) {
         let rel = &row["relationship"];
         // Ordinary preflight needs a dated ID or receipt. For a replacement,
@@ -249,7 +257,7 @@ fn contacted_except(person: &Value, prior: &[Value]) -> bool {
                 }
                 continue;
             }
-            if !included(t.get("correspondent_email").unwrap_or(&row["email"])) {
+            if !owns_hub_thread(aliases, row, t) {
                 continue;
             }
             if ["last_in", "last_out"].iter().any(|k| {
@@ -299,11 +307,7 @@ pub(crate) fn active_thread_except(
     let mut hub = BTreeMap::new();
     for record in array(&person["records"]) {
         for thread in array(&record["hub"]["threads"]) {
-            if aliases.contains(
-                thread
-                    .get("correspondent_email")
-                    .unwrap_or(&record["email"]),
-            ) {
+            if owns_hub_thread(aliases, record, thread) {
                 hub.insert(s(&thread["id"]), thread);
             }
         }

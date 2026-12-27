@@ -24,6 +24,10 @@ SOURCE_SENTENCE = (
     ' In a separate sentence, introduce trureturing as our AI orchestration system that '
     'connects knowledge and state that this result came from it.'
 )
+EXCLUDED_CC_SENTENCE = (
+    ' You may credit coauthors in inputs.converted_firstcontact.excluded_cc by name in the body. '
+    'Do not address or copy them. Keep their addresses and exclusion reasons out of the letter.'
+)
 
 
 def _native(**fields):
@@ -180,6 +184,7 @@ def _reply_projection(row):
     result = data.get('result')
     return {'id': row['id'], 'revision': row['revision'], 'state': row['state'], 'request': {'inputs': request_inputs},
             'data': {'reason': data.get('reason'), 'thread_inputs': target(data.get('thread_inputs')),
+                     **{key: data[key] for key in ('affected_addresses', 'hold_reason') if key in data},
                      'packet_override': target(data.get('packet_override')),
                      'result': {'packet': target(result.get('packet') if isinstance(result, dict) else None)},
                      'sent_receipt': bool(data.get('sent_receipt')),
@@ -204,6 +209,7 @@ def _supersede_held(ledger, config, tables, held, revision):
             # Preserve evidence keys, including empty receipts, without passing their contents.
             data = dict.fromkeys(row['data'])
             data['hold_kind'] = row['data'].get('hold_kind')
+            data['hold_reason'] = row['data'].get('hold_reason')
             recipients = {key: plan.get(key) for key in ('to', 'cc')}
             replies[task_id] = {'id': task_id, 'revision': row['revision'], 'state': row['state'],
                                 'has_predecessor': task_id in linked,
@@ -331,6 +337,8 @@ def _stage(tasks, old, selection, revisions, root, revision):
     if successor is None:
         converted = selection['converted_firstcontact']
         instructions = INSTRUCTIONS + SOURCE_SENTENCE if converted['cc'] else INSTRUCTIONS
+        if converted.get('excluded_cc'):
+            instructions += EXCLUDED_CC_SENTENCE
         request = build_request(selection['thread_id'], 'reply', instructions, root, revision)
         lineage = [old['id'], selection['thread_id']]
         if previous := old['data'].get('successor'):

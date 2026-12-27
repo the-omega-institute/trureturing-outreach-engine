@@ -236,7 +236,12 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> intake::Mailbox for GraphMail
                     false,
                 )?
                 .into()),
-            Read::Thread(id) => Ok(self.thread(&id, true)?.into()),
+            Read::Thread {
+                conversation,
+                bounce_context,
+            } => Ok(self
+                .research_thread(&conversation, bounce_context.as_ref())?
+                .into()),
             Read::SentSnapshot => Ok(self
                 .sent
                 .as_ref()
@@ -265,7 +270,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> intake::Mailbox for GraphMail
                         !s(&m["conversationId"]).is_empty(),
                         "Sent context has no conversation identity",
                     )?;
-                    Ok(self.thread(s(&m["conversationId"]), false)?.into())
+                    Ok(self.thread(s(&m["conversationId"]))?.into())
                 } else {
                     Ok(Value::Array(vec![]))
                 }
@@ -439,7 +444,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> delivery::Mailbox for GraphMa
             Read::Find { folder, key } => self.find(&folder, &key),
             Read::DraftsFor(a) => self.history(&a, true),
             Read::RecipientHistory(a) => self.history(&a, false),
-            Read::Thread(id) => Ok(self.thread(&id, false)?.into()),
+            Read::Thread(id) => Ok(self.thread(&id)?.into()),
             Read::ConversationMessages(id) => Ok(self.conversation(&id)?.into()),
             Read::Message(id) => self.message(&id),
             Read::SentItems(since) => self.sent_items(since),

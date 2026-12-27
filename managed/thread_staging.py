@@ -293,7 +293,9 @@ def effective_inputs(row):
 @recording.inbound_stage
 def resolve(row, mailbox, ledger, root):
     """Hydrate the reply target and bounded read-only legacy conversations."""
-    from .mailbox import _adapter_method, address, instant, preserve_attachments, reply_source
+    from .mailbox import (GraphMailbox, _adapter_method, address, instant,
+                          preserve_attachments, reply_source)
+    from .paper_held import mailbox_context, without_delivery_failures
     inputs = row['request']['inputs']
     if row['kind'] not in {'reply', 'research'} or not inputs.get('thread_ref') or inputs.get('thread'):
         return None
@@ -309,20 +311,33 @@ def resolve(row, mailbox, ledger, root):
     conversations = list(dict.fromkeys(c for c in located.values() if c is not None))
     require(conversations, 'No known incoming internetMessageId resolves to a conversation')
     require(len(conversations) <= MAX_CONVERSATIONS, 'Historical selection exceeds 3 conversations')
+    converted = inputs.get('converted_firstcontact') is not None
+    bounce_context = mailbox_context(inputs['converted_firstcontact'], root, hydration=True) if converted else None
+    # Graph discovers attachments during the read. Other adapters supply
+    # already materialized messages through the one-argument thread port.
+    options = {'bounce_context': bounce_context} if converted and isinstance(mailbox, GraphMailbox) else {}
+
+    def addresses(messages):
+        return {address(v) for m in messages for v in
+                [m.get('from', {}), *m.get('toRecipients', []), *m.get('ccRecipients', [])]} - {account}
+
     threads = {}
     for c in conversations:
-        messages = mailbox.research_thread(c)
+        messages = mailbox.research_thread(c, **options)
         require(messages and all(m.get('conversationId') == c for m in messages), 'Incomplete or mismatched current conversation')
         require(len(messages) <= MAX_MESSAGES, 'Historical conversation exceeds 100 messages')
         require({i for i, found in located.items() if found == c} <= {m.get('internetMessageId') for m in messages},
                 'Current conversation omitted a referenced message')
-        threads[c] = messages
+        # An excluded notice can still carry a refused sender or recipient.
+        for a in sorted(addresses(messages)):
+            check = preflight(a, root=root, new_outreach=False)
+            require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
+        threads[c] = without_delivery_failures(messages, account, bounce_context, hydration=True)
     all_messages = [m for messages in threads.values() for m in messages]
     if len(threads) == 1:
         require(not any(m.get('isDraft') for m in all_messages), 'A server draft already exists; preserve the user draft')
     incoming = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) != account]
     sent = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) == account]
-    converted = inputs.get('converted_firstcontact') is not None
     if converted:
         sent_ids = message_ids(ref.get('last_out'))
         targets = {located.get(identity) for identity in sent_ids} - {None}
@@ -347,9 +362,6 @@ def resolve(row, mailbox, ledger, root):
     record = inputs.get('thread_record')
     if record is None and not inbound:
         record = thread_record(root, ref['thread_id'])
-    def addresses(messages):
-        return {address(v) for m in messages for v in
-                [m.get('from', {}), *m.get('toRecipients', []), *m.get('ccRecipients', [])]} - {account}
     actual = addresses(thread)
     if converted:
         from .paper_held import check_added
@@ -366,9 +378,6 @@ def resolve(row, mailbox, ledger, root):
         check_added(plan, (), root, phase='hydration', participants=actual, source_recipients=source_recipients)
     if record is not None and source_date == 'receivedDateTime':
         require(address(latest.get('from', {})) in participants(record), 'Latest sender is outside the selected thread correspondents')
-    for a in addresses(all_messages):
-        check = preflight(a, root=root, new_outreach=False)
-        require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
     actual_owners = {p['id'] for p in people(root) if actual & set(p['emails'])}
     if not inbound:
         require(actual_owners <= {row['request']['owner'], *inputs.get('owner_ids', [])},

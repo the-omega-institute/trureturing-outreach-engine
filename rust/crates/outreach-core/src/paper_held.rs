@@ -1,11 +1,13 @@
 //! Selection policy for replacing a held cold letter with a historical reply.
 use crate::{registry, results, validation::require, *};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCHEMA: &str = "outreach.paper-held.v1";
 pub(crate) const MESSAGE_ID_KEYS: [&str; 4] =
     ["internetMessageId", "message_id", "Message-ID", "messageId"];
 const INDEX_REASON: &str = "already-contacted-use-the-existing-thread";
+const ABSENT_TO: &str = "plan includes a To author who is absent from the conversation";
+const STALE_PLAN: &str = "planned-address-superseded";
 
 fn index_contact(reason: &str) -> Option<&str> {
     let (address, reasons) = reason
@@ -179,17 +181,324 @@ fn source_keys(inputs: &Value) -> BTreeSet<(&str, &str)> {
     .collect()
 }
 
+// A key is an unusable address. An NDR alone supplies no replacement.
+type AddressChanges = BTreeMap<String, BTreeSet<String>>;
+
+fn address_changes(people: &[Value]) -> AddressChanges {
+    let mut changes = AddressChanges::new();
+    for person in people {
+        let aliases = array(&person["emails"]);
+        for row in array(&person["records"]) {
+            for entry in array(&row["hub"]["undeliverable_addresses"]) {
+                let old = registry::address(&entry["email"]);
+                if aliases.iter().any(|a| a == &old) {
+                    changes.entry(old).or_default();
+                }
+            }
+            for entry in array(&row["hub"]["superseded_addresses"]) {
+                let old = registry::address(&entry["email"]);
+                // Match registry preflight's person boundary. Only the old
+                // address's own registered row can also supply a link.
+                if !aliases.iter().any(|a| a == &old) {
+                    continue;
+                }
+                let targets = changes.entry(old.clone()).or_default();
+                if old == registry::address(&row["email"]) {
+                    targets.insert(registry::address(&entry["current"]));
+                }
+            }
+        }
+    }
+    changes
+}
+
+// Follow only explicit supersessions to a unique registered address of this author.
+fn current_address<'a>(
+    address: &'a str,
+    person: &Value,
+    changes: &'a AddressChanges,
+) -> Option<&'a str> {
+    if !changes.contains_key(address) {
+        return Some(address);
+    }
+    let mut pending = vec![(address, false)];
+    let mut visiting = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut current = None;
+    while let Some((a, leaving)) = pending.pop() {
+        if leaving {
+            visiting.remove(a);
+            continue;
+        }
+        // A cycle cannot grant participation, even if it also has an exit.
+        if visiting.contains(a) {
+            return None;
+        }
+        if !seen.insert(a) {
+            continue;
+        }
+        // Every hop, including an intermediate address, must be registered
+        // on this person. A path through another contact is never evidence.
+        if !array(&person["records"])
+            .iter()
+            .any(|r| registry::address(&r["email"]) == a)
+        {
+            return None;
+        }
+        if let Some(next) = changes.get(a) {
+            visiting.insert(a);
+            pending.push((a, true));
+            pending.extend(next.iter().map(|target| (target.as_str(), false)));
+        } else if current.is_some() {
+            return None;
+        } else {
+            current = Some(a);
+        }
+    }
+    current
+}
+
+/// Project only the explicit predecessors of the reviewed To addresses.
+/// Recompute from the writer's registry, never from staged or hydrated inputs.
+fn to_predecessors(plan: &Value, people: &[Value], changes: &AddressChanges) -> Result<Value> {
+    let mut sources = object([]);
+    for value in array(&plan["to"]) {
+        let address = registry::email(value)?;
+        if let Some(next) = changes.get(&address) {
+            let reason = if next.is_empty() {
+                "undeliverable-address"
+            } else {
+                "superseded-address"
+            };
+            return Err(Error::new(format!("{RECIPIENT_BLOCK}{address}: {reason}")));
+        }
+        let Some(person) = person_at(people, &address) else {
+            continue;
+        };
+        let prior: Vec<_> = array(&person["records"])
+            .iter()
+            .map(|r| registry::address(&r["email"]))
+            .filter(|old| {
+                old != &address && current_address(old, person, changes) == Some(address.as_str())
+            })
+            .map(string)
+            .collect();
+        if !prior.is_empty() {
+            sources[&address] = prior.into();
+        }
+    }
+    Ok(sources)
+}
+
+/// Use the same live registry projection for hydration and mailbox writes.
+pub(crate) fn bounce_context(plan: &Value, people: &[Value], tables: &Value) -> Result<Value> {
+    off_plan_bounces(plan, people, tables, address_changes(people))
+}
+
+fn off_plan_bounces(
+    plan: &Value,
+    people: &[Value],
+    tables: &Value,
+    mut unavailable: AddressChanges,
+) -> Result<Value> {
+    let mut planned = Vec::new();
+    for key in ["to", "cc"] {
+        let values = plan[key]
+            .as_array()
+            .ok_or_else(|| Error::new("Missing converted recipient plan"))?;
+        for value in values {
+            let address = registry::email(value)?;
+            unavailable.remove(&address);
+            planned.push(string(address));
+        }
+    }
+    // A table-3 sender need not have a table-1 contact. Registration is
+    // independent of whether the refusal currently blocks replies.
+    let registered_senders = people
+        .iter()
+        .chain(array(&tables["refusals"]["refusals"]))
+        .flat_map(|row| array(&row["emails"]))
+        .filter(|email| mailbox::daemon_address(s(email)))
+        .map(registry::address)
+        .collect::<BTreeSet<_>>();
+    Ok(object([
+        ("planned", Value::Array(planned)),
+        (
+            "registered_senders",
+            Value::Array(registered_senders.into_iter().map(string).collect()),
+        ),
+        (
+            "unavailable",
+            Value::Array(unavailable.into_keys().map(string).collect()),
+        ),
+    ]))
+}
+
+pub(crate) fn preflight_context(plan: &Value, tables: &Value) -> Result<Value> {
+    let people = registry::people(tables)?;
+    let changes = address_changes(&people);
+    let predecessors = to_predecessors(plan, &people, &changes)?;
+    let mut context = off_plan_bounces(plan, &people, tables, changes)?;
+    context["reply_refusals"] = registry::reply_refusal_addresses(tables, &people);
+    Ok(object([
+        ("to_predecessors", predecessors),
+        ("bounce_context", context),
+    ]))
+}
+
+/// Keep the observed addresses separate from the replacements. In particular,
+/// these matches confer no permission to quote an individual message.
+fn participating_predecessors(
+    plan: &Value,
+    actual: &BTreeSet<String>,
+    predecessors: &Value,
+) -> Result<Value> {
+    let mut matched = object([]);
+    for address in array(&plan["to"])
+        .iter()
+        .map(s)
+        .filter(|a| !actual.contains(*a))
+    {
+        let prior: Vec<_> = array(&predecessors[address])
+            .iter()
+            .filter(|old| actual.contains(s(old)))
+            .cloned()
+            .collect();
+        require(!prior.is_empty(), format!("{RECIPIENT_BLOCK}{ABSENT_TO}"))?;
+        matched[address] = prior.into();
+    }
+    Ok(matched)
+}
+
+/// Both Graph adapters provide the non-draft participants and the anchor's
+/// recipients. A replacement is new to the mailbox even on an existing thread.
+pub fn recipient_exception(
+    plan: &Value,
+    packet: &Value,
+    anchor: &BTreeSet<String>,
+    participants: &BTreeSet<String>,
+    predecessors: &Value,
+) -> Result<Value> {
+    packet_recipients(plan, packet)?;
+    let matched = participating_predecessors(plan, participants, predecessors)?;
+    let recipients: BTreeSet<_> = array(&plan["to"])
+        .iter()
+        .chain(array(&plan["cc"]))
+        .map(s)
+        .collect();
+    // Only actual earlier To participants are exempt from first-contact checks.
+    let added: BTreeSet<_> = array(&plan["cc"])
+        .iter()
+        .map(s)
+        .filter(|a| !anchor.contains(*a))
+        .chain(
+            array(&plan["to"])
+                .iter()
+                .map(s)
+                .filter(|a| !participants.contains(*a)),
+        )
+        .collect();
+    let removed: Vec<_> = anchor
+        .iter()
+        .filter(|a| !recipients.contains(a.as_str()))
+        .map(string)
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut exception = object([
+        ("basis", string("converted-firstcontact")),
+        (
+            "added",
+            Value::Array(added.into_iter().map(string).collect()),
+        ),
+        ("replaced", removed.into()),
+    ]);
+    if truth(&matched) {
+        exception["superseded_to"] = matched;
+    }
+    Ok(exception)
+}
+
+fn conversion_enabled(config: &Value) -> bool {
+    thread_reply(config)
+        && !truth(&config["paused"])
+        && config["kinds"]["reply"] == true
+        && config["kinds"]["firstcontact"] == true
+}
+
+/// Retire stale held replies before the writer rereads first-contact revisions.
+/// This operation never selects or stages a first contact.
+pub fn supersessions(input: &Value) -> Result<Value> {
+    if !conversion_enabled(&input["config"]) {
+        return Ok(Value::Array(vec![]));
+    }
+    let changes = address_changes(&registry::people(&input["tables"])?);
+    let barrier = send_journal::barrier(array(&input["journal_entries"]), false);
+    let mut edits = Vec::new();
+    for reply in array(&input["converted_replies"]) {
+        let data = &reply["data"];
+        if reply["state"] != "held"
+            // Only a direct first-contact link can recover this request
+            // after retirement. A registered continuation belongs to its parent.
+            || reply["has_predecessor"] != true
+            || reply["delivery_attempted"] != false
+            || truth(&reply["send_pending"])
+            || barrier["block_all"] == true
+            || array(&barrier["blocked_tasks"]).contains(&reply["id"])
+            || data["hold_kind"] == "send-journal"
+            || [
+                "draft_intent",
+                "draft_revision_intent",
+                "stale_draft_conflict",
+                "packet_override",
+                "draft_receipt",
+                "sent_receipt",
+                "owner_draft_close",
+                "send_journal_quarantine",
+                "send_journal_retired",
+            ]
+            .iter()
+            .any(|key| data.get(*key).is_some())
+        {
+            continue;
+        }
+        let plan = &reply["request"]["inputs"]["converted_firstcontact"];
+        let affected: BTreeSet<_> = array(&plan["to"])
+            .iter()
+            .chain(array(&plan["cc"]))
+            .filter_map(|v| registry::email(v).ok())
+            .filter(|a| changes.contains_key(a))
+            .collect();
+        if !affected.is_empty() {
+            edits.push(object([
+                ("id", reply["id"].clone()),
+                ("revision", reply["revision"].clone()),
+                (
+                    "supersede",
+                    object([
+                        ("reason", string(STALE_PLAN)),
+                        (
+                            "affected_addresses",
+                            Value::Array(affected.into_iter().map(string).collect()),
+                        ),
+                    ]),
+                ),
+            ]));
+        }
+    }
+    Ok(Value::Array(edits))
+}
+
+/// Select only first-contact rows from the post-supersession snapshot.
 pub fn plan(input: &Value) -> Result<Value> {
     let config = &input["config"];
-    if !thread_reply(config)
-        || truth(&config["paused"])
-        || config["kinds"]["reply"] != true
-        || config["kinds"]["firstcontact"] != true
-    {
+    if !conversion_enabled(config) || array(&input["rows"]).is_empty() {
         return Ok(Value::Array(vec![]));
     }
     let tables = &input["tables"];
     let people = registry::people(tables)?;
+    let changes = address_changes(&people);
     let budget = input["budget"]
         .as_u64()
         .or_else(|| config["automation"]["max_new_tasks_per_tick"].as_u64())
@@ -244,6 +553,7 @@ pub fn plan(input: &Value) -> Result<Value> {
                     &people,
                     index_contact(s(&row["data"]["reason"])),
                     &pending,
+                    &changes,
                 )
                 .unwrap_or_else(|err| string(format!("row-error: {err}")))
             };
@@ -279,6 +589,7 @@ pub fn plan(input: &Value) -> Result<Value> {
             staged += 1;
         }
         if selection.is_object() {
+            let mut previous = BTreeSet::new();
             let predecessors = rows
                 .iter()
                 .filter(|other| {
@@ -287,12 +598,38 @@ pub fn plan(input: &Value) -> Result<Value> {
                             || !keys.is_disjoint(&source_keys(&other["request"]["inputs"])))
                 })
                 .map(|other| {
+                    if other["state"] == "superseded" {
+                        previous.insert(s(&other["data"]["successor"]));
+                    }
                     object([
                         ("id", other["id"].clone()),
                         ("revision", other["revision"].clone()),
                     ])
                 })
                 .collect::<Vec<_>>();
+            // A reply slot can become available several ticks after retirement.
+            // Follow the durable predecessor links, including grouped duplicates.
+            // The writer reads the actual answers only inside the staging transaction.
+            if selection.get("successor").is_none() && !previous.is_empty() {
+                let mut sources = Vec::new();
+                for reply in replies.iter().filter(|reply| {
+                    previous.contains(s(&reply["id"])) && reply["data"]["reason"] == STALE_PLAN
+                }) {
+                    sources.push(object([
+                        ("id", reply["id"].clone()),
+                        ("revision", reply["revision"].clone()),
+                    ]));
+                    if truth(&reply["request"]["inputs"]["user_decision_ever"])
+                        || truth(&reply["data"]["thread_inputs"]["user_decision_ever"])
+                        || truth(&reply["data"]["result"]["packet"]["user_decision_ever"])
+                    {
+                        selection["user_decision_ever"] = true.into();
+                    }
+                }
+                if !sources.is_empty() {
+                    selection["carry_from"] = Value::Array(sources);
+                }
+            }
             covered.extend(predecessors.iter().map(|r| s(&r["id"]).to_owned()));
             selection["predecessors"] = Value::Array(predecessors);
         }
@@ -409,18 +746,23 @@ pub(crate) fn hydration_recipients(
         format!(
             "{RECIPIENT_BLOCK}plan omits a participating paper author from To. Update the thread record and stage a new conversion."
         ),
-    )
+    )?;
+    let predecessors = to_predecessors(plan, people, &address_changes(people))?;
+    participating_predecessors(plan, actual, &predecessors)?;
+    Ok(())
 }
 
 pub fn delivery_keys(
     inputs: &Value,
     added: &Value,
+    superseded_to: &Value,
     reviewed_problems: &Value,
     tables: &Value,
     config: &Value,
     pending: &Value,
 ) -> Result<Vec<String>> {
     let people = registry::people(tables)?;
+    let predecessors = to_predecessors(inputs, &people, &address_changes(&people))?;
     let planned = || array(&inputs["to"]).iter().chain(array(&inputs["cc"]));
     owner_participant_gate(planned().chain(array(added)), tables, &people)?;
     let pending = pending_addresses(pending, &people);
@@ -454,18 +796,42 @@ pub fn delivery_keys(
         if pending.contains(&address) {
             return Err(blocked("pending-send"));
         }
-        if let Some(reason) =
-            registry::preflight(&address, s(&person["name"]), tables, &people)?.first()
-        {
+        // Only an added To with fresh mailbox evidence may carry the old
+        // conversation forward. Cc additions always use the full person.
+        let prior = if array(&inputs["to"]).contains(value) {
+            let prior = array(&superseded_to[&address]);
+            require(
+                !prior.is_empty()
+                    && prior
+                        .iter()
+                        .all(|a| array(&predecessors[&address]).contains(a)),
+                format!("{RECIPIENT_BLOCK}{ABSENT_TO}"),
+            )?;
+            prior
+        } else {
+            &[]
+        };
+        let reasons = registry::preflight_except_history(
+            &address,
+            s(&person["name"]),
+            tables,
+            &people,
+            prior,
+        )?;
+        if let Some(reason) = reasons.first() {
             return Err(blocked(reason));
         }
-        if registry::active_thread(person, tables)? {
+        if registry::active_thread_except(person, tables, prior)? {
             return Err(blocked(INDEX_REASON));
         }
-        keys.insert(outreach_canon::digest(&Value::Array(vec![
-            string("firstcontact-scholar"),
-            person["id"].clone(),
-        ]))?);
+        // A verified replacement To continues the same scholar's original
+        // contact. Its permanent scholar reservation belongs to that letter.
+        if prior.is_empty() {
+            keys.insert(outreach_canon::digest(&Value::Array(vec![
+                string("firstcontact-scholar"),
+                person["id"].clone(),
+            ]))?);
+        }
         for problem in &problems {
             keys.insert(outreach_canon::digest(&Value::Array(vec![
                 string("firstcontact"),
@@ -487,39 +853,101 @@ pub fn delivery_keys(
 
 pub fn recipient_check(input: &Value) -> Value {
     let tables = &input["tables"];
-    let result = if input["phase"] == "thread" {
-        thread_gate(&input["thread"]).map(|()| Vec::new())
-    } else if input["phase"] == "hydration" {
-        registry::people(tables)
+    let addresses = |key: &str| {
+        array(&input[key])
+            .iter()
+            .map(s)
+            .map(str::to_owned)
+            .collect()
+    };
+    let answer = |result: Result<Value>, key: &str| match result {
+        Ok(value) => object([(key, value)]),
+        Err(err) => object([("error", string(err.to_string()))]),
+    };
+    let result = match s(&input["phase"]) {
+        "predecessors" => {
+            return answer(
+                registry::people(tables).and_then(|people| {
+                    to_predecessors(&input["converted"], &people, &address_changes(&people))
+                }),
+                "predecessors",
+            );
+        }
+        "bounce-context" => {
+            return answer(
+                registry::people(tables)
+                    .and_then(|people| bounce_context(&input["converted"], &people, tables)),
+                "context",
+            );
+        }
+        "mailbox-context" => {
+            return answer(preflight_context(&input["converted"], tables), "context");
+        }
+        phase @ ("delivery-failures" | "hydration-failures") => {
+            let messages = array(&input["messages"]);
+            let account = s(&input["account"]);
+            let context = &input["bounce_context"];
+            // Hydration checks the complete conversation against the registry
+            // directly. Fresh reads for writes must use the writer's projection.
+            let checked = if phase == "hydration-failures" {
+                Ok(())
+            } else {
+                mailbox::check_reply_refusals(messages, account, context)
+            };
+            return answer(
+                checked.map(|()| {
+                    Value::Array(
+                        messages
+                            .iter()
+                            .map(|message| {
+                                mailbox::inbound_delivery_failure(message, account, context).into()
+                            })
+                            .collect(),
+                    )
+                }),
+                "failures",
+            );
+        }
+        "preflight" => {
+            return answer(
+                recipient_exception(
+                    &input["converted"],
+                    &input["packet"],
+                    &addresses("anchor"),
+                    &addresses("participants"),
+                    &input["predecessors"],
+                ),
+                "exception",
+            );
+        }
+        "thread" => thread_gate(&input["thread"]).map(|()| Vec::new()),
+        "hydration" => registry::people(tables)
             .and_then(|people| {
                 hydration_recipients(
                     &input["converted"],
                     &input["added"],
-                    &array(&input["participants"])
-                        .iter()
-                        .map(s)
-                        .map(str::to_owned)
-                        .collect(),
+                    &addresses("participants"),
                     &input["source_recipients"],
                     tables,
                     &people,
                 )
             })
-            .map(|()| Vec::new())
-    } else {
-        delivery_keys(
+            .map(|()| Vec::new()),
+        "delivery" => delivery_keys(
             &input["converted"],
             &input["added"],
+            &input["superseded_to"],
             &input["problem_ids"],
             tables,
             &input["config"],
             &input["pending_packets"],
-        )
+        ),
+        _ => Err(Error::new("Unknown paper-held recipient check")),
     };
-    match result {
-        Ok(keys) => object([("keys", Value::Array(keys.into_iter().map(string).collect()))]),
-        Err(err) => object([("error", string(err.to_string()))]),
-    }
+    answer(
+        result.map(|keys| Value::Array(keys.into_iter().map(string).collect())),
+        "keys",
+    )
 }
 
 fn select(
@@ -529,6 +957,7 @@ fn select(
     people: &[Value],
     index: Option<&str>,
     pending: &BTreeSet<String>,
+    changes: &AddressChanges,
 ) -> Result<Value> {
     let frozen = &row["request"]["inputs"];
     let effective = results::effective_inputs(row);
@@ -691,13 +1120,16 @@ fn select(
     let mut to_addresses = Vec::new();
     for a in to {
         let p = person(&a).expect("selected registered correspondent");
+        let Some(a) = current_address(&a, p, changes) else {
+            return Ok(string("planned-address-unavailable"));
+        };
         if owner_controlled(p, tables) {
             return Ok(string("owner-controlled-addressee"));
         }
-        if pending.contains(&a) {
+        if pending.contains(a) {
             return Ok(string("pending-send"));
         }
-        let reasons = registry::preflight(&a, s(&p["name"]), tables, people)?;
+        let reasons = registry::preflight(a, s(&p["name"]), tables, people)?;
         if refused(&reasons) {
             return Ok(string("refused-addressee"));
         }
@@ -710,6 +1142,9 @@ fn select(
     let mut seen = to_ids;
     for a in &recipients {
         let Some(p) = person(a) else { continue };
+        let Some(a) = current_address(a, p, changes) else {
+            continue;
+        };
         if seen.contains(s(&p["id"]))
             || delivery::home_recipient(a, config)
             || owner_controlled(p, tables)
@@ -928,6 +1363,466 @@ fn clock(value: &Value) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn supersession_chain() -> Result<Value> {
+        outreach_canon::parse(
+            r#"{
+            "converted":{"to":["new@example.invalid"],"cc":[]},
+            "participants":["old@example.invalid"],
+            "tables":{"refusals":{"refusals":[]},"contacts":{"contacts":[
+                {"id":"old","email":"old@example.invalid","name":"Alden Rowan",
+                 "relationship":{"aliases":["new@example.invalid","mid@example.invalid"]},
+                 "hub":{"undeliverable_addresses":[{"email":"old@example.invalid"}],
+                    "superseded_addresses":[{"email":"old@example.invalid","current":"mid@example.invalid"}]}},
+                {"id":"mid","email":"mid@example.invalid","name":"Alden Rowan",
+                 "hub":{"superseded_addresses":[{"email":"mid@example.invalid","current":"new@example.invalid"}]}},
+                {"id":"new","email":"new@example.invalid","name":"Alden Rowan"}
+            ]}}
+        }"#,
+        )
+    }
+
+    #[test]
+    fn only_known_off_plan_failures_can_be_omitted() -> Result<()> {
+        let mut input = supersession_chain()?;
+        let account = "sender@example.invalid";
+        let mut notice = outreach_canon::parse(
+            r#"{
+                "from":{"emailAddress":{"address":"Mailer-Daemon@example.invalid"}},
+                "internetMessageHeaders":[{"name":"X-Failed-Recipients","value":"OLD@example.invalid"}]
+            }"#,
+        )?;
+        let omitted = |message: &Value, context: &Value| {
+            mailbox::inbound_delivery_failure(message, account, context)
+        };
+        for keep in ["undeliverable_addresses", "superseded_addresses"] {
+            let mut tables = input["tables"].clone();
+            let hub = &mut tables["contacts"]["contacts"][0]["hub"];
+            *hub = object([(keep, hub[keep].clone())]);
+            let people = registry::people(&tables)?;
+            let context = bounce_context(&input["converted"], &people, &tables)?;
+            assert!(omitted(&notice, &context), "{keep}");
+            for key in ["to", "cc"] {
+                let mut plan = input["converted"].clone();
+                plan[key] = vec![string("OLD@example.invalid")].into();
+                assert!(
+                    !omitted(&notice, &bounce_context(&plan, &people, &tables)?),
+                    "{key}"
+                );
+            }
+        }
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let context = &context["bounce_context"];
+        assert!(!omitted(&notice, &Value::Null));
+        let mut incomplete = context.clone();
+        incomplete["planned"] = Value::Null;
+        assert!(!omitted(&notice, &incomplete));
+        assert!(!mailbox::inbound_delivery_failure(
+            &notice,
+            "mailer-daemon@example.invalid",
+            context
+        ));
+        notice["isDraft"] = true.into();
+        assert!(!omitted(&notice, context));
+        notice["isDraft"] = false.into();
+        notice["from"]["emailAddress"]["address"] = string("postmaster+news@example.invalid");
+        assert!(!omitted(&notice, context));
+        notice["from"]["emailAddress"]["address"] = string("postmaster@example.invalid");
+        input["tables"]["contacts"]["contacts"][0]["relationship"]["aliases"]
+            .as_array_mut()
+            .unwrap()
+            .push(string("postmaster@example.invalid"));
+        let registered = preflight_context(&input["converted"], &input["tables"])?;
+        assert!(!omitted(&notice, &registered["bounce_context"]));
+        Ok(())
+    }
+
+    #[test]
+    fn planned_addresses_must_be_whole_tokens_outside_echoed_headers() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["converted"]["cc"] = vec![string("Briar+Note@example.invalid")].into();
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let context = &context["bounce_context"];
+        let mut notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"postmaster@example.invalid"}},
+            "internetMessageHeaders":[{"name":"X-Failed-Recipients","value":"old@example.invalid"},
+                                      {"name":"Cc","value":"new@example.invalid"}]
+        }"#,
+        )?;
+        for (body, omit) in [
+            (
+                "To: new@example.invalid\r\nCc: Briar+Note@example.invalid",
+                true,
+            ),
+            (
+                "From: new@example.invalid\nReceived: for <new@example.invalid>",
+                true,
+            ),
+            (
+                "anew@example.invalid fin'new@example.invalid note+new@example.invalid",
+                true,
+            ),
+            (
+                "x.briar@example.invalid x_briar@example.invalid x-briar@example.invalid x+briar@example.invalid",
+                true,
+            ),
+            ("x.briar+other@example.invalid", true),
+            ("briar+other@example.invalid.example.invalid", true),
+            ("Cc: briar+other@example.invalid", true),
+            ("Cc: briar@example.invalid\r\n\t<new@example.invalid>", true),
+            (">Cc: briar@example.invalid,\n> <new@example.invalid>", true),
+            (
+                "Received: by mx.example.invalid\r for <new@example.invalid>",
+                true,
+            ),
+            (
+                "Cc: briar@example.invalid\nSubject: 552 new@example.invalid",
+                false,
+            ),
+            (
+                "Cc: new@example.invalid\nDiagnostic-Code: smtp;\n\t552 briar@example.invalid",
+                false,
+            ),
+            (
+                "\tTo: old@example.invalid\n\tnew@example.invalid: 552 mailbox full",
+                false,
+            ),
+            (
+                ">   To: old@example.invalid\r\n>   new@example.invalid: 552 mailbox full",
+                false,
+            ),
+            (
+                ">\tCc: old@example.invalid\n>\tnew@example.invalid: 552 mailbox full",
+                false,
+            ),
+            ("briar+other@example.invalid", false),
+            ("Unknown user: 'briar@example.invalid'", false),
+            ("Quota exceeded: [BRIAR+NOTE@example.invalid]", false),
+            ("Mailbox 'new@example.invalid' has been disabled", false),
+            ("Rejected: new@example.invalid.", false),
+            ("552: <new@example.invalid>: Mailbox full", false),
+        ] {
+            notice["body"]["content"] = string(body);
+            assert_eq!(
+                mailbox::inbound_delivery_failure(&notice, "sender@example.invalid", context),
+                omit,
+                "{body}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_original_cc_matches_the_same_unfolded_header() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["converted"]["cc"] =
+            outreach_canon::parse(r#"["briar@example.invalid","corin@example.invalid"]"#)?;
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let mut notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"postmaster@example.invalid"}},
+            "dsn_fields":{"final-recipient":"rfc822; old@example.invalid"}
+        }"#,
+        )?;
+        for fold in [" ", "\r\n\t", "\n ", "\r\t"] {
+            notice["body"]["content"] = string(format!(
+                r#"CC: "briar@example.invalid" <briar@example.invalid>, "corin@example.invalid"{fold}<corin@example.invalid>"#
+            ));
+            assert!(mailbox::inbound_delivery_failure(
+                &notice,
+                "sender@example.invalid",
+                &context["bounce_context"]
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_three_alone_registers_daemon_senders_even_when_replies_are_allowed() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["tables"]["refusals"]["refusals"] = outreach_canon::parse(
+            r#"[
+            {"id":"invented-stop","active":true,"allows_replies":true,
+             "emails":["dara@example.invalid","postmaster@example.invalid"]}
+        ]"#,
+        )?;
+        let notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"Postmaster@example.invalid"}},
+            "dsn_fields":{"final-recipient":"rfc822; old@example.invalid"}
+        }"#,
+        )?;
+        for phase in ["bounce-context", "mailbox-context"] {
+            input["phase"] = string(phase);
+            let result = recipient_check(&input);
+            let context = &result["context"];
+            let context = context.get("bounce_context").unwrap_or(context);
+            assert_eq!(
+                array(&context["registered_senders"]),
+                ["postmaster@example.invalid"]
+            );
+            assert!(array(&context["reply_refusals"]).is_empty());
+            assert!(!mailbox::inbound_delivery_failure(
+                &notice,
+                "sender@example.invalid",
+                context
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn undeliverable_records_only_affect_their_own_person() -> Result<()> {
+        let mut input = supersession_chain()?;
+        let old = string("old@example.invalid");
+        let records = input["tables"]["contacts"]["contacts"]
+            .as_array_mut()
+            .unwrap();
+        let mut other = object([
+            ("id", string("other")),
+            ("name", string("Briar Vale")),
+            ("email", string("other@example.invalid")),
+        ]);
+        other["hub"] = records[0]["hub"].take();
+        records.push(other);
+        let people = registry::people(&input["tables"])?;
+        assert!(!address_changes(&people).contains_key(s(&old)));
+        assert!(registry::preflight(s(&old), "", &input["tables"], &people)?.is_empty());
+
+        // The registry can legitimately store a bounce on another alias row.
+        input["tables"]["contacts"]["contacts"][1]["hub"]["undeliverable_addresses"] =
+            vec![object([("email", old.clone())])].into();
+        let people = registry::people(&input["tables"])?;
+        assert!(address_changes(&people).contains_key(s(&old)));
+        assert_eq!(
+            registry::preflight(s(&old), "", &input["tables"], &people)?,
+            ["undeliverable-address"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hydration_requires_an_unambiguous_same_person_chain_of_registered_rows() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["phase"] = string("hydration");
+        assert_eq!(recipient_check(&input)["keys"], Value::Array(vec![]));
+        for invalid in [
+            "foreign-hop",
+            "missing-row",
+            "misplaced",
+            "cycle",
+            "ambiguous",
+        ] {
+            let mut candidate = input.clone();
+            let rows = candidate["tables"]["contacts"]["contacts"]
+                .as_array_mut()
+                .unwrap();
+            match invalid {
+                "foreign-hop" => {
+                    rows[0]["relationship"]["aliases"] = vec![string("new@example.invalid")].into()
+                }
+                "missing-row" => {
+                    rows.pop();
+                }
+                "misplaced" => {
+                    rows[2]["hub"] = rows[1]["hub"].take();
+                }
+                "cycle" => rows[1]["hub"]["superseded_addresses"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(object([
+                        ("email", string("mid@example.invalid")),
+                        ("current", string("old@example.invalid")),
+                    ])),
+                "ambiguous" => {
+                    rows[0]["relationship"]["aliases"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(string("other@example.invalid"));
+                    rows[0]["hub"]["superseded_addresses"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(object([
+                            ("email", string("old@example.invalid")),
+                            ("current", string("other@example.invalid")),
+                        ]));
+                    rows.push(object([
+                        ("email", string("other@example.invalid")),
+                        ("id", string("other")),
+                        ("name", string("Alden Rowan")),
+                    ]));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                recipient_check(&candidate)["error"],
+                format!("{RECIPIENT_BLOCK}{ABSENT_TO}"),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_rechecks_participating_links_and_all_aliases_for_owner_and_pending() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["phase"] = string("delivery");
+        input["added"] = input["converted"]["to"].clone();
+        input["superseded_to"]["new@example.invalid"] = input["participants"].clone();
+        assert_eq!(recipient_check(&input)["keys"], Value::Array(vec![]));
+        input["problem_ids"] = vec![string("invented-result")].into();
+        assert_eq!(
+            array(&recipient_check(&input)["keys"]),
+            [outreach_canon::digest(&outreach_canon::parse(
+                r#"["firstcontact","new@example.invalid","invented-result"]"#
+            )?)?]
+        );
+        input["pending_packets"] = outreach_canon::parse(r#"[{"cc":["mid@example.invalid"]}]"#)?;
+        assert!(s(&recipient_check(&input)["error"]).ends_with("pending-send"));
+        input["pending_packets"] = Value::Null;
+        input["tables"]["contacts"]["contacts"][0]["owner_controlled"] = true.into();
+        assert!(s(&recipient_check(&input)["error"]).ends_with("owner-controlled"));
+        input["tables"]["contacts"]["contacts"][0]["owner_controlled"] = false.into();
+        input["tables"]["contacts"]["contacts"][0]["hub"]["superseded_addresses"] = Value::Null;
+        assert!(s(&recipient_check(&input)["error"]).ends_with(ABSENT_TO));
+        Ok(())
+    }
+
+    fn held_conversion() -> Result<Value> {
+        let mut input =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let mut prior = outreach_canon::parse(
+            r#"{"id":"invented-held","kind":"firstcontact","state":"held","revision":2,
+                "data":{"reason":"paper-author-already-contacted"}}"#,
+        )?;
+        prior["request"]["inputs"] = input["inputs"].clone();
+        input["rows"] = vec![prior].into();
+        let mut reply = outreach_canon::parse(
+            r#"{"id":"invented-reply","kind":"reply","state":"held","revision":3,
+                "data":{},"delivery_attempted":false,"has_predecessor":true}"#,
+        )?;
+        reply["request"]["inputs"]["converted_firstcontact"] =
+            plan(&input)?[0]["selection"]["converted_firstcontact"].clone();
+        input["rows"][0]["state"] = string("superseded");
+        input["rows"][0]["data"]["successor"] = reply["id"].clone();
+        input["converted_replies"] = vec![reply].into();
+        Ok(input)
+    }
+
+    #[test]
+    fn held_conversion_replans_only_stale_recipients_once() -> Result<()> {
+        for field in ["to", "cc"] {
+            let mut input = held_conversion()?;
+            let plan_before =
+                input["converted_replies"][0]["request"]["inputs"]["converted_firstcontact"]
+                    .clone();
+            let old = plan_before[field][0].clone();
+            let contacts = input["tables"]["contacts"]["contacts"]
+                .as_array_mut()
+                .unwrap();
+            let current = string("replacement@example.invalid");
+            if field == "to" {
+                contacts[0]["relationship"]["aliases"] = vec![current.clone()].into();
+                contacts[0]["hub"]["superseded_addresses"] = vec![object([
+                    ("email", old.clone()),
+                    ("current", current.clone()),
+                ])]
+                .into();
+                contacts.push(object([
+                    ("id", string("invented-current")),
+                    ("name", contacts[0]["name"].clone()),
+                    ("email", current.clone()),
+                ]));
+            } else {
+                contacts[1]["hub"]["undeliverable_addresses"] =
+                    vec![object([("email", old.clone())])].into();
+            }
+            // Even a complete supersession projection must never change the
+            // shape of staging results or bypass the reply budget.
+            assert!(array(&plan(&input)?).is_empty());
+            let edits = supersessions(&input)?;
+            assert_eq!(array(&edits).len(), 1);
+            assert_eq!(edits[0]["id"], "invented-reply");
+            assert_eq!(edits[0]["revision"], 3);
+            assert_eq!(
+                edits[0]["supersede"]["reason"],
+                "planned-address-superseded"
+            );
+            assert_eq!(array(&edits[0]["supersede"]["affected_addresses"]), [old]);
+
+            input["converted_replies"][0]["state"] = string("superseded");
+            input["converted_replies"][0]["data"]["reason"] =
+                edits[0]["supersede"]["reason"].clone();
+            input["converted_replies"][0]["request"]["inputs"]["user_decision_ever"] = true.into();
+            input["rows"][0]["revision"] = 4.into();
+            assert!(array(&supersessions(&input)?).is_empty());
+            let edits = plan(&input)?;
+            let selection = &edits[0]["selection"];
+            assert_eq!(selection["predecessors"][0]["id"], "invented-held");
+            assert_eq!(selection["predecessors"][0]["revision"], 4);
+            assert_eq!(selection["carry_from"][0]["id"], "invented-reply");
+            assert_eq!(selection["carry_from"][0]["revision"], 3);
+            assert_eq!(selection["user_decision_ever"], true);
+            let fresh = &selection["converted_firstcontact"];
+            if field == "to" {
+                assert_eq!(array(&fresh["to"]), [current]);
+                assert_eq!(fresh["cc"], plan_before["cc"]);
+            } else {
+                assert_eq!(fresh["to"], plan_before["to"]);
+                assert_eq!(array(&fresh["cc"]), &array(&plan_before["cc"])[1..]);
+            }
+            let mut next = input["converted_replies"][0].clone();
+            next["state"] = string("held");
+            next["id"] = string("invented-replacement");
+            next["request"]["inputs"]["converted_firstcontact"] = fresh.clone();
+            input["rows"][0]["data"]["successor"] = next["id"].clone();
+            input["converted_replies"]
+                .as_array_mut()
+                .unwrap()
+                .push(next);
+            assert!(array(&plan(&input)?).is_empty());
+            assert!(array(&supersessions(&input)?).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_conversion_preserves_current_addresses_and_mailbox_effects() -> Result<()> {
+        let mut input = held_conversion()?;
+        assert!(array(&supersessions(&input)?).is_empty());
+        let contacts = &mut input["tables"]["contacts"]["contacts"];
+        contacts[0]["hub"]["undeliverable_addresses"] =
+            vec![object([("email", contacts[0]["email"].clone())])].into();
+        for key in [
+            "draft_intent",
+            "draft_revision_intent",
+            "stale_draft_conflict",
+            "packet_override",
+            "draft_receipt",
+            "sent_receipt",
+            "owner_draft_close",
+            "send_journal_quarantine",
+            "send_journal_retired",
+        ] {
+            let mut protected = input.clone();
+            protected["converted_replies"][0]["data"][key] = Value::Null;
+            assert!(array(&supersessions(&protected)?).is_empty(), "{key}");
+        }
+        for key in ["delivery_attempted", "send_pending"] {
+            let mut protected = input.clone();
+            protected["converted_replies"][0][key] = true.into();
+            assert!(array(&supersessions(&protected)?).is_empty(), "{key}");
+        }
+        let mut unlinked = input.clone();
+        unlinked["converted_replies"][0]["has_predecessor"] = false.into();
+        assert!(array(&supersessions(&unlinked)?).is_empty());
+        for state in ["queued", "owner-draft", "verified", "awaiting-mailbox"] {
+            input["converted_replies"][0]["state"] = string(state);
+            assert!(array(&supersessions(&input)?).is_empty(), "{state}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn conversion_waits_for_open_ordinary_reply_by_thread_or_conversation() -> Result<()> {

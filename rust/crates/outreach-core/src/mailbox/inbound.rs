@@ -67,9 +67,23 @@ pub fn resolve(
         conversations.len() <= 3,
         "Historical selection exceeds 3 conversations",
     )?;
+    let converted = !i["converted_firstcontact"].is_null();
+    let persons = crate::registry::people(&r.environment.tables)?;
+    let bounce_context = converted
+        .then(|| {
+            crate::paper_held::bounce_context(
+                &i["converted_firstcontact"],
+                &persons,
+                &r.environment.tables,
+            )
+        })
+        .transpose()?;
     let mut threads = vec![];
     for conversation in conversations {
-        let messages = box_.read(Read::Thread(s(&conversation).into()))?;
+        let mut messages = box_.read(Read::Thread {
+            conversation: s(&conversation).into(),
+            bounce_context: bounce_context.clone(),
+        })?;
         check(
             truth(&messages)
                 && array(&messages)
@@ -92,6 +106,17 @@ pub fn resolve(
                 }),
             "Current conversation omitted a referenced message",
         )?;
+        // Check the full Graph response before excluding notices from
+        // participants, reply anchors, attachments and research context.
+        for a in contacts(array(&messages), &account) {
+            check(
+                !crate::registry::reply_refusal(&a, "", &r.environment.tables, &persons)?,
+                &format!("Current conversation has an active table-3 refusal: {a}"),
+            )?;
+        }
+        if let (Some(context), Some(rows)) = (&bounce_context, messages.as_array_mut()) {
+            rows.retain(|m| !inbound_delivery_failure(m, &account, context));
+        }
         threads.push((conversation, messages));
     }
     let all: Vec<_> = threads
@@ -112,7 +137,6 @@ pub fn resolve(
         .iter()
         .filter(|m| !truth(&m["isDraft"]) && address(&m["from"]) == account)
         .collect();
-    let converted = !i["converted_firstcontact"].is_null();
     let conversation = if converted {
         let sent_ids: BTreeSet<_> = crate::paper_held::MESSAGE_ID_KEYS
             .into_iter()
@@ -186,7 +210,6 @@ pub fn resolve(
     } else {
         &i["thread_record"]
     };
-    let persons = crate::registry::people(&r.environment.tables)?;
     let actual = contacts(array(&thread), &account);
     if converted {
         let plan = &i["converted_firstcontact"];
@@ -215,12 +238,6 @@ pub fn resolve(
         check(
             participants(frozen).contains(&address(&latest["from"])),
             "Latest sender is outside the selected thread correspondents",
-        )?;
-    }
-    for a in contacts(&all, &account) {
-        check(
-            !crate::registry::reply_refusal(&a, "", &r.environment.tables, &persons)?,
-            &format!("Current conversation has an active table-3 refusal: {a}"),
         )?;
     }
     let mut owners: Vec<_> = persons

@@ -147,7 +147,7 @@ def _delivery_terminal(exc, row, mailbox, packet, queue):
     return False
 
 
-def _mailbox_request(row, tasks):
+def _mailbox_request(row, tasks, root=None):
     from .thread_staging import effective_inputs
     from .owner_drafts import native, context_rows, inbound_context
     request={**row['request'],'inputs':effective_inputs(row)}
@@ -155,6 +155,12 @@ def _mailbox_request(row, tasks):
     request.pop('handled_inbound',None)
     request.pop('blocked_inbound',None)
     request.pop('unresolved_reply_recipients',None)
+    request.pop('to_predecessors', None)
+    request.pop('bounce_context', None)
+    converted = row['request']['inputs'].get('converted_firstcontact')
+    if converted is not None and root is not None:
+        from .paper_held import mailbox_context
+        request.update(mailbox_context(converted, root))
     if row['state']=='owner-draft':
         request['owner_draft']=native('context',rows=context_rows(tasks))
         introductions=context_rows(tasks,kind='firstcontact')
@@ -824,7 +830,7 @@ def _register_reply_evidence(policy, root):
 
 def _revision_preflight(mailbox, row, packet, config, root, old_remote_id, tasks):
     """Repeat the exact registry and mailbox checks used by the first save."""
-    request=_mailbox_request(row, tasks)
+    request=_mailbox_request(row, tasks, root)
     try:
         policy=mailbox.preflight(packet, request, allow_draft_id=old_remote_id)
     except TypeError as exc:
@@ -929,8 +935,11 @@ def _retire_stale_owner_draft(ledger, mailbox, row, packet, config, root):
 
 
 def _revision_error(ledger, row, message):
+    from .paper_held import RECIPIENT_BLOCK
     current=ledger.tasks.get(row['id'])
     data={**current['data'], 'last_error':message[:300]}
+    if data == current['data'] and message.startswith(RECIPIENT_BLOCK):
+        return
     ledger.tasks.update(current['id'], current['revision'], current['state'], data)
     ledger.save()
 
@@ -1118,7 +1127,7 @@ def _recover_held_owner_drafts(ledger, config, root, mailbox, policy, quarantine
             with unit(ledger,'delivery',edit['id'],'held-owner-draft') as ready:
                 if not ready:continue
                 packet=edit['data'].get('packet_override') or edit['data']['result']['packet']
-                mailbox.preflight(packet,_mailbox_request(candidate,tasks))
+                mailbox.preflight(packet,_mailbox_request(candidate,tasks,root))
             tasks.update(edit['id'],edit['revision'],edit['state'],edit['data'])
             recheck.clear(tasks,owner_drafts.RECOVERY_LANE,edit['id'])
         except GateError as exc:
@@ -1369,10 +1378,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         row=_advance_draft_revision(ledger, config, root, mailbox, row)
                     data=dict(row['data'])
                 except Exception as exc:
-                    current=tasks.get(row['id'])
-                    tasks.update(row['id'], current['revision'], current['state'],
-                                 {**current['data'], 'last_error':(str(exc) or type(exc).__name__)[:300]})
-                    ledger.save()
+                    _revision_error(ledger, row, str(exc) or type(exc).__name__)
                     continue
             with unit(ledger,'delivery',row['id'],'mail') as ready:
                 if not ready:continue
@@ -1485,7 +1491,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     refreshed=False
                     def read_preflight():
                         with stage_timing('delivery-preflight-mailbox'):
-                            return mailbox.preflight(packet,_mailbox_request(row,tasks))
+                            return mailbox.preflight(packet,_mailbox_request(row,tasks,root))
                     try:policy=read_preflight()
                     except GateError as exc:
                         if str(exc) != 'Mailbox preflight expired; repeat fresh checks' or not allowed(ledger,'delivery',row['id']):raise
@@ -1561,9 +1567,9 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         if not allowed(ledger,'delivery',row['id']):continue
                         refreshed=True
                         _deterministic_gates(row,root,config)
+                        checking_delivery=row['request']['inputs'].get('converted_firstcontact') is not None
                         policy=read_preflight()
                         if not allowed(ledger,'delivery',row['id']):continue
-                        checking_delivery=True
                         if row['kind'] == 'reply':
                             recipient_keys = paper_held.delivery_keys(row, packet, policy, config, root, tasks)
                         checking_delivery=False
@@ -1597,7 +1603,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     terminal=checking_delivery and _delivery_terminal(exc,row,mailbox,packet,queue)
                     if terminal:
                         data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
-                    tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
+                    if terminal or data != row['data'] or not str(exc).startswith(paper_held.RECIPIENT_BLOCK):
+                        tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
                     from .owner_drafts import defer_held
                     defer_held(tasks,tasks.get(row['id']))
                     _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))

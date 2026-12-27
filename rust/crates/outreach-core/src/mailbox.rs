@@ -26,7 +26,10 @@ pub enum Read {
         since: String,
         through: String,
     },
-    Thread(String),
+    Thread {
+        conversation: String,
+        bounce_context: Option<Value>,
+    },
     SentSnapshot,
     MatchSent {
         message: Value,
@@ -124,6 +127,60 @@ pub(crate) fn failure(m: &Value) -> bool {
             .into_iter()
             .any(|k| headers(m).contains_key(k) || m["dsn_fields"].get(k).is_some())
         || RECIPIENT.is_match(s(&m["body"]["content"]))
+}
+pub(crate) fn daemon_address(address: &str) -> bool {
+    address.trim().split_once('@').is_some_and(|(local, _)| {
+        local.eq_ignore_ascii_case("postmaster") || local.eq_ignore_ascii_case("mailer-daemon")
+    })
+}
+
+/// Check fresh participants before dropping any delivery notices. The
+/// hydration snapshot can predate both a refusal and a newly copied address.
+pub fn check_reply_refusals(
+    messages: &[Value],
+    account: &str,
+    context: &Value,
+) -> outreach_canon::Result<()> {
+    let refused = context["reply_refusals"]
+        .as_array()
+        .filter(|addresses| addresses.iter().all(Value::is_string))
+        .ok_or_else(|| {
+            outreach_canon::Error::new("Missing or invalid reply_refusals list for converted reply")
+        })?;
+    if !refused.is_empty()
+        && let Some(a) = contacts(messages, account)
+            .into_iter()
+            .find(|a| refused.iter().any(|r| r == a))
+    {
+        return Err(outreach_canon::Error::new(format!(
+            "Current conversation has an active table-3 refusal: {a}"
+        )));
+    }
+    Ok(())
+}
+
+/// Inbox triage hints are not grounds to omit mail from a converted reply.
+/// Keep the message unless the writer supplies a complete registry and plan.
+pub fn inbound_delivery_failure(m: &Value, account: &str, context: &Value) -> bool {
+    let from = &m["from"]["emailAddress"]["address"];
+    if truth(&m["isDraft"]) || !daemon_address(s(from)) {
+        return false;
+    }
+    let (Ok(sender), Some(registered), Some(unavailable), Some(planned)) = (
+        crate::registry::email(from),
+        context["registered_senders"].as_array(),
+        context["unavailable"].as_array(),
+        context["planned"].as_array(),
+    ) else {
+        return false;
+    };
+    sender != casefold(account)
+        && !registered.iter().any(|a| a == &sender)
+        && !unavailable.is_empty()
+        && !planned.is_empty()
+        && intake::unique_bounce_recipient(m, account)
+            .is_some_and(|recipient| unavailable.iter().any(|a| a == &recipient))
+        && !intake::mentions_planned_recipient(m, planned)
 }
 pub(crate) fn message_key(m: &Value) -> Value {
     crate::ingest::message_id(&m["internetMessageId"])

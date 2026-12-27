@@ -331,7 +331,9 @@ fn failed(
         d["hold_reason"] = string(&text);
         d["hold_kind"] = string("delivery-terminal");
     }
-    r.update(&row, if terminal { "held" } else { s(&row["state"]) }, d)?;
+    if terminal || d != row["data"] || !text.starts_with(paper_held::RECIPIENT_BLOCK) {
+        r.update(&row, if terminal { "held" } else { s(&row["state"]) }, d)?;
+    }
     let row = r.task(id)?;
     if row["state"] == "owner-draft"
         && !truth(&row["data"]["draft_receipt"])
@@ -705,7 +707,6 @@ fn converted_keys(
     config: &Value,
 ) -> StageResult<Vec<String>> {
     let converted = &row["request"]["inputs"]["converted_firstcontact"];
-    let added = &policy["recipient_exception"]["added"];
     if converted.is_null() {
         return Ok(vec![]);
     }
@@ -723,9 +724,11 @@ fn converted_keys(
         })
         .map(|v| v["packet"].clone())
         .collect();
+    let exception = &policy["recipient_exception"];
     Ok(paper_held::delivery_keys(
         converted,
-        added,
+        &exception["added"],
+        &exception["superseded_to"],
         &packet["problem_ids"],
         tables,
         config,
@@ -788,7 +791,7 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     }
     Ok(())
 }
-fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Value> {
+fn preflight_request(row: &Value, r: &Replay<'_>, tables: &Value) -> outreach_canon::Result<Value> {
     let rows = r.rows("tasks");
     let mut request = row["request"].clone();
     request["inputs"] = results::effective_inputs(row);
@@ -796,6 +799,14 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
     remove(&mut request, "handled_inbound");
     remove(&mut request, "blocked_inbound");
     remove(&mut request, "unresolved_reply_recipients");
+    remove(&mut request, "to_predecessors");
+    remove(&mut request, "bounce_context");
+    let converted = &row["request"]["inputs"]["converted_firstcontact"];
+    if !converted.is_null() {
+        let mut context = paper_held::preflight_context(converted, tables)?;
+        request["to_predecessors"] = context["to_predecessors"].take();
+        request["bounce_context"] = context["bounce_context"].take();
+    }
     if row["state"] == "owner-draft" {
         let projected = rows
             .iter()
@@ -1096,7 +1107,7 @@ fn recover_held_owner_drafts(
             }
             box_.observe(MailboxRead::Preflight {
                 packet: packet(&candidate),
-                request: preflight_request(&candidate, r)?,
+                request: preflight_request(&candidate, r, &r.environment.tables)?,
                 allow_draft: None,
             })?;
             r.update(&row, s(&edit["state"]), data)?;
@@ -1629,15 +1640,16 @@ fn advance_inner(
                 )?;
                 data = row["data"].clone();
             }
-            let request = preflight_request(&row, r)?;
             checking = true;
             let mut refreshed = false;
-            let read = || MailboxRead::Preflight {
-                packet: p.clone(),
-                request: request.clone(),
-                allow_draft: None,
+            let read = |row: &Value, r: &Replay<'_>, tables: &Value| -> StageResult<_> {
+                Ok(MailboxRead::Preflight {
+                    packet: p.clone(),
+                    request: preflight_request(row, r, tables)?,
+                    allow_draft: None,
+                })
             };
-            let mut policy = match box_.observe(read()) {
+            let mut policy = match box_.observe(read(&row, r, &tables)?) {
                 Err(e)
                     if e.summary["type"] == "GateError"
                         && error_text(&e) == "Mailbox preflight expired; repeat fresh checks" =>
@@ -1646,7 +1658,7 @@ fn advance_inner(
                         return Ok(());
                     }
                     refreshed = true;
-                    box_.observe(read())?
+                    box_.observe(read(&row, r, &tables)?)?
                 }
                 result => result?,
             };
@@ -1780,11 +1792,11 @@ fn advance_inner(
                         workflow: r.environment.workflow,
                     },
                 )?;
-                policy = box_.observe(read())?;
+                checking = !row["request"]["inputs"]["converted_firstcontact"].is_null();
+                policy = box_.observe(read(&row, r, &tables)?)?;
                 if !ports.allow("delivery", s(id)) {
                     return Ok(());
                 }
-                checking = true;
                 if row["kind"] == "reply" {
                     keys = converted_keys(r, &row, &p, &policy, &tables, &config)?;
                 }
@@ -1950,6 +1962,35 @@ mod throughput_tests {
         fn queue_public_link(&mut self, _: Persisted<LinkIntent>) -> StageResult<Value> {
             panic!("Unexpected link request")
         }
+    }
+
+    #[test]
+    fn repeated_recipient_block_preserves_the_draft_and_revision() -> StageResult<()> {
+        let tables = outreach_canon::parse(
+            r#"{"tasks":{"rows":[{"id":"invented-reply","state":"owner-draft","revision":3,
+                   "kind":"reply","request":{"inputs":{"converted_firstcontact":{"to":["old@example.invalid"]}}},
+                   "data":{"draft_receipt":{"remote_id":"invented-draft"}}}]}}"#,
+        )?;
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| unreachable!(),
+        };
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| unreachable!());
+        replay.restore()?;
+        let id = string("invented-reply");
+        let text = "Paper-held recipient old@example.invalid: superseded-address";
+        let error = Error::new(text).into();
+        let mut ports = Ledger::new(PreflightOnly::default());
+        for _ in 0..2 {
+            failed(&mut replay, &mut ports, &id, &error, false)?;
+            let row = replay.task(&id)?;
+            assert_eq!(row["state"], "owner-draft");
+            assert_eq!(row["revision"], 4);
+            assert_eq!(row["data"]["draft_receipt"]["remote_id"], "invented-draft");
+            assert_eq!(row["data"]["last_error"], text);
+        }
+        Ok(())
     }
 
     #[test]

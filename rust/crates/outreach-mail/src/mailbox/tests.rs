@@ -3070,6 +3070,690 @@ fn saved_mathesis_citations_and_invitations_match_python_preflight() {
     }
 }
 
+fn reviewed_replacement(fixture: &Value, chain: bool, anchor: &Value) -> (Value, Value, Value) {
+    let mut case = parsed(
+        r#"{
+        "config":{"firstcontact":{"paper_held":{"mode":"thread-reply"}},
+            "kinds":{"reply":true,"firstcontact":true},"automation":{"automatic_mail":true}},
+        "now":2000000000,"initial_files":{},
+        "initial_rows":{"task_events":{"rows":[]},"pipeline_state":{"rows":[]},
+            "sqlite_sequence":{"rows":[]},"tasks":{"rows":[{
+            "id":"invented-reply","kind":"reply","state":"awaiting-mailbox","revision":2,
+            "request":{"id":"invented-reply","kind":"reply","owner":"invented-alden","inputs":{}},
+            "data":{"result":{"outcome":"completed","routing":{"mail":"auto"}},
+                "review":{"verdict":"PASS","binding":{"task_id":"invented-reply"}}}
+        }]}}
+    }"#,
+    );
+    let mut tables = fixture["tables"].clone();
+    let contacts = tables["contacts"]["contacts"].as_array_mut().unwrap();
+    contacts[0]["hub"]["undeliverable_addresses"] = parsed(r#"[{"email":"old@example.invalid"}]"#);
+    let mut predecessor = 0;
+    for address in ["mid@example.invalid", "new@example.invalid"] {
+        if !chain && address == "mid@example.invalid" {
+            continue;
+        }
+        let old = &mut contacts[predecessor];
+        old["relationship"]["aliases"] = vec![Value::from(address)].into();
+        old["hub"]["superseded_addresses"] = vec![object([
+            ("email", old["email"].clone()),
+            ("current", address.into()),
+            ("evidence", "https://example.invalid/profile".into()),
+        ])]
+        .into();
+        predecessor = contacts.len();
+        contacts.push(object([
+            ("id", address.into()),
+            ("name", "Alden Rowan".into()),
+            ("email", address.into()),
+        ]));
+    }
+    let mut prior = parsed(
+        r#"{"id":"invented-held","kind":"firstcontact","state":"held",
+        "revision":2,"data":{"reason":"paper-author-already-contacted"}}"#,
+    );
+    prior["request"]["inputs"] = fixture["inputs"].clone();
+    let edits = outreach_core::paper_held::plan(&object([
+        ("rows", vec![prior].into()),
+        ("config", case["config"].clone()),
+        ("tables", tables.clone()),
+    ]))
+    .unwrap();
+    let plan = &edits[0]["selection"]["converted_firstcontact"];
+    assert_eq!(plan["to"], parsed(r#"["new@example.invalid"]"#));
+    let mut p = reply_packet();
+    p["to"] = plan["to"].clone();
+    p["cc"] = plan["cc"].clone();
+    p["thread_id"] = anchor["conversationId"].clone();
+    p["latest_inbound_message_id"] = anchor["internetMessageId"].clone();
+    p["user_decision_ever"] = false.into();
+    p["attachments"] = Value::Array(vec![]);
+    case["workflow"] = "a".repeat(64).into();
+    let hash = case["workflow"].clone();
+    let row = &mut case["initial_rows"]["tasks"]["rows"][0];
+    row["request"]["workflow_hash"] = hash.clone();
+    row["request"]["inputs"]["converted_firstcontact"] = plan.clone();
+    row["request"]["inputs"]["thread_record"] = tables["threads"]["lines"][0].clone();
+    row["data"]["thread_inputs"]["latest_sent_message_id"] =
+        fixture["sent"]["internetMessageId"].clone();
+    row["data"]["result"]["packet"] = p.clone();
+    row["data"]["review"]["binding"]["workflow_hash"] = hash;
+    row["data"]["review"]["binding"]["result_hash"] =
+        outreach_canon::digest(&row["data"]["result"])
+            .unwrap()
+            .into();
+
+    (case, tables, p)
+}
+
+fn replacement_responses(packet: &Value, thread: Vec<Value>, anchor: &Value) -> Vec<Value> {
+    let mut draft = message(packet);
+    draft["conversationId"] = packet["thread_id"].clone();
+    let mut responses = vec![
+        response(object([("mail", packet["sender"].clone())])),
+        page(thread.clone()),
+    ];
+    // The replacement and any new Cc each need three history reads
+    // and a fresh draft conflict check.
+    for _ in array(&packet["to"]).iter().chain(array(&packet["cc"])) {
+        responses.extend([page(vec![]), page(vec![]), page(vec![]), page(vec![])]);
+    }
+    responses.extend([
+        page(thread),
+        response(anchor.clone()),
+        response(object([("id", draft["id"].clone())])),
+        response(draft),
+        page(vec![]),
+        response(object([])),
+    ]);
+    responses
+}
+
+#[test]
+fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for vector in array(&fixture["keep_inbound"]) {
+        let mut input = fixture.clone();
+        if let Some(cc) = vector.get("cc") {
+            input["tables"]["contacts"]["contacts"]
+                .as_array_mut()
+                .unwrap()
+                .push(object([
+                    ("id", "invented-briar".into()),
+                    ("name", "Briar Vale".into()),
+                    ("email", cc.clone()),
+                ]));
+            input["inputs"]["recipient_emails"]
+                .as_array_mut()
+                .unwrap()
+                .push(cc.clone());
+        }
+        let (mut case, mut tables, packet) = reviewed_replacement(&input, false, &fixture["sent"]);
+        let contacts = tables["contacts"]["contacts"].as_array_mut().unwrap();
+        if let Some(cc) = vector.get("cc") {
+            assert_eq!(array(&packet["cc"]), std::slice::from_ref(cc));
+            if vector["recorded"] == true {
+                let row = contacts.iter_mut().find(|r| r["email"] == *cc).unwrap();
+                row["hub"]["undeliverable_addresses"] =
+                    vec![object([("email", cc.clone())])].into();
+            }
+        }
+        if let Some(sender) = vector.get("register") {
+            contacts.push(object([
+                ("id", "invented-celyn".into()),
+                ("name", "Celyn Vale".into()),
+                ("email", sender.clone()),
+            ]));
+        }
+        if let Some(sender) = vector.get("alias") {
+            contacts[0]["relationship"]["aliases"]
+                .as_array_mut()
+                .unwrap()
+                .push(sender.clone());
+        }
+        // Staged inputs cannot supply or override the writer's registry context.
+        case["initial_rows"]["tasks"]["rows"][0]["request"]["bounce_context"] = parsed(
+            r#"{"registered_senders":[],"planned":["unrelated@example.invalid"],"reply_refusals":[],
+                "unavailable":["old@example.invalid","briar@example.invalid"]}"#,
+        );
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut incoming = fixture["newer"].clone();
+        for (key, value) in vector["patch"].as_object().unwrap() {
+            incoming[key] = value.clone();
+        }
+        let mut sent = fixture["sent"].clone();
+        let mut b = box_with(if vector["keep"] == false {
+            replacement_responses(&packet, vec![sent.clone(), incoming], &sent)
+        } else {
+            sent["ccRecipients"] = message(&packet)["ccRecipients"].clone();
+            vec![
+                response(object([("mail", packet["sender"].clone())])),
+                page(vec![sent, incoming]),
+            ]
+        });
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        assert!(b.graph.transport.responses.is_empty(), "{}", vector["name"]);
+        if vector["keep"] == false {
+            assert_eq!(
+                ledger["attempts"]["rows"][0]["status"], "accepted",
+                "{}",
+                vector["name"]
+            );
+            continue;
+        }
+        assert_eq!(row["state"], "held", "{}", vector["name"]);
+        assert_eq!(
+            row["data"]["hold_reason"], "A newer incoming message requires a new reply/review",
+            "{}",
+            vector["name"]
+        );
+        assert!(array(&ledger["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+#[test]
+fn converted_hydration_ignores_the_bounce_before_attachment_selection() -> StageResult<()> {
+    use intake::attachments::{InputFile, Inputs};
+    use outreach_core::{Environment, ingest::Replay};
+    struct NoAttachments;
+    impl Inputs for NoAttachments {
+        fn assets(&mut self, _: &str) -> StageResult<Value> {
+            panic!("Unexpected attachment lookup")
+        }
+        fn download(&mut self, _: &str, _: &str) -> StageResult<Vec<u8>> {
+            panic!("Unexpected attachment download")
+        }
+        fn upload(&mut self, _: Vec<InputFile>, _: &str, _: &mut Value) -> StageResult<()> {
+            panic!("Unexpected attachment upload")
+        }
+    }
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let sent = &fixture["sent"];
+    let (case, tables, _) = reviewed_replacement(&fixture, false, sent);
+    let mut row = case["initial_rows"]["tasks"]["rows"][0].clone();
+    let record = &tables["threads"]["lines"][0];
+    row["request"]["inputs"]["thread_ref"] = object([
+        ("thread_id", record["id"].clone()),
+        ("last_out", record["last_out"].clone()),
+        (
+            "internetMessageIds",
+            vec![sent["internetMessageId"].clone()].into(),
+        ),
+    ]);
+    let env = Environment {
+        config: case["config"].clone(),
+        tables,
+        workflow: &|_| unreachable!(),
+    };
+    let mut replay = Replay::new(
+        case["initial_rows"].clone(),
+        0,
+        1.,
+        &env,
+        &|_| unreachable!(),
+    );
+    for incoming in [false, true] {
+        let mut messages = vec![sent.clone()];
+        if incoming {
+            messages.push(fixture["incoming"].clone());
+        }
+        let expected = messages.clone();
+        messages.push(fixture["bounce"].clone());
+        let mut b = box_with(vec![
+            response(object([("mail", "sender@example.invalid".into())])),
+            page(vec![sent.clone()]),
+            page(messages),
+        ]);
+        let resolved = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false)?;
+        assert_eq!(array(&resolved["thread"]), expected);
+        assert_eq!(
+            resolved["latest_inbound_message_id"],
+            expected.last().unwrap()["internetMessageId"]
+        );
+        assert_eq!(resolved["reply_source_direction"] == "outgoing", !incoming);
+        assert!(b.graph.transport.responses.is_empty());
+    }
+    let mut newer = fixture["newer"].clone();
+    newer["subject"] = "Returned mail: my old address".into();
+    let mut b = box_with(vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![sent.clone()]),
+        page(vec![sent.clone(), newer.clone()]),
+    ]);
+    let err = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false).unwrap_err();
+    assert_eq!(
+        err.summary["reason"],
+        "Latest sender is outside the selected thread correspondents"
+    );
+
+    newer["from"] = fixture["incoming"]["from"].clone();
+    newer["hasAttachments"] = true.into();
+    let mut b = box_with(vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![sent.clone()]),
+        page(vec![sent.clone(), newer.clone()]),
+        page(array(&fixture["bounce"]["attachments"]).to_vec()),
+    ]);
+    let err = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false).unwrap_err();
+    assert_eq!(err.summary["type"], "UnsupportedThreadAttachments");
+    assert!(b.graph.transport.responses.is_empty());
+
+    let mut env = env;
+    env.tables["refusals"]["refusals"] =
+        parsed(r#"[{"id":"invented-stop","active":true,"emails":["briar@example.invalid"]}]"#);
+    let mut replay = Replay::new(
+        case["initial_rows"].clone(),
+        0,
+        1.,
+        &env,
+        &|_| unreachable!(),
+    );
+    newer["hasAttachments"] = false.into();
+    newer["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"briar@example.invalid"}}]"#);
+    let mut b = box_with(vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![sent.clone()]),
+        page(vec![sent.clone(), newer]),
+    ]);
+    let err = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false).unwrap_err();
+    assert_eq!(
+        err.summary["reason"],
+        "Current conversation has an active table-3 refusal: briar@example.invalid"
+    );
+    // The unregistered postmaster's off-plan notice would otherwise be
+    // omitted, including its attachment and the refused Cc.
+    let mut bounce = fixture["bounce"].clone();
+    bounce["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"briar@example.invalid"}}]"#);
+    let mut b = box_with(vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![sent.clone()]),
+        page(vec![sent.clone(), bounce]),
+    ]);
+    let err = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false).unwrap_err();
+    assert_eq!(
+        err.summary["reason"],
+        "Current conversation has an active table-3 refusal: briar@example.invalid"
+    );
+    assert!(b.graph.transport.responses.is_empty());
+    Ok(())
+}
+
+#[test]
+fn converted_preflight_checks_refusals_before_excluding_a_bounce() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for emails in [
+        parsed(r#"["dara@example.invalid"]"#),
+        parsed(r#"["postmaster@example.invalid","dara@example.invalid"]"#),
+    ] {
+        let (mut case, mut tables, packet) =
+            reviewed_replacement(&fixture, false, &fixture["sent"]);
+        tables["refusals"]["refusals"] = vec![object([
+            ("id", "invented-stop".into()),
+            ("active", true.into()),
+            ("emails", emails),
+        ])]
+        .into();
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut bounce = fixture["bounce"].clone();
+        bounce["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"dara@example.invalid"}}]"#);
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![fixture["sent"].clone(), bounce]),
+        ]);
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        assert_eq!(row["state"], "held");
+        assert_eq!(
+            row["data"]["hold_reason"],
+            "Current conversation has an active table-3 refusal: dara@example.invalid"
+        );
+        assert!(array(&ledger["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+fn replacement_request(case: &Value, tables: Value) -> Value {
+    let row = &case["initial_rows"]["tasks"]["rows"][0];
+    let mut request = row["request"].clone();
+    request["inputs"]["latest_sent_message_id"] =
+        row["data"]["thread_inputs"]["latest_sent_message_id"].clone();
+    let context = outreach_core::paper_held::recipient_check(&object([
+        ("phase", "mailbox-context".into()),
+        ("tables", tables),
+        (
+            "converted",
+            request["inputs"]["converted_firstcontact"].clone(),
+        ),
+    ]));
+    for (key, value) in context["context"].as_object().unwrap() {
+        request[key] = value.clone();
+    }
+    request
+}
+
+#[test]
+fn converted_preflight_and_draft_require_refusal_list() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let sent = &fixture["sent"];
+    let (case, tables, packet) = reviewed_replacement(&fixture, false, sent);
+    let request = replacement_request(&case, tables);
+    let mut missing = request["bounce_context"].clone();
+    assert_eq!(missing["reply_refusals"], parsed("[]"));
+    missing
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("reply_refusals");
+    for invalid in [
+        Value::Null,
+        object([]),
+        missing,
+        parsed(r#"{"reply_refusals":null}"#),
+        parsed(r#"{"reply_refusals":{}}"#),
+        parsed(r#"{"reply_refusals":[null]}"#),
+    ] {
+        let mut incomplete = request.clone();
+        incomplete["bounce_context"] = invalid.clone();
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![sent.clone()]),
+        ]);
+        let err = b.preflight(&packet, &incomplete, None).unwrap_err();
+        assert!(s(&err.summary["reason"]).contains("reply_refusals"));
+        assert!(b.converted_reply_packet.is_none());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![sent.clone()]),
+            page(vec![]),
+            page(vec![]),
+            page(vec![]),
+            page(vec![sent.clone()]),
+        ]);
+        b.preflight(&packet, &request, None).unwrap();
+        b.converted_reply_packet.as_mut().unwrap().bounce_context = invalid;
+        let err = b
+            .create(&packet, "invented-attempt", None, false)
+            .unwrap_err();
+        assert!(s(&err.summary["reason"]).contains("reply_refusals"));
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+#[test]
+fn converted_draft_rechecks_newer_inbound_and_refusals_for_both_anchor_directions() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for incoming in [false, true] {
+        let mut rows = vec![fixture["sent"].clone()];
+        if incoming {
+            rows.push(fixture["incoming"].clone());
+        }
+        let mut source = rows.last().unwrap().clone();
+        let (case, mut tables, packet) = reviewed_replacement(&fixture, false, &source);
+        tables["refusals"]["refusals"] =
+            parsed(r#"[{"id":"invented-stop","active":true,"emails":["dara@example.invalid"]}]"#);
+        rows.push(fixture["bounce"].clone());
+        let request = replacement_request(&case, tables);
+        let draft_error = |reads: Vec<Value>| {
+            let mut responses = vec![
+                response(object([("mail", packet["sender"].clone())])),
+                page(rows.clone()),
+                page(vec![]),
+                page(vec![]),
+                page(vec![]),
+            ];
+            responses.extend(reads);
+            let mut b = box_with(responses);
+            b.preflight(&packet, &request, None).unwrap();
+            let err = b
+                .create(&packet, "invented-attempt", None, true)
+                .unwrap_err();
+            assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+            assert!(b.graph.transport.responses.is_empty());
+            err.summary
+        };
+        let mut later = fixture["newer"].clone();
+        later["subject"] = "Returned mail: a correction".into();
+        let mut fresh = rows.clone();
+        fresh.push(later);
+        assert_eq!(
+            draft_error(vec![page(fresh)])["message"],
+            "A newer incoming message requires a new reply/review"
+        );
+
+        // The anchor can stay unchanged while a refused Cc first appears
+        // on the excluded notice or on the final read of the source.
+        let refusal = "Current conversation has an active table-3 refusal: dara@example.invalid";
+        let copied = parsed(r#"[{"emailAddress":{"address":"dara@example.invalid"}}]"#);
+        let mut older = rows.clone();
+        let bounce = older.last_mut().unwrap();
+        bounce["receivedDateTime"] = "2026-11-30T00:00:00Z".into();
+        bounce["ccRecipients"] = copied.clone();
+        assert_eq!(draft_error(vec![page(older)])["reason"], refusal);
+        source["ccRecipients"] = copied;
+        assert_eq!(
+            draft_error(vec![page(rows.clone()), response(source)])["reason"],
+            refusal
+        );
+    }
+}
+
+#[test]
+fn only_converted_replies_turn_a_refresh_block_into_a_terminal_hold() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let mut source = fixture["incoming"].clone();
+    source["from"]["emailAddress"]["address"] = "new@example.invalid".into();
+    let mut newer = source.clone();
+    newer["internetMessageId"] = "<later@example.invalid>".into();
+    newer["receivedDateTime"] = "2026-12-04T00:00:00Z".into();
+    for converted in [false, true] {
+        let (mut case, tables, p) = reviewed_replacement(&fixture, false, &source);
+        if !converted {
+            case["initial_rows"]["tasks"]["rows"][0]["request"]["inputs"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("converted_firstcontact");
+        }
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut b = box_with(vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![fixture["sent"].clone(), source.clone()]),
+            page(vec![]),
+            page(vec![fixture["sent"].clone(), source.clone(), newer.clone()]),
+        ]);
+        // Only 15 seconds remain when the queue checks the preflight window.
+        b.graph.runtime.at = Some(2_000_000_000. - 45.);
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        assert_eq!(
+            row["data"]["last_error"],
+            "A newer incoming message requires a new reply/review"
+        );
+        assert_eq!(
+            row["state"],
+            if converted {
+                "held"
+            } else {
+                "awaiting-mailbox"
+            }
+        );
+        assert_eq!(row["data"]["hold_kind"] == "delivery-terminal", converted);
+        assert!(array(&ledger["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.responses.is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+#[test]
+fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for mode in [
+        "direct",
+        "chain",
+        "inbound",
+        "bounce",
+        "inbound-bounce",
+        "inbound-old-event",
+        "inbound-new-event",
+        "inbound-legacy-event",
+        "unlinked",
+        "bounced",
+        "different-contact",
+        "contacted",
+    ] {
+        let mut thread = vec![fixture["sent"].clone()];
+        if mode.starts_with("inbound") {
+            thread.push(fixture["incoming"].clone());
+        }
+        let anchor = thread.last().unwrap().clone();
+        if mode.ends_with("bounce") {
+            thread.push(fixture["bounce"].clone());
+        }
+        let (mut case, mut tables, p) = reviewed_replacement(&fixture, mode == "chain", &anchor);
+        let scholar =
+            outreach_canon::digest(&parsed(r#"["firstcontact-scholar","invented-alden"]"#))
+                .unwrap();
+        case["initial_rows"]["reservations"]["rows"] = vec![object([
+            ("token", scholar.clone().into()),
+            ("item", "invented-original".into()),
+        ])]
+        .into();
+        let contacts = &mut tables["contacts"]["contacts"];
+        let hold = match mode {
+            "inbound-old-event" | "inbound-new-event" | "inbound-legacy-event" => {
+                let evidence = match mode {
+                    "inbound-old-event" => {
+                        r#"{"sender":"old@example.invalid","message_id":"<answer@example.invalid>","evidence_ref":"graph:thread:invented-inbound"}"#
+                    }
+                    "inbound-new-event" => {
+                        r#"{"sender":"new@example.invalid","message_id":"<another@example.invalid>","evidence_ref":"graph:thread:invented-another"}"#
+                    }
+                    _ => "graph:thread:invented-inbound; <answer@example.invalid>",
+                };
+                // Reconciliation can store mail from OLD on NEW's alias row.
+                contacts[1]["hub"]["events"] = vec![object([
+                    ("kind", "reply".into()),
+                    ("at", "2026-12-02".into()),
+                    ("evidence", evidence.into()),
+                ])]
+                .into();
+                (mode != "inbound-old-event").then_some("already-contacted-use-the-existing-thread")
+            }
+            "unlinked" => {
+                // A staged projection cannot outlive the registry link.
+                case["initial_rows"]["tasks"]["rows"][0]["request"]["to_predecessors"] =
+                    parsed(r#"{"new@example.invalid":["old@example.invalid"]}"#);
+                contacts[0]["hub"]["superseded_addresses"] = Value::Array(vec![]);
+                Some("absent from the conversation")
+            }
+            "different-contact" => {
+                contacts[0]["relationship"]["aliases"] = Value::Array(vec![]);
+                Some("absent from the conversation")
+            }
+            "bounced" => {
+                contacts[1]["hub"]["undeliverable_addresses"] =
+                    parsed(r#"[{"email":"new@example.invalid"}]"#);
+                Some("undeliverable-address")
+            }
+            "contacted" => {
+                contacts[1]["relationship"]["last_sent"] = "2026-11-01".into();
+                contacts[1]["relationship"]["last_sent_message_id"] =
+                    "<other@example.invalid>".into();
+                Some("already-contacted-use-the-existing-thread")
+            }
+            _ => None,
+        };
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut b = box_with(replacement_responses(&p, thread, &anchor));
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        if let Some(reason) = hold {
+            assert_eq!(row["state"], "held", "{mode}: {row}");
+            assert!(
+                s(&row["data"]["hold_reason"]).contains(reason),
+                "{mode}: {row}"
+            );
+            assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+        } else {
+            assert_eq!(
+                ledger["attempts"]["rows"][0]["status"], "accepted",
+                "{mode}: {row}"
+            );
+            assert_eq!(row["data"]["recipient_exception"]["added"], p["to"]);
+            assert_eq!(
+                row["data"]["recipient_exception"]["superseded_to"],
+                parsed(r#"{"new@example.invalid":["old@example.invalid"]}"#)
+            );
+            let reservations = array(&ledger["reservations"]["rows"]);
+            assert_eq!(
+                reservations.iter().find(|r| r["token"] == scholar).unwrap()["item"],
+                "invented-original"
+            );
+            let pair = outreach_canon::digest(&parsed(
+                r#"["firstcontact","new@example.invalid","invented-result"]"#,
+            ))
+            .unwrap();
+            assert!(
+                reservations
+                    .iter()
+                    .any(|r| r["token"] == pair && r["item"] == row["id"])
+            );
+            assert!(b.graph.transport.responses.is_empty());
+            let mime = &b
+                .graph
+                .transport
+                .calls
+                .iter()
+                .find(|c| c["method"] == "POST")
+                .unwrap()["body"];
+            assert_eq!(mime["mime"]["in-reply-to"], anchor["internetMessageId"]);
+            assert_eq!(
+                mime["mime"][presentation::HTML_FORMAT_HEADER],
+                presentation::HTML_LETTER
+            );
+            for part in ["body", "html"] {
+                assert!(!s(&mime[part]).contains(s(&anchor["body"]["content"])));
+                assert!(!s(&mime[part]).contains("Final-Recipient"));
+            }
+            if mode.starts_with("inbound") {
+                assert!(presentation::can_quote(
+                    &anchor,
+                    &["old@example.invalid".into()]
+                ));
+                assert!(!presentation::can_quote(&anchor, array(&p["to"])));
+            }
+        }
+    }
+}
+
 #[test]
 fn converted_reply_recipient_and_sent_anchor_parity() {
     let mut p = reply_packet();
@@ -3107,6 +3791,7 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
         if outgoing {
             request["inputs"]["latest_sent_message_id"] = source["internetMessageId"].clone();
         }
+        request["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
         for cc in [
             p["cc"].clone(),
             Value::Array(vec![]),
@@ -3156,13 +3841,14 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
     let mut packet = p.clone();
     packet["to"] = absent["plan"]["to"].clone();
     packet["cc"] = absent["plan"]["cc"].clone();
-    let request = object([(
+    let mut request = object([(
         "inputs",
         object([
             ("latest_sent_message_id", sent["internetMessageId"].clone()),
             ("converted_firstcontact", absent["plan"].clone()),
         ]),
     )]);
+    request["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
     parity_with_settings(
         "preflight",
         vec![packet.clone(), request.clone()],
@@ -3195,9 +3881,10 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
         page(vec![]),
     ]);
     b.settings = settings;
-    let req = parsed(
+    let mut req = parsed(
         r#"{"inputs":{"latest_sent_message_id":"<invented-anchor@example.org>","converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}}}"#,
     );
+    req["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
     b.preflight(&p, &req, None).expect("preflight");
     b.create(&p, "invented-attempt", None, true)
         .expect("MIME follow-up draft");

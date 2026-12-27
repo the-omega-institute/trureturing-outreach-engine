@@ -66,7 +66,17 @@ impl m::Mailbox for Mailbox {
                     )]),
                 ],
             ),
-            m::Read::Thread(c) => ("research_thread", vec![string(c)]),
+            m::Read::Thread {
+                conversation,
+                bounce_context,
+            } => {
+                if let Some(context) = bounce_context
+                    && self.attributes["graph_mailbox"] == true
+                {
+                    kw["bounce_context"] = context;
+                }
+                ("research_thread", vec![string(conversation)])
+            }
             m::Read::SentSnapshot => ("sent_snapshot", vec![]),
             m::Read::SentTo(a) => ("sent_messages_to", vec![string(a)]),
             m::Read::Locate(id) => ("conversation_for_message", vec![id]),

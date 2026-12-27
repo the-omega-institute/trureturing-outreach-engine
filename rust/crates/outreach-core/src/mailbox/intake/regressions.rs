@@ -62,7 +62,10 @@ impl Mailbox for Mail {
             Read::VerifyOwner => Ok(string(OWNER)),
             Read::Inbox { .. } => Ok(Value::Array(std::mem::take(&mut self.inbox))),
             Read::SentSnapshot => Ok(Value::Array(self.sent.clone())),
-            Read::Thread(id) => {
+            Read::Thread {
+                conversation: id,
+                bounce_context: None,
+            } => {
                 self.remaining.set(self.remaining.get() - 1);
                 self.reads.push(id.clone());
                 if let Some(&status) = self.failures.get(&id) {

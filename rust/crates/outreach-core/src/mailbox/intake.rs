@@ -405,7 +405,10 @@ impl Intake<'_> {
     fn read_thread(&mut self, box_: &mut impl Mailbox, conversation: &str) -> StageResult<Value> {
         self.reads.attempts += 1;
         let probe_for = self.reads.probe_for.take();
-        let thread = box_.read(Read::Thread(conversation.to_owned()))?;
+        let thread = box_.read(Read::Thread {
+            conversation: conversation.to_owned(),
+            bounce_context: None,
+        })?;
         self.reads.successes.push(conversation.to_owned());
         if probe_for.is_some_and(|id| id != conversation) {
             self.paused_status = None;
@@ -1213,19 +1216,27 @@ impl Intake<'_> {
         Ok(())
     }
 }
+
+const RECIPIENT_HEADERS: [&str; 3] = [
+    "final-recipient",
+    "x-failed-recipients",
+    "original-recipient",
+];
+fn bounce_patterns(email: &str) -> [regex::Regex; 4] {
+    [
+        format!(
+            r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({email})"
+        ),
+        format!(r"(?i)Your message to\s+<?({email})>?\s+couldn['’]t be delivered"),
+        format!(r"(?i)<?({email})>?\s+wasn['’]t found at"),
+        format!(r"(?i)<?({email})>?[^\n]{{0,160}}\bUser unknown\b"),
+    ]
+    .map(|pattern| crate::regex(&pattern).expect("bounce recipient"))
+}
+
 fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     const EMAIL: &str = r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}";
-    static BODY_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| {
-        [
-            format!(
-                r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({EMAIL})"
-            ),
-            format!(r"(?i)Your message to\s+<?({EMAIL})>?\s+couldn['’]t be delivered"),
-            format!(r"(?i)<?({EMAIL})>?\s+wasn['’]t found at"),
-            format!(r"(?i)<?({EMAIL})>?[^\n]{{0,160}}\bUser unknown\b"),
-        ]
-        .map(|pattern| crate::regex(&pattern).expect("bounce recipient"))
-    });
+    static BODY_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| bounce_patterns(EMAIL));
     static ADDRESS: LazyLock<regex::Regex> =
         LazyLock::new(|| crate::regex(&format!("(?i){EMAIL}")).expect("recipient address"));
     let mut headers = m["dsn_fields"]
@@ -1236,11 +1247,7 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
         headers[k] = string(v);
     }
     let mut values = vec![];
-    for k in [
-        "final-recipient",
-        "x-failed-recipients",
-        "original-recipient",
-    ] {
+    for k in RECIPIENT_HEADERS {
         if truth(&headers[k]) {
             values.push(s(&headers[k]).to_owned());
         }
@@ -1262,6 +1269,179 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     }
     None
 }
+
+// Match the known address literally. Diagnostics use punctuation such as
+// '=' and '/' as delimiters even though it can occur inside a local part.
+fn whole_address(text: &str, address: &str) -> bool {
+    if !address.contains('@') {
+        return false;
+    }
+    let domain = |c: char| c.is_alphanumeric() || "_-".contains(c);
+    let local = |c: char| domain(c) || ".+'".contains(c);
+    text.match_indices(address).any(|(at, found)| {
+        let before = &text[..at];
+        let after = &text[at + found.len()..];
+        let before = if after.starts_with('\'') {
+            before.strip_suffix('\'').unwrap_or(before)
+        } else {
+            before
+        };
+        !before.ends_with(local)
+            && !after.starts_with(domain)
+            && !after
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with(domain))
+    })
+}
+
+/// A daemon can describe a second failure in prose or a vendor-specific
+/// header. Only echoed envelope and threading fields are safe to skip.
+pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
+    let envelope = |name: &str| {
+        [
+            "to",
+            "cc",
+            "bcc",
+            "from",
+            "sender",
+            "reply-to",
+            "received",
+            "return-path",
+            "delivered-to",
+            "message-id",
+            "in-reply-to",
+            "references",
+        ]
+        .iter()
+        .any(|key| name.trim().eq_ignore_ascii_case(key))
+    };
+    // Treat CRLF as one break. Only a continuation of an echoed field is
+    // safe to skip; indented failure lists elsewhere are still evidence.
+    let mut echo_prefix: Option<&str> = None;
+    let body = s(&m["body"]["content"])
+        .lines()
+        .flat_map(|line| line.split('\r'))
+        .filter(|line| {
+            // Remember whether the header used "> " or ">" so the quote's
+            // own space cannot turn the next line of prose into a fold.
+            let trimmed = line.trim_start();
+            let line = if trimmed.starts_with('>') {
+                trimmed
+            } else {
+                *line
+            };
+            if let Some(prefix) = echo_prefix {
+                // A continuation may omit the marker or its space.
+                let rest = line
+                    .strip_prefix(prefix)
+                    .or_else(|| line.strip_prefix('>'))
+                    .unwrap_or(line);
+                if rest.starts_with([' ', '\t']) && !rest.trim().is_empty() {
+                    return false;
+                }
+            }
+            let prefix = ["> ", ">"]
+                .into_iter()
+                .find(|p| line.starts_with(p))
+                .unwrap_or("");
+            // An indented line can continue an echo, never start one.
+            echo_prefix = line[prefix.len()..]
+                .split_once(':')
+                .is_some_and(|(name, _)| !name.starts_with([' ', '\t']) && envelope(name))
+                .then_some(prefix);
+            echo_prefix.is_none()
+        });
+    let headers = array(&m["internetMessageHeaders"])
+        .iter()
+        .filter(|h| !envelope(s(&h["name"])))
+        .map(|h| s(&h["value"]));
+    let dsn = m["dsn_fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, v)| s(v));
+    // A server may add, remove or change a plus tag. Compare base mailboxes
+    // only for notices, preserving literal matches and the reviewed plan.
+    static REPORTED_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"\+[\w.!#$%&'*+/=?^`{|}~-]+@").expect("reported recipient plus tag")
+    });
+    let untagged: Vec<_> = planned
+        .iter()
+        .filter_map(|a| {
+            let (local, domain) = s(a).split_once('@')?;
+            let (name, tag) = local.split_once('+')?;
+            (!name.is_empty() && !tag.is_empty()).then(|| format!("{name}@{domain}"))
+        })
+        .collect();
+    let mentions = |text: &str| {
+        planned
+            .iter()
+            .map(s)
+            .chain(untagged.iter().map(String::as_str))
+            .any(|address| whole_address(text, address))
+    };
+    body.chain(headers)
+        .chain(dsn)
+        .filter(|value| value.contains('@'))
+        .any(|value| {
+            let text = casefold(value);
+            mentions(&text)
+                || (text.contains('+') && mentions(&REPORTED_TAG.replace_all(&text, "@")))
+        })
+}
+
+/// Intake prefers the first usable diagnostic. Omitting mail also requires
+/// every diagnostic to identify that same whole address. In particular, an
+/// additional failed Cc or a partial regex match must keep the entire notice.
+pub(super) fn unique_bounce_recipient(m: &Value, account: &str) -> Option<String> {
+    let recipient = bounce_recipient(m, account)?;
+    let diagnostic = |name: &str| {
+        RECIPIENT_HEADERS
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+    };
+    // Read each header separately. The intake map collapses duplicate names.
+    let headers = array(&m["internetMessageHeaders"])
+        .iter()
+        .filter(|h| diagnostic(s(&h["name"])))
+        .map(|h| s(&h["value"]));
+    let dsn = m["dsn_fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| diagnostic(name))
+        .map(|(_, value)| s(value));
+    let text = s(&m["body"]["content"]);
+    let fields = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        diagnostic(key.trim()).then_some(value)
+    });
+    // Scan complete, possibly wrapped diagnostics. Even addresses outside
+    // intake's syntax (e.g. an apostrophe in a local part) can contradict
+    // its candidate, but cannot establish a recipient on their own.
+    static REPORTS: LazyLock<[regex::Regex; 4]> =
+        LazyLock::new(|| bounce_patterns(r"[^\r\n]*@[^\r\n]*"));
+    let diagnostics = REPORTS
+        .iter()
+        .flat_map(|pattern| pattern.find_iter(text))
+        .map(|found| found.as_str());
+    let mut confirmed = false;
+    for value in headers.chain(dsn).chain(fields).chain(diagnostics) {
+        let mut addresses = value
+            .split(|c: char| c.is_whitespace() || "<>,;()".contains(c))
+            .filter(|part| part.contains('@'))
+            .peekable();
+        addresses.peek()?;
+        if value.trim_end().ends_with(',')
+            || addresses.any(|a| !a.trim_end_matches('.').eq_ignore_ascii_case(&recipient))
+        {
+            return None;
+        }
+        confirmed = true;
+    }
+    confirmed.then_some(recipient)
+}
+
 fn history(person: &Value) -> bool {
     array(&person["records"]).iter().any(|r| {
         truth(&r["hub"]["threads"])
@@ -2495,6 +2675,57 @@ mod regressions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_address_rejects_every_proper_prefix_and_suffix() {
+        let address = "fern-new@example.invalid";
+        assert!(whole_address(address, address));
+        for (at, _) in address.char_indices().skip(1) {
+            let (prefix, suffix) = address.split_at(at);
+            assert!(!whole_address(address, prefix), "{prefix}");
+            assert!(!whole_address(address, suffix), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_punctuation_delimits_a_planned_address() {
+        let address = "briar@example.invalid";
+        for c in '!'..='~' {
+            let extends_local = c.is_ascii_alphanumeric() || "._-+'".contains(c);
+            assert_eq!(
+                whole_address(&format!("user{c}{address}"), address),
+                !extends_local,
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn omitting_a_bounce_requires_consistent_diagnostics_across_line_breaks() {
+        let account = "sender@example.invalid";
+        let old = "old@example.invalid";
+        let mut notice = object([]);
+        notice["from"]["emailAddress"]["address"] = string("postmaster@example.invalid");
+        notice["dsn_fields"]["final-recipient"] = string(format!("rfc822; {old}"));
+        for address in [old, "briar@example.invalid", "fin'old@example.invalid"] {
+            for report in [
+                format!("Your message to\r\n<{address}> couldn’t be delivered."),
+                format!("{address}\nwasn't found at example.invalid."),
+                format!("550 5.1.1 <{address}>... User unknown"),
+                format!("X-Failed-Recipients: {address}"),
+            ] {
+                // A quoted original can name another correspondent without
+                // reporting a failure for them.
+                notice["body"]["content"] = string(format!("{report}\nTo: celyn@example.invalid"));
+                assert_eq!(bounce_recipient(&notice, account).as_deref(), Some(old));
+                assert_eq!(
+                    unique_bounce_recipient(&notice, account).as_deref(),
+                    (address == old).then_some(old),
+                    "{report}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn intake_order_prioritizes_previous_deferrals_within_each_group() {

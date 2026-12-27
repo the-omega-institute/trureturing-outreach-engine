@@ -741,7 +741,7 @@ fn preflight(
     old: &str,
     r: &Replay<'_>,
 ) -> StageResult<Value> {
-    let request = super::preflight_request(row, r)?;
+    let request = super::preflight_request(row, r, tables)?;
     let policy = match box_.observe(MailboxRead::Preflight {
         packet: p.clone(),
         request: request.clone(),

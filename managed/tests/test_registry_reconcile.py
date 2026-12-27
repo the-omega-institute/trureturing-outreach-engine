@@ -134,9 +134,33 @@ class RegistryReconcileTests(unittest.TestCase):
             'email': 'author@example.invalid', 'evidence_ref': alias['evidence_ref'],
             'note': alias['reason'], 'task_id': 'reply-1'}])
         self.assertEqual(row['hub']['events'][0]['kind'], 'reply')
+        self.assertEqual(json.loads(row['hub']['events'][0]['evidence']),
+                         {'sender': 'author@example.invalid', 'message_id': '<in@example.invalid>',
+                          'evidence_ref': 'graph:inbox:1'})
         again = registry.reconcile(work, apply=True, root=self.root)
         self.assertEqual(again['applied']['aliases'], 0)
         self.assertEqual(registry.read(self.root, 'contacts')['contacts'], [row])
+
+    def test_legacy_reply_is_preserved_on_reconciliation(self):
+        address = 'author@example.invalid'
+        registry.register(address, 'Alden Vale', root=self.root)
+        original = registry.record_event(address, 'reply', '2026-11-02', 'Invented reply',
+                                         'graph:inbox:1; <in@example.invalid>', self.root)
+        result = registry.reconcile({'registry_updates': [self.update()]}, apply=True, root=self.root)
+        self.assertEqual(result['applied']['events'], 0)
+        self.assertEqual(registry.read(self.root, 'contacts')['contacts'][0]['hub']['events'], [original])
+
+    def test_structured_reply_matches_only_exact_message_handles(self):
+        address = 'author@example.invalid'
+        registry.register(address, 'Alden Vale', root=self.root)
+        item = self.update()
+        item['incoming'].update(message_id='<"invented"@example.invalid>', evidence_ref='graph:inbox:123')
+        result = registry.reconcile({'registry_updates': [item]}, apply=True, root=self.root)
+        self.assertEqual(result['applied']['events'], 1)
+        self.assertTrue(registry._event_recorded(self.root, item['incoming']['message_id'], None))
+        self.assertTrue(registry._event_recorded(self.root, None, 'graph:inbox:123'))
+        self.assertFalse(registry._event_recorded(self.root, None, 'graph:inbox:1'))
+        self.assertFalse(registry._event_recorded(self.root, address, None))
 
     def test_alias_dry_run_reports_pending_without_writes(self):
         work = self.alias_work()

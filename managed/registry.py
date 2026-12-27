@@ -660,6 +660,16 @@ def _event_recorded(root, message_id, evidence_ref):
         for row in person['records']:
             for event in row.get('hub', {}).get('events', []):
                 evidence = event.get('evidence', '')
+                if event.get('kind') == 'reply':
+                    try:
+                        detail = json.loads(evidence) if isinstance(evidence, str) else evidence
+                    except ValueError:
+                        detail = None
+                    if isinstance(detail, dict) and {'sender', 'message_id', 'evidence_ref'} <= detail.keys():
+                        if detail['message_id'] in needles or detail['evidence_ref'] in needles:
+                            return True
+                        continue
+                # Legacy evidence can be free text or a manually recorded object.
                 if isinstance(evidence, (dict, list)):
                     evidence = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
                 if any(needle in str(evidence) for needle in needles): return True
@@ -926,7 +936,10 @@ def reconcile(work, apply=False, apply_refusals=False, root=ROOT):
         if not already_recorded:
             try:
                 if apply:
-                    record_event(address, 'reply', at, summary.strip(), evidence, root)
+                    # Events live on the first alias row, which need not be the sender.
+                    reply_evidence = json.dumps({'sender': address, 'evidence_ref': evidence_ref,
+                                                 'message_id': message_id}, ensure_ascii=False, sort_keys=True)
+                    record_event(address, 'reply', at, summary.strip(), reply_evidence, root)
                     counts['events'] += 1
                 action = _reconcile_contact_name(address, incoming.get('name'), evidence, root, apply)
                 if action:

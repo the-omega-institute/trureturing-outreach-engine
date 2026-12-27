@@ -470,9 +470,13 @@ class PaperHeldConversionTests(unittest.TestCase):
         self.assertEqual(tasks.all(), before)
         automation.parent_gate(child['request'], tasks)
 
-    def restaged_followup(self, *, chain=False, incoming=False, new='new@example.invalid', bounce=False):
+    def restaged_followup(self, *, chain=False, incoming=False, new='new@example.invalid', bounce=False, cc=None):
         root, ledger, config = self.fixture_ledger(SUPERSESSION['tables'])
-        stale = self.staged_reply(root, ledger, config, SUPERSESSION['inputs'])
+        inputs = copy.deepcopy(SUPERSESSION['inputs'])
+        if cc:
+            registry.register(cc, 'Briar Vale', root=root)
+            inputs['recipient_emails'].append(cc)
+        stale = self.staged_reply(root, ledger, config, inputs)
         ledger.tasks.update(stale['id'], stale['revision'], 'held', {'reason': 'Invented bounce'})
         old, = stale['request']['inputs']['converted_firstcontact']['to']
         registry.mark_undeliverable(old, 'Synthetic bounce', root)
@@ -484,6 +488,7 @@ class PaperHeldConversionTests(unittest.TestCase):
         fresh = ledger.tasks.get(ledger.tasks.get('invented-held')['data']['successor'])
         self.assertNotEqual(fresh['id'], stale['id'])
         self.assertEqual(fresh['request']['inputs']['converted_firstcontact']['to'], [new])
+        self.assertEqual(fresh['request']['inputs']['converted_firstcontact']['cc'], [cc] if cc else [])
         messages = [SUPERSESSION['sent']]
         if incoming:
             messages.append(SUPERSESSION['incoming'])
@@ -500,6 +505,72 @@ class PaperHeldConversionTests(unittest.TestCase):
         # Exercise real Graph preflight through the writer. Only submission is synthetic.
         transport.preflight = box.preflight
         return root, ledger, config, row, transport, box
+
+    def test_converted_review_keeps_new_mail_and_planned_cc_bounces(self):
+        for case in SUPERSESSION['keep_inbound']:
+            with self.subTest(case=case['name']):
+                root, ledger, config, row, transport, box = self.restaged_followup(cc=case.get('cc'))
+                if case.get('register'):
+                    registry.register(case['register'], 'Celyn Vale', root=root)
+                if case.get('alias'):
+                    contacts = registry.read(root, 'contacts')
+                    contacts['contacts'][0].setdefault('relationship', {}).setdefault('aliases', []).append(case['alias'])
+                    self.write_table(root, 'contacts', contacts)
+                if case.get('recorded'):
+                    registry.mark_undeliverable(case['cc'], 'Synthetic bounce', root)
+                box.thread.return_value.append({**SUPERSESSION['newer'], **case['patch']})
+                delivery.advance(ledger, config, root, transport)
+                after = ledger.tasks.get(row['id'])
+                self.assertEqual(after['state'], 'held', after['data'].get('last_error'))
+                self.assertEqual(after['data']['hold_reason'], 'A newer incoming message requires a new reply/review')
+                self.assertEqual(after['data']['review'], row['data']['review'])
+                self.assertEqual(transport.calls + transport.saved, [])
+                self.assertFalse(ledger.tasks.delivery_attempted(row['id']))
+
+    def test_converted_hydration_keeps_sender_refusal_and_attachment_checks(self):
+        root, ledger, _, row, _, box = self.restaged_followup()
+        notice = {**SUPERSESSION['newer'], 'subject': 'Returned mail: my old address'}
+        box.thread.return_value.append(notice)
+        with self.assertRaisesRegex(GateError, 'Latest sender is outside'):
+            thread_staging.resolve(row, box, ledger, root)
+        notice['hasAttachments'] = True
+        with self.assertRaises(mailbox.UnsupportedThreadAttachments):
+            thread_staging.resolve(row, box, ledger, root)
+        box.graph.pages.assert_called_once()
+        notice.pop('attachments')
+        notice['hasAttachments'] = False
+        notice['from'] = addr('old@example.invalid')
+        self.assertEqual(thread_staging.resolve(row, box, ledger, root)['latest_inbound_message_id'],
+                         notice['internetMessageId'])
+        notice['ccRecipients'] = [addr('briar@example.invalid')]
+        self.write_table(root, 'refusals', {'refusals': [
+            {'id': 'invented-stop', 'active': True, 'emails': ['briar@example.invalid']}]})
+        with self.assertRaisesRegex(GateError, 'Current conversation has an active table-3 refusal'):
+            thread_staging.resolve(row, box, ledger, root)
+
+    def test_converted_draft_rereads_latest_for_both_anchor_directions(self):
+        for incoming in (False, True):
+            with self.subTest(incoming=incoming):
+                root, ledger, _, row, _, box = self.restaged_followup(incoming=incoming, bounce=True)
+                packet = row['data']['result']['packet']
+                box.preflight(packet, delivery._mailbox_request(row, ledger.tasks, root))
+                box.thread.return_value.append({**SUPERSESSION['newer'], 'subject': 'Returned mail: old address'})
+                with self.assertRaisesRegex(GateError, 'A newer incoming message'):
+                    box.create_draft(packet, 'invented-attempt', quote_source=True)
+                box.graph.mime.assert_not_called()
+
+    def test_preflight_rebuilds_bounce_context_after_sender_registration(self):
+        root, ledger, _, row, _, box = self.restaged_followup(bounce=True)
+        packet = row['data']['result']['packet']
+        request = delivery._mailbox_request(row, ledger.tasks, root)
+        box.preflight(packet, request)
+        registry.register('postmaster@example.invalid', 'Celyn Vale', root=root)
+        staged = {**row, 'request': {**row['request'], 'bounce_context': request['bounce_context']}}
+        with self.assertRaisesRegex(GateError, 'A newer incoming message'):
+            box.preflight(packet, delivery._mailbox_request(staged, ledger.tasks, root))
+        with self.assertRaisesRegex(GateError, 'A newer incoming message'):
+            box.preflight(packet, delivery._mailbox_request(staged, ledger.tasks))
+        self.assertNotIn('bounce_context', row['data']['thread_inputs'])
 
     def test_restaged_to_passes_sent_preflight_and_reserves_the_replacement(self):
         for chain in (False, True):
@@ -582,19 +653,75 @@ class PaperHeldConversionTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(transport.calls), 1, after['data'].get('last_error'))
 
-    def test_misplaced_supersession_does_not_retire_an_unrelated_reply(self):
+    def test_restaged_delivery_uses_reconciled_sender_and_keeps_legacy_hold(self):
+        for sender, legacy in (('old@example.invalid', False), ('new@example.invalid', False),
+                               ('old@example.invalid', True)):
+            with self.subTest(sender=sender, legacy=legacy):
+                root, ledger, config, row, transport, _ = self.restaged_followup(incoming=True)
+                self.write_table(root, 'positive', {'entries': []})
+                self.write_table(root, 'submissions', {
+                    'schema_version': 1, 'updated_on': '2026-12-02', 'scope': 'independent-team',
+                    'verification': {'mailbox_check': 'saved-evidence-only'}, 'papers': []})
+                detail = {'email': sender.upper(), 'at': '2026-12-02', 'message_id': '<answer@example.invalid>',
+                          'evidence_ref': 'graph:thread:invented-inbound', 'subject': 'Invented reply'}
+                if legacy:
+                    registry.record_event(sender, 'reply', detail['at'], detail['subject'],
+                                          detail['evidence_ref'] + '; ' + detail['message_id'], root)
+                work = {'registry_updates': [{'task_id': row['id'], 'incoming': detail}]}
+                report = registry.reconcile(work, apply=True, root=root)
+                self.assertEqual(report['exceptions'], [])
+                self.assertEqual(report['applied']['events'], int(not legacy))
+                self.assertTrue(automation._recorded_message(root, detail))
+                self.assertEqual(registry.reconcile(work, apply=True, root=root)['applied']['events'], 0)
+                event, = registry.people(root)[0]['records'][0]['hub']['events']
+                if not legacy:
+                    self.assertEqual(json.loads(event['evidence'])['sender'], sender)
+                delivery.advance(ledger, config, root, transport)
+                after = ledger.tasks.get(row['id'])
+                if legacy or sender == 'new@example.invalid':
+                    self.assertEqual(after['state'], 'held')
+                    self.assertIn('already-contacted-use-the-existing-thread', after['data']['hold_reason'])
+                    self.assertEqual(transport.calls, [])
+                else:
+                    self.assertEqual(len(transport.calls), 1, after['data'].get('last_error'))
+
+    def test_relationship_date_and_id_on_old_row_do_not_prove_an_address(self):
+        for field in ('last_sent', 'last_reply'):
+            with self.subTest(field=field):
+                root, ledger, config, row, transport, _ = self.restaged_followup()
+                contacts = registry.read(root, 'contacts')
+                old = next(r for r in contacts['contacts'] if r['email'] == 'old@example.invalid')
+                rel = old['relationship']
+                rel[field] = '2026-12-01'
+                rel[field + '_message_id'] = '<letter@example.invalid>'
+                rel.pop(field + '_receipt', None)
+                self.write_table(root, 'contacts', contacts)
+                delivery.advance(ledger, config, root, transport)
+                after = ledger.tasks.get(row['id'])
+                self.assertEqual(after['state'], 'held')
+                self.assertIn('already-contacted-use-the-existing-thread', after['data']['hold_reason'])
+                self.assertEqual(transport.calls, [])
+
+    def test_misplaced_address_changes_do_not_retire_an_unrelated_reply(self):
         root, ledger, config = self.fixture_ledger(SUPERSESSION['tables'])
         old = self.staged_reply(root, ledger, config, SUPERSESSION['inputs'])
         reply = ledger.tasks.update(old['id'], old['revision'], 'held', {'reason': 'Invented hold'})
         tables = copy.deepcopy(SUPERSESSION['tables'])
         tables['contacts']['contacts'].append({
             'id': 'invented-other', 'name': 'Briar Vale', 'email': 'briar@example.invalid',
-            'hub': {'superseded_addresses': [{'email': 'old@example.invalid', 'current': 'briar@example.invalid'}]}})
+            'hub': {'superseded_addresses': [{'email': 'old@example.invalid', 'current': 'briar@example.invalid'}],
+                    'undeliverable_addresses': [{'email': 'old@example.invalid'}]}})
         self.write_table(root, 'contacts', tables['contacts'])
+        reasons = registry.preflight('old@example.invalid', root=root)['reasons']
+        self.assertNotIn('undeliverable-address', reasons)
+        self.assertNotIn('superseded-address', reasons)
         self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
         self.assertEqual(ledger.tasks.get(reply['id']), reply)
         self.assertEqual(ledger.connector_errors, [])
-        self.assertEqual(paper_held.preflight_predecessors(reply['request']['inputs']['converted_firstcontact'], root), {})
+        context = paper_held.mailbox_context(reply['request']['inputs']['converted_firstcontact'], root)
+        self.assertEqual(context['to_predecessors'], {})
+        self.assertEqual(context['bounce_context']['unavailable'], [])
+        self.assertEqual(paper_held.preflight_predecessors({'to': ['old@example.invalid']}, root), {})
         root, ledger, config = self.fixture_ledger(tables)
         fresh = self.staged_reply(root, ledger, config, SUPERSESSION['inputs'])
         self.assertEqual(fresh['request']['inputs']['converted_firstcontact']['to'], ['old@example.invalid'])
@@ -701,7 +828,8 @@ class PaperHeldConversionTests(unittest.TestCase):
                     self.assertNotIn('Final-Recipient', draft.get_body(preferencelist=(part,)).get_content())
                 if incoming:
                     # A fresh read of the same ID may now report a delivery failure.
-                    box.message.return_value = {**anchor, 'subject': SUPERSESSION['bounce']['subject']}
+                    box.message.return_value = {**SUPERSESSION['bounce'],
+                                                'internetMessageId': anchor['internetMessageId']}
                     with self.assertRaisesRegex(GateError, 'Reply source identity changed'):
                         box.create_draft(packet, 'invented-second-attempt', quote_source=True)
                     box.graph.mime.assert_called_once()
@@ -811,6 +939,65 @@ class PaperHeldConversionTests(unittest.TestCase):
         self.assertEqual(len(ledger.tasks.all()), 2)
         self.tick(root, ledger, config)
         self.assertEqual(len(ledger.tasks.all()), 3)
+
+    def test_unchanged_retirement_skips_native_and_invalidates_on_each_input(self):
+        root, ledger, config = self.fixture_ledger(SUPERSESSION['tables'])
+        tasks = ledger.tasks
+        prior = self.staged_reply(root, ledger, config, SUPERSESSION['inputs'])
+        held = tasks.update(prior['id'], prior['revision'], 'held', {'reason': 'Invented hold'})
+
+        def check(budget=0):
+            return paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=budget)
+
+        with patch.object(paper_held, '_native', wraps=paper_held._native) as native:
+            self.assertEqual(check(), [])
+            version = ledger.version()
+            self.assertEqual(check(), [])
+            self.assertEqual(check(1), [])
+            self.assertEqual(ledger.version(), version)
+            native.assert_called_once()
+            tasks.update(held['id'], held['revision'], 'held', held['data'])
+            self.assertEqual(check(), [])
+            self.assertEqual(native.call_count, 2)
+            self.write_table(root, 'refusals', {'refusals': [
+                {'id': 'invented-stop', 'name': 'Briar Vale', 'active': True, 'emails': ['briar@example.invalid']}]})
+            self.assertEqual(check(), [])
+            self.assertEqual(native.call_count, 3)
+            registry.register('celyn@example.invalid', 'Celyn Vale', root=root)
+            self.assertEqual(check(), [])
+            self.assertEqual(native.call_count, 4)
+            predecessor = tasks.get('invented-held')
+            data = {**predecessor['data'], 'successor': 'invented-other'}
+            unlinked = tasks.update(predecessor['id'], predecessor['revision'], 'superseded', data)
+            self.assertEqual(check(), [])
+            self.assertEqual(native.call_count, 5)
+            tasks.update(predecessor['id'], unlinked['revision'], 'superseded', predecessor['data'])
+            registry.mark_undeliverable('old@example.invalid', 'Invented bounce', root)
+            tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (
+                'send-journal-quarantine:invented', canonical({'task_id': held['id'], 'validated': True})))
+            self.assertEqual(check(), [])
+            self.assertEqual(check(), [])
+            self.assertEqual(native.call_count, 6)
+            tasks.db.execute("DELETE FROM pipeline_state WHERE key='send-journal-quarantine:invented'")
+            self.assertEqual(check(), [held['id']])
+            self.assertEqual(native.call_count, 7)
+            self.assertEqual(tasks.get(held['id'])['state'], 'superseded')
+            self.assertEqual(len(tasks.all()), 2)
+            self.assertEqual(ledger.connector_errors, [])
+
+    def test_retirement_cache_retries_errors_and_never_suppresses_staging(self):
+        root, ledger, config = self.fixture_ledger(SUPERSESSION['tables'])
+        reply = self.staged_reply(root, ledger, config, SUPERSESSION['inputs'])
+        ledger.tasks.update(reply['id'], reply['revision'], 'held', {'reason': 'Invented hold'})
+        with patch.object(paper_held, '_native', side_effect=OSError('Synthetic failure')):
+            self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=0), [])
+        self.assertEqual(len(ledger.connector_errors), 1)
+        with patch.object(paper_held, '_native', wraps=paper_held._native) as native:
+            self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=0), [])
+            self.held(ledger, 'invented-another', SUPERSESSION['inputs'])
+            paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=1)
+            self.assertEqual([call.kwargs['phase'] for call in native.call_args_list], ['supersede', 'stage'])
+            self.assertEqual(len(ledger.connector_errors), 1)
 
     def test_held_conversion_preserves_current_plan_and_mailbox_effects(self):
         statuses = ('sending', 'unknown', 'accepted', 'verified', 'rejected')

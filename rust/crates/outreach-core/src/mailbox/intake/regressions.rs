@@ -64,7 +64,7 @@ impl Mailbox for Mail {
             Read::SentSnapshot => Ok(Value::Array(self.sent.clone())),
             Read::Thread {
                 conversation: id,
-                converted: false,
+                bounce_context: None,
             } => {
                 self.remaining.set(self.remaining.get() - 1);
                 self.reads.push(id.clone());

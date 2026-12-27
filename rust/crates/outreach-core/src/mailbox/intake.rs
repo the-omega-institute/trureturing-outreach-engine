@@ -407,7 +407,7 @@ impl Intake<'_> {
         let probe_for = self.reads.probe_for.take();
         let thread = box_.read(Read::Thread {
             conversation: conversation.to_owned(),
-            converted: false,
+            bounce_context: None,
         })?;
         self.reads.successes.push(conversation.to_owned());
         if probe_for.is_some_and(|id| id != conversation) {
@@ -1216,19 +1216,27 @@ impl Intake<'_> {
         Ok(())
     }
 }
+
+const RECIPIENT_HEADERS: [&str; 3] = [
+    "final-recipient",
+    "x-failed-recipients",
+    "original-recipient",
+];
+fn bounce_patterns(email: &str) -> [regex::Regex; 4] {
+    [
+        format!(
+            r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({email})"
+        ),
+        format!(r"(?i)Your message to\s+<?({email})>?\s+couldn['’]t be delivered"),
+        format!(r"(?i)<?({email})>?\s+wasn['’]t found at"),
+        format!(r"(?i)<?({email})>?[^\n]{{0,160}}\bUser unknown\b"),
+    ]
+    .map(|pattern| crate::regex(&pattern).expect("bounce recipient"))
+}
+
 fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     const EMAIL: &str = r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}";
-    static BODY_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| {
-        [
-            format!(
-                r"(?im)^\s*(?:Final-Recipient|X-Failed-Recipients|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?<?({EMAIL})"
-            ),
-            format!(r"(?i)Your message to\s+<?({EMAIL})>?\s+couldn['’]t be delivered"),
-            format!(r"(?i)<?({EMAIL})>?\s+wasn['’]t found at"),
-            format!(r"(?i)<?({EMAIL})>?[^\n]{{0,160}}\bUser unknown\b"),
-        ]
-        .map(|pattern| crate::regex(&pattern).expect("bounce recipient"))
-    });
+    static BODY_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| bounce_patterns(EMAIL));
     static ADDRESS: LazyLock<regex::Regex> =
         LazyLock::new(|| crate::regex(&format!("(?i){EMAIL}")).expect("recipient address"));
     let mut headers = m["dsn_fields"]
@@ -1239,11 +1247,7 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
         headers[k] = string(v);
     }
     let mut values = vec![];
-    for k in [
-        "final-recipient",
-        "x-failed-recipients",
-        "original-recipient",
-    ] {
+    for k in RECIPIENT_HEADERS {
         if truth(&headers[k]) {
             values.push(s(&headers[k]).to_owned());
         }
@@ -1265,6 +1269,59 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     }
     None
 }
+
+/// Intake prefers the first usable diagnostic. Omitting mail also requires
+/// every diagnostic to identify that same whole address. In particular, an
+/// additional failed Cc or a partial regex match must keep the entire notice.
+pub(super) fn unique_bounce_recipient(m: &Value, account: &str) -> Option<String> {
+    let recipient = bounce_recipient(m, account)?;
+    let diagnostic = |name: &str| {
+        RECIPIENT_HEADERS
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+    };
+    // Read each header separately. The intake map collapses duplicate names.
+    let headers = array(&m["internetMessageHeaders"])
+        .iter()
+        .filter(|h| diagnostic(s(&h["name"])))
+        .map(|h| s(&h["value"]));
+    let dsn = m["dsn_fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| diagnostic(name))
+        .map(|(_, value)| s(value));
+    let text = s(&m["body"]["content"]);
+    let fields = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        diagnostic(key.trim()).then_some(value)
+    });
+    // Scan complete, possibly wrapped diagnostics. Even addresses outside
+    // intake's syntax (e.g. an apostrophe in a local part) can contradict
+    // its candidate, but cannot establish a recipient on their own.
+    static REPORTS: LazyLock<[regex::Regex; 4]> =
+        LazyLock::new(|| bounce_patterns(r"[^\r\n]*@[^\r\n]*"));
+    let diagnostics = REPORTS
+        .iter()
+        .flat_map(|pattern| pattern.find_iter(text))
+        .map(|found| found.as_str());
+    let mut confirmed = false;
+    for value in headers.chain(dsn).chain(fields).chain(diagnostics) {
+        let mut addresses = value
+            .split(|c: char| c.is_whitespace() || "<>,;()".contains(c))
+            .filter(|part| part.contains('@'))
+            .peekable();
+        addresses.peek()?;
+        if value.trim_end().ends_with(',')
+            || addresses.any(|a| !a.trim_end_matches('.').eq_ignore_ascii_case(&recipient))
+        {
+            return None;
+        }
+        confirmed = true;
+    }
+    confirmed.then_some(recipient)
+}
+
 fn history(person: &Value) -> bool {
     array(&person["records"]).iter().any(|r| {
         truth(&r["hub"]["threads"])
@@ -2498,6 +2555,33 @@ mod regressions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitting_a_bounce_requires_consistent_diagnostics_across_line_breaks() {
+        let account = "sender@example.invalid";
+        let old = "old@example.invalid";
+        let mut notice = object([]);
+        notice["from"]["emailAddress"]["address"] = string("postmaster@example.invalid");
+        notice["dsn_fields"]["final-recipient"] = string(format!("rfc822; {old}"));
+        for address in [old, "briar@example.invalid", "fin'old@example.invalid"] {
+            for report in [
+                format!("Your message to\r\n<{address}> couldn’t be delivered."),
+                format!("{address}\nwasn't found at example.invalid."),
+                format!("550 5.1.1 <{address}>... User unknown"),
+                format!("X-Failed-Recipients: {address}"),
+            ] {
+                // A quoted original can name another correspondent without
+                // reporting a failure for them.
+                notice["body"]["content"] = string(format!("{report}\nTo: celyn@example.invalid"));
+                assert_eq!(bounce_recipient(&notice, account).as_deref(), Some(old));
+                assert_eq!(
+                    unique_bounce_recipient(&notice, account).as_deref(),
+                    (address == old).then_some(old),
+                    "{report}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn intake_order_prioritizes_previous_deferrals_within_each_group() {

@@ -4,7 +4,7 @@ import subprocess
 
 from .location import paper_held_mode, source_head
 from .note_chain import call_native
-from .queue import GateError, digest, require
+from .queue import GateError, canonical, digest, require
 from .registry import gate_reads, read
 from .thread_staging import build_request
 from .tick import unit
@@ -96,6 +96,31 @@ def preflight_predecessors(converted, root):
     return answer['predecessors']
 
 
+def mailbox_context(converted, root, *, hydration=False):
+    """Project live registry evidence for this read only, never into the staged request."""
+    answer = _native(phase='bounce-context' if hydration else 'mailbox-context',
+                     converted={key: converted[key] for key in ('to', 'cc')},
+                     tables={key: read(root, key) for key in ('contacts', 'refusals')})
+    require('error' not in answer, answer.get('error'))
+    context = answer['context']
+    if hydration:
+        return context
+    return {key: context[key] for key in ('to_predecessors', 'bounce_context')}
+
+
+def without_delivery_failures(messages, account, context):
+    """Ask the native classifier once per batch, keeping attachments out of the request."""
+    if not context or not context.get('unavailable') or not messages:
+        return messages
+    fields = ('from', 'isDraft', 'internetMessageHeaders', 'dsn_fields', 'body')
+    projected = [{key: m[key] for key in fields if key in m} for m in messages]
+    answer = _native(phase='delivery-failures', account=account, bounce_context=context, messages=projected)
+    failures = answer.get('failures')
+    require(isinstance(failures, list) and len(failures) == len(messages)
+            and all(type(flag) is bool for flag in failures), 'Invalid delivery-failure classification')
+    return [m for m, failed in zip(messages, failures) if not failed]
+
+
 def recipient_exception(converted, packet, anchor, participants, predecessors):
     answer = _native(phase='preflight', converted={key: converted[key] for key in ('to', 'cc')},
                      packet={key: packet[key] for key in ('to', 'cc')}, anchor=sorted(anchor),
@@ -158,7 +183,7 @@ def _reply_projection(row):
                      'superseded_by': data.get('superseded_by')}}
 
 
-def _supersede_held(ledger, config, tables, held):
+def _supersede_held(ledger, config, tables, held, revision):
     from .send_journal import entries
     tasks = ledger.tasks
     with tasks.tx():
@@ -178,9 +203,18 @@ def _supersede_held(ledger, config, tables, held):
                                 'has_predecessor': task_id in linked,
                                 'delivery_attempted': tasks.delivery_attempted(task_id), 'data': data,
                                 'request': {'inputs': {'converted_firstcontact': recipients}}}
-        edits = _native(phase='supersede', config=config, tables={k: tables[k] for k in ('contacts', 'refusals')},
-                        converted_replies=list(replies.values()),
-                        journal_entries=[entry for _, entry in entries(ledger)])
+        fields = dict(phase='supersede', config=config, tables=tables, converted_replies=list(replies.values()),
+                      journal_entries=[entry for _, entry in entries(ledger)])
+        # Cache only a successful empty result, under the same writer snapshot.
+        # Journal barriers, attempts and predecessor links can change without a reply revision.
+        key = 'paper-held-supersessions:v1'
+        binding = canonical(digest([revision, fields]))
+        saved = tasks.db.execute('SELECT payload FROM pipeline_state WHERE key=?', (key,)).fetchone()
+        if saved and saved[0] == binding:
+            return []
+        edits = _native(**fields)
+        if edits == []:
+            tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)', (key, binding))
         for edit in edits:
             old = tasks.get(edit['id'])
             require(old['state'] == 'held' and old['revision'] == edit['revision'] == replies[old['id']]['revision']
@@ -226,14 +260,15 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
             return []
         superseded, rows, edits = [], [], []
         try:
-            tables = _tables(root)
+            revision = revision or source_head()
             if held:
-                superseded = _supersede_held(ledger, config, tables, held)
+                registry = {key: read(root, key) for key in ('contacts', 'refusals')}
+                superseded = _supersede_held(ledger, config, registry, held, revision)
                 # Read predecessors after the writer advances their revisions. Only staging needs a slot.
                 if reply_budget != 0:
                     ids = _firstcontact_ids(tasks, attempt_filter)
             if ids:
-                revision = revision or source_head()
+                tables = _tables(root)
                 # Reconsider a failed staging gate when its inputs change.
                 binding = digest([tables, revision])
                 rows = [tasks.get(rec[0]) for rec in ids]

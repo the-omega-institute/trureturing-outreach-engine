@@ -24,11 +24,17 @@ pub struct GraphMailbox<T, C, R> {
     history_observed: BTreeMap<String, f64>,
     preflight_started: f64,
     preflight_expires: Option<f64>,
-    converted_reply_packet: Option<(String, bool)>,
+    converted_reply_packet: Option<ConvertedReply>,
     owner_receipt_cache: BTreeMap<String, Value>,
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
     quote_sources: BTreeMap<(String, String), (Value, String)>,
+}
+#[derive(Clone)]
+struct ConvertedReply {
+    digest: String,
+    outgoing: bool,
+    bounce_context: Value,
 }
 impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     /// The caller supplies the already reconciled settings from the operations
@@ -231,13 +237,18 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         }
         Ok(rows)
     }
-    fn research_thread(&mut self, id: &str, converted: bool) -> StageResult<Vec<Value>> {
+    fn research_thread(
+        &mut self,
+        id: &str,
+        bounce_context: Option<&Value>,
+    ) -> StageResult<Vec<Value>> {
         let mut rows = self.thread(id)?;
         let account = lower(s(&self.settings["account"]));
         let mut unsupported = vec![];
         for m in &mut rows {
             if m["hasAttachments"] == true
-                && !(converted && intake::inbound_delivery_failure(m, &account))
+                && !bounce_context
+                    .is_some_and(|ctx| intake::inbound_delivery_failure(m, &account, ctx))
             {
                 let attachments = self.graph.pages(&format!(
                     "/me/messages/{}/attachments?{}",

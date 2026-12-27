@@ -800,9 +800,12 @@ fn preflight_request(row: &Value, r: &Replay<'_>, tables: &Value) -> outreach_ca
     remove(&mut request, "blocked_inbound");
     remove(&mut request, "unresolved_reply_recipients");
     remove(&mut request, "to_predecessors");
+    remove(&mut request, "bounce_context");
     let converted = &row["request"]["inputs"]["converted_firstcontact"];
     if !converted.is_null() {
-        request["to_predecessors"] = paper_held::preflight_predecessors(converted, tables)?;
+        let mut context = paper_held::preflight_context(converted, tables)?;
+        request["to_predecessors"] = context["to_predecessors"].take();
+        request["bounce_context"] = context["bounce_context"].take();
     }
     if row["state"] == "owner-draft" {
         let projected = rows

@@ -192,39 +192,52 @@ pub(crate) fn contacted(person: &Value) -> bool {
 
 // record_event appends to the person's first row regardless of the address
 // involved. Only explicit, direction-specific evidence can identify an alias.
-fn event_address(event: &Value, field: &str) -> Option<String> {
-    let evidence = &event["evidence"];
+fn predecessor_evidence(evidence: &Value, field: &str, prior: &[Value]) -> bool {
+    if prior.is_empty() {
+        return false;
+    }
     let parsed = evidence
         .as_str()
         .and_then(|raw| outreach_canon::parse(raw).ok());
-    email(&parsed.as_ref().unwrap_or(evidence)[field]).ok()
+    email(&parsed.as_ref().unwrap_or(evidence)[field]).is_ok_and(|a| prior.contains(&string(a)))
 }
 
 fn contacted_except(person: &Value, prior: &[Value]) -> bool {
     let included = |a: &Value| array(&person["emails"]).contains(a) && !prior.contains(a);
     for row in array(&person["records"]) {
-        let skip_row = !prior.is_empty() && prior.contains(&string(address(&row["email"])));
         let rel = &row["relationship"];
-        if !skip_row
-            && ((truth(&rel["last_sent"])
-                && [
-                    "last_sent_message_id",
-                    "last_sent_mail_id",
-                    "last_sent_receipt",
-                    "verified_sent_record",
-                    "verified_sent_message_id",
-                ]
-                .iter()
-                .any(|k| truth(&rel[*k])))
-                || (truth(&rel["last_reply"])
-                    && [
-                        "last_reply_message_id",
-                        "last_reply_mail_id",
-                        "last_reply_receipt",
-                    ]
-                    .iter()
-                    .any(|k| truth(&rel[*k]))))
-        {
+        // Ordinary preflight needs a dated ID or receipt. For a replacement,
+        // a date alone is ambiguous and every receipt must name a predecessor.
+        let history = |date: &str, ids: &[&str], receipts: &[&str], field: &str| {
+            if !truth(&rel[date]) {
+                return false;
+            }
+            let mut found = false;
+            for &key in receipts {
+                if truth(&rel[key]) {
+                    found = true;
+                    if !predecessor_evidence(&rel[key], field, prior) {
+                        return true;
+                    }
+                }
+            }
+            !found && (!prior.is_empty() || ids.iter().any(|key| truth(&rel[*key])))
+        };
+        if history(
+            "last_sent",
+            &[
+                "last_sent_message_id",
+                "last_sent_mail_id",
+                "verified_sent_message_id",
+            ],
+            &["last_sent_receipt", "verified_sent_record"],
+            "recipient",
+        ) || history(
+            "last_reply",
+            &["last_reply_message_id", "last_reply_mail_id"],
+            &["last_reply_receipt"],
+            "sender",
+        ) {
             return true;
         }
         for t in array(&row["hub"]["threads"]) {
@@ -256,9 +269,7 @@ fn contacted_except(person: &Value, prior: &[Value]) -> bool {
                 "reply" => "sender",
                 _ => continue,
             };
-            if prior.is_empty()
-                || event_address(event, field).is_none_or(|a| !prior.contains(&string(a)))
-            {
+            if !predecessor_evidence(&event["evidence"], field, prior) {
                 return true;
             }
         }
@@ -480,6 +491,72 @@ pub(crate) fn preflight_except_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relationship_history_requires_directional_predecessor_evidence() {
+        let prior = [string("old@example.invalid")];
+        for (date, id, receipt, field) in [
+            (
+                "last_sent",
+                "last_sent_message_id",
+                "last_sent_receipt",
+                "recipient",
+            ),
+            (
+                "last_sent",
+                "verified_sent_message_id",
+                "verified_sent_record",
+                "recipient",
+            ),
+            (
+                "last_reply",
+                "last_reply_message_id",
+                "last_reply_receipt",
+                "sender",
+            ),
+        ] {
+            for row in ["old@example.invalid", "new@example.invalid"] {
+                let mut record = object([("email", string(row))]);
+                record["relationship"][date] = string("2026-12-01");
+                let mut person = object([("records", Value::Array(vec![record]))]);
+                assert!(!contacted(&person), "Unverified date in ordinary preflight");
+                assert!(contacted_except(&person, &prior), "No address for {date}");
+                person["records"][0]["relationship"][id] = string("<letter@example.invalid>");
+                let wrong = if field == "sender" {
+                    "recipient"
+                } else {
+                    "sender"
+                };
+                for (evidence, blocks) in [
+                    (Value::Null, true),
+                    (string("legacy receipt"), true),
+                    (object([(wrong, prior[0].clone())]), true),
+                    (object([(field, string("new@example.invalid"))]), true),
+                    (object([(field, prior[0].clone())]), false),
+                    (
+                        string(format!(r#"{{"{field}":"OLD@example.invalid"}}"#)),
+                        false,
+                    ),
+                ] {
+                    person["records"][0]["relationship"][receipt] = evidence;
+                    assert_eq!(
+                        contacted_except(&person, &prior),
+                        blocks,
+                        "{row} {date} {receipt}"
+                    );
+                    assert!(contacted(&person));
+                }
+                if receipt == "last_sent_receipt" {
+                    person["records"][0]["relationship"]["verified_sent_record"] =
+                        object([("recipient", string("new@example.invalid"))]);
+                    assert!(
+                        contacted_except(&person, &prior),
+                        "Conflicting sent receipts"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_directional_evidence_exempts_predecessor_correspondence() {

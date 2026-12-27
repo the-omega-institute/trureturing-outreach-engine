@@ -61,7 +61,9 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             )?;
             let converted = &request["inputs"]["converted_firstcontact"];
             if !converted.is_null() {
-                rows.retain(|m| !intake::inbound_delivery_failure(m, &account));
+                rows.retain(|m| {
+                    !intake::inbound_delivery_failure(m, &account, &request["bounce_context"])
+                });
             }
             let (latest, date, sent) = Self::reply_source(&rows, &account, !converted.is_null())?;
             converted_outgoing = (!converted.is_null()).then_some(date == "sentDateTime");
@@ -157,7 +159,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
         )?;
         self.preflight_expires = Some(expires);
         if let Some(outgoing) = converted_outgoing {
-            self.converted_reply_packet = Some((outreach_canon::digest(p)?, outgoing));
+            self.converted_reply_packet = Some(ConvertedReply {
+                digest: outreach_canon::digest(p)?,
+                outgoing,
+                bounce_context: request["bounce_context"].clone(),
+            });
         }
         evidence["checked_at"] = outreach_canon::float(self.preflight_started)?;
         evidence["expires_at"] = outreach_canon::float(expires)?;

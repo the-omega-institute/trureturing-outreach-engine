@@ -28,7 +28,7 @@ pub enum Read {
     },
     Thread {
         conversation: String,
-        converted: bool,
+        bounce_context: Option<Value>,
     },
     SentSnapshot,
     MatchSent {
@@ -128,10 +128,31 @@ pub(crate) fn failure(m: &Value) -> bool {
             .any(|k| headers(m).contains_key(k) || m["dsn_fields"].get(k).is_some())
         || RECIPIENT.is_match(s(&m["body"]["content"]))
 }
-/// A converted reply may omit inbound failure reports only. Drafts must
-/// still block, and a Sent letter may itself discuss delivery diagnostics.
-pub fn inbound_delivery_failure(m: &Value, account: &str) -> bool {
-    !truth(&m["isDraft"]) && address(&m["from"]) != account && failure(m)
+pub(crate) fn daemon_address(address: &str) -> bool {
+    address.trim().split_once('@').is_some_and(|(local, _)| {
+        local.eq_ignore_ascii_case("postmaster") || local.eq_ignore_ascii_case("mailer-daemon")
+    })
+}
+
+/// Inbox triage hints are not grounds to omit mail from a converted reply.
+/// The writer supplies the live, off-plan address set and registered daemons.
+/// Without either part of that projection, keep the message.
+pub fn inbound_delivery_failure(m: &Value, account: &str, context: &Value) -> bool {
+    let from = &m["from"]["emailAddress"]["address"];
+    if truth(&m["isDraft"]) || !daemon_address(s(from)) {
+        return false;
+    }
+    let (Ok(sender), Some(registered), Some(unavailable)) = (
+        crate::registry::email(from),
+        context["registered_senders"].as_array(),
+        context["unavailable"].as_array(),
+    ) else {
+        return false;
+    };
+    sender != casefold(account)
+        && !registered.iter().any(|a| a == &sender)
+        && intake::unique_bounce_recipient(m, account)
+            .is_some_and(|recipient| unavailable.iter().any(|a| a == &recipient))
 }
 pub(crate) fn message_key(m: &Value) -> Value {
     crate::ingest::message_id(&m["internetMessageId"])

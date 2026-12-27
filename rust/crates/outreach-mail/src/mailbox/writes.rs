@@ -214,22 +214,25 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             let converted = self
                 .converted_reply_packet
                 .as_ref()
-                .and_then(|(hash, outgoing)| (hash == &digest).then_some(*outgoing));
-            if converted.is_some() {
-                rows.retain(|m| !intake::inbound_delivery_failure(m, s(&p["sender"])));
-            }
-            let outgoing = converted == Some(true)
-                && self
-                    .preflight_expires
-                    .is_some_and(|at| self.graph.runtime.now() < at);
-            if outgoing {
+                .filter(|proof| proof.digest == digest)
+                .cloned();
+            let outgoing = converted.as_ref().is_some_and(|proof| proof.outgoing);
+            if let Some(proof) = &converted {
+                check(
+                    self.preflight_expires
+                        .is_some_and(|at| self.graph.runtime.now() < at),
+                    "Mailbox preflight expired; repeat fresh checks",
+                )?;
+                rows.retain(|m| {
+                    !intake::inbound_delivery_failure(m, s(&p["sender"]), &proof.bounce_context)
+                });
                 let (latest, date, _) = Self::reply_source(&rows, s(&p["sender"]), true)?;
                 check(
-                    date == "sentDateTime"
+                    (date == "sentDateTime") == outgoing
                         && latest["internetMessageId"] == p["latest_inbound_message_id"],
                     "A newer incoming message requires a new reply/review",
                 )?;
-                quote_source = false;
+                quote_source &= !outgoing;
             }
             let sources: Vec<_> = rows
                 .iter()
@@ -256,8 +259,14 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 source["internetMessageId"] == p["latest_inbound_message_id"]
                     && source["conversationId"] == p["thread_id"]
                     && source["isDraft"] != true
-                    && (converted.is_none()
-                        || !intake::inbound_delivery_failure(&source, s(&p["sender"])))
+                    && converted.as_ref().is_none_or(|proof| {
+                        address(&source["from"]) == address(&sources[0]["from"])
+                            && !intake::inbound_delivery_failure(
+                                &source,
+                                s(&p["sender"]),
+                                &proof.bounce_context,
+                            )
+                    })
                     && (address(&source["from"]) == s(&p["sender"])) == outgoing,
                 "Reply source identity changed while reading threading headers",
             )?;

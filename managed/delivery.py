@@ -156,10 +156,11 @@ def _mailbox_request(row, tasks, root=None):
     request.pop('blocked_inbound',None)
     request.pop('unresolved_reply_recipients',None)
     request.pop('to_predecessors', None)
+    request.pop('bounce_context', None)
     converted = row['request']['inputs'].get('converted_firstcontact')
     if converted is not None and root is not None:
-        from .paper_held import preflight_predecessors
-        request['to_predecessors'] = preflight_predecessors(converted, root)
+        from .paper_held import mailbox_context
+        request.update(mailbox_context(converted, root))
     if row['state']=='owner-draft':
         request['owner_draft']=native('context',rows=context_rows(tasks))
         introductions=context_rows(tasks,kind='firstcontact')

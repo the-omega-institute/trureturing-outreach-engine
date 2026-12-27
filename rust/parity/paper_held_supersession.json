@@ -2,7 +2,8 @@
   "tables": {
     "contacts": {"contacts": [
       {"id": "invented-alden", "name": "Alden Rowan", "email": "old@example.invalid",
-       "relationship": {"last_sent": "2026-12-01", "last_sent_message_id": "<letter@example.invalid>"}}
+       "relationship": {"last_sent": "2026-12-01", "last_sent_message_id": "<letter@example.invalid>",
+                        "last_sent_receipt": {"recipient": "old@example.invalid", "internetMessageId": "<letter@example.invalid>"}}}
     ]},
     "refusals": {"refusals": []},
     "threads": {"lines": [
@@ -44,5 +45,67 @@
     "toRecipients": [{"emailAddress": {"address": "sender@example.invalid"}}],
     "ccRecipients": [], "isDraft": false,
     "body": {"contentType": "text", "content": "Private synthetic answer"}
-  }
+  },
+  "newer": {
+    "id": "invented-later", "conversationId": "invented-graph",
+    "internetMessageId": "<later@example.invalid>", "receivedDateTime": "2026-12-04T00:00:00Z",
+    "from": {"emailAddress": {"address": "new@example.invalid"}},
+    "toRecipients": [{"emailAddress": {"address": "sender@example.invalid"}}],
+    "ccRecipients": [], "isDraft": false,
+    "body": {"contentType": "text", "content": "Please do not send anything yet."}
+  },
+  "keep_inbound": [
+    {"name": "ordinary reply", "patch": {}},
+    {"name": "returned mail subject", "patch": {"subject": "Returned mail: my old address"}},
+    {"name": "undeliverable subject", "patch": {"subject": "Undeliverable: your letter"}},
+    {"name": "display name", "patch": {"from": {"emailAddress": {"address": "new@example.invalid", "name": "Postmaster"}}}},
+    {"name": "failed recipients header", "patch": {"internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "old@example.invalid"}]}},
+    {"name": "final recipient header", "patch": {"internetMessageHeaders": [{"name": "Final-Recipient", "value": "rfc822; old@example.invalid"}]}},
+    {"name": "body diagnostic", "patch": {"body": {"contentType": "text", "content": "Please do not send anything yet.\nFinal-Recipient: rfc822; old@example.invalid"}}},
+    {"name": "unregistered correspondent", "patch": {
+      "from": {"emailAddress": {"address": "briar@example.invalid", "name": "Postmaster"}},
+      "dsn_fields": {"final-recipient": "rfc822; old@example.invalid"}}},
+    {"name": "registered daemon address", "register": "postmaster@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "Postmaster@example.invalid"}},
+      "dsn_fields": {"final-recipient": "rfc822; old@example.invalid"}}},
+    {"name": "registered daemon alias", "alias": "mailer-daemon@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "Mailer-Daemon@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "old@example.invalid"}]}},
+    {"name": "no recipient", "patch": {"from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "subject": "Undeliverable: your letter"}},
+    {"name": "unknown recipient", "patch": {"from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "dsn_fields": {"final-recipient": "rfc822; unknown@example.invalid"}}},
+    {"name": "planned To", "patch": {"from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "dsn_fields": {"final-recipient": "rfc822; new@example.invalid"}}},
+    {"name": "planned Cc", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; briar@example.invalid"}}},
+    {"name": "planned Cc contains old address as suffix", "cc": "fin'old@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "fin'old@example.invalid"}]}},
+    {"name": "planned Cc already marked", "cc": "briar@example.invalid", "recorded": true, "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "briar@example.invalid"}]}},
+    {"name": "mixed report includes planned Cc", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "old@example.invalid, briar@example.invalid"}]}},
+    {"name": "repeated headers include planned Cc", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "internetMessageHeaders": [{"name": "Final-Recipient", "value": "rfc822; briar@example.invalid"},
+                                 {"name": "Final-Recipient", "value": "rfc822; old@example.invalid"}]}},
+    {"name": "body list includes planned Cc", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "body": {"contentType": "text", "content": "X-Failed-Recipients: old@example.invalid, briar@example.invalid"}}},
+    {"name": "wrapped diagnostic includes planned Cc", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\nYour message to\n <briar@example.invalid> couldn't be delivered."}}},
+    {"name": "wrapped diagnostic includes planned Cc with partial match", "cc": "fin'old@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "old@example.invalid"}],
+      "body": {"contentType": "text", "content": "fin'old@example.invalid\nwasn't found at example.invalid."}}},
+    {"name": "diagnostic with apostrophe contradicts header", "cc": "fin'old@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "internetMessageHeaders": [{"name": "Final-Recipient", "value": "rfc822; old@example.invalid"}],
+      "body": {"contentType": "text", "content": "Your message to <fin'old@example.invalid> couldn't be delivered."}}}
+  ]
 }

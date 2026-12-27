@@ -68,11 +68,15 @@ pub fn resolve(
         "Historical selection exceeds 3 conversations",
     )?;
     let converted = !i["converted_firstcontact"].is_null();
+    let persons = crate::registry::people(&r.environment.tables)?;
+    let bounce_context = converted
+        .then(|| crate::paper_held::bounce_context(&i["converted_firstcontact"], &persons))
+        .transpose()?;
     let mut threads = vec![];
     for conversation in conversations {
         let mut messages = box_.read(Read::Thread {
             conversation: s(&conversation).into(),
-            converted,
+            bounce_context: bounce_context.clone(),
         })?;
         check(
             truth(&messages)
@@ -98,8 +102,8 @@ pub fn resolve(
         )?;
         // Check the full Graph response before excluding notices from
         // participants, reply anchors, attachments and research context.
-        if converted && let Some(rows) = messages.as_array_mut() {
-            rows.retain(|m| !inbound_delivery_failure(m, &account));
+        if let (Some(context), Some(rows)) = (&bounce_context, messages.as_array_mut()) {
+            rows.retain(|m| !inbound_delivery_failure(m, &account, context));
         }
         threads.push((conversation, messages));
     }
@@ -194,7 +198,6 @@ pub fn resolve(
     } else {
         &i["thread_record"]
     };
-    let persons = crate::registry::people(&r.environment.tables)?;
     let actual = contacts(array(&thread), &account);
     if converted {
         let plan = &i["converted_firstcontact"];

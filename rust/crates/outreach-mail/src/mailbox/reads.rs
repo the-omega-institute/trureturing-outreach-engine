@@ -238,8 +238,10 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> intake::Mailbox for GraphMail
                 .into()),
             Read::Thread {
                 conversation,
-                converted,
-            } => Ok(self.research_thread(&conversation, converted)?.into()),
+                bounce_context,
+            } => Ok(self
+                .research_thread(&conversation, bounce_context.as_ref())?
+                .into()),
             Read::SentSnapshot => Ok(self
                 .sent
                 .as_ref()

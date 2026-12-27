@@ -834,25 +834,26 @@ class GraphMailbox:
                   or m['parentFolderId'] == folder]
         return rows
 
-    def research_thread(self, conversation, *, converted=False):
+    def research_thread(self, conversation, *, bounce_context=None):
         rows=self.thread(conversation)
         unsupported=[]
         # Graph supplies @odata.type as an annotation alongside the projection.
         query=urlencode({'$top':'100','$select':'id,name,size,contentType'})
-        for row in rows:
-            # Retain the envelope for the completeness and size checks. An
-            # attached original on an NDR is never research input.
-            if converted and _inbound_delivery_failure(row, self.settings['account'].lower()):
-                continue
-            if row.get('hasAttachments'):
-                path='/me/messages/'+quote(row['id'],safe='')+'/attachments'
-                row['attachments']=self.graph.pages(path+'?'+query)
-                for attachment in row['attachments']:
-                    kind=attachment.get('@odata.type')
-                    size=attachment.get('size')
-                    if kind==FILE_ATTACHMENT and isinstance(size,int) and 0<=size<=MAX_ATTACHMENT_BYTES:
-                        continue
-                    unsupported.append(_attachment_issue(row, attachment, size))
+        # Keep all envelopes for completeness checks. Skip attached originals
+        # only when the native registry check confirms an off-plan bounce.
+        attached = [row for row in rows if row.get('hasAttachments')]
+        if bounce_context is not None:
+            from .paper_held import without_delivery_failures
+            attached = without_delivery_failures(attached, self.settings['account'].lower(), bounce_context)
+        for row in attached:
+            path='/me/messages/'+quote(row['id'],safe='')+'/attachments'
+            row['attachments']=self.graph.pages(path+'?'+query)
+            for attachment in row['attachments']:
+                kind=attachment.get('@odata.type')
+                size=attachment.get('size')
+                if kind==FILE_ATTACHMENT and isinstance(size,int) and 0<=size<=MAX_ATTACHMENT_BYTES:
+                    continue
+                unsupported.append(_attachment_issue(row, attachment, size))
         if unsupported:
             raise UnsupportedThreadAttachments(unsupported)
         return rows
@@ -1046,7 +1047,8 @@ class GraphMailbox:
                     'A server draft already exists; preserve the user draft')
             converted = request['inputs'].get('converted_firstcontact')
             if converted is not None:
-                rows = [m for m in rows if not _inbound_delivery_failure(m, account)]
+                from .paper_held import without_delivery_failures
+                rows = without_delivery_failures(rows, account, request.get('bounce_context'))
             incoming=[m for m in rows if not m.get('isDraft') and address(m.get('from',{})) != account]
             latest_in = max(incoming, key=lambda m: instant(m['receivedDateTime']), default=None)
             sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == account]
@@ -1085,7 +1087,7 @@ class GraphMailbox:
         checked = self._preflight_history_started
         require(now < checked + 60, 'Mailbox preflight expired; repeat fresh checks')
         if converted is not None:
-            self._converted_reply_packet = (digest(packet), checked + 60, outgoing)
+            self._converted_reply_packet = (digest(packet), checked + 60, outgoing, request.get('bounce_context'))
         return {'checked_at':checked,'expires_at':checked+60,'complete':True,'paused':False,
                 'contacts':{a:'clear' for a in packet['to']+packet['cc']}, **evidence}
 
@@ -1243,16 +1245,19 @@ class GraphMailbox:
                     'A server draft already exists; preserve the user draft')
             proof = self._converted_reply_packet
             converted = bool(proof and proof[0] == digest(packet))
-            outgoing = converted and proof[2] and self.clock() < proof[1]
+            outgoing = False
             if converted:
-                rows = [m for m in rows if not _inbound_delivery_failure(m, packet['sender'])]
-            if outgoing:
+                from .paper_held import without_delivery_failures
+                _, expires, outgoing, bounce_context = proof
+                require(self.clock() < expires, 'Mailbox preflight expired; repeat fresh checks')
+                rows = without_delivery_failures(rows, packet['sender'], bounce_context)
                 incoming = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) != packet['sender']]
                 sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == packet['sender']]
                 latest, source_date = reply_source(
                     max(incoming, key=lambda m: instant(m['receivedDateTime']), default=None),
                     max(sent, key=lambda m: instant(m['sentDateTime']), default=None), True)
-                require(source_date == 'sentDateTime' and latest['internetMessageId'] == packet['latest_inbound_message_id'],
+                require((source_date == 'sentDateTime') == outgoing
+                        and latest['internetMessageId'] == packet['latest_inbound_message_id'],
                         'A newer incoming message requires a new reply/review')
             sources=[m for m in rows if m.get('internetMessageId')==packet['latest_inbound_message_id']
                      and not m.get('isDraft') and (address(m.get('from',{}))==packet['sender']) == outgoing]
@@ -1263,7 +1268,8 @@ class GraphMailbox:
             source=self.message(sources[0]['id'], html_body=quote_source)
             require(source.get('internetMessageId')==packet['latest_inbound_message_id']
                     and source.get('conversationId')==packet['thread_id'] and not source.get('isDraft')
-                    and (not converted or not _inbound_delivery_failure(source, packet['sender']))
+                    and (not converted or (address(source.get('from')) == address(sources[0].get('from'))
+                                           and without_delivery_failures([source], packet['sender'], bounce_context)))
                     and (address(source.get('from',{}))==packet['sender']) == outgoing,
                     'Reply source identity changed while reading threading headers')
             quote_source = quote_source and can_quote(source, packet['to'] + packet['cc'])
@@ -1609,11 +1615,6 @@ def _delivery_failure(message):
             or any(name in headers for name in ('final-recipient', 'x-failed-recipients'))
             or any(name in message.get('dsn_fields', {}) for name in ('final-recipient', 'x-failed-recipients'))
             or bool(FAILED_HEADER.search(str((message.get('body') or {}).get('content', '')))))
-
-
-def _inbound_delivery_failure(message, account):
-    return (not message.get('isDraft') and address(message.get('from')) != account
-            and _delivery_failure(message))
 
 
 def _bounce_recipient(message, account):

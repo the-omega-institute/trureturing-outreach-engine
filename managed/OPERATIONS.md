@@ -74,11 +74,21 @@ chain must lead to a single current, deliverable address. A supersession
 record on an unrelated person's row has no effect. An alias alone cannot
 establish participation. Delivery rechecks the links before sending.
 
-For converted replies, hydration and mailbox preflight exclude inbound
-delivery-failure notices in the same conversation. A notice and any attached
-copy of the original letter supply no participants, reply anchor, research
-material or quote. The coordinator still checks conversation completeness,
-server drafts, genuine incoming mail and attachments on the other messages.
+For converted replies, hydration, preflight and draft creation exclude an
+inbound delivery failure only when all three checks pass.
+
+1. The sender address has local part `postmaster` or `mailer-daemon` and
+   belongs to no table-1 contact, including aliases. A display name or
+   subject cannot establish this.
+2. Delivery diagnostics identify one recipient recorded as undeliverable or
+   superseded on that person's own registry rows.
+3. The recipient is absent from both the reviewed To and Cc lists.
+
+An excluded notice and any attached original supply no participants, reply
+anchor, research material or quote. The full conversation still counts for
+completeness and server draft checks. Ambiguous notices, unknown recipients
+and bounces for planned addresses stay in the conversation. A newer incoming
+message requires a fresh reply and review.
 
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
@@ -120,8 +130,26 @@ must also clear the first-contact checks and any unverified earlier send.
 The duplicate contact check sets aside history only at the participating
 predecessor addresses. A registry event is exempt only if its evidence
 explicitly identifies a predecessor as the `recipient` of a sent letter or
-the `sender` of a reply. Events with missing or unreadable address evidence
-count even on OLD's row. NEW's own Inbox and Sent history still counts.
+the `sender` of a reply. Reconciliation records the normalized sender with
+the original `evidence_ref` and `message_id`. The same address rule applies
+to relationship receipts. A date and message ID alone cannot identify an
+alias. NEW's own Inbox and Sent history still counts.
+
+Older reply events can contain only a reference and message ID. These events
+and relationship dates without address evidence count even on OLD's row
+and can leave a replacement held with
+`already-contacted-use-the-existing-thread`. Replaying reconciliation leaves
+existing events unchanged. Keep the hold while you look up each message in
+Inbox or Sent using its original handles. Check the actual sender or
+recipient against the supersession chain.
+
+If the evidence establishes OLD, manually add the verified `sender` or
+`recipient` to the corresponding event evidence or relationship receipt
+in the private registry. Preserve the original references and message ID.
+Recheck the recipient plan and obtain a fresh review before delivery. If
+NEW was already contacted, continue in the existing thread. If the address
+remains uncertain, leave the hold in place. Never infer the address from
+the row, delete history to clear the gate or edit the reviewed packet.
 
 Automatic delivery reserves each added address/problem pair. An added Cc
 also reserves the scholar. A replacement To admitted through

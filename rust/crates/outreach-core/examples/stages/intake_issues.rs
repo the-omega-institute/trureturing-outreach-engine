@@ -68,10 +68,12 @@ impl m::Mailbox for Mailbox {
             ),
             m::Read::Thread {
                 conversation,
-                converted,
+                bounce_context,
             } => {
-                if converted && self.attributes["graph_mailbox"] == true {
-                    kw["converted"] = true.into();
+                if let Some(context) = bounce_context
+                    && self.attributes["graph_mailbox"] == true
+                {
+                    kw["bounce_context"] = context;
                 }
                 ("research_thread", vec![string(conversation)])
             }

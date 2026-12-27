@@ -190,9 +190,10 @@ fn address_changes(people: &[Value]) -> AddressChanges {
         let aliases = array(&person["emails"]);
         for row in array(&person["records"]) {
             for entry in array(&row["hub"]["undeliverable_addresses"]) {
-                changes
-                    .entry(registry::address(&entry["email"]))
-                    .or_default();
+                let old = registry::address(&entry["email"]);
+                if aliases.iter().any(|a| a == &old) {
+                    changes.entry(old).or_default();
+                }
             }
             for entry in array(&row["hub"]["superseded_addresses"]) {
                 let old = registry::address(&entry["email"]);
@@ -259,8 +260,7 @@ fn current_address<'a>(
 
 /// Project only the explicit predecessors of the reviewed To addresses.
 /// Recompute from the writer's registry, never from staged or hydrated inputs.
-fn to_predecessors(plan: &Value, people: &[Value]) -> Result<Value> {
-    let changes = address_changes(people);
+fn to_predecessors(plan: &Value, people: &[Value], changes: &AddressChanges) -> Result<Value> {
     let mut sources = object([]);
     for value in array(&plan["to"]) {
         let address = registry::email(value)?;
@@ -279,7 +279,7 @@ fn to_predecessors(plan: &Value, people: &[Value]) -> Result<Value> {
             .iter()
             .map(|r| registry::address(&r["email"]))
             .filter(|old| {
-                old != &address && current_address(old, person, &changes) == Some(address.as_str())
+                old != &address && current_address(old, person, changes) == Some(address.as_str())
             })
             .map(string)
             .collect();
@@ -290,8 +290,47 @@ fn to_predecessors(plan: &Value, people: &[Value]) -> Result<Value> {
     Ok(sources)
 }
 
-pub(crate) fn preflight_predecessors(plan: &Value, tables: &Value) -> Result<Value> {
-    to_predecessors(plan, &registry::people(tables)?)
+/// Only these off-plan addresses can explain a notice. Include aliases when
+/// protecting human correspondents who happen to use a daemon address.
+pub(crate) fn bounce_context(plan: &Value, people: &[Value]) -> Result<Value> {
+    off_plan_bounces(plan, people, address_changes(people))
+}
+
+fn off_plan_bounces(
+    plan: &Value,
+    people: &[Value],
+    mut unavailable: AddressChanges,
+) -> Result<Value> {
+    for key in ["to", "cc"] {
+        let values = plan[key]
+            .as_array()
+            .ok_or_else(|| Error::new("Missing converted recipient plan"))?;
+        for value in values {
+            unavailable.remove(&registry::email(value)?);
+        }
+    }
+    let registered_senders = people
+        .iter()
+        .flat_map(|person| array(&person["emails"]))
+        .filter(|email| mailbox::daemon_address(s(email)))
+        .map(|email| string(registry::address(email)))
+        .collect();
+    Ok(object([
+        ("registered_senders", Value::Array(registered_senders)),
+        (
+            "unavailable",
+            Value::Array(unavailable.into_keys().map(string).collect()),
+        ),
+    ]))
+}
+
+pub(crate) fn preflight_context(plan: &Value, tables: &Value) -> Result<Value> {
+    let people = registry::people(tables)?;
+    let changes = address_changes(&people);
+    Ok(object([
+        ("to_predecessors", to_predecessors(plan, &people, &changes)?),
+        ("bounce_context", off_plan_bounces(plan, &people, changes)?),
+    ]))
 }
 
 /// Keep the observed addresses separate from the replacements. In particular,
@@ -695,7 +734,7 @@ pub(crate) fn hydration_recipients(
             "{RECIPIENT_BLOCK}plan omits a participating paper author from To. Update the thread record and stage a new conversion."
         ),
     )?;
-    let predecessors = to_predecessors(plan, people)?;
+    let predecessors = to_predecessors(plan, people, &address_changes(people))?;
     participating_predecessors(plan, actual, &predecessors)?;
     Ok(())
 }
@@ -710,7 +749,7 @@ pub fn delivery_keys(
     pending: &Value,
 ) -> Result<Vec<String>> {
     let people = registry::people(tables)?;
-    let predecessors = to_predecessors(inputs, &people)?;
+    let predecessors = to_predecessors(inputs, &people, &address_changes(&people))?;
     let planned = || array(&inputs["to"]).iter().chain(array(&inputs["cc"]));
     owner_participant_gate(planned().chain(array(added)), tables, &people)?;
     let pending = pending_addresses(pending, &people);
@@ -815,9 +854,35 @@ pub fn recipient_check(input: &Value) -> Value {
     let result = match s(&input["phase"]) {
         "predecessors" => {
             return answer(
-                preflight_predecessors(&input["converted"], tables),
+                registry::people(tables).and_then(|people| {
+                    to_predecessors(&input["converted"], &people, &address_changes(&people))
+                }),
                 "predecessors",
             );
+        }
+        "bounce-context" => {
+            return answer(
+                registry::people(tables)
+                    .and_then(|people| bounce_context(&input["converted"], &people)),
+                "context",
+            );
+        }
+        "mailbox-context" => {
+            return answer(preflight_context(&input["converted"], tables), "context");
+        }
+        "delivery-failures" => {
+            let decisions = array(&input["messages"])
+                .iter()
+                .map(|message| {
+                    mailbox::inbound_delivery_failure(
+                        message,
+                        s(&input["account"]),
+                        &input["bounce_context"],
+                    )
+                    .into()
+                })
+                .collect();
+            return object([("failures", Value::Array(decisions))]);
         }
         "preflight" => {
             return answer(
@@ -1291,6 +1356,85 @@ mod tests {
             ]}}
         }"#,
         )
+    }
+
+    #[test]
+    fn only_known_off_plan_failures_can_be_omitted() -> Result<()> {
+        let mut input = supersession_chain()?;
+        let account = "sender@example.invalid";
+        let mut notice = outreach_canon::parse(
+            r#"{
+                "from":{"emailAddress":{"address":"Mailer-Daemon@example.invalid"}},
+                "internetMessageHeaders":[{"name":"X-Failed-Recipients","value":"OLD@example.invalid"}]
+            }"#,
+        )?;
+        let omitted = |message: &Value, context: &Value| {
+            mailbox::inbound_delivery_failure(message, account, context)
+        };
+        for keep in ["undeliverable_addresses", "superseded_addresses"] {
+            let mut tables = input["tables"].clone();
+            let hub = &mut tables["contacts"]["contacts"][0]["hub"];
+            *hub = object([(keep, hub[keep].clone())]);
+            let people = registry::people(&tables)?;
+            let context = bounce_context(&input["converted"], &people)?;
+            assert!(omitted(&notice, &context), "{keep}");
+            for key in ["to", "cc"] {
+                let mut plan = input["converted"].clone();
+                plan[key] = vec![string("OLD@example.invalid")].into();
+                assert!(!omitted(&notice, &bounce_context(&plan, &people)?), "{key}");
+            }
+        }
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let context = &context["bounce_context"];
+        assert!(!omitted(&notice, &Value::Null));
+        assert!(!mailbox::inbound_delivery_failure(
+            &notice,
+            "mailer-daemon@example.invalid",
+            context
+        ));
+        notice["isDraft"] = true.into();
+        assert!(!omitted(&notice, context));
+        notice["isDraft"] = false.into();
+        notice["from"]["emailAddress"]["address"] = string("postmaster+news@example.invalid");
+        assert!(!omitted(&notice, context));
+        notice["from"]["emailAddress"]["address"] = string("postmaster@example.invalid");
+        input["tables"]["contacts"]["contacts"][0]["relationship"]["aliases"]
+            .as_array_mut()
+            .unwrap()
+            .push(string("postmaster@example.invalid"));
+        let registered = preflight_context(&input["converted"], &input["tables"])?;
+        assert!(!omitted(&notice, &registered["bounce_context"]));
+        Ok(())
+    }
+
+    #[test]
+    fn undeliverable_records_only_affect_their_own_person() -> Result<()> {
+        let mut input = supersession_chain()?;
+        let old = string("old@example.invalid");
+        let records = input["tables"]["contacts"]["contacts"]
+            .as_array_mut()
+            .unwrap();
+        let mut other = object([
+            ("id", string("other")),
+            ("name", string("Briar Vale")),
+            ("email", string("other@example.invalid")),
+        ]);
+        other["hub"] = records[0]["hub"].take();
+        records.push(other);
+        let people = registry::people(&input["tables"])?;
+        assert!(!address_changes(&people).contains_key(s(&old)));
+        assert!(registry::preflight(s(&old), "", &input["tables"], &people)?.is_empty());
+
+        // The registry can legitimately store a bounce on another alias row.
+        input["tables"]["contacts"]["contacts"][1]["hub"]["undeliverable_addresses"] =
+            vec![object([("email", old.clone())])].into();
+        let people = registry::people(&input["tables"])?;
+        assert!(address_changes(&people).contains_key(s(&old)));
+        assert_eq!(
+            registry::preflight(s(&old), "", &input["tables"], &people)?,
+            ["undeliverable-address"]
+        );
+        Ok(())
     }
 
     #[test]

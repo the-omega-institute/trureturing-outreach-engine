@@ -107,19 +107,7 @@ def _incoming_details(row):
 def _recorded_message(root, detail):
     """Match a registry event by either durable inbound identity."""
     from . import registry
-    needles = [detail.get('message_id'), detail.get('evidence_ref')]
-    needles = [str(value) for value in needles if isinstance(value, str) and value]
-    if not needles:
-        return False
-    for person in registry.people(root):
-        for row in person['records']:
-            for event in row.get('hub', {}).get('events', []):
-                evidence = event.get('evidence', '')
-                if isinstance(evidence, (dict, list)):
-                    evidence = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
-                if any(needle in str(evidence) for needle in needles):
-                    return True
-    return False
+    return registry._event_recorded(root, detail.get('message_id'), detail.get('evidence_ref'))
 
 
 def validate_routing(result, row):

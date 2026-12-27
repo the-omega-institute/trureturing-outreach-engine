@@ -293,8 +293,9 @@ def effective_inputs(row):
 @recording.inbound_stage
 def resolve(row, mailbox, ledger, root):
     """Hydrate the reply target and bounded read-only legacy conversations."""
-    from .mailbox import (GraphMailbox, _adapter_method, _inbound_delivery_failure, address, instant,
+    from .mailbox import (GraphMailbox, _adapter_method, address, instant,
                           preserve_attachments, reply_source)
+    from .paper_held import mailbox_context, without_delivery_failures
     inputs = row['request']['inputs']
     if row['kind'] not in {'reply', 'research'} or not inputs.get('thread_ref') or inputs.get('thread'):
         return None
@@ -311,9 +312,10 @@ def resolve(row, mailbox, ledger, root):
     require(conversations, 'No known incoming internetMessageId resolves to a conversation')
     require(len(conversations) <= MAX_CONVERSATIONS, 'Historical selection exceeds 3 conversations')
     converted = inputs.get('converted_firstcontact') is not None
+    bounce_context = mailbox_context(inputs['converted_firstcontact'], root, hydration=True) if converted else None
     # Graph discovers attachments during the read. Other adapters supply
     # already materialized messages through the one-argument thread port.
-    options = {'converted': True} if converted and isinstance(mailbox, GraphMailbox) else {}
+    options = {'bounce_context': bounce_context} if converted and isinstance(mailbox, GraphMailbox) else {}
     threads = {}
     for c in conversations:
         messages = mailbox.research_thread(c, **options)
@@ -321,9 +323,7 @@ def resolve(row, mailbox, ledger, root):
         require(len(messages) <= MAX_MESSAGES, 'Historical conversation exceeds 100 messages')
         require({i for i, found in located.items() if found == c} <= {m.get('internetMessageId') for m in messages},
                 'Current conversation omitted a referenced message')
-        if converted:
-            messages = [m for m in messages if not _inbound_delivery_failure(m, account)]
-        threads[c] = messages
+        threads[c] = without_delivery_failures(messages, account, bounce_context)
     all_messages = [m for messages in threads.values() for m in messages]
     if len(threads) == 1:
         require(not any(m.get('isDraft') for m in all_messages), 'A server draft already exists; preserve the user draft')

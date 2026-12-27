@@ -1,6 +1,6 @@
 //! Selection policy for replacing a held cold letter with a historical reply.
 use crate::{registry, results, validation::require, *};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCHEMA: &str = "outreach.paper-held.v1";
 pub(crate) const MESSAGE_ID_KEYS: [&str; 4] =
@@ -179,6 +179,109 @@ fn source_keys(inputs: &Value) -> BTreeSet<(&str, &str)> {
     .collect()
 }
 
+// A key is an unusable address. An NDR alone supplies no replacement.
+type AddressChanges = BTreeMap<String, BTreeSet<String>>;
+
+fn address_changes(tables: &Value) -> AddressChanges {
+    let mut changes = AddressChanges::new();
+    for row in array(&tables["contacts"]["contacts"]) {
+        for entry in array(&row["hub"]["undeliverable_addresses"]) {
+            changes
+                .entry(registry::address(&entry["email"]))
+                .or_default();
+        }
+        for entry in array(&row["hub"]["superseded_addresses"]) {
+            changes
+                .entry(registry::address(&entry["email"]))
+                .or_default()
+                .insert(registry::address(&entry["current"]));
+        }
+    }
+    changes
+}
+
+// Follow only explicit supersessions to a unique registered address of this author.
+fn current_address<'a>(
+    address: &'a str,
+    person: &Value,
+    changes: &'a AddressChanges,
+) -> Option<&'a str> {
+    if !changes.contains_key(address) {
+        return Some(address);
+    }
+    let mut pending = vec![address];
+    let mut seen = BTreeSet::new();
+    let mut current = None;
+    while let Some(a) = pending.pop() {
+        if !seen.insert(a) {
+            continue;
+        }
+        if let Some(next) = changes.get(a) {
+            pending.extend(next.iter().map(String::as_str));
+        } else if current.is_some()
+            || !array(&person["records"])
+                .iter()
+                .any(|r| registry::address(&r["email"]) == a)
+        {
+            return None;
+        } else {
+            current = Some(a);
+        }
+    }
+    current
+}
+
+fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
+    let barrier = send_journal::barrier(array(&input["journal_entries"]), false);
+    let mut edits = Vec::new();
+    for reply in array(&input["converted_replies"]) {
+        let data = &reply["data"];
+        if reply["state"] != "held"
+            || reply["delivery_attempted"] != false
+            || truth(&reply["send_pending"])
+            || barrier["block_all"] == true
+            || array(&barrier["blocked_tasks"]).contains(&reply["id"])
+            || data["hold_kind"] == "send-journal"
+            || [
+                "draft_intent",
+                "draft_receipt",
+                "sent_receipt",
+                "owner_draft_close",
+                "send_journal_quarantine",
+                "send_journal_retired",
+            ]
+            .iter()
+            .any(|key| data.get(*key).is_some())
+        {
+            continue;
+        }
+        let plan = &reply["request"]["inputs"]["converted_firstcontact"];
+        let affected: BTreeSet<_> = array(&plan["to"])
+            .iter()
+            .chain(array(&plan["cc"]))
+            .filter_map(|v| registry::email(v).ok())
+            .filter(|a| changes.contains_key(a))
+            .collect();
+        if !affected.is_empty() {
+            edits.push(object([
+                ("id", reply["id"].clone()),
+                ("revision", reply["revision"].clone()),
+                (
+                    "supersede",
+                    object([
+                        ("reason", string("planned-address-superseded")),
+                        (
+                            "affected_addresses",
+                            Value::Array(affected.into_iter().map(string).collect()),
+                        ),
+                    ]),
+                ),
+            ]));
+        }
+    }
+    edits
+}
+
 pub fn plan(input: &Value) -> Result<Value> {
     let config = &input["config"];
     if !thread_reply(config)
@@ -189,6 +292,12 @@ pub fn plan(input: &Value) -> Result<Value> {
         return Ok(Value::Array(vec![]));
     }
     let tables = &input["tables"];
+    let changes = address_changes(tables);
+    // Supersession updates predecessor revisions. Select against the next snapshot.
+    let supersessions = held_supersessions(input, &changes);
+    if !supersessions.is_empty() || array(&input["rows"]).is_empty() {
+        return Ok(Value::Array(supersessions));
+    }
     let people = registry::people(tables)?;
     let budget = input["budget"]
         .as_u64()
@@ -244,6 +353,7 @@ pub fn plan(input: &Value) -> Result<Value> {
                     &people,
                     index_contact(s(&row["data"]["reason"])),
                     &pending,
+                    &changes,
                 )
                 .unwrap_or_else(|err| string(format!("row-error: {err}")))
             };
@@ -529,6 +639,7 @@ fn select(
     people: &[Value],
     index: Option<&str>,
     pending: &BTreeSet<String>,
+    changes: &AddressChanges,
 ) -> Result<Value> {
     let frozen = &row["request"]["inputs"];
     let effective = results::effective_inputs(row);
@@ -691,13 +802,16 @@ fn select(
     let mut to_addresses = Vec::new();
     for a in to {
         let p = person(&a).expect("selected registered correspondent");
+        let Some(a) = current_address(&a, p, changes) else {
+            return Ok(string("planned-address-unavailable"));
+        };
         if owner_controlled(p, tables) {
             return Ok(string("owner-controlled-addressee"));
         }
-        if pending.contains(&a) {
+        if pending.contains(a) {
             return Ok(string("pending-send"));
         }
-        let reasons = registry::preflight(&a, s(&p["name"]), tables, people)?;
+        let reasons = registry::preflight(a, s(&p["name"]), tables, people)?;
         if refused(&reasons) {
             return Ok(string("refused-addressee"));
         }
@@ -710,6 +824,9 @@ fn select(
     let mut seen = to_ids;
     for a in &recipients {
         let Some(p) = person(a) else { continue };
+        let Some(a) = current_address(a, p, changes) else {
+            continue;
+        };
         if seen.contains(s(&p["id"]))
             || delivery::home_recipient(a, config)
             || owner_controlled(p, tables)
@@ -928,6 +1045,124 @@ fn clock(value: &Value) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held_conversion() -> Result<Value> {
+        let mut input =
+            outreach_canon::parse(include_str!("../../../parity/paper_held_conversion.json"))?;
+        let mut prior = outreach_canon::parse(
+            r#"{"id":"invented-held","kind":"firstcontact","state":"held","revision":2,
+                "data":{"reason":"paper-author-already-contacted"}}"#,
+        )?;
+        prior["request"]["inputs"] = input["inputs"].clone();
+        input["rows"] = vec![prior].into();
+        let mut reply = outreach_canon::parse(
+            r#"{"id":"invented-reply","kind":"reply","state":"held","revision":3,
+                "data":{},"delivery_attempted":false}"#,
+        )?;
+        reply["request"]["inputs"]["converted_firstcontact"] =
+            plan(&input)?[0]["selection"]["converted_firstcontact"].clone();
+        input["rows"][0]["state"] = string("superseded");
+        input["rows"][0]["data"]["successor"] = reply["id"].clone();
+        input["converted_replies"] = vec![reply].into();
+        Ok(input)
+    }
+
+    #[test]
+    fn held_conversion_replans_only_stale_recipients_once() -> Result<()> {
+        for field in ["to", "cc"] {
+            let mut input = held_conversion()?;
+            let plan_before =
+                input["converted_replies"][0]["request"]["inputs"]["converted_firstcontact"]
+                    .clone();
+            let old = plan_before[field][0].clone();
+            let contacts = input["tables"]["contacts"]["contacts"]
+                .as_array_mut()
+                .unwrap();
+            let current = string("replacement@example.invalid");
+            if field == "to" {
+                contacts[0]["relationship"]["aliases"] = vec![current.clone()].into();
+                contacts[0]["hub"]["superseded_addresses"] = vec![object([
+                    ("email", old.clone()),
+                    ("current", current.clone()),
+                ])]
+                .into();
+                contacts.push(object([
+                    ("id", string("invented-current")),
+                    ("name", contacts[0]["name"].clone()),
+                    ("email", current.clone()),
+                ]));
+            } else {
+                contacts[1]["hub"]["undeliverable_addresses"] =
+                    vec![object([("email", old.clone())])].into();
+            }
+            let edits = plan(&input)?;
+            assert_eq!(array(&edits).len(), 1);
+            assert_eq!(edits[0]["id"], "invented-reply");
+            assert_eq!(edits[0]["revision"], 3);
+            assert_eq!(
+                edits[0]["supersede"]["reason"],
+                "planned-address-superseded"
+            );
+            assert_eq!(array(&edits[0]["supersede"]["affected_addresses"]), [old]);
+
+            input["converted_replies"][0]["state"] = string("superseded");
+            input["rows"][0]["revision"] = 4.into();
+            let edits = plan(&input)?;
+            let selection = &edits[0]["selection"];
+            assert_eq!(selection["predecessors"][0]["id"], "invented-held");
+            assert_eq!(selection["predecessors"][0]["revision"], 4);
+            let fresh = &selection["converted_firstcontact"];
+            if field == "to" {
+                assert_eq!(array(&fresh["to"]), [current]);
+                assert_eq!(fresh["cc"], plan_before["cc"]);
+            } else {
+                assert_eq!(fresh["to"], plan_before["to"]);
+                assert_eq!(array(&fresh["cc"]), &array(&plan_before["cc"])[1..]);
+            }
+            let mut next = input["converted_replies"][0].clone();
+            next["state"] = string("held");
+            next["id"] = string("invented-replacement");
+            next["request"]["inputs"]["converted_firstcontact"] = fresh.clone();
+            input["rows"][0]["data"]["successor"] = next["id"].clone();
+            input["converted_replies"]
+                .as_array_mut()
+                .unwrap()
+                .push(next);
+            assert!(array(&plan(&input)?).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_conversion_preserves_current_addresses_and_mailbox_effects() -> Result<()> {
+        let mut input = held_conversion()?;
+        assert!(array(&plan(&input)?).is_empty());
+        let contacts = &mut input["tables"]["contacts"]["contacts"];
+        contacts[0]["hub"]["undeliverable_addresses"] =
+            vec![object([("email", contacts[0]["email"].clone())])].into();
+        for key in [
+            "draft_intent",
+            "draft_receipt",
+            "sent_receipt",
+            "owner_draft_close",
+            "send_journal_quarantine",
+            "send_journal_retired",
+        ] {
+            let mut protected = input.clone();
+            protected["converted_replies"][0]["data"][key] = object([]);
+            assert!(array(&plan(&protected)?).is_empty(), "{key}");
+        }
+        for key in ["delivery_attempted", "send_pending"] {
+            let mut protected = input.clone();
+            protected["converted_replies"][0][key] = true.into();
+            assert!(array(&plan(&protected)?).is_empty(), "{key}");
+        }
+        for state in ["queued", "owner-draft", "verified", "awaiting-mailbox"] {
+            input["converted_replies"][0]["state"] = string(state);
+            assert!(array(&plan(&input)?).is_empty(), "{state}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn conversion_waits_for_open_ordinary_reply_by_thread_or_conversation() -> Result<()> {

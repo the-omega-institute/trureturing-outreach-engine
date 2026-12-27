@@ -141,16 +141,33 @@ def _reply_projection(row):
                      'superseded_by': data.get('superseded_by')}}
 
 
-def convert(ledger, config, root, revision, *, reply_budget=None):
-    if (paper_held_mode(config) != 'thread-reply' or config['paused']
-            or not config['kinds'].get('reply') or not config['kinds'].get('firstcontact')
-            or reply_budget == 0):
-        return []
+def _supersede_held(ledger, config, tables, held):
+    from .send_journal import entries
     tasks = ledger.tasks
-    attempt_filter = ('AND NOT EXISTS (SELECT 1 FROM attempts WHERE item=tasks.id)'
-                      if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone()
-                      else '')
-    ids = tasks.db.execute(f"""
+    with tasks.tx():
+        replies = {}
+        for task_id, in held:
+            row = tasks.get(task_id)
+            plan = row['request']['inputs']['converted_firstcontact']
+            # Preserve evidence keys, including empty receipts, without passing their contents.
+            data = dict.fromkeys(row['data'])
+            data['hold_kind'] = row['data'].get('hold_kind')
+            recipients = {key: plan.get(key) for key in ('to', 'cc')}
+            replies[task_id] = {'id': task_id, 'revision': row['revision'], 'state': row['state'],
+                                'delivery_attempted': tasks.delivery_attempted(task_id), 'data': data,
+                                'request': {'inputs': {'converted_firstcontact': recipients}}}
+        edits = _native(config=config, tables={'contacts': tables['contacts']}, converted_replies=list(replies.values()),
+                        journal_entries=[entry for _, entry in entries(ledger)])
+        for edit in edits:
+            old = tasks.get(edit['id'])
+            require(old['state'] == 'held' and old['revision'] == edit['revision'] == replies[old['id']]['revision']
+                    and set(edit['supersede']) == {'reason', 'affected_addresses'}, 'Invalid paper-held supersession')
+            tasks._update(old['id'], old['revision'], 'superseded', {**old['data'], **edit['supersede']})
+    return [edit['id'] for edit in edits]
+
+
+def _firstcontact_ids(tasks, attempt_filter):
+    return tasks.db.execute(f"""
         SELECT id FROM tasks WHERE kind='firstcontact' AND
           (state='held' OR (state='superseded' AND EXISTS (
             SELECT 1 FROM tasks AS reply WHERE reply.id=json_extract(tasks.data,'$.successor')
@@ -164,36 +181,57 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
           AND json_extract(data,'$.sent_receipt') IS NULL
         ORDER BY rowid
     """).fetchall()
-    if not ids:
+
+
+def convert(ledger, config, root, revision, *, reply_budget=None):
+    if (paper_held_mode(config) != 'thread-reply' or config['paused']
+            or not config['kinds'].get('reply') or not config['kinds'].get('firstcontact')):
         return []
-    revision = revision or source_head()
+    tasks = ledger.tasks
+    attempt_filter = ('AND NOT EXISTS (SELECT 1 FROM attempts WHERE item=tasks.id)'
+                      if tasks.db.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone()
+                      else '')
+    held = tasks.db.execute("""
+        SELECT id FROM tasks WHERE kind='reply' AND state='held'
+        AND json_type(request,'$.inputs.converted_firstcontact')='object' ORDER BY rowid
+    """).fetchall()
+    ids = [] if held or reply_budget == 0 else _firstcontact_ids(tasks, attempt_filter)
+    if not held and not ids:
+        return []
     with unit(ledger, 'advance', 'paper-held-conversion') as ready, gate_reads({}):
         if not ready:
             return []
+        superseded, rows, edits = [], [], []
         try:
             tables = _tables(root)
-            # Reconsider a failed staging gate when its inputs change.
-            binding = digest([tables, revision])
-            rows = [tasks.get(rec[0]) for rec in ids]
-            for row in rows:
-                row['staging_blocked'] = row['data'].get('paper_held_staging_binding') == binding
-            attempts = (tasks.db.execute("SELECT item FROM attempts WHERE status IN "
-                                        "('sending','unknown','accepted','verified')")
-                        if attempt_filter else ())
-            send_pending = {item for item, in attempts}
-            replies, converted = [], []
-            for task_id, in tasks.db.execute("SELECT id FROM tasks WHERE kind='reply' ORDER BY rowid"):
-                reply = _reply_projection(tasks.get(task_id))
-                if reply['request']['inputs'].get('converted_firstcontact') is not None:
-                    converted.append({**reply, 'send_pending': task_id in send_pending})
-                else:
-                    replies.append(reply)
-            edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
-                            replies=replies, converted_replies=converted,
-                            pending_packets=_pending_packets(tasks))
+            if held:
+                superseded = _supersede_held(ledger, config, tables, held)
+                # Read predecessors after the writer advances their revisions. Only staging needs a slot.
+                if reply_budget != 0:
+                    ids = _firstcontact_ids(tasks, attempt_filter)
+            if ids:
+                revision = revision or source_head()
+                # Reconsider a failed staging gate when its inputs change.
+                binding = digest([tables, revision])
+                rows = [tasks.get(rec[0]) for rec in ids]
+                for row in rows:
+                    row['staging_blocked'] = row['data'].get('paper_held_staging_binding') == binding
+                attempts = (tasks.db.execute("SELECT item FROM attempts WHERE status IN "
+                                             "('sending','unknown','accepted','verified')")
+                            if attempt_filter else ())
+                send_pending = {item for item, in attempts}
+                replies, converted = [], []
+                for task_id, in tasks.db.execute("SELECT id FROM tasks WHERE kind='reply' ORDER BY rowid"):
+                    reply = _reply_projection(tasks.get(task_id))
+                    if reply['request']['inputs'].get('converted_firstcontact') is not None:
+                        converted.append({**reply, 'send_pending': task_id in send_pending})
+                    else:
+                        replies.append(reply)
+                edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
+                                replies=replies, converted_replies=converted,
+                                pending_packets=_pending_packets(tasks))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ledger.connector_errors.append({'connector': 'paper-held conversion', 'error': type(exc).__name__})
-            return []
         revisions = {row['id']: row['revision'] for row in rows}
         changed = set()
         for edit in edits:
@@ -218,9 +256,9 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
                     with tasks.tx():
                         tasks._update(old['id'], old['revision'], old['state'], data, event_reason=outcome)
                     changed.add(old['id'])
-        if changed:
+        if changed or superseded:
             ledger.save()
-        return [row['id'] for row in rows if row['id'] in changed]
+        return superseded + [row['id'] for row in rows if row['id'] in changed]
 
 
 def _stage(tasks, old, selection, revisions, root, revision):

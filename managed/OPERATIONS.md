@@ -37,6 +37,15 @@ eligible planning pass can stage a fresh conversion after open replies in
 the same mailbox conversation or registry thread finish. The task events
 retain the earlier outcome.
 
+Use `python3 -m managed.registry` to record a bounce with `mark-undeliverable`,
+register the replacement with `register`, and link the two with
+`mark-superseded --email OLD --current NEW` and the required evidence.
+In `thread-reply` mode the coordinator automatically supersedes a held reply
+with a superseded or undeliverable To or Cc if it has no draft intent, saved
+draft, sent receipt or delivery attempt. The next eligible conversion uses
+the replacement. Without one, an unusable To blocks staging and an unusable
+Cc is omitted.
+
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
 explicitly link to the source, problem or result. The engine follows the

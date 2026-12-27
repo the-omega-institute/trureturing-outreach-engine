@@ -3712,8 +3712,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     from . import firstcontact_history
     thread_reply = paper_held_mode(config) == 'thread-reply'
     history_freshness = paper_held_history_freshness(config)
-    resume_queued(ledger, config)
+    # Check held recipient plans before a mode change returns them to the queue.
     updates.extend(convert(ledger, config, ROOT, revision, reply_budget=reply_budget))
+    resume_queued(ledger, config)
     initial_rows = current_rows()
     local_tables = {} if (config.get('sandbox_pool') or {}).get('local_kinds') else None
     with gate_reads(local_tables):

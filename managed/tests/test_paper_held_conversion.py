@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fixture_config import use_example_config
-from managed import control, delivery, local_run, mailbox, paper_held, thread_staging
+from managed import control, delivery, local_run, mailbox, paper_held, registry, thread_staging
 from managed.queue import GateError, Queue, canonical, digest
 from managed.control import sign_review
 from test_automation import Mailbox
@@ -294,6 +294,110 @@ class PaperHeldConversionTests(unittest.TestCase):
         self.assertEqual(ledger.tasks.get(replacement)['state'], 'queued')
         for task_id in ('invented-duplicate', 'invented-late'):
             self.assertEqual(ledger.tasks.get(task_id)['data']['successor'], replacement)
+
+    def held_conversion(self, root, ledger, config, **data):
+        reply = self.staged_reply(root, ledger, config)
+        return ledger.tasks.update(reply['id'], reply['revision'], 'held',
+                                   {**reply['data'], 'reason': 'Invented hold', **data})
+
+    def test_held_conversion_restages_corrected_plan_once(self):
+        for field, replace in (('to', True), ('cc', True), ('cc', False)):
+            with self.subTest(field=field, replace=replace):
+                root, ledger, config = self.fixture_ledger()
+                reply = self.held_conversion(root, ledger, config)
+                plan = reply['request']['inputs']['converted_firstcontact']
+                old = plan[field][0]
+                expected = {key: list(plan[key]) for key in ('to', 'cc')}
+                if field == 'to' or not replace:
+                    registry.mark_undeliverable(old, 'Synthetic recipient unknown', root)
+                if replace:
+                    current = 'replacement@example.invalid'
+                    name = next(p['name'] for p in registry.people(root) if old in p['emails'])
+                    registry.register(current, name, root=root)
+                    registry.mark_superseded(old, current, 'https://example.invalid/profile', root)
+                    expected[field][0] = current
+                else:
+                    expected[field].remove(old)
+                self.tick(root, ledger, config)
+                retired = ledger.tasks.get(reply['id'])
+                self.assertEqual(retired['state'], 'superseded')
+                self.assertEqual(retired['request'], reply['request'])
+                self.assertEqual(retired['data']['reason'], 'planned-address-superseded')
+                self.assertEqual(retired['data']['affected_addresses'], [old])
+                prior = ledger.tasks.get('invented-held')
+                self.assertNotIn('paper_held_reply_outcome', prior['data'])
+                replacement = ledger.tasks.get(prior['data']['successor'])
+                self.assertNotEqual(replacement['id'], reply['id'])
+                self.assertEqual(replacement['state'], 'queued')
+                fresh = replacement['request']['inputs']['converted_firstcontact']
+                self.assertEqual({key: fresh[key] for key in expected}, expected)
+                self.assertEqual(fresh['task_id'], prior['id'])
+                self.assertEqual(fresh['pipeline'], plan['pipeline'])
+                events = [json.loads(data).get('reason') for data, in ledger.tasks.db.execute(
+                    "SELECT data FROM task_events WHERE state='superseded' ORDER BY seq")]
+                self.assertIn('planned-address-superseded', events)
+                self.assertIn('Paper-held reply ended superseded', events)
+                snapshot = ledger.tasks.all()
+                self.tick(root, ledger, config)
+                self.assertEqual(ledger.tasks.all(), snapshot)
+
+    def test_held_conversion_waits_for_current_to_without_reusing_dead_address(self):
+        root, ledger, config = self.fixture_ledger()
+        reply = self.held_conversion(root, ledger, config)
+        old, = reply['request']['inputs']['converted_firstcontact']['to']
+        registry.mark_undeliverable(old, 'Synthetic bounce', root)
+        self.tick(root, ledger, config)
+        self.assertEqual(ledger.tasks.get(reply['id'])['state'], 'superseded')
+        self.assertEqual(ledger.tasks.get('invented-held')['data']['paper_held_reply_outcome'], 'superseded')
+        self.assertEqual(len(ledger.tasks.all()), 2)
+        current = 'current@example.invalid'
+        registry.register(current, FIXTURE['tables']['contacts']['contacts'][0]['name'], root=root)
+        registry.mark_superseded(old, current, 'https://example.invalid/profile', root)
+        self.tick(root, ledger, config)
+        fresh = ledger.tasks.get(ledger.tasks.get('invented-held')['data']['successor'])
+        self.assertEqual(fresh['request']['inputs']['converted_firstcontact']['to'], [current])
+
+    def test_stale_mode_hold_is_superseded_before_resume_even_without_a_reply_slot(self):
+        root, ledger, config = self.fixture_ledger()
+        reply = self.held_conversion(root, ledger, config, reason=paper_held.MODE_HOLD)
+        old = reply['request']['inputs']['converted_firstcontact']['cc'][0]
+        registry.mark_undeliverable(old, 'Synthetic bounce', root)
+        with patch.object(control, 'ROOT', root):
+            control.advance(ledger, CMA(), config, root, revision='b' * 40, reply_budget=0)
+        self.assertEqual(ledger.tasks.get(reply['id'])['state'], 'superseded')
+        self.assertEqual(ledger.tasks.get('invented-held')['data']['paper_held_reply_outcome'], 'superseded')
+        self.assertEqual(len(ledger.tasks.all()), 2)
+        self.tick(root, ledger, config)
+        self.assertEqual(len(ledger.tasks.all()), 3)
+
+    def test_held_conversion_preserves_current_plan_and_mailbox_effects(self):
+        statuses = ('sending', 'unknown', 'accepted', 'verified', 'rejected')
+        for field in ('current', 'draft_intent', 'draft_receipt', 'sent_receipt', 'owner_draft_close',
+                      'quarantine', *statuses):
+            with self.subTest(field=field):
+                root, ledger, config = self.fixture_ledger()
+                data = {} if field in ('current', 'quarantine', *statuses) else {field: {'id': 'invented-effect'}}
+                reply = self.held_conversion(root, ledger, config, **data)
+                plan = reply['request']['inputs']['converted_firstcontact']
+                address = (FIXTURE['tables']['contacts']['contacts'][3]['email']
+                           if field == 'current' else plan['cc'][0])
+                registry.mark_undeliverable(address, 'Synthetic bounce', root)
+                if field == 'quarantine':
+                    ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (
+                        'send-journal-quarantine:invented', canonical({'task_id': reply['id'], 'validated': True})))
+                if field in statuses:
+                    queue = Queue(ledger.tasks.path, {'reply': control.workflow('reply')}, connection=ledger.tasks.db)
+                    queue.add(reply['id'], dict(schema_version=1, kind='reply', sender='sender@example.invalid',
+                              to=plan['to'], cc=plan['cc'], subject='Invented subject', body='Invented content.',
+                              problem_ids=[], attachments=[], thread_id='invented-thread', user_decision_ever=False,
+                              latest_inbound_message_id='<anchor@example.invalid>'))
+                    ledger.tasks.db.execute(
+                        'INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority) '
+                        'VALUES(?,?,?,?,1,1,?)', (reply['id'], 'invented-key', 'microsoft-graph', field, canonical({})))
+                before = ledger.tasks.all()
+                self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
+                self.assertEqual(ledger.tasks.all(), before)
+                self.assertEqual(ledger.connector_errors, [])
 
     def test_open_ordinary_reply_defers_conversion_by_thread_or_conversation(self):
         for inputs in ({'thread_ref': {'thread_id': 'invented-older'}},

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from fixture_clock import patch_sleep
 from fixture_config import use_cli_config
 from managed import control, delivery, mathesis_delivery
 from managed.queue import canonical, digest
@@ -600,6 +601,39 @@ class TickBudgetTests(unittest.TestCase):
         for value in ['-1','nan','inf','bad']:
             with self.subTest(value=value),patch.dict('os.environ',{'OUTREACH_TICK_BUDGET_SECONDS':value}):
                 with self.assertRaises(ValueError):Tick(clock=self.clock)
+
+    def test_coordinator_charges_only_excess_preparation_to_shared_time(self):
+        env = {'OUTREACH_COORDINATOR_JOB_STARTED_AT': '1000', 'OUTREACH_TICK_BUDGET_SECONDS': '540'}
+        for elapsed, expected in [(-1, 540), (60, 540), (90, 540), (90.5, 539.5),
+                                  (150 + 86 + 60, 334), (630, 0), (700, 0)]:
+            with self.subTest(elapsed=elapsed), patch.dict('os.environ', env), \
+                    patch('managed.tick.time.time', return_value=1000 + elapsed) as wall:
+                tick = Tick(clock=self.clock)
+                self.assertEqual(tick.deadline - tick.started, expected)
+                self.assertEqual(tick.allow('setup', 'first'), expected > 0)
+                self.assertEqual(Tick(seconds=10, clock=self.clock).deadline, self.clock() + 10)
+                wall.assert_called_once_with()
+
+    def test_invalid_coordinator_timestamp_cannot_silently_restore_the_entire_budget(self):
+        for value in ('', '1.5', '-1', '1e3', '0' * 13, 'bad'):
+            with self.subTest(value=value), patch.dict('os.environ', {'OUTREACH_COORDINATOR_JOB_STARTED_AT': value}):
+                with self.assertRaisesRegex(ValueError, 'coordinator job start'):
+                    Tick(clock=self.clock)
+
+    def test_exhausted_preparation_still_saves_and_next_tick_resumes(self):
+        self.seed(['a', 'b'])
+        with patch.dict('os.environ', {'OUTREACH_COORDINATOR_JOB_STARTED_AT': '1000'}) as env, \
+                patch_sleep('managed.tick.time') as clock:
+            clock.time = lambda: 1630
+            log, status = self.run_tick(540)
+            self.assertIn('tick-budget exhausted', log)
+            self.assertIn('tick-phase final-save', log)
+            self.assertEqual(status['counts'], {'running': 2})
+            self.assertEqual(self.cma.reads, [])
+            env['OUTREACH_COORDINATOR_JOB_STARTED_AT'] = '1900'
+            clock.time = lambda: 1970
+            self.run_tick(540)
+            self.assertCountEqual(self.cma.reads, ['a', 'b'])
 
     def test_last_unit_overrun_is_reported_even_without_deferred_work(self):
         with tempfile.TemporaryDirectory() as folder:

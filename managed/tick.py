@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -36,8 +37,20 @@ def artifact_io_timeout(default=None):
 class Tick:
     def __init__(self,seconds=None,clock=None):
         self.clock=clock or time.monotonic;self.started=self.clock()
+        # Explicit budgets belong to independent stages, e.g. the note chain.
+        job_start = os.environ.get('OUTREACH_COORDINATOR_JOB_STARTED_AT') if seconds is None else None
         seconds=float(os.environ.get('OUTREACH_TICK_BUDGET_SECONDS','540') if seconds is None else seconds)
         require(math.isfinite(seconds) and seconds>=0,'Invalid tick budget seconds')
+        if job_start is not None:
+            from .note_chain import call_native
+            require(re.fullmatch(r'[0-9]{1,12}', job_start), 'Invalid coordinator job start time')
+            remaining = call_native({
+                'schema': 'outreach.coordinator-budget.v1', 'budget_seconds': seconds,
+                'preparation_seconds': time.time() - int(job_start),
+            }, program='outreach-creation-recovery', label='Coordinator budget')
+            require(type(remaining) in (int, float) and 0 <= remaining <= seconds,
+                    'Invalid native coordinator budget')
+            seconds = remaining
         self.deadline=self.started+seconds;self.previous={};self.pending={}
         self.count=0;self.exhausted=False;self.resume=None;self.stages=[];self.current=None;self.timings={}
         self.reserves={};self.finished=set();self.stage_started={};self.floors=set();self.dedicated=set();self.unheld=set()

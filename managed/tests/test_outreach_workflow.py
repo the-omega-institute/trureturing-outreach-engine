@@ -4,6 +4,18 @@ import unittest
 
 
 class OutreachWorkflowTests(unittest.TestCase):
+    def test_coordinator_records_job_start_and_limits_only_its_own_checkout(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/outreach-control.yml').read_text()
+        coordinator, delivery = workflow.split('\n  delivery:', 1)
+        first_step = coordinator.split('    steps:\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn('OUTREACH_COORDINATOR_JOB_STARTED_AT=$(date +%s)', first_step)
+        self.assertIn('>> "$GITHUB_ENV"', first_step)
+        checkout = coordinator.split('name: Prepare data', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("OUTREACH_CHECKOUT_BUDGET_SECONDS: '150'", checkout)
+        self.assertIn('python3 -m managed.hosted checkout', checkout)
+        self.assertNotIn('OUTREACH_COORDINATOR_JOB_STARTED_AT', delivery)
+        self.assertNotIn('OUTREACH_CHECKOUT_BUDGET_SECONDS', delivery)
+
     def test_both_delivery_jobs_start_the_budget_before_checkout_and_build(self):
         workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
         for path, job in [('outreach-control.yml', 'delivery'), ('short-notes.yml', 'deliver')]:
@@ -38,8 +50,13 @@ class OutreachWorkflowTests(unittest.TestCase):
                 bounds[step.splitlines()[0]] = int(timeout[1])
         self.assertEqual(bounds, {'Build direct-note helper when enabled': 1,
                                   'Reconcile receipts': 1, 'Synchronize feed': 2})
-        self.assertEqual(50 + 86 + 622 + sum(bounds.values()) * 60 + 20, 1018)
-        self.assertEqual(18 * 60 - 1018, 62)
+        quota = coordinator.split('name: GitHub quota at tick end', 1)[1]
+        self.assertIn('timeout-minutes: 1', quota)
+        # A cache miss and the optional helper are both charged at tick start.
+        preparation = 150 + 86 + bounds['Build direct-note helper when enabled'] * 60
+        shared = 540 - (preparation - 90)
+        tail = (bounds['Reconcile receipts'] + bounds['Synchronize feed'] + 1) * 60 + 20
+        self.assertEqual(18 * 60 - (preparation + shared + (700 - 540) + tail), 30)
 
 
 if __name__ == '__main__':

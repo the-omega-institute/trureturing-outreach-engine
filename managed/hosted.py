@@ -4,6 +4,7 @@ from . import data_writes, recording
 import base64
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -12,19 +13,41 @@ import time
 from tempfile import TemporaryDirectory
 
 from .location import DATA_BRANCH, DATA_REPO, DATA_ROOT, load_config
-from .run_log import public_run, register_secret
+from .process_groups import TERMINATION_GRACE_SECONDS
+from .run_log import OUTPUT, public_run, register_secret
 
-# Three full attempts and both backoffs take at most 363s of the 15-minute
-# delivery window. The detached checkout gets a separate 60s and no retry.
-CHECKOUT_FETCH_TIMEOUT = 120
+# One deadline covers the private check, Git, backoffs and retained log.
+# The coordinator sets 150s. Other jobs allow up to half the 900s delivery
+# window, so a healthy full fetch can run longer than a typical checkout.
+CHECKOUT_BUDGET_SECONDS = 450
+CHECKOUT_FETCH_TIMEOUT = 300
 CHECKOUT_FETCH_RETRY_DELAYS = (1, 2)
 
 
-def data_checkout():
+def checkout_deadline():
+    try:
+        seconds = float(os.environ.get('OUTREACH_CHECKOUT_BUDGET_SECONDS', CHECKOUT_BUDGET_SECONDS))
+    except ValueError:
+        raise ValueError('Invalid checkout budget seconds') from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError('Invalid checkout budget seconds')
+    return time.monotonic() + seconds
+
+
+def data_checkout(deadline=None):
     from .control import KINDS, Releases, workflow
     from .tick import artifact_io_budget
+    if deadline is None:
+        deadline = checkout_deadline()
+
+    def remaining(cap=None, *, grace=0):
+        seconds = deadline - time.monotonic() - grace
+        if seconds <= 0:
+            raise TimeoutError('Data checkout deadline reached')
+        return seconds if cap is None else min(seconds, cap)
+
     # The initial gh API check runs before any Git timeout can take effect.
-    with artifact_io_budget(time.monotonic, time.monotonic() + 30):
+    with artifact_io_budget(time.monotonic, time.monotonic() + remaining(30)):
         Releases().require_private()
     DATA_ROOT.mkdir(exist_ok=True)
     token = os.environ['GH_TOKEN']
@@ -33,27 +56,41 @@ def data_checkout():
     register_secret(auth)
     url = f'https://github.com/{DATA_REPO}.git'
     if not (DATA_ROOT / '.git').exists():
-        recording.run(['git', 'init', '--quiet', str(DATA_ROOT)], check=True)
-    origin=recording.run(['git', 'remote', 'get-url', 'origin'], cwd=DATA_ROOT, capture_output=True)
+        recording.run(['git', 'init', '--quiet', str(DATA_ROOT)], check=True, timeout=remaining())
+    origin = recording.run(['git', 'remote', 'get-url', 'origin'], cwd=DATA_ROOT,
+                           capture_output=True, timeout=remaining())
     if origin.returncode:
-        recording.run(['git', 'remote', 'add', 'origin', url], cwd=DATA_ROOT, check=True)
+        recording.run(['git', 'remote', 'add', 'origin', url], cwd=DATA_ROOT, check=True, timeout=remaining())
     elif origin.stdout.strip()!=url.encode():
-        recording.run(['git', 'remote', 'set-url', 'origin', url], cwd=DATA_ROOT, check=True)
+        recording.run(['git', 'remote', 'set-url', 'origin', url], cwd=DATA_ROOT, check=True, timeout=remaining())
     for attempt in range(len(CHECKOUT_FETCH_RETRY_DELAYS) + 1):
+        timeout = remaining(CHECKOUT_FETCH_TIMEOUT, grace=TERMINATION_GRACE_SECONDS)
+        started = time.monotonic()
+        outcome = 'failed'
         try:
             data_writes.network_git(
                 '-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}',
                 *data_writes.FETCH_HTTP_OPTIONS, 'fetch', '--quiet', '--no-tags', 'origin',
-                f'refs/heads/{DATA_BRANCH}', cwd=DATA_ROOT, timeout=CHECKOUT_FETCH_TIMEOUT)
+                f'refs/heads/{DATA_BRANCH}', cwd=DATA_ROOT, timeout=timeout)
+            outcome = 'ok'
             break
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            outcome = 'TimeoutExpired' if isinstance(error, subprocess.TimeoutExpired) else 'CalledProcessError'
             if attempt == len(CHECKOUT_FETCH_RETRY_DELAYS):
                 raise
-            time.sleep(CHECKOUT_FETCH_RETRY_DELAYS[attempt])
-    data_writes.network_git('checkout', '--quiet', '--detach', 'FETCH_HEAD', cwd=DATA_ROOT)
+            delay = CHECKOUT_FETCH_RETRY_DELAYS[attempt]
+            if deadline - time.monotonic() <= delay + TERMINATION_GRACE_SECONDS:
+                raise
+        finally:
+            emit = OUTPUT.get()
+            if emit is not None:
+                emit(f'checkout-fetch attempt={attempt+1} {outcome} {time.monotonic()-started:.1f}s')
+        time.sleep(delay)
+    data_writes.network_git('checkout', '--quiet', '--detach', 'FETCH_HEAD', cwd=DATA_ROOT,
+                            timeout=remaining(60, grace=TERMINATION_GRACE_SECONDS))
     # Save scoped authentication inside the private checkout for subsequent git operations.
     recording.run(['git', 'config', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic ' + auth],
-                   cwd=DATA_ROOT, check=True)
+                   cwd=DATA_ROOT, check=True, timeout=remaining())
     load_config(production=True)
     for kind in sorted(KINDS):
         workflow(kind)
@@ -102,7 +139,6 @@ def coverage():
 
 
 def foundation(action):
-    from .run_log import OUTPUT
     from .unittest_summary import public_lines
 
     env = {**os.environ, 'OUTREACH_PUBLIC_LOG': '0', 'GIT_ALLOW_PROTOCOL': 'file'}
@@ -122,11 +158,11 @@ def foundation(action):
         return result.returncode
 
 
-def command(action):
+def command(action, *, deadline=None):
     if action in {'foundation', 'delivery-tests'}:
         return foundation(action)
     if action == 'checkout':
-        return data_checkout()
+        return data_checkout(deadline)
     if action == 'credentials':
         return credentials()
     if action == 'coverage':
@@ -217,10 +253,16 @@ def feed_cache():
                     print('feed-cache upload skipped: ' + type(error).__name__, file=sys.stderr)
 
 
+def main(action):
+    tick = action == 'control' and (os.environ.get('CONTROL_ACTION') or 'tick') == 'tick'
+    persist = action not in {'foundation', 'delivery-tests'}
+    deadline = checkout_deadline() if action == 'checkout' else None
+    return public_run(lambda: command(action, deadline=deadline), action, tick=tick, persist=persist,
+                      deadline=deadline)
+
+
 if __name__ == '__main__':
     action = sys.argv[1] if len(sys.argv) == 2 else ''
     if action not in {'checkout', 'credentials', 'control', 'coverage', 'submissions', 'pages', 'notes', 'foundation', 'delivery-tests'}:
         raise SystemExit(2)
-    tick = action == 'control' and (os.environ.get('CONTROL_ACTION') or 'tick') == 'tick'
-    persist = action not in {'foundation', 'delivery-tests'}
-    raise SystemExit(public_run(lambda: command(action), action, tick=tick, persist=persist))
+    raise SystemExit(main(action))

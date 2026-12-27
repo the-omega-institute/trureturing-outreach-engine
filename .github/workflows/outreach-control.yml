@@ -62,6 +62,8 @@ jobs:
     env:
       HAS_OUTREACH_APP: ${{ secrets.OUTREACH_APP_ID != '' && secrets.OUTREACH_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Record coordinator job start
+        run: echo "OUTREACH_COORDINATOR_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Create GitHub App token
         id: app-token
         if: env.HAS_OUTREACH_APP == 'true'
@@ -87,6 +89,7 @@ jobs:
           timeout 10s gh api rate_limit --jq '.resources.core | "github-quota core remaining=\(.remaining) limit=\(.limit) reset=\(.reset | todateiso8601)"' 2>/dev/null || true
       - name: Prepare data
         env:
+          OUTREACH_CHECKOUT_BUDGET_SECONDS: '150'
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
         run: python3 -m managed.hosted checkout
       - name: Prepare credentials
@@ -147,10 +150,11 @@ jobs:
       - name: Reconcile receipts
         if: ${{ (inputs.action || 'tick') == 'tick' }}
         continue-on-error: true
-        # Measured setup=50s, native build=86s, tick=593-622s; reserve the
-        # slowest tick. Caps: helper=60s (measured 0-1s), receipts=60s,
-        # feed=120s (measured 45/45/45/51s). Reserve 20s for post-job work:
-        # 50+86+622+60+60+120+20 = 1018s; 18*60=1080s leaves 62s margin.
+        # Preparation beyond 90s (including the 150s checkout cap, cold build
+        # and optional helper) reduces the 540s shared tick allowance. Allow
+        # 160s overrun (700s measured tick), receipts 60s, feed 120s, final
+        # quota 60s and post-job work 20s. 90+540+160+60+120+60+20 = 1050s
+        # of 1080s. The deadline is cooperative, so overruns can vary.
         # Receipt allowances: batch=25s, publication=15s, health-history=5s,
         # retained-log I/O=5s, startup=3s, margin=2s (55s inside the 60s cap).
         # Rust admits a lookup only when its full 10s fits. Full scans measured

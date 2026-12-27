@@ -316,6 +316,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if request["schema"] == "outreach.coordinator-budget.v1" {
+        let seconds = outreach_core::tick_budget::coordinator_seconds(
+            request["budget_seconds"]
+                .as_f64()
+                .ok_or("missing tick budget")?,
+            request["preparation_seconds"]
+                .as_f64()
+                .ok_or("missing preparation time")?,
+        )?;
+        println!("{}", dumps(&seconds.into(), SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.admission-order.v1" {
         let keys = outreach_core::array(&request["groups"]);
         let order = outreach_core::admission::group_turns(

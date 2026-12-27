@@ -109,6 +109,7 @@ jobs:
           key: rust-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml') }}-${{ hashFiles('rust/Cargo.lock') }}-${{ hashFiles('rust/**', '!rust/target/**') }}-outreach-creation-recovery
       - name: Build native creation-recovery admission
         if: steps.recovery-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
         working-directory: rust
         run: cargo build --locked --release --bin outreach-creation-recovery
       - name: Verify creation-recovery binary
@@ -150,9 +151,9 @@ jobs:
       - name: Reconcile receipts
         if: ${{ (inputs.action || 'tick') == 'tick' }}
         continue-on-error: true
-        # Preparation beyond 90s (including the 150s checkout cap, cold build
-        # and optional helper) reduces the 540s shared tick allowance. Allow
-        # 160s overrun (700s measured tick), receipts 60s, feed 120s, final
+        # Assume preparation finishes within 630s of the first step. Time
+        # beyond 90s reduces the 540s shared tick allowance to a minimum of 0.
+        # Allow 160s overrun (700s measured tick), receipts 60s, feed 120s, final
         # quota 60s and post-job work 20s. 90+540+160+60+120+60+20 = 1050s
         # of 1080s. The deadline is cooperative, so overruns can vary.
         # Receipt allowances: batch=25s, publication=15s, health-history=5s,

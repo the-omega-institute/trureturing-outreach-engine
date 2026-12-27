@@ -12,7 +12,8 @@ from .location import DATA_BRANCH, DATA_ROOT
 
 # Git requires an author address. This synthetic one carries no account identity.
 AUTHOR = ('-c', 'user.name=Outreach automation', '-c', 'user.email=automation@example.invalid')
-FETCH_HTTP_OPTIONS = ('-c', 'http.lowSpeedLimit=1', '-c', 'http.lowSpeedTime=30')
+FETCH_LOW_SPEED_SECONDS = 30
+FETCH_HTTP_OPTIONS = ('-c', 'http.lowSpeedLimit=1', '-c', f'http.lowSpeedTime={FETCH_LOW_SPEED_SECONDS}')
 
 
 def network_git(*args, cwd=None, check=True, timeout=60):

@@ -13,17 +13,24 @@ output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
 Hosted data checkout shares one monotonic deadline across the private repository
-check (up to 30 seconds), Git commands, retry delays and private log retention
-(up to 60 seconds). The coordinator sets `OUTREACH_CHECKOUT_BUDGET_SECONDS` to
-150 for this step. Other jobs default to 450 seconds, half of the delivery
-window. A full 30-second check, 300-second fetch, 60-second detached checkout
-and 60-second upload would use all 450 seconds. Each operation gets at most
-the time left. A log upload timeout is public and preserves the checkout exit code.
+check (up to 30 seconds), Git commands and retry delays. The coordinator sets
+`OUTREACH_CHECKOUT_BUDGET_SECONDS` to 150. Other jobs default to 450 seconds,
+half of the delivery window. After success, the private log upload uses at most
+60 seconds of the remaining budget. A 30-second check, 300-second fetch,
+60-second detached checkout and 60-second upload would use all 450 seconds.
+
+After a failed checkout, the private log upload gets its own 60 seconds,
+including the privacy check and pruning. This lets the job retain Git stderr
+even when stopping Git used the last of the checkout budget. An upload error
+reports only `log-upload timeout` or `log-upload failed` and an opaque incident
+ID. The checkout exit code stays unchanged, so a successful checkout can
+proceed to the tick and delivery even if diagnostics are unavailable.
 
 Checkout tries the branch fetch up to three times, with delays of 1 and 2
 seconds. Each attempt gets at most 300 seconds. Git also aborts HTTP transfers
-below 1 byte/second for 30 seconds. When the remaining time cannot cover the
-delay and shutdown grace, checkout stops retrying. Each public `checkout-fetch`
+below 1 byte/second for 30 seconds. A retry needs at least 30 seconds of Git
+time after the delay and two-second shutdown grace are accounted for. Checkout
+checks this before and after the delay. Each public `checkout-fetch`
 line contains only the attempt number, outcome and elapsed time. On timeout
 the process group gets SIGTERM to release locks, then SIGKILL after two seconds
 if needed. Checkout reserves those two seconds inside its deadline. Coverage
@@ -171,13 +178,15 @@ downloads take the cold path; failed cache uploads leave delivery results
 intact. Cache files are never written or committed to the private data branch.
 
 The coordinator runs every 15 minutes. Its first job step records
-`OUTREACH_COORDINATOR_JOB_STARTED_AT`. Preparation includes checkout,
-credentials, cold builds and the optional helper. Each second of preparation
-beyond 90 seconds reduces the shared 540-second tick allowance by one second,
-down to zero. Faster preparation gives no extra time. For example, 296 seconds
-of preparation leave 334 seconds. The tick uses a monotonic clock from then
-on. In-flight operations and required checkpoints can still run past this
-cooperative deadline.
+`OUTREACH_COORDINATOR_JOB_STARTED_AT` as an estimate of job start. Time the
+runner spends before this step is invisible to the tick budget. Preparation
+includes checkout, credentials, the required creation-recovery build on a
+cache miss (capped at five minutes) and the optional helper (one minute).
+Each second of preparation beyond 90 seconds reduces the shared 540-second
+tick allowance by one second, down to zero. Faster preparation gives no extra
+time. For example, 296 seconds of preparation leave 334 seconds. The tick uses
+a monotonic clock from then on. In-flight operations and required checkpoints
+can still run past this cooperative deadline.
 
 The retirement budget share also protects queued work in empty groups when a
 slot may create a Sandbox, including a due replacement; the check creates nothing.
@@ -2444,12 +2453,15 @@ previous-log read 5 + retained-log I/O 5 + startup allowance 3 + margin 2 =
 **55 seconds**, leaving another **5 seconds** inside the cap.
 Retained-log I/O uses the existing artifact deadline. The subprocess publication
 limit includes fetch, staging, both possible push attempts and activation.
-With the default budget, the shared tick deadline falls at most 630 seconds
-after job start when preparation fits that window. The slowest measured tick
+With the default budget, the shared tick deadline falls within 630 seconds
+of the first step if preparation finishes within that window. Longer
+preparation leaves zero shared time at tick start. The slowest measured tick
 took 700 seconds, 160 beyond its nominal 540. Allowing for that overrun,
 receipts (60), feed (120), the final quota check (60) and post-job work (20)
-gives **1050 of 1080 seconds**, leaving **30 seconds**. This estimate depends
-on the observed overrun. The 18-minute job timeout remains the hard limit.
+gives **1050 of 1080 seconds**, leaving **30 seconds**. This estimate assumes
+the first step runs promptly. Any delay before it, preparation beyond 630
+seconds or additional overrun reduces that margin. The 18-minute job
+timeout remains the hard limit.
 
 ## Mail HTML and quoted replies
 

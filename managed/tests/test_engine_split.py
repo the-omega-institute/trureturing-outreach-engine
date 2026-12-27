@@ -352,20 +352,22 @@ class PublicLogTests(unittest.TestCase):
         self.assertGreater(sizes[0], 0)
         self.assertRegex(public.getvalue(), r'^checkout complete [\d.]+s\n$')
 
-    def test_checkout_log_timeouts_report_only_the_incident_and_preserve_exit_status(self):
-        for error in (TimeoutError('synthetic private message'), subprocess.TimeoutExpired('private', 60)):
+    def test_checkout_log_errors_report_only_the_incident_and_preserve_exit_status(self):
+        for error, outcome in [(TimeoutError('synthetic private message'), 'timeout'),
+                               (subprocess.TimeoutExpired('private', 60), 'timeout'),
+                               (RuntimeError('HTTP 502 from example.invalid'), 'failed')]:
             for code in (0, 7):
                 public = io.StringIO()
                 with self.subTest(error=type(error).__name__, code=code), \
                         patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
                         patch.object(run_log, '_upload', side_effect=error), redirect_stderr(public):
                     self.assertEqual(run_log.public_run(lambda: code, 'checkout'), code)
-                status = 'failed' if code else 'complete'
-                self.assertRegex(public.getvalue(),
-                                 rf'^log-upload timeout incident-[a-f0-9]{{12}}\ncheckout {status} [\d.]+s\n$')
+                    status = 'failed' if code else 'complete'
+                    self.assertRegex(public.getvalue(), rf'^log-upload {outcome} incident-[a-f0-9]{{12}}\n'
+                                                        rf'checkout {status} [\d.]+s\n$')
 
-    def test_only_checkout_log_timeouts_are_nonfatal(self):
-        for action, error in [('control', TimeoutError()), ('checkout', RuntimeError())]:
+    def test_only_checkout_log_errors_are_nonfatal(self):
+        for action, error in [('control', TimeoutError()), ('submissions', RuntimeError())]:
             public = io.StringIO()
             with self.subTest(action=action), patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
                     patch.object(run_log, '_upload', side_effect=error), redirect_stderr(public):

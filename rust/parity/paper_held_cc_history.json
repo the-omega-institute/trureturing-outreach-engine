@@ -1,0 +1,78 @@
+{
+  "config": {"firstcontact": {"paper_held": {"mode": "thread-reply"}}, "kinds": {"reply": true, "firstcontact": true}},
+  "tables": {
+    "contacts": {"contacts": [
+      {"id": "invented-alden", "name": "Alden Rowan", "email": "alden@example.invalid",
+       "relationship": {"last_sent": "2026-12-01"}, "hub": {"threads": [{"id": "invented-exchange"}]}},
+      {"id": "invented-briar", "name": "Briar Vale", "email": "briar@example.invalid"},
+      {"id": "invented-celyn", "name": "Celyn Reed", "email": "celyn@example.invalid"}
+    ]},
+    "refusals": {"refusals": []},
+    "threads": {"lines": [
+      {"id": "invented-exchange", "stage": "exchange", "topic": "An invented identity",
+       "correspondent": {"email": "alden@example.invalid"},
+       "last_out": {"date": "2026-12-01", "Message-ID": "<anchor@example.invalid>"}}
+    ]}
+  },
+  "inputs": {
+    "result": {"id": "invented-result"},
+    "recipient_emails": ["briar@example.invalid", "celyn@example.invalid"],
+    "excluded_recipients": [
+      {"email": "alden@example.invalid", "reason": "active thread; continue as a reply",
+       "thread_ids": ["invented-exchange"]}
+    ]
+  },
+  "planning": [
+    {"name": "last sent without receipt", "contact": {"relationship": {"last_sent": "2026-11-10"}},
+     "reason": "registry-last-sent"},
+    {"name": "closed hub thread without receipts", "contact": {"hub": {"threads": [{"id": "invented-other", "stage": "closed"}]}},
+     "reason": "registry-hub-thread"},
+    {"name": "history on a registered alias",
+     "alias": {"id": "invented-prior", "name": "Briar Vale", "email": "prior@example.invalid",
+               "relationship": {"alias_of": "briar@example.invalid", "last_reply": "2026-11-12"}},
+     "reason": "registry-last-reply"},
+    {"name": "registry event already blocked by ordinary preflight",
+     "contact": {"hub": {"events": [{"id": "invented-event", "kind": "sent", "at": "2026-11-11",
+                                    "summary": "Earlier synthetic letter", "evidence": "fixture:sent"}]}},
+     "reason": "already-contacted-use-the-existing-thread"},
+    {"name": "historical Inbox receipt",
+     "contact": {"hub": {"historical_inbound": [{"correspondent_email": "briar@example.invalid", "rowid": 123,
+                 "date": "2026-11-13", "message_id": "<earlier@example.invalid>", "source": "fixture:inbox"}]}},
+     "reason": "already-contacted-use-the-existing-thread"},
+    {"name": "closed thread with earlier Sent evidence",
+     "thread": {"id": "invented-other", "stage": "closed", "co_correspondents": [{"email": "BRIAR@example.invalid"}],
+                "last_out": {"date": "2026-11-13", "message_id": "<earlier@example.invalid>"}},
+     "reason": "registry-thread-history"},
+    {"name": "archived Inbox evidence at a matching alias",
+     "contact": {"relationship": {"aliases": ["prior@example.invalid"]}},
+     "thread": {"id": "invented-other", "stage": "done", "mail_match": {"emails": ["prior@example.invalid"]},
+                "last_in": {"date": "2026-11-12", "ROWID": 123}},
+     "reason": "registry-thread-history"},
+    {"name": "saved Sent observation",
+     "message": {"folder": "sentitems", "direction": "outgoing", "addresses": ["briar@example.invalid"]},
+     "reason": "already-contacted-in-sent"},
+    {"name": "saved Inbox observation on an alias",
+     "contact": {"relationship": {"aliases": ["prior@example.invalid"]}},
+     "message": {"folder": "inbox", "direction": "incoming", "addresses": ["prior@example.invalid"]},
+     "reason": "already-contacted-in-inbox"},
+    {"name": "a draft and an unrelated message are not correspondence",
+     "message": {"folder": "drafts", "direction": "draft", "isDraft": true, "addresses": ["briar@example.invalid"]},
+     "thread": {"id": "invented-other", "stage": "closed", "correspondent": {"email": "other@example.invalid"},
+                "last_in": {"date": "2026-11-12", "ROWID": 456}}}
+  ],
+  "holds": [
+    {"name": "Cc Sent", "hold_reason": "Paper-held recipient briar@example.invalid: already-contacted-in-sent",
+     "reason": "already-contacted-in-sent"},
+    {"name": "Cc Inbox", "hold_reason": "Paper-held recipient briar@example.invalid: already-contacted-in-inbox",
+     "reason": "already-contacted-in-inbox"},
+    {"name": "To Sent", "hold_reason": "Paper-held recipient alden@example.invalid: already-contacted-in-sent"},
+    {"name": "To Inbox", "hold_reason": "Paper-held recipient alden@example.invalid: already-contacted-in-inbox"},
+    {"name": "unplanned address", "hold_reason": "Paper-held recipient other@example.invalid: already-contacted-in-sent"},
+    {"name": "Cc refusal", "hold_reason": "Paper-held recipient briar@example.invalid: table-3-refusal-or-stop-boundary"},
+    {"name": "Cc owner control", "hold_reason": "Paper-held recipient briar@example.invalid: owner-controlled"},
+    {"name": "Cc registry gate", "hold_reason": "Paper-held recipient briar@example.invalid: already-contacted-use-the-existing-thread"},
+    {"name": "extra text", "hold_reason": "Paper-held recipient briar@example.invalid: already-contacted-in-sent (unverified)"},
+    {"name": "wrong prefix", "hold_reason": "Other recipient briar@example.invalid: already-contacted-in-inbox"},
+    {"name": "wrong hold kind", "hold_kind": "manual", "hold_reason": "Paper-held recipient briar@example.invalid: already-contacted-in-sent"}
+  ]
+}

@@ -1297,27 +1297,32 @@ fn whole_address(text: &str, address: &str) -> bool {
 /// A daemon can describe a second failure in prose or a vendor-specific
 /// header. Only echoed envelope and threading fields are safe to skip.
 pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
-    let envelope = |name: &str| {
-        [
-            "to",
-            "cc",
-            "bcc",
-            "from",
-            "sender",
-            "reply-to",
-            "received",
-            "return-path",
-            "delivered-to",
-            "message-id",
-            "in-reply-to",
-            "references",
-        ]
-        .iter()
-        .any(|key| name.trim().eq_ignore_ascii_case(key))
+    let address_header = |name: &str| {
+        ["to", "cc", "bcc", "reply-to"]
+            .iter()
+            .any(|key| name.trim().eq_ignore_ascii_case(key))
     };
+    let envelope = |name: &str| {
+        address_header(name)
+            || [
+                "from",
+                "sender",
+                "received",
+                "return-path",
+                "delivered-to",
+                "message-id",
+                "in-reply-to",
+                "references",
+            ]
+            .iter()
+            .any(|key| name.trim().eq_ignore_ascii_case(key))
+    };
+    static FAILURE_STATUS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        crate::regex(r"\b[45](?:[0-9]{2}|\.[0-9]{1,3}\.[0-9]{1,3})\b").expect("SMTP failure status")
+    });
     // Treat CRLF as one break. Only a continuation of an echoed field is
-    // safe to skip; indented failure lists elsewhere are still evidence.
-    let mut echo_prefix: Option<&str> = None;
+    // safe to skip. Indented failure lists elsewhere are still evidence.
+    let mut echo: Option<(&str, bool)> = None;
     let body = s(&m["body"]["content"])
         .lines()
         .flat_map(|line| line.split('\r'))
@@ -1330,13 +1335,19 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
             } else {
                 *line
             };
-            if let Some(prefix) = echo_prefix {
+            if let Some((prefix, address_list)) = echo {
                 // A continuation may omit the marker or its space.
                 let rest = line
                     .strip_prefix(prefix)
                     .or_else(|| line.strip_prefix('>'))
                     .unwrap_or(line);
                 if rest.starts_with([' ', '\t']) && !rest.trim().is_empty() {
+                    // A recipient list can run straight into a failure report.
+                    // Received trace fields can contain unrelated numbers.
+                    if address_list && FAILURE_STATUS.is_match(rest) {
+                        echo = None;
+                        return true;
+                    }
                     return false;
                 }
             }
@@ -1344,12 +1355,13 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
                 .into_iter()
                 .find(|p| line.starts_with(p))
                 .unwrap_or("");
-            // An indented line can continue an echo, never start one.
-            echo_prefix = line[prefix.len()..]
+            // All whitespace prevents a header from opening. Only an ASCII
+            // space or tab can continue one, as in the folding check above.
+            echo = line[prefix.len()..]
                 .split_once(':')
-                .is_some_and(|(name, _)| !name.starts_with([' ', '\t']) && envelope(name))
-                .then_some(prefix);
-            echo_prefix.is_none()
+                .filter(|(name, _)| !name.starts_with(char::is_whitespace) && envelope(name))
+                .map(|(name, _)| (prefix, address_header(name)));
+            echo.is_none()
         });
     let headers = array(&m["internetMessageHeaders"])
         .iter()
@@ -1363,14 +1375,14 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
     // A server may add, remove or change a plus tag. Compare base mailboxes
     // only for notices, preserving literal matches and the reviewed plan.
     static REPORTED_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
-        crate::regex(r"\+[\w.!#$%&'*+/=?^`{|}~-]+@").expect("reported recipient plus tag")
+        crate::regex(r"\+[\w.!#$%&'*+/=?^`{|}~-]*@").expect("reported recipient plus tag")
     });
     let untagged: Vec<_> = planned
         .iter()
         .filter_map(|a| {
             let (local, domain) = s(a).split_once('@')?;
-            let (name, tag) = local.split_once('+')?;
-            (!name.is_empty() && !tag.is_empty()).then(|| format!("{name}@{domain}"))
+            let (name, _) = local.split_once('+')?;
+            (!name.is_empty()).then(|| format!("{name}@{domain}"))
         })
         .collect();
     let mentions = |text: &str| {
@@ -2698,6 +2710,30 @@ mod tests {
                 "{c}"
             );
         }
+    }
+
+    #[test]
+    fn smtp_failures_break_address_header_folds_only() {
+        let planned = [string("briar@example.invalid")];
+        let mentions = |header: &str, continuation: &str| {
+            let mut notice = object([]);
+            notice["body"]["content"] = string(format!(
+                "{header}: old@example.invalid,\r\n\t{continuation} briar@example.invalid"
+            ));
+            mentions_planned_recipient(&notice, &planned)
+        };
+        for status in ["421", "552", "4.4.1", "5.2.2", "smtp; 5.7.123"] {
+            for header in ["To", "CC", "Bcc", "Reply-To", "> Cc"] {
+                assert!(mentions(header, status), "{header}, {status}");
+            }
+            assert!(!mentions("Received", status), "{status}");
+        }
+        for text in ["", "250", "2451", "5100"] {
+            assert!(!mentions("To", text), "{text}");
+        }
+        let mut notice = object([]);
+        notice["body"]["content"] = string("To: old@example.invalid\n\u{a0}briar@example.invalid");
+        assert!(mentions_planned_recipient(&notice, &planned));
     }
 
     #[test]

@@ -164,6 +164,30 @@
     {"name": "indented To before an indented mailbox failure", "cc": "briar@example.invalid", "patch": {
       "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
       "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n  To: old@example.invalid\n  briar@example.invalid: 552 mailbox full"}}},
+    {"name": "nonbreaking spaces before a failure list To", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n\u00a0\u00a0To: old@example.invalid\n  briar@example.invalid: 552 mailbox full"}}},
+    {"name": "Unicode indentation cannot hide a failure without a status", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n\u2003Cc: old@example.invalid\n\tbriar@example.invalid: mailbox full"}}},
+    {"name": "SMTP failure immediately after an echoed To", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\nTo: old@example.invalid\n  briar@example.invalid: 552 mailbox full"}}},
+    {"name": "enhanced failure in a quoted Cc continuation", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\r\n> Cc: old@example.invalid,\r\n> \t5.2.2 <briar@example.invalid>"}}},
+    {"name": "empty plus tag on reported mailbox", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n552 briar+@example.invalid: mailbox full"}}},
+    {"name": "empty plus tag on planned mailbox", "cc": "briar+@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n552 briar@example.invalid: mailbox full"}}},
+    {"name": "one quote marker after leading whitespace", "keep": false, "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n \t> Cc: briar@example.invalid"}}},
+    {"name": "nested quote remains visible to failure matching", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n>> Cc: briar@example.invalid"}}},
     {"name": "planned Cc reported with a plus tag", "cc": "briar@example.invalid", "patch": {
       "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
       "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid\n552 briar+x@example.invalid: Mailbox full"}}}

@@ -22,6 +22,8 @@ FIXTURE = json.loads((Path(__file__).resolve().parents[2] /
                       'rust/parity/paper_held_conversion.json').read_text())
 SUPERSESSION = json.loads((Path(__file__).resolve().parents[2] /
                            'rust/parity/paper_held_supersession.json').read_text())
+CC_HISTORY = json.loads((Path(__file__).resolve().parents[2] /
+                         'rust/parity/paper_held_cc_history.json').read_text())
 
 
 def addr(address):
@@ -310,6 +312,136 @@ class PaperHeldConversionTests(unittest.TestCase):
         return ledger.tasks.update(reply['id'], reply['revision'], 'held',
                                    {**reply['data'], 'reason': 'Invented hold', **data})
 
+    def test_shared_cc_history_planning(self):
+        for case in CC_HISTORY['planning']:
+            with self.subTest(case=case['name']):
+                tables = copy.deepcopy(CC_HISTORY['tables'])
+                contacts = tables['contacts']['contacts']
+                contacts[1].update(case.get('contact', {}))
+                if 'alias' in case:
+                    contacts.append(case['alias'])
+                if 'thread' in case:
+                    tables['threads']['lines'].append(case['thread'])
+                root, ledger, config = self.fixture_ledger(tables)
+                prior = self.held(ledger, 'invented-held', CC_HISTORY['inputs'])
+                if 'message' in case:
+                    history = {'complete': True, 'messages': [case['message']],
+                               'recipient_addresses': {'briar@example.invalid': ['briar@example.invalid',
+                                                                                'prior@example.invalid']}}
+                    ledger.tasks.update(prior['id'], prior['revision'], 'held',
+                                        {**prior['data'], 'mailbox_history': history})
+                self.tick(root, ledger, config)
+                reply = ledger.tasks.get(ledger.tasks.get(prior['id'])['data']['successor'])
+                inputs = reply['request']['inputs']
+                plan = inputs['converted_firstcontact']
+                self.assertEqual(plan['to'], ['alden@example.invalid'])
+                self.assertEqual(plan['author_emails'], ['alden@example.invalid', 'briar@example.invalid',
+                                                         'celyn@example.invalid'])
+                if 'reason' in case:
+                    self.assertEqual(plan['cc'], ['celyn@example.invalid'])
+                    self.assertEqual(plan['excluded_cc'], [
+                        {'email': 'briar@example.invalid', 'name': 'Briar Vale', 'reason': case['reason']}])
+                    self.assertIn('excluded_cc', inputs['instructions'])
+                else:
+                    self.assertEqual(plan['cc'], CC_HISTORY['inputs']['recipient_emails'])
+                    self.assertNotIn('excluded_cc', plan)
+                self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
+
+    def test_shared_cc_history_supersession_after_deferred_staging(self):
+        for case in CC_HISTORY['holds']:
+            with self.subTest(case=case['name']):
+                root, ledger, config = self.fixture_ledger(CC_HISTORY['tables'])
+                tasks = ledger.tasks
+                prior = self.staged_reply(root, ledger, config, CC_HISTORY['inputs'])
+                answer = {'answers': {'credit': 'Keep author order.'}, 'evidence_ref': 'fixture:credit'}
+                held = tasks.update(prior['id'], prior['revision'], 'held', {
+                    'hold_reason': case['hold_reason'], 'hold_kind': case.get('hold_kind', 'delivery-terminal'),
+                    'thread_inputs': {'user_decision_ever': True}, 'carried_user_answers': [answer]})
+                before = tasks.all()
+                changed = paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=0)
+                self.assertEqual(ledger.connector_errors, [])
+                if 'reason' not in case:
+                    self.assertEqual(changed, [])
+                    self.assertEqual(tasks.all(), before)
+                    continue
+                self.assertEqual(changed, [prior['id']])
+                retired = tasks.get(prior['id'])
+                self.assertEqual(retired['state'], 'superseded')
+                self.assertEqual(retired['request'], held['request'])
+                self.assertEqual(retired['data'], {**held['data'], 'reason': 'planned-recipient-history',
+                                                   'affected_addresses': ['briar@example.invalid']})
+                predecessor = tasks.get('invented-held')
+                self.assertEqual(predecessor['data']['successor'], prior['id'])
+                self.assertEqual(predecessor['data']['paper_held_reply_outcome'], 'superseded')
+                self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40, reply_budget=0), [])
+                self.tick(root, ledger, config)
+                successor = tasks.get(tasks.get(predecessor['id'])['data']['successor'])
+                self.assertNotEqual(successor['id'], prior['id'])
+                self.assertEqual(successor['state'], 'queued')
+                inputs = successor['request']['inputs']
+                self.assertEqual(inputs['user_answers'], [answer])
+                self.assertIs(inputs['user_decision_ever'], True)
+                plan = inputs['converted_firstcontact']
+                self.assertEqual(plan['to'], ['alden@example.invalid'])
+                self.assertEqual(plan['cc'], ['celyn@example.invalid'])
+                self.assertEqual(plan['excluded_cc'], [
+                    {'email': 'briar@example.invalid', 'name': 'Briar Vale', 'reason': case['reason']}])
+                before = tasks.all()
+                self.tick(root, ledger, config)
+                self.assertEqual(tasks.all(), before)
+
+    def test_cc_history_preserves_draft_receipts_and_attempts(self):
+        for effect in ('draft_intent', 'draft_receipt', 'sent_receipt', 'rejected', 'unknown', 'journal'):
+            with self.subTest(effect=effect):
+                root, ledger, config = self.fixture_ledger(CC_HISTORY['tables'])
+                tasks = ledger.tasks
+                reply = self.staged_reply(root, ledger, config, CC_HISTORY['inputs'])
+                data = {'hold_reason': CC_HISTORY['holds'][0]['hold_reason'], 'hold_kind': 'delivery-terminal'}
+                if effect in ('rejected', 'unknown'):
+                    plan = reply['request']['inputs']['converted_firstcontact']
+                    queue = Queue(tasks.path, {'reply': control.workflow('reply')}, connection=tasks.db)
+                    queue.add(reply['id'], dict(schema_version=1, kind='reply', sender='sender@example.invalid',
+                              to=plan['to'], cc=plan['cc'], subject='Invented subject', body='Invented content.',
+                              problem_ids=[], attachments=[], thread_id='invented-thread', user_decision_ever=False,
+                              latest_inbound_message_id='<anchor@example.invalid>'))
+                    tasks.db.execute(
+                        'INSERT INTO attempts(item,key,transport,status,calls,policy_revision,authority) '
+                        'VALUES(?,?,?,?,1,1,?)', (reply['id'], 'invented-key', 'microsoft-graph', effect, canonical({})))
+                elif effect == 'journal':
+                    tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', (
+                        'send-journal-quarantine:invented', canonical({'task_id': reply['id'], 'validated': True})))
+                else:
+                    data[effect] = {}
+                tasks.update(reply['id'], reply['revision'], 'held', data)
+                before = tasks.all()
+                self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
+                self.assertEqual(tasks.all(), before)
+                self.assertEqual(ledger.connector_errors, [])
+
+    def test_cc_history_accumulates_across_reviews_and_grouped_predecessors(self):
+        root, ledger, config = self.fixture_ledger(CC_HISTORY['tables'])
+        tasks = ledger.tasks
+        for task_id in ('invented-held', 'invented-duplicate'):
+            self.held(ledger, task_id, CC_HISTORY['inputs'])
+        self.tick(root, ledger, config)
+        excluded = []
+        for address, folder in [('briar@example.invalid', 'sent'), ('celyn@example.invalid', 'inbox')]:
+            old = tasks.get(tasks.get('invented-held')['data']['successor'])
+            tasks.update(old['id'], old['revision'], 'held', {
+                'hold_kind': 'delivery-terminal',
+                'hold_reason': f'Paper-held recipient {address}: already-contacted-in-{folder}'})
+            self.tick(root, ledger, config)
+            fresh = tasks.get(tasks.get('invented-held')['data']['successor'])
+            self.assertEqual(tasks.get('invented-duplicate')['data']['successor'], fresh['id'])
+            self.assertEqual(fresh['state'], 'queued')
+            excluded.append(address)
+            plan = fresh['request']['inputs']['converted_firstcontact']
+            self.assertEqual(plan['cc'], CC_HISTORY['inputs']['recipient_emails'][len(excluded):])
+            self.assertEqual([e['email'] for e in plan['excluded_cc']], excluded)
+        snapshot = tasks.all()
+        self.tick(root, ledger, config)
+        self.assertEqual(tasks.all(), snapshot)
+
     def test_held_conversion_restages_corrected_plan_once(self):
         for field, replace in (('to', True), ('cc', True), ('cc', False)):
             with self.subTest(field=field, replace=replace):
@@ -505,6 +637,58 @@ class PaperHeldConversionTests(unittest.TestCase):
         # Exercise real Graph preflight through the writer. Only submission is synthetic.
         transport.preflight = box.preflight
         return root, ledger, config, row, transport, box
+
+    def test_reviewed_cc_history_block_restages_without_reusing_review(self):
+        cc = 'briar@example.invalid'
+        for folder, reason in [('sentitems', 'already-contacted-in-sent'), ('inbox', 'already-contacted-in-inbox')]:
+            with self.subTest(folder=folder):
+                root, ledger, config, row, transport, box = self.restaged_followup(cc=cc)
+                tasks = ledger.tasks
+                box.recipient_history.side_effect = lambda who: [
+                    {'folder': folder, 'from': addr(cc if folder == 'inbox' else 'sender@example.invalid')}
+                ] if who == cc else []
+                delivery.advance(ledger, config, root, transport)
+                held = tasks.get(row['id'])
+                self.assertEqual(held['state'], 'held')
+                self.assertEqual(held['data']['hold_kind'], 'delivery-terminal')
+                self.assertEqual(held['data']['hold_reason'], f'Paper-held recipient {cc}: {reason}')
+                self.assertFalse(tasks.delivery_attempted(row['id']))
+                self.assertEqual(transport.calls + transport.saved, [])
+                self.tick(root, ledger, config)
+                old = tasks.get(row['id'])
+                self.assertEqual(old['state'], 'superseded')
+                self.assertEqual(old['data']['reason'], 'planned-recipient-history')
+                self.assertEqual(old['data']['affected_addresses'], [cc])
+                self.assertEqual(old['request'], row['request'])
+                self.assertEqual(old['data']['review'], row['data']['review'])
+                self.assertEqual(old['data']['result'], row['data']['result'])
+                fresh = tasks.get(tasks.get('invented-held')['data']['successor'])
+                self.assertEqual(fresh['state'], 'queued')
+                self.assertNotIn('review', fresh['data'])
+                self.assertNotIn('result', fresh['data'])
+                plan = fresh['request']['inputs']['converted_firstcontact']
+                self.assertEqual(plan['to'], ['new@example.invalid'])
+                self.assertEqual(plan['cc'], [])
+                self.assertEqual(plan['excluded_cc'], [{'email': cc, 'name': 'Briar Vale', 'reason': reason}])
+                self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
+
+                # An exclusion never overrides the actual conversation at hydration.
+                box.thread.return_value[0]['ccRecipients'] = [addr(cc)]
+                with self.assertRaisesRegex(GateError, 'omits a participating paper author'):
+                    thread_staging.resolve(fresh, box, ledger, root)
+                box.thread.return_value[0]['ccRecipients'] = []
+                resolved = thread_staging.resolve(fresh, box, ledger, root)
+                reviewed, replacement = self.reviewed_reply(root, ledger, config, fresh, resolved=resolved)
+                replacement.preflight = box.preflight
+                box.recipient_history.reset_mock()
+                delivery.advance(ledger, config, root, replacement)
+                box.recipient_history.assert_called_once_with('new@example.invalid')
+                self.assertEqual(len(replacement.calls), 1)
+                packet, _ = replacement.calls[0]
+                self.assertEqual(packet, reviewed['data']['result']['packet'])
+                self.assertEqual(packet['to'], ['new@example.invalid'])
+                self.assertEqual(packet['cc'], [])
+                self.assertEqual(tasks.get(row['id']), old)
 
     def test_converted_review_keeps_new_mail_and_planned_cc_bounces(self):
         for case in SUPERSESSION['keep_inbound']:
@@ -870,6 +1054,9 @@ class PaperHeldConversionTests(unittest.TestCase):
                 self.assertIn(reason, held['data']['hold_reason'])
                 self.assertEqual(transport.calls, [])
                 self.assertEqual(held['request'], row['request'])
+                if change in ('sentitems', 'inbox', 'refusal'):
+                    self.assertEqual(paper_held.convert(ledger, config, root, 'b' * 40), [])
+                    self.assertEqual(ledger.tasks.get(row['id']), held)
 
     def test_refreshed_preflight_rechecks_new_address_before_sending(self):
         root, ledger, config, row, transport, box = self.restaged_followup()

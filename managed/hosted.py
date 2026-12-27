@@ -1,5 +1,5 @@
 """GitHub-hosted commands with one private output boundary."""
-from . import recording
+from . import data_writes, recording
 
 import base64
 from contextlib import contextmanager
@@ -14,12 +14,18 @@ from tempfile import TemporaryDirectory
 from .location import DATA_BRANCH, DATA_REPO, DATA_ROOT, load_config
 from .run_log import public_run, register_secret
 
-CHECKOUT_FETCH_RETRY_DELAYS=(1,2)
+# Three full attempts and both backoffs take at most 363s of the 15-minute
+# delivery window. The detached checkout gets a separate 60s and no retry.
+CHECKOUT_FETCH_TIMEOUT = 120
+CHECKOUT_FETCH_RETRY_DELAYS = (1, 2)
 
 
 def data_checkout():
     from .control import KINDS, Releases, workflow
-    Releases().require_private()
+    from .tick import artifact_io_budget
+    # The initial gh API check runs before any Git timeout can take effect.
+    with artifact_io_budget(time.monotonic, time.monotonic() + 30):
+        Releases().require_private()
     DATA_ROOT.mkdir(exist_ok=True)
     token = os.environ['GH_TOKEN']
     # GitHub accepts this username for both PATs and App installation tokens.
@@ -33,17 +39,18 @@ def data_checkout():
         recording.run(['git', 'remote', 'add', 'origin', url], cwd=DATA_ROOT, check=True)
     elif origin.stdout.strip()!=url.encode():
         recording.run(['git', 'remote', 'set-url', 'origin', url], cwd=DATA_ROOT, check=True)
-    for attempt in range(len(CHECKOUT_FETCH_RETRY_DELAYS)+1):
+    for attempt in range(len(CHECKOUT_FETCH_RETRY_DELAYS) + 1):
         try:
-            recording.run(['git', '-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}',
-                            'fetch', '--quiet', '--no-tags', 'origin', f'refs/heads/{DATA_BRANCH}'],
-                           cwd=DATA_ROOT, check=True)
+            data_writes.network_git(
+                '-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}',
+                *data_writes.FETCH_HTTP_OPTIONS, 'fetch', '--quiet', '--no-tags', 'origin',
+                f'refs/heads/{DATA_BRANCH}', cwd=DATA_ROOT, timeout=CHECKOUT_FETCH_TIMEOUT)
             break
-        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
-            if attempt==len(CHECKOUT_FETCH_RETRY_DELAYS):raise
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if attempt == len(CHECKOUT_FETCH_RETRY_DELAYS):
+                raise
             time.sleep(CHECKOUT_FETCH_RETRY_DELAYS[attempt])
-    recording.run(['git', 'checkout', '--quiet', '--detach', 'FETCH_HEAD'],
-                   cwd=DATA_ROOT, check=True)
+    data_writes.network_git('checkout', '--quiet', '--detach', 'FETCH_HEAD', cwd=DATA_ROOT)
     # Save scoped authentication inside the private checkout for subsequent git operations.
     recording.run(['git', 'config', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic ' + auth],
                    cwd=DATA_ROOT, check=True)
@@ -71,15 +78,16 @@ def restore_credentials():
 
 
 def coverage():
-    from . import data_writes, maintenance
+    from . import maintenance
     paths = ('tables/results.json',)
     with TemporaryDirectory() as directory:
         upstream = Path(directory) / 'upstream'
-        recording.run(['git', 'clone', '--quiet', '--filter=blob:none', '--depth=1', '--no-checkout',
-                        '--single-branch', '--branch', 'dev',
-                        'https://github.com/the-omega-institute/trureturing.git', str(upstream)], check=True)
-        recording.run(['git', '-C', str(upstream), 'sparse-checkout', 'set', 'Blueprint'], check=True)
-        recording.run(['git', '-C', str(upstream), 'checkout', '--quiet', 'dev'], check=True)
+        data_writes.network_git('clone', '--quiet', '--filter=blob:none', '--depth=1', '--no-checkout',
+                                '--single-branch', '--branch', 'dev',
+                                'https://github.com/the-omega-institute/trureturing.git', str(upstream))
+        # Both worktree commands can fetch missing blobs from the partial clone.
+        data_writes.network_git('-C', str(upstream), 'sparse-checkout', 'set', 'Blueprint')
+        data_writes.network_git('-C', str(upstream), 'checkout', '--quiet', 'dev')
         for attempt in range(3):
             print(maintenance.upstream(upstream, 'HEAD'))
             print(maintenance.check())

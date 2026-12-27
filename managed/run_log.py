@@ -218,9 +218,10 @@ def public_run(entry, action, *, tick=False, persist=True):
             if persist:
                 try:
                     from .tick import artifact_io_budget
-                    # The receipt step reserves five seconds for retained-log I/O.
-                    with (artifact_io_budget(time.monotonic, time.monotonic() + 5)
-                          if action == 'submissions' else nullcontext()):
+                    # Bound the whole upload, including private checks and pruning.
+                    seconds = {'submissions': 5, 'checkout': 60}.get(action)
+                    with (artifact_io_budget(time.monotonic, time.monotonic() + seconds)
+                          if seconds is not None else nullcontext()):
                         _upload(path, tick)
                 except Exception:
                     emit(f'log-upload failed incident-{incident}')

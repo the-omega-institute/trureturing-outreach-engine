@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import unittest
@@ -37,6 +38,28 @@ class RecordingTests(unittest.TestCase):
             with patch.object(subprocess, 'run', return_value=response):
                 self.assertIs(recording.run(['git', 'status']), response)
         self.assertEqual(list(self.path.iterdir()), [])
+
+    def test_timeout_reaps_command_and_stops_helper_with_or_without_recording(self):
+        # Both processes inherit the pipe. EOF proves even the helper stopped,
+        # without depending on how quickly the host reaps orphaned processes.
+        command = ['/bin/sh', '-c', '/bin/sleep 30 & echo "$$ $!" > pids; wait']
+        for directory in ('', str(self.path)):
+            with self.subTest(recording=bool(directory)), \
+                    patch.dict(os.environ, {'OUTREACH_RECORD_DIR': directory}):
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, 'rb') as reader:
+                    with os.fdopen(write_fd, 'wb') as writer, self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        recording.run(command, cwd=self.path, stdout=writer, timeout=0.5, kill_group=True)
+                    self.assertLessEqual(caught.exception.timeout, 0.5)
+                    parent, helper = map(int, (self.path / 'pids').read_text().split())
+                    (self.path / 'pids').unlink()
+                    self.assertGreater(helper, 0)
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(parent, os.WNOHANG)
+                    self.assertTrue(select.select([reader], [], [], 1)[0], 'helper still holds output pipe')
+                    self.assertEqual(reader.read(), b'')
+        record, = self.records()
+        self.assertEqual(record['error'], 'TimeoutExpired')
 
     def test_header_url_and_body_token_are_redacted_using_existing_registry(self):
         token = 'synthetic-token-42/+secret'

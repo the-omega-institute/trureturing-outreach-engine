@@ -12,6 +12,15 @@ branch. Place the operational `config.json` and operative `policy/` in that chec
 output contains timings and statuses. Detailed logs are retained in the private
 control Release. Pull request checks use fixtures and the example configuration.
 
+Hosted checkout tries the data-branch fetch up to three times, waiting 1 and
+2 seconds between attempts. Each attempt has a 120-second timeout. Git also
+aborts HTTP transfers below 1 byte/second for 30 seconds. That allows up to
+363 seconds for fetch and backoff, then 60 seconds for one detached checkout.
+A timeout stops Git and its helpers. The private-repository check has a
+30-second budget and checkout log retention has 60 seconds. Coverage clone
+and checkout commands and data-branch fetches and pushes during publication
+each have a 60-second limit.
+
 ### Held first contacts
 
 Set `firstcontact.paper_held.mode` to `thread-reply` in the private

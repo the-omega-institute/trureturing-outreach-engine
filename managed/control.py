@@ -364,7 +364,8 @@ class Releases:
                 ['git', 'fetch', '--depth=1', '--no-tags', '--no-write-fetch-head', 'origin', revision],
                 cwd=ENGINE_ROOT if engine else ROOT,
                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
-                capture_output=True, timeout=artifact_io_timeout(5))
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=artifact_io_timeout(5), kill_group=True)
             return result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False

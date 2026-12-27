@@ -12,9 +12,18 @@ from .location import DATA_BRANCH, DATA_ROOT
 
 # Git requires an author address. This synthetic one carries no account identity.
 AUTHOR = ('-c', 'user.name=Outreach automation', '-c', 'user.email=automation@example.invalid')
+FETCH_HTTP_OPTIONS = ('-c', 'http.lowSpeedLimit=1', '-c', 'http.lowSpeedTime=30')
+
+
+def network_git(*args, cwd=None, check=True, timeout=60):
+    """Bound Git and its transport helpers, including lazy fetches on checkout."""
+    return recording.run(['git', *args], cwd=cwd, check=check, timeout=timeout, kill_group=True)
 
 
 def git(root, *args, check=True):
+    if args[0] in ('fetch', 'push'):
+        options = FETCH_HTTP_OPTIONS if args[0] == 'fetch' else ()
+        return network_git(*AUTHOR, *options, *args, cwd=root, check=check)
     return recording.run(['git', *AUTHOR, *args], cwd=root, check=check)
 
 

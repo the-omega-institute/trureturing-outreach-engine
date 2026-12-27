@@ -180,7 +180,9 @@ class LocalRunTests(unittest.TestCase):
                         for row in rows]
             output = io.StringIO()
             with self.subTest(args=args), patch.object(control, 'Releases', return_value=self.remote), \
-                 patch.object(local_run, 'snapshot', return_value=nullcontext((self.ledger, rows, created))), \
+                 patch.object(local_run, 'snapshot', return_value=nullcontext(self.ledger)), \
+                 patch.object(self.ledger.tasks, 'in_states', return_value=rows), \
+                 patch.object(local_run, '_creation_times', return_value=created), \
                  redirect_stdout(output):
                 local_run.main(args)
                 self.assertEqual([line.split('\t')[0] for line in output.getvalue().splitlines()],
@@ -519,7 +521,6 @@ class LocalRunTests(unittest.TestCase):
 
     def test_local_interrupt_stops_unlimited_worker_and_skips_queued_task(self):
         self.ledger.tasks.add(request('job-2', 'other'))
-        snapshot = (self.ledger, self.ledger.tasks.all(), {})
         popen = subprocess.Popen
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous = signal.getsignal(sig)
@@ -534,7 +535,7 @@ class LocalRunTests(unittest.TestCase):
                 signal.pthread_kill(threading.main_thread().ident, sig)
                 return process
             with patch.object(control, 'Releases', return_value=self.remote), \
-                 patch.object(local_run, 'snapshot', return_value=nullcontext(snapshot)), \
+                 patch.object(local_run, 'snapshot', return_value=nullcontext(self.ledger)), \
                  patch.object(local_run, 'prepare', side_effect=lambda row, *_: row), \
                  patch.object(subprocess, 'Popen', side_effect=launch) as launched, \
                  patch.object(os, 'killpg', wraps=os.killpg) as kill, \

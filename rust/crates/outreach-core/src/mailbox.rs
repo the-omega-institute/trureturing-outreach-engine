@@ -26,7 +26,10 @@ pub enum Read {
         since: String,
         through: String,
     },
-    Thread(String),
+    Thread {
+        conversation: String,
+        converted: bool,
+    },
     SentSnapshot,
     MatchSent {
         message: Value,
@@ -124,6 +127,11 @@ pub(crate) fn failure(m: &Value) -> bool {
             .into_iter()
             .any(|k| headers(m).contains_key(k) || m["dsn_fields"].get(k).is_some())
         || RECIPIENT.is_match(s(&m["body"]["content"]))
+}
+/// A converted reply may omit inbound failure reports only. Drafts must
+/// still block, and a Sent letter may itself discuss delivery diagnostics.
+pub fn inbound_delivery_failure(m: &Value, account: &str) -> bool {
+    !truth(&m["isDraft"]) && address(&m["from"]) != account && failure(m)
 }
 pub(crate) fn message_key(m: &Value) -> Value {
     crate::ingest::message_id(&m["internetMessageId"])

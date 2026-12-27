@@ -190,14 +190,14 @@ pub(crate) fn contacted(person: &Value) -> bool {
     contacted_except(person, &[])
 }
 
-// Sent reconciliation appends to the person's first row, which may be a
-// different address. Older manual events have only their containing row.
-fn sent_recipient(event: &Value) -> Option<String> {
+// record_event appends to the person's first row regardless of the address
+// involved. Only explicit, direction-specific evidence can identify an alias.
+fn event_address(event: &Value, field: &str) -> Option<String> {
     let evidence = &event["evidence"];
     let parsed = evidence
         .as_str()
         .and_then(|raw| outreach_canon::parse(raw).ok());
-    email(&parsed.as_ref().unwrap_or(evidence)["recipient"]).ok()
+    email(&parsed.as_ref().unwrap_or(evidence)[field]).ok()
 }
 
 fn contacted_except(person: &Value, prior: &[Value]) -> bool {
@@ -245,16 +245,20 @@ fn contacted_except(person: &Value, prior: &[Value]) -> bool {
         }) {
             return true;
         }
+        // Keep ordinary checks scoped to dated events. A replacement must
+        // account for every event before discounting a predecessor's history.
         for event in array(&row["hub"]["events"])
             .iter()
-            .filter(|e| truth(&e["at"]))
+            .filter(|e| !prior.is_empty() || truth(&e["at"]))
         {
-            let skip = if event["kind"] == "sent" && !prior.is_empty() {
-                sent_recipient(event).map_or(skip_row, |a| prior.contains(&string(a)))
-            } else {
-                skip_row
+            let field = match s(&event["kind"]) {
+                "sent" => "recipient",
+                "reply" => "sender",
+                _ => continue,
             };
-            if !skip && (event["kind"] == "sent" || event["kind"] == "reply") {
+            if prior.is_empty()
+                || event_address(event, field).is_none_or(|a| !prior.contains(&string(a)))
+            {
                 return true;
             }
         }
@@ -476,6 +480,41 @@ pub(crate) fn preflight_except_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_directional_evidence_exempts_predecessor_correspondence() {
+        let prior = [string("old@example.invalid")];
+        for row in ["old@example.invalid", "updated@example.invalid"] {
+            for (kind, evidence, blocks) in [
+                ("sent", r#"{"recipient":"OLD@example.invalid"}"#, false),
+                ("reply", r#"{"sender":"old@example.invalid"}"#, false),
+                ("sent", r#"{"sender":"old@example.invalid"}"#, true),
+                ("reply", r#"{"recipient":"old@example.invalid"}"#, true),
+                ("reply", r#"{"sender":"updated@example.invalid"}"#, true),
+                ("sent", r#"{"recipient":"old@example.invalid""#, true),
+                ("reply", "{}", true),
+                ("sent", "null", true),
+                ("status", "null", false),
+            ] {
+                let event = object([
+                    ("kind", string(kind)),
+                    (
+                        "evidence",
+                        outreach_canon::parse(evidence).unwrap_or_else(|_| string(evidence)),
+                    ),
+                ]);
+                let mut record = object([("email", string(row))]);
+                record["hub"]["events"] = vec![event].into();
+                let person = object([("records", Value::Array(vec![record]))]);
+                assert_eq!(
+                    contacted_except(&person, &prior),
+                    blocks,
+                    "{row} {kind} {evidence}"
+                );
+                assert!(!contacted(&person), "Ordinary undated event");
+            }
+        }
+    }
 
     #[test]
     fn supersession_is_address_specific_and_current_precedes_primary() {

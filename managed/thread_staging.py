@@ -293,7 +293,8 @@ def effective_inputs(row):
 @recording.inbound_stage
 def resolve(row, mailbox, ledger, root):
     """Hydrate the reply target and bounded read-only legacy conversations."""
-    from .mailbox import _adapter_method, address, instant, preserve_attachments, reply_source
+    from .mailbox import (GraphMailbox, _adapter_method, _inbound_delivery_failure, address, instant,
+                          preserve_attachments, reply_source)
     inputs = row['request']['inputs']
     if row['kind'] not in {'reply', 'research'} or not inputs.get('thread_ref') or inputs.get('thread'):
         return None
@@ -309,20 +310,25 @@ def resolve(row, mailbox, ledger, root):
     conversations = list(dict.fromkeys(c for c in located.values() if c is not None))
     require(conversations, 'No known incoming internetMessageId resolves to a conversation')
     require(len(conversations) <= MAX_CONVERSATIONS, 'Historical selection exceeds 3 conversations')
+    converted = inputs.get('converted_firstcontact') is not None
+    # Graph discovers attachments during the read. Other adapters supply
+    # already materialized messages through the one-argument thread port.
+    options = {'converted': True} if converted and isinstance(mailbox, GraphMailbox) else {}
     threads = {}
     for c in conversations:
-        messages = mailbox.research_thread(c)
+        messages = mailbox.research_thread(c, **options)
         require(messages and all(m.get('conversationId') == c for m in messages), 'Incomplete or mismatched current conversation')
         require(len(messages) <= MAX_MESSAGES, 'Historical conversation exceeds 100 messages')
         require({i for i, found in located.items() if found == c} <= {m.get('internetMessageId') for m in messages},
                 'Current conversation omitted a referenced message')
+        if converted:
+            messages = [m for m in messages if not _inbound_delivery_failure(m, account)]
         threads[c] = messages
     all_messages = [m for messages in threads.values() for m in messages]
     if len(threads) == 1:
         require(not any(m.get('isDraft') for m in all_messages), 'A server draft already exists; preserve the user draft')
     incoming = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) != account]
     sent = [m for m in all_messages if not m.get('isDraft') and address(m.get('from', {})) == account]
-    converted = inputs.get('converted_firstcontact') is not None
     if converted:
         sent_ids = message_ids(ref.get('last_out'))
         targets = {located.get(identity) for identity in sent_ids} - {None}

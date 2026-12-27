@@ -129,7 +129,7 @@ def _reply_projection(row):
         if not isinstance(inputs, dict):
             return {}
         thread = inputs.get('thread')
-        return {**{key: inputs[key] for key in ('thread_id', 'thread_ref', 'latest_inbound_message_id',
+        return {**{key: inputs[key] for key in ('thread_id', 'thread_ref', 'user_decision_ever', 'latest_inbound_message_id',
                                                 'latest_sent_message_id') if key in inputs},
                 'thread': [{'internetMessageId': message.get('internetMessageId')}
                            for message in (thread if isinstance(thread, list) else ())
@@ -147,8 +147,8 @@ def _reply_projection(row):
     if isinstance(receipt, dict):
         draft_receipt = {'conversationId': receipt.get('conversationId')}
     result = data.get('result')
-    return {'id': row['id'], 'state': row['state'], 'request': {'inputs': request_inputs},
-            'data': {'thread_inputs': target(data.get('thread_inputs')),
+    return {'id': row['id'], 'revision': row['revision'], 'state': row['state'], 'request': {'inputs': request_inputs},
+            'data': {'reason': data.get('reason'), 'thread_inputs': target(data.get('thread_inputs')),
                      'packet_override': target(data.get('packet_override')),
                      'result': {'packet': target(result.get('packet') if isinstance(result, dict) else None)},
                      'sent_receipt': bool(data.get('sent_receipt')),
@@ -163,6 +163,10 @@ def _supersede_held(ledger, config, tables, held):
     tasks = ledger.tasks
     with tasks.tx():
         replies = {}
+        linked = {task_id for task_id, in tasks.db.execute("""
+            SELECT json_extract(data,'$.successor') FROM tasks
+            WHERE kind='firstcontact' AND state='superseded'
+        """)}
         for task_id, in held:
             row = tasks.get(task_id)
             plan = row['request']['inputs']['converted_firstcontact']
@@ -171,9 +175,11 @@ def _supersede_held(ledger, config, tables, held):
             data['hold_kind'] = row['data'].get('hold_kind')
             recipients = {key: plan.get(key) for key in ('to', 'cc')}
             replies[task_id] = {'id': task_id, 'revision': row['revision'], 'state': row['state'],
+                                'has_predecessor': task_id in linked,
                                 'delivery_attempted': tasks.delivery_attempted(task_id), 'data': data,
                                 'request': {'inputs': {'converted_firstcontact': recipients}}}
-        edits = _native(config=config, tables={'contacts': tables['contacts']}, converted_replies=list(replies.values()),
+        edits = _native(phase='supersede', config=config, tables={k: tables[k] for k in ('contacts', 'refusals')},
+                        converted_replies=list(replies.values()),
                         journal_entries=[entry for _, entry in entries(ledger)])
         for edit in edits:
             old = tasks.get(edit['id'])
@@ -244,7 +250,7 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
                         converted.append({**reply, 'send_pending': task_id in send_pending})
                     else:
                         replies.append(reply)
-                edits = _native(config=config, tables=tables, rows=rows, budget=reply_budget,
+                edits = _native(phase='stage', config=config, tables=tables, rows=rows, budget=reply_budget,
                                 replies=replies, converted_replies=converted,
                                 pending_packets=_pending_packets(tasks))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -253,7 +259,7 @@ def convert(ledger, config, root, revision, *, reply_budget=None):
         changed = set()
         for edit in edits:
             old = tasks.get(edit['id'])
-            require(old['revision'] == edit['revision'] == revisions[old['id']]
+            require(old['revision'] == edit['revision'] == revisions.get(old['id'])
                     and old['state'] in {'held', 'superseded'}, 'Stale paper-held selection')
             selection = edit['selection']
             outcome = selection if isinstance(selection, str) else None
@@ -290,10 +296,21 @@ def _stage(tasks, old, selection, revisions, root, revision):
             lineage.append(previous)
         successor = request['id'] = 'reply-' + digest(lineage)[:32]
         request['inputs']['converted_firstcontact'] = converted
+        if selection.get('user_decision_ever'):
+            request['inputs']['user_decision_ever'] = True
     staged = []
     with tasks.tx():
         if request is not None:
+            answers = []
+            for source in selection.get('carry_from', ()):
+                previous = tasks.get(source['id'])
+                require(previous['revision'] == source['revision'] and previous['state'] == 'superseded'
+                        and previous['kind'] == 'reply', 'Stale paper-held answer source')
+                answers.extend(previous['request']['inputs'].get('user_answers') or [])
+                answers.extend(previous['data'].get('carried_user_answers') or [])
             tasks._add(request)
+            if answers:
+                tasks._carry_user_answers(tasks.get(successor), answers)
         reply_state = tasks.get(successor)['state']
         for prior in selection['predecessors']:
             predecessor = tasks.get(prior['id'])

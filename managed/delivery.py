@@ -934,8 +934,11 @@ def _retire_stale_owner_draft(ledger, mailbox, row, packet, config, root):
 
 
 def _revision_error(ledger, row, message):
+    from .paper_held import RECIPIENT_BLOCK
     current=ledger.tasks.get(row['id'])
     data={**current['data'], 'last_error':message[:300]}
+    if data == current['data'] and message.startswith(RECIPIENT_BLOCK):
+        return
     ledger.tasks.update(current['id'], current['revision'], current['state'], data)
     ledger.save()
 
@@ -1374,10 +1377,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         row=_advance_draft_revision(ledger, config, root, mailbox, row)
                     data=dict(row['data'])
                 except Exception as exc:
-                    current=tasks.get(row['id'])
-                    tasks.update(row['id'], current['revision'], current['state'],
-                                 {**current['data'], 'last_error':(str(exc) or type(exc).__name__)[:300]})
-                    ledger.save()
+                    _revision_error(ledger, row, str(exc) or type(exc).__name__)
                     continue
             with unit(ledger,'delivery',row['id'],'mail') as ready:
                 if not ready:continue
@@ -1566,7 +1566,7 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                         if not allowed(ledger,'delivery',row['id']):continue
                         refreshed=True
                         _deterministic_gates(row,root,config)
-                        checking_delivery=True
+                        checking_delivery=row['request']['inputs'].get('converted_firstcontact') is not None
                         policy=read_preflight()
                         if not allowed(ledger,'delivery',row['id']):continue
                         if row['kind'] == 'reply':
@@ -1602,7 +1602,8 @@ def _advance(ledger, config, root, mailbox=None, *, journal=False):
                     terminal=checking_delivery and _delivery_terminal(exc,row,mailbox,packet,queue)
                     if terminal:
                         data.update(hold_reason=str(exc),hold_kind='delivery-terminal')
-                    tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
+                    if terminal or data != row['data'] or not str(exc).startswith(paper_held.RECIPIENT_BLOCK):
+                        tasks.update(row['id'],row['revision'],'held' if terminal else row['state'],data)
                     from .owner_drafts import defer_held
                     defer_held(tasks,tasks.get(row['id']))
                     _defer_unsaved_owner_draft_failure(tasks, tasks.get(row['id']))

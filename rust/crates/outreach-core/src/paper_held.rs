@@ -7,6 +7,7 @@ pub(crate) const MESSAGE_ID_KEYS: [&str; 4] =
     ["internetMessageId", "message_id", "Message-ID", "messageId"];
 const INDEX_REASON: &str = "already-contacted-use-the-existing-thread";
 const ABSENT_TO: &str = "plan includes a To author who is absent from the conversation";
+const STALE_PLAN: &str = "planned-address-superseded";
 
 fn index_contact(reason: &str) -> Option<&str> {
     let (address, reasons) = reason
@@ -183,20 +184,27 @@ fn source_keys(inputs: &Value) -> BTreeSet<(&str, &str)> {
 // A key is an unusable address. An NDR alone supplies no replacement.
 type AddressChanges = BTreeMap<String, BTreeSet<String>>;
 
-fn address_changes(tables: &Value) -> AddressChanges {
+fn address_changes(people: &[Value]) -> AddressChanges {
     let mut changes = AddressChanges::new();
-    for row in array(&tables["contacts"]["contacts"]) {
-        for entry in array(&row["hub"]["undeliverable_addresses"]) {
-            changes
-                .entry(registry::address(&entry["email"]))
-                .or_default();
-        }
-        for entry in array(&row["hub"]["superseded_addresses"]) {
-            let old = registry::address(&entry["email"]);
-            let targets = changes.entry(old.clone()).or_default();
-            // Only the registered old row can supply a forwarding link.
-            if old == registry::address(&row["email"]) {
-                targets.insert(registry::address(&entry["current"]));
+    for person in people {
+        let aliases = array(&person["emails"]);
+        for row in array(&person["records"]) {
+            for entry in array(&row["hub"]["undeliverable_addresses"]) {
+                changes
+                    .entry(registry::address(&entry["email"]))
+                    .or_default();
+            }
+            for entry in array(&row["hub"]["superseded_addresses"]) {
+                let old = registry::address(&entry["email"]);
+                // Match registry preflight's person boundary. Only the old
+                // address's own registered row can also supply a link.
+                if !aliases.iter().any(|a| a == &old) {
+                    continue;
+                }
+                let targets = changes.entry(old.clone()).or_default();
+                if old == registry::address(&row["email"]) {
+                    targets.insert(registry::address(&entry["current"]));
+                }
             }
         }
     }
@@ -251,8 +259,8 @@ fn current_address<'a>(
 
 /// Project only the explicit predecessors of the reviewed To addresses.
 /// Recompute from the writer's registry, never from staged or hydrated inputs.
-fn to_predecessors(plan: &Value, tables: &Value, people: &[Value]) -> Result<Value> {
-    let changes = address_changes(tables);
+fn to_predecessors(plan: &Value, people: &[Value]) -> Result<Value> {
+    let changes = address_changes(people);
     let mut sources = object([]);
     for value in array(&plan["to"]) {
         let address = registry::email(value)?;
@@ -283,7 +291,7 @@ fn to_predecessors(plan: &Value, tables: &Value, people: &[Value]) -> Result<Val
 }
 
 pub(crate) fn preflight_predecessors(plan: &Value, tables: &Value) -> Result<Value> {
-    to_predecessors(plan, tables, &registry::people(tables)?)
+    to_predecessors(plan, &registry::people(tables)?)
 }
 
 /// Keep the observed addresses separate from the replacements. In particular,
@@ -360,12 +368,28 @@ pub fn recipient_exception(
     Ok(exception)
 }
 
-fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
+fn conversion_enabled(config: &Value) -> bool {
+    thread_reply(config)
+        && !truth(&config["paused"])
+        && config["kinds"]["reply"] == true
+        && config["kinds"]["firstcontact"] == true
+}
+
+/// Retire stale held replies before the writer rereads first-contact revisions.
+/// This operation never selects or stages a first contact.
+pub fn supersessions(input: &Value) -> Result<Value> {
+    if !conversion_enabled(&input["config"]) {
+        return Ok(Value::Array(vec![]));
+    }
+    let changes = address_changes(&registry::people(&input["tables"])?);
     let barrier = send_journal::barrier(array(&input["journal_entries"]), false);
     let mut edits = Vec::new();
     for reply in array(&input["converted_replies"]) {
         let data = &reply["data"];
         if reply["state"] != "held"
+            // Only a direct first-contact link can recover this request
+            // after retirement. A registered continuation belongs to its parent.
+            || reply["has_predecessor"] != true
             || reply["delivery_attempted"] != false
             || truth(&reply["send_pending"])
             || barrier["block_all"] == true
@@ -373,6 +397,9 @@ fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
             || data["hold_kind"] == "send-journal"
             || [
                 "draft_intent",
+                "draft_revision_intent",
+                "stale_draft_conflict",
+                "packet_override",
                 "draft_receipt",
                 "sent_receipt",
                 "owner_draft_close",
@@ -398,7 +425,7 @@ fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
                 (
                     "supersede",
                     object([
-                        ("reason", string("planned-address-superseded")),
+                        ("reason", string(STALE_PLAN)),
                         (
                             "affected_addresses",
                             Value::Array(affected.into_iter().map(string).collect()),
@@ -408,26 +435,18 @@ fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
             ]));
         }
     }
-    edits
+    Ok(Value::Array(edits))
 }
 
+/// Select only first-contact rows from the post-supersession snapshot.
 pub fn plan(input: &Value) -> Result<Value> {
     let config = &input["config"];
-    if !thread_reply(config)
-        || truth(&config["paused"])
-        || config["kinds"]["reply"] != true
-        || config["kinds"]["firstcontact"] != true
-    {
+    if !conversion_enabled(config) || array(&input["rows"]).is_empty() {
         return Ok(Value::Array(vec![]));
     }
     let tables = &input["tables"];
-    let changes = address_changes(tables);
-    // Supersession updates predecessor revisions. Select against the next snapshot.
-    let supersessions = held_supersessions(input, &changes);
-    if !supersessions.is_empty() || array(&input["rows"]).is_empty() {
-        return Ok(Value::Array(supersessions));
-    }
     let people = registry::people(tables)?;
+    let changes = address_changes(&people);
     let budget = input["budget"]
         .as_u64()
         .or_else(|| config["automation"]["max_new_tasks_per_tick"].as_u64())
@@ -518,6 +537,7 @@ pub fn plan(input: &Value) -> Result<Value> {
             staged += 1;
         }
         if selection.is_object() {
+            let mut previous = BTreeSet::new();
             let predecessors = rows
                 .iter()
                 .filter(|other| {
@@ -526,12 +546,38 @@ pub fn plan(input: &Value) -> Result<Value> {
                             || !keys.is_disjoint(&source_keys(&other["request"]["inputs"])))
                 })
                 .map(|other| {
+                    if other["state"] == "superseded" {
+                        previous.insert(s(&other["data"]["successor"]));
+                    }
                     object([
                         ("id", other["id"].clone()),
                         ("revision", other["revision"].clone()),
                     ])
                 })
                 .collect::<Vec<_>>();
+            // A reply slot can become available several ticks after retirement.
+            // Follow the durable predecessor links, including grouped duplicates.
+            // The writer reads the actual answers only inside the staging transaction.
+            if selection.get("successor").is_none() && !previous.is_empty() {
+                let mut sources = Vec::new();
+                for reply in replies.iter().filter(|reply| {
+                    previous.contains(s(&reply["id"])) && reply["data"]["reason"] == STALE_PLAN
+                }) {
+                    sources.push(object([
+                        ("id", reply["id"].clone()),
+                        ("revision", reply["revision"].clone()),
+                    ]));
+                    if truth(&reply["request"]["inputs"]["user_decision_ever"])
+                        || truth(&reply["data"]["thread_inputs"]["user_decision_ever"])
+                        || truth(&reply["data"]["result"]["packet"]["user_decision_ever"])
+                    {
+                        selection["user_decision_ever"] = true.into();
+                    }
+                }
+                if !sources.is_empty() {
+                    selection["carry_from"] = Value::Array(sources);
+                }
+            }
             covered.extend(predecessors.iter().map(|r| s(&r["id"]).to_owned()));
             selection["predecessors"] = Value::Array(predecessors);
         }
@@ -649,7 +695,7 @@ pub(crate) fn hydration_recipients(
             "{RECIPIENT_BLOCK}plan omits a participating paper author from To. Update the thread record and stage a new conversion."
         ),
     )?;
-    let predecessors = to_predecessors(plan, tables, people)?;
+    let predecessors = to_predecessors(plan, people)?;
     participating_predecessors(plan, actual, &predecessors)?;
     Ok(())
 }
@@ -664,7 +710,7 @@ pub fn delivery_keys(
     pending: &Value,
 ) -> Result<Vec<String>> {
     let people = registry::people(tables)?;
-    let predecessors = to_predecessors(inputs, tables, &people)?;
+    let predecessors = to_predecessors(inputs, &people)?;
     let planned = || array(&inputs["to"]).iter().chain(array(&inputs["cc"]));
     owner_participant_gate(planned().chain(array(added)), tables, &people)?;
     let pending = pending_addresses(pending, &people);
@@ -726,10 +772,14 @@ pub fn delivery_keys(
         if registry::active_thread_except(person, tables, prior)? {
             return Err(blocked(INDEX_REASON));
         }
-        keys.insert(outreach_canon::digest(&Value::Array(vec![
-            string("firstcontact-scholar"),
-            person["id"].clone(),
-        ]))?);
+        // A verified replacement To continues the same scholar's original
+        // contact. Its permanent scholar reservation belongs to that letter.
+        if prior.is_empty() {
+            keys.insert(outreach_canon::digest(&Value::Array(vec![
+                string("firstcontact-scholar"),
+                person["id"].clone(),
+            ]))?);
+        }
         for problem in &problems {
             keys.insert(outreach_canon::digest(&Value::Array(vec![
                 string("firstcontact"),
@@ -1311,7 +1361,14 @@ mod tests {
         input["phase"] = string("delivery");
         input["added"] = input["converted"]["to"].clone();
         input["superseded_to"]["new@example.invalid"] = input["participants"].clone();
-        assert_eq!(array(&recipient_check(&input)["keys"]).len(), 1);
+        assert_eq!(recipient_check(&input)["keys"], Value::Array(vec![]));
+        input["problem_ids"] = vec![string("invented-result")].into();
+        assert_eq!(
+            array(&recipient_check(&input)["keys"]),
+            [outreach_canon::digest(&outreach_canon::parse(
+                r#"["firstcontact","new@example.invalid","invented-result"]"#
+            )?)?]
+        );
         input["pending_packets"] = outreach_canon::parse(r#"[{"cc":["mid@example.invalid"]}]"#)?;
         assert!(s(&recipient_check(&input)["error"]).ends_with("pending-send"));
         input["pending_packets"] = Value::Null;
@@ -1334,7 +1391,7 @@ mod tests {
         input["rows"] = vec![prior].into();
         let mut reply = outreach_canon::parse(
             r#"{"id":"invented-reply","kind":"reply","state":"held","revision":3,
-                "data":{},"delivery_attempted":false}"#,
+                "data":{},"delivery_attempted":false,"has_predecessor":true}"#,
         )?;
         reply["request"]["inputs"]["converted_firstcontact"] =
             plan(&input)?[0]["selection"]["converted_firstcontact"].clone();
@@ -1372,7 +1429,10 @@ mod tests {
                 contacts[1]["hub"]["undeliverable_addresses"] =
                     vec![object([("email", old.clone())])].into();
             }
-            let edits = plan(&input)?;
+            // Even a complete supersession projection must never change the
+            // shape of staging results or bypass the reply budget.
+            assert!(array(&plan(&input)?).is_empty());
+            let edits = supersessions(&input)?;
             assert_eq!(array(&edits).len(), 1);
             assert_eq!(edits[0]["id"], "invented-reply");
             assert_eq!(edits[0]["revision"], 3);
@@ -1383,11 +1443,18 @@ mod tests {
             assert_eq!(array(&edits[0]["supersede"]["affected_addresses"]), [old]);
 
             input["converted_replies"][0]["state"] = string("superseded");
+            input["converted_replies"][0]["data"]["reason"] =
+                edits[0]["supersede"]["reason"].clone();
+            input["converted_replies"][0]["request"]["inputs"]["user_decision_ever"] = true.into();
             input["rows"][0]["revision"] = 4.into();
+            assert!(array(&supersessions(&input)?).is_empty());
             let edits = plan(&input)?;
             let selection = &edits[0]["selection"];
             assert_eq!(selection["predecessors"][0]["id"], "invented-held");
             assert_eq!(selection["predecessors"][0]["revision"], 4);
+            assert_eq!(selection["carry_from"][0]["id"], "invented-reply");
+            assert_eq!(selection["carry_from"][0]["revision"], 3);
+            assert_eq!(selection["user_decision_ever"], true);
             let fresh = &selection["converted_firstcontact"];
             if field == "to" {
                 assert_eq!(array(&fresh["to"]), [current]);
@@ -1406,6 +1473,7 @@ mod tests {
                 .unwrap()
                 .push(next);
             assert!(array(&plan(&input)?).is_empty());
+            assert!(array(&supersessions(&input)?).is_empty());
         }
         Ok(())
     }
@@ -1413,12 +1481,15 @@ mod tests {
     #[test]
     fn held_conversion_preserves_current_addresses_and_mailbox_effects() -> Result<()> {
         let mut input = held_conversion()?;
-        assert!(array(&plan(&input)?).is_empty());
+        assert!(array(&supersessions(&input)?).is_empty());
         let contacts = &mut input["tables"]["contacts"]["contacts"];
         contacts[0]["hub"]["undeliverable_addresses"] =
             vec![object([("email", contacts[0]["email"].clone())])].into();
         for key in [
             "draft_intent",
+            "draft_revision_intent",
+            "stale_draft_conflict",
+            "packet_override",
             "draft_receipt",
             "sent_receipt",
             "owner_draft_close",
@@ -1426,17 +1497,20 @@ mod tests {
             "send_journal_retired",
         ] {
             let mut protected = input.clone();
-            protected["converted_replies"][0]["data"][key] = object([]);
-            assert!(array(&plan(&protected)?).is_empty(), "{key}");
+            protected["converted_replies"][0]["data"][key] = Value::Null;
+            assert!(array(&supersessions(&protected)?).is_empty(), "{key}");
         }
         for key in ["delivery_attempted", "send_pending"] {
             let mut protected = input.clone();
             protected["converted_replies"][0][key] = true.into();
-            assert!(array(&plan(&protected)?).is_empty(), "{key}");
+            assert!(array(&supersessions(&protected)?).is_empty(), "{key}");
         }
+        let mut unlinked = input.clone();
+        unlinked["converted_replies"][0]["has_predecessor"] = false.into();
+        assert!(array(&supersessions(&unlinked)?).is_empty());
         for state in ["queued", "owner-draft", "verified", "awaiting-mailbox"] {
             input["converted_replies"][0]["state"] = string(state);
-            assert!(array(&plan(&input)?).is_empty(), "{state}");
+            assert!(array(&supersessions(&input)?).is_empty(), "{state}");
         }
         Ok(())
     }

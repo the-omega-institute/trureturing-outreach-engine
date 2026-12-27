@@ -331,7 +331,9 @@ fn failed(
         d["hold_reason"] = string(&text);
         d["hold_kind"] = string("delivery-terminal");
     }
-    r.update(&row, if terminal { "held" } else { s(&row["state"]) }, d)?;
+    if terminal || d != row["data"] || !text.starts_with(paper_held::RECIPIENT_BLOCK) {
+        r.update(&row, if terminal { "held" } else { s(&row["state"]) }, d)?;
+    }
     let row = r.task(id)?;
     if row["state"] == "owner-draft"
         && !truth(&row["data"]["draft_receipt"])
@@ -1787,7 +1789,7 @@ fn advance_inner(
                         workflow: r.environment.workflow,
                     },
                 )?;
-                checking = true;
+                checking = !row["request"]["inputs"]["converted_firstcontact"].is_null();
                 policy = box_.observe(read(&row, r, &tables)?)?;
                 if !ports.allow("delivery", s(id)) {
                     return Ok(());
@@ -1957,6 +1959,35 @@ mod throughput_tests {
         fn queue_public_link(&mut self, _: Persisted<LinkIntent>) -> StageResult<Value> {
             panic!("Unexpected link request")
         }
+    }
+
+    #[test]
+    fn repeated_recipient_block_preserves_the_draft_and_revision() -> StageResult<()> {
+        let tables = outreach_canon::parse(
+            r#"{"tasks":{"rows":[{"id":"invented-reply","state":"owner-draft","revision":3,
+                   "kind":"reply","request":{"inputs":{"converted_firstcontact":{"to":["old@example.invalid"]}}},
+                   "data":{"draft_receipt":{"remote_id":"invented-draft"}}}]}}"#,
+        )?;
+        let env = Environment {
+            config: object([]),
+            tables: object([]),
+            workflow: &|_| unreachable!(),
+        };
+        let mut replay = Replay::new(tables, 0, 1.0, &env, &|_| unreachable!());
+        replay.restore()?;
+        let id = string("invented-reply");
+        let text = "Paper-held recipient old@example.invalid: superseded-address";
+        let error = Error::new(text).into();
+        let mut ports = Ledger::new(PreflightOnly::default());
+        for _ in 0..2 {
+            failed(&mut replay, &mut ports, &id, &error, false)?;
+            let row = replay.task(&id)?;
+            assert_eq!(row["state"], "owner-draft");
+            assert_eq!(row["revision"], 4);
+            assert_eq!(row["data"]["draft_receipt"]["remote_id"], "invented-draft");
+            assert_eq!(row["data"]["last_error"], text);
+        }
+        Ok(())
     }
 
     #[test]

@@ -177,6 +177,24 @@ class AutomationTests(unittest.TestCase):
         try:self.assertEqual(q.db.execute('SELECT calls FROM attempts WHERE item=?',(row['id'],)).fetchone()[0],1)
         finally:q.close()
 
+    def test_ordinary_reply_refresh_block_keeps_the_reviewed_mail_pending(self):
+        row = self.add('invented-refresh')
+        self.review(row, self.result(row))
+        self.route()
+        row = self.ledger.tasks.get(row['id'])
+        box = Mailbox()
+        packet = row['data']['result']['packet']
+        blocker = 'A newer incoming message requires a new reply/review'
+        expired = {**box.preflight(packet, row['request']), 'expires_at': 0}
+        with patch.object(box, 'preflight', side_effect=[expired, GateError(blocker)]) as checks:
+            delivery.advance(self.ledger, self.cfg, self.root, box)
+        current = self.ledger.tasks.get(row['id'])
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(current['state'], 'awaiting-mailbox')
+        self.assertEqual(current['data'], {**row['data'], 'last_error': blocker})
+        self.assertFalse(self.ledger.tasks.delivery_attempted(row['id']))
+        self.assertEqual(box.calls, [])
+
     def test_preflight_refresh_is_bounded_and_yields_when_tick_expires(self):
         from managed.queue import Queue
         for mode in ('still-expired','tick-expired'):

@@ -8,8 +8,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     ) -> StageResult<Value> {
         self.preflight_started = self.graph.runtime.now();
         self.owner_receipt_cache.clear();
-        self.outgoing_reply_packet = None;
-        let mut outgoing = false;
+        self.converted_reply_packet = None;
+        let mut converted_outgoing = None;
         if self
             .history_observed
             .iter()
@@ -52,7 +52,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 )?;
             }
         } else {
-            let rows = self.thread(s(&p["thread_id"]), false)?;
+            let mut rows = self.thread(s(&p["thread_id"]))?;
             check(
                 !rows
                     .iter()
@@ -60,8 +60,11 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 "A server draft already exists; preserve the user draft",
             )?;
             let converted = &request["inputs"]["converted_firstcontact"];
+            if !converted.is_null() {
+                rows.retain(|m| !intake::inbound_delivery_failure(m, &account));
+            }
             let (latest, date, sent) = Self::reply_source(&rows, &account, !converted.is_null())?;
-            outgoing = date == "sentDateTime";
+            converted_outgoing = (!converted.is_null()).then_some(date == "sentDateTime");
             check(
                 latest["internetMessageId"] == p["latest_inbound_message_id"],
                 "A newer incoming message requires a new reply/review",
@@ -153,8 +156,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             "Mailbox preflight expired; repeat fresh checks",
         )?;
         self.preflight_expires = Some(expires);
-        if outgoing {
-            self.outgoing_reply_packet = Some(outreach_canon::digest(p)?);
+        if let Some(outgoing) = converted_outgoing {
+            self.converted_reply_packet = Some((outreach_canon::digest(p)?, outgoing));
         }
         evidence["checked_at"] = outreach_canon::float(self.preflight_started)?;
         evidence["expires_at"] = outreach_canon::float(expires)?;

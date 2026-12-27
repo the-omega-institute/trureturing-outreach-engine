@@ -24,7 +24,7 @@ pub struct GraphMailbox<T, C, R> {
     history_observed: BTreeMap<String, f64>,
     preflight_started: f64,
     preflight_expires: Option<f64>,
-    outgoing_reply_packet: Option<String>,
+    converted_reply_packet: Option<(String, bool)>,
     owner_receipt_cache: BTreeMap<String, Value>,
     drafts: Option<Result<Vec<Value>, Value>>,
     folders: BTreeMap<String, String>,
@@ -63,7 +63,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             history_observed: BTreeMap::new(),
             preflight_started: attempt_started,
             preflight_expires: None,
-            outgoing_reply_packet: None,
+            converted_reply_packet: None,
             owner_receipt_cache: BTreeMap::new(),
             drafts: None,
             folders: BTreeMap::new(),
@@ -216,7 +216,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     fn conversation(&mut self, id: &str) -> StageResult<Vec<Value>> {
         self.graph.pages(&format!("/me/messages?{}",query(&[("$filter",format!("conversationId eq '{}'",id.replace('\'',"''"))),("$top","100".into()),("$select","id,internetMessageId,conversationId,from,toRecipients,ccRecipients,subject,body,receivedDateTime,sentDateTime,isDraft,hasAttachments,internetMessageHeaders,parentFolderId".into())])))
     }
-    fn thread(&mut self, id: &str, research: bool) -> StageResult<Vec<Value>> {
+    fn thread(&mut self, id: &str) -> StageResult<Vec<Value>> {
         let mut rows = self.conversation(id)?;
         if rows
             .iter()
@@ -229,41 +229,46 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                     || m["parentFolderId"] == folder
             });
         }
-        if research {
-            let mut unsupported = vec![];
-            for m in &mut rows {
-                if m["hasAttachments"] == true {
-                    let attachments = self.graph.pages(&format!(
-                        "/me/messages/{}/attachments?{}",
-                        quote(s(&m["id"])),
-                        query(&[
-                            ("$top", "100".into()),
-                            ("$select", "id,name,size,contentType".into())
-                        ])
-                    ))?;
-                    for a in &attachments {
-                        if a["@odata.type"] != FILE_ATTACHMENT
-                            || a["size"].as_u64().is_none_or(|n| n > MAX_ATTACHMENT as u64)
-                        {
-                            unsupported.push(object([
-                                ("message_id", m["id"].clone()),
-                                ("name", a["name"].clone()),
-                                ("type", a["@odata.type"].clone()),
-                                ("size", a["size"].clone()),
-                            ]));
-                        }
+        Ok(rows)
+    }
+    fn research_thread(&mut self, id: &str, converted: bool) -> StageResult<Vec<Value>> {
+        let mut rows = self.thread(id)?;
+        let account = lower(s(&self.settings["account"]));
+        let mut unsupported = vec![];
+        for m in &mut rows {
+            if m["hasAttachments"] == true
+                && !(converted && intake::inbound_delivery_failure(m, &account))
+            {
+                let attachments = self.graph.pages(&format!(
+                    "/me/messages/{}/attachments?{}",
+                    quote(s(&m["id"])),
+                    query(&[
+                        ("$top", "100".into()),
+                        ("$select", "id,name,size,contentType".into())
+                    ])
+                ))?;
+                for a in &attachments {
+                    if a["@odata.type"] != FILE_ATTACHMENT
+                        || a["size"].as_u64().is_none_or(|n| n > MAX_ATTACHMENT as u64)
+                    {
+                        unsupported.push(object([
+                            ("message_id", m["id"].clone()),
+                            ("name", a["name"].clone()),
+                            ("type", a["@odata.type"].clone()),
+                            ("size", a["size"].clone()),
+                        ]));
                     }
-                    m["attachments"] = attachments.into();
                 }
+                m["attachments"] = attachments.into();
             }
-            if !unsupported.is_empty() {
-                return Err(StageError {
-                    summary: object([
-                        ("type", "UnsupportedThreadAttachments".into()),
-                        ("attachments", unsupported.into()),
-                    ]),
-                });
-            }
+        }
+        if !unsupported.is_empty() {
+            return Err(StageError {
+                summary: object([
+                    ("type", "UnsupportedThreadAttachments".into()),
+                    ("attachments", unsupported.into()),
+                ]),
+            });
         }
         Ok(rows)
     }

@@ -40,18 +40,45 @@ retain the earlier outcome.
 Use `python3 -m managed.registry` to record a bounce with `mark-undeliverable`,
 register the replacement with `register`, and link the two with
 `mark-superseded --email OLD --current NEW` and the required evidence.
-In `thread-reply` mode the coordinator automatically supersedes a held reply
-with a superseded or undeliverable To or Cc if it has no draft intent, saved
-draft, sent receipt or delivery attempt. The next eligible conversion uses
-the replacement. Without one, an unusable To blocks staging and an unusable
-Cc is omitted.
+In `thread-reply` mode the coordinator first checks held conversions for a
+superseded or undeliverable To or Cc. It retires an eligible reply even when
+no reply slot is available. The next eligible staging pass uses the new
+address. Without a replacement, an unusable To blocks staging and an
+unusable Cc is omitted. The first contacts keep their links to the retired
+reply until the replacement is staged. In the same transaction that creates
+the new request and updates those links, the writer combines
+`inputs.user_answers` and `data.carried_user_answers` in the new
+`inputs.user_answers`, deduplicates them and preserves `user_decision_ever`.
+The replacement requires its own review.
+
+**Manual handling is required** if To changes after a draft was saved or
+delivery was attempted, including a rejected attempt. A recipient error
+can persist on subsequent ticks. Preserve the draft ID, revision intent,
+attempt key and send journal. Reconcile Drafts and Sent against the original
+handles before considering a new letter. If delivery remains uncertain,
+keep the task blocked. Once non-delivery and the disposition of any draft
+are confirmed, use a fresh recipient plan and independent review. Never
+edit the bound packet or clear a reservation to retry.
+
+Automatic retirement also skips replies with draft or draft revision
+intent, a stale draft conflict, a packet override, a sent receipt, an
+owner draft close or a send journal barrier. A held continuation without a
+direct first-contact predecessor stays in place for manual review because
+its parent still owns the continuation and its decisions.
 
 If our Sent letter to OLD bounced, NEW can qualify for To even if NEW
 never appeared in the conversation. Hydration and mailbox preflight follow
 explicit links in `hub.superseded_addresses`, including OLD → MID → NEW.
 Every address in the chain must be registered to the same person, and the
-chain must lead to a single current, deliverable address. An alias alone
-cannot establish participation. Delivery rechecks the links before sending.
+chain must lead to a single current, deliverable address. A supersession
+record on an unrelated person's row has no effect. An alias alone cannot
+establish participation. Delivery rechecks the links before sending.
+
+For converted replies, hydration and mailbox preflight exclude inbound
+delivery-failure notices in the same conversation. A notice and any attached
+copy of the original letter supply no participants, reply anchor, research
+material or quote. The coordinator still checks conversation completeness,
+server drafts, genuine incoming mail and attachments on the other messages.
 
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
@@ -91,10 +118,21 @@ Every planned recipient must clear owner control and active refusals of any scop
 Coauthors added to the anchor and To addresses admitted by supersession
 must also clear the first-contact checks and any unverified earlier send.
 The duplicate contact check sets aside history only at the participating
-predecessor addresses. NEW's own Inbox and Sent history still counts.
-Automatic delivery reserves both the scholar and each recipient/problem
-pair. If a recipient fails a check, the reply stays held with the exact
-reviewed recipient set and the reason recorded.
+predecessor addresses. A registry event is exempt only if its evidence
+explicitly identifies a predecessor as the `recipient` of a sent letter or
+the `sender` of a reply. Events with missing or unreadable address evidence
+count even on OLD's row. NEW's own Inbox and Sent history still counts.
+
+Automatic delivery reserves each added address/problem pair. An added Cc
+also reserves the scholar. A replacement To admitted through
+`superseded_to` continues the same person's correspondence and leaves the
+original permanent scholar reservation with the first contact. Pending
+sends to any alias still block delivery.
+
+A known recipient block during preflight or its refresh can put a converted
+reply on a `delivery-terminal` hold with its reviewed recipients intact.
+For ordinary replies and first contacts, a failure during the final preflight
+refresh preserves the current state and records `last_error`.
 
 In `thread-reply` mode, `firstcontact.paper_held.history_freshness_seconds`
 sets the maximum age of a complete mailbox snapshot reused at CMA admission.
@@ -468,8 +506,9 @@ python3.12 -m managed.control stage-inbound --message-id "$LATEST_MESSAGE_ID" \
   --owner "$OWNER" --instructions "Consider the recorded owner answer from $HELD_TASK."
 ```
 
-When the coordinator loads the conversation and confirms a strictly later
-incoming message, it transfers only the answers in `inputs.user_answers`.
+For this manual `stage-inbound` recovery, when the coordinator confirms a
+strictly later incoming message, it transfers only the answers in
+`inputs.user_answers`.
 Answers stored only in `data.carried_user_answers` do not transfer. Before
 relying on the transfer, confirm that all answers are in the held
 continuation’s `inputs.user_answers`. Re-submit any missing answers through

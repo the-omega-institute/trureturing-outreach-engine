@@ -27,6 +27,16 @@
     "ccRecipients": [], "isDraft": false,
     "body": {"contentType": "text", "content": "Original synthetic letter"}
   },
+  "bounce": {
+    "id": "invented-bounce", "conversationId": "invented-graph",
+    "internetMessageId": "<bounce@example.invalid>", "receivedDateTime": "2026-12-03T00:00:00Z",
+    "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+    "toRecipients": [{"emailAddress": {"address": "sender@example.invalid"}}],
+    "ccRecipients": [{"emailAddress": {"address": "new@example.invalid"}}],
+    "subject": "Undeliverable: An invented identity", "isDraft": false, "hasAttachments": true,
+    "attachments": [{"@odata.type": "#microsoft.graph.itemAttachment", "name": "original.eml", "size": 123}],
+    "body": {"contentType": "text", "content": "Final-Recipient: rfc822; old@example.invalid"}
+  },
   "incoming": {
     "id": "invented-inbound", "conversationId": "invented-graph",
     "internetMessageId": "<answer@example.invalid>", "receivedDateTime": "2026-12-02T00:00:00Z",

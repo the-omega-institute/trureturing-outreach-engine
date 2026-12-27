@@ -405,7 +405,10 @@ impl Intake<'_> {
     fn read_thread(&mut self, box_: &mut impl Mailbox, conversation: &str) -> StageResult<Value> {
         self.reads.attempts += 1;
         let probe_for = self.reads.probe_for.take();
-        let thread = box_.read(Read::Thread(conversation.to_owned()))?;
+        let thread = box_.read(Read::Thread {
+            conversation: conversation.to_owned(),
+            converted: false,
+        })?;
         self.reads.successes.push(conversation.to_owned());
         if probe_for.is_some_and(|id| id != conversation) {
             self.paused_status = None;

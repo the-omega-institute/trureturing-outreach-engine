@@ -3144,6 +3144,124 @@ fn reviewed_replacement(fixture: &Value, chain: bool, anchor: &Value) -> (Value,
 }
 
 #[test]
+fn converted_hydration_ignores_the_bounce_before_attachment_selection() -> StageResult<()> {
+    use intake::attachments::{InputFile, Inputs};
+    use outreach_core::{Environment, ingest::Replay};
+    struct NoAttachments;
+    impl Inputs for NoAttachments {
+        fn assets(&mut self, _: &str) -> StageResult<Value> {
+            panic!("Unexpected attachment lookup")
+        }
+        fn download(&mut self, _: &str, _: &str) -> StageResult<Vec<u8>> {
+            panic!("Unexpected attachment download")
+        }
+        fn upload(&mut self, _: Vec<InputFile>, _: &str, _: &mut Value) -> StageResult<()> {
+            panic!("Unexpected attachment upload")
+        }
+    }
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let sent = &fixture["sent"];
+    let (case, tables, _) = reviewed_replacement(&fixture, false, sent);
+    let mut row = case["initial_rows"]["tasks"]["rows"][0].clone();
+    let record = &tables["threads"]["lines"][0];
+    row["request"]["inputs"]["thread_ref"] = object([
+        ("thread_id", record["id"].clone()),
+        ("last_out", record["last_out"].clone()),
+        (
+            "internetMessageIds",
+            vec![sent["internetMessageId"].clone()].into(),
+        ),
+    ]);
+    let env = Environment {
+        config: case["config"].clone(),
+        tables,
+        workflow: &|_| unreachable!(),
+    };
+    let mut replay = Replay::new(
+        case["initial_rows"].clone(),
+        0,
+        1.,
+        &env,
+        &|_| unreachable!(),
+    );
+    for incoming in [false, true] {
+        let mut messages = vec![sent.clone()];
+        if incoming {
+            messages.push(fixture["incoming"].clone());
+        }
+        let expected = messages.clone();
+        messages.push(fixture["bounce"].clone());
+        let mut b = box_with(vec![
+            response(object([("mail", "sender@example.invalid".into())])),
+            page(vec![sent.clone()]),
+            page(messages),
+        ]);
+        let resolved = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false)?;
+        assert_eq!(array(&resolved["thread"]), expected);
+        assert_eq!(
+            resolved["latest_inbound_message_id"],
+            expected.last().unwrap()["internetMessageId"]
+        );
+        assert_eq!(resolved["reply_source_direction"] == "outgoing", !incoming);
+        assert!(b.graph.transport.responses.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_converted_replies_turn_a_refresh_block_into_a_terminal_hold() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let mut source = fixture["incoming"].clone();
+    source["from"]["emailAddress"]["address"] = "new@example.invalid".into();
+    let mut newer = source.clone();
+    newer["internetMessageId"] = "<later@example.invalid>".into();
+    newer["receivedDateTime"] = "2026-12-04T00:00:00Z".into();
+    for converted in [false, true] {
+        let (mut case, tables, p) = reviewed_replacement(&fixture, false, &source);
+        if !converted {
+            case["initial_rows"]["tasks"]["rows"][0]["request"]["inputs"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("converted_firstcontact");
+        }
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut b = box_with(vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(vec![fixture["sent"].clone(), source.clone()]),
+            page(vec![]),
+            page(vec![fixture["sent"].clone(), source.clone(), newer.clone()]),
+        ]);
+        // Only 15 seconds remain when the queue checks the preflight window.
+        b.graph.runtime.at = Some(2_000_000_000. - 45.);
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        assert_eq!(
+            row["data"]["last_error"],
+            "A newer incoming message requires a new reply/review"
+        );
+        assert_eq!(
+            row["state"],
+            if converted {
+                "held"
+            } else {
+                "awaiting-mailbox"
+            }
+        );
+        assert_eq!(row["data"]["hold_kind"] == "delivery-terminal", converted);
+        assert!(array(&ledger["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.responses.is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+#[test]
 fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
     let fixture = parsed(include_str!(
         "../../../../parity/paper_held_supersession.json"
@@ -3152,17 +3270,30 @@ fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
         "direct",
         "chain",
         "inbound",
+        "bounce",
+        "inbound-bounce",
         "unlinked",
         "bounced",
         "different-contact",
         "contacted",
     ] {
         let mut thread = vec![fixture["sent"].clone()];
-        if mode == "inbound" {
+        if mode.starts_with("inbound") {
             thread.push(fixture["incoming"].clone());
         }
-        let anchor = thread.last().unwrap();
-        let (mut case, mut tables, p) = reviewed_replacement(&fixture, mode == "chain", anchor);
+        let anchor = thread.last().unwrap().clone();
+        if mode.ends_with("bounce") {
+            thread.push(fixture["bounce"].clone());
+        }
+        let (mut case, mut tables, p) = reviewed_replacement(&fixture, mode == "chain", &anchor);
+        let scholar =
+            outreach_canon::digest(&parsed(r#"["firstcontact-scholar","invented-alden"]"#))
+                .unwrap();
+        case["initial_rows"]["reservations"]["rows"] = vec![object([
+            ("token", scholar.clone().into()),
+            ("item", "invented-original".into()),
+        ])]
+        .into();
         let contacts = &mut tables["contacts"]["contacts"];
         let hold = match mode {
             "unlinked" => {
@@ -3228,6 +3359,20 @@ fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
                 row["data"]["recipient_exception"]["superseded_to"],
                 parsed(r#"{"new@example.invalid":["old@example.invalid"]}"#)
             );
+            let reservations = array(&ledger["reservations"]["rows"]);
+            assert_eq!(
+                reservations.iter().find(|r| r["token"] == scholar).unwrap()["item"],
+                "invented-original"
+            );
+            let pair = outreach_canon::digest(&parsed(
+                r#"["firstcontact","new@example.invalid","invented-result"]"#,
+            ))
+            .unwrap();
+            assert!(
+                reservations
+                    .iter()
+                    .any(|r| r["token"] == pair && r["item"] == row["id"])
+            );
             assert!(b.graph.transport.responses.is_empty());
             let mime = &b
                 .graph
@@ -3243,13 +3388,14 @@ fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
             );
             for part in ["body", "html"] {
                 assert!(!s(&mime[part]).contains(s(&anchor["body"]["content"])));
+                assert!(!s(&mime[part]).contains("Final-Recipient"));
             }
-            if mode == "inbound" {
+            if mode.starts_with("inbound") {
                 assert!(presentation::can_quote(
-                    anchor,
+                    &anchor,
                     &["old@example.invalid".into()]
                 ));
-                assert!(!presentation::can_quote(anchor, array(&p["to"])));
+                assert!(!presentation::can_quote(&anchor, array(&p["to"])));
             }
         }
     }

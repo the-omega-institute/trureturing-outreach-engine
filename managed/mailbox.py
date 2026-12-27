@@ -482,7 +482,7 @@ class GraphMailbox:
         self.display_timezone = validate_display_timezone(settings.get('display_timezone', DEFAULT_DISPLAY_TIMEZONE))
         self.max_quoted_html_bytes = validate_quote_limit(settings.get('max_quoted_html_bytes', DEFAULT_MAX_QUOTED_HTML_BYTES))
         self._quote_sources = {}
-        self._outgoing_reply_packet = None
+        self._converted_reply_packet = None
         self.sent=None; self.inbox=None; self.identity=None
         self._sent_subject_index = None
         self.attempt_started=clock()
@@ -834,12 +834,16 @@ class GraphMailbox:
                   or m['parentFolderId'] == folder]
         return rows
 
-    def research_thread(self, conversation):
+    def research_thread(self, conversation, *, converted=False):
         rows=self.thread(conversation)
         unsupported=[]
         # Graph supplies @odata.type as an annotation alongside the projection.
         query=urlencode({'$top':'100','$select':'id,name,size,contentType'})
         for row in rows:
+            # Retain the envelope for the completeness and size checks. An
+            # attached original on an NDR is never research input.
+            if converted and _inbound_delivery_failure(row, self.settings['account'].lower()):
+                continue
             if row.get('hasAttachments'):
                 path='/me/messages/'+quote(row['id'],safe='')+'/attachments'
                 row['attachments']=self.graph.pages(path+'?'+query)
@@ -1012,7 +1016,8 @@ class GraphMailbox:
     def preflight(self, packet, request, allow_draft_id=None):
         started = self.clock()
         self._owner_receipt_cache = {}
-        self._outgoing_reply_packet = None
+        self._converted_reply_packet = None
+        converted = None
         outgoing = False
         if any(started - at > 30 for folder, at in self._history_observed.items() if folder != 'drafts'):
             self._history_folders = {}
@@ -1039,11 +1044,13 @@ class GraphMailbox:
             rows=self.thread(packet['thread_id'])
             require(not any(m.get('isDraft') and m.get('id') != allow_draft_id for m in rows),
                     'A server draft already exists; preserve the user draft')
+            converted = request['inputs'].get('converted_firstcontact')
+            if converted is not None:
+                rows = [m for m in rows if not _inbound_delivery_failure(m, account)]
             incoming=[m for m in rows if not m.get('isDraft') and address(m.get('from',{})) != account]
             latest_in = max(incoming, key=lambda m: instant(m['receivedDateTime']), default=None)
             sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == account]
             latest_sent = max(sent, key=lambda m: instant(m['sentDateTime']), default=None)
-            converted = request['inputs'].get('converted_firstcontact')
             latest, source_date = reply_source(latest_in, latest_sent, converted is not None)
             outgoing = source_date == 'sentDateTime'
             require(latest['internetMessageId'] == packet['latest_inbound_message_id'],
@@ -1077,8 +1084,8 @@ class GraphMailbox:
         # never extend a snapshot's authority by starting another send.
         checked = self._preflight_history_started
         require(now < checked + 60, 'Mailbox preflight expired; repeat fresh checks')
-        if outgoing:
-            self._outgoing_reply_packet = (digest(packet), checked + 60)
+        if converted is not None:
+            self._converted_reply_packet = (digest(packet), checked + 60, outgoing)
         return {'checked_at':checked,'expires_at':checked+60,'complete':True,'paused':False,
                 'contacts':{a:'clear' for a in packet['to']+packet['cc']}, **evidence}
 
@@ -1234,8 +1241,11 @@ class GraphMailbox:
             rows=self.thread(packet['thread_id'])
             require(not any(m.get('isDraft') and m.get('id') != replacing for m in rows),
                     'A server draft already exists; preserve the user draft')
-            proof = self._outgoing_reply_packet
-            outgoing = bool(proof and proof[0] == digest(packet) and self.clock() < proof[1])
+            proof = self._converted_reply_packet
+            converted = bool(proof and proof[0] == digest(packet))
+            outgoing = converted and proof[2] and self.clock() < proof[1]
+            if converted:
+                rows = [m for m in rows if not _inbound_delivery_failure(m, packet['sender'])]
             if outgoing:
                 incoming = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) != packet['sender']]
                 sent = [m for m in rows if not m.get('isDraft') and address(m.get('from', {})) == packet['sender']]
@@ -1253,6 +1263,7 @@ class GraphMailbox:
             source=self.message(sources[0]['id'], html_body=quote_source)
             require(source.get('internetMessageId')==packet['latest_inbound_message_id']
                     and source.get('conversationId')==packet['thread_id'] and not source.get('isDraft')
+                    and (not converted or not _inbound_delivery_failure(source, packet['sender']))
                     and (address(source.get('from',{}))==packet['sender']) == outgoing,
                     'Reply source identity changed while reading threading headers')
             quote_source = quote_source and can_quote(source, packet['to'] + packet['cc'])
@@ -1597,7 +1608,12 @@ def _delivery_failure(message):
             or bool(NDR_SUBJECT.match(message.get('subject') or ''))
             or any(name in headers for name in ('final-recipient', 'x-failed-recipients'))
             or any(name in message.get('dsn_fields', {}) for name in ('final-recipient', 'x-failed-recipients'))
-            or bool(FAILED_HEADER.search(str(message.get('body', {}).get('content', '')))))
+            or bool(FAILED_HEADER.search(str((message.get('body') or {}).get('content', '')))))
+
+
+def _inbound_delivery_failure(message, account):
+    return (not message.get('isDraft') and address(message.get('from')) != account
+            and _delivery_failure(message))
 
 
 def _bounce_recipient(message, account):

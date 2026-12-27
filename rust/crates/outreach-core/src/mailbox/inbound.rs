@@ -67,9 +67,13 @@ pub fn resolve(
         conversations.len() <= 3,
         "Historical selection exceeds 3 conversations",
     )?;
+    let converted = !i["converted_firstcontact"].is_null();
     let mut threads = vec![];
     for conversation in conversations {
-        let messages = box_.read(Read::Thread(s(&conversation).into()))?;
+        let mut messages = box_.read(Read::Thread {
+            conversation: s(&conversation).into(),
+            converted,
+        })?;
         check(
             truth(&messages)
                 && array(&messages)
@@ -92,6 +96,11 @@ pub fn resolve(
                 }),
             "Current conversation omitted a referenced message",
         )?;
+        // Check the full Graph response before excluding notices from
+        // participants, reply anchors, attachments and research context.
+        if converted && let Some(rows) = messages.as_array_mut() {
+            rows.retain(|m| !inbound_delivery_failure(m, &account));
+        }
         threads.push((conversation, messages));
     }
     let all: Vec<_> = threads
@@ -112,7 +121,6 @@ pub fn resolve(
         .iter()
         .filter(|m| !truth(&m["isDraft"]) && address(&m["from"]) == account)
         .collect();
-    let converted = !i["converted_firstcontact"].is_null();
     let conversation = if converted {
         let sent_ids: BTreeSet<_> = crate::paper_held::MESSAGE_ID_KEYS
             .into_iter()

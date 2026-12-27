@@ -40,7 +40,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             s(&p["latest_inbound_message_id"]).to_owned(),
         );
         if !self.quote_sources.contains_key(&identity) {
-            let rows = self.thread(&identity.0, false)?;
+            let rows = self.thread(&identity.0)?;
             let sources: Vec<_> = rows
                 .iter()
                 .filter(|m| {
@@ -203,17 +203,25 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
     ) -> StageResult<Value> {
         let decoded = self.decoded(p)?;
         let source = if p["kind"] == "reply" {
-            let rows = self.thread(s(&p["thread_id"]), false)?;
+            let mut rows = self.thread(s(&p["thread_id"]))?;
             check(
                 !rows
                     .iter()
                     .any(|m| m["isDraft"] == true && replacing.is_none_or(|id| s(&m["id"]) != id)),
                 "A server draft already exists; preserve the user draft",
             )?;
-            let outgoing = self
-                .preflight_expires
-                .is_some_and(|at| self.graph.runtime.now() < at)
-                && self.outgoing_reply_packet.as_ref() == Some(&outreach_canon::digest(p)?);
+            let digest = outreach_canon::digest(p)?;
+            let converted = self
+                .converted_reply_packet
+                .as_ref()
+                .and_then(|(hash, outgoing)| (hash == &digest).then_some(*outgoing));
+            if converted.is_some() {
+                rows.retain(|m| !intake::inbound_delivery_failure(m, s(&p["sender"])));
+            }
+            let outgoing = converted == Some(true)
+                && self
+                    .preflight_expires
+                    .is_some_and(|at| self.graph.runtime.now() < at);
             if outgoing {
                 let (latest, date, _) = Self::reply_source(&rows, s(&p["sender"]), true)?;
                 check(
@@ -248,6 +256,8 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 source["internetMessageId"] == p["latest_inbound_message_id"]
                     && source["conversationId"] == p["thread_id"]
                     && source["isDraft"] != true
+                    && (converted.is_none()
+                        || !intake::inbound_delivery_failure(&source, s(&p["sender"])))
                     && (address(&source["from"]) == s(&p["sender"])) == outgoing,
                 "Reply source identity changed while reading threading headers",
             )?;

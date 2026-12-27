@@ -70,7 +70,13 @@ pub fn resolve(
     let converted = !i["converted_firstcontact"].is_null();
     let persons = crate::registry::people(&r.environment.tables)?;
     let bounce_context = converted
-        .then(|| crate::paper_held::bounce_context(&i["converted_firstcontact"], &persons))
+        .then(|| {
+            crate::paper_held::bounce_context(
+                &i["converted_firstcontact"],
+                &persons,
+                &r.environment.tables,
+            )
+        })
         .transpose()?;
     let mut threads = vec![];
     for conversation in conversations {
@@ -102,6 +108,12 @@ pub fn resolve(
         )?;
         // Check the full Graph response before excluding notices from
         // participants, reply anchors, attachments and research context.
+        for a in contacts(array(&messages), &account) {
+            check(
+                !crate::registry::reply_refusal(&a, "", &r.environment.tables, &persons)?,
+                &format!("Current conversation has an active table-3 refusal: {a}"),
+            )?;
+        }
         if let (Some(context), Some(rows)) = (&bounce_context, messages.as_array_mut()) {
             rows.retain(|m| !inbound_delivery_failure(m, &account, context));
         }
@@ -226,12 +238,6 @@ pub fn resolve(
         check(
             participants(frozen).contains(&address(&latest["from"])),
             "Latest sender is outside the selected thread correspondents",
-        )?;
-    }
-    for a in contacts(&all, &account) {
-        check(
-            !crate::registry::reply_refusal(&a, "", &r.environment.tables, &persons)?,
-            &format!("Current conversation has an active table-3 refusal: {a}"),
         )?;
     }
     let mut owners: Vec<_> = persons

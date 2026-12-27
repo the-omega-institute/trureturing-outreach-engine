@@ -518,6 +518,8 @@ class PaperHeldConversionTests(unittest.TestCase):
                     self.write_table(root, 'contacts', contacts)
                 if case.get('recorded'):
                     registry.mark_undeliverable(case['cc'], 'Synthetic bounce', root)
+                if case.get('cc'):
+                    box.thread.return_value[0]['ccRecipients'] = [addr(case['cc'])]
                 box.thread.return_value.append({**SUPERSESSION['newer'], **case['patch']})
                 delivery.advance(ledger, config, root, transport)
                 after = ledger.tasks.get(row['id'])
@@ -526,6 +528,48 @@ class PaperHeldConversionTests(unittest.TestCase):
                 self.assertEqual(after['data']['review'], row['data']['review'])
                 self.assertEqual(transport.calls + transport.saved, [])
                 self.assertFalse(ledger.tasks.delivery_attempted(row['id']))
+
+    def test_converted_refusals_cover_the_whole_bounce_before_exclusion(self):
+        postmaster, dara = 'postmaster@example.invalid', 'dara@example.invalid'
+        for emails in ([dara], [postmaster, dara]):
+            with self.subTest(emails=emails):
+                root, ledger, config, row, transport, box = self.restaged_followup()
+                self.write_table(root, 'refusals', {'refusals': [
+                    {'id': 'invented-stop', 'active': True, 'emails': emails}]})
+                notice = {**SUPERSESSION['bounce'], 'ccRecipients': [addr(dara)], 'hasAttachments': False}
+                box.thread.return_value.append(notice)
+                plan = row['request']['inputs']['converted_firstcontact']
+                context = paper_held.mailbox_context(plan, root, hydration=True)
+                # The sender is registered only in the second case. The copied
+                # address must block hydration and a fresh read in both cases.
+                self.assertEqual(postmaster in context['registered_senders'], postmaster in emails)
+                with self.assertRaisesRegex(GateError, 'Current conversation has an active table-3 refusal'):
+                    thread_staging.resolve(row, box, ledger, root)
+                delivery.advance(ledger, config, root, transport)
+                after = ledger.tasks.get(row['id'])
+                self.assertEqual(after['state'], 'held', after['data'].get('last_error'))
+                self.assertIn('Current conversation has an active table-3 refusal', after['data']['hold_reason'])
+                self.assertEqual(transport.calls + transport.saved, [])
+                self.assertFalse(ledger.tasks.delivery_attempted(row['id']))
+
+    def test_converted_draft_rechecks_a_newly_copied_alias_on_an_older_bounce(self):
+        root, ledger, _, row, _, box = self.restaged_followup()
+        dara, alias = 'dara@example.invalid', 'dara.other@example.invalid'
+        registry.register(dara, 'Dara Vale', root=root)
+        contacts = registry.read(root, 'contacts')
+        person = next(r for r in contacts['contacts'] if r['email'] == dara)
+        person.setdefault('relationship', {})['aliases'] = [alias]
+        self.write_table(root, 'contacts', contacts)
+        self.write_table(root, 'refusals', {'refusals': [
+            {'id': 'invented-stop', 'active': True, 'emails': [dara]}]})
+        packet = row['data']['result']['packet']
+        box.preflight(packet, delivery._mailbox_request(row, ledger.tasks, root))
+        # Freshness alone cannot catch an older message.
+        box.thread.return_value.append({**SUPERSESSION['bounce'], 'receivedDateTime': '2026-11-30T00:00:00Z',
+                                        'ccRecipients': [addr(alias)]})
+        with self.assertRaisesRegex(GateError, 'Current conversation has an active table-3 refusal'):
+            box.create_draft(packet, 'invented-attempt', quote_source=False)
+        box.graph.mime.assert_not_called()
 
     def test_converted_hydration_keeps_sender_refusal_and_attachment_checks(self):
         root, ledger, _, row, _, box = self.restaged_followup()
@@ -684,6 +728,27 @@ class PaperHeldConversionTests(unittest.TestCase):
                     self.assertEqual(transport.calls, [])
                 else:
                     self.assertEqual(len(transport.calls), 1, after['data'].get('last_error'))
+
+    def test_hub_thread_on_old_row_needs_an_explicit_predecessor(self):
+        for correspondent in (None, 'new@example.invalid', 'old@example.invalid'):
+            with self.subTest(correspondent=correspondent):
+                root, ledger, config, row, transport, _ = self.restaged_followup()
+                contacts = registry.read(root, 'contacts')
+                old = next(r for r in contacts['contacts'] if r['email'] == 'old@example.invalid')
+                thread = {'id': 'invented-history', 'stage': 'closed',
+                          'last_in': {'date': '2026-12-02', 'ROWID': 7}}
+                if correspondent:
+                    thread['correspondent_email'] = correspondent
+                old['hub']['threads'] = [thread]
+                self.write_table(root, 'contacts', contacts)
+                delivery.advance(ledger, config, root, transport)
+                after = ledger.tasks.get(row['id'])
+                if correspondent == old['email']:
+                    self.assertEqual(len(transport.calls), 1, after['data'].get('last_error'))
+                else:
+                    self.assertEqual(after['state'], 'held')
+                    self.assertIn('already-contacted-use-the-existing-thread', after['data']['hold_reason'])
+                    self.assertEqual(transport.calls, [])
 
     def test_relationship_date_and_id_on_old_row_do_not_prove_an_address(self):
         for field in ('last_sent', 'last_reply'):

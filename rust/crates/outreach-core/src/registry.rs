@@ -241,6 +241,14 @@ fn contacted_except(person: &Value, prior: &[Value]) -> bool {
             return true;
         }
         for t in array(&row["hub"]["threads"]) {
+            // A hub thread may be stored on any alias row. Only an explicit
+            // correspondent can attribute it to a participating predecessor.
+            if !prior.is_empty() {
+                if !predecessor_evidence(t, "correspondent_email", prior) {
+                    return true;
+                }
+                continue;
+            }
             if !included(t.get("correspondent_email").unwrap_or(&row["email"])) {
                 continue;
             }
@@ -335,6 +343,29 @@ pub(crate) fn active_thread_except(
     }
     Ok(false)
 }
+
+fn blocks_replies(row: &Value) -> bool {
+    truth(&row["active"]) && row["allows_replies"] != Value::Bool(true)
+}
+
+/// Project address-only reply boundaries for fresh Graph reads, including
+/// aliases of registered people and refusals without a contact in table 1.
+pub(crate) fn reply_refusal_addresses(tables: &Value, persons: &[Value]) -> Value {
+    let mut blocked: BTreeSet<_> = array(&tables["refusals"]["refusals"])
+        .iter()
+        .filter(|r| blocks_replies(r))
+        .flat_map(|r| array(&r["emails"]))
+        .map(address)
+        .collect();
+    for person in persons {
+        let emails = array(&person["emails"]);
+        if emails.iter().any(|a| blocked.contains(s(a))) {
+            blocked.extend(emails.iter().map(address));
+        }
+    }
+    Value::Array(blocked.into_iter().map(string).collect())
+}
+
 /// A refusal blocks replies in an existing conversation unless the operator
 /// recorded `allows_replies: true` after reviewing that the person only declined
 /// a collaboration (owner decision 2026-11-28). Mirrors Python `reply_refusal_ids`.
@@ -347,8 +378,7 @@ pub fn reply_refusal(email: &str, name: &str, tables: &Value, persons: &[Value])
         .map(|p| array(&p["emails"]).iter().map(s).collect())
         .unwrap_or_else(|| BTreeSet::from([email.as_str()]));
     Ok(array(&tables["refusals"]["refusals"]).iter().any(|r| {
-        truth(&r["active"])
-            && r["allows_replies"] != Value::Bool(true)
+        blocks_replies(r)
             && (array(&r["emails"]).iter().any(|e| aliases.contains(s(e)))
                 || (!name.is_empty() && name_key(s(&r["name"])) == name_key(name)))
     }))
@@ -556,6 +586,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_explicit_predecessor_hub_threads_are_exempt_for_replacements() {
+        let prior = [string("old@example.invalid")];
+        let mut person = outreach_canon::parse(
+            r#"{
+            "emails":["old@example.invalid","new@example.invalid"],
+            "records":[{"email":"old@example.invalid","hub":{"threads":[
+                {"id":"invented-history","last_in":{"date":"2026-12-02","ROWID":7}}
+            ]}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(contacted(&person));
+        assert!(contacted_except(&person, &prior));
+        for (email, blocks) in [
+            (Value::Null, true),
+            (string(""), true),
+            (string("new@example.invalid"), true),
+            (string("OLD@example.invalid"), false),
+            (prior[0].clone(), false),
+        ] {
+            person["records"][0]["hub"]["threads"][0]["correspondent_email"] = email;
+            assert_eq!(contacted_except(&person, &prior), blocks);
+        }
+        assert!(contacted(&person));
     }
 
     #[test]

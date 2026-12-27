@@ -290,33 +290,43 @@ fn to_predecessors(plan: &Value, people: &[Value], changes: &AddressChanges) -> 
     Ok(sources)
 }
 
-/// Only these off-plan addresses can explain a notice. Include aliases when
-/// protecting human correspondents who happen to use a daemon address.
-pub(crate) fn bounce_context(plan: &Value, people: &[Value]) -> Result<Value> {
-    off_plan_bounces(plan, people, address_changes(people))
+/// Use the same live registry projection for hydration and mailbox writes.
+pub(crate) fn bounce_context(plan: &Value, people: &[Value], tables: &Value) -> Result<Value> {
+    off_plan_bounces(plan, people, tables, address_changes(people))
 }
 
 fn off_plan_bounces(
     plan: &Value,
     people: &[Value],
+    tables: &Value,
     mut unavailable: AddressChanges,
 ) -> Result<Value> {
+    let mut planned = Vec::new();
     for key in ["to", "cc"] {
         let values = plan[key]
             .as_array()
             .ok_or_else(|| Error::new("Missing converted recipient plan"))?;
         for value in values {
-            unavailable.remove(&registry::email(value)?);
+            let address = registry::email(value)?;
+            unavailable.remove(&address);
+            planned.push(string(address));
         }
     }
+    // A table-3 sender need not have a table-1 contact. Registration is
+    // independent of whether the refusal currently blocks replies.
     let registered_senders = people
         .iter()
-        .flat_map(|person| array(&person["emails"]))
+        .chain(array(&tables["refusals"]["refusals"]))
+        .flat_map(|row| array(&row["emails"]))
         .filter(|email| mailbox::daemon_address(s(email)))
-        .map(|email| string(registry::address(email)))
-        .collect();
+        .map(registry::address)
+        .collect::<BTreeSet<_>>();
     Ok(object([
-        ("registered_senders", Value::Array(registered_senders)),
+        ("planned", Value::Array(planned)),
+        (
+            "registered_senders",
+            Value::Array(registered_senders.into_iter().map(string).collect()),
+        ),
         (
             "unavailable",
             Value::Array(unavailable.into_keys().map(string).collect()),
@@ -327,9 +337,12 @@ fn off_plan_bounces(
 pub(crate) fn preflight_context(plan: &Value, tables: &Value) -> Result<Value> {
     let people = registry::people(tables)?;
     let changes = address_changes(&people);
+    let predecessors = to_predecessors(plan, &people, &changes)?;
+    let mut context = off_plan_bounces(plan, &people, tables, changes)?;
+    context["reply_refusals"] = registry::reply_refusal_addresses(tables, &people);
     Ok(object([
-        ("to_predecessors", to_predecessors(plan, &people, &changes)?),
-        ("bounce_context", off_plan_bounces(plan, &people, changes)?),
+        ("to_predecessors", predecessors),
+        ("bounce_context", context),
     ]))
 }
 
@@ -863,7 +876,7 @@ pub fn recipient_check(input: &Value) -> Value {
         "bounce-context" => {
             return answer(
                 registry::people(tables)
-                    .and_then(|people| bounce_context(&input["converted"], &people)),
+                    .and_then(|people| bounce_context(&input["converted"], &people, tables)),
                 "context",
             );
         }
@@ -871,18 +884,22 @@ pub fn recipient_check(input: &Value) -> Value {
             return answer(preflight_context(&input["converted"], tables), "context");
         }
         "delivery-failures" => {
-            let decisions = array(&input["messages"])
-                .iter()
-                .map(|message| {
-                    mailbox::inbound_delivery_failure(
-                        message,
-                        s(&input["account"]),
-                        &input["bounce_context"],
+            let messages = array(&input["messages"]);
+            let account = s(&input["account"]);
+            let context = &input["bounce_context"];
+            return answer(
+                mailbox::check_reply_refusals(messages, account, context).map(|()| {
+                    Value::Array(
+                        messages
+                            .iter()
+                            .map(|message| {
+                                mailbox::inbound_delivery_failure(message, account, context).into()
+                            })
+                            .collect(),
                     )
-                    .into()
-                })
-                .collect();
-            return object([("failures", Value::Array(decisions))]);
+                }),
+                "failures",
+            );
         }
         "preflight" => {
             return answer(
@@ -1376,17 +1393,23 @@ mod tests {
             let hub = &mut tables["contacts"]["contacts"][0]["hub"];
             *hub = object([(keep, hub[keep].clone())]);
             let people = registry::people(&tables)?;
-            let context = bounce_context(&input["converted"], &people)?;
+            let context = bounce_context(&input["converted"], &people, &tables)?;
             assert!(omitted(&notice, &context), "{keep}");
             for key in ["to", "cc"] {
                 let mut plan = input["converted"].clone();
                 plan[key] = vec![string("OLD@example.invalid")].into();
-                assert!(!omitted(&notice, &bounce_context(&plan, &people)?), "{key}");
+                assert!(
+                    !omitted(&notice, &bounce_context(&plan, &people, &tables)?),
+                    "{key}"
+                );
             }
         }
         let context = preflight_context(&input["converted"], &input["tables"])?;
         let context = &context["bounce_context"];
         assert!(!omitted(&notice, &Value::Null));
+        let mut incomplete = context.clone();
+        incomplete["planned"] = Value::Null;
+        assert!(!omitted(&notice, &incomplete));
         assert!(!mailbox::inbound_delivery_failure(
             &notice,
             "mailer-daemon@example.invalid",
@@ -1404,6 +1427,81 @@ mod tests {
             .push(string("postmaster@example.invalid"));
         let registered = preflight_context(&input["converted"], &input["tables"])?;
         assert!(!omitted(&notice, &registered["bounce_context"]));
+        Ok(())
+    }
+
+    #[test]
+    fn planned_addresses_must_be_whole_tokens_outside_echoed_headers() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["converted"]["cc"] = vec![string("Briar+Note@example.invalid")].into();
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let context = &context["bounce_context"];
+        let mut notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"postmaster@example.invalid"}},
+            "internetMessageHeaders":[{"name":"X-Failed-Recipients","value":"old@example.invalid"},
+                                      {"name":"Cc","value":"new@example.invalid"}]
+        }"#,
+        )?;
+        for (body, omit) in [
+            (
+                "To: new@example.invalid\r\nCc: Briar+Note@example.invalid",
+                true,
+            ),
+            (
+                "From: new@example.invalid\nReceived: for <new@example.invalid>",
+                true,
+            ),
+            (
+                "anew@example.invalid fin'new@example.invalid note+new@example.invalid",
+                true,
+            ),
+            ("Quota exceeded: [BRIAR+NOTE@example.invalid]", false),
+            ("Mailbox 'new@example.invalid' has been disabled", false),
+            ("Rejected: new@example.invalid.", false),
+            ("552: <new@example.invalid>: Mailbox full", false),
+        ] {
+            notice["body"]["content"] = string(body);
+            assert_eq!(
+                mailbox::inbound_delivery_failure(&notice, "sender@example.invalid", context),
+                omit,
+                "{body}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_three_alone_registers_daemon_senders_even_when_replies_are_allowed() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["tables"]["refusals"]["refusals"] = outreach_canon::parse(
+            r#"[
+            {"id":"invented-stop","active":true,"allows_replies":true,
+             "emails":["dara@example.invalid","postmaster@example.invalid"]}
+        ]"#,
+        )?;
+        let notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"Postmaster@example.invalid"}},
+            "dsn_fields":{"final-recipient":"rfc822; old@example.invalid"}
+        }"#,
+        )?;
+        for phase in ["bounce-context", "mailbox-context"] {
+            input["phase"] = string(phase);
+            let result = recipient_check(&input);
+            let context = &result["context"];
+            let context = context.get("bounce_context").unwrap_or(context);
+            assert_eq!(
+                array(&context["registered_senders"]),
+                ["postmaster@example.invalid"]
+            );
+            assert!(array(&context["reply_refusals"]).is_empty());
+            assert!(!mailbox::inbound_delivery_failure(
+                &notice,
+                "sender@example.invalid",
+                context
+            ));
+        }
         Ok(())
     }
 

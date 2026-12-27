@@ -134,25 +134,48 @@ pub(crate) fn daemon_address(address: &str) -> bool {
     })
 }
 
+/// Check fresh participants before dropping any delivery notices. The
+/// hydration snapshot can predate both a refusal and a newly copied address.
+pub fn check_reply_refusals(
+    messages: &[Value],
+    account: &str,
+    context: &Value,
+) -> outreach_canon::Result<()> {
+    let refused = array(&context["reply_refusals"]);
+    if !refused.is_empty()
+        && let Some(a) = contacts(messages, account)
+            .into_iter()
+            .find(|a| refused.iter().any(|r| r == a))
+    {
+        return Err(outreach_canon::Error::new(format!(
+            "Current conversation has an active table-3 refusal: {a}"
+        )));
+    }
+    Ok(())
+}
+
 /// Inbox triage hints are not grounds to omit mail from a converted reply.
-/// The writer supplies the live, off-plan address set and registered daemons.
-/// Without either part of that projection, keep the message.
+/// Keep the message unless the writer supplies a complete registry and plan.
 pub fn inbound_delivery_failure(m: &Value, account: &str, context: &Value) -> bool {
     let from = &m["from"]["emailAddress"]["address"];
     if truth(&m["isDraft"]) || !daemon_address(s(from)) {
         return false;
     }
-    let (Ok(sender), Some(registered), Some(unavailable)) = (
+    let (Ok(sender), Some(registered), Some(unavailable), Some(planned)) = (
         crate::registry::email(from),
         context["registered_senders"].as_array(),
         context["unavailable"].as_array(),
+        context["planned"].as_array(),
     ) else {
         return false;
     };
     sender != casefold(account)
         && !registered.iter().any(|a| a == &sender)
+        && !unavailable.is_empty()
+        && !planned.is_empty()
         && intake::unique_bounce_recipient(m, account)
             .is_some_and(|recipient| unavailable.iter().any(|a| a == &recipient))
+        && !intake::mentions_planned_recipient(m, planned)
 }
 pub(crate) fn message_key(m: &Value) -> Value {
     crate::ingest::message_id(&m["internetMessageId"])

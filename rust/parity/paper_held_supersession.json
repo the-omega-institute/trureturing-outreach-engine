@@ -80,6 +80,27 @@
     {"name": "planned Cc", "cc": "briar@example.invalid", "patch": {
       "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
       "body": {"contentType": "text", "content": "Final-Recipient: rfc822; briar@example.invalid"}}},
+    {"name": "Postfix unknown user and full mailbox", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "body": {"contentType": "text", "content": "<old@example.invalid>: host mx said: 550 5.1.1 <old@example.invalid>: User unknown\n<briar@example.invalid>: host mx said: 552 5.2.2 <briar@example.invalid>: Mailbox full\n"}}},
+    {"name": "Exim failed addresses exceed header list", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "old@example.invalid"}],
+      "body": {"contentType": "text", "content": "The following address(es) failed:\n\n  old@example.invalid\n    Unknown user\n  briar@example.invalid\n    Mailbox full\n"}}},
+    {"name": "Gmail multiple undelivered recipients", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "dsn_fields": {"final-recipient": "rfc822; old@example.invalid"},
+      "body": {"contentType": "text", "content": "Your message wasn't delivered to old@example.invalid, briar@example.invalid."}}},
+    {"name": "Exchange failed recipients list", "cc": "briar@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "body": {"contentType": "text", "content": "Delivery has failed to these recipients or groups:\r\nAlden Rowan (old@example.invalid)\r\nBriar Vale (BRIAR@example.invalid)\r\n\r\nFinal-Recipient: rfc822; old@example.invalid"}}},
+    {"name": "planned To in diagnostic header", "patch": {
+      "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
+      "internetMessageHeaders": [{"name": "Final-Recipient", "value": "rfc822; old@example.invalid"},
+                                 {"name": "Diagnostic-Code", "value": "smtp; 552 5.2.2 <NEW@example.invalid>: Mailbox full"}]}},
+    {"name": "planned Cc in additional DSN field", "cc": "fin'old+note@example.invalid", "patch": {
+      "from": {"emailAddress": {"address": "mailer-daemon@example.invalid"}},
+      "dsn_fields": {"final-recipient": "rfc822; old@example.invalid", "diagnostic-code": "smtp; 552 (fin'old+note@example.invalid)"}}},
     {"name": "planned Cc contains old address as suffix", "cc": "fin'old@example.invalid", "patch": {
       "from": {"emailAddress": {"address": "postmaster@example.invalid"}},
       "internetMessageHeaders": [{"name": "X-Failed-Recipients", "value": "fin'old@example.invalid"}]}},

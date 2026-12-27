@@ -223,6 +223,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                         .is_some_and(|at| self.graph.runtime.now() < at),
                     "Mailbox preflight expired; repeat fresh checks",
                 )?;
+                intake::check_reply_refusals(&rows, s(&p["sender"]), &proof.bounce_context)?;
                 rows.retain(|m| {
                     !intake::inbound_delivery_failure(m, s(&p["sender"]), &proof.bounce_context)
                 });
@@ -255,6 +256,13 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 .trim_end_matches('\n')
                 .to_owned();
             let source = self.message_body(s(&sources[0]["id"]), quote_source)?;
+            if let Some(proof) = &converted {
+                intake::check_reply_refusals(
+                    std::slice::from_ref(&source),
+                    s(&p["sender"]),
+                    &proof.bounce_context,
+                )?;
+            }
             check(
                 source["internetMessageId"] == p["latest_inbound_message_id"]
                     && source["conversationId"] == p["thread_id"]

@@ -3192,7 +3192,8 @@ fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
         }
         // Staged inputs cannot supply or override the writer's registry context.
         case["initial_rows"]["tasks"]["rows"][0]["request"]["bounce_context"] = parsed(
-            r#"{"registered_senders":[],"unavailable":["old@example.invalid","briar@example.invalid"]}"#,
+            r#"{"registered_senders":[],"planned":["unrelated@example.invalid"],"reply_refusals":[],
+                "unavailable":["old@example.invalid","briar@example.invalid"]}"#,
         );
         for (name, table) in tables.as_object().unwrap() {
             case["initial_files"][format!("tables/{name}.json")] =
@@ -3202,9 +3203,11 @@ fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
         for (key, value) in vector["patch"].as_object().unwrap() {
             incoming[key] = value.clone();
         }
+        let mut sent = fixture["sent"].clone();
+        sent["ccRecipients"] = message(&packet)["ccRecipients"].clone();
         let mut b = box_with(vec![
             response(object([("mail", packet["sender"].clone())])),
-            page(vec![fixture["sent"].clone(), incoming]),
+            page(vec![sent, incoming]),
         ]);
         let (ledger, _) = core_delivery(&case, &mut b, false);
         let row = &ledger["tasks"]["rows"][0];
@@ -3331,11 +3334,65 @@ fn converted_hydration_ignores_the_bounce_before_attachment_selection() -> Stage
         err.summary["reason"],
         "Current conversation has an active table-3 refusal: briar@example.invalid"
     );
+    // The unregistered postmaster's off-plan notice would otherwise be
+    // omitted, including its attachment and the refused Cc.
+    let mut bounce = fixture["bounce"].clone();
+    bounce["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"briar@example.invalid"}}]"#);
+    let mut b = box_with(vec![
+        response(object([("mail", "sender@example.invalid".into())])),
+        page(vec![sent.clone()]),
+        page(vec![sent.clone(), bounce]),
+    ]);
+    let err = intake::resolve(&row, &mut replay, &mut b, &mut NoAttachments, false).unwrap_err();
+    assert_eq!(
+        err.summary["reason"],
+        "Current conversation has an active table-3 refusal: briar@example.invalid"
+    );
+    assert!(b.graph.transport.responses.is_empty());
     Ok(())
 }
 
 #[test]
-fn converted_draft_rechecks_newer_inbound_for_both_anchor_directions() {
+fn converted_preflight_checks_refusals_before_excluding_a_bounce() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for emails in [
+        parsed(r#"["dara@example.invalid"]"#),
+        parsed(r#"["postmaster@example.invalid","dara@example.invalid"]"#),
+    ] {
+        let (mut case, mut tables, packet) =
+            reviewed_replacement(&fixture, false, &fixture["sent"]);
+        tables["refusals"]["refusals"] = vec![object([
+            ("id", "invented-stop".into()),
+            ("active", true.into()),
+            ("emails", emails),
+        ])]
+        .into();
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut bounce = fixture["bounce"].clone();
+        bounce["ccRecipients"] = parsed(r#"[{"emailAddress":{"address":"dara@example.invalid"}}]"#);
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![fixture["sent"].clone(), bounce]),
+        ]);
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        assert_eq!(row["state"], "held");
+        assert_eq!(
+            row["data"]["hold_reason"],
+            "Current conversation has an active table-3 refusal: dara@example.invalid"
+        );
+        assert!(array(&ledger["attempts"]["rows"]).is_empty());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
+#[test]
+fn converted_draft_rechecks_newer_inbound_and_refusals_for_both_anchor_directions() {
     let fixture = parsed(include_str!(
         "../../../../parity/paper_held_supersession.json"
     ));
@@ -3344,7 +3401,10 @@ fn converted_draft_rechecks_newer_inbound_for_both_anchor_directions() {
         if incoming {
             rows.push(fixture["incoming"].clone());
         }
-        let (case, tables, packet) = reviewed_replacement(&fixture, false, rows.last().unwrap());
+        let mut source = rows.last().unwrap().clone();
+        let (case, mut tables, packet) = reviewed_replacement(&fixture, false, &source);
+        tables["refusals"]["refusals"] =
+            parsed(r#"[{"id":"invented-stop","active":true,"emails":["dara@example.invalid"]}]"#);
         rows.push(fixture["bounce"].clone());
         let row = &case["initial_rows"]["tasks"]["rows"][0];
         let mut request = row["request"].clone();
@@ -3360,28 +3420,47 @@ fn converted_draft_rechecks_newer_inbound_for_both_anchor_directions() {
         for (key, value) in context["context"].as_object().unwrap() {
             request[key] = value.clone();
         }
+        let draft_error = |reads: Vec<Value>| {
+            let mut responses = vec![
+                response(object([("mail", packet["sender"].clone())])),
+                page(rows.clone()),
+                page(vec![]),
+                page(vec![]),
+                page(vec![]),
+            ];
+            responses.extend(reads);
+            let mut b = box_with(responses);
+            b.preflight(&packet, &request, None).unwrap();
+            let err = b
+                .create(&packet, "invented-attempt", None, true)
+                .unwrap_err();
+            assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+            assert!(b.graph.transport.responses.is_empty());
+            err.summary
+        };
         let mut later = fixture["newer"].clone();
         later["subject"] = "Returned mail: a correction".into();
         let mut fresh = rows.clone();
         fresh.push(later);
-        let mut b = box_with(vec![
-            response(object([("mail", packet["sender"].clone())])),
-            page(rows),
-            page(vec![]),
-            page(vec![]),
-            page(vec![]),
-            page(fresh),
-        ]);
-        b.preflight(&packet, &request, None).unwrap();
-        let err = b
-            .create(&packet, "invented-attempt", None, true)
-            .unwrap_err();
         assert_eq!(
-            err.summary["message"],
+            draft_error(vec![page(fresh)])["message"],
             "A newer incoming message requires a new reply/review"
         );
-        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
-        assert!(b.graph.transport.responses.is_empty());
+
+        // The anchor can stay unchanged while a refused Cc first appears
+        // on the excluded notice or on the final read of the source.
+        let refusal = "Current conversation has an active table-3 refusal: dara@example.invalid";
+        let copied = parsed(r#"[{"emailAddress":{"address":"dara@example.invalid"}}]"#);
+        let mut older = rows.clone();
+        let bounce = older.last_mut().unwrap();
+        bounce["receivedDateTime"] = "2026-11-30T00:00:00Z".into();
+        bounce["ccRecipients"] = copied.clone();
+        assert_eq!(draft_error(vec![page(older)])["reason"], refusal);
+        source["ccRecipients"] = copied;
+        assert_eq!(
+            draft_error(vec![page(rows.clone()), response(source)])["reason"],
+            refusal
+        );
     }
 }
 

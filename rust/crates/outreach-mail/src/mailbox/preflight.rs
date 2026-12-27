@@ -61,6 +61,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
             )?;
             let converted = &request["inputs"]["converted_firstcontact"];
             if !converted.is_null() {
+                intake::check_reply_refusals(&rows, &account, &request["bounce_context"])?;
                 rows.retain(|m| {
                     !intake::inbound_delivery_failure(m, &account, &request["bounce_context"])
                 });

@@ -1270,6 +1270,69 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     None
 }
 
+// Match the known address literally, without imposing intake's narrower
+// address grammar. A local-part suffix or a longer domain is not a match.
+fn whole_address(text: &str, address: &str) -> bool {
+    let domain = |c: char| c.is_alphanumeric() || "_-@".contains(c);
+    let local = |c: char| domain(c) || ".!#$%&'*+/=?^`{|}~".contains(c);
+    text.match_indices(address).any(|(at, found)| {
+        let before = &text[..at];
+        let after = &text[at + found.len()..];
+        let before = if after.starts_with('\'') {
+            before.strip_suffix('\'').unwrap_or(before)
+        } else {
+            before
+        };
+        !before.ends_with(local)
+            && !after.starts_with(domain)
+            && !after
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with(domain))
+    })
+}
+
+/// A daemon can describe a second failure in prose or a vendor-specific
+/// header. Only echoed envelope and threading fields are safe to skip.
+pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
+    let envelope = |name: &str| {
+        [
+            "to",
+            "cc",
+            "bcc",
+            "from",
+            "sender",
+            "reply-to",
+            "received",
+            "return-path",
+            "delivered-to",
+            "message-id",
+            "in-reply-to",
+            "references",
+        ]
+        .iter()
+        .any(|key| name.trim().eq_ignore_ascii_case(key))
+    };
+    let body = s(&m["body"]["content"])
+        .split(['\r', '\n'])
+        .filter(|line| !line.split_once(':').is_some_and(|(name, _)| envelope(name)));
+    let headers = array(&m["internetMessageHeaders"])
+        .iter()
+        .filter(|h| !envelope(s(&h["name"])))
+        .map(|h| s(&h["value"]));
+    let dsn = m["dsn_fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, v)| s(v));
+    body.chain(headers)
+        .chain(dsn)
+        .filter(|value| value.contains('@'))
+        .any(|value| {
+            let text = casefold(value);
+            planned.iter().any(|a| whole_address(&text, s(a)))
+        })
+}
+
 /// Intake prefers the first usable diagnostic. Omitting mail also requires
 /// every diagnostic to identify that same whole address. In particular, an
 /// additional failed Cc or a partial regex match must keep the entire notice.
@@ -2555,6 +2618,17 @@ mod regressions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_address_rejects_every_proper_prefix_and_suffix() {
+        let address = "fern-new@example.invalid";
+        assert!(whole_address(address, address));
+        for (at, _) in address.char_indices().skip(1) {
+            let (prefix, suffix) = address.split_at(at);
+            assert!(!whole_address(address, prefix), "{prefix}");
+            assert!(!whole_address(address, suffix), "{suffix}");
+        }
+    }
 
     #[test]
     fn omitting_a_bounce_requires_consistent_diagnostics_across_line_breaks() {

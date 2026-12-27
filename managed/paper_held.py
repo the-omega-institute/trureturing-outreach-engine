@@ -110,11 +110,12 @@ def mailbox_context(converted, root, *, hydration=False):
 
 def without_delivery_failures(messages, account, context):
     """Ask the native classifier once per batch, keeping attachments out of the request."""
-    if not context or not context.get('unavailable') or not messages:
+    if not messages or not context or not (context.get('unavailable') or context.get('reply_refusals')):
         return messages
-    fields = ('from', 'isDraft', 'internetMessageHeaders', 'dsn_fields', 'body')
+    fields = ('from', 'toRecipients', 'ccRecipients', 'isDraft', 'internetMessageHeaders', 'dsn_fields', 'body')
     projected = [{key: m[key] for key in fields if key in m} for m in messages]
     answer = _native(phase='delivery-failures', account=account, bounce_context=context, messages=projected)
+    require('error' not in answer, answer.get('error'))
     failures = answer.get('failures')
     require(isinstance(failures, list) and len(failures) == len(messages)
             and all(type(flag) is bool for flag in failures), 'Invalid delivery-failure classification')

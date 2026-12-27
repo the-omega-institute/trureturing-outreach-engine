@@ -78,17 +78,22 @@ For converted replies, hydration, preflight and draft creation exclude an
 inbound delivery failure only when all three checks pass.
 
 1. The sender address has local part `postmaster` or `mailer-daemon` and
-   belongs to no table-1 contact, including aliases. A display name or
-   subject cannot establish this.
+   appears in neither table 1 (including aliases) nor table 3. A display
+   name or subject cannot establish this.
 2. Delivery diagnostics identify one recipient recorded as undeliverable or
    superseded on that person's own registry rows.
-3. The recipient is absent from both the reviewed To and Cc lists.
+3. The recipient is absent from both the reviewed To and Cc lists. If the
+   body or a diagnostic header contains any complete address on either list,
+   keep the notice, even when the provider names only one failed recipient
+   in its structured fields. Ignore echoed original headers such as `To` and
+   `Cc` when checking for planned addresses.
 
 An excluded notice and any attached original supply no participants, reply
-anchor, research material or quote. The full conversation still counts for
-completeness and server draft checks. Ambiguous notices, unknown recipients
-and bounces for planned addresses stay in the conversation. A newer incoming
-message requires a fresh reply and review.
+anchor, research material or quote. Refusal checks cover senders and recipients
+of the full conversation before exclusion, including anyone copied on the
+notice. Completeness and server draft checks also cover the full conversation.
+Ambiguous notices, unknown recipients and bounces for planned addresses stay
+in the conversation. A newer incoming message requires a fresh reply and review.
 
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
@@ -132,12 +137,15 @@ predecessor addresses. A registry event is exempt only if its evidence
 explicitly identifies a predecessor as the `recipient` of a sent letter or
 the `sender` of a reply. Reconciliation records the normalized sender with
 the original `evidence_ref` and `message_id`. The same address rule applies
-to relationship receipts. A date and message ID alone cannot identify an
-alias. NEW's own Inbox and Sent history still counts.
+to relationship receipts. A hub thread counts as contact unless its
+`correspondent_email` explicitly names a participating predecessor. A date
+and message ID alone cannot identify an alias. NEW's own Inbox and Sent
+history still counts.
 
-Older reply events can contain only a reference and message ID. These events
-and relationship dates without address evidence count even on OLD's row
-and can leave a replacement held with
+Older reply events can contain only a reference and message ID. With
+`record=True`, `add_praise` and `add_refusal` can also record free-text
+reply evidence without a sender. These events and relationship dates without
+address evidence count even on OLD's row and can leave a replacement held with
 `already-contacted-use-the-existing-thread`. Replaying reconciliation leaves
 existing events unchanged. Keep the hold while you look up each message in
 Inbox or Sent using its original handles. Check the actual sender or

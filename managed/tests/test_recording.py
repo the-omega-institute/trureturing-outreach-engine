@@ -5,14 +5,17 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from managed import recording, run_log
+from managed import process_groups, recording, run_log
 from managed.tick import Tick
 
 
@@ -37,6 +40,71 @@ class RecordingTests(unittest.TestCase):
             with patch.object(subprocess, 'run', return_value=response):
                 self.assertIs(recording.run(['git', 'status']), response)
         self.assertEqual(list(self.path.iterdir()), [])
+
+    def test_timeout_reaps_command_and_stops_helper_with_or_without_recording(self):
+        # Both processes inherit the pipe. EOF proves even the helper stopped,
+        # without depending on how quickly the host reaps orphaned processes.
+        command = ['/bin/sh', '-c', '/bin/sleep 30 & echo "$$ $!" > pids; wait']
+        for directory in ('', str(self.path)):
+            with self.subTest(recording=bool(directory)), \
+                    patch.dict(os.environ, {'OUTREACH_RECORD_DIR': directory}):
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, 'rb') as reader:
+                    with os.fdopen(write_fd, 'wb') as writer, self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        recording.run(command, cwd=self.path, stdout=writer, timeout=0.5, kill_group=True)
+                    self.assertLessEqual(caught.exception.timeout, 0.5)
+                    parent, helper = map(int, (self.path / 'pids').read_text().split())
+                    (self.path / 'pids').unlink()
+                    self.assertGreater(helper, 0)
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(parent, os.WNOHANG)
+                    self.assertTrue(select.select([reader], [], [], 1)[0], 'helper still holds output pipe')
+                    self.assertEqual(reader.read(), b'')
+        record, = self.records()
+        self.assertEqual(record['error'], 'TimeoutExpired')
+
+    def test_timeout_allows_lock_cleanup_then_kills_helper_that_ignores_term(self):
+        signal_group = process_groups.signal_group
+
+        def macos_probe(pgid, sig):
+            signal_group(pgid, sig)
+            if sig == 0:
+                raise PermissionError  # A dying leader can still have live helpers.
+
+        command = ['/bin/sh', '-c', """
+            trap 'mv index.lock released; exit 0' TERM
+            : > index.lock
+            (trap '' TERM; exec /bin/sleep 30) &
+            wait
+        """]
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb') as reader:
+            with os.fdopen(write_fd, 'wb') as writer, \
+                    patch.object(process_groups, 'signal_group', side_effect=macos_probe) as send, \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                started = time.monotonic()
+                recording.run(command, cwd=self.path, timeout=0.5, stdout=writer, kill_group=True)
+            self.assertEqual([c.args[1] for c in send.call_args_list if c.args[1]],
+                             [signal.SIGTERM, signal.SIGKILL])
+            self.assertIn(0, [c.args[1] for c in send.call_args_list])
+            self.assertGreaterEqual(time.monotonic() - started, 2)
+            self.assertTrue((self.path / 'released').exists(), 'TERM handler did not release lock')
+            self.assertFalse((self.path / 'index.lock').exists())
+            self.assertTrue(select.select([reader], [], [], 1)[0], 'helper survived SIGKILL')
+            self.assertEqual(reader.read(), b'')
+
+    def test_group_accepts_subprocess_run_input_and_capture_options(self):
+        command = ['/bin/sh', '-c', 'cat; printf diagnostic >&2']
+        for data in ('synthetic', b'synthetic', b''):
+            with self.subTest(data=data):
+                result = recording.run(command, kill_group=True, timeout=5, check=True,
+                                       input=data, capture_output=True, text=isinstance(data, str))
+                self.assertEqual(result.stdout, data)
+                self.assertEqual(result.stderr, 'diagnostic' if isinstance(data, str) else b'diagnostic')
+        for stream in ('stdin', 'stdout', 'stderr'):
+            with self.subTest(stream=stream), self.assertRaisesRegex(ValueError, stream):
+                recording.run(command, kill_group=True, input=b'', capture_output=True,
+                              **{stream: subprocess.DEVNULL})
 
     def test_header_url_and_body_token_are_redacted_using_existing_registry(self):
         token = 'synthetic-token-42/+secret'

@@ -341,12 +341,36 @@ class PublicLogTests(unittest.TestCase):
     def test_quiet_success_still_uploads_a_nonempty_private_log(self):
         public = io.StringIO()
         sizes = []
+        def upload(path, tick):
+            sizes.append(path.stat().st_size)
+            self.assertTrue(0 < control.artifact_io_timeout() <= 60)
+
         with patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
-                patch.object(run_log, '_upload', side_effect=lambda path, tick: sizes.append(path.stat().st_size)), \
+                patch.object(run_log, '_upload', side_effect=upload), \
                 redirect_stdout(public), redirect_stderr(public):
             self.assertEqual(run_log.public_run(lambda: 0, 'checkout'), 0)
         self.assertGreater(sizes[0], 0)
         self.assertRegex(public.getvalue(), r'^checkout complete [\d.]+s\n$')
+
+    def test_checkout_log_timeouts_report_only_the_incident_and_preserve_exit_status(self):
+        for error in (TimeoutError('synthetic private message'), subprocess.TimeoutExpired('private', 60)):
+            for code in (0, 7):
+                public = io.StringIO()
+                with self.subTest(error=type(error).__name__, code=code), \
+                        patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
+                        patch.object(run_log, '_upload', side_effect=error), redirect_stderr(public):
+                    self.assertEqual(run_log.public_run(lambda: code, 'checkout'), code)
+                status = 'failed' if code else 'complete'
+                self.assertRegex(public.getvalue(),
+                                 rf'^log-upload timeout incident-[a-f0-9]{{12}}\ncheckout {status} [\d.]+s\n$')
+
+    def test_only_checkout_log_timeouts_are_nonfatal(self):
+        for action, error in [('control', TimeoutError()), ('checkout', RuntimeError())]:
+            public = io.StringIO()
+            with self.subTest(action=action), patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
+                    patch.object(run_log, '_upload', side_effect=error), redirect_stderr(public):
+                self.assertEqual(run_log.public_run(lambda: 0, action), 1)
+            self.assertIn('log-upload failed incident-', public.getvalue())
 
     def test_uncaught_exception_has_an_opaque_incident_and_private_traceback(self):
         public = io.StringIO()

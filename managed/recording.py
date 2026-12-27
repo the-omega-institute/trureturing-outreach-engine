@@ -19,6 +19,8 @@ import threading
 import time
 from urllib.parse import quote, quote_plus, urlsplit, parse_qsl, urlencode
 
+from .process_groups import run_group
+
 
 _LOCK = threading.Lock()
 SECRET_KEYS = re.compile(r'(?i)(authorization|cookie|password|secret|token|credential|api[-_]?key|sig)$')
@@ -259,8 +261,9 @@ def command_call(args):
     return result
 
 
-def run(args, *, record_adapter=None, **kwargs):
-    if not enabled(): return subprocess.run(args, **kwargs)
+def run(args, *, record_adapter=None, kill_group=False, **kwargs):
+    execute = run_group if kill_group else subprocess.run
+    if not enabled(): return execute(args, **kwargs)
     try:
         call = command_call(args)
         if record_adapter: call['adapter'] = record_adapter
@@ -269,9 +272,9 @@ def run(args, *, record_adapter=None, **kwargs):
         child_secrets += command_secrets(args)
     except Exception as error:
         print('recording-error ' + type(error).__name__, file=sys.stderr)
-        return subprocess.run(args, **kwargs)
+        return execute(args, **kwargs)
     try:
-        result = subprocess.run(args, **kwargs)
+        result = execute(args, **kwargs)
     except Exception as error:
         emit({**call, 'status': getattr(error, 'returncode', None), 'error': type(error).__name__}, child_secrets)
         raise

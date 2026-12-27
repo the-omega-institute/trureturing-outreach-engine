@@ -1,4 +1,6 @@
 """Checkout retries use a synthetic git transport and never access the network."""
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -6,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from managed import control, hosted
+from managed import control, data_writes, hosted, maintenance, run_log
 from managed.tests.fixture_clock import patch_sleep
 
 
@@ -16,6 +18,8 @@ class CheckoutRetryTests(unittest.TestCase):
         self.root = Path(directory) / 'private-data'
         self.origin = None
         self.fetch_results = []
+        self.fetch_seconds = []
+        self.checkout_seconds = 0
         self.command_errors = {}
         self.enterContext(patch.object(hosted, 'DATA_ROOT', self.root))
         self.enterContext(patch.object(hosted, 'DATA_REPO', 'example/private-data'))
@@ -25,8 +29,26 @@ class CheckoutRetryTests(unittest.TestCase):
         self.releases = self.enterContext(patch.object(control, 'Releases')).return_value
         self.load = self.enterContext(patch.object(hosted, 'load_config'))
         self.workflow = self.enterContext(patch.object(control, 'workflow'))
-        self.sleep = self.enterContext(patch_sleep('managed.hosted.time')).sleep
+        self.now = 0
+        clock = self.enterContext(patch_sleep('managed.hosted.time'))
+        clock.monotonic = lambda: self.now
+        self.enterContext(patch.object(run_log, 'time', clock))
+        self.sleep = clock.sleep
+        self.sleep.side_effect = self.advance
         self.run = self.enterContext(patch.object(hosted.recording, 'run', side_effect=self.git))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def public_checkout(self, expected=0):
+        public = io.StringIO()
+        # Spend the entire allowance actually made available to log retention.
+        with patch.dict(os.environ, {'OUTREACH_PUBLIC_LOG': '1'}), \
+                patch.object(run_log, '_upload') as upload, redirect_stderr(public):
+            upload.side_effect = lambda path, tick: self.advance(control.artifact_io_timeout())
+            self.assertEqual(hosted.main('checkout'), expected)
+        self.upload = upload
+        return public.getvalue().splitlines()
 
     def git(self, args, **kwargs):
         operation = 'fetch' if args[1] == '-c' else args[1]
@@ -43,8 +65,16 @@ class CheckoutRetryTests(unittest.TestCase):
             self.origin = args[4]
         elif operation == 'fetch' and self.fetch_results:
             outcome = self.fetch_results.pop(0)
+            if outcome == 'timeout':
+                # A stalled fetch can only time out if the caller supplied a limit.
+                self.advance(kwargs['timeout'])
+                raise subprocess.TimeoutExpired('git fetch', kwargs['timeout'])
+            if self.fetch_seconds:
+                self.advance(self.fetch_seconds.pop(0))
             if outcome is not None:
                 raise outcome
+        elif operation == 'checkout':
+            self.advance(self.checkout_seconds)
         return subprocess.CompletedProcess(args, 0, b'', b'')
 
     def commands(self, name):
@@ -89,11 +119,161 @@ class CheckoutRetryTests(unittest.TestCase):
         self.assert_preparation_once()
 
     def test_fetch_timeout_then_success(self):
-        self.fetch_results = [subprocess.TimeoutExpired('git fetch', 30), None]
-        hosted.data_checkout()
-        self.assertEqual(len(self.commands('fetch')), 2)
+        self.fetch_results = ['timeout', None]
+        self.fetch_seconds = [41.2]
+        lines = self.public_checkout()
+        self.assertEqual(lines[:2], ['checkout-fetch attempt=1 TimeoutExpired 300.0s',
+                                     'checkout-fetch attempt=2 ok 41.2s'])
+        self.assertEqual(lines[2:], ['checkout complete 402.200s'])
+        first, retry = self.commands('fetch')
+        self.assertEqual(first.args, retry.args)
+        self.assertEqual(first.kwargs['timeout'], 300)
+        self.assertEqual(retry.kwargs['timeout'], 147)
+        self.assertTrue(first.kwargs['kill_group'])
+        self.assertIn('http.lowSpeedLimit=1', first.args[0])
+        self.assertIn('http.lowSpeedTime=30', first.args[0])
         self.sleep.assert_called_once_with(1)
         self.assert_preparation_once()
+        checkout, = self.commands('checkout')
+        self.assertEqual(checkout.kwargs['timeout'], 60)
+        self.assertTrue(checkout.kwargs['kill_group'])
+        self.load.assert_called_once_with(production=True)
+
+    def test_repeated_fetch_timeouts_raise_within_delivery_budget(self):
+        self.fetch_results = ['timeout'] * 3
+        self.releases.require_private.side_effect = lambda: self.advance(30)
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            hosted.data_checkout()
+        self.assertEqual(raised.exception.timeout, 117)
+        limits = [call.kwargs['timeout'] for call in self.commands('fetch')]
+        delays = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(limits, [300, 117])
+        self.assertEqual(delays, [1])
+        self.assertEqual(30 + sum(limits) + sum(delays) + hosted.TERMINATION_GRACE_SECONDS, 450)
+        self.assert_preparation_once()
+        self.assertEqual(self.commands('checkout'), [])
+        self.assertEqual(self.commands('config'), [])
+        self.load.assert_not_called()
+        self.workflow.assert_not_called()
+
+    def test_delivery_budget_includes_private_check_checkout_and_retained_log(self):
+        def private_check():
+            self.assertEqual(control.artifact_io_timeout(), 30)
+            self.advance(30)
+
+        self.releases.require_private.side_effect = private_check
+        self.fetch_results = [None]
+        self.fetch_seconds = [300]
+        self.checkout_seconds = 60
+        lines = self.public_checkout()
+        self.assertEqual(self.commands('checkout')[0].kwargs['timeout'], 60)
+        self.assertEqual(self.now, 30 + 300 + 60 + 60)
+        self.assertEqual(self.now, 15 * 60 / 2)
+        self.assertEqual(lines[-1], 'checkout complete 450.000s')
+
+    def test_coordinator_caps_each_attempt_checkout_and_upload_after_two_slow_transfers(self):
+        self.releases.require_private.side_effect = lambda: self.advance(10)
+        error = subprocess.CalledProcessError(128, 'private-command', stderr=b'private-data')
+        self.fetch_results = [error, error, None]
+        self.fetch_seconds = [36, 36, 40]
+        self.checkout_seconds = 10
+        with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '150'}):
+            lines = self.public_checkout()
+        self.assertEqual([call.kwargs['timeout'] for call in self.commands('fetch')], [138, 101, 63])
+        self.assertEqual(self.commands('checkout')[0].kwargs['timeout'], 23)
+        self.assertEqual(self.commands('config')[0].kwargs['timeout'], 15)
+        self.assertEqual(lines, ['checkout-fetch attempt=1 CalledProcessError 36.0s',
+                                 'checkout-fetch attempt=2 CalledProcessError 36.0s',
+                                 'checkout-fetch attempt=3 ok 40.0s',
+                                 'checkout complete 150.000s'])
+
+    def test_coordinator_cannot_retry_after_first_timeout(self):
+        self.fetch_results = ['timeout', None]
+        with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '150'}), \
+                self.assertRaises(subprocess.TimeoutExpired) as raised:
+            hosted.data_checkout()
+        self.assertEqual(raised.exception.timeout, 148)
+        self.assertEqual(len(self.commands('fetch')), 1)
+        self.sleep.assert_not_called()
+
+    def test_coordinator_rechecks_deadline_after_an_overslept_backoff(self):
+        self.sleep.side_effect = lambda seconds: self.advance(150)
+        self.fetch_results = [subprocess.CalledProcessError(128, 'git fetch'), None]
+        with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '150'}), \
+                self.assertRaises(TimeoutError):
+            hosted.data_checkout()
+        self.assertEqual(len(self.commands('fetch')), 1)
+        self.assertEqual(self.commands('checkout'), [])
+
+    def test_expired_checkout_cannot_start_git_or_a_fresh_log_budget(self):
+        with patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': '0'}):
+            lines = self.public_checkout(expected=1)
+        self.releases.require_private.assert_not_called()
+        self.run.assert_not_called()
+        self.upload.assert_not_called()
+        self.assertRegex(lines[0], r'^log-upload timeout incident-[a-f0-9]{12}$')
+        self.assertRegex(lines[1], r'^TimeoutError incident-[a-f0-9]{12}$')
+        self.assertEqual(lines[2:], ['checkout failed 0.000s'])
+
+    def test_invalid_checkout_budget_fails_before_private_lookup(self):
+        for value in ('bad', 'nan', 'inf', '-1'):
+            with self.subTest(value=value), patch.dict(os.environ, {'OUTREACH_CHECKOUT_BUDGET_SECONDS': value}):
+                with self.assertRaises(ValueError):
+                    hosted.data_checkout()
+        self.releases.require_private.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_checkout_timeout_does_not_retry_fetch_or_configure_credentials(self):
+        self.command_errors['checkout'] = subprocess.TimeoutExpired('git checkout', 60)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            hosted.data_checkout()
+        self.assertEqual(len(self.commands('fetch')), 1)
+        self.assertEqual(len(self.commands('checkout')), 1)
+        self.assertEqual(self.commands('config'), [])
+        self.sleep.assert_not_called()
+        self.load.assert_not_called()
+
+    def test_coverage_clone_lazy_checkout_and_publication_retries_are_bounded(self):
+        def reject_push(args, **kwargs):
+            return subprocess.CompletedProcess(args, int('push' in args))
+
+        self.run.side_effect = reject_push
+        with patch.object(maintenance, 'upstream'), patch.object(maintenance, 'check'), \
+                patch.object(data_writes, 'commit_paths', return_value=True), patch('builtins.print'):
+            self.assertEqual(hosted.coverage(), 1)
+        operations = ['clone', 'sparse-checkout', 'checkout', 'push', 'fetch', 'push', 'fetch', 'push']
+        commands = [call for call in self.run.call_args_list if 'reset' not in call.args[0]]
+        self.assertEqual(len(commands), len(operations))
+        for operation, command in zip(operations, commands):
+            self.assertIn(operation, command.args[0])
+            self.assertEqual(command.kwargs['timeout'], 60)
+            self.assertTrue(command.kwargs['kill_group'])
+            self.assertEqual(command.kwargs['check'], operation != 'push')
+
+    def test_push_timeout_is_not_retried_as_a_rejection(self):
+        self.run.side_effect = subprocess.TimeoutExpired('git push', 60)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            data_writes.push(self.root, check=False)
+        self.run.assert_called_once()
+
+    def test_coverage_propagates_uncertain_push_without_fetch_reset_or_retry(self):
+        timeout = subprocess.TimeoutExpired('git push', 60)
+
+        def time_out_push(args, **kwargs):
+            if 'push' in args:
+                raise timeout
+            return subprocess.CompletedProcess(args, 0)
+
+        self.run.side_effect = time_out_push
+        with patch.object(maintenance, 'upstream'), patch.object(maintenance, 'check'), \
+                patch.object(data_writes, 'commit_paths', return_value=True) as commit, \
+                patch('builtins.print'), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            hosted.coverage()
+        self.assertIs(raised.exception, timeout)
+        commit.assert_called_once()
+        self.assertEqual(self.run.call_count, 4)
+        self.assertIn('push', self.run.call_args.args[0])
+        self.assertFalse(self.run.call_args.kwargs['check'])
 
     def test_checkout_can_resume_after_exhausted_fetch(self):
         self.fetch_results = [subprocess.CalledProcessError(128, 'git fetch') for _ in range(3)]
@@ -132,9 +312,14 @@ class CheckoutRetryTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_private_guard_failure_prevents_checkout_side_effects(self):
-        self.releases.require_private.side_effect = RuntimeError('unavailable private lookup')
+        def unavailable():
+            self.assertTrue(0 < control.artifact_io_timeout() <= 30)
+            raise RuntimeError('unavailable private lookup')
+
+        self.releases.require_private.side_effect = unavailable
         with self.assertRaises(RuntimeError):
             hosted.data_checkout()
+        self.assertIsNone(control.artifact_io_timeout())
         self.run.assert_not_called()
         self.assertFalse(self.root.exists())
 

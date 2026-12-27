@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -159,7 +160,7 @@ def _excerpt(raw, limit, secrets):
         return head(beginning,half)+TRUNCATED+tail(ending,half)
 
 
-def public_run(entry, action, *, tick=False, persist=True):
+def public_run(entry, action, *, tick=False, persist=True, deadline=None):
     """Capture Python and native output at the file-descriptor boundary."""
     if not enabled() or OUTPUT.get() is not None:
         return entry()
@@ -218,13 +219,23 @@ def public_run(entry, action, *, tick=False, persist=True):
             if persist:
                 try:
                     from .tick import artifact_io_budget
-                    # The receipt step reserves five seconds for retained-log I/O.
-                    with (artifact_io_budget(time.monotonic, time.monotonic() + 5)
-                          if action == 'submissions' else nullcontext()):
+                    # Bound the whole upload, including private checks and pruning.
+                    seconds = {'submissions': 5, 'checkout': 60}.get(action)
+                    if seconds is not None:
+                        limit = time.monotonic() + seconds
+                        deadline = min(deadline, limit) if deadline is not None else limit
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError('Log upload deadline reached')
+                    with (artifact_io_budget(time.monotonic, deadline)
+                          if deadline is not None else nullcontext()):
                         _upload(path, tick)
-                except Exception:
-                    emit(f'log-upload failed incident-{incident}')
-                    result = result or 1
+                except Exception as error:
+                    if action == 'checkout' and isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                        # An unavailable diagnostic must not skip the coordinator tick.
+                        emit(f'log-upload timeout incident-{incident}')
+                    else:
+                        emit(f'log-upload failed incident-{incident}')
+                        result = result or 1
             if diagnostic:
                 emit(diagnostic)
             emit(f'{action} {"failed" if result else "complete"} {time.monotonic()-started:.3f}s')

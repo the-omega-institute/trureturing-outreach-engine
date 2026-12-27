@@ -40,6 +40,7 @@ pub mod submission_budget;
 pub mod submission_sync;
 pub mod task_writes;
 mod text;
+pub mod tick_budget;
 pub mod transitions;
 pub mod turn_recovery;
 pub mod validation;

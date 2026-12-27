@@ -187,33 +187,48 @@ pub fn people(tables: &Value) -> Result<Vec<Value>> {
     Ok(result)
 }
 pub(crate) fn contacted(person: &Value) -> bool {
+    contacted_except(person, &[])
+}
+
+// Sent reconciliation appends to the person's first row, which may be a
+// different address. Older manual events have only their containing row.
+fn sent_recipient(event: &Value) -> Option<String> {
+    let evidence = &event["evidence"];
+    let parsed = evidence
+        .as_str()
+        .and_then(|raw| outreach_canon::parse(raw).ok());
+    email(&parsed.as_ref().unwrap_or(evidence)["recipient"]).ok()
+}
+
+fn contacted_except(person: &Value, prior: &[Value]) -> bool {
+    let included = |a: &Value| array(&person["emails"]).contains(a) && !prior.contains(a);
     for row in array(&person["records"]) {
+        let skip_row = !prior.is_empty() && prior.contains(&string(address(&row["email"])));
         let rel = &row["relationship"];
-        if (truth(&rel["last_sent"])
-            && [
-                "last_sent_message_id",
-                "last_sent_mail_id",
-                "last_sent_receipt",
-                "verified_sent_record",
-                "verified_sent_message_id",
-            ]
-            .iter()
-            .any(|k| truth(&rel[*k])))
-            || (truth(&rel["last_reply"])
+        if !skip_row
+            && ((truth(&rel["last_sent"])
                 && [
-                    "last_reply_message_id",
-                    "last_reply_mail_id",
-                    "last_reply_receipt",
+                    "last_sent_message_id",
+                    "last_sent_mail_id",
+                    "last_sent_receipt",
+                    "verified_sent_record",
+                    "verified_sent_message_id",
                 ]
                 .iter()
                 .any(|k| truth(&rel[*k])))
+                || (truth(&rel["last_reply"])
+                    && [
+                        "last_reply_message_id",
+                        "last_reply_mail_id",
+                        "last_reply_receipt",
+                    ]
+                    .iter()
+                    .any(|k| truth(&rel[*k]))))
         {
             return true;
         }
         for t in array(&row["hub"]["threads"]) {
-            if !array(&person["emails"])
-                .contains(t.get("correspondent_email").unwrap_or(&row["email"]))
-            {
+            if !included(t.get("correspondent_email").unwrap_or(&row["email"])) {
                 continue;
             }
             if ["last_in", "last_out"].iter().any(|k| {
@@ -223,18 +238,25 @@ pub(crate) fn contacted(person: &Value) -> bool {
             }
         }
         if array(&row["hub"]["historical_inbound"]).iter().any(|r| {
-            array(&person["emails"]).contains(&r["correspondent_email"])
+            included(&r["correspondent_email"])
                 && truth(&r["date"])
                 && truth(&r["rowid"])
                 && truth(&r["message_id"])
         }) {
             return true;
         }
-        if array(&row["hub"]["events"])
+        for event in array(&row["hub"]["events"])
             .iter()
-            .any(|e| (e["kind"] == "sent" || e["kind"] == "reply") && truth(&e["at"]))
+            .filter(|e| truth(&e["at"]))
         {
-            return true;
+            let skip = if event["kind"] == "sent" && !prior.is_empty() {
+                sent_recipient(event).map_or(skip_row, |a| prior.contains(&string(a)))
+            } else {
+                skip_row
+            };
+            if !skip && (event["kind"] == "sent" || event["kind"] == "reply") {
+                return true;
+            }
         }
     }
     false
@@ -242,6 +264,14 @@ pub(crate) fn contacted(person: &Value) -> bool {
 
 /// Same active-thread exclusion as the posing-author filter, including aliases.
 pub(crate) fn active_thread(person: &Value, tables: &Value) -> Result<bool> {
+    active_thread_except(person, tables, &[])
+}
+
+pub(crate) fn active_thread_except(
+    person: &Value,
+    tables: &Value,
+    prior: &[Value],
+) -> Result<bool> {
     let aliases = array(&person["emails"]);
     let mut hub = BTreeMap::new();
     for record in array(&person["records"]) {
@@ -282,7 +312,8 @@ pub(crate) fn active_thread(person: &Value, tables: &Value) -> Result<bool> {
                 .map(|p| p["email"].clone()),
         );
         for participant in participants.iter().filter(|p| truth(p)) {
-            if aliases.contains(&string(email(participant)?)) {
+            let address = string(email(participant)?);
+            if aliases.contains(&address) && !prior.contains(&address) {
                 return Ok(true);
             }
         }
@@ -373,6 +404,18 @@ pub fn preflight(
     tables: &Value,
     persons: &[Value],
 ) -> Result<Vec<String>> {
+    preflight_except_history(email, name, tables, persons, &[])
+}
+
+/// A converted reply can carry forward a participating predecessor's history.
+/// Refusals, exclusions and address status always use the full registry person.
+pub(crate) fn preflight_except_history(
+    email: &str,
+    name: &str,
+    tables: &Value,
+    persons: &[Value],
+    prior: &[Value],
+) -> Result<Vec<String>> {
     let email = self::email(&string(email))?;
     let person = persons
         .iter()
@@ -401,7 +444,7 @@ pub fn preflight(
                 reasons.push(reason.into());
             }
         }
-        if contacted(p) {
+        if contacted_except(p, prior) {
             reasons.push("already-contacted-use-the-existing-thread".into());
         }
     }

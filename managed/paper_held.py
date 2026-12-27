@@ -80,12 +80,28 @@ def resume_queued(ledger, config):
 
 
 def check_added(converted, added, root, *, phase, config=None, tasks=None, task_id='', problem_ids=(),
-                participants=(), source_recipients=()):
+                participants=(), source_recipients=(), superseded_to=None):
     answer = _native(phase=phase, converted=converted, added=sorted(added), tables=_tables(root),
+                     superseded_to=superseded_to,
                      participants=sorted(participants), source_recipients=source_recipients,
                      config=config, problem_ids=list(problem_ids), pending_packets=_pending_packets(tasks, task_id) if tasks else [])
     require('error' not in answer, answer.get('error'))
     return answer['keys']
+
+
+def preflight_predecessors(converted, root):
+    answer = _native(phase='predecessors', converted={'to': converted['to']},
+                     tables={key: read(root, key) for key in ('contacts', 'refusals')})
+    require('error' not in answer, answer.get('error'))
+    return answer['predecessors']
+
+
+def recipient_exception(converted, packet, anchor, participants, predecessors):
+    answer = _native(phase='preflight', converted={key: converted[key] for key in ('to', 'cc')},
+                     packet={key: packet[key] for key in ('to', 'cc')}, anchor=sorted(anchor),
+                     participants=sorted(participants), predecessors=predecessors)
+    require('error' not in answer, answer.get('error'))
+    return answer['exception']
 
 
 def check_thread(thread):
@@ -104,6 +120,7 @@ def delivery_keys(row, packet, policy, config, root, tasks):
         return []
     exception = policy.get('recipient_exception') or {}
     return check_added(converted, exception.get('added', ()), root, phase='delivery',
+                       superseded_to=exception.get('superseded_to'),
                        config=config, tasks=tasks, task_id=row['id'], problem_ids=packet['problem_ids'])
 
 

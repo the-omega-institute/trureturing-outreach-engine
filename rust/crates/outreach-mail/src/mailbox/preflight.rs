@@ -74,6 +74,7 @@ impl<T: HttpTransport, C: Credentials, R: Runtime> GraphMailbox<T, C, R> {
                 &rows,
                 &self.settings["team_addresses"],
                 converted,
+                &request["to_predecessors"],
             )? {
                 if !converted.is_null() {
                     for value in array(&exception["added"]) {
@@ -359,11 +360,33 @@ fn recipient_exception(
     rows: &[Value],
     team: &Value,
     converted: &Value,
+    predecessors: &Value,
 ) -> StageResult<Option<Value>> {
     let sender = address(&latest["from"]);
     let mut expected = recipients(latest);
     expected.insert(sender.clone());
     expected.remove(account);
+    if !converted.is_null() {
+        let mut participants = expected.clone();
+        for message in rows.iter().filter(|m| m["isDraft"] != true) {
+            participants.insert(address(&message["from"]));
+            participants.extend(recipients(message));
+        }
+        participants.remove(account);
+        let mut exception = outreach_core::paper_held::recipient_exception(
+            converted,
+            p,
+            &expected,
+            &participants,
+            predecessors,
+        )
+        .map_err(|err| error("GateError", &err.to_string()))?;
+        return Ok((!exception.is_null()).then(|| {
+            exception["message_id"] = latest["id"].clone();
+            exception["internet_message_id"] = latest["internetMessageId"].clone();
+            exception
+        }));
+    }
     let actual: BTreeSet<_> = array(&p["to"])
         .iter()
         .chain(array(&p["cc"]))
@@ -371,46 +394,6 @@ fn recipient_exception(
         .collect();
     let added: BTreeSet<_> = actual.difference(&expected).cloned().collect();
     let removed: BTreeSet<_> = expected.difference(&actual).cloned().collect();
-    if !converted.is_null() {
-        use outreach_core::paper_held::{RECIPIENT_BLOCK, packet_recipients};
-        packet_recipients(converted, p).map_err(|err| error("GateError", &err.to_string()))?;
-        let to: BTreeSet<_> = array(&converted["to"])
-            .iter()
-            .map(|v| s(v).to_owned())
-            .collect();
-        let cc: BTreeSet<_> = array(&converted["cc"])
-            .iter()
-            .map(|v| s(v).to_owned())
-            .collect();
-        for message in rows.iter().filter(|m| m["isDraft"] != true) {
-            expected.insert(address(&message["from"]));
-            expected.extend(recipients(message));
-        }
-        expected.remove(account);
-        check(
-            to.is_subset(&expected),
-            &format!(
-                "{RECIPIENT_BLOCK}plan includes a To author who is absent from the conversation"
-            ),
-        )?;
-        // Earlier To participants already belong to this conversation.
-        let added: Vec<_> = added
-            .intersection(&cc)
-            .map(|a| Value::from(a.as_str()))
-            .collect();
-        return Ok((!added.is_empty() || !removed.is_empty()).then(|| {
-            object([
-                ("basis", "converted-firstcontact".into()),
-                ("message_id", latest["id"].clone()),
-                ("internet_message_id", latest["internetMessageId"].clone()),
-                ("added", Value::Array(added)),
-                (
-                    "replaced",
-                    Value::Array(removed.into_iter().map(Value::from).collect()),
-                ),
-            ])
-        }));
-    }
     if added.is_empty() && removed.is_empty() {
         return Ok(None);
     }

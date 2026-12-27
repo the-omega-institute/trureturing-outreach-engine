@@ -376,31 +376,24 @@ def reply_source(incoming, sent, converted):
     return incoming, 'receivedDateTime'
 
 
-def reply_recipient_exception(packet, latest, account, thread=(), team=(), converted=None):
+def reply_recipient_exception(packet, latest, account, thread=(), team=(), converted=None, predecessors=None):
     """Check the author plan for conversions and reply-all for ordinary replies."""
     from .registry import body_addresses
     sender = address(latest['from'])
     expected = {sender} | {address(a) for a in latest.get('toRecipients', []) + latest.get('ccRecipients', [])}
     expected.discard(account)
-    actual = set(packet['to'] + packet['cc'])
-    added, removed = actual - expected, expected - actual
     if converted is not None:
-        from .paper_held import RECIPIENT_BLOCK, packet_recipients
-        packet_recipients(converted, packet)
-        planned_to, planned_cc = set(converted['to']), set(converted['cc'])
+        from .paper_held import recipient_exception
         participants = expected | {address(a) for m in thread if not m.get('isDraft')
                                    for a in [m.get('from', {}), *m.get('toRecipients', []),
                                              *m.get('ccRecipients', [])]}
         participants.discard(account)
-        require(planned_to <= participants,
-                RECIPIENT_BLOCK + 'plan includes a To author who is absent from the conversation')
-        # Only coauthors added to the anchor need the first-contact checks.
-        added &= planned_cc
-        if added or removed:
-            return {'basis': 'converted-firstcontact', 'message_id': latest.get('id'),
-                    'internet_message_id': latest['internetMessageId'],
-                    'added': sorted(added), 'replaced': sorted(removed)}
-        return None
+        exception = recipient_exception(converted, packet, expected, participants, predecessors)
+        if exception:
+            exception.update(message_id=latest.get('id'), internet_message_id=latest['internetMessageId'])
+        return exception
+    actual = set(packet['to'] + packet['cc'])
+    added, removed = actual - expected, expected - actual
     if not added and not removed:
         return None
     mentioned = body_addresses(latest)
@@ -1060,7 +1053,8 @@ class GraphMailbox:
                                               request.get('unresolved_reply_recipients', ()),
                                               request.get('blocked_inbound'))
             exception = reply_recipient_exception(packet, latest, account, rows,
-                                                  self.settings.get('team_addresses', ()), converted)
+                                                  self.settings.get('team_addresses', ()), converted,
+                                                  request.get('to_predecessors'))
             from .registry import mail_thread_contacts
             evidence['mail_thread_contacts'] = mail_thread_contacts(rows, latest, packet['to'] + packet['cc'])
             if exception:

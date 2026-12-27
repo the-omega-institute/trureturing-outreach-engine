@@ -705,7 +705,6 @@ fn converted_keys(
     config: &Value,
 ) -> StageResult<Vec<String>> {
     let converted = &row["request"]["inputs"]["converted_firstcontact"];
-    let added = &policy["recipient_exception"]["added"];
     if converted.is_null() {
         return Ok(vec![]);
     }
@@ -723,9 +722,11 @@ fn converted_keys(
         })
         .map(|v| v["packet"].clone())
         .collect();
+    let exception = &policy["recipient_exception"];
     Ok(paper_held::delivery_keys(
         converted,
-        added,
+        &exception["added"],
+        &exception["superseded_to"],
         &packet["problem_ids"],
         tables,
         config,
@@ -788,7 +789,7 @@ fn deterministic_gates(row: &Value, env: &Environment<'_>) -> StageResult<()> {
     }
     Ok(())
 }
-fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Value> {
+fn preflight_request(row: &Value, r: &Replay<'_>, tables: &Value) -> outreach_canon::Result<Value> {
     let rows = r.rows("tasks");
     let mut request = row["request"].clone();
     request["inputs"] = results::effective_inputs(row);
@@ -796,6 +797,11 @@ fn preflight_request(row: &Value, r: &Replay<'_>) -> outreach_canon::Result<Valu
     remove(&mut request, "handled_inbound");
     remove(&mut request, "blocked_inbound");
     remove(&mut request, "unresolved_reply_recipients");
+    remove(&mut request, "to_predecessors");
+    let converted = &row["request"]["inputs"]["converted_firstcontact"];
+    if !converted.is_null() {
+        request["to_predecessors"] = paper_held::preflight_predecessors(converted, tables)?;
+    }
     if row["state"] == "owner-draft" {
         let projected = rows
             .iter()
@@ -1096,7 +1102,7 @@ fn recover_held_owner_drafts(
             }
             box_.observe(MailboxRead::Preflight {
                 packet: packet(&candidate),
-                request: preflight_request(&candidate, r)?,
+                request: preflight_request(&candidate, r, &r.environment.tables)?,
                 allow_draft: None,
             })?;
             r.update(&row, s(&edit["state"]), data)?;
@@ -1629,15 +1635,16 @@ fn advance_inner(
                 )?;
                 data = row["data"].clone();
             }
-            let request = preflight_request(&row, r)?;
             checking = true;
             let mut refreshed = false;
-            let read = || MailboxRead::Preflight {
-                packet: p.clone(),
-                request: request.clone(),
-                allow_draft: None,
+            let read = |row: &Value, r: &Replay<'_>, tables: &Value| -> StageResult<_> {
+                Ok(MailboxRead::Preflight {
+                    packet: p.clone(),
+                    request: preflight_request(row, r, tables)?,
+                    allow_draft: None,
+                })
             };
-            let mut policy = match box_.observe(read()) {
+            let mut policy = match box_.observe(read(&row, r, &tables)?) {
                 Err(e)
                     if e.summary["type"] == "GateError"
                         && error_text(&e) == "Mailbox preflight expired; repeat fresh checks" =>
@@ -1646,7 +1653,7 @@ fn advance_inner(
                         return Ok(());
                     }
                     refreshed = true;
-                    box_.observe(read())?
+                    box_.observe(read(&row, r, &tables)?)?
                 }
                 result => result?,
             };
@@ -1780,11 +1787,11 @@ fn advance_inner(
                         workflow: r.environment.workflow,
                     },
                 )?;
-                policy = box_.observe(read())?;
+                checking = true;
+                policy = box_.observe(read(&row, r, &tables)?)?;
                 if !ports.allow("delivery", s(id)) {
                     return Ok(());
                 }
-                checking = true;
                 if row["kind"] == "reply" {
                     keys = converted_keys(r, &row, &p, &policy, &tables, &config)?;
                 }

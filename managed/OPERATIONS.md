@@ -46,6 +46,13 @@ draft, sent receipt or delivery attempt. The next eligible conversion uses
 the replacement. Without one, an unusable To blocks staging and an unusable
 Cc is omitted.
 
+If our Sent letter to OLD bounced, NEW can qualify for To even if NEW
+never appeared in the conversation. Hydration and mailbox preflight follow
+explicit links in `hub.superseded_addresses`, including OLD → MID → NEW.
+Every address in the chain must be registered to the same person, and the
+chain must lead to a single current, deliverable address. An alias alone
+cannot establish participation. Delivery rechecks the links before sending.
+
 A qualifying research thread has a dated `last_out` carrying an Internet
 Message-ID. The thread must appear in the first-contact gate evidence or
 explicitly link to the source, problem or result. The engine follows the
@@ -73,15 +80,21 @@ For a converted paper-held reply, use `inputs.converted_firstcontact.to` and
 precedence over P24's ordinary reply-all rule. The coordinator returns a result
 with different To or Cc recipients for revision before independent review.
 To contains the paper's authors who participate in the thread. Cc contains the
-remaining eligible paper coauthors with verified addresses. Hydration holds the
-conversion when the conversation contains a paper author omitted from To. When our Sent
-letter is latest, its Message-ID anchors the follow-up. Quoting an inbound
-message requires every recipient to have participated in that message. Every
-planned recipient must clear owner control and active refusals of any scope.
-Coauthors added to the anchor must also clear the first-contact checks and
-any unverified earlier send. Automatic delivery reserves both the scholar and
-each recipient/problem pair. If a recipient fails a check, the reply stays
-held with the exact reviewed recipient set and the reason recorded.
+remaining eligible paper coauthors with verified addresses. Hydration holds
+the conversion when the conversation contains a paper author omitted from
+To. When our Sent letter is latest, its Message-ID anchors the follow-up.
+Quoting an inbound message requires every recipient to have participated
+in that message at the actual address used. A follow-up to a replacement
+absent from the message keeps the threading headers and omits the quote.
+
+Every planned recipient must clear owner control and active refusals of any scope.
+Coauthors added to the anchor and To addresses admitted by supersession
+must also clear the first-contact checks and any unverified earlier send.
+The duplicate contact check sets aside history only at the participating
+predecessor addresses. NEW's own Inbox and Sent history still counts.
+Automatic delivery reserves both the scholar and each recipient/problem
+pair. If a recipient fails a check, the reply stays held with the exact
+reviewed recipient set and the reason recorded.
 
 In `thread-reply` mode, `firstcontact.paper_held.history_freshness_seconds`
 sets the maximum age of a complete mailbox snapshot reused at CMA admission.

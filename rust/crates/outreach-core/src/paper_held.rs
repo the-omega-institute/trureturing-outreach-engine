@@ -6,6 +6,7 @@ pub const SCHEMA: &str = "outreach.paper-held.v1";
 pub(crate) const MESSAGE_ID_KEYS: [&str; 4] =
     ["internetMessageId", "message_id", "Message-ID", "messageId"];
 const INDEX_REASON: &str = "already-contacted-use-the-existing-thread";
+const ABSENT_TO: &str = "plan includes a To author who is absent from the conversation";
 
 fn index_contact(reason: &str) -> Option<&str> {
     let (address, reasons) = reason
@@ -191,10 +192,12 @@ fn address_changes(tables: &Value) -> AddressChanges {
                 .or_default();
         }
         for entry in array(&row["hub"]["superseded_addresses"]) {
-            changes
-                .entry(registry::address(&entry["email"]))
-                .or_default()
-                .insert(registry::address(&entry["current"]));
+            let old = registry::address(&entry["email"]);
+            let targets = changes.entry(old.clone()).or_default();
+            // Only the registered old row can supply a forwarding link.
+            if old == registry::address(&row["email"]) {
+                targets.insert(registry::address(&entry["current"]));
+            }
         }
     }
     changes
@@ -209,26 +212,152 @@ fn current_address<'a>(
     if !changes.contains_key(address) {
         return Some(address);
     }
-    let mut pending = vec![address];
+    let mut pending = vec![(address, false)];
+    let mut visiting = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut current = None;
-    while let Some(a) = pending.pop() {
+    while let Some((a, leaving)) = pending.pop() {
+        if leaving {
+            visiting.remove(a);
+            continue;
+        }
+        // A cycle cannot grant participation, even if it also has an exit.
+        if visiting.contains(a) {
+            return None;
+        }
         if !seen.insert(a) {
             continue;
         }
-        if let Some(next) = changes.get(a) {
-            pending.extend(next.iter().map(String::as_str));
-        } else if current.is_some()
-            || !array(&person["records"])
-                .iter()
-                .any(|r| registry::address(&r["email"]) == a)
+        // Every hop, including an intermediate address, must be registered
+        // on this person. A path through another contact is never evidence.
+        if !array(&person["records"])
+            .iter()
+            .any(|r| registry::address(&r["email"]) == a)
         {
+            return None;
+        }
+        if let Some(next) = changes.get(a) {
+            visiting.insert(a);
+            pending.push((a, true));
+            pending.extend(next.iter().map(|target| (target.as_str(), false)));
+        } else if current.is_some() {
             return None;
         } else {
             current = Some(a);
         }
     }
     current
+}
+
+/// Project only the explicit predecessors of the reviewed To addresses.
+/// Recompute from the writer's registry, never from staged or hydrated inputs.
+fn to_predecessors(plan: &Value, tables: &Value, people: &[Value]) -> Result<Value> {
+    let changes = address_changes(tables);
+    let mut sources = object([]);
+    for value in array(&plan["to"]) {
+        let address = registry::email(value)?;
+        if let Some(next) = changes.get(&address) {
+            let reason = if next.is_empty() {
+                "undeliverable-address"
+            } else {
+                "superseded-address"
+            };
+            return Err(Error::new(format!("{RECIPIENT_BLOCK}{address}: {reason}")));
+        }
+        let Some(person) = person_at(people, &address) else {
+            continue;
+        };
+        let prior: Vec<_> = array(&person["records"])
+            .iter()
+            .map(|r| registry::address(&r["email"]))
+            .filter(|old| {
+                old != &address && current_address(old, person, &changes) == Some(address.as_str())
+            })
+            .map(string)
+            .collect();
+        if !prior.is_empty() {
+            sources[&address] = prior.into();
+        }
+    }
+    Ok(sources)
+}
+
+pub(crate) fn preflight_predecessors(plan: &Value, tables: &Value) -> Result<Value> {
+    to_predecessors(plan, tables, &registry::people(tables)?)
+}
+
+/// Keep the observed addresses separate from the replacements. In particular,
+/// these matches confer no permission to quote an individual message.
+fn participating_predecessors(
+    plan: &Value,
+    actual: &BTreeSet<String>,
+    predecessors: &Value,
+) -> Result<Value> {
+    let mut matched = object([]);
+    for address in array(&plan["to"])
+        .iter()
+        .map(s)
+        .filter(|a| !actual.contains(*a))
+    {
+        let prior: Vec<_> = array(&predecessors[address])
+            .iter()
+            .filter(|old| actual.contains(s(old)))
+            .cloned()
+            .collect();
+        require(!prior.is_empty(), format!("{RECIPIENT_BLOCK}{ABSENT_TO}"))?;
+        matched[address] = prior.into();
+    }
+    Ok(matched)
+}
+
+/// Both Graph adapters provide the non-draft participants and the anchor's
+/// recipients. A replacement is new to the mailbox even on an existing thread.
+pub fn recipient_exception(
+    plan: &Value,
+    packet: &Value,
+    anchor: &BTreeSet<String>,
+    participants: &BTreeSet<String>,
+    predecessors: &Value,
+) -> Result<Value> {
+    packet_recipients(plan, packet)?;
+    let matched = participating_predecessors(plan, participants, predecessors)?;
+    let recipients: BTreeSet<_> = array(&plan["to"])
+        .iter()
+        .chain(array(&plan["cc"]))
+        .map(s)
+        .collect();
+    // Only actual earlier To participants are exempt from first-contact checks.
+    let added: BTreeSet<_> = array(&plan["cc"])
+        .iter()
+        .map(s)
+        .filter(|a| !anchor.contains(*a))
+        .chain(
+            array(&plan["to"])
+                .iter()
+                .map(s)
+                .filter(|a| !participants.contains(*a)),
+        )
+        .collect();
+    let removed: Vec<_> = anchor
+        .iter()
+        .filter(|a| !recipients.contains(a.as_str()))
+        .map(string)
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut exception = object([
+        ("basis", string("converted-firstcontact")),
+        (
+            "added",
+            Value::Array(added.into_iter().map(string).collect()),
+        ),
+        ("replaced", removed.into()),
+    ]);
+    if truth(&matched) {
+        exception["superseded_to"] = matched;
+    }
+    Ok(exception)
 }
 
 fn held_supersessions(input: &Value, changes: &AddressChanges) -> Vec<Value> {
@@ -519,18 +648,23 @@ pub(crate) fn hydration_recipients(
         format!(
             "{RECIPIENT_BLOCK}plan omits a participating paper author from To. Update the thread record and stage a new conversion."
         ),
-    )
+    )?;
+    let predecessors = to_predecessors(plan, tables, people)?;
+    participating_predecessors(plan, actual, &predecessors)?;
+    Ok(())
 }
 
 pub fn delivery_keys(
     inputs: &Value,
     added: &Value,
+    superseded_to: &Value,
     reviewed_problems: &Value,
     tables: &Value,
     config: &Value,
     pending: &Value,
 ) -> Result<Vec<String>> {
     let people = registry::people(tables)?;
+    let predecessors = to_predecessors(inputs, tables, &people)?;
     let planned = || array(&inputs["to"]).iter().chain(array(&inputs["cc"]));
     owner_participant_gate(planned().chain(array(added)), tables, &people)?;
     let pending = pending_addresses(pending, &people);
@@ -564,12 +698,32 @@ pub fn delivery_keys(
         if pending.contains(&address) {
             return Err(blocked("pending-send"));
         }
-        if let Some(reason) =
-            registry::preflight(&address, s(&person["name"]), tables, &people)?.first()
-        {
+        // Only an added To with fresh mailbox evidence may carry the old
+        // conversation forward. Cc additions always use the full person.
+        let prior = if array(&inputs["to"]).contains(value) {
+            let prior = array(&superseded_to[&address]);
+            require(
+                !prior.is_empty()
+                    && prior
+                        .iter()
+                        .all(|a| array(&predecessors[&address]).contains(a)),
+                format!("{RECIPIENT_BLOCK}{ABSENT_TO}"),
+            )?;
+            prior
+        } else {
+            &[]
+        };
+        let reasons = registry::preflight_except_history(
+            &address,
+            s(&person["name"]),
+            tables,
+            &people,
+            prior,
+        )?;
+        if let Some(reason) = reasons.first() {
             return Err(blocked(reason));
         }
-        if registry::active_thread(person, tables)? {
+        if registry::active_thread_except(person, tables, prior)? {
             return Err(blocked(INDEX_REASON));
         }
         keys.insert(outreach_canon::digest(&Value::Array(vec![
@@ -597,39 +751,64 @@ pub fn delivery_keys(
 
 pub fn recipient_check(input: &Value) -> Value {
     let tables = &input["tables"];
-    let result = if input["phase"] == "thread" {
-        thread_gate(&input["thread"]).map(|()| Vec::new())
-    } else if input["phase"] == "hydration" {
-        registry::people(tables)
+    let addresses = |key: &str| {
+        array(&input[key])
+            .iter()
+            .map(s)
+            .map(str::to_owned)
+            .collect()
+    };
+    let answer = |result: Result<Value>, key: &str| match result {
+        Ok(value) => object([(key, value)]),
+        Err(err) => object([("error", string(err.to_string()))]),
+    };
+    let result = match s(&input["phase"]) {
+        "predecessors" => {
+            return answer(
+                preflight_predecessors(&input["converted"], tables),
+                "predecessors",
+            );
+        }
+        "preflight" => {
+            return answer(
+                recipient_exception(
+                    &input["converted"],
+                    &input["packet"],
+                    &addresses("anchor"),
+                    &addresses("participants"),
+                    &input["predecessors"],
+                ),
+                "exception",
+            );
+        }
+        "thread" => thread_gate(&input["thread"]).map(|()| Vec::new()),
+        "hydration" => registry::people(tables)
             .and_then(|people| {
                 hydration_recipients(
                     &input["converted"],
                     &input["added"],
-                    &array(&input["participants"])
-                        .iter()
-                        .map(s)
-                        .map(str::to_owned)
-                        .collect(),
+                    &addresses("participants"),
                     &input["source_recipients"],
                     tables,
                     &people,
                 )
             })
-            .map(|()| Vec::new())
-    } else {
-        delivery_keys(
+            .map(|()| Vec::new()),
+        "delivery" => delivery_keys(
             &input["converted"],
             &input["added"],
+            &input["superseded_to"],
             &input["problem_ids"],
             tables,
             &input["config"],
             &input["pending_packets"],
-        )
+        ),
+        _ => Err(Error::new("Unknown paper-held recipient check")),
     };
-    match result {
-        Ok(keys) => object([("keys", Value::Array(keys.into_iter().map(string).collect()))]),
-        Err(err) => object([("error", string(err.to_string()))]),
-    }
+    answer(
+        result.map(|keys| Value::Array(keys.into_iter().map(string).collect())),
+        "keys",
+    )
 }
 
 fn select(
@@ -1045,6 +1224,104 @@ fn clock(value: &Value) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn supersession_chain() -> Result<Value> {
+        outreach_canon::parse(
+            r#"{
+            "converted":{"to":["new@example.invalid"],"cc":[]},
+            "participants":["old@example.invalid"],
+            "tables":{"refusals":{"refusals":[]},"contacts":{"contacts":[
+                {"id":"old","email":"old@example.invalid","name":"Alden Rowan",
+                 "relationship":{"aliases":["new@example.invalid","mid@example.invalid"]},
+                 "hub":{"undeliverable_addresses":[{"email":"old@example.invalid"}],
+                    "superseded_addresses":[{"email":"old@example.invalid","current":"mid@example.invalid"}]}},
+                {"id":"mid","email":"mid@example.invalid","name":"Alden Rowan",
+                 "hub":{"superseded_addresses":[{"email":"mid@example.invalid","current":"new@example.invalid"}]}},
+                {"id":"new","email":"new@example.invalid","name":"Alden Rowan"}
+            ]}}
+        }"#,
+        )
+    }
+
+    #[test]
+    fn hydration_requires_an_unambiguous_same_person_chain_of_registered_rows() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["phase"] = string("hydration");
+        assert_eq!(recipient_check(&input)["keys"], Value::Array(vec![]));
+        for invalid in [
+            "foreign-hop",
+            "missing-row",
+            "misplaced",
+            "cycle",
+            "ambiguous",
+        ] {
+            let mut candidate = input.clone();
+            let rows = candidate["tables"]["contacts"]["contacts"]
+                .as_array_mut()
+                .unwrap();
+            match invalid {
+                "foreign-hop" => {
+                    rows[0]["relationship"]["aliases"] = vec![string("new@example.invalid")].into()
+                }
+                "missing-row" => {
+                    rows.pop();
+                }
+                "misplaced" => {
+                    rows[2]["hub"] = rows[1]["hub"].take();
+                }
+                "cycle" => rows[1]["hub"]["superseded_addresses"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(object([
+                        ("email", string("mid@example.invalid")),
+                        ("current", string("old@example.invalid")),
+                    ])),
+                "ambiguous" => {
+                    rows[0]["relationship"]["aliases"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(string("other@example.invalid"));
+                    rows[0]["hub"]["superseded_addresses"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(object([
+                            ("email", string("old@example.invalid")),
+                            ("current", string("other@example.invalid")),
+                        ]));
+                    rows.push(object([
+                        ("email", string("other@example.invalid")),
+                        ("id", string("other")),
+                        ("name", string("Alden Rowan")),
+                    ]));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                recipient_check(&candidate)["error"],
+                format!("{RECIPIENT_BLOCK}{ABSENT_TO}"),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_rechecks_participating_links_and_all_aliases_for_owner_and_pending() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["phase"] = string("delivery");
+        input["added"] = input["converted"]["to"].clone();
+        input["superseded_to"]["new@example.invalid"] = input["participants"].clone();
+        assert_eq!(array(&recipient_check(&input)["keys"]).len(), 1);
+        input["pending_packets"] = outreach_canon::parse(r#"[{"cc":["mid@example.invalid"]}]"#)?;
+        assert!(s(&recipient_check(&input)["error"]).ends_with("pending-send"));
+        input["pending_packets"] = Value::Null;
+        input["tables"]["contacts"]["contacts"][0]["owner_controlled"] = true.into();
+        assert!(s(&recipient_check(&input)["error"]).ends_with("owner-controlled"));
+        input["tables"]["contacts"]["contacts"][0]["owner_controlled"] = false.into();
+        input["tables"]["contacts"]["contacts"][0]["hub"]["superseded_addresses"] = Value::Null;
+        assert!(s(&recipient_check(&input)["error"]).ends_with(ABSENT_TO));
+        Ok(())
+    }
 
     fn held_conversion() -> Result<Value> {
         let mut input =

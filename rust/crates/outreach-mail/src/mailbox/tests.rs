@@ -3070,6 +3070,191 @@ fn saved_mathesis_citations_and_invitations_match_python_preflight() {
     }
 }
 
+fn reviewed_replacement(fixture: &Value, chain: bool, anchor: &Value) -> (Value, Value, Value) {
+    let mut case = parsed(
+        r#"{
+        "config":{"firstcontact":{"paper_held":{"mode":"thread-reply"}},
+            "kinds":{"reply":true,"firstcontact":true},"automation":{"automatic_mail":true}},
+        "now":2000000000,"initial_files":{},
+        "initial_rows":{"task_events":{"rows":[]},"pipeline_state":{"rows":[]},
+            "sqlite_sequence":{"rows":[]},"tasks":{"rows":[{
+            "id":"invented-reply","kind":"reply","state":"awaiting-mailbox","revision":2,
+            "request":{"id":"invented-reply","kind":"reply","owner":"invented-alden","inputs":{}},
+            "data":{"result":{"outcome":"completed","routing":{"mail":"auto"}},
+                "review":{"verdict":"PASS","binding":{"task_id":"invented-reply"}}}
+        }]}}
+    }"#,
+    );
+    let mut tables = fixture["tables"].clone();
+    let contacts = tables["contacts"]["contacts"].as_array_mut().unwrap();
+    contacts[0]["hub"]["undeliverable_addresses"] = parsed(r#"[{"email":"old@example.invalid"}]"#);
+    for address in ["mid@example.invalid", "new@example.invalid"] {
+        if !chain && address == "mid@example.invalid" {
+            continue;
+        }
+        let old = contacts.last_mut().unwrap();
+        old["relationship"]["aliases"] = vec![Value::from(address)].into();
+        old["hub"]["superseded_addresses"] = vec![object([
+            ("email", old["email"].clone()),
+            ("current", address.into()),
+            ("evidence", "https://example.invalid/profile".into()),
+        ])]
+        .into();
+        contacts.push(object([
+            ("id", address.into()),
+            ("name", "Alden Rowan".into()),
+            ("email", address.into()),
+        ]));
+    }
+    let mut prior = parsed(
+        r#"{"id":"invented-held","kind":"firstcontact","state":"held",
+        "revision":2,"data":{"reason":"paper-author-already-contacted"}}"#,
+    );
+    prior["request"]["inputs"] = fixture["inputs"].clone();
+    let edits = outreach_core::paper_held::plan(&object([
+        ("rows", vec![prior].into()),
+        ("config", case["config"].clone()),
+        ("tables", tables.clone()),
+    ]))
+    .unwrap();
+    let plan = &edits[0]["selection"]["converted_firstcontact"];
+    assert_eq!(plan["to"], parsed(r#"["new@example.invalid"]"#));
+    let mut p = reply_packet();
+    p["to"] = plan["to"].clone();
+    p["thread_id"] = anchor["conversationId"].clone();
+    p["latest_inbound_message_id"] = anchor["internetMessageId"].clone();
+    p["user_decision_ever"] = false.into();
+    p["attachments"] = Value::Array(vec![]);
+    case["workflow"] = "a".repeat(64).into();
+    let hash = case["workflow"].clone();
+    let row = &mut case["initial_rows"]["tasks"]["rows"][0];
+    row["request"]["workflow_hash"] = hash.clone();
+    row["request"]["inputs"]["converted_firstcontact"] = plan.clone();
+    row["request"]["inputs"]["thread_record"] = tables["threads"]["lines"][0].clone();
+    row["data"]["thread_inputs"]["latest_sent_message_id"] =
+        fixture["sent"]["internetMessageId"].clone();
+    row["data"]["result"]["packet"] = p.clone();
+    row["data"]["review"]["binding"]["workflow_hash"] = hash;
+    row["data"]["review"]["binding"]["result_hash"] =
+        outreach_canon::digest(&row["data"]["result"])
+            .unwrap()
+            .into();
+
+    (case, tables, p)
+}
+
+#[test]
+fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    for mode in [
+        "direct",
+        "chain",
+        "inbound",
+        "unlinked",
+        "bounced",
+        "different-contact",
+        "contacted",
+    ] {
+        let mut thread = vec![fixture["sent"].clone()];
+        if mode == "inbound" {
+            thread.push(fixture["incoming"].clone());
+        }
+        let anchor = thread.last().unwrap();
+        let (mut case, mut tables, p) = reviewed_replacement(&fixture, mode == "chain", anchor);
+        let contacts = &mut tables["contacts"]["contacts"];
+        let hold = match mode {
+            "unlinked" => {
+                // A staged projection cannot outlive the registry link.
+                case["initial_rows"]["tasks"]["rows"][0]["request"]["to_predecessors"] =
+                    parsed(r#"{"new@example.invalid":["old@example.invalid"]}"#);
+                contacts[0]["hub"]["superseded_addresses"] = Value::Array(vec![]);
+                Some("absent from the conversation")
+            }
+            "different-contact" => {
+                contacts[0]["relationship"]["aliases"] = Value::Array(vec![]);
+                Some("absent from the conversation")
+            }
+            "bounced" => {
+                contacts[1]["hub"]["undeliverable_addresses"] =
+                    parsed(r#"[{"email":"new@example.invalid"}]"#);
+                Some("undeliverable-address")
+            }
+            "contacted" => {
+                contacts[1]["relationship"]["last_sent"] = "2026-11-01".into();
+                contacts[1]["relationship"]["last_sent_message_id"] =
+                    "<other@example.invalid>".into();
+                Some("already-contacted-use-the-existing-thread")
+            }
+            _ => None,
+        };
+        for (name, table) in tables.as_object().unwrap() {
+            case["initial_files"][format!("tables/{name}.json")] =
+                STANDARD.encode(json(table).unwrap()).into();
+        }
+        let mut draft = message(&p);
+        draft["conversationId"] = p["thread_id"].clone();
+        let mut b = box_with(vec![
+            response(object([("mail", p["sender"].clone())])),
+            page(thread.clone()),
+            page(vec![]),
+            page(vec![]),
+            page(vec![]), // first-contact history for NEW
+            page(vec![]),
+            page(thread.clone()),
+            response(anchor.clone()),
+            response(object([("id", draft["id"].clone())])),
+            response(draft),
+            page(vec![]),
+            response(object([])),
+        ]);
+        let (ledger, _) = core_delivery(&case, &mut b, false);
+        let row = &ledger["tasks"]["rows"][0];
+        if let Some(reason) = hold {
+            assert_eq!(row["state"], "held", "{mode}: {row}");
+            assert!(
+                s(&row["data"]["hold_reason"]).contains(reason),
+                "{mode}: {row}"
+            );
+            assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+        } else {
+            assert_eq!(
+                ledger["attempts"]["rows"][0]["status"], "accepted",
+                "{mode}: {row}"
+            );
+            assert_eq!(row["data"]["recipient_exception"]["added"], p["to"]);
+            assert_eq!(
+                row["data"]["recipient_exception"]["superseded_to"],
+                parsed(r#"{"new@example.invalid":["old@example.invalid"]}"#)
+            );
+            assert!(b.graph.transport.responses.is_empty());
+            let mime = &b
+                .graph
+                .transport
+                .calls
+                .iter()
+                .find(|c| c["method"] == "POST")
+                .unwrap()["body"];
+            assert_eq!(mime["mime"]["in-reply-to"], anchor["internetMessageId"]);
+            assert_eq!(
+                mime["mime"][presentation::HTML_FORMAT_HEADER],
+                presentation::HTML_LETTER
+            );
+            for part in ["body", "html"] {
+                assert!(!s(&mime[part]).contains(s(&anchor["body"]["content"])));
+            }
+            if mode == "inbound" {
+                assert!(presentation::can_quote(
+                    anchor,
+                    &["old@example.invalid".into()]
+                ));
+                assert!(!presentation::can_quote(anchor, array(&p["to"])));
+            }
+        }
+    }
+}
+
 #[test]
 fn converted_reply_recipient_and_sent_anchor_parity() {
     let mut p = reply_packet();

@@ -266,7 +266,7 @@ class OwnerDraftRound2Tests(unittest.TestCase):
         box.preflight = Mock(return_value={})
         with patch.object(delivery, '_mailbox_request', return_value={'owner_draft': {}}) as request:
             delivery._revision_preflight(box, row, packet, self.cfg, self.root, 'old', self.ledger.tasks)
-        request.assert_called_once_with(row, self.ledger.tasks)
+        request.assert_called_once_with(row, self.ledger.tasks, self.root)
         self.assertEqual(box.preflight.call_args.args[1], {'owner_draft': {}})
 
     def test_recovery_caps_preflights_and_isolates_row_faults(self):

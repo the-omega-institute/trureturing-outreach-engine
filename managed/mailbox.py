@@ -844,7 +844,8 @@ class GraphMailbox:
         attached = [row for row in rows if row.get('hasAttachments')]
         if bounce_context is not None:
             from .paper_held import without_delivery_failures
-            attached = without_delivery_failures(attached, self.settings['account'].lower(), bounce_context)
+            attached = without_delivery_failures(attached, self.settings['account'].lower(), bounce_context,
+                                                 hydration=True)
         for row in attached:
             path='/me/messages/'+quote(row['id'],safe='')+'/attachments'
             row['attachments']=self.graph.pages(path+'?'+query)

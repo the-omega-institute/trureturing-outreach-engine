@@ -141,7 +141,12 @@ pub fn check_reply_refusals(
     account: &str,
     context: &Value,
 ) -> outreach_canon::Result<()> {
-    let refused = array(&context["reply_refusals"]);
+    let refused = context["reply_refusals"]
+        .as_array()
+        .filter(|addresses| addresses.iter().all(Value::is_string))
+        .ok_or_else(|| {
+            outreach_canon::Error::new("Missing or invalid reply_refusals list for converted reply")
+        })?;
     if !refused.is_empty()
         && let Some(a) = contacts(messages, account)
             .into_iter()

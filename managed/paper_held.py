@@ -108,13 +108,18 @@ def mailbox_context(converted, root, *, hydration=False):
     return {key: context[key] for key in ('to_predecessors', 'bounce_context')}
 
 
-def without_delivery_failures(messages, account, context):
+def without_delivery_failures(messages, account, context, *, hydration=False):
     """Ask the native classifier once per batch, keeping attachments out of the request."""
-    if not messages or not context or not (context.get('unavailable') or context.get('reply_refusals')):
+    if hydration:
+        if not messages or not context or not context.get('unavailable'):
+            return messages
+    elif isinstance(context, dict) and context.get('reply_refusals') == [] and not context.get('unavailable'):
+        # Only an explicitly empty refusal list permits skipping the native write check.
         return messages
     fields = ('from', 'toRecipients', 'ccRecipients', 'isDraft', 'internetMessageHeaders', 'dsn_fields', 'body')
     projected = [{key: m[key] for key in fields if key in m} for m in messages]
-    answer = _native(phase='delivery-failures', account=account, bounce_context=context, messages=projected)
+    answer = _native(phase='hydration-failures' if hydration else 'delivery-failures',
+                     account=account, bounce_context=context, messages=projected)
     require('error' not in answer, answer.get('error'))
     failures = answer.get('failures')
     require(isinstance(failures, list) and len(failures) == len(messages)

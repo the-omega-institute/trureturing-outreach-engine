@@ -332,7 +332,7 @@ def resolve(row, mailbox, ledger, root):
         for a in sorted(addresses(messages)):
             check = preflight(a, root=root, new_outreach=False)
             require(not check['reply_refusal_ids'], 'Current conversation has an active table-3 refusal: ' + a)
-        threads[c] = without_delivery_failures(messages, account, bounce_context)
+        threads[c] = without_delivery_failures(messages, account, bounce_context, hydration=True)
     all_messages = [m for messages in threads.values() for m in messages]
     if len(threads) == 1:
         require(not any(m.get('isDraft') for m in all_messages), 'A server draft already exists; preserve the user draft')

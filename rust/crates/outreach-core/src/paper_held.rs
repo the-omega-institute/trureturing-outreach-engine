@@ -883,12 +883,19 @@ pub fn recipient_check(input: &Value) -> Value {
         "mailbox-context" => {
             return answer(preflight_context(&input["converted"], tables), "context");
         }
-        "delivery-failures" => {
+        phase @ ("delivery-failures" | "hydration-failures") => {
             let messages = array(&input["messages"]);
             let account = s(&input["account"]);
             let context = &input["bounce_context"];
+            // Hydration checks the complete conversation against the registry
+            // directly. Fresh reads for writes must use the writer's projection.
+            let checked = if phase == "hydration-failures" {
+                Ok(())
+            } else {
+                mailbox::check_reply_refusals(messages, account, context)
+            };
             return answer(
-                mailbox::check_reply_refusals(messages, account, context).map(|()| {
+                checked.map(|()| {
                     Value::Array(
                         messages
                             .iter()
@@ -1456,6 +1463,26 @@ mod tests {
                 "anew@example.invalid fin'new@example.invalid note+new@example.invalid",
                 true,
             ),
+            (
+                "x.briar@example.invalid x_briar@example.invalid x-briar@example.invalid x+briar@example.invalid",
+                true,
+            ),
+            ("briar+other@example.invalid", true),
+            ("Cc: briar@example.invalid\r\n\t<new@example.invalid>", true),
+            (">Cc: briar@example.invalid,\n> <new@example.invalid>", true),
+            (
+                "Received: by mx.example.invalid\r for <new@example.invalid>",
+                true,
+            ),
+            (
+                "Cc: briar@example.invalid\nSubject: 552 new@example.invalid",
+                false,
+            ),
+            (
+                "Cc: new@example.invalid\nDiagnostic-Code: smtp;\n\t552 briar@example.invalid",
+                false,
+            ),
+            ("Unknown user: 'briar@example.invalid'", false),
             ("Quota exceeded: [BRIAR+NOTE@example.invalid]", false),
             ("Mailbox 'new@example.invalid' has been disabled", false),
             ("Rejected: new@example.invalid.", false),
@@ -1467,6 +1494,31 @@ mod tests {
                 omit,
                 "{body}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_original_cc_matches_the_same_unfolded_header() -> Result<()> {
+        let mut input = supersession_chain()?;
+        input["converted"]["cc"] =
+            outreach_canon::parse(r#"["briar@example.invalid","corin@example.invalid"]"#)?;
+        let context = preflight_context(&input["converted"], &input["tables"])?;
+        let mut notice = outreach_canon::parse(
+            r#"{
+            "from":{"emailAddress":{"address":"postmaster@example.invalid"}},
+            "dsn_fields":{"final-recipient":"rfc822; old@example.invalid"}
+        }"#,
+        )?;
+        for fold in [" ", "\r\n\t", "\n ", "\r\t"] {
+            notice["body"]["content"] = string(format!(
+                r#"CC: "briar@example.invalid" <briar@example.invalid>, "corin@example.invalid"{fold}<corin@example.invalid>"#
+            ));
+            assert!(mailbox::inbound_delivery_failure(
+                &notice,
+                "sender@example.invalid",
+                &context["bounce_context"]
+            ));
         }
         Ok(())
     }

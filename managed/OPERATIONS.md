@@ -85,13 +85,17 @@ inbound delivery failure only when all three checks pass.
 3. The recipient is absent from both the reviewed To and Cc lists. If the
    body or a diagnostic header contains any complete address on either list,
    keep the notice, even when the provider names only one failed recipient
-   in its structured fields. Ignore echoed original headers such as `To` and
-   `Cc` when checking for planned addresses.
+   in its structured fields. A report of `name@example.invalid` also counts
+   for a planned `name+tag@example.invalid`. Ignore echoed original headers
+   such as `To`, `Cc` and `Received`, including quoted copies and their
+   folded continuation lines.
 
 An excluded notice and any attached original supply no participants, reply
 anchor, research material or quote. Refusal checks cover senders and recipients
 of the full conversation before exclusion, including anyone copied on the
-notice. Completeness and server draft checks also cover the full conversation.
+notice. Preflight and draft creation require the writer's `reply_refusals`
+list even when it is empty. A missing or malformed list blocks the write.
+Completeness and server draft checks also cover the full conversation.
 Ambiguous notices, unknown recipients and bounces for planned addresses stay
 in the conversation. A newer incoming message requires a fresh reply and review.
 

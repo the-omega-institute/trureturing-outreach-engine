@@ -1270,11 +1270,14 @@ fn bounce_recipient(m: &Value, account: &str) -> Option<String> {
     None
 }
 
-// Match the known address literally, without imposing intake's narrower
-// address grammar. A local-part suffix or a longer domain is not a match.
+// Match the known address literally. Diagnostics use punctuation such as
+// '=' and '/' as delimiters even though it can occur inside a local part.
 fn whole_address(text: &str, address: &str) -> bool {
-    let domain = |c: char| c.is_alphanumeric() || "_-@".contains(c);
-    let local = |c: char| domain(c) || ".!#$%&'*+/=?^`{|}~".contains(c);
+    if !address.contains('@') {
+        return false;
+    }
+    let domain = |c: char| c.is_alphanumeric() || "_-".contains(c);
+    let local = |c: char| domain(c) || ".+'".contains(c);
     text.match_indices(address).any(|(at, found)| {
         let before = &text[..at];
         let after = &text[at + found.len()..];
@@ -1312,9 +1315,41 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
         .iter()
         .any(|key| name.trim().eq_ignore_ascii_case(key))
     };
+    // Treat CRLF as one break. Only a continuation of an echoed field is
+    // safe to skip; indented failure lists elsewhere are still evidence.
+    let mut echo_prefix: Option<&str> = None;
     let body = s(&m["body"]["content"])
-        .split(['\r', '\n'])
-        .filter(|line| !line.split_once(':').is_some_and(|(name, _)| envelope(name)));
+        .lines()
+        .flat_map(|line| line.split('\r'))
+        .filter(|line| {
+            // Remember whether the header used "> " or ">" so the quote's
+            // own space cannot turn the next line of prose into a fold.
+            let trimmed = line.trim_start();
+            let line = if trimmed.starts_with('>') {
+                trimmed
+            } else {
+                *line
+            };
+            if let Some(prefix) = echo_prefix {
+                // A continuation may omit the marker or its space.
+                let rest = line
+                    .strip_prefix(prefix)
+                    .or_else(|| line.strip_prefix('>'))
+                    .unwrap_or(line);
+                if rest.starts_with([' ', '\t']) && !rest.trim().is_empty() {
+                    return false;
+                }
+            }
+            let prefix = ["> ", ">"]
+                .into_iter()
+                .find(|p| line.starts_with(p))
+                .unwrap_or("");
+            echo_prefix = line[prefix.len()..]
+                .split_once(':')
+                .is_some_and(|(name, _)| envelope(name))
+                .then_some(prefix);
+            echo_prefix.is_none()
+        });
     let headers = array(&m["internetMessageHeaders"])
         .iter()
         .filter(|h| !envelope(s(&h["name"])))
@@ -1324,12 +1359,26 @@ pub(super) fn mentions_planned_recipient(m: &Value, planned: &[Value]) -> bool {
         .into_iter()
         .flatten()
         .map(|(_, v)| s(v));
+    // A server may report the base mailbox for a tagged recipient. Keep
+    // this one-way expansion local to notice matching, outside the plan.
+    let untagged: Vec<_> = planned
+        .iter()
+        .filter_map(|a| {
+            let (local, domain) = s(a).split_once('@')?;
+            let (name, tag) = local.split_once('+')?;
+            (!name.is_empty() && !tag.is_empty()).then(|| format!("{name}@{domain}"))
+        })
+        .collect();
     body.chain(headers)
         .chain(dsn)
         .filter(|value| value.contains('@'))
         .any(|value| {
             let text = casefold(value);
-            planned.iter().any(|a| whole_address(&text, s(a)))
+            planned
+                .iter()
+                .map(s)
+                .chain(untagged.iter().map(String::as_str))
+                .any(|address| whole_address(&text, address))
         })
 }
 
@@ -2627,6 +2676,19 @@ mod tests {
             let (prefix, suffix) = address.split_at(at);
             assert!(!whole_address(address, prefix), "{prefix}");
             assert!(!whole_address(address, suffix), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_punctuation_delimits_a_planned_address() {
+        let address = "briar@example.invalid";
+        for c in '!'..='~' {
+            let extends_local = c.is_ascii_alphanumeric() || "._-+'".contains(c);
+            assert_eq!(
+                whole_address(&format!("user{c}{address}"), address),
+                !extends_local,
+                "{c}"
+            );
         }
     }
 

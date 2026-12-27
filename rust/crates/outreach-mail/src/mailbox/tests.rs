@@ -3146,6 +3146,29 @@ fn reviewed_replacement(fixture: &Value, chain: bool, anchor: &Value) -> (Value,
     (case, tables, p)
 }
 
+fn replacement_responses(packet: &Value, thread: Vec<Value>, anchor: &Value) -> Vec<Value> {
+    let mut draft = message(packet);
+    draft["conversationId"] = packet["thread_id"].clone();
+    let mut responses = vec![
+        response(object([("mail", packet["sender"].clone())])),
+        page(thread.clone()),
+    ];
+    // The replacement and any new Cc each need three history reads
+    // and a fresh draft conflict check.
+    for _ in array(&packet["to"]).iter().chain(array(&packet["cc"])) {
+        responses.extend([page(vec![]), page(vec![]), page(vec![]), page(vec![])]);
+    }
+    responses.extend([
+        page(thread),
+        response(anchor.clone()),
+        response(object([("id", draft["id"].clone())])),
+        response(draft),
+        page(vec![]),
+        response(object([])),
+    ]);
+    responses
+}
+
 #[test]
 fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
     let fixture = parsed(include_str!(
@@ -3204,13 +3227,26 @@ fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
             incoming[key] = value.clone();
         }
         let mut sent = fixture["sent"].clone();
-        sent["ccRecipients"] = message(&packet)["ccRecipients"].clone();
-        let mut b = box_with(vec![
-            response(object([("mail", packet["sender"].clone())])),
-            page(vec![sent, incoming]),
-        ]);
+        let mut b = box_with(if vector["keep"] == false {
+            replacement_responses(&packet, vec![sent.clone(), incoming], &sent)
+        } else {
+            sent["ccRecipients"] = message(&packet)["ccRecipients"].clone();
+            vec![
+                response(object([("mail", packet["sender"].clone())])),
+                page(vec![sent, incoming]),
+            ]
+        });
         let (ledger, _) = core_delivery(&case, &mut b, false);
         let row = &ledger["tasks"]["rows"][0];
+        assert!(b.graph.transport.responses.is_empty(), "{}", vector["name"]);
+        if vector["keep"] == false {
+            assert_eq!(
+                ledger["attempts"]["rows"][0]["status"], "accepted",
+                "{}",
+                vector["name"]
+            );
+            continue;
+        }
         assert_eq!(row["state"], "held", "{}", vector["name"]);
         assert_eq!(
             row["data"]["hold_reason"], "A newer incoming message requires a new reply/review",
@@ -3218,7 +3254,6 @@ fn converted_review_keeps_new_mail_and_planned_cc_bounces() {
             vector["name"]
         );
         assert!(array(&ledger["attempts"]["rows"]).is_empty());
-        assert!(b.graph.transport.responses.is_empty());
         assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
     }
 }
@@ -3391,6 +3426,76 @@ fn converted_preflight_checks_refusals_before_excluding_a_bounce() {
     }
 }
 
+fn replacement_request(case: &Value, tables: Value) -> Value {
+    let row = &case["initial_rows"]["tasks"]["rows"][0];
+    let mut request = row["request"].clone();
+    request["inputs"]["latest_sent_message_id"] =
+        row["data"]["thread_inputs"]["latest_sent_message_id"].clone();
+    let context = outreach_core::paper_held::recipient_check(&object([
+        ("phase", "mailbox-context".into()),
+        ("tables", tables),
+        (
+            "converted",
+            request["inputs"]["converted_firstcontact"].clone(),
+        ),
+    ]));
+    for (key, value) in context["context"].as_object().unwrap() {
+        request[key] = value.clone();
+    }
+    request
+}
+
+#[test]
+fn converted_preflight_and_draft_require_refusal_list() {
+    let fixture = parsed(include_str!(
+        "../../../../parity/paper_held_supersession.json"
+    ));
+    let sent = &fixture["sent"];
+    let (case, tables, packet) = reviewed_replacement(&fixture, false, sent);
+    let request = replacement_request(&case, tables);
+    let mut missing = request["bounce_context"].clone();
+    assert_eq!(missing["reply_refusals"], parsed("[]"));
+    missing
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("reply_refusals");
+    for invalid in [
+        Value::Null,
+        object([]),
+        missing,
+        parsed(r#"{"reply_refusals":null}"#),
+        parsed(r#"{"reply_refusals":{}}"#),
+        parsed(r#"{"reply_refusals":[null]}"#),
+    ] {
+        let mut incomplete = request.clone();
+        incomplete["bounce_context"] = invalid.clone();
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![sent.clone()]),
+        ]);
+        let err = b.preflight(&packet, &incomplete, None).unwrap_err();
+        assert!(s(&err.summary["reason"]).contains("reply_refusals"));
+        assert!(b.converted_reply_packet.is_none());
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+
+        let mut b = box_with(vec![
+            response(object([("mail", packet["sender"].clone())])),
+            page(vec![sent.clone()]),
+            page(vec![]),
+            page(vec![]),
+            page(vec![]),
+            page(vec![sent.clone()]),
+        ]);
+        b.preflight(&packet, &request, None).unwrap();
+        b.converted_reply_packet.as_mut().unwrap().bounce_context = invalid;
+        let err = b
+            .create(&packet, "invented-attempt", None, false)
+            .unwrap_err();
+        assert!(s(&err.summary["reason"]).contains("reply_refusals"));
+        assert!(b.graph.transport.calls.iter().all(|c| c["method"] == "GET"));
+    }
+}
+
 #[test]
 fn converted_draft_rechecks_newer_inbound_and_refusals_for_both_anchor_directions() {
     let fixture = parsed(include_str!(
@@ -3406,20 +3511,7 @@ fn converted_draft_rechecks_newer_inbound_and_refusals_for_both_anchor_direction
         tables["refusals"]["refusals"] =
             parsed(r#"[{"id":"invented-stop","active":true,"emails":["dara@example.invalid"]}]"#);
         rows.push(fixture["bounce"].clone());
-        let row = &case["initial_rows"]["tasks"]["rows"][0];
-        let mut request = row["request"].clone();
-        request["inputs"]["latest_sent_message_id"] = fixture["sent"]["internetMessageId"].clone();
-        let context = outreach_core::paper_held::recipient_check(&object([
-            ("phase", "mailbox-context".into()),
-            ("tables", tables),
-            (
-                "converted",
-                request["inputs"]["converted_firstcontact"].clone(),
-            ),
-        ]));
-        for (key, value) in context["context"].as_object().unwrap() {
-            request[key] = value.clone();
-        }
+        let request = replacement_request(&case, tables);
         let draft_error = |reads: Vec<Value>| {
             let mut responses = vec![
                 response(object([("mail", packet["sender"].clone())])),
@@ -3600,22 +3692,7 @@ fn converted_reply_checks_supersession_against_the_live_thread_and_registry() {
             case["initial_files"][format!("tables/{name}.json")] =
                 STANDARD.encode(json(table).unwrap()).into();
         }
-        let mut draft = message(&p);
-        draft["conversationId"] = p["thread_id"].clone();
-        let mut b = box_with(vec![
-            response(object([("mail", p["sender"].clone())])),
-            page(thread.clone()),
-            page(vec![]),
-            page(vec![]),
-            page(vec![]), // first-contact history for NEW
-            page(vec![]),
-            page(thread.clone()),
-            response(anchor.clone()),
-            response(object([("id", draft["id"].clone())])),
-            response(draft),
-            page(vec![]),
-            response(object([])),
-        ]);
+        let mut b = box_with(replacement_responses(&p, thread, &anchor));
         let (ledger, _) = core_delivery(&case, &mut b, false);
         let row = &ledger["tasks"]["rows"][0];
         if let Some(reason) = hold {
@@ -3714,6 +3791,7 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
         if outgoing {
             request["inputs"]["latest_sent_message_id"] = source["internetMessageId"].clone();
         }
+        request["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
         for cc in [
             p["cc"].clone(),
             Value::Array(vec![]),
@@ -3763,13 +3841,14 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
     let mut packet = p.clone();
     packet["to"] = absent["plan"]["to"].clone();
     packet["cc"] = absent["plan"]["cc"].clone();
-    let request = object([(
+    let mut request = object([(
         "inputs",
         object([
             ("latest_sent_message_id", sent["internetMessageId"].clone()),
             ("converted_firstcontact", absent["plan"].clone()),
         ]),
     )]);
+    request["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
     parity_with_settings(
         "preflight",
         vec![packet.clone(), request.clone()],
@@ -3802,9 +3881,10 @@ fn converted_reply_recipient_and_sent_anchor_parity() {
         page(vec![]),
     ]);
     b.settings = settings;
-    let req = parsed(
+    let mut req = parsed(
         r#"{"inputs":{"latest_sent_message_id":"<invented-anchor@example.org>","converted_firstcontact":{"to":["alden@example.org"],"cc":["briar@example.org"]}}}"#,
     );
+    req["bounce_context"]["reply_refusals"] = Value::Array(vec![]);
     b.preflight(&p, &req, None).expect("preflight");
     b.create(&p, "invented-attempt", None, true)
         .expect("MIME follow-up draft");

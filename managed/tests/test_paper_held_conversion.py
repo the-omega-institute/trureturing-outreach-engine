@@ -518,11 +518,20 @@ class PaperHeldConversionTests(unittest.TestCase):
                     self.write_table(root, 'contacts', contacts)
                 if case.get('recorded'):
                     registry.mark_undeliverable(case['cc'], 'Synthetic bounce', root)
-                if case.get('cc'):
+                keep = case.get('keep', True)
+                if keep and case.get('cc'):
                     box.thread.return_value[0]['ccRecipients'] = [addr(case['cc'])]
                 box.thread.return_value.append({**SUPERSESSION['newer'], **case['patch']})
+                if not keep:
+                    resolved = thread_staging.resolve(row, box, ledger, root)
+                    self.assertEqual(resolved['thread'], box.thread.return_value[:1])
+                    self.assertEqual(resolved['latest_inbound_message_id'], SUPERSESSION['sent']['internetMessageId'])
                 delivery.advance(ledger, config, root, transport)
                 after = ledger.tasks.get(row['id'])
+                if not keep:
+                    self.assertEqual(len(transport.calls), 1, after['data'].get('last_error'))
+                    self.assertEqual(transport.calls[0][0], row['data']['result']['packet'])
+                    continue
                 self.assertEqual(after['state'], 'held', after['data'].get('last_error'))
                 self.assertEqual(after['data']['hold_reason'], 'A newer incoming message requires a new reply/review')
                 self.assertEqual(after['data']['review'], row['data']['review'])
@@ -551,6 +560,25 @@ class PaperHeldConversionTests(unittest.TestCase):
                 self.assertIn('Current conversation has an active table-3 refusal', after['data']['hold_reason'])
                 self.assertEqual(transport.calls + transport.saved, [])
                 self.assertFalse(ledger.tasks.delivery_attempted(row['id']))
+
+    def test_converted_preflight_and_draft_require_refusal_list(self):
+        root, ledger, _, row, _, box = self.restaged_followup()
+        packet = row['data']['result']['packet']
+        request = delivery._mailbox_request(row, ledger.tasks, root)
+        context = request['bounce_context']
+        self.assertEqual(context['reply_refusals'], [])
+        missing = {k: v for k, v in context.items() if k != 'reply_refusals'}
+        for invalid in (None, {}, missing, {'reply_refusals': None}, {'reply_refusals': {}}, {'reply_refusals': [None]}):
+            with self.subTest(context=invalid):
+                with self.assertRaisesRegex(GateError, 'reply_refusals'):
+                    box.preflight(packet, {**request, 'bounce_context': invalid})
+                self.assertIsNone(box._converted_reply_packet)
+                box.preflight(packet, request)
+                # Simulate a cached proof losing its refusal projection after preflight.
+                box._converted_reply_packet = (*box._converted_reply_packet[:3], invalid)
+                with self.assertRaisesRegex(GateError, 'reply_refusals'):
+                    box.create_draft(packet, 'invented-attempt', quote_source=False)
+                box.graph.mime.assert_not_called()
 
     def test_converted_draft_rechecks_a_newly_copied_alias_on_an_older_bounce(self):
         root, ledger, _, row, _, box = self.restaged_followup()
@@ -612,7 +640,7 @@ class PaperHeldConversionTests(unittest.TestCase):
         staged = {**row, 'request': {**row['request'], 'bounce_context': request['bounce_context']}}
         with self.assertRaisesRegex(GateError, 'A newer incoming message'):
             box.preflight(packet, delivery._mailbox_request(staged, ledger.tasks, root))
-        with self.assertRaisesRegex(GateError, 'A newer incoming message'):
+        with self.assertRaisesRegex(GateError, 'reply_refusals'):
             box.preflight(packet, delivery._mailbox_request(staged, ledger.tasks))
         self.assertNotIn('bounce_context', row['data']['thread_inputs'])
 
@@ -1424,7 +1452,7 @@ class PaperHeldConversionTests(unittest.TestCase):
             with self.assertRaisesRegex(GateError, 'briar@example.org: owner-controlled'):
                 thread_staging.resolve(row, box, Mock(), root)
             self.write_table(root, 'decisions', {})
-            req = {**value, 'inputs': {**value['inputs'], **resolved}}
+            req = {**value, 'inputs': {**value['inputs'], **resolved}, **paper_held.mailbox_context(converted, root)}
             packet = {'kind': 'reply', 'thread_id': sent['conversationId'], 'sender': 'sender@example.org',
                       'latest_inbound_message_id': sent['internetMessageId'], **converted,
                       'attachments': [], 'body': 'An invented proof.', 'subject': 'An invented identity'}
@@ -1437,8 +1465,9 @@ class PaperHeldConversionTests(unittest.TestCase):
             box.recipient_history.return_value = []
             absent = FIXTURE['absent_to_author']
             with self.assertRaises(GateError) as held:
-                box.preflight({**packet, **absent['plan']}, {'inputs': {**req['inputs'],
-                              'converted_firstcontact': absent['plan']}})
+                box.preflight({**packet, **absent['plan']}, {
+                    **paper_held.mailbox_context(absent['plan'], root),
+                    'inputs': {**req['inputs'], 'converted_firstcontact': absent['plan']}})
             self.assertEqual(str(held.exception), absent['error'])
             for cc in ([], ['briar@example.org', 'celyn@example.org']):
                 with self.assertRaisesRegex(GateError, 'To/Cc differ from the converted author plan'):
@@ -1475,6 +1504,7 @@ class PaperHeldConversionTests(unittest.TestCase):
             two_authors = {'to': ['alden@example.org', 'briar@example.org'], 'cc': ['celyn@example.org']}
             box.recipient_history.reset_mock()
             policy = box.preflight({**latest, **two_authors}, {
+                **paper_held.mailbox_context(two_authors, root),
                 'inputs': {**req['inputs'], 'converted_firstcontact': two_authors}})
             self.assertEqual(policy['recipient_exception']['added'], ['celyn@example.org'])
             box.recipient_history.assert_called_once_with('celyn@example.org')

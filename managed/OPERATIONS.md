@@ -2332,10 +2332,11 @@ local-kinds waiting-repin=32 kinds=shortnote
 Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
 
-Queued CMA restarts for `runtime-lost`, `rate-limit`, `network` or
-`source-staging` now run locally when the task's kind is in `local_kinds`,
-the Agent is retired and the cached prompt is the only remaining execution
-handle. A current result or review still prevents local execution.
+A queued restart with a truthy `execution_restart` runs on the local executor
+when its kind is in `sandbox_pool.local_kinds` and the cached prompt is the
+only remaining execution handle. Earlier handles are archived in
+`execution_history`. Production restart labels are `rate-limit-N`, `network-N`
+and `source-staging-N`. A current result or review still prevents local execution.
 
 Existing CMA executions continue through provisioning, collection and cleanup.
 A retry that retains a CMA handle, including an uncertain creation or

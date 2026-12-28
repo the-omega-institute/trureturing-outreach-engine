@@ -378,11 +378,17 @@ cp prompt.txt "$HOME/seen"
         self.assertEqual(attempt['stage'], 'inputs')
         self.assertFalse((self.home / 'reads').exists())
 
-        # The first 503 exhausts the remote run's remaining time in retry backoff.
+        # Remote staging can exhaust the deadline before the first read.
+        # Otherwise the first 503 consumes the remaining time in retry backoff.
         (self.home / 'outage').touch()
+        timeout = 2
+        started = time.monotonic()
         with self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input transfer failed$'):
-            self.run_release(timeout=2)
-        self.assertEqual((self.home / 'reads').read_text().splitlines(), ['list'])
+            self.run_release(timeout=timeout)
+        self.assertGreaterEqual(time.monotonic() - started, timeout)
+        reads = self.home / 'reads'
+        if reads.exists():
+            self.assertEqual(reads.read_text().splitlines(), ['list'])
         self.assertFalse((self.home / 'args').exists())
         self.assertFalse((self.directory / 'remote-reservation.json').exists())
         self.assertEqual(list(self.remote.iterdir()), [])

@@ -365,20 +365,24 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
         self.assertEqual(self.state('credit_block')['probe_task'], 'mail')
 
-    def test_prompt_only_restart_requires_an_explicit_local_route(self):
+    def test_prompt_only_shortnote_restart_requires_an_explicit_local_route(self):
         other = {'sandbox_pool': {'local_kinds': ['mathesis']}}
-        config = {'sandbox_pool': {'local_kinds': ['shortnote', 'reply', 'research']}}
-        for kind in ('shortnote', 'reply', 'research'):
-            with self.subTest(kind=kind):
-                row = self.queue('restart-' + kind, kind)
-                self.assertTrue(local_run.executable(row))
-                restarted = dict(row, data=dict(prompt='cached prompt', execution_restart='network-1'))
-                self.assertFalse(local_run.executable(restarted))
-                self.assertFalse(local_run.selection([restarted], {kind}))
-                with self.assertRaisesRegex(ValueError, 'already'):
-                    local_run.target([restarted], row['id'])
-                self.assertFalse(local_run.executable(restarted, config=other))
-                self.assertTrue(local_run.executable(restarted, config=config))
+        row = self.queue('restart-shortnote', 'shortnote')
+        self.assertTrue(local_run.executable(row))
+        restarted = dict(row, data=dict(prompt='cached prompt', execution_restart='network-1'))
+        self.assertFalse(local_run.executable(restarted))
+        self.assertFalse(local_run.selection([restarted], {'shortnote'}))
+        with self.assertRaisesRegex(ValueError, 'already'):
+            local_run.target([restarted], row['id'])
+        self.assertFalse(local_run.executable(restarted, config=other))
+        self.assertTrue(local_run.executable(restarted, config=self.cfg))
+
+    def test_prompt_only_reply_restart_is_executable_without_a_local_route(self):
+        row = self.queue('restart-reply', 'reply')
+        restarted = dict(row, data=dict(prompt='cached prompt', execution_restart='network-1'))
+        self.assertTrue(unstarted(restarted))
+        self.assertTrue(local_run.executable(restarted, config=None))
+        self.assertTrue(local_run.executable(restarted, config=self.cfg))
 
     def test_prompt_only_restart_is_local_without_changing_unstarted(self):
         row = self.queue('restart', 'shortnote')

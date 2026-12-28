@@ -1,13 +1,16 @@
 """Python-first workflow-repin regressions. Refresh with --extract."""
 import base64
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import runner
-from managed.queue import Queue, digest
+from managed import control
+from managed.queue import Queue, canonical, digest
 from managed.scenario_contract import dump
 from managed.tasks import Tasks, WORKFLOW_CHANGED
 from managed.tests.fixture_legacy_pins import apply_case, cases as legacy_cases
@@ -222,6 +225,34 @@ def extract():
 
 
 class AdmissionTests(unittest.TestCase):
+    @patch.dict('os.environ')
+    def test_local_result_for_prompt_only_reply_restart_without_local_route(self):
+        from managed.tests.test_tasks import request as task_request
+        from rust.parity import ingestion
+
+        ingestion.build()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config.json').write_text('{"sandbox_pool":{"local_kinds":["shortnote"]}}')
+            snapshot = root / 'snapshot.sqlite3'
+            with closing(Tasks(snapshot, clock=lambda: runner.NOW - 1)) as tasks:
+                row = tasks.add(task_request(kind='reply'))
+                row = tasks.update(row['id'], row['revision'], 'queued',
+                                   dict(prompt='cached prompt', execution_restart='network-1'))
+            result = dict(schema_version=1, task_id=row['id'], outcome='hold',
+                          report='Synthetic hold.', artifacts=[], packet=None)
+            envelope = control.sign_review(dict(
+                schema_version=1, task_id=row['id'], request_hash=row['request_hash'],
+                task_revision=row['revision'], executor='local-codex', session_id='retry',
+                context={}, result=result), runner.KEY)
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            (inputs / f'local-result-{digest(envelope)}.json').write_text(canonical(envelope))
+            python, rust = ingestion.compare(snapshot, inputs, root, runner.KEY)
+            self.assertEqual(python['errors'], [[]])
+            self.assertEqual(python['tables']['tasks']['rows'][0]['state'], 'held')
+            self.assertEqual(python, rust)
+
     def test_python_first_cases(self):
         for path in sorted(CASES.glob('admission-*.json')):
             with self.subTest(case=path.stem):

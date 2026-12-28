@@ -198,9 +198,8 @@ esac
             path.write_text(script)
             path.chmod(0o700)
 
-    def release_fixture(self):
+    def release_fixture(self, *, raw=bytes(range(256)) * 45):
         tag, name = 'outreach-input-invented', 'invented-draft.pdf'
-        raw = bytes(range(256)) * 45
         (self.home / 'payload').write_bytes(raw)
         ref = dict(release_tag=tag, name=name, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
         self.row['request']['inputs']['selected'] = [ref, ref]
@@ -285,8 +284,10 @@ cp prompt.txt "$HOME/seen"
     def test_same_machine_release_retry_stages_offload_before_proxy_302(self):
         # Exercise the real native action with the same offline gh and Codex
         # as the remote case. Only the operator directory contains the flock.
-        ref = self.release_fixture()
-        stub = self.release_offload([ref, ref, dict(ref, name='z-extra.pdf', bytes=8 * 1024 * 1024)])
+        ref = self.release_fixture(raw=b'\x80' * (9 * 1024 * 1024))
+        # The two files alone would fit exactly, but the offload counts too.
+        extra = dict(ref, name='z-extra.pdf', bytes=1024**3 - ref['bytes'])
+        stub = self.release_offload([ref, ref, extra])
         self.row['request']['policy_revision'] = 'b' * 40
         self.row['request_hash'] = control.digest(self.row['request'])
         codex = self.home / 'codex'

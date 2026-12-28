@@ -486,7 +486,7 @@ class LocalRunTests(unittest.TestCase):
                     dict(tag=ref['release_tag'], name=ref['name'], path=path, bytes=len(raw), sha256=ref['sha256'])]
         reply = request(kind='reply')
         reply['policy_revision'] = 'b' * 40
-        reply['inputs']['selected'] = [ref, dict(ref, name='over.pdf', bytes=8 * 1024 * 1024 + 1)]
+        reply['inputs']['selected'] = [ref, dict(ref, name='over.pdf', bytes=1024**3 + 1)]
         self.row.update(kind='reply', request=reply, request_hash=digest(reply))
         self.result.update(outcome='no-reply', routing=dict(mail='none', questions=[], independent_submission=None))
         data = self.row['data']
@@ -557,7 +557,11 @@ class LocalRunTests(unittest.TestCase):
         remote = local_run.prompt(self.row, config, None, {'service': 'fixture'})
         marker = 'PRE-STAGED RELEASE INPUTS\n'
         self.assertEqual(local.count(marker), 1)
-        self.assertEqual(local.split(marker, 1)[1], remote.split(marker, 1)[1])
+        self.assertIn('1 GiB staging budget', legacy)
+        self.assertIn('1 GiB staging budget', local)
+        self.assertIn('8 MiB staging budget', remote)
+        self.assertEqual(local.split(marker, 1)[1].replace('1 GiB staging budget', '8 MiB staging budget', 1),
+                         remote.split(marker, 1)[1])
         self.assertIn(local_run.MATHESIS_HANDOFF, local)
         self.assertIn('nyxid proxy request fixture-read', local)
         self.assertIn(' --stream > "$scratch"', local)

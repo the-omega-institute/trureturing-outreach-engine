@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use unicode_normalization::UnicodeNormalization;
 
 pub const CAP: usize = 8 * 1024 * 1024;
+pub const SAME_MACHINE_RELEASE_CAP: usize = 1024 * 1024 * 1024;
 // Keep time for the native build, the intent checkpoint and the CMA write.
 pub const BUILD_AND_POST_SECONDS: u64 = 12;
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -72,16 +73,37 @@ fn visit(inputs: &Value, repo: &str, receive: &mut impl FnMut(Value, bool)) {
     }
 }
 
-#[derive(Default)]
 pub struct ReleasePlan {
     pub files: BTreeMap<String, Value>,
     pub offloads: BTreeSet<String>,
     omitted: BTreeMap<String, Value>,
     paths: BTreeMap<String, String>,
+    cap: u64,
     used: u64,
 }
 
+// The default plan transfers files over the remote exec channel.
+impl Default for ReleasePlan {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            offloads: BTreeSet::new(),
+            omitted: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            cap: CAP as u64,
+            used: 0,
+        }
+    }
+}
+
 impl ReleasePlan {
+    pub fn same_machine() -> Self {
+        Self {
+            cap: SAME_MACHINE_RELEASE_CAP as u64,
+            ..Self::default()
+        }
+    }
+
     pub fn over_cap(&self) -> usize {
         self.omitted.len()
     }
@@ -122,7 +144,7 @@ impl ReleasePlan {
                 }
             } else {
                 let size = asset["bytes"].as_u64().unwrap();
-                if size > CAP as u64 - self.used {
+                if size > self.cap - self.used {
                     self.omitted.insert(path, asset);
                     continue;
                 }
@@ -523,6 +545,78 @@ mod tests {
         assert_eq!(plan.over_cap(), 2);
         assert!(plan.offloads.is_empty());
         assert!(plan.include(&asset("b", 1), repo).is_err());
+    }
+
+    fn sized_release(name: &str, bytes: usize) -> Value {
+        object([
+            ("release_tag", string("sample")),
+            ("name", string(name)),
+            ("bytes", bytes.into()),
+            ("sha256", string(sha256(name.as_bytes()))),
+        ])
+    }
+
+    #[test]
+    fn release_budgets_match_python_prompts() {
+        let source = include_str!("../../../../managed/local_run.py");
+        let mib = 1024 * 1024;
+        for (name, bytes, unit, scale) in [
+            ("REMOTE_RELEASE_BUDGET", CAP, "MiB", mib),
+            (
+                "LOCAL_RELEASE_BUDGET",
+                SAME_MACHINE_RELEASE_CAP,
+                "GiB",
+                1024 * mib,
+            ),
+        ] {
+            assert_eq!(bytes % scale, 0);
+            let definition = format!("{name} = '{} {unit}'", bytes / scale);
+            assert!(
+                source.lines().any(|line| line == definition),
+                "{definition}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_machine_plan_stages_more_than_eight_mib() {
+        let mut plan = ReleasePlan::same_machine();
+        let inputs = Value::Array(vec![
+            sized_release("a", 5 * 1024 * 1024),
+            sized_release("b", 5 * 1024 * 1024),
+        ]);
+        assert_eq!(
+            plan.include(&inputs, "fixture/repo").unwrap(),
+            ["assets/sample/a", "assets/sample/b"]
+        );
+        assert_eq!(plan.over_cap(), 0);
+    }
+
+    #[test]
+    fn remote_plan_stops_at_eight_mib() {
+        let mut plan = ReleasePlan::default();
+        let inputs = Value::Array(vec![
+            sized_release("a", 5 * 1024 * 1024),
+            sized_release("b", 3 * 1024 * 1024),
+            sized_release("c", 1),
+        ]);
+        assert_eq!(
+            plan.include(&inputs, "fixture/repo").unwrap(),
+            ["assets/sample/a", "assets/sample/b"]
+        );
+        assert_eq!(plan.over_cap(), 1);
+    }
+
+    #[test]
+    fn same_machine_plan_shares_one_gib_across_discoveries() {
+        let mut plan = ReleasePlan::same_machine();
+        let repo = "fixture/repo";
+        let first = sized_release("a", 1024 * 1024 * 1024 - 1);
+        plan.include(&first, repo).unwrap();
+        let nested = Value::Array(vec![first, sized_release("b", 2), sized_release("c", 1)]);
+        assert_eq!(plan.include(&nested, repo).unwrap(), ["assets/sample/c"]);
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.over_cap(), 1);
     }
 
     #[test]

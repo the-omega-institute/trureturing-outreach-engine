@@ -8,7 +8,7 @@ use crate::{
 };
 use outreach_canon::{Value, canonical, parse_unique, sha256};
 use outreach_core::{
-    inputs_bundle::{CAP, ReleasePlan, release_asset_id},
+    inputs_bundle::{CAP, ReleasePlan, SAME_MACHINE_RELEASE_CAP, release_asset_id},
     s,
 };
 use std::{
@@ -130,8 +130,22 @@ struct ReleaseSource<'a> {
     deadline: Instant,
 }
 
+const MIN_ASSET_BYTES_PER_SECOND: usize = 256 * 1024;
+
+fn input_deadline(now: Instant, run_deadline: Instant, asset_bytes: Option<usize>) -> Instant {
+    let transfer_seconds = asset_bytes
+        .unwrap_or(0)
+        .div_ceil(MIN_ASSET_BYTES_PER_SECOND);
+    run_deadline.min(now + Duration::from_secs(60 + transfer_seconds as u64))
+}
+
 impl ReleaseSource<'_> {
-    fn input_read(&self, gh: &mut Gh<Environment>, args: &[&str]) -> Result<Vec<u8>> {
+    fn input_read(
+        &self,
+        gh: &mut Gh<Environment>,
+        args: &[&str],
+        asset_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
         for delay in [0, 2, 5] {
             if delay > 0 {
                 transport::sleep(
@@ -141,9 +155,9 @@ impl ReleaseSource<'_> {
                 );
             }
             check_run_active(self.deadline, self.cancel)?;
-            let end = self.deadline.min(monotonic() + Duration::from_secs(60));
-            match gh.input_read(args, end) {
-                Ok(raw) if raw.len() <= CAP => return Ok(raw),
+            let end = input_deadline(monotonic(), self.deadline, asset_bytes);
+            match gh.input_read(args, end, asset_bytes) {
+                Ok(raw) if raw.len() <= asset_bytes.unwrap_or(CAP) => return Ok(raw),
                 Ok(_) => return Err(ReleaseFailure::Verification.into()),
                 Err(InputReadError::Transient) => continue,
                 Err(InputReadError::Unavailable) => return Err(ReleaseFailure::Unavailable.into()),
@@ -170,16 +184,23 @@ impl ReleaseSource<'_> {
             })
             .collect();
         let path = format!("repos/{repo}/releases/tags/{tag}");
-        let listing = self.input_read(&mut gh, &["api", &path])?;
+        let listing = self.input_read(&mut gh, &["api", &path], None)?;
         let id = std::str::from_utf8(&listing)
             .ok()
             .and_then(|raw| parse_unique(raw).ok())
             .and_then(|release| release_asset_id(&release, input))
             .ok_or(ReleaseFailure::Verification)?;
         let path = format!("repos/{repo}/releases/assets/{id}");
+        // The listing agrees with the plan. Bound the size before using it
+        // for both the allocation and the per-attempt transfer allowance.
+        let size = input["bytes"]
+            .as_u64()
+            .filter(|&bytes| bytes <= SAME_MACHINE_RELEASE_CAP as u64)
+            .ok_or(ReleaseFailure::Verification)? as usize;
         self.input_read(
             &mut gh,
             &["api", "-H", "Accept: application/octet-stream", &path],
+            Some(size),
         )
     }
 }
@@ -358,7 +379,7 @@ impl ReleaseSource<'_> {
         inputs: &Value,
         mut download: impl FnMut(&Value) -> Result<Vec<u8>>,
     ) -> Result<usize> {
-        let mut plan = ReleasePlan::default();
+        let mut plan = ReleasePlan::same_machine();
         include(&mut plan, inputs, repo)?;
         if plan.files.is_empty() {
             return Ok(plan.over_cap());

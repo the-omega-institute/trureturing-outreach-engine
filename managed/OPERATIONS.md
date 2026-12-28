@@ -1156,8 +1156,13 @@ verify them again on the worker. A configured `--timeout-seconds` includes
 staging time. With no timeout configured, same-machine staging has a
 10,800-second limit and local Codex has no time limit.
 
-Each task has one 8 MiB budget for the sum of the raw file sizes, including
-JSON offloads. The helper considers the initial paths in sorted order, then
+Same-machine runs pre-stage all selected Release files up to a safety ceiling
+of 1 GiB per task. Remote runs keep an 8 MiB budget per task for transfers
+over the exec channel. The separate CMA inputs bundle still has an 8 MiB
+archive limit.
+
+Both run modes count raw file sizes, including JSON offloads and the files
+they reference. The helper considers the initial paths in sorted order, then
 each newly verified offload's paths in sorted order. Duplicate references
 count once. Files that do not fit are left for the agent, and smaller files
 can use the remaining space. The worker reports only the number omitted as

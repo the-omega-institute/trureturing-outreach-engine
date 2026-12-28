@@ -45,17 +45,20 @@ by the contract below to result.json. Do not sign or stage control/review assets
 send or publicly publish; the host preserves selected artifacts after you finish.
 
 """
-PREAMBLE = LOCAL_RUNTIME + """Read historical pins through the named repository's Git
+# Mirror outreach_core::inputs_bundle::{CAP, SAME_MACHINE_RELEASE_CAP}, respectively.
+REMOTE_RELEASE_BUDGET = '8 MiB'
+LOCAL_RELEASE_BUDGET = '1 GiB'
+PREAMBLE = LOCAL_RUNTIME + f"""Read historical pins through the named repository's Git
 trees and Contents APIs, using the existing gh session. This replaces CMA's NyxID
 GitHub connection instructions. Use gh to download only Release inputs absent
-from this list, including those outside the shared 8 MiB staging budget.
+from this list, including those outside the shared {LOCAL_RELEASE_BUDGET} staging budget.
 """ + LOCAL_OUTPUT
 
 NYXID_READS = """Use the existing NyxID GitHub connection for GitHub API reads. Follow all pinned
 commit, tree, blob and workflow checks below. For Contents use this GET request.
 {route} "repos/$repo/contents/$path?ref=$sha"{via} --output json
 Only for Release inputs absent from this list (including files that did not
-fit the shared 8 MiB staging budget),
+fit the shared {budget} staging budget),
 use the selected proxy connection and the staging failure rules below.
 {route} "repos/$repo/releases/tags/$release_tag"{via} --output json
 Select the exact asset by name from the private repository's Release. Use its
@@ -313,7 +316,9 @@ def prompt(row, config, capacity, remote=None):
         task, count = command.subn(lambda m: f'{route} {m.group(2)}{via} --output json', task, count=3)
         require(count == 3, 'Incomplete CMA GitHub read route')
         runtime = REMOTE_RUNTIME if remote else LOCAL_RUNTIME
-        return runtime + NYXID_READS.format(route=route, via=via) + handoff + LOCAL_OUTPUT + task
+        budget = REMOTE_RELEASE_BUDGET if remote else LOCAL_RELEASE_BUDGET
+        reads = NYXID_READS.format(route=route, via=via, budget=budget)
+        return runtime + reads + handoff + LOCAL_OUTPUT + task
     return PREAMBLE + handoff + control.task_prompt(row, config.get('github'), capacity)
 
 

@@ -30,7 +30,7 @@ pub fn admission_reserve(config: &Value) -> outreach_canon::Result<u64> {
 pub fn local_queued(row: &Value, config: &Value) -> bool {
     row["state"] == "queued"
         && array(&config["sandbox_pool"]["local_kinds"]).contains(&row["kind"])
-        && crate::ingest::unstarted(row)
+        && (crate::ingest::unstarted(row) || crate::ingest::local_restart(row))
 }
 
 pub(crate) fn queued_kind(row: &Value, linked: bool) -> &str {
@@ -496,7 +496,7 @@ impl SandboxPool {
             && self.runtime["kind_groups"]
                 .get(s(&row["kind"]))
                 .is_some_and(Value::is_null)
-            && crate::ingest::unstarted(row)
+            && (crate::ingest::unstarted(row) || crate::ingest::local_restart(row))
     }
     pub fn group(&self, row: &Value) -> Value {
         if row.is_null()
@@ -510,7 +510,7 @@ impl SandboxPool {
             let linked = array(&self.runtime["correspondence"]).contains(&row["id"])
                 || self.runtime["correspondence"].get(s(&row["id"])).is_some();
             let group = &self.runtime["kind_groups"][queued_kind(row, linked)];
-            // A CMA restart can outlive its kind's group. Prefer its original
+            // A retained CMA intent can outlive its group. Prefer its original
             // group, then the ordinary route or the first owning group.
             if self.runtime["kind_groups"]
                 .get(s(&row["kind"]))
@@ -2090,6 +2090,61 @@ mod tests {
     }
 
     #[test]
+    fn local_restart_ignores_only_the_cached_prompt() {
+        let config = json(r#"{"sandbox_pool":{"local_kinds":["shortnote"],"groups":[]}}"#);
+        let pool = SandboxPool::restored(json(
+            r#"{"kind_groups":{"shortnote":null},"entries":[{"sandbox_id":"sbx_test"}],
+            "agents_per_sandbox":2,"available":["sbx_test"]}"#,
+        ));
+        let mut row = json(
+            r#"{"id":"restart","kind":"shortnote","state":"queued",
+            "data":{"prompt":"cached","execution_restart":"source-staging-1",
+            "execution_history":[{"agent_id":"agt_prior","result":{"outcome":"hold"}}]}}"#,
+        );
+        let check = |row: &Value, expected| {
+            assert_eq!(local_queued(row, &config), expected, "{row}");
+            assert_eq!(pool.local_queued(row), expected, "{row}");
+        };
+        for prompt in [string("cached"), Value::Null] {
+            row["data"]["prompt"] = prompt;
+            assert!(!crate::ingest::unstarted(&row));
+            check(&row, true);
+            assert!(!pool.has_free_slot(&row, &[]));
+            for key in [
+                "agent_id",
+                "operation_id",
+                "response_id",
+                "create_body",
+                "create_key",
+                "command_key",
+                "owned_sandbox_id",
+                "response_text",
+                "result",
+                "review",
+            ] {
+                for value in [Value::Null, string("synthetic")] {
+                    let mut retained = row.clone();
+                    retained["data"][key] = value;
+                    check(&retained, false);
+                }
+            }
+        }
+        for marker in [Value::Null, string(""), Value::Bool(false)] {
+            let mut ordinary = row.clone();
+            ordinary["data"]["execution_restart"] = marker;
+            check(&ordinary, false);
+        }
+        for state in ["running", "credit-wait", "held"] {
+            let mut active = row.clone();
+            active["state"] = string(state);
+            check(&active, false);
+        }
+        row["kind"] = string("submission");
+        check(&row, false);
+        assert!(pool.has_free_slot(&row, &[]));
+    }
+
+    #[test]
     fn local_routes_precede_correspondence_and_triage_but_keep_live_groups() {
         let config = json(
             r#"{
@@ -2120,6 +2175,9 @@ mod tests {
         let mut restarted = note.clone();
         restarted["id"] = string("restarted");
         restarted["data"] = json(r#"{"prompt":"cached","execution_restart":"runtime-lost-1"}"#);
+        assert!(pool.group(&restarted).is_null());
+        assert!(!pool.has_free_slot(&restarted, &[]));
+        restarted["data"]["create_key"] = string("original");
         assert_eq!(pool.group(&restarted), "mail");
         assert!(pool.has_free_slot(&restarted, &[]));
         assert!(pool.has_free_slot(&json(r#"{"kind":"reply","state":"queued"}"#), &[]));

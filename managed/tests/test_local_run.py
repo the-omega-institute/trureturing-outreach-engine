@@ -1,6 +1,6 @@
 """Local execution uses immutable task inputs and the coordinator's trust boundary."""
 import copy
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import hashlib
 import io
@@ -369,6 +369,247 @@ class LocalRunTests(unittest.TestCase):
         self.row = self.ledger.tasks.update(self.row['id'], 1, 'queued', {'mailbox_history': {'complete': True}})
         with self.assertRaisesRegex(ValueError, 'replace'):
             local_run.ingest(self.ledger, self.envelope(context={'mailbox_history': {}}), 'fixture-key')
+
+    def test_shortnote_restart_rebuilds_prompt_and_admits_signed_result_with_history(self):
+        tasks = self.ledger.tasks
+        config = {'sandbox_pool': {'groups': [], 'local_kinds': ['shortnote']}}
+        fresh = tasks.add(request('note-retry', kind='shortnote'))
+        result = dict(self.result, task_id=fresh['id'], outcome='hold', report='Synthetic review needed.')
+        previous = dict(executor='local-codex', local_session_id='prior-session', prompt='obsolete prompt',
+                        result=dict(result, report='Source staging unavailable: transport timeout'))
+        held = tasks.update(fresh['id'], fresh['revision'], 'held', previous)
+        data = control.execution_restart(held, dict(previous, source_staging_retries=1),
+                                         previous['prompt'], 'source-staging-1')
+        row = tasks.update(held['id'], held['revision'], 'queued', data)
+        selected, current = local_run._pool_selection(tasks, {'shortnote'}, config)
+        self.assertEqual(selected, {row['id']: row})
+        self.assertEqual(current[row['id']], dict(task_revision=row['revision'], request_hash=row['request_hash'],
+                                                  restart_sessions=['prior-session']))
+        selected, current = local_run._pool_selection(tasks, {'shortnote'}, {})
+        self.assertFalse(selected)
+        self.assertNotIn('restart_sessions', current[row['id']])
+        inventory = dict(scope='synthetic', entries=[], omitted=0)
+        with patch('managed.source_notes.call_native', return_value=inventory):
+            expected = local_run.prompt(local_run.prepare(fresh, self.ledger, config), config, None)
+            prepared = local_run.prepare(row, self.ledger, config)
+        self.assertEqual(prepared['data']['execution_history'], [previous])
+        self.assertEqual(prepared['data']['execution_restart'], 'source-staging-1')
+        self.assertEqual(local_run.prompt(prepared, config, None), expected)
+
+        def launch(task, directory, *args, **kwargs):
+            self.assertEqual((directory / 'prompt.txt').read_text(), expected)
+            event = {'type': 'thread.started', 'thread_id': 'retry-session'}
+            (directory / 'codex.jsonl').write_text(canonical(event) + '\n')
+            (directory / 'result.json').write_text(canonical(result))
+
+        directory = self.directory / 'local-runs' / fresh['id']
+        with patch.object(local_run, 'launch_codex', side_effect=launch) as worker, \
+             patch.object(control, 'review_key', return_value='fixture-key'):
+            receipt = local_run.execute(prepared, self.remote, directory, config, None)
+            self.assertEqual(local_run.execute(prepared, self.remote, directory, config, None), receipt)
+        worker.assert_called_once()
+        self.assertEqual(tasks.get(row['id']), row)
+        envelope = json.loads(self.remote.assets[receipt['asset']])
+        self.assertEqual(envelope, self.envelope(task_id=row['id'], task_revision=row['revision'],
+                                                 request_hash=row['request_hash'], session_id='retry-session',
+                                                 result=result))
+        with self.assertRaisesRegex(ValueError, 'already started'):
+            local_run.ingest(self.ledger, envelope, 'fixture-key', config={})
+        self.assertFalse(self.ledger.ingest('fixture-key', config=config))
+        admitted = tasks.get(row['id'])
+        self.assertEqual(admitted['state'], 'held')
+        self.assertEqual(admitted['data'], dict(data, executor='local-codex', local_session_id='retry-session',
+                                                result=result))
+        self.assertEqual(local_run.ingest(self.ledger, envelope, 'fixture-key', config=config), admitted)
+
+    def test_list_only_widens_configured_local_kinds_and_still_works_offline(self):
+        tasks = self.ledger.tasks
+        note = tasks.add(request('retry', kind='shortnote'))
+        tasks.update(note['id'], note['revision'], 'queued', dict(prompt=None, execution_restart='retry-1'))
+        fresh = tasks.add(request('fresh', kind='shortnote'))
+        for kinds, expected in [(['shortnote'], [note['id'], fresh['id']]), (['reply'], [fresh['id']]),
+                                (None, [fresh['id']])]:
+            config = {'sandbox_pool': {'local_kinds': kinds}}
+            with self.subTest(kinds=kinds), patch.object(control, 'Releases', return_value=self.remote), \
+                 patch.object(control, 'load_config', return_value=config,
+                              side_effect=FileNotFoundError if kinds is None else None), \
+                 patch.object(local_run, 'snapshot', return_value=nullcontext(self.ledger)), \
+                 redirect_stdout(io.StringIO()) as output:
+                local_run.main(['list', '--kinds', 'shortnote'])
+                self.assertCountEqual([line.split('\t')[0] for line in output.getvalue().splitlines()], expected)
+
+    def test_restart_never_reuses_an_unbound_or_unverified_receipt(self):
+        row = self.ledger.tasks.add(request('note', kind='shortnote'))
+        prior = dict(task_id=row['id'], request_hash=row['request_hash'], task_revision=row['revision'])
+        history = [dict(executor='local-codex', local_session_id='prior', prompt='private prompt')]
+        data = dict(prompt=None, execution_restart='source-staging-1', execution_history=history)
+        retry = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
+        config = {'sandbox_pool': {'local_kinds': ['shortnote']}}
+        staged = self.directory / 'staged.json'
+        staged.write_text('{}')
+        binding = self.directory / 'binding.json'
+
+        def refuse(command, **options):
+            self.assertEqual(command, [str(local_run.NATIVE)])
+            self.assertEqual(options['cwd'], self.directory)
+            expected = dict(prior, action='prepare-restart', task_revision=retry['revision'], restart_sessions=['prior'])
+            self.assertEqual(json.loads(options['input']), expected)
+            with (self.directory / '.lock').open('a') as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return SimpleNamespace(returncode=1)
+
+        with patch.object(local_run.subprocess, 'run', side_effect=refuse) as native, \
+             patch.object(local_run, 'launch_codex') as worker:
+            with self.assertRaisesRegex(ValueError, 'binding is missing'):
+                local_run.execute(retry, self.remote, self.directory, config, None)
+            binding.write_text(canonical(prior))
+            with self.assertRaisesRegex(ValueError, 'obsolete'):
+                local_run.execute(retry, self.remote, self.directory, {}, None)
+            native.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'obsolete'):
+                local_run.execute(retry, self.remote, self.directory, config, None)
+            native.assert_called_once()
+            worker.assert_not_called()
+        self.assertEqual(binding.read_text(), canonical(prior))
+        self.assertEqual(staged.read_text(), '{}')
+
+    def test_local_release_inputs_reach_codex_before_any_proxy_read(self):
+        raw = b'%PDF-synthetic\x00\xff'
+        ref = dict(release_tag='fixture-tag', name='example.pdf', bytes=len(raw),
+                   sha256=hashlib.sha256(raw).hexdigest())
+        path = 'assets/fixture-tag/example.pdf'
+        offload = canonical({'fields': {'request.inputs.previous_result': {'artifacts': [ref]}}}).encode()
+        stub = dict(offloaded=True, asset='example.json', release_tag='fixture-tag', bytes=len(offload),
+                    sha256=hashlib.sha256(offload).hexdigest())
+        manifest = [dict(tag=stub['release_tag'], name=stub['asset'], path='assets/fixture-tag/example.json',
+                         bytes=len(offload), sha256=stub['sha256']),
+                    dict(tag=ref['release_tag'], name=ref['name'], path=path, bytes=len(raw), sha256=ref['sha256'])]
+        reply = request(kind='reply')
+        reply['policy_revision'] = 'b' * 40
+        reply['inputs']['selected'] = [ref, dict(ref, name='over.pdf', bytes=8 * 1024 * 1024 + 1)]
+        self.row.update(kind='reply', request=reply, request_hash=digest(reply))
+        self.result.update(outcome='no-reply', routing=dict(mail='none', questions=[], independent_submission=None))
+        data = self.row['data']
+        data.update(thread_inputs={'thread': [{'attachments': [ref]}]},
+                    mailbox_history={'messages': [{'attachments': [ref]}]},
+                    sibling_inventory={'entries': [ref]}, prompt_offload=stub)
+        prompt = self.directory / 'prompt.txt'
+        prompt.write_text('LOCAL RUNTIME:\nOld prompt without a manifest.\n')
+        marker = 'PRE-STAGED RELEASE INPUTS\n'
+        cancel = self.directory / 'stop'
+
+        def stage(command, **kwargs):
+            self.assertEqual(command, [str(local_run.NATIVE)])
+            self.assertEqual(kwargs['cwd'], self.directory)
+            self.assertTrue(kwargs['pass_fds'])
+            self.assertNotIn('OUTREACH_REVIEW_KEY', kwargs['env'])
+            self.assertNotIn('OUTREACH_REVIEW_KEY_FILE', kwargs['env'])
+            job = json.loads(kwargs['input'])
+            self.assertEqual(job['action'], 'stage-local-inputs')
+            self.assertEqual(job['release_repo'], self.remote.repo)
+            self.assertEqual(job['release_inputs'], [reply['inputs'], data['thread_inputs'],
+                                                     data['mailbox_history'], data['sibling_inventory'],
+                                                     data['prompt_offload']])
+            self.assertEqual(job['cancel'], str(cancel))
+            self.assertNotIn('argv', job)
+            self.assertNotIn('service', job)
+            self.assertIn(marker + '[]\n', prompt.read_text())
+            self.assertFalse((self.directory / 'codex.jsonl').exists())
+            target = self.directory / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(raw)
+            (target.parent / stub['asset']).write_bytes(offload)
+            prompt.write_text(prompt.read_text().replace(marker + '[]', marker + canonical(manifest), 1))
+            return subprocess.CompletedProcess(command, 0, '{"over_cap":1}', '')
+
+        def launch(command, **kwargs):
+            self.assertEqual(command[:2], ['codex', 'exec'])
+            self.assertEqual((self.directory / path).read_bytes(), raw)
+            text = prompt.read_text()
+            self.assertEqual(json.loads(text.split(marker, 1)[1].splitlines()[0]), manifest)
+            self.assertIn('verify and use each listed file', text)
+            self.assertIn('nyxid proxy request', text)
+            self.assertNotIn('existing gh session', text)
+            kwargs['stdout'].write('{"type":"thread.started","thread_id":"fixture-session"}\n')
+            (self.directory / 'result.json').write_text(canonical(self.result))
+            return Mock()
+
+        with patch.dict(os.environ, OUTREACH_REVIEW_KEY='fixture-key', OUTREACH_REVIEW_KEY_FILE='private'), \
+             patch.object(subprocess, 'run', side_effect=stage) as native, \
+             patch.object(subprocess, 'Popen', side_effect=launch) as codex, \
+             patch.object(local_run, 'wait_local', return_value=0), \
+             patch.object(control, 'review_key', return_value='fixture-key'), redirect_stderr(io.StringIO()) as log:
+            receipt = local_run.execute(self.row, self.remote, self.directory, {}, None, cancel=cancel)
+            self.assertEqual(local_run.execute(self.row, self.remote, self.directory, {}, None), receipt)
+        native.assert_called_once()
+        codex.assert_called_once()
+        self.assertEqual(log.getvalue(), 'Release inputs over-cap=1\n')
+
+    def test_local_and_remote_prompts_share_the_release_contract(self):
+        self.row.update(kind='mathesis', request=request(kind='mathesis'))
+        config = {'github': {'service': 'fixture-read', 'user_service_id': 'synthetic'}}
+        legacy = local_run.prompt(self.row, config, None)
+        self.assertIn(local_run.STAGED_RELEASE_INPUTS, legacy)
+        self.assertIn(local_run.MATHESIS_HANDOFF, legacy)
+        self.assertIn('existing gh session', legacy)
+        self.row['request']['policy_revision'] = 'b' * 40
+        local = local_run.prompt(self.row, config, None)
+        remote = local_run.prompt(self.row, config, None, {'service': 'fixture'})
+        marker = 'PRE-STAGED RELEASE INPUTS\n'
+        self.assertEqual(local.count(marker), 1)
+        self.assertEqual(local.split(marker, 1)[1], remote.split(marker, 1)[1])
+        self.assertIn(local_run.MATHESIS_HANDOFF, local)
+        self.assertIn('nyxid proxy request fixture-read', local)
+        self.assertIn(' --stream > "$scratch"', local)
+
+    def test_local_release_digest_failure_stops_before_codex(self):
+        self.row['data']['mailbox_history'] = {'attachments': [
+            dict(release_tag='fixture-tag', name='example.pdf', bytes=3, sha256=hashlib.sha256(b'abc').hexdigest())]}
+        attempt = {}
+        failure = subprocess.CompletedProcess([], 3, '', 'fixture diagnostic\nRelease input verification failed\n')
+        with patch.object(subprocess, 'run', return_value=failure) as native, \
+             patch.object(subprocess, 'Popen', side_effect=AssertionError('Codex started')) as codex, \
+             self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input verification failed$'):
+            local_run.execute(self.row, self.remote, self.directory, {}, None, attempt=attempt)
+        self.assertEqual(attempt['stage'], 'inputs')
+        native.assert_called_once()
+        codex.assert_not_called()
+        for name in ('codex.jsonl', 'result.json', 'staged.json'):
+            self.assertFalse((self.directory / name).exists())
+
+    def test_local_without_release_descriptors_needs_no_native_staging(self):
+        self.row['request']['inputs'] = {'instructions': 'Read the selected thread.'}
+        self.row['data']['thread_inputs'] = {'thread': [{'from': 'sender@example.invalid'}]}
+        with (self.directory / '.lock').open('a') as lock, patch.object(subprocess, 'run') as native, \
+             patch.object(subprocess, 'Popen') as codex, patch.object(local_run, 'wait_local', return_value=0):
+            local_run.launch_codex(self.row, self.directory, None, None, None, lock, {})
+        native.assert_not_called()
+        codex.assert_called_once()
+        self.assertFalse((self.directory / 'assets').exists())
+
+    def test_local_staging_observes_cancellation_and_the_codex_deadline(self):
+        self.row['data']['thread_inputs'] = {'attachments': [
+            dict(release_tag='fixture-tag', name='example.pdf', bytes=3, sha256=hashlib.sha256(b'abc').hexdigest())]}
+        cancel = self.directory / 'stop'
+        with (self.directory / '.lock').open('a') as lock, \
+             patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as native, \
+             patch.object(subprocess, 'Popen') as codex, patch.object(local_run, 'wait_local', return_value=0) as wait:
+            def launch():
+                local_run.launch_codex(self.row, self.directory, None, 10, cancel, lock, {},
+                                       release_repo=self.remote.repo)
+            with patch.object(local_run.time, 'monotonic', side_effect=[100, 107]):
+                launch()
+            self.assertEqual(wait.call_args.args[2], 3)
+            with patch.object(local_run.time, 'monotonic', side_effect=[100, 110]), \
+                 self.assertRaisesRegex(ValueError, 'timed out'):
+                launch()
+            def interrupt(*args, **kwargs):
+                cancel.touch()
+                return subprocess.CompletedProcess([], 0, '', '')
+            native.side_effect = interrupt
+            with self.assertRaisesRegex(ValueError, 'interrupted'):
+                launch()
+        codex.assert_called_once()
 
     def test_executor_logs_pid_session_and_reuses_staged_result_without_second_process(self):
         pid = os.getpgrp() + 2

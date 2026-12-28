@@ -1390,7 +1390,7 @@ impl<'a> Replay<'a> {
             )?;
         } else {
             require(
-                ["queued", "credit-wait"].contains(&s(&row["state"])) && unstarted(&row),
+                local_executable(&row, &self.environment.config),
                 "Local result admission rejected: task already started or has a result",
             )?;
         }
@@ -1829,6 +1829,35 @@ pub fn unstarted(row: &Value) -> bool {
     }
     !keys.iter().any(|k| row["data"].get(k).is_some())
 }
+
+/// A cached prompt (including null after a local hold) is not a CMA intent.
+pub(crate) fn local_restart(row: &Value) -> bool {
+    let data = &row["data"];
+    if row["state"] != "queued"
+        || !truth(&data["execution_restart"])
+        || data.get("prompt").is_none()
+    {
+        return false;
+    }
+    // Reuse the exact handle set without cloning prompts or execution history.
+    // Once prompt is removed, unstarted only checks key presence.
+    let mut remaining = object([]);
+    for (key, _) in data.as_object().into_iter().flatten() {
+        if key != "prompt" {
+            remaining[key.as_str()] = Value::Null;
+        }
+    }
+    unstarted(&object([
+        ("kind", row["kind"].clone()),
+        ("data", remaining),
+    ]))
+}
+
+fn local_executable(row: &Value, config: &Value) -> bool {
+    (matches!(s(&row["state"]), "queued" | "credit-wait") && unstarted(row))
+        || crate::sandbox_pool::local_queued(row, config)
+}
+
 /// Sort rows by declared primary key and replace time values with their global
 /// dense rank. Equal times remain equal; every cross-table ordering is checked.
 pub fn logical_dump(mut tables: Value) -> Result<Value> {
@@ -1923,6 +1952,58 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 mod revision_tests {
     use super::*;
     const REDERIVE_KEY: &[u8] = b"synthetic-key";
+
+    #[test]
+    fn local_result_accepts_a_prompt_only_restart_once_and_keeps_history() -> Result<()> {
+        use outreach_canon::{parse, sign_envelope};
+        let env = Environment {
+            config: parse(r#"{"sandbox_pool":{"local_kinds":["shortnote"]}}"#)?,
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let mut request = parse(
+            r#"{"schema_version":1,"id":"note","kind":"shortnote","owner":"fixture","inputs":{}}"#,
+        )?;
+        request["source_revision"] = string("a".repeat(40));
+        request["workflow_hash"] = string("b".repeat(64));
+        replay.add_task(&request)?;
+        let fresh = replay.task(&request["id"])?;
+        let data = parse(
+            r#"{"prompt":"cached","execution_restart":"source-staging-1",
+            "execution_history":[{"executor":"local-codex","local_session_id":"prior"}]}"#,
+        )?;
+        replay.update(&fresh, "queued", data.clone())?;
+        let row = replay.task(&request["id"])?;
+        assert!(!unstarted(&row));
+        assert!(local_executable(&row, &env.config));
+        assert!(!local_executable(&row, &object([])));
+        for key in ["agent_id", "create_key"] {
+            let mut retained = row.clone();
+            retained["data"][key] = string("original");
+            assert!(!local_executable(&retained, &env.config));
+        }
+        let mut envelope = parse(
+            r#"{"schema_version":1,"task_id":"note","executor":"local-codex",
+            "session_id":"retry","context":{},"result":{"schema_version":1,"task_id":"note",
+            "outcome":"hold","report":"Synthetic review needed.","artifacts":[],"packet":null}}"#,
+        )?;
+        envelope["task_revision"] = row["revision"].clone();
+        envelope["request_hash"] = row["request_hash"].clone();
+        let signed = sign_envelope(&envelope, REDERIVE_KEY)?;
+        replay.local_result(&signed, REDERIVE_KEY)?;
+        let admitted = replay.task(&row["id"])?;
+        assert_eq!(admitted["state"], "held");
+        assert_eq!(admitted["data"]["result"], signed["result"]);
+        assert_eq!(admitted["data"]["local_session_id"], "retry");
+        for key in ["execution_restart", "execution_history"] {
+            assert_eq!(admitted["data"][key], data[key]);
+        }
+        replay.local_result(&signed, REDERIVE_KEY)?;
+        assert_eq!(replay.task(&row["id"])?, admitted);
+        Ok(())
+    }
 
     fn reopen_envelope(note: &Value) -> Result<Value> {
         reopen_with_reason(note, "Credit the invented lemma.")

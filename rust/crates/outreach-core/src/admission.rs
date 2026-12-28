@@ -358,15 +358,20 @@ pub(crate) fn local_probe(block: &Value, row: &Value, config: &Value) -> Option<
 }
 
 #[test]
-fn local_cma_probe_is_reserved_until_a_hold_prevents_progress() {
+fn local_probe_releases_restarts_and_holds_but_keeps_cma_intents() {
     let block = outreach_canon::parse(r#"{"probe_task":"retry","since":1}"#).unwrap();
     let config =
         outreach_canon::parse(r#"{"sandbox_pool":{"local_kinds":["shortnote"]}}"#).unwrap();
     let mut row = outreach_canon::parse(
         r#"{"id":"retry","kind":"shortnote","state":"queued",
-        "data":{"create_key":"original"}}"#,
+        "data":{"execution_restart":"source-staging-1","prompt":null}}"#,
     )
     .unwrap();
+    let released = local_probe(&block, &row, &config).unwrap();
+    assert!(released["probe_task"].is_null());
+    assert_eq!(released["since"], 1);
+    assert_eq!(local_probe(&block, &row, &crate::object([])), None);
+    row["data"]["create_key"] = string("original");
     assert_eq!(local_probe(&block, &row, &config), None);
     row["state"] = string("held");
     let released = local_probe(&block, &row, &config).unwrap();
@@ -1080,10 +1085,10 @@ pub fn admit(
                 continue;
             }
         }
-        let prepared = if local {
-            bind_queued(replay, &row, workflows, local_repins < WORKFLOW_REPIN_LIMIT)?
-        } else if fresh {
-            bind_queued(replay, &row, workflows, true)?
+        // A prompt-only restart can be local without being eligible for repinning.
+        let prepared = if fresh {
+            let can_repin = !local || local_repins < WORKFLOW_REPIN_LIMIT;
+            bind_queued(replay, &row, workflows, can_repin)?
         } else {
             Some(row)
         };
@@ -1165,6 +1170,49 @@ mod paper_contact_tests {
             self.0 += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn local_restart_passes_queued_gates_without_repin_or_claim() -> Result<()> {
+        let env = Environment {
+            config: outreach_canon::parse(
+                r#"{"max_active":1,"kinds":{"shortnote":true},
+                "sandbox_pool":{"groups":[],"local_kinds":["shortnote"]}}"#,
+            )?,
+            tables: object([]),
+            workflow: &|_| Ok(string("b".repeat(64))),
+        };
+        let mut replay = Replay::new(object([]), 0, 1.0, &env, &|_| Ok(vec![]));
+        replay.restore()?;
+        let request = object([
+            ("schema_version", 1.into()),
+            ("id", string("retry")),
+            ("kind", string("shortnote")),
+            ("owner", string("fixture")),
+            ("source_revision", string("a".repeat(40))),
+            ("workflow_hash", string("b".repeat(64))),
+            ("inputs", object([])),
+        ]);
+        replay.add_task(&request)?;
+        let fresh = replay.task(&request["id"])?;
+        let data = object([
+            ("prompt", Value::Null),
+            ("execution_restart", string("source-staging-1")),
+        ]);
+        replay.update(&fresh, "queued", data)?;
+        let restart = replay.task(&request["id"])?;
+        let mut gates = Slots(0);
+        let claims = admit(
+            &mut replay,
+            &mut Pins,
+            &mut gates,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )?;
+        assert!(claims.is_empty());
+        assert_eq!(gates.0, 1);
+        assert_eq!(replay.task(&request["id"])?, restart);
+        Ok(())
     }
 
     #[test]

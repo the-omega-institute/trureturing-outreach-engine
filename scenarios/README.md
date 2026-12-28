@@ -119,7 +119,7 @@ The local 300-note variant re-pins eight requests, preserves queue positions
 and claims none. Local checks alternate letters with other rows for at most
 32 visits. Cases cover the tick reserve and independent cursor wraparound,
 including the newest first contact on the fourth tick through 50 letters.
-Other local cases cover a CMA restart with a cached prompt,
+Other local cases cover a restart that stays local with only a cached prompt,
 supersession by a later answer and two first-contact holds before mailbox reads.
 Nine synthetic chain cases include a PASSed note's firstcontact and Mathesis
 children competing with fresh short notes and registered revisions. They check

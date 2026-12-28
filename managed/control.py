@@ -888,7 +888,7 @@ class Ledger:
                     resolve(self,value,review_secret)
                 elif name.startswith('local-result-'):
                     from .local_run import ingest
-                    ingest(self,value,review_secret)
+                    ingest(self,value,review_secret,config=config)
                 elif review_secret:
                     if name.startswith('submission-review-'):self.tasks.request_submission_review(value,review_secret)
                     elif name.startswith('decision-'):self.tasks.decision(value,review_secret)
@@ -3736,7 +3736,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
         if not routes or not credit.block or not credit.block.get('probe_task'):return
         probe = next((r for r in current_rows() if r['id'] == credit.block['probe_task']), None)
         if probe and local_kind(probe['kind'], routes) and probe['state'] not in ACTIVE:
-            # Only key presence and the execution restart flag enter unstarted().
+            # Local routing needs handle presence and the truth of execution_restart.
             task = {k: probe[k] for k in ('id', 'state', 'kind')}
             task['data'] = {k: bool(v) for k, v in probe['data'].items()}
             released = sandbox_lifecycle.native('local-probe', block=credit.block, task=task,

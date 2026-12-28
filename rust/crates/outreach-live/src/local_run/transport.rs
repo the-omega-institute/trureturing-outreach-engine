@@ -98,7 +98,7 @@ fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn sleep(delay: Duration, cancel: Option<&Path>) {
+pub(super) fn sleep(delay: Duration, cancel: Option<&Path>) {
     if let Some(path) = cancel {
         wait(path, delay);
     } else {

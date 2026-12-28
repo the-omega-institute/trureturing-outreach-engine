@@ -1144,21 +1144,38 @@ Same-machine tasks with a pinned `policy_revision` also use NyxID for
 GitHub reads and get the corresponding local directory. Tasks using the
 local `gh` preamble and the separate letter polish get no additional root.
 
-The local worker uses its authenticated `gh` session to stage selected private
-Release files at `assets/<tag>/<name>`. Each task has one 8 MiB budget for
-the sum of the raw file sizes, including JSON offloads. The worker considers
-the initial paths in sorted order, then each newly verified offload's paths
-in sorted order. Duplicate references count once. Files that do not fit
-are left for the agent, and smaller files can use the remaining space.
-The worker reports only the number omitted as `Release inputs over-cap=N`.
-It verifies exact size and SHA-256 locally and remotely. The remote prompt
-lists the staged files and requires verification before use. A listed file
-that fails verification requires a hold.
+Before either same-machine or remote Codex starts, `outreach-local-run`
+uses the operator's authenticated `gh` session to fetch selected private
+Release files. It checks `request.inputs`, `thread_inputs`, `mailbox_history`,
+`sibling_inventory` and `prompt_offload`, including references inside verified
+JSON offloads. It verifies the exact byte count and SHA-256 before installing
+each file at `assets/<tag>/<name>` in the Codex run directory. Same-machine
+runs write directly under `local-runs/<task-id>/` and can reuse a file after
+rechecking it. Remote runs transfer the bytes over the exec channel and
+verify them again on the worker. A configured `--timeout-seconds` includes
+staging time. With no timeout configured, same-machine staging has a
+10,800-second limit and local Codex has no time limit.
 
-The remote prompt uses sequential GitHub API reads through NyxID for pinned
-commits, trees, Contents, blobs and unlisted Release inputs, including files
-that exceeded the remaining budget. After resolving the exact Release asset
-ID, use the selected connection and its configured user service ID when present.
+Each task has one 8 MiB budget for the sum of the raw file sizes, including
+JSON offloads. The helper considers the initial paths in sorted order, then
+each newly verified offload's paths in sorted order. Duplicate references
+count once. Files that do not fit are left for the agent, and smaller files
+can use the remaining space. The worker reports only the number omitted as
+`Release inputs over-cap=N`.
+
+A missing selected asset, an unexpected response size or a SHA-256 mismatch
+stops launch with `ReleaseInputError` at stage `inputs`. Both modes list
+verified files under `PRE-STAGED RELEASE INPUTS` in `prompt.txt`. Codex must
+recheck and use those files before trying any Release reads. If a listed
+file is missing or invalid at that point, return a
+`Source staging incomplete:` hold.
+
+Remote runs and same-machine runs with a pinned `policy_revision` use
+sequential NyxID GitHub API reads for pinned commits, trees, Contents, blobs
+and unlisted Release inputs, including files that exceeded the remaining
+budget. Same-machine runs without that pin use the existing `gh` session
+for those reads. For a NyxID asset read, resolve the exact Release asset ID
+and use the selected connection and its configured user service ID when present.
 
 ```sh
 nyxid proxy request "$CONNECTION" "repos/$repo/releases/assets/$asset_id" \
@@ -1172,7 +1189,7 @@ without `--stream` is invalid, including for JSON and text. It can alter
 binary bytes or append a newline. Verify size and SHA-256 before using the
 asset. Never follow a browser download link or forward a credential.
 
-The native executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
+The remote executor uses `nyxid ssh exec <service> --principal <principal> -- <command>`
 without forwarded stdin. On 18 December 2026, NyxID accepted a final command
 of 8,192 characters and rejected 8,193 with HTTP 400 and code 1008.
 The executor counts UTF-8 bytes conservatively, including the `sh -c` wrapper,
@@ -1186,10 +1203,10 @@ literally. The patterns observed on 18 December 2026 were `dd if=`, `mkfs`,
 `shutdown`, `reboot`, `halt`, `init 0`, `rm -rf /` and `:(){ :|:& };:`.
 For example, a task ID containing `xHaLtx` matches `halt`. The executor rejects
 blocked IDs, remote roots and launch arguments locally before reservation.
-It checks every initially selected Release tag and filename before reserving
-the run. It checks each batch discovered in a verified JSON offload before
-requesting any member of that batch. A match stops staging and records
-the fixed reason `Release input path contains a blocked pattern`.
+Both modes check every selected Release tag and filename before fetching
+any member of a batch, including each batch discovered in a verified JSON
+offload. Remote runs check the initial batch before reservation. A match
+stops staging with `Release input path contains a blocked pattern`.
 The pool reports and skips affected task IDs before probing memory, leaving
 other workers running. The server list can grow. Keep `BLOCKED_PATTERNS`
 in `local_run/transport.rs` in sync with
@@ -1224,7 +1241,7 @@ the original random owner, destination and binding digests, revision,
 deadline and recovery state. The helper records the PID once known. Keep
 this file private. Never recreate it from a remote lock.
 
-The executor uploads each selected Release file separately. While a surviving
+The remote executor uploads each selected Release file separately. While a surviving
 worker holds the local task lock, a restarted pool leaves the reservation
 alone and counts the occupied slot without charging a failure. An eligible
 pre-launch restart can reuse a verified file or resume a partial upload
@@ -1263,9 +1280,20 @@ executor verifies the digest and reuses the saved result, including the
 original decision to apply or skip letter polish and any registry changes.
 It rechecks artifacts and stages the signed result under its content hash.
 A changed identity stops the retry. A `staged.json` receipt prevents a second
-submission. For older downloads without `parsed.json`, the first retry
-normalizes the download and checks any existing digest before saving the
-cache. Keep these files, `codex.jsonl`, `context.json` and `deliverables/` together.
+submission for that revision. For older downloads without `parsed.json`, the
+first retry normalizes the download and checks any existing digest before
+saving the cache. Keep these files, `codex.jsonl`, `context.json` and
+`deliverables/` together.
+
+When the coordinator queues an execution restart for a local kind, the executor
+can reuse the same task directory after it reconciles any remote reservation.
+Under the task lock it checks that the older binding has the same task ID and
+request hash and that the ledger archived the previous local session in
+`execution_history`. If there is a staging receipt, the executor checks its
+digest against the signed result. It moves the receipt, inputs and outputs into
+`obsolete-*/`, leaves the attempt records in place and builds the prompt from
+the current task and its pinned inputs. The coordinator keeps the history and
+`execution_restart` when it admits the new signed result.
 
 To deliberately rerun an unstaged task, stop the pool and remove
 `result.json` only after confirming that a new execution is needed. Before
@@ -1284,7 +1312,9 @@ the coordinator to replace a queued legacy short-note request before launch.
 
 The pool refreshes its selection when slots open. On the restored snapshot,
 `pool` and `list` read task payloads for `queued` and `credit-wait` rows of the
-requested kinds. The usual unstarted and legacy pin checks still apply.
+requested kinds. Unstarted tasks and eligible queued restarts of local kinds
+can run after the usual legacy pin checks. Without a routing configuration,
+`list` shows only tasks that already qualify as unstarted.
 `list --failed-local` reads failed rows and checks the suggested exit.
 `run` looks up each requested ID and follows registered revision continuations
 unless `--takeover` targets the failed task itself. For reservation recovery,
@@ -1331,7 +1361,9 @@ at least about five minutes of the shared channel at the default 500 ms
 spacing. A larger package or a missing or invalid selected file starts a
 fresh execution with the repair paragraph. The direct local runner
 can give the original Codex session one repair turn within the remaining
-attempt timeout, followed by normal validation.
+attempt timeout, followed by normal validation. It rebuilds the prompt and
+stages the Release inputs using the draft's saved `context.json` before
+resuming that session.
 The ordinary three-failure limit still applies to pool attempts.
 
 Local Graph access retries transient cache, network and silent sign-in
@@ -1393,8 +1425,9 @@ macOS OSStatus as `keychain_status` when available. A failed subprocess fallback
 adds `fallback` with a value of `timeout`, `exit`, or `invalid_output`. A successful
 fallback emits `{"fallback":"ok"}` on stderr. The child sends its diagnostics to
 the null device. Microsoft sign-in failures
-include the validated `msal_error` code when available. The stage identifies preparation (`prepare`),
-remote execution or transfer (`remote`), session and result parsing (`parse`),
+include the validated `msal_error` code when available. The stage identifies
+preparation (`prepare`), Release input staging (`inputs`), Codex execution
+or remote transfer (`remote`), session and result parsing (`parse`),
 validation and artifact upload or readback (`preserve`), signing and submission
 (`stage`), or unconfirmed remote cleanup (`cleanup`). The private marker
 contains the stage, exception class and a bounded one-line `message`. It keeps
@@ -2248,16 +2281,20 @@ local and `research` is enabled, include `research` in `local_kinds` too.
 Research triage uses the reply group on CMA, so validation rejects a grouped
 research route when replies are local.
 
-Only queued, unstarted tasks take the local route. Their original kind takes
+For a kind in `local_kinds`, queued work stays local when it is unstarted or
+when `execution_restart` is set and the only remaining execution handle is
+`prompt`. A local hold can leave that field null. Handles archived in
+`execution_history` do not count as current handles. The original kind takes
 precedence over `prioritize_correspondence_notes` and research triage routing.
-They use no CMA slots, quota shares, admission turns or credit probes. The
+Local tasks use no CMA slots, quota shares, admission turns or credit probes. The
 coordinator still supersedes covered answer continuations, checks paper and
 lineage restrictions and records blocked work as `held` with a reason. It
-repairs stale, mismatched or unavailable workflow pins against the current
-verified binding without waiting for a slot. Up to eight local requests can
+repairs stale, mismatched or unavailable workflow pins on unstarted rows
+against the current verified binding without waiting for a slot. Local routing
+does not widen eligibility for re-pinning. Up to eight local requests can
 be re-pinned per tick. Their successors inherit queue order and remain local.
 
-Each unpaused tick checks up to 32 distinct queued, unstarted rows across all
+Each unpaused tick checks up to 32 distinct locally routed rows across all
 enabled local kinds. It alternates letters (`reply`, `research` and
 `firstcontact`) with other rows, starting with a letter. When both groups
 have work, letters get up to 16 checks and other rows get the remaining
@@ -2280,7 +2317,7 @@ with no visits keeps its cursor. Checking every row in a group in one tick
 clears its cursor. With no local candidates, including after removal of
 `local_kinds`, the coordinator clears both cursors.
 
-The tick reports the whole queued, unstarted local backlog, including rows
+The tick reports the whole locally routed backlog, including rows
 outside the 32-row window. `waiting-repin` counts every row whose workflow hash
 differs from the current hash for its kind, plus any checked rows still waiting
 for a verified binding. `queued` counts the remaining rows. The log omits zero
@@ -2295,13 +2332,20 @@ local-kinds waiting-repin=32 kinds=shortnote
 Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontact`
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
 
+A queued restart with a truthy `execution_restart` runs on the local executor
+when its kind is in `sandbox_pool.local_kinds` and the cached prompt is the
+only remaining execution handle. Earlier handles are archived in
+`execution_history`. Production restart labels are `rate-limit-N`, `network-N`
+and `source-staging-N`. A current result or review still prevents local execution.
+
 Existing CMA executions continue through provisioning, collection and cleanup.
-A retry queued with an execution handle stays on CMA. A retained creation
-intent keeps its idempotency key and payload. Restarts use the saved
+A retry that retains a CMA handle, including an uncertain creation or
+admission intent, stays on CMA. A retained creation intent keeps its
+idempotency key and payload. CMA retries use the saved
 `pool_group` when available, then the ordinary reply route if applicable,
 then the first owning group. With no groups the pool is ungrouped. Normal
 capacity limits still apply. Returning a kind to a group and removing it from
-`local_kinds` makes its unstarted queue eligible for CMA again.
+`local_kinds` makes both fresh tasks and queued restarts eligible for CMA again.
 
 CMA auto-pauses a Sandbox after about 15 minutes without an Agent turn. When
 health observes `paused` with a retained revive intent, it clears that intent so

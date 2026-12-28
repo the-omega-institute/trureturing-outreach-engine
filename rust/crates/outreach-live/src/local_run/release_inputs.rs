@@ -1,7 +1,7 @@
 //! Private, regular Release files in the owned run, separate from the pinned
 //! Git checkout and from the result channel. No provider text leaves this port.
 use super::transfer::{DECODE_HEX, hex};
-use super::{Exec, Result, Run, monotonic, transport};
+use super::{Exec, Result, Run, check_run_active, monotonic, transport};
 use crate::{
     credentials::Environment,
     github::{Gh, InputReadError},
@@ -140,7 +140,7 @@ impl ReleaseSource<'_> {
                     self.cancel,
                 );
             }
-            transport::check_budget(self.deadline, self.cancel)?;
+            check_run_active(self.deadline, self.cancel)?;
             let end = self.deadline.min(monotonic() + Duration::from_secs(60));
             match gh.input_read(args, end) {
                 Ok(raw) if raw.len() <= CAP => return Ok(raw),
@@ -374,7 +374,12 @@ impl ReleaseSource<'_> {
         plan: ReleasePlan,
         install: impl FnMut(&Value) -> Result<Option<Vec<u8>>>,
     ) -> Result<usize> {
-        self.install_plan(repo, plan, install).map_err(|e| {
+        check_run_active(self.deadline, self.cancel).map_err(ReleaseFailure::Transfer)?;
+        let result = self.install_plan(repo, plan, install);
+        // A final GitHub read or remote call can exhaust the run deadline
+        // without another retry to check it. Only call timeouts are transient.
+        check_run_active(self.deadline, self.cancel).map_err(ReleaseFailure::Transfer)?;
+        result.map_err(|e| {
             if e.is::<ReleaseFailure>() {
                 e
             } else {

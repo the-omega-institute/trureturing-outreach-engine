@@ -365,6 +365,21 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
         self.assertEqual(self.state('credit_block')['probe_task'], 'mail')
 
+    def test_prompt_only_restart_requires_an_explicit_local_route(self):
+        other = {'sandbox_pool': {'local_kinds': ['mathesis']}}
+        config = {'sandbox_pool': {'local_kinds': ['shortnote', 'reply', 'research']}}
+        for kind in ('shortnote', 'reply', 'research'):
+            with self.subTest(kind=kind):
+                row = self.queue('restart-' + kind, kind)
+                self.assertTrue(local_run.executable(row))
+                restarted = dict(row, data=dict(prompt='cached prompt', execution_restart='network-1'))
+                self.assertFalse(local_run.executable(restarted))
+                self.assertFalse(local_run.selection([restarted], {kind}))
+                with self.assertRaisesRegex(ValueError, 'already'):
+                    local_run.target([restarted], row['id'])
+                self.assertFalse(local_run.executable(restarted, config=other))
+                self.assertTrue(local_run.executable(restarted, config=config))
+
     def test_prompt_only_restart_is_local_without_changing_unstarted(self):
         row = self.queue('restart', 'shortnote')
         data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
@@ -374,14 +389,13 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         routes = {'shortnote': None, 'reply': 'mail'}
         self.assertFalse(unstarted(row))
         self.assertTrue(local_queued(row, routes))
-        self.assertTrue(local_run.executable(row))
         self.assertTrue(local_run.executable(row, config=self.cfg))
-        self.assertEqual(local_run.selection([row], {'shortnote'}), [row])
-        self.assertEqual(local_run.target([row], row['id']), row)
+        self.assertEqual(local_run.selection([row], {'shortnote'}, config=self.cfg), [row])
+        self.assertEqual(local_run.target([row], row['id'], config=self.cfg), row)
         self.assertIsNone(task_group(row, routes, {row['id']}))
         self.assertFalse(local_queued(row, {'shortnote': 'notes'}))
         self.assertFalse(local_queued(row, {}))
-        self.assertFalse(local_run.selection([row], {'research'}))
+        self.assertFalse(local_run.selection([row], {'research'}, config=self.cfg))
         for config in ({}, {'sandbox_pool': {'local_kinds': ['reply']}}):
             self.assertFalse(local_run.executable(row, config=config))
             self.assertFalse(local_run.selection([row], {'shortnote'}, config=config))
@@ -393,17 +407,17 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
                 with self.subTest(key=key, value=value):
                     retained = dict(row, data={**data, key: value})
                     self.assertFalse(local_queued(retained, routes))
-                    self.assertFalse(local_run.executable(retained))
+                    self.assertFalse(local_run.executable(retained, config=self.cfg))
         for marker in (None, '', False):
             with self.subTest(marker=marker):
                 ordinary = dict(row, data=dict(data, execution_restart=marker))
                 self.assertFalse(local_queued(ordinary, routes))
-                self.assertFalse(local_run.executable(ordinary))
+                self.assertFalse(local_run.executable(ordinary, config=self.cfg))
         for state in ('running', 'credit-wait', 'held'):
             with self.subTest(state=state):
                 active = dict(row, state=state)
                 self.assertFalse(local_queued(active, routes))
-                self.assertFalse(local_run.executable(active))
+                self.assertFalse(local_run.executable(active, config=self.cfg))
         self.assertEqual(row['data'], data)
 
     def test_prompt_only_restart_with_a_stale_workflow_is_held_without_repinning(self):
@@ -448,6 +462,7 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
             self.assertEqual(retry['data'], dict(execution_history=[prior], prompt=None,
                                                  execution_restart='source-staging-1', source_staging_retries=1))
             self.assertTrue(local_queued(retry, routes))
+            self.assertFalse(local_run.executable(retry))
             self.assertTrue(local_run.executable(retry, config=self.cfg))
             self.assertFalse(control.lane_demand(retry, self.ledger.tasks, self.cfg, [], set()))
             self.tick()
@@ -509,7 +524,7 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertNotIn('local-kinds', log.getvalue())
         self.assertEqual(self.state('credit_block'), block)
         self.assertEqual(self.ledger.tasks.get(row['id'])['state'], 'running')
-        self.assertFalse(local_run.executable(row))
+        self.assertFalse(local_run.executable(row, config=self.cfg))
         self.assertEqual(self.cma.creates, {'original': intent['create_body']})
         self.assertEqual(self.ledger.tasks.get('mail')['state'], 'queued')
         self.now += control.CREDIT_PROBE_ACCEPT

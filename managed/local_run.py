@@ -119,10 +119,13 @@ def _configured_local(row, config):
 
 
 def executable(row, *, config=None):
-    """Check handles alone or, for operator and coordinator calls, also check the restart route."""
+    """Allow unstarted work. Queued prompt-only restarts require an explicit local route."""
     if row['state'] not in LOCAL_STATES:
         return False
-    return unstarted(row) or (local_restart(row) and (config is None or _configured_local(row, config)))
+    # Correspondence restarts can also satisfy the ledger's unstarted check.
+    if local_restart(row):
+        return _configured_local(row, config)
+    return unstarted(row)
 
 
 def _restart_sessions(row, config):

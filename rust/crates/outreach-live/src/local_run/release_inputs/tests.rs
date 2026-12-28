@@ -181,6 +181,44 @@ fn local_empty_and_over_cap_plans_need_no_files_or_credentials() {
 }
 
 #[test]
+fn run_deadline_is_permanent_for_local_and_remote_release_staging() {
+    let exec = fake("");
+    let home = exec.home.path();
+    let cancel = home.join("stop");
+    let run = Run {
+        deadline: monotonic(),
+        ..runner(&exec, &cancel)
+    };
+    let file = descriptor("example.pdf", b"abc");
+    let mut plan = ReleasePlan::default();
+    include(&mut plan, &file, REPO).unwrap();
+    for error in [
+        stage_local_inputs(home, REPO, &file, None, run.deadline).unwrap_err(),
+        run.stage_releases(REPO, plan).unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), "Release input transfer failed");
+        let cause = error.source().unwrap();
+        assert_eq!(cause.to_string(), "Remote Codex timed out");
+        assert!(!transport::transient(cause));
+    }
+    assert!(exec.scripts.borrow().is_empty());
+}
+
+#[test]
+fn network_failures_before_the_run_deadline_stay_transient() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = local(dir.path());
+    let file = descriptor("example.pdf", b"abc");
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionReset] {
+        let error = source
+            .stage_local(REPO, &file, |_| Err(io::Error::from(kind).into()))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Release input temporarily unavailable");
+        assert!(transport::transient(error.source().unwrap()));
+    }
+}
+
+#[test]
 fn resume_verified_prefix_reuse_then_replace_same_size_corruption() {
     let exec = fake("");
     let home = exec.home.path();

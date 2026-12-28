@@ -1426,6 +1426,47 @@ mod tests {
     }
 
     #[test]
+    fn release_deadlines_consume_attempts_but_network_timeouts_expire() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runs = workspace.path();
+        let cancel = runs.join("stop");
+        let task = Candidate {
+            id: "job".into(),
+            revision: 1,
+        };
+        let dir = attempts(runs, &task).unwrap();
+        let input = object([
+            ("release_tag", string("sample")),
+            ("name", string("example.pdf")),
+            ("bytes", 3.into()),
+            ("sha256", string(sha256(b"abc"))),
+        ]);
+        let deadline =
+            stage_local_inputs(runs, "fixture/repo", &input, None, monotonic()).unwrap_err();
+        let network = ReleaseFailure::Transfer(io::Error::from(io::ErrorKind::TimedOut).into());
+        let record = |message: String| {
+            let failure = object([
+                ("stage", string("inputs")),
+                ("exception_class", string("ReleaseInputError")),
+                ("message", string(message)),
+            ]);
+            record_failure(runs, &task, &cancel, &failure).unwrap();
+        };
+        record(network.to_string());
+        let first = marker(&dir, &task, 1);
+        assert!(matches!(attempt(&first), Attempt::CoolingDown));
+        expire(&first);
+        assert!(available(runs, &task));
+        for number in 1..=MAX_FAILURES {
+            record(deadline.to_string());
+            let path = marker(&dir, &task, number);
+            expire(&path);
+            assert!(matches!(attempt(&path), Attempt::Permanent));
+            assert_eq!(available(runs, &task), number < MAX_FAILURES);
+        }
+    }
+
+    #[test]
     fn cooldown_expires_on_invalid_or_stale_mtime() {
         let now = Duration::from_secs(10_000);
         let current = UNIX_EPOCH + now;

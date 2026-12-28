@@ -103,6 +103,23 @@ fn failure<T>(reason: &'static str) -> Result<T> {
     Err(reason.into())
 }
 
+fn check_cancelled(cancel: Option<&Path>) -> Result<()> {
+    if let Some(path) = cancel
+        && path.try_exists()?
+    {
+        return failure("Remote run interrupted");
+    }
+    Ok(())
+}
+
+fn check_run_active(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
+    check_cancelled(cancel)?;
+    if monotonic() >= deadline {
+        return failure("Remote Codex timed out");
+    }
+    Ok(())
+}
+
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -286,18 +303,11 @@ test "$(run_identity)" = "$(cat "$lock/identity")"
     }
 
     fn check_cancelled(&self) -> Result<()> {
-        if self.cancel.try_exists()? {
-            return failure("Remote run interrupted");
-        }
-        Ok(())
+        check_cancelled(Some(self.cancel))
     }
 
     fn check_active(&self) -> Result<()> {
-        self.check_cancelled()?;
-        if monotonic() >= self.deadline {
-            return failure("Remote Codex timed out");
-        }
-        Ok(())
+        check_run_active(self.deadline, Some(self.cancel))
     }
 
     fn launch_script(&self, args: &[String]) -> Result<String> {
@@ -621,17 +631,18 @@ fi
         })();
         // A launch, poll or download may have succeeded remotely. Never
         // destroy the only copy of a possible result on transport exhaustion.
-        if result.is_err() {
-            // A call timeout can also be the task deadline. Check again
-            // after the call (and any best-effort diagnostic transfer).
-            if let Err(expired) = self.check_active() {
+        if let Err(error) = &result {
+            // Staging already checked the run deadline and classified it as
+            // an input failure. Cancellation still takes precedence.
+            let active = if error.is::<ReleaseFailure>() {
+                self.check_cancelled()
+            } else {
+                self.check_active()
+            };
+            if let Err(expired) = active {
                 return self.finish(&mut record, Err(expired));
             }
-            if launching
-                && result
-                    .as_ref()
-                    .is_err_and(|e| transport::transient(e.as_ref()))
-            {
+            if launching && transport::transient(error.as_ref()) {
                 return result.map_err(|e| record.pending(self.directory, e));
             }
         }

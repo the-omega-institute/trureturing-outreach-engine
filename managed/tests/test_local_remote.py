@@ -246,12 +246,12 @@ cp prompt.txt "$HOME/seen"
         (self.home / 'codex').write_text(CODEX.replace('mkdir deliverables', check + 'mkdir deliverables'))
         return ref
 
-    def run_release(self):
+    def run_release(self, *, timeout=None):
         self.row['request_hash'] = control.digest(self.row['request'])
         remote = dict(service='fixture', principal='tester', root='~/outreach-runs',
                       poll_seconds=1, reasoning_effort='high', cancel=str(self.home / 'stop'),
                       pool_worker=True, min_interval_ms=5)
-        local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote)
+        local_run.execute(self.row, self.releases, self.directory, {}, None, remote=remote, timeout=timeout)
 
     def test_private_release_staged_before_proxy_302(self):
         self.row.update(kind='mathesis', request=request(kind='mathesis'))
@@ -369,6 +369,23 @@ cp prompt.txt "$HOME/seen"
             self.assert_pool_failure('inputs', 'ReleaseInputError', 'Release input temporarily unavailable',
                                      transient=True)
         self.assertFalse((self.home / 'args').exists())
+
+    def test_release_run_deadline_is_a_transfer_failure_on_both_destinations(self):
+        self.release_fixture()
+        attempt = {}
+        with self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input transfer failed$'):
+            local_run.execute(self.row, self.releases, self.directory, {}, None, timeout=0, attempt=attempt)
+        self.assertEqual(attempt['stage'], 'inputs')
+        self.assertFalse((self.home / 'reads').exists())
+
+        # The first 503 exhausts the remote run's remaining time in retry backoff.
+        (self.home / 'outage').touch()
+        with self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input transfer failed$'):
+            self.run_release(timeout=2)
+        self.assertEqual((self.home / 'reads').read_text().splitlines(), ['list'])
+        self.assertFalse((self.home / 'args').exists())
+        self.assertFalse((self.directory / 'remote-reservation.json').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
 
     def test_release_pool_resumes_owned_partial_upload_under_original_binding(self):
         ref = self.release_fixture()

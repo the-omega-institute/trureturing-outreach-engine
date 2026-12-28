@@ -88,7 +88,7 @@ pub fn wall_time() -> Duration {
         .unwrap_or_default()
 }
 
-pub(super) fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
+fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
     if cancel.is_some_and(Path::exists) {
         return failure("Remote run interrupted");
     }

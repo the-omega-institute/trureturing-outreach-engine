@@ -1847,7 +1847,10 @@ pub(crate) fn local_restart(row: &Value) -> bool {
             remaining[key.as_str()] = Value::Null;
         }
     }
-    unstarted(&object([("kind", row["kind"].clone()), ("data", remaining)]))
+    unstarted(&object([
+        ("kind", row["kind"].clone()),
+        ("data", remaining),
+    ]))
 }
 
 fn local_executable(row: &Value, config: &Value) -> bool {

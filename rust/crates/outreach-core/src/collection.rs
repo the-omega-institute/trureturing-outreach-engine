@@ -2009,10 +2009,9 @@ fn source_staging_retry_from_a_local_hold_stays_local() {
         "report":"Source staging unavailable: transport timeout"}}}"#,
     )
     .unwrap();
-    let config = outreach_canon::parse(
-        r#"{"sandbox_pool":{"groups":[],"local_kinds":["shortnote"]}}"#,
-    )
-    .unwrap();
+    let config =
+        outreach_canon::parse(r#"{"sandbox_pool":{"groups":[],"local_kinds":["shortnote"]}}"#)
+            .unwrap();
     let attempt = source_staging_retry(&row, 1800.).unwrap();
     let held = row["data"].clone();
     row["data"] = execution_restart(&held, attempt);

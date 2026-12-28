@@ -120,6 +120,18 @@ def unstarted(row):
     return not handles & data.keys()
 
 
+def local_restart(row):
+    """A queued restart may reuse the task locally if only its prompt remains."""
+    data = row['data']
+    if row['state'] != 'queued' or not data.get('execution_restart') or 'prompt' not in data:
+        return False
+    # A local hold can leave a null prompt. All other handles still count by
+    # presence, including null placeholders for uncertain CMA operations.
+    remaining = data.copy()
+    del remaining['prompt']
+    return unstarted({**row, 'data': remaining})
+
+
 def preflight_reason(row):
     """Return the hold reason only when there is no scientific or delivery output."""
     if row['state'] != 'held':

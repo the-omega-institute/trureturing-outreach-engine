@@ -88,7 +88,7 @@ pub fn wall_time() -> Duration {
         .unwrap_or_default()
 }
 
-fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
+pub(super) fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
     if cancel.is_some_and(Path::exists) {
         return failure("Remote run interrupted");
     }
@@ -98,7 +98,7 @@ fn check_budget(deadline: Instant, cancel: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn sleep(delay: Duration, cancel: Option<&Path>) {
+pub(super) fn sleep(delay: Duration, cancel: Option<&Path>) {
     if let Some(path) = cancel {
         wait(path, delay);
     } else {

@@ -282,6 +282,37 @@ cp prompt.txt "$HOME/seen"
         self.assertNotIn(ref['name'], log.getvalue())
         self.assertEqual(list(self.remote.iterdir()), [])
 
+    def test_same_machine_release_retry_stages_offload_before_proxy_302(self):
+        # Exercise the real native action with the same offline gh and Codex
+        # as the remote case. Only the operator directory contains the flock.
+        ref = self.release_fixture()
+        stub = self.release_offload([ref, ref, dict(ref, name='z-extra.pdf', bytes=8 * 1024 * 1024)])
+        self.row['request']['policy_revision'] = 'b' * 40
+        self.row['request_hash'] = control.digest(self.row['request'])
+        codex = self.home / 'codex'
+        codex.write_text(codex.read_text().replace('test ! -e .lock', 'test -f .lock'))
+        payload = self.home / 'payload'
+        original = payload.read_bytes()
+        payload.write_bytes(b'X' * len(original))
+        attempt = {}
+        with self.assertRaisesRegex(local_run.ReleaseInputError, '^Release input verification failed$'):
+            local_run.execute(self.row, self.releases, self.directory, {}, None, attempt=attempt)
+        self.assertEqual(attempt['stage'], 'inputs')
+        self.assertFalse((self.home / 'args').exists())
+        self.assertIn('PRE-STAGED RELEASE INPUTS\n[]\n', (self.directory / 'prompt.txt').read_text())
+        payload.write_bytes(original)
+        with redirect_stderr(io.StringIO()) as log:
+            local_run.execute(self.row, self.releases, self.directory, {}, None)
+        self.assertEqual(log.getvalue(), 'Release inputs over-cap=1\n')
+        self.assertFalse((self.home / 'nyxid-called').exists())
+        self.assertFalse((self.home / 'redirect').exists())
+        self.assertFalse((self.directory / 'remote-reservation.json').exists())
+        text = (self.home / 'seen').read_text()
+        assets = json.loads(text.split('PRE-STAGED RELEASE INPUTS\n', 1)[1].splitlines()[0])
+        self.assertEqual({a['name'] for a in assets}, {ref['name'], stub['asset']})
+        self.assertEqual((self.home / 'reads').read_text().splitlines(), ['list', 'read'] * 3)
+        self.assertEqual(json.loads((self.directory / 'result.json').read_text())['outcome'], 'completed')
+
     def test_release_blocked_filename_is_held_before_download(self):
         ref = self.release_fixture()
         ref['name'] = 'invented-HaLt.pdf'
@@ -569,6 +600,54 @@ esac
         self.assertEqual(json.loads((self.directory / 'local-result.json').read_text())['result'], result)
         self.assertTrue((self.directory / 'staged.json').exists())
         self.assertFalse((self.directory / 'attempts').exists())
+
+    def test_pool_restarts_an_admitted_local_hold_in_the_same_workspace(self):
+        config = {'sandbox_pool': {'groups': [], 'local_kinds': ['shortnote']}}
+        source = self.home / 'synthetic-ledger'
+        source.mkdir()
+        releases = LocalReleases()
+        ledger = control.Ledger(releases, source)
+        self.addCleanup(ledger.tasks.close)
+        row = ledger.tasks.add(request('job-1', kind='shortnote'))
+        ledger.save(force=True)
+        self.enterContext(patch.object(control, 'Releases', return_value=releases))
+        self.enterContext(patch.object(control, 'load_config', return_value=config))
+        result = dict(schema_version=1, task_id=row['id'], outcome='hold', packet=None, artifacts=[],
+                      report='Source staging unavailable: transport timeout')
+        (self.home / 'hold').write_text(json.dumps(result))
+        with redirect_stdout(io.StringIO()):
+            local_run.main(['run', '--task', row['id'], '--workspace', str(self.workspace)])
+        self.assertFalse(ledger.ingest('fixture-key', config=config))
+        held = ledger.tasks.get(row['id'])
+        self.assertEqual(held['state'], 'held')
+        prior = (self.directory / 'staged.json').read_bytes()
+        data = control.execution_restart(held, dict(held['data'], source_staging_retries=1),
+                                         held['data'].get('prompt'), 'source-staging-1')
+        retry = ledger.tasks.update(row['id'], held['revision'], 'queued', data)
+        ledger.save(force=True)
+        (self.home / 'codex').write_text(CODEX.replace('remote-session', 'retry-session'))
+        (self.home / 'hold').write_text(json.dumps(dict(result, report='Synthetic review needed.')))
+        steps = []
+        def observe(status):
+            steps.append(status)
+            if status['staged'] or status['failed'] or len(steps) >= 12:
+                signal.raise_signal(signal.SIGTERM)
+        with redirect_stdout(PoolLog(observe)) as log:
+            local_run.main(['pool', '--kinds', 'shortnote', '--workspace', str(self.workspace),
+                            '--min-parallel', '1', '--max-parallel', '1'])
+        self.assertFalse(log.failures)
+        self.assertEqual(sum(step['starting'] for step in steps), 1)
+        self.assertEqual(sum(step['staged'] for step in steps), 1)
+        saved, = self.directory.glob('obsolete-*/staged.json')
+        self.assertEqual(saved.read_bytes(), prior)
+        envelope = json.loads((self.directory / 'local-result.json').read_text())
+        self.assertEqual(envelope['task_revision'], retry['revision'])
+        self.assertEqual(envelope['session_id'], 'retry-session')
+        self.assertFalse(ledger.ingest('fixture-key', config=config))
+        admitted = ledger.tasks.get(row['id'])
+        self.assertEqual(admitted['data']['execution_history'], [held['data']])
+        self.assertEqual(admitted['data']['execution_restart'], 'source-staging-1')
+        self.assertEqual(admitted['data']['local_session_id'], 'retry-session')
 
     def test_only_local_pinned_policy_uses_nyxid_for_github(self):
         for split, profile in [(False, ''), (True, ''), (True, 'fixture')]:
@@ -1294,6 +1373,32 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
         self.assertEqual(repair['session'], 'invented-session')
         self.assertIn(reason, repair['repair'])
         self.assertFalse((self.directory / 'staged.json').exists())
+
+    def test_local_repair_stages_saved_context_for_a_pre_manifest_prompt(self):
+        from managed.publication import InvalidPackage
+        self.row.update(kind='shortnote', request=request(kind='shortnote'))
+        ref = self.release_fixture()
+        self.row['request']['inputs'] = {}
+        self.row['request_hash'] = control.digest(self.row['request'])
+        self.directory.mkdir(parents=True)
+        context = {'thread_inputs': {'attachments': [ref]}}
+        (self.directory / 'context.json').write_text(control.canonical(context))
+        (self.directory / 'prompt.txt').write_text('LOCAL RUNTIME:\nOriginal draft.\n')
+        (self.directory / 'codex.jsonl').write_text('{"type":"thread.started","thread_id":"fixture-session"}\n')
+        result = dict(schema_version=1, task_id=self.row['id'], outcome='completed',
+                      report='Synthetic package.', packet=None, artifacts=[])
+        (self.directory / 'result.json').write_text(control.canonical(result))
+        self.row['data']['thread_inputs'] = {'attachments': [dict(ref, name='different.pdf')]}
+        codex = self.home / 'codex'
+        codex.write_text(codex.read_text().replace('test ! -e .lock', 'test -f .lock'))
+        with patch.object(local_run, 'preserve', side_effect=[InvalidPackage('Invalid metadata'), result]):
+            local_run.execute(self.row, self.releases, self.directory, {}, None)
+        self.assertIn('resume', (self.home / 'args').read_text().splitlines())
+        text = (self.home / 'seen').read_text()
+        assets = json.loads(text.split('PRE-STAGED RELEASE INPUTS\n', 1)[1].splitlines()[0])
+        self.assertEqual([a['name'] for a in assets], [ref['name']])
+        self.assertNotIn('different.pdf', text)
+        self.assertFalse((self.home / 'redirect').exists())
 
     def test_non_allowlisted_package_errors_pass_only_fixed_summary_to_codex(self):
         from managed.publication import InvalidPackage

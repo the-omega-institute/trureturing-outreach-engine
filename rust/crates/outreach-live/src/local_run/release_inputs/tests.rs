@@ -16,6 +16,170 @@ fn asset(data: &[u8]) -> Value {
     ])
 }
 
+const PROMPT: &str = "LOCAL RUNTIME:\nPRE-STAGED RELEASE INPUTS\n[]\nTask text.\n";
+const REPO: &str = "fixture/repo";
+
+fn local(directory: &Path) -> ReleaseSource<'_> {
+    ReleaseSource {
+        directory,
+        cancel: None,
+        deadline: monotonic() + Duration::from_secs(30),
+    }
+}
+
+fn descriptor(name: &str, raw: &[u8]) -> Value {
+    object([
+        ("release_tag", string("sample")),
+        ("name", string(name)),
+        ("bytes", raw.len().into()),
+        ("sha256", string(sha256(raw))),
+    ])
+}
+
+#[test]
+fn local_expands_verified_offloads_and_lists_only_the_selected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = local(dir.path());
+    let prompt = dir.path().join("prompt.txt");
+    fs::write(&prompt, PROMPT).unwrap();
+    let pdf = b"%PDF-example\x00\xff";
+    let file = descriptor("Invented 'draft'.pdf", pdf);
+    let mut extra = descriptor("z-extra.pdf", b"");
+    extra["bytes"] = (CAP - pdf.len()).into();
+    let mut foreign = descriptor("foreign", b"");
+    foreign["repository"] = string("fixture/other");
+    let nested = Value::Array(vec![file.clone(), file, extra.clone(), extra, foreign]);
+    let raw = canonical(&object([("fields", nested)])).unwrap();
+    let stub = object([
+        ("release_tag", string("sample")),
+        ("asset", string("offload.json")),
+        ("offloaded", true.into()),
+        ("bytes", raw.len().into()),
+        ("sha256", string(sha256(raw.as_bytes()))),
+    ]);
+    let inputs = Value::Array(vec![stub.clone(), stub]);
+    let mut reads = Vec::new();
+    let omitted = source
+        .stage_local(REPO, &inputs, |input| {
+            reads.push(s(&input["name"]).to_owned());
+            match s(&input["name"]) {
+                "offload.json" => Ok(raw.as_bytes().to_vec()),
+                "Invented 'draft'.pdf" => Ok(pdf.to_vec()),
+                _ => panic!("unexpected download"),
+            }
+        })
+        .unwrap();
+    assert_eq!(reads, ["offload.json", "Invented 'draft'.pdf"]);
+    assert_eq!(omitted, 1);
+    let offload = object([
+        ("tag", string("sample")),
+        ("name", string("offload.json")),
+        ("path", string("assets/sample/offload.json")),
+        ("bytes", raw.len().into()),
+        ("sha256", string(sha256(raw.as_bytes()))),
+    ]);
+    let expected = canonical(&Value::Array(vec![asset(pdf), offload])).unwrap();
+    let text = fs::read_to_string(&prompt).unwrap();
+    assert_eq!(text, PROMPT.replace("[]", &expected));
+    let path = dir.path().join("assets/sample/Invented 'draft'.pdf");
+    assert_eq!(fs::read(&path).unwrap(), pdf);
+    let json = dir.path().join("assets/sample/offload.json");
+    assert_eq!(fs::read(&json).unwrap(), raw.as_bytes());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    source
+        .stage_local(REPO, &inputs, |_| panic!("reuse verified files"))
+        .unwrap();
+    fs::write(&path, vec![0; pdf.len()]).unwrap();
+    source
+        .stage_local(REPO, &inputs, |input| {
+            assert_eq!(input["name"], "Invented 'draft'.pdf");
+            Ok(pdf.to_vec())
+        })
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), pdf);
+    assert_eq!(fs::read_to_string(prompt).unwrap(), text);
+}
+
+#[test]
+fn local_missing_wrong_size_or_digest_never_installs_or_announces() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = local(dir.path());
+    let prompt = dir.path().join("prompt.txt");
+    fs::write(&prompt, PROMPT).unwrap();
+    let file = descriptor("example.pdf", b"abc");
+    let path = dir.path().join("assets/sample/example.pdf");
+    for bad in [b"ab".as_slice(), b"abcd", b"abC"] {
+        let mut attempts = 0;
+        let error = source
+            .stage_local(REPO, &file, |_| {
+                attempts += 1;
+                Ok(bad.to_vec())
+            })
+            .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert_eq!(error.to_string(), "Release input verification failed");
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&prompt).unwrap(), PROMPT);
+    }
+    let error = source
+        .stage_local(REPO, &file, |_| Err(ReleaseFailure::Unavailable.into()))
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(ReleaseFailure::Unavailable)
+    ));
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(prompt).unwrap(), PROMPT);
+}
+
+#[test]
+fn local_rejects_linked_directories_and_destinations_before_download() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let source = local(dir.path());
+    let outside = tempfile::tempdir().unwrap();
+    let original = outside.path().join("original");
+    fs::write(&original, b"abc").unwrap();
+    let file = descriptor("example.pdf", b"abc");
+    let refuse = || {
+        let error = source
+            .stage_local(REPO, &file, |_| panic!("unsafe path"))
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ReleaseFailure::Verification)
+        ));
+    };
+    let assets = dir.path().join("assets");
+    let tag = assets.join("sample");
+    for parent in [&assets, &tag] {
+        symlink(outside.path(), parent).unwrap();
+        refuse();
+        fs::remove_file(parent).unwrap();
+        fs::create_dir(parent).unwrap();
+    }
+    let dest = tag.join("example.pdf");
+    symlink(&original, &dest).unwrap();
+    refuse();
+    fs::remove_file(&dest).unwrap();
+    fs::hard_link(&original, &dest).unwrap();
+    refuse();
+    assert_eq!(fs::read(original).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn local_empty_and_over_cap_plans_need_no_files_or_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut large = descriptor("large", b"");
+    large["bytes"] = (CAP + 1).into();
+    for (inputs, count) in [(Value::Null, 0), (large, 1)] {
+        let omitted = stage_local_inputs(dir.path(), REPO, &inputs, None, monotonic()).unwrap();
+        assert_eq!(omitted, count);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn resume_verified_prefix_reuse_then_replace_same_size_corruption() {
     let exec = fake("");

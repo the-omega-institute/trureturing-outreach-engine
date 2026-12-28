@@ -2001,6 +2001,31 @@ pub fn advance(
 }
 
 #[test]
+fn source_staging_retry_from_a_local_hold_stays_local() {
+    let mut row = outreach_canon::parse(
+        r#"{"id":"note","kind":"shortnote","state":"held","updated":0,
+        "data":{"executor":"local-codex","local_session_id":"prior-session",
+        "result":{"outcome":"hold","artifacts":[],"packet":null,
+        "report":"Source staging unavailable: transport timeout"}}}"#,
+    )
+    .unwrap();
+    let config = outreach_canon::parse(
+        r#"{"sandbox_pool":{"groups":[],"local_kinds":["shortnote"]}}"#,
+    )
+    .unwrap();
+    let attempt = source_staging_retry(&row, 1800.).unwrap();
+    let held = row["data"].clone();
+    row["data"] = execution_restart(&held, attempt);
+    row["state"] = string("queued");
+    assert_eq!(row["data"]["execution_history"][0], held);
+    assert_eq!(row["data"]["execution_restart"], "source-staging-1");
+    assert_eq!(row["data"]["source_staging_retries"], 1);
+    assert_eq!(row["data"].get("prompt"), Some(&Value::Null));
+    assert!(!crate::ingest::unstarted(&row));
+    assert!(crate::sandbox_pool::local_queued(&row, &config));
+}
+
+#[test]
 fn history_rechecks_the_saved_agent_after_queue_changes() {
     let mut row = outreach_canon::decode_json(
         r#"{"state":"queued","data":{"execution_history":[

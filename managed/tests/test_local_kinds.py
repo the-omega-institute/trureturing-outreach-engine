@@ -12,7 +12,7 @@ from managed import control, lanes, local_run, pipeline
 from managed.firstcontact_history import PAPER_CONTACT_REASON
 from managed.queue import canonical
 from managed.sandbox_pool import SandboxPool, group_config, local_queued, rotate_groups, task_group
-from managed.tasks import WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH
+from managed.tasks import WORKFLOW_CHANGED, WORKFLOW_PIN_MISMATCH, unstarted
 from managed.tick import Tick
 from test_sandbox_groups import GroupFixture
 from test_tasks import request
@@ -365,17 +365,111 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get('mail')['state'], 'running')
         self.assertEqual(self.state('credit_block')['probe_task'], 'mail')
 
-    def test_restarted_cma_note_keeps_advancing_after_kind_moves_local(self):
+    def test_prompt_only_restart_is_local_without_changing_unstarted(self):
         row = self.queue('restart', 'shortnote')
         data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
-                    execution_history=[{'agent_id': 'agt_old'}],
+                    execution_history=[dict(agent_id='agt_old', pool_group='mail', cleanup=dict(deleted=True))],
                     recovery=dict(status='retry-scheduled', next_at=0, attempts=1))
         row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
-        self.assertFalse(local_run.executable(row))
-        self.assertFalse(local_queued(row, group_config(self.pool, self.cfg['kinds'])[1]))
-        with redirect_stderr(io.StringIO()) as log:
+        routes = {'shortnote': None, 'reply': 'mail'}
+        self.assertFalse(unstarted(row))
+        self.assertTrue(local_queued(row, routes))
+        self.assertTrue(local_run.executable(row))
+        self.assertTrue(local_run.executable(row, config=self.cfg))
+        self.assertEqual(local_run.selection([row], {'shortnote'}), [row])
+        self.assertEqual(local_run.target([row], row['id']), row)
+        self.assertIsNone(task_group(row, routes, {row['id']}))
+        self.assertFalse(local_queued(row, {'shortnote': 'notes'}))
+        self.assertFalse(local_queued(row, {}))
+        self.assertFalse(local_run.selection([row], {'research'}))
+        for config in ({}, {'sandbox_pool': {'local_kinds': ['reply']}}):
+            self.assertFalse(local_run.executable(row, config=config))
+            self.assertFalse(local_run.selection([row], {'shortnote'}, config=config))
+            with self.assertRaisesRegex(ValueError, 'already'):
+                local_run.target([row], row['id'], config=config)
+        for key in ('agent_id', 'operation_id', 'response_id', 'create_body', 'create_key',
+                    'command_key', 'owned_sandbox_id', 'response_text', 'result', 'review'):
+            for value in (None, 'synthetic'):
+                with self.subTest(key=key, value=value):
+                    retained = dict(row, data={**data, key: value})
+                    self.assertFalse(local_queued(retained, routes))
+                    self.assertFalse(local_run.executable(retained))
+        for marker in (None, '', False):
+            with self.subTest(marker=marker):
+                ordinary = dict(row, data=dict(data, execution_restart=marker))
+                self.assertFalse(local_queued(ordinary, routes))
+                self.assertFalse(local_run.executable(ordinary))
+        for state in ('running', 'credit-wait', 'held'):
+            with self.subTest(state=state):
+                active = dict(row, state=state)
+                self.assertFalse(local_queued(active, routes))
+                self.assertFalse(local_run.executable(active))
+        self.assertEqual(row['data'], data)
+
+    def test_prompt_only_restart_with_a_stale_workflow_is_held_without_repinning(self):
+        tasks = self.ledger.tasks
+        row = tasks.add({**request('stale-retry', kind='shortnote'), 'workflow_hash': 'a' * 64})
+        data = dict(prompt=None, execution_restart='source-staging-1',
+                    execution_history=[dict(executor='local-codex', local_session_id='prior')])
+        tasks.update(row['id'], row['revision'], 'queued', data)
+        routes = {**dict.fromkeys(self.local), 'reply': 'mail', 'research': 'mail'}
+        with patch('managed.sandbox_pool._native_groups', return_value=({'mail': 2}, routes)), \
+             patch.object(control.sandbox_lifecycle, 'native', return_value=[0]), \
+             patch.object(tasks, 'repin') as repin, redirect_stderr(io.StringIO()):
             self.tick()
-        self.assertNotIn('local-kinds', log.getvalue())
+        repin.assert_not_called()
+        held, = tasks.all()
+        self.assertEqual(held['state'], 'held')
+        self.assertEqual(held['data'], dict(data, reason=WORKFLOW_CHANGED))
+        self.assertFalse(self.cma.creates or self.cma.admissions)
+
+    def test_source_staging_retry_stays_local_with_an_idle_ungrouped_sandbox(self):
+        self.cfg['kinds']['submission'] = True
+        self.pool.update(local_kinds=list(self.cfg['kinds']), groups=[],
+                         prioritize_correspondence_notes=False)
+        routes = dict.fromkeys(self.pool['local_kinds'])
+        row = self.queue('retry', 'shortnote')
+        prior = dict(executor='local-codex', local_session_id='synthetic-session',
+                     result=dict(schema_version=1, task_id=row['id'], outcome='hold', artifacts=[],
+                                 packet=None, report='Source staging unavailable: transport timeout'))
+        held = self.ledger.tasks.update(row['id'], row['revision'], 'held', prior)
+        self.now += 1800
+        self.seed_pool()
+
+        # Supply the two native policy decisions. Exercise the actual coordinator
+        # restart, persistence, routing and claim boundary over two ticks.
+        with patch('managed.sandbox_pool._native_groups', return_value=({}, routes)), \
+             patch.object(control.sandbox_lifecycle, 'native', side_effect=[1, [0]]) as policy, \
+             patch('managed.recording.admission') as decisions, redirect_stderr(io.StringIO()) as log:
+            self.tick()
+            self.restore()
+            retry = self.ledger.tasks.get(row['id'])
+            self.assertEqual(retry['state'], 'queued')
+            self.assertEqual(retry['data'], dict(execution_history=[prior], prompt=None,
+                                                 execution_restart='source-staging-1', source_staging_retries=1))
+            self.assertTrue(local_queued(retry, routes))
+            self.assertTrue(local_run.executable(retry, config=self.cfg))
+            self.assertFalse(control.lane_demand(retry, self.ledger.tasks, self.cfg, [], set()))
+            self.tick()
+        self.assertEqual([c.args[0] for c in policy.call_args_list], ['source-staging-retry', 'local-checks'])
+        self.assertEqual(policy.call_args_list[0].kwargs['task'], held)
+        self.assertIn('local-kinds queued=1 kinds=shortnote', log.getvalue())
+        self.assertEqual(self.ledger.tasks.get(row['id']), retry)
+        decisions.assert_not_called()
+        self.assertFalse(self.cma.creates or self.cma.admissions)
+
+    def test_prompt_only_restart_outside_local_kinds_keeps_the_cma_retry_key(self):
+        self.pool.pop('local_kinds')
+        self.pool['groups'][0]['kinds'].extend(self.local)
+        row = self.queue('restart', 'shortnote')
+        data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
+                    execution_history=[dict(agent_id='agt_old', cleanup=dict(deleted=True))],
+                    recovery=dict(status='retry-scheduled', next_at=0, attempts=1))
+        row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
+        self.assertFalse(local_run.executable(row, config=self.cfg))
+        inventory = dict(scope='synthetic', entries=[], omitted=0)
+        with patch('managed.source_notes.call_native', return_value=inventory), redirect_stderr(io.StringIO()):
+            self.tick()
         running = self.ledger.tasks.get(row['id'])
         self.assertEqual(running['state'], 'running')
         self.assertEqual(running['data']['pool_group'], 'mail')
@@ -383,15 +477,17 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
         self.assertTrue(running['data']['create_key'].endswith('-execution-runtime-lost-1'))
         self.assertEqual(len(self.cma.creates), 1)
 
-    def test_restart_prefers_its_previous_group_and_obeys_its_limit(self):
+    def test_restart_with_create_key_prefers_its_previous_group_and_obeys_its_limit(self):
         self.pool['groups'].append(dict(name='notes', kinds=[], max_sandboxes=1))
         self.pool['agents_per_sandbox'] = 1
         notes, mail = self.tagged_entries()
         row = self.queue('restart', 'shortnote')
-        data = dict(prompt='cached prompt', execution_restart='runtime-lost-1',
+        data = dict(prompt='cached prompt', execution_restart='runtime-lost-1', create_key='original',
                     execution_history=[dict(pool_group='notes', cleanup=dict(deleted=True))])
         row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', data)
-        pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'])
+        routes = {**dict.fromkeys(self.local), 'reply': 'mail', 'research': 'mail'}
+        with patch('managed.sandbox_pool._native_groups', return_value=({'mail': 2, 'notes': 1}, routes)):
+            pool = SandboxPool(self.ledger, self.pool, self.cfg['kinds'])
         pool.health(self.cma)
         self.assertEqual(pool.group(row), 'notes')
         self.assertEqual(pool.slot(row), (True, notes))
@@ -401,7 +497,8 @@ class LocalKindTests(GroupFixture, unittest.TestCase):
 
     def test_local_probe_with_uncertain_intent_keeps_its_handle_and_advances(self):
         row = self.queue('uncertain', 'shortnote')
-        intent = dict(create_key='original', create_body={'name': 'outreach-uncertain'})
+        intent = dict(create_key='original', create_body={'name': 'outreach-uncertain'},
+                      prompt='cached prompt', execution_restart='runtime-lost-1')
         row = self.ledger.tasks.update(row['id'], row['revision'], 'queued', intent)
         block = {'since': 900, 'last_probe_at': 950, 'probe_task': row['id']}
         self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',

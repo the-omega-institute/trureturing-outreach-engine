@@ -384,9 +384,9 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual(state['local_letter_cursor'], 34)
                     self.assertEqual(state['local_admission_cursor'], 4)
                 elif name == 'local-cma-restart':
-                    self.assertEqual([r['id'] for r in requests], ['note-000'])
-                    self.assertEqual(rows[0]['state'], 'provisioning')
-                    self.assertEqual(rows[0]['data']['prompt'], 'cached prompt')
+                    self.assertFalse(requests)
+                    self.assertEqual(rows[0]['state'], 'queued')
+                    self.assertEqual(rows[0]['data'], case['steps'][0]['data'])
                 elif name == 'local-covered-answer':
                     self.assertFalse(requests)
                     self.assertEqual([r['state'] for r in rows], ['superseded', 'queued'])

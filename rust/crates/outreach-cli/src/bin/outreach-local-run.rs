@@ -16,7 +16,7 @@ use outreach_core::{
 use outreach_live::local_run::{
     BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
     RESERVATION, ReleaseFailure, RemotePreflight, Reservation, Result, Run, check_command_patterns,
-    monotonic, repair_members, safe_id, wait, wall_time,
+    monotonic, repair_members, safe_id, stage_local_inputs, wait, wall_time,
 };
 use std::{
     collections::BTreeSet,
@@ -513,23 +513,31 @@ fn supersede_parsed(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn available(runs: &Path, task: &Candidate) -> bool {
+    available_for(runs, task, &Value::Null)
+}
+
+fn available_for(runs: &Path, task: &Candidate, current: &Value) -> bool {
     safe_id(&task.id)
         && runs
             .join(&task.id)
             .join(RESERVATION)
             .symlink_metadata()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        && attempts_available(runs, task)
+        && attempts_available(runs, task, current)
         && unlocked(&runs.join(&task.id))
 }
 
-fn attempts_available(runs: &Path, task: &Candidate) -> bool {
+fn attempts_available(runs: &Path, task: &Candidate, current: &Value) -> bool {
     let Ok(attempts) = attempts(runs, task) else {
         return false;
     };
     let dir = runs.join(&task.id);
-    if dir.join("staged.json").exists() {
+    if dir.join("staged.json").exists()
+        && (current["task_revision"] != task.revision
+            || recovery::check_restart(&dir, &task.id, current).is_err())
+    {
         return false;
     }
     let mut expired = false;
@@ -684,9 +692,10 @@ fn schedule(
             }
             let step = pool.step(
                 start.elapsed().as_secs(),
-                ordered
-                    .into_iter()
-                    .filter(|task| available(&runs, task) || recovery.resuming.contains(task)),
+                ordered.into_iter().filter(|task| {
+                    available_for(&runs, task, &snapshot["current"][&task.id])
+                        || recovery.resuming.contains(task)
+                }),
                 &active,
                 &failed.retry_after,
                 || {
@@ -782,9 +791,33 @@ fn schedule(
     })
 }
 
+fn report_omitted(omitted: usize) -> Result<()> {
+    if omitted > 0 {
+        emit(object([("over_cap", omitted.into())]))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let request = read()?;
     let required = |key: &str| request[key].as_str().ok_or("Missing local-run option");
+    if request["action"] == "stage-local-inputs" {
+        let budget = request["timeout"]
+            .as_f64()
+            .map(Duration::try_from_secs_f64)
+            .transpose()?
+            .unwrap_or(DEFAULT_TIMEOUT);
+        return report_omitted(stage_local_inputs(
+            &env::current_dir()?,
+            required("release_repo")?,
+            &request["release_inputs"],
+            request["cancel"].as_str().map(Path::new),
+            monotonic().checked_add(budget).ok_or("Invalid timeout")?,
+        )?);
+    }
+    if request["action"] == "prepare-restart" {
+        return recovery::prepare_restart(&env::current_dir()?, &request);
+    }
     if request["action"] == "package-repair-prompt" {
         return emit(string(package_repair_prompt(required("message")?)));
     }
@@ -977,11 +1010,7 @@ fn run() -> Result<()> {
             request["pool_worker"] == true || error.is::<ReleaseFailure>(),
         );
     }
-    let omitted = result?;
-    if omitted > 0 {
-        emit(object([("over_cap", omitted.into())]))?;
-    }
-    Ok(())
+    report_omitted(result?)
 }
 
 fn report(result: Result<()>) -> ExitCode {

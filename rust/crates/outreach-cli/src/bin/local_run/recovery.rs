@@ -73,34 +73,110 @@ impl<E: Exec> Host<'_, E> {
             && binding["task_revision"] == saved.revision
             && !dir.join("staged.json").exists()
         {
-            preserve_obsolete(dir)?;
+            preserve_obsolete(dir, false)?;
         }
         Ok(outcome)
     }
 }
 
-fn preserve_obsolete(dir: &Path) -> Result<()> {
+// A revision bump alone does not invalidate a staging receipt. The coordinator
+// must have archived this exact local session under the same immutable request.
+pub(super) fn check_restart(dir: &Path, id: &str, current: &Value) -> Result<()> {
+    let mismatch = "Run directory belongs to an obsolete task revision";
+    let sessions = current["restart_sessions"].as_array().ok_or(mismatch)?;
+    let revision = current["task_revision"].as_u64().ok_or(mismatch)?;
+    if !safe_id(id)
+        || dir.is_symlink()
+        || current["request_hash"].as_str().is_none_or(str::is_empty)
+        || Reservation::load(dir)?.is_some()
+    {
+        return Err(mismatch.into());
+    }
+    let read = |name: &str| -> Result<Value> {
+        let path = dir.join(name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(mismatch.into());
+        }
+        Ok(outreach_canon::parse_unique(&fs::read_to_string(path)?)?)
+    };
+    // An unresolved cleanup in any revision still owns the task directory.
+    for entry in dir.read_dir()? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("quarantine-r") && name.ends_with(".json") {
+            return Err(mismatch.into());
+        }
+    }
+    let old = read("binding.json")?;
+    let prior = old["task_revision"].as_u64().ok_or(mismatch)?;
+    if old["task_id"] != id
+        || old["request_hash"] != current["request_hash"]
+        || prior == 0
+        || prior >= revision
+    {
+        return Err(mismatch.into());
+    }
+    let result = read("local-result.json")?;
+    if result["executor"] != "local-codex"
+        || result["session_id"].as_str().is_none_or(str::is_empty)
+        || !sessions.contains(&result["session_id"])
+        || ["task_id", "request_hash", "task_revision"]
+            .iter()
+            .any(|&k| result[k] != old[k])
+        || dir.join("staged.json").is_symlink()
+        || (dir.join("staged.json").try_exists()?
+            && read("staged.json")?["sha256"] != outreach_canon::digest(&result)?)
+    {
+        return Err(mismatch.into());
+    }
+    Ok(())
+}
+
+// Called by execute() under the task lock, after reservation reconciliation.
+pub(super) fn prepare_restart(dir: &Path, current: &Value) -> Result<()> {
+    let id = current["task_id"].as_str().ok_or("Missing task ID")?;
+    check_restart(dir, id, current)?;
+    preserve_obsolete(dir, true)
+}
+
+fn preserve_obsolete(dir: &Path, restart: bool) -> Result<()> {
     let backup = tempfile::Builder::new()
         .prefix("obsolete-")
         .tempdir_in(dir)?
         .keep();
-    for name in [
-        "result.json",
-        "parsed.json",
-        "parsed.sha256",
-        "deliverables",
-        "polish",
-        "codex.jsonl",
-        "codex.stderr.log",
-        "prompt.txt",
-        "context.json",
-        "local-result.json",
-        "binding.json",
-    ] {
+    let archive = |name: &str| -> Result<()> {
         let path = dir.join(name);
         if path.is_symlink() || path.try_exists()? {
             fs::rename(path, backup.join(name))?;
         }
+        Ok(())
+    };
+    for name in [
+        "result.json",
+        "parsed.json",
+        "parsed.sha256",
+        "assets",
+        "deliverables",
+        "polish",
+        "codex.jsonl",
+        "codex.stderr.log",
+        "pid",
+        "prompt.txt",
+        "context.json",
+    ] {
+        archive(name)?;
+    }
+    if restart {
+        // Keep both inputs to check_restart readable until the old binding
+        // is detached. An interruption can then retry without the receipt.
+        let envelope = dir.join("local-result.json");
+        fs::copy(&envelope, backup.join("local-result.json"))?;
+        archive("staged.json")?;
+        archive("binding.json")?;
+        fs::remove_file(envelope)?;
+    } else {
+        archive("local-result.json")?;
+        archive("binding.json")?;
     }
     Ok(())
 }
@@ -256,7 +332,7 @@ impl<'scope> Recovery<'scope> {
                     &target,
                     &snapshot["current"][&task.id],
                 )
-                && attempts_available(runs, &task)
+                && attempts_available(runs, &task, &Value::Null)
             {
                 // A native worker can outlive its pool while holding the
                 // inherited flock. Leave its reservation alone for this poll.
@@ -396,6 +472,104 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn only_an_archived_session_can_release_an_older_staging_receipt() {
+        let base = tempfile::tempdir().unwrap();
+        let runs = base.path();
+        let dir = fixture(runs, 0);
+        let old = object([
+            ("task_id", string("job")),
+            ("task_revision", 1.into()),
+            ("request_hash", string("synthetic")),
+        ]);
+        let mut result = old.clone();
+        result["executor"] = string("local-codex");
+        result["session_id"] = string("prior");
+        let receipt = object([("sha256", string(outreach_canon::digest(&result).unwrap()))]);
+        for (name, value) in [
+            ("binding.json", &old),
+            ("local-result.json", &result),
+            ("staged.json", &receipt),
+        ] {
+            fs::write(dir.join(name), outreach_canon::canonical(value).unwrap()).unwrap();
+        }
+        let task = Candidate {
+            id: "job".into(),
+            revision: 3,
+        };
+        let mut current = old.clone();
+        current["task_revision"] = task.revision.into();
+        current["restart_sessions"] = Value::Array(vec![string("prior")]);
+        assert!(!available_for(runs, &task, &current));
+        assert!(prepare_restart(&dir, &current).is_err());
+        assert!(Reservation::load(&dir).unwrap().is_some());
+        fs::remove_file(dir.join(RESERVATION)).unwrap();
+        assert!(!available(runs, &task));
+        let staged = dir.join("staged.json");
+        fs::write(&staged, r#"{"sha256":"mismatch"}"#).unwrap();
+        assert!(!available_for(runs, &task, &current));
+        assert!(prepare_restart(&dir, &current).is_err());
+        fs::write(&staged, outreach_canon::canonical(&receipt).unwrap()).unwrap();
+        let same = Candidate {
+            id: task.id.clone(),
+            revision: 1,
+        };
+        assert!(!available_for(runs, &same, &current));
+        for (key, value) in [
+            ("task_id", string("different")),
+            ("request_hash", string("different")),
+            ("task_revision", 1.into()),
+            ("restart_sessions", Value::Array(vec![string("unseen")])),
+        ] {
+            let mut invalid = current.clone();
+            invalid[key] = value;
+            assert!(prepare_restart(&dir, &invalid).is_err());
+            assert!(dir.join("staged.json").is_file());
+        }
+        let quarantine = issues::path(&dir, 2);
+        fs::write(&quarantine, "{}").unwrap();
+        assert!(!available_for(runs, &task, &current));
+        assert!(prepare_restart(&dir, &current).is_err());
+        fs::remove_file(quarantine).unwrap();
+        let attempts = dir.join("attempts");
+        fs::create_dir(&attempts).unwrap();
+        fs::write(attempts.join("r1-1"), "prior").unwrap();
+        fs::create_dir(dir.join("deliverables")).unwrap();
+        fs::create_dir(dir.join("assets")).unwrap();
+        for name in ["result.json", "parsed.json", "codex.jsonl", "prompt.txt"] {
+            fs::write(dir.join(name), "old").unwrap();
+        }
+        assert!(available_for(runs, &task, &current));
+        let lock = task_lock(&dir).unwrap();
+        assert!(!available_for(runs, &task, &current));
+        prepare_restart(&dir, &current).unwrap();
+        assert!(attempts.join("r1-1").exists());
+        assert!(dir.join(".lock").exists());
+        let backup = dir
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("obsolete-"))
+            .unwrap()
+            .path();
+        for name in [
+            "binding.json",
+            "staged.json",
+            "local-result.json",
+            "result.json",
+            "parsed.json",
+            "codex.jsonl",
+            "prompt.txt",
+            "assets",
+            "deliverables",
+        ] {
+            assert!(backup.join(name).exists(), "{name}");
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        drop(lock);
+        assert!(available(runs, &task));
     }
 
     #[test]

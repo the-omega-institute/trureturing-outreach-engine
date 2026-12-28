@@ -11,7 +11,14 @@ use outreach_core::{
     inputs_bundle::{CAP, ReleasePlan, release_asset_id},
     s,
 };
-use std::{collections::BTreeSet, fmt, fs, io::Write, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fmt, fs,
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[cfg(test)]
 mod tests;
@@ -115,17 +122,25 @@ elif test "$length" -ne "$((offset + ${{#data}}))"; then echo mismatch; fi"#
     )
 }
 
-impl<E: Exec> Run<'_, E> {
+// Both destinations read Releases on the operator machine. Only the remote
+// destination needs an exec channel, reservation or worker identity.
+struct ReleaseSource<'a> {
+    directory: &'a Path,
+    cancel: Option<&'a Path>,
+    deadline: Instant,
+}
+
+impl ReleaseSource<'_> {
     fn input_read(&self, gh: &mut Gh<Environment>, args: &[&str]) -> Result<Vec<u8>> {
         for delay in [0, 2, 5] {
             if delay > 0 {
-                self.exec.pause(
+                transport::sleep(
                     Duration::from_secs(delay)
                         .min(self.deadline.saturating_duration_since(monotonic())),
-                    Some(self.cancel),
+                    self.cancel,
                 );
             }
-            self.check_active()?;
+            transport::check_budget(self.deadline, self.cancel)?;
             let end = self.deadline.min(monotonic() + Duration::from_secs(60));
             match gh.input_read(args, end) {
                 Ok(raw) if raw.len() <= CAP => return Ok(raw),
@@ -167,7 +182,29 @@ impl<E: Exec> Run<'_, E> {
             &["api", "-H", "Accept: application/octet-stream", &path],
         )
     }
+}
 
+fn verified(input: &Value, raw: &[u8]) -> bool {
+    input["bytes"] == raw.len() && sha256(raw) == input["sha256"]
+}
+
+fn verified_download(
+    input: &Value,
+    mut download: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    for _ in 0..2 {
+        match download() {
+            Ok(raw) if verified(input, &raw) => return Ok(raw),
+            Err(e) if !matches!(e.downcast_ref(), Some(ReleaseFailure::Verification)) => {
+                return Err(e);
+            }
+            _ => (),
+        }
+    }
+    Err(ReleaseFailure::Verification.into())
+}
+
+impl<E: Exec> Run<'_, E> {
     fn send_release(&self, encoded: &str, mut offset: usize, sha: &str) -> Result<bool> {
         // Offsets count hex characters. Even a short write ending mid-byte
         // can resume after the encoded prefix has been authenticated.
@@ -186,24 +223,6 @@ impl<E: Exec> Run<'_, E> {
         Ok(true)
     }
 
-    fn verified_download(
-        input: &Value,
-        mut download: impl FnMut() -> Result<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
-        for _ in 0..2 {
-            match download() {
-                Ok(raw) if input["bytes"] == raw.len() && sha256(&raw) == input["sha256"] => {
-                    return Ok(raw);
-                }
-                Err(e) if !matches!(e.downcast_ref(), Some(ReleaseFailure::Verification)) => {
-                    return Err(e);
-                }
-                _ => (),
-            }
-        }
-        Err(ReleaseFailure::Verification.into())
-    }
-
     fn release_file(
         &self,
         input: &Value,
@@ -218,7 +237,7 @@ if test -s "$part"; then wc -c < "$part"; shasum -a 256 < "$part"; else echo emp
             return Ok(None);
         }
         let sha = s(&input["sha256"]);
-        let raw = Self::verified_download(input, download)?;
+        let raw = verified_download(input, download)?;
         let encoded = hex(&raw);
         let mut fields = probe.split_whitespace();
         let mut offset = fields
@@ -260,7 +279,116 @@ fi"#
         Err(ReleaseFailure::Verification.into())
     }
 
-    pub(super) fn stage_releases(&self, repo: &str, mut plan: ReleasePlan) -> Result<usize> {
+    pub(super) fn stage_releases(&self, repo: &str, plan: ReleasePlan) -> Result<usize> {
+        let source = ReleaseSource {
+            directory: self.directory,
+            cancel: Some(self.cancel),
+            deadline: self.deadline,
+        };
+        source.stage(repo, plan, |input| {
+            self.release_file(input, || source.download_release(repo, input))
+        })
+    }
+}
+
+/// Called in the private run directory while the operator holds the task lock.
+pub fn stage_local_inputs(
+    directory: &Path,
+    repo: &str,
+    inputs: &Value,
+    cancel: Option<&Path>,
+    deadline: Instant,
+) -> Result<usize> {
+    let source = ReleaseSource {
+        directory,
+        cancel,
+        deadline,
+    };
+    source.stage_local(repo, inputs, |input| source.download_release(repo, input))
+}
+
+// ReleasePlan has already validated both literal path components. Inspect
+// each existing entry without following links, including dangling symlinks.
+fn local_file(
+    directory: &Path,
+    input: &Value,
+    download: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let assets = directory.join("assets");
+    let tag = assets.join(s(&input["tag"]));
+    for dir in [&assets, &tag] {
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(ReleaseFailure::Verification.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o700).create(dir)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let path = tag.join(s(&input["name"]));
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || meta.nlink() != 1 => {
+            return Err(ReleaseFailure::Verification.into());
+        }
+        Ok(meta) if input["bytes"] == meta.len() => {
+            let mut raw = Vec::new();
+            fs::File::open(&path)?
+                .take(meta.len() + 1)
+                .read_to_end(&mut raw)?;
+            if verified(input, &raw) {
+                return Ok(raw);
+            }
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let raw = verified_download(input, download)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(tag)?;
+    tmp.write_all(&raw)?;
+    tmp.persist(path)?;
+    Ok(raw)
+}
+
+impl ReleaseSource<'_> {
+    fn stage_local(
+        &self,
+        repo: &str,
+        inputs: &Value,
+        mut download: impl FnMut(&Value) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        let mut plan = ReleasePlan::default();
+        include(&mut plan, inputs, repo)?;
+        if plan.files.is_empty() {
+            return Ok(plan.over_cap());
+        }
+        self.stage(repo, plan, |input| {
+            local_file(self.directory, input, || download(input)).map(Some)
+        })
+    }
+
+    fn stage(
+        &self,
+        repo: &str,
+        plan: ReleasePlan,
+        install: impl FnMut(&Value) -> Result<Option<Vec<u8>>>,
+    ) -> Result<usize> {
+        self.install_plan(repo, plan, install).map_err(|e| {
+            if e.is::<ReleaseFailure>() {
+                e
+            } else {
+                Box::new(ReleaseFailure::Transfer(e))
+            }
+        })
+    }
+
+    fn install_plan(
+        &self,
+        repo: &str,
+        mut plan: ReleasePlan,
+        mut install: impl FnMut(&Value) -> Result<Option<Vec<u8>>>,
+    ) -> Result<usize> {
         if repo.split('/').count() != 2 || !repo.split('/').all(super::safe_id) {
             return Err(ReleaseFailure::Unavailable.into());
         }
@@ -272,10 +400,11 @@ fi"#
                 continue;
             }
             let input = &plan.files[&path];
-            let fetch = || self.download_release(repo, input);
-            let raw = match self.release_file(input, fetch)? {
+            let raw = match install(input)? {
                 Some(bytes) => bytes,
-                None => Self::verified_download(input, fetch)?,
+                // A remote worker may already have a verified copy. Read
+                // the original again to expand it on the operator machine.
+                None => verified_download(input, || self.download_release(repo, input))?,
             };
             let nested = std::str::from_utf8(&raw)
                 .ok()
@@ -285,7 +414,7 @@ fi"#
         }
         for (path, input) in &plan.files {
             if !expanded.contains(path) {
-                self.release_file(input, || self.download_release(repo, input))?;
+                install(input)?;
             }
         }
         let count = plan.over_cap();

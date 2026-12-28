@@ -7,7 +7,7 @@ import time
 
 from .tick import group_turns, units, unit
 from .queue import canonical, require
-from .tasks import ACTIVE, KINDS, unstarted
+from .tasks import ACTIVE, KINDS, local_restart, unstarted
 from . import recording, cma_journal
 from . import sandbox_lifecycle
 
@@ -138,7 +138,7 @@ def local_kind(kind, kind_groups):
 
 def local_queued(row, kind_groups):
     return (row is not None and row['state'] == 'queued'
-            and local_kind(row['kind'], kind_groups) and unstarted(row))
+            and local_kind(row['kind'], kind_groups) and (unstarted(row) or local_restart(row)))
 
 
 def kind_routes(config):
@@ -395,8 +395,8 @@ class SandboxPool:
             return None
         group = task_group(row, self.kind_groups, self.correspondence)
         if (row['state'] == 'queued' and local_kind(row['kind'], self.kind_groups)
-                and not unstarted(row)):
-            # A CMA restart can outlive its kind's group. Match pool migration
+                and not local_queued(row, self.kind_groups)):
+            # A retained CMA intent can outlive its group. Match pool migration
             # when neither the original placement nor a reply route remains.
             data = row['data']
             for saved in (data, *data.get('execution_history', [])[-1:]):

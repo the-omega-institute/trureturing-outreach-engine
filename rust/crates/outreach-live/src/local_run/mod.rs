@@ -1,7 +1,7 @@
 //! Only the Codex invocation crosses this port. The ledger, signing key and
 //! publication clients are deliberately absent from its inputs.
 mod release_inputs;
-pub use release_inputs::ReleaseFailure;
+pub use release_inputs::{ReleaseFailure, stage_local_inputs};
 mod reservation;
 pub use reservation::{RESERVATION, Recovered, Reservation};
 #[cfg(test)]
@@ -594,13 +594,7 @@ fi
             if !plan.files.is_empty() {
                 record.staging = Some(identity);
                 record.save(self.directory)?;
-                omitted = self.stage_releases(repo, plan).map_err(|e| {
-                    if e.is::<ReleaseFailure>() {
-                        e
-                    } else {
-                        Box::new(ReleaseFailure::Transfer(e))
-                    }
-                })?;
+                omitted = self.stage_releases(repo, plan)?;
                 record.staging = None;
                 record.save(self.directory)?;
             }

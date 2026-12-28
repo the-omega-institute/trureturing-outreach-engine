@@ -22,25 +22,10 @@ from .location import ENGINE_ROOT
 from .process_groups import signal_group
 from .thread_staging import effective_inputs
 from .queue import canonical, digest, require
-from .tasks import KINDS, matches_workflow, unstarted
+from .tasks import KINDS, local_restart, matches_workflow, unstarted
 
 
-LOCAL_RUNTIME = """LOCAL RUNTIME:
-You run locally, with the same task/result contract as CMA below.
-"""
-LOCAL_OUTPUT = """Never search for credentials or read the review key.
-Write selected outputs below deliverables/ and the exact final result JSON required
-by the contract below to result.json. Do not sign or stage control/review assets,
-send or publicly publish; the host preserves selected artifacts after you finish.
-
-"""
-PREAMBLE = LOCAL_RUNTIME + """Read historical pins through the named repository's Git
-trees and Contents APIs, using the existing gh session. This replaces CMA's NyxID
-GitHub connection instructions.
-""" + LOCAL_OUTPUT
-
-REMOTE_RUNTIME = """REMOTE CODEX RUNTIME:
-PRE-STAGED RELEASE INPUTS
+STAGED_RELEASE_INPUTS = """PRE-STAGED RELEASE INPUTS
 []
 The listed private Release files are already present at their workspace paths.
 Before any Release read, verify and use each listed file. Match the exact private
@@ -49,7 +34,24 @@ file, no links in the path, and recheck exact bytes and SHA-256 against both thi
 list and the request or verified offload. This satisfies all download instructions
 below, including nested references. A listed file missing or failing verification
 requires a "Source staging incomplete:" hold. Never include inputs in deliverables.
-Use the existing NyxID GitHub connection for GitHub API reads. Follow all pinned
+"""
+LOCAL_RUNTIME = """LOCAL RUNTIME:
+You run locally, with the same task/result contract as CMA below.
+""" + STAGED_RELEASE_INPUTS
+REMOTE_RUNTIME = "REMOTE CODEX RUNTIME:\n" + STAGED_RELEASE_INPUTS
+LOCAL_OUTPUT = """Never search for credentials or read the review key.
+Write selected outputs below deliverables/ and the exact final result JSON required
+by the contract below to result.json. Do not sign or stage control/review assets,
+send or publicly publish; the host preserves selected artifacts after you finish.
+
+"""
+PREAMBLE = LOCAL_RUNTIME + """Read historical pins through the named repository's Git
+trees and Contents APIs, using the existing gh session. This replaces CMA's NyxID
+GitHub connection instructions. Use gh to download only Release inputs absent
+from this list, including those outside the shared 8 MiB staging budget.
+""" + LOCAL_OUTPUT
+
+NYXID_READS = """Use the existing NyxID GitHub connection for GitHub API reads. Follow all pinned
 commit, tree, blob and workflow checks below. For Contents use this GET request.
 {route} "repos/$repo/contents/$path?ref=$sha"{via} --output json
 Only for Release inputs absent from this list (including files that did not
@@ -111,8 +113,26 @@ RUN_INSTRUCTION=('Read prompt.txt in full and execute that task. Save the final 
                  'the exact documented shape (registry_patch keeps all its keys, using null for absent '
                  'new_contact/alias_of). Fix any mismatch before you stop.')
 
-def executable(row):
-    return row['state'] in LOCAL_STATES and unstarted(row)
+def _configured_local(row, config):
+    kinds = ((config or {}).get('sandbox_pool') or {}).get('local_kinds')
+    return isinstance(kinds, list) and row['kind'] in kinds
+
+
+def executable(row, *, config=None):
+    """Check handles alone or, for operator and coordinator calls, also check the restart route."""
+    if row['state'] not in LOCAL_STATES:
+        return False
+    return unstarted(row) or (local_restart(row) and (config is None or _configured_local(row, config)))
+
+
+def _restart_sessions(row, config):
+    """Project only admitted local sessions, never their prompts or results."""
+    history = row['data'].get('execution_history')
+    if not isinstance(history, list) or not _configured_local(row, config) or not local_restart(row):
+        return []
+    return [item['local_session_id'] for item in history
+            if isinstance(item, dict) and item.get('executor') == 'local-codex'
+            and isinstance(item.get('local_session_id'), str) and item['local_session_id']]
 
 
 def legacy_shortnote(row):
@@ -154,7 +174,7 @@ def failed_execution_identity(row):
             if key in row['data']}
 
 
-def target(rows, task_id, takeover=False, *, tasks=None):
+def target(rows, task_id, takeover=False, *, tasks=None, config=None):
     # A named run may start at a revising parent or an ineligible task. Look
     # up each link without applying the pool's state or kind restrictions.
     lookup = tasks.find if rows is None else {r['id']: r for r in rows}.get
@@ -172,7 +192,7 @@ def target(rows, task_id, takeover=False, *, tasks=None):
         require(child not in seen, 'Continuation cycle')
         row = lookup(child) if isinstance(child, str) else None
         require(row is not None, 'Revision has no queued continuation')
-    require(executable(row), 'Task is not unstarted; CMA may already have admitted it')
+    require(executable(row, config=config), 'Local execution is unavailable. CMA may already have admitted this task')
     require(not awaiting_repin([row], tasks),
             'Legacy shortnote source pin; wait for coordinator re-pin')
     return row
@@ -196,8 +216,8 @@ def _ordered(rows, kinds, created):
     return sorted((r for r in rows if kinds is None or r['kind'] in kinds), key=key)
 
 
-def selection(rows, kinds=None, created=None, *, tasks=None):
-    candidates = [r for r in rows if executable(r) and (kinds is None or r['kind'] in kinds)]
+def selection(rows, kinds=None, created=None, *, tasks=None, config=None):
+    candidates = [r for r in rows if executable(r, config=config) and (kinds is None or r['kind'] in kinds)]
     waiting = awaiting_repin(candidates, tasks)
     return _ordered((r for r in candidates if r['id'] not in waiting), None, created)
 
@@ -271,9 +291,10 @@ def prepare(row, ledger, config, mailbox=None, *, fresh_process_on_invalid_recor
 
 
 def prompt(row, config, capacity, remote=None):
-    if remote:
+    handoff = MATHESIS_HANDOFF if row['kind'] == 'mathesis' else ''
+    if remote or row['request'].get('policy_revision'):
         github = dict(config.get('github') or {})
-        service = remote.get('github_connection') or github.get('service')
+        service = (remote or {}).get('github_connection') or github.get('service')
         if service:
             require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', service), 'Invalid GitHub connection')
             if github.get('service') != service:
@@ -291,12 +312,9 @@ def prompt(row, config, capacity, remote=None):
         route = 'nyxid proxy request ' + (service or default.group(1))
         task, count = command.subn(lambda m: f'{route} {m.group(2)}{via} --output json', task, count=3)
         require(count == 3, 'Incomplete CMA GitHub read route')
-        runtime = REMOTE_RUNTIME.format(route=route, via=via)
-        if row['kind'] == 'mathesis':
-            runtime += MATHESIS_HANDOFF
-        return runtime + LOCAL_OUTPUT + task
-    preamble = LOCAL_RUNTIME + LOCAL_OUTPUT if row['request'].get('policy_revision') else PREAMBLE
-    return preamble + control.task_prompt(row, config.get('github'), capacity)
+        runtime = REMOTE_RUNTIME if remote else LOCAL_RUNTIME
+        return runtime + NYXID_READS.format(route=route, via=via) + handoff + LOCAL_OUTPUT + task
+    return PREAMBLE + handoff + control.task_prompt(row, config.get('github'), capacity)
 
 
 class LocalArtifacts:
@@ -335,8 +353,9 @@ def preserve(result, row, releases, directory):
     return result
 
 
-def ingest(ledger, envelope, secret):
+def ingest(ledger, envelope, secret, *, config=None):
     """Called exclusively by Ledger.ingest in the serialized Actions tick."""
+    config = config or {}
     fields = {'schema_version', 'task_id', 'request_hash', 'task_revision', 'executor',
               'session_id', 'result', 'signature', 'context'}
     takeover_fields = {'takeover', 'failed_execution'}
@@ -378,7 +397,7 @@ def ingest(ledger, envelope, secret):
         require(not row['data'].get('agent_id') or control.agent_retired(row['data']),
                 'Local takeover admission rejected: original CMA Agent may still execute')
     else:
-        require(executable(row), 'Local result admission rejected: task already started or has a result')
+        require(executable(row, config=config), 'Local result admission rejected: task already started or has a result')
     context = envelope['context']
     require(isinstance(context, dict) and set(context) <= {'thread_inputs', 'mailbox_history'},
             'Invalid local execution context')
@@ -405,7 +424,7 @@ def ingest(ledger, envelope, secret):
             require(not current['data'].get('agent_id') or control.agent_retired(current['data']),
                     'Local takeover admission raced original CMA execution')
         else:
-            require(current['revision'] == row['revision'] and executable(current),
+            require(current['revision'] == row['revision'] and executable(current, config=config),
                     'Local result admission raced CMA')
         state = control.collected_state(data, presentation, tasks, current)
         data.update(executor='local-codex', local_session_id=envelope['session_id'])
@@ -612,6 +631,40 @@ def native_package(directory, action, **fields):
     return json.loads(response.stdout)
 
 
+def native_with_inputs(request, row, repo, launch, attempt):
+    local = request['action'] == 'stage-local-inputs'
+    fields = ('thread_inputs', 'mailbox_history', 'sibling_inventory', 'prompt_offload')
+    request.update(release_repo=repo, release_inputs=[
+        row['request']['inputs'], *(row['data'].get(key) for key in fields)])
+    payload = canonical(request)
+    # Every descriptor, including an offload stub, has this key. Skip the
+    # helper when it is absent. Rust alone selects and validates the files.
+    if local and '"release_tag":' not in payload:
+        return
+    try:
+        process = subprocess.run([str(NATIVE)], input=payload + '\n', text=True,
+                                 capture_output=True, **launch)
+    except OSError:
+        if not local:
+            raise
+        attempt['stage'] = 'inputs'
+        raise ReleaseInputError('Cannot start outreach-local-run for Release input staging') from None
+    if process.returncode == 3 or (local and process.returncode):
+        attempt['stage'] = 'inputs'
+        # Only exit 3 carries the native helper's bounded ReleaseFailure.
+        lines = (process.stderr or '').strip().splitlines() if process.returncode == 3 else []
+        raise ReleaseInputError(lines[-1].strip() if lines else 'Release input staging failed')
+    if process.returncode == 0 and process.stdout:
+        try:
+            native_output = json.loads(process.stdout)
+        except (ValueError, RecursionError):
+            native_output = {}
+        count = native_output.get('over_cap') if isinstance(native_output, dict) else None
+        if type(count) is int and count > 0:
+            print(f'Release inputs over-cap={count}', file=sys.stderr)
+    return process
+
+
 def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repair_seed=None,
                  session=None, repair=None, release_repo=None):
     attempt['stage'] = 'remote'
@@ -623,27 +676,9 @@ def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repa
                   start_new_session=True)
     if remote:
         cmd.extend(['-c', 'model_reasoning_effort=' + remote['reasoning_effort']])
-        request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION], 'timeout': timeout, 'repair_seed': repair_seed}
-        # Include the short-note prompt's sibling context for complete local
-        # input coverage. Its current projection carries no Release descriptors.
-        request.update(release_repo=release_repo, release_inputs=[
-            row['request']['inputs'], *(row['data'].get(key) for key in
-                ('thread_inputs', 'mailbox_history', 'sibling_inventory', 'prompt_offload'))])
-        process = subprocess.run([str(NATIVE)], input=canonical(request) + '\n', text=True,
-                                 capture_output=True, **launch)
-        if process.returncode == 3:
-            attempt['stage'] = 'inputs'
-            lines = process.stderr.strip().splitlines()
-            message = lines[-1].strip() if lines else 'Release input staging failed'
-            raise ReleaseInputError(message)
-        if process.returncode == 0 and process.stdout:
-            try:
-                native_output = json.loads(process.stdout)
-            except (ValueError, RecursionError):
-                native_output = {}
-            count = native_output.get('over_cap') if isinstance(native_output, dict) else None
-            if type(count) is int and count > 0:
-                print(f'Release inputs over-cap={count}', file=sys.stderr)
+        request = {**remote, 'action': 'run', 'argv': cmd + ['--json', RUN_INSTRUCTION],
+                   'timeout': timeout, 'repair_seed': repair_seed}
+        process = native_with_inputs(request, row, release_repo, launch, attempt)
         if process.returncode == 2:
             message = (process.stderr or '').strip()
             if not message.startswith('Remote cleanup unconfirmed for '):
@@ -659,6 +694,15 @@ def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repa
                 state = state / 'profiles' / profile
             roots = json.dumps([str(state)], ensure_ascii=False).replace('\x7f', r'\u007f')
             cmd.extend(['-c', 'sandbox_workspace_write.writable_roots=' + roots])
+        request = {'action': 'stage-local-inputs', 'cancel': str(cancel) if cancel else None, 'timeout': timeout}
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        try:
+            native_with_inputs(request, row, release_repo, launch, attempt)
+        finally:
+            check_cancelled(cancel)
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            require(timeout > 0, 'Local Codex timed out')
         with events.open('a') as output, (directory / 'codex.stderr.log').open('a') as errors:
             argv = cmd + ['--json', RUN_INSTRUCTION] if repair is None else (
                 cmd + ['resume', '--json', '--skip-git-repo-check', '--', session, repair])
@@ -714,19 +758,31 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             attempt['stage'] = 'prepare'
         if resume_only:
             require(result_path.is_file(), 'Remote result identity changed')
+        staged = directory / 'staged.json'
         if remote and result_path.exists():
             require(path.is_file(), 'Remote result binding is missing')
-        if path.exists():
-            require(json.loads(path.read_text()) == binding, 'Run directory belongs to an obsolete task revision')
-        else:
+        if (result_path.exists() or staged.exists()) and local_restart(row) and _configured_local(row, config):
+            require(path.is_file(), 'Local restart binding is missing')
+        if path.exists() and json.loads(path.read_text()) != binding:
+            # The scheduler's check is advisory. Recheck the archived session
+            # under the same lock as recovery, execution and staging.
+            sessions = [] if resume_only else _restart_sessions(row, config)
+            require(sessions, 'Run directory belongs to an obsolete task revision')
+            request = {'action': 'prepare-restart', **binding, 'restart_sessions': sessions}
+            prepared = subprocess.run([str(NATIVE)], cwd=directory, env=env_without_review_key(),
+                                      input=canonical(request) + '\n', pass_fds=(lock.fileno(),),
+                                      text=True, capture_output=True)
+            require(prepared.returncode == 0 and not path.exists(),
+                    'Run directory belongs to an obsolete task revision')
+        if not path.exists():
             path.write_text(canonical(binding))
-        staged = directory / 'staged.json'
         if staged.exists():
             return json.loads(staged.read_text())
         retry = (native_package(directory, 'package-retry')
                  if remote and row['kind'] == 'shortnote' and not resume_only
                  and (directory / 'attempts').exists() else None)
-        context = {k: row['data'][k] for k in ('thread_inputs', 'mailbox_history') if k in row['data']}
+        context_keys = ('thread_inputs', 'mailbox_history')
+        context = {k: row['data'][k] for k in context_keys if k in row['data']}
         context_path = directory / 'context.json'
         if context_path.exists() and (result_path.exists() or retry):
             # Resume: the draft was written against the stored context; a fresh
@@ -736,13 +792,16 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         else:
             context_path.write_text(canonical(context))
         prompt_path = directory / 'prompt.txt'
-        if retry or not prompt_path.exists() or (not result_path.exists() and
-                                        (remote or row['kind'] == 'shortnote'
-                                         or prompt_path.read_text().startswith('REMOTE CODEX RUNTIME:'))):
-            text = prompt(row, config, capacity, remote)
+
+        def write_prompt(task):
+            require(not prompt_path.is_symlink(), 'Unsafe Codex prompt')
+            text = prompt(task, config, capacity, remote)
             if retry:
                 text += '\n\n' + retry['prompt'] + '\n'
             prompt_path.write_text(text)
+
+        if retry or not result_path.exists() or not prompt_path.exists():
+            write_prompt(row)
         if row['kind'] == 'firstcontact' and not prompt_path.is_symlink():
             # Keep the original compose context for local checks only. The
             # immutable request and the signed result context stay unchanged.
@@ -752,7 +811,7 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
         if retry or not result_path.exists():
             launch_codex(row, directory, remote, timeout, cancel, lock, attempt,
                          repair_seed=retry['seed'] if retry else None,
-                         release_repo=releases.repo if remote else None)
+                         release_repo=releases.repo)
         from .publication import InvalidPackage
         repaired = False
         while True:
@@ -800,11 +859,17 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                     raise
                 message = str(error)[:1024].encode('ascii', 'replace').decode()
                 repair = native_package(directory, 'package-repair-prompt', message=message)
+                # A saved draft can predate the manifest. Resume with its own
+                # context in both the prompt and the native staging request.
+                data = {k: v for k, v in row['data'].items() if k not in context_keys}
+                data.update((k, context[k]) for k in context_keys if k in context)
+                repair_row = {**row, 'data': data}
+                write_prompt(repair_row)
                 remaining = None if deadline is None else deadline - time.monotonic()
                 require(remaining is None or remaining > 0, 'Local Codex timed out')
                 repaired = True
-                launch_codex(row, directory, remote, remaining, cancel, lock, attempt,
-                             session=session, repair=repair)
+                launch_codex(repair_row, directory, remote, remaining, cancel, lock, attempt,
+                             session=session, repair=repair, release_repo=releases.repo)
                 continue
             break
         attempt['stage'] = 'stage'
@@ -898,21 +963,24 @@ def _creation_times(tasks, rows):
     """, (canonical([r['id'] for r in rows]),)))
 
 
-def _candidates(tasks, kinds, *, failed=False):
+def _candidates(tasks, kinds, *, failed=False, config=None):
     rows = tasks.in_states(('failed',) if failed else LOCAL_STATES, kinds=kinds)
     created = _creation_times(tasks, rows)
     if failed:
         return failed_local_selection(rows, kinds, created)
-    return selection(rows, kinds, created, tasks=tasks)
+    return selection(rows, kinds, created, tasks=tasks, config=config)
 
 
-def _pool_selection(tasks, kinds):
-    selected = {r['id']: r for r in _candidates(tasks, kinds)}
+def _pool_selection(tasks, kinds, config=None):
+    selected = {r['id']: r for r in _candidates(tasks, kinds, config=config)}
     # Rust reconciles reservations even for tasks that have left the queue
     # or are outside this pool's kinds. Only the binding is needed for those.
     current = {task_id: {'task_revision': revision, 'request_hash': request_hash}
                for task_id, revision, request_hash in tasks.db.execute(
                    'SELECT id, revision, request_hash FROM tasks ORDER BY rowid')}
+    for task_id, row in selected.items():
+        if sessions := _restart_sessions(row, config):
+            current[task_id]['restart_sessions'] = sessions
     return selected, current
 
 
@@ -1022,7 +1090,7 @@ def pool_adapter(args, kinds, releases, opts):
                             ledger = stack.enter_context(snapshot(releases))
                             config = control.load_config(control.ROOT)
                             capacity = control.oracle_capacity_snapshot(ledger.tasks)
-                            selected, current = _pool_selection(ledger.tasks, kinds)
+                            selected, current = _pool_selection(ledger.tasks, kinds, config)
                             ok = True
                         except Exception:
                             ok = False
@@ -1122,7 +1190,7 @@ def main(argv=None):
     run.add_argument('--takeover', action='store_true',
                      help='Take over a failed task whose recovery suggests local-codex')
     remote_options(run)
-    pool = commands.add_parser('pool', help='Continuously run unstarted tasks with a remote Codex pool')
+    pool = commands.add_parser('pool', help='Continuously run eligible tasks with a remote Codex pool')
     pool.add_argument('--kinds', required=True, help=kinds_help)
     pool.add_argument('--workspace', required=True, type=Path)
     pool.add_argument('--min-parallel', type=int, default=5)
@@ -1154,17 +1222,26 @@ def main(argv=None):
 
 def list_or_run(args, kinds, opts):
     releases = control.Releases()
+    config = None
+    if args.action == 'run':
+        config = control.load_config(control.ROOT)
+    elif not args.failed_local:
+        try:
+            config = control.load_config(control.ROOT)
+        except FileNotFoundError:
+            # An offline list without routing configuration can still show unstarted work.
+            config = {}
     failed = False
     cleanup_error = None
     def targets(tasks):
         selected = {}
         for task_id in args.task:
-            row = target(None, task_id, args.takeover, tasks=tasks)
+            row = target(None, task_id, args.takeover, tasks=tasks, config=config)
             selected[row['id']] = row
         return list(selected.values())
     with snapshot(releases, targets if args.action == 'run' else None) as ledger:
         if args.action == 'list':
-            for row in _candidates(ledger.tasks, kinds, failed=args.failed_local):
+            for row in _candidates(ledger.tasks, kinds, failed=args.failed_local, config=config):
                 if args.failed_local:
                     recovery = row['data'].get('recovery') or {}
                     print(row['id'], row['kind'], recovery.get('error_class', ''),
@@ -1172,12 +1249,12 @@ def list_or_run(args, kinds, opts):
                 else:
                     print(row['id'], row['kind'], row['owner'], row['state'], sep='\t')
             return
-        config = control.load_config(control.ROOT)
         selected = targets(ledger.tasks)
         capacity = control.oracle_capacity_snapshot(ledger.tasks)
         prepared = []
         candidates = (selected if args.takeover else
-                      selection(selected, created=_creation_times(ledger.tasks, selected), tasks=ledger.tasks))
+                      selection(selected, created=_creation_times(ledger.tasks, selected),
+                                tasks=ledger.tasks, config=config))
         for row in candidates:
             try:
                 prepared.append(prepare(row, ledger, config))

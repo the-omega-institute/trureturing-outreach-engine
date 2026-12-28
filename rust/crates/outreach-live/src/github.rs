@@ -236,13 +236,14 @@ impl<C: Credentials> Gh<C> {
         &mut self,
         args: &[&str],
         deadline: Instant,
+        asset_bytes: Option<usize>,
     ) -> Result<Vec<u8>, InputReadError> {
+        use outreach_core::inputs_bundle::{CAP, SAME_MACHINE_RELEASE_CAP};
+        if asset_bytes.is_some_and(|size| size > SAME_MACHINE_RELEASE_CAP) {
+            return Err(InputReadError::Unavailable);
+        }
         let output = self
-            .capture(
-                Command::new("gh"),
-                args,
-                Some((deadline, outreach_core::inputs_bundle::CAP)),
-            )
+            .capture(Command::new("gh"), args, Some((deadline, CAP, asset_bytes)))
             .map_err(|error| {
                 if error.summary["type"] == "TimeoutError" {
                     InputReadError::Transient
@@ -281,11 +282,8 @@ impl<C: Credentials> Gh<C> {
         missing: bool,
         deadline: Option<Instant>,
     ) -> StageResult<Option<Vec<u8>>> {
-        let output = self.capture(
-            command,
-            args,
-            deadline.map(|d| (d, outreach_core::cma_journal::MAX_BYTES)),
-        )?;
+        use outreach_core::cma_journal::MAX_BYTES;
+        let output = self.capture(command, args, deadline.map(|d| (d, MAX_BYTES, None)))?;
         if output.status.success() {
             return Ok(Some(output.stdout));
         }
@@ -307,7 +305,7 @@ impl<C: Credentials> Gh<C> {
         &mut self,
         mut command: Command,
         args: &[&str],
-        bounds: Option<(Instant, usize)>,
+        bounds: Option<(Instant, usize, Option<usize>)>,
     ) -> StageResult<std::process::Output> {
         command
             .args(args)
@@ -320,17 +318,20 @@ impl<C: Credentials> Gh<C> {
             command.env("GH_TOKEN", secret.expose());
         }
         // Never include argv/stdout/stderr in errors: gh can echo secret headers.
-        let output = if let Some((deadline, limit)) = bounds {
+        let output = if let Some((deadline, limit, expected_stdout)) = bounds {
             if (self.monotonic)() >= deadline {
                 return Err(error("TimeoutError", "Journal I/O deadline"));
             }
             let mut child = command.spawn().map_err(io_error)?;
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
-            let read = |pipe: Box<dyn Read + Send>| {
+            let read = |pipe: Box<dyn Read + Send>, expected: Option<usize>| {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let limit = limit.max(expected.unwrap_or(0));
                 std::thread::spawn(move || {
-                    let mut bytes = Vec::new();
+                    // Reserve the verified asset size plus the oversize probe.
+                    // Listings, journals and stderr grow only as data arrives.
+                    let mut bytes = Vec::with_capacity(expected.map_or(0, |size| size + 1));
                     let result = pipe
                         .take(limit as u64 + 1)
                         .read_to_end(&mut bytes)
@@ -339,8 +340,8 @@ impl<C: Credentials> Gh<C> {
                 });
                 rx
             };
-            let out = read(Box::new(stdout));
-            let err = read(Box::new(stderr));
+            let out = read(Box::new(stdout), expected_stdout);
+            let err = read(Box::new(stderr), None);
             let status = loop {
                 if let Some(status) = child.try_wait().map_err(io_error)? {
                     break status;

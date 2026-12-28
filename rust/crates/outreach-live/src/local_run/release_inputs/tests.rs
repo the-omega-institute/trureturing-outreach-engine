@@ -37,6 +37,39 @@ fn descriptor(name: &str, raw: &[u8]) -> Value {
 }
 
 #[test]
+fn input_deadline_allows_transfer_time_only_for_assets_and_respects_the_run() {
+    let now = monotonic();
+    let after = |seconds| now + Duration::from_secs(seconds);
+    let end = after(10_800);
+    assert_eq!(input_deadline(now, end, None), after(60));
+    assert_eq!(input_deadline(now, end, Some(0)), after(60));
+    assert_eq!(input_deadline(now, end, Some(1)), after(61));
+    assert_eq!(input_deadline(now, end, Some(9 * 1024 * 1024)), after(96));
+    assert_eq!(
+        input_deadline(now, end, Some(SAME_MACHINE_RELEASE_CAP)),
+        after(4156)
+    );
+    assert_eq!(
+        input_deadline(now, after(90), Some(9 * 1024 * 1024)),
+        after(90)
+    );
+    assert_eq!(input_deadline(now, after(30), None), after(30));
+}
+
+#[test]
+fn same_machine_installs_a_single_nine_mib_release() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("prompt.txt"), PROMPT).unwrap();
+    let raw = vec![0x89; 9 * 1024 * 1024];
+    let input = descriptor("large.bin", &raw);
+    let omitted = local(dir.path())
+        .stage_local(REPO, &input, |_| Ok(raw.clone()))
+        .unwrap();
+    assert_eq!(omitted, 0);
+    assert!(fs::read(dir.path().join("assets/sample/large.bin")).unwrap() == raw);
+}
+
+#[test]
 fn local_expands_verified_offloads_and_lists_only_the_selected_files() {
     let dir = tempfile::tempdir().unwrap();
     let source = local(dir.path());
@@ -45,7 +78,7 @@ fn local_expands_verified_offloads_and_lists_only_the_selected_files() {
     let pdf = b"%PDF-example\x00\xff";
     let file = descriptor("Invented 'draft'.pdf", pdf);
     let mut extra = descriptor("z-extra.pdf", b"");
-    extra["bytes"] = (CAP - pdf.len()).into();
+    extra["bytes"] = (SAME_MACHINE_RELEASE_CAP - pdf.len()).into();
     let mut foreign = descriptor("foreign", b"");
     foreign["repository"] = string("fixture/other");
     let nested = Value::Array(vec![file.clone(), file, extra.clone(), extra, foreign]);
@@ -172,7 +205,7 @@ fn local_rejects_linked_directories_and_destinations_before_download() {
 fn local_empty_and_over_cap_plans_need_no_files_or_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let mut large = descriptor("large", b"");
-    large["bytes"] = (CAP + 1).into();
+    large["bytes"] = (SAME_MACHINE_RELEASE_CAP + 1).into();
     for (inputs, count) in [(Value::Null, 0), (large, 1)] {
         let omitted = stage_local_inputs(dir.path(), REPO, &inputs, None, monotonic()).unwrap();
         assert_eq!(omitted, count);

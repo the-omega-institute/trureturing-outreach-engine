@@ -331,6 +331,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if request["schema"] == "outreach.coordinator-budget.v2" {
+        let seconds = |field: &str| request[field].as_f64().ok_or("missing coordinator timing");
+        let window = outreach_core::tick_budget::coordinator_window(
+            seconds("budget_seconds")?,
+            seconds("preparation_seconds")?,
+            seconds("timeout_seconds")?,
+            seconds("save_reserve_seconds")?,
+            seconds("longest_snapshot_seconds")?,
+        )?;
+        let response = object([
+            ("shared", window.shared.into()),
+            ("work", window.work.into()),
+            ("reserve", window.reserve.into()),
+            ("remaining", window.remaining.into()),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if request["schema"] == "outreach.coordinator-budget.v1" {
         let seconds = outreach_core::tick_budget::coordinator_seconds(
             request["budget_seconds"]

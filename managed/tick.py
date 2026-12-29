@@ -1,6 +1,6 @@
 """Cooperative tick deadline and content-free progress; never cancel an operation."""
 from contextlib import contextmanager, nullcontext
-from .run_log import phase_timing
+from .run_log import journal_diagnostic, phase_timing
 from .recording import decision
 from contextvars import ContextVar
 import json
@@ -34,6 +34,10 @@ def artifact_io_timeout(default=None):
     return remaining if default is None else min(remaining,default)
 
 
+class SaveReserveReached(Exception):
+    """A new phase would take time reserved for the final checkpoint."""
+
+
 class Tick:
     def __init__(self,seconds=None,clock=None):
         self.clock=clock or time.monotonic;self.started=self.clock()
@@ -41,20 +45,68 @@ class Tick:
         job_start = os.environ.get('OUTREACH_COORDINATOR_JOB_STARTED_AT') if seconds is None else None
         seconds=float(os.environ.get('OUTREACH_TICK_BUDGET_SECONDS','540') if seconds is None else seconds)
         require(math.isfinite(seconds) and seconds>=0,'Invalid tick budget seconds')
+        self.deadline=self.started+seconds
+        self.save_deadline=None
+        self._job=None
+        self.snapshot_max=0.
+        self._last_reserve_log=None
         if job_start is not None:
-            from .note_chain import call_native
             require(re.fullmatch(r'[0-9]{1,12}', job_start), 'Invalid coordinator job start time')
-            remaining = call_native({
-                'schema': 'outreach.coordinator-budget.v1', 'budget_seconds': seconds,
+            timeout = float(os.environ.get('OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS', '1080'))
+            reserve = float(os.environ.get('OUTREACH_SAVE_RESERVE_SECONDS', '360'))
+            require(math.isfinite(timeout) and timeout > 0, 'Invalid coordinator job timeout')
+            require(math.isfinite(reserve) and reserve >= 0, 'Invalid save reserve seconds')
+            self._job = {
+                'schema': 'outreach.coordinator-budget.v2', 'budget_seconds': seconds,
                 'preparation_seconds': time.time() - int(job_start),
-            }, program='outreach-creation-recovery', label='Coordinator budget')
-            require(type(remaining) in (int, float) and 0 <= remaining <= seconds,
-                    'Invalid native coordinator budget')
-            seconds = remaining
-        self.deadline=self.started+seconds;self.previous={};self.pending={}
+                'timeout_seconds': timeout, 'save_reserve_seconds': reserve,
+            }
+            self._refresh_window()
+        self.previous={};self.pending={}
         self.count=0;self.exhausted=False;self.resume=None;self.stages=[];self.current=None;self.timings={}
         self.reserves={};self.finished=set();self.stage_started={};self.floors=set();self.dedicated=set();self.unheld=set()
         self.retire_deferred=set()
+
+    def _refresh_window(self):
+        # Replan only before more work. A helper call inside save() could
+        # change the outcome of a required checkpoint or mask its exception.
+        if self._job.get('longest_snapshot_seconds') == self.snapshot_max:
+            return
+        from .note_chain import call_native
+        request = {**self._job, 'longest_snapshot_seconds': self.snapshot_max}
+        window = call_native(request, program='outreach-creation-recovery', label='Coordinator budget')
+        require(isinstance(window, dict) and all(
+            type(window.get(k)) in (int, float) and math.isfinite(window[k]) and window[k] >= 0
+            for k in ('shared', 'work', 'reserve', 'remaining'))
+            and window['shared'] <= min(window['work'], request['budget_seconds'])
+            and window['work'] <= window['remaining'] <= request['timeout_seconds'],
+            'Invalid native coordinator budget')
+        self._job = request
+        self.deadline = self.started + window['shared']
+        self.save_deadline = self.started + window['work']
+        self.job_deadline = self.started + window['remaining']
+        self.save_reserve = window['reserve']
+        self._log_reserve()
+
+    def _log_reserve(self):
+        now = self.clock()
+        line = (f'tick-save-reserve remaining={max(0, self.job_deadline-now):.3f}s '
+                f'reserve={self.save_reserve:.3f}s snapshot_max={self.snapshot_max:.3f}s '
+                f'work={max(0, self.save_deadline-now):.3f}s')
+        if line != self._last_reserve_log:
+            journal_diagnostic(line)
+            self._last_reserve_log = line
+
+    def check_work(self, name=None):
+        if self._job is None:
+            return
+        self._refresh_window()
+        if self.clock() >= self.save_deadline:
+            self.exhausted = True
+            if name in self.stages:
+                self.resume = name
+            self._log_reserve()
+            raise SaveReserveReached
 
     def bind(self,ledger):
         self.ledger=ledger;ledger.tick=self
@@ -83,6 +135,12 @@ class Tick:
         if not hold:self.unheld.add(stage)
 
     def limit(self):
+        if self._job is None:
+            return self._stage_limit()
+        self._refresh_window()
+        return min(self._stage_limit(), self.save_deadline)
+
+    def _stage_limit(self):
         if self.current in self.dedicated or self.current in self.floors:
             if self.current not in self.stage_started:
                 self.stage_started[self.current]=self.clock()
@@ -103,6 +161,10 @@ class Tick:
 
     @decision
     def allow(self,lane,key):
+        if self._job is not None:
+            # Charge a native replan before sampling the admission clock.
+            # Keep the original first-unit clock order for independent slices.
+            self._refresh_window()
         if self.clock()>=self.limit():
             if not self.exhausted:
                 self.exhausted=True
@@ -123,6 +185,8 @@ class Tick:
 
     @contextmanager
     def phase(self,name):
+        if name not in ('restore', 'final-save'):
+            self.check_work(name)
         start=self.clock();count=self.count
         try:yield
         finally:
@@ -136,7 +200,10 @@ class Tick:
         try:yield
         finally:
             seconds,count=self.timings.get(name,(0,0))
-            self.timings[name]=(seconds+self.clock()-start,count+1)
+            elapsed=self.clock()-start
+            self.timings[name]=(seconds+elapsed,count+1)
+            if name == 'snapshot-full':
+                self.snapshot_max=max(self.snapshot_max,elapsed)
 
     def report(self,name):
         seconds,count=self.timings.pop(name,(0,0))

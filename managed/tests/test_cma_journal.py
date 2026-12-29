@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from managed import cma_journal, run_log
+from managed import cma_journal, control, run_log
 from managed.cma import CMA
 from managed.control import Ledger, Releases as ControlReleases, advance
 from managed.sandbox_pool import SandboxPool
@@ -431,6 +431,31 @@ sys.exit(int(first))
         self.assertEqual(self.remote.full, 1)
         self.assertEqual(self.remote.body['schema_version'], 1)
         self.assertNotIn('cma_journal', self.remote.body)
+
+    def test_save_only_tick_compacts_restored_journal_before_status(self):
+        self.seed()
+        self.open()
+        self.ledger.tasks.add(request('invented-journal-progress', 'invented-owner'))
+        self.ledger.save(force=True)
+        self.assertIn('cma_journal', self.remote.body)
+        self.remote.full = 0
+        with patch.dict(os.environ, {'OUTREACH_COORDINATOR_JOB_STARTED_AT': '1000'}), \
+                patch('managed.tick.time.time', return_value=1710):
+            tick = Tick(clock=lambda: self.now)
+        self.open()
+        self.now += 11
+
+        def status(*args):
+            self.assertEqual(self.remote.full, 1)
+            self.assertNotIn('cma_journal', self.remote.body)
+            return {}
+
+        with patch.object(control, '_work_phases') as phases, \
+                patch.object(control, 'status_summary', side_effect=status) as summary:
+            control._tick_result(self.ledger, self.cfg, self.ledger.folder, tick)
+        phases.assert_not_called()
+        summary.assert_called_once()
+        self.assertEqual(self.open().get('invented-journal-progress')['state'], 'queued')
 
     def test_chain_full_resets_and_resumes(self):
         self.seed()

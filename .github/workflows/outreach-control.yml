@@ -145,17 +145,19 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.OUTREACH_DATA_TOKEN }}
           OUTREACH_REVIEW_KEY: ${{ secrets.OUTREACH_REVIEW_KEY }}
           CONTROL_ACTION: ${{ inputs.action == 'notes' && 'status' || inputs.action || 'tick' }}
+          # Keep the timeout in sync with this job's timeout-minutes.
+          OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS: '1080'
+          OUTREACH_SAVE_RESERVE_SECONDS: ${{ vars.OUTREACH_SAVE_RESERVE_SECONDS || '360' }}
           # Larger delivery slice only while reviewed letters wait (default 90 s otherwise).
           OUTREACH_DELIVERY_BACKLOG_RESERVE_SECONDS: '180'
         run: python3 -m managed.hosted control
       - name: Reconcile receipts
         if: ${{ (inputs.action || 'tick') == 'tick' }}
         continue-on-error: true
-        # Assume preparation finishes within 630s of the first step. Time
-        # beyond 90s reduces the 540s shared tick allowance to a minimum of 0.
-        # Allow 160s overrun (700s measured tick), receipts 60s, feed 120s, final
-        # quota 60s and post-job work 20s. 90+540+160+60+120+60+20 = 1050s
-        # of 1080s. The deadline is cooperative, so overruns can vary.
+        # The shared tick allowance ends by job second 630. Dedicated slices
+        # and floor grace yield to the save window (normally at second 720,
+        # earlier after a slow full snapshot). In-flight calls can overrun.
+        # Receipts, feed and quota are best effort after the ledger is saved.
         # Receipt allowances: batch=25s, publication=15s, health-history=5s,
         # retained-log I/O=5s, startup=3s, margin=2s (55s inside the 60s cap).
         # Rust admits a lookup only when its full 10s fits. Full scans measured

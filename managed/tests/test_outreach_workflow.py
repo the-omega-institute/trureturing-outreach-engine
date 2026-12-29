@@ -10,6 +10,11 @@ class OutreachWorkflowTests(unittest.TestCase):
         first_step = coordinator.split('    steps:\n', 1)[1].split('\n      - ', 1)[0]
         self.assertIn('OUTREACH_COORDINATOR_JOB_STARTED_AT=$(date +%s)', first_step)
         self.assertIn('>> "$GITHUB_ENV"', first_step)
+        timeout = int(re.search(r'^    timeout-minutes: (\d+)$', coordinator, re.M)[1])
+        tick = coordinator.split("Run coordinator tick", 1)[1].split("run: python3 -m managed.hosted control", 1)[0]
+        self.assertIn(f"OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS: '{60 * timeout}'", tick)
+        self.assertIn("OUTREACH_SAVE_RESERVE_SECONDS: ${{ vars.OUTREACH_SAVE_RESERVE_SECONDS || '360' }}", tick)
+        self.assertNotIn('OUTREACH_SAVE_RESERVE_SECONDS', delivery)
         checkout = coordinator.split('name: Prepare data', 1)[1].split('\n      - ', 1)[0]
         self.assertIn("OUTREACH_CHECKOUT_BUDGET_SECONDS: '150'", checkout)
         self.assertIn('python3 -m managed.hosted checkout', checkout)
@@ -55,11 +60,9 @@ class OutreachWorkflowTests(unittest.TestCase):
                                   'Reconcile receipts': 1, 'Synchronize feed': 2})
         quota = coordinator.split('name: GitHub quota at tick end', 1)[1]
         self.assertIn('timeout-minutes: 1', quota)
-        # A cache miss and the optional helper are both charged at tick start.
-        preparation = 150 + 86 + bounds['Build direct-note helper when enabled'] * 60
-        shared = 540 - (preparation - 90)
-        tail = (bounds['Reconcile receipts'] + bounds['Synchronize feed'] + 1) * 60 + 20
-        self.assertEqual(18 * 60 - (preparation + shared + (700 - 540) + tail), 30)
+        # Post-tick steps share whatever time is left after the ledger is safe.
+        self.assertLess(coordinator.index('Run coordinator tick'), coordinator.index('Reconcile receipts'))
+        self.assertLess(coordinator.index('Reconcile receipts'), coordinator.index('Synchronize feed'))
 
 
 if __name__ == '__main__':

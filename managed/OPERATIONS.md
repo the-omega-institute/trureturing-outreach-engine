@@ -344,8 +344,19 @@ cache miss (capped at five minutes) and the optional helper (one minute).
 Each second of preparation beyond 90 seconds reduces the shared 540-second
 tick allowance by one second, down to zero. Faster preparation gives no extra
 time. For example, 296 seconds of preparation leave 334 seconds. The tick uses
-a monotonic clock from then on. In-flight operations and required checkpoints
-can still run past this cooperative deadline.
+a monotonic clock from then on, so restoring the ledger also consumes time.
+
+The 18-minute coordinator job reserves 360 seconds for the final save by
+default. Set the Actions variable `OUTREACH_SAVE_RESERVE_SECONDS` to change
+that minimum. The reserve grows to at least twice the longest individual
+`snapshot-full` attempt in this tick. A 240-second checkpoint therefore
+moves the cutoff for new work from job second 720 to second 600. Dedicated
+slices and floor grace also stop at this cutoff. If preparation or restore
+already used the work window, the coordinator goes straight to the final save.
+`tick-save-reserve` reports remaining job time, the reserve, the longest
+full snapshot and time left before the cutoff. In-flight operations and
+required checkpoints still finish, so a slow upload can exceed the timeout.
+Ticks without the job-start variable retain their ordinary stage budgets.
 
 The retirement budget share also protects queued work in empty groups when a
 slot may create a Sandbox, including a due replacement; the check creates nothing.
@@ -2689,15 +2700,13 @@ previous-log read 5 + retained-log I/O 5 + startup allowance 3 + margin 2 =
 **55 seconds**, leaving another **5 seconds** inside the cap.
 Retained-log I/O uses the existing artifact deadline. The subprocess publication
 limit includes fetch, staging, both possible push attempts and activation.
-With the default budget, the shared tick deadline falls within 630 seconds
-of the first step if preparation finishes within that window. Longer
-preparation leaves zero shared time at tick start. The slowest measured tick
-took 700 seconds, 160 beyond its nominal 540. Allowing for that overrun,
-receipts (60), feed (120), the final quota check (60) and post-job work (20)
-gives **1050 of 1080 seconds**, leaving **30 seconds**. This estimate assumes
-the first step runs promptly. Any delay before it, preparation beyond 630
-seconds or additional overrun reduces that margin. The 18-minute job
-timeout remains the hard limit.
+With the default budget, shared work ends by job second 630. Longer
+preparation leaves zero shared time at tick start. The final save takes
+priority over receipts, feed synchronization and the final quota check.
+For example, if work stops at the default cutoff of 720 seconds and the
+save takes 150 seconds, at most 210 seconds remain in the 18-minute job.
+The optional steps may run out of time. Check `tick-save-reserve` and
+`tick-phase final-save` when diagnosing a timeout.
 
 ## Mail HTML and quoted replies
 

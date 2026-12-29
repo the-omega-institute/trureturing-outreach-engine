@@ -16,7 +16,7 @@ import tempfile
 from .location import ENGINE_ROOT
 from .queue import GateError, canonical, digest, require
 from . import recording
-from .tick import Tick, units, allowed, phase, artifact_io_budget, artifact_io_timeout
+from .tick import SaveReserveReached, Tick, units, allowed, phase, artifact_io_budget, artifact_io_timeout
 
 SCHEMA = 'outreach.note-chain.v1'
 # Two reviewed files plus their public readbacks, each at the existing 30 MiB
@@ -502,6 +502,8 @@ def advance(ledger, config, root, folder, client=None, secret=None, note_gh=None
             return
         with phase(ledger, 'note-chain'):
             _advance(ledger, config, root, folder, client, secret, note_gh)
+    except SaveReserveReached:
+        raise
     except Exception as error:
         ledger.connector_errors.append({'connector': 'note-chain', 'error': type(error).__name__})
     finally:

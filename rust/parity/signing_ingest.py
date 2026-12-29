@@ -126,6 +126,13 @@ def fixture(root):
     prompt = {'task_id': row['id'], 'request_hash': row['request_hash']}
     row = add('failed', 'research', 'failed', {})
     failed = {'schema_version': 1, 'task_id': row['id'], 'request_hash': row['request_hash'], 'failed_revision': row['revision'], 'reason': 'Synthetic retry'}
+    row = add('invented-staging', 'shortnote', 'held',
+              {'result': {'outcome': 'hold', 'report': 'Source staging incomplete: synthetic missing input'},
+               'execution_history': [{'agent_id': 'agt_synthetic'}]},
+              {'review_revisions': 2, 'note_round': 'uplift', 'result_id': 'invented-line'})
+    staging = sign({'schema_version': 1, 'action': 'requeue-held-staging', 'task_id': row['id'],
+                    'revision': row['revision'], 'request_hash': row['request_hash'],
+                    'result_hash': digest(row['data']['result']), 'reason': 'Synthetic staging repair'})
     row = add('missing-draft', 'reply', 'owner-draft', {'result': {'packet': packet},
               'owner_draft_status': 'draft-missing-not-sent',
               'draft_receipt': {'remote_id': 'synthetic-missing', 'saved_at': '2026-01-01T00:00:00Z'}})
@@ -196,6 +203,7 @@ def fixture(root):
     envelopes = {'request': req, 'review': sign(review), 'decision': sign(decision), 'draft-revision': sign(draft),
                  'owner-draft-close': draft_close, 'firstcontact-rederive': rederive, 'shortnote-reopen': reopen,
                  'submission-review': sign(sub), 'local-result': sign(local), 'prompt-requeue': prompt, 'failed-requeue': sign(failed),
+                 'staging-requeue': staging,
                  'journal-resolution':journal_resolution, 'pool-adopt': sign(pool), 'independent-review-reset':reset_request, 'formalization-backfill': sign(formal), 'prior-work-backfill': sign(prior), 'mathesis': mathesis}
     tasks.close()
     from managed.queue import Queue
@@ -304,6 +312,8 @@ def main():
         root = folder / 'data'
         snapshot, envelopes, review, close, edit, rows = fixture(root)
         scenarios = [(f'family-{k}', [(k, v)]) for k, v in envelopes.items()]
+        staging = envelopes['staging-requeue']
+        scenarios.append(('staging-requeue-replay', [('staging-requeue', staging)] * 2))
         reopen = envelopes['shortnote-reopen']
         preview = reopen_preview(snapshot, root, reopen)
         assert preview == 'Operator request\n2. Check the citation π.\n3. Revise the abstract.\n\nReview\n1. Correct the attribution.'
@@ -439,6 +449,11 @@ def main():
             directory = folder / label
             write_inputs(directory, values)
             expected, actual = compare(snapshot, directory, root, KEY, passes=4, generation=7, now=NOW)
+            if label in {'family-staging-requeue', 'staging-requeue-replay'}:
+                assert not any(expected['errors']), label
+                task = next(r for r in expected['tables']['tasks']['rows'] if r['id'] == staging['task_id'])
+                assert task['state'] == 'queued' and task['revision'] == staging['revision'] + 1
+                assert task['data']['execution_restart'] == 'operator-staging-' + digest(staging)[:16]
             if label in {'family-shortnote-reopen', 'shortnote-reopen-replay'}:
                 assert not any(expected['errors']), label
                 note = next(r for r in expected['tables']['tasks']['rows'] if r['id'] == reopen['task_id'])

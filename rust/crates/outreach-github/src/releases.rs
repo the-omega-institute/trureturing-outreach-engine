@@ -993,6 +993,7 @@ const INPUT_PREFIXES: &[&str] = &[
     "mathesis-",
     "prompt-requeue-",
     "failed-requeue-",
+    "staging-requeue-",
     "owner-draft-close-",
     "shortnote-reopen-",
     "firstcontact-rederive-",

@@ -12,7 +12,7 @@ use outreach_canon::{
 };
 use std::collections::BTreeSet;
 
-pub const INPUT_PREFIXES: [&str; 17] = [
+pub const INPUT_PREFIXES: [&str; 18] = [
     "request-",
     "local-result-",
     "submission-review-",
@@ -22,6 +22,7 @@ pub const INPUT_PREFIXES: [&str; 17] = [
     "mathesis-",
     "prompt-requeue-",
     "failed-requeue-",
+    "staging-requeue-",
     "owner-draft-close-",
     "shortnote-reopen-",
     "firstcontact-rederive-",
@@ -31,6 +32,152 @@ pub const INPUT_PREFIXES: [&str; 17] = [
     "formalization-backfill-",
     "prior-work-backfill-",
 ];
+
+fn restart_data(row: &Value, v: &Value, prefix: &str) -> Result<Value> {
+    let mut history = array(&row["data"]["execution_history"]).to_vec();
+    history.push(row["data"].clone());
+    Ok(object([
+        ("execution_history", Value::Array(history)),
+        (
+            "execution_restart",
+            string(format!("{prefix}{}", &digest(v)?[..16])),
+        ),
+    ]))
+}
+
+fn inbound_ids(row: &Value) -> impl Iterator<Item = String> {
+    let inputs = &row["request"]["inputs"];
+    array(&inputs["thread_ref"]["internetMessageIds"])
+        .iter()
+        .chain([
+            &inputs["latest_inbound_message_id"],
+            &row["data"]["thread_inputs"]["latest_inbound_message_id"],
+        ])
+        .filter_map(message_id)
+}
+
+fn thread_id(row: &Value) -> &Value {
+    fallback(&[
+        &row["data"]["thread_inputs"]["thread_id"],
+        &row["request"]["inputs"]["thread_id"],
+    ])
+}
+
+fn registry_thread(inputs: &Value) -> &Value {
+    fallback(&[
+        &inputs["thread_ref"]["thread_id"],
+        &inputs["thread_record"]["id"],
+    ])
+}
+
+/// The operator and serialized writer use the same gate. Row order is physical
+/// arrival order, independent of cleanup timestamps and inherited queue order.
+pub fn staging_requeue(
+    row: &Value,
+    rows: &[Value],
+    v: &Value,
+    key: &[u8],
+    seen: bool,
+    delivery_attempted: bool,
+) -> Result<Value> {
+    require(
+        !key.is_empty(),
+        "Recovery verification key is not configured",
+    )?;
+    require(
+        verify_typed_envelope(v, key, EnvelopeKind::StagingRequeue)?,
+        "Invalid staging requeue request or signature",
+    )?;
+    require(nonempty(&v["reason"]), "Recovery request needs a reason")?;
+    if seen {
+        return Ok(object([("replay", true.into())]));
+    }
+    require(
+        row["id"] == v["task_id"]
+            && row["request_hash"] == v["request_hash"]
+            && row["request_hash"] == digest(&row["request"])?,
+        "Requeue request hash changed",
+    )?;
+    let data = &row["data"];
+    let result = &data["result"];
+    require(
+        row["state"] == "held"
+            && result["outcome"] == "hold"
+            && ["report", "headline"]
+                .iter()
+                .any(|k| s(&result[k]).starts_with("Source staging incomplete"))
+            && !truth(&data["review"])
+            && !truth(&data["hold_kind"])
+            && !truth(&data["hold_reason"])
+            && !truth(&data["note_chain"]["hold_reason"]),
+        "Only unreviewed held tasks with Source staging incomplete may be requeued",
+    )?;
+    require(
+        v["revision"].is_i64()
+            && row["revision"] == v["revision"]
+            && v["result_hash"] == digest(result)?,
+        "Held task revision or result changed",
+    )?;
+    require(
+        !delivery_attempted
+            && [
+                "draft_intent",
+                "draft_receipt",
+                "delivery_attempt",
+                "sent_receipt",
+                "mathesis_delivery",
+                "publication_loop",
+                "publication_receipt",
+                "send_journal_quarantine",
+                "send_journal_retired",
+            ]
+            .iter()
+            .all(|k| data.get(*k).is_none()),
+        "Held task already has external effects",
+    )?;
+    let index = rows
+        .iter()
+        .position(|other| other["id"] == row["id"])
+        .ok_or_else(|| Error::new("Missing task in line inventory"))?;
+    let ids = gates::problem_ids(row);
+    let inbound: BTreeSet<_> = inbound_ids(row).collect();
+    let inputs = &row["request"]["inputs"];
+    let newer = rows[index + 1..]
+        .iter()
+        .filter(|other| other["kind"] == row["kind"])
+        .any(|other| {
+            let next = &other["request"]["inputs"];
+            let same = |a: &Value, b: &Value| nonempty(a) && a == b;
+            next["automation_parent"]["task_id"] == row["id"]
+                || next["pipeline"]["note_task_id"] == row["id"]
+                || next["note"]["task_id"] == row["id"]
+                || array(&next["note_sources"])
+                    .iter()
+                    .any(|link| link["task_id"] == row["id"])
+                || (row["kind"] == "submission"
+                    && same(&inputs["paper"]["id"], &next["paper"]["id"]))
+                || (matches!(s(&row["kind"]), "reply" | "research")
+                    && (same(thread_id(row), thread_id(other))
+                        || (row["owner"] == other["owner"]
+                            && same(registry_thread(inputs), registry_thread(next)))
+                        || inbound_ids(other).any(|id| inbound.contains(&id))))
+                || ((matches!(s(&row["kind"]), "shortnote" | "mathesis")
+                    || row["owner"] == other["owner"])
+                    && !ids.is_disjoint(&gates::problem_ids(other)))
+        });
+    require(
+        !newer
+            && ["successor", "superseded_by", "continuation_id"]
+                .iter()
+                .all(|k| !truth(&data[k])),
+        "Held task is no longer the head of its line",
+    )?;
+    Ok(object([
+        ("state", string("queued")),
+        ("data", restart_data(row, v, "operator-staging-")?),
+    ]))
+}
+
 pub fn firstcontact_rederive(
     row: &Value,
     v: &Value,
@@ -490,6 +637,24 @@ impl<'a> Replay<'a> {
             "submission-review-" => self.submission_review(v, secret),
             "prompt-requeue-" => self.prompt_requeue(v),
             "failed-requeue-" => self.failed_requeue(v, secret),
+            "staging-requeue-" => {
+                let row = self.task(&v["task_id"])?;
+                let plan = staging_requeue(
+                    &row,
+                    self.rows("tasks"),
+                    v,
+                    secret,
+                    self.seen(&digest(v)?),
+                    self.rows("attempts")
+                        .iter()
+                        .any(|attempt| attempt["item"] == row["id"]),
+                )?;
+                if plan["replay"] == true {
+                    return Ok(());
+                }
+                self.update(&row, s(&plan["state"]), plan["data"].clone())?;
+                self.control(v)
+            }
             "shortnote-reopen-" => self.shortnote_reopen(v, secret),
             "firstcontact-rederive-" => {
                 let row = self.task(&v["task_id"])?;
@@ -816,14 +981,8 @@ impl<'a> Replay<'a> {
                 {
                     continue;
                 }
-                let mut ids =
-                    array(&row["request"]["inputs"]["thread_ref"]["internetMessageIds"]).to_vec();
-                ids.extend([
-                    row["request"]["inputs"]["latest_inbound_message_id"].clone(),
-                    row["data"]["thread_inputs"]["latest_inbound_message_id"].clone(),
-                ]);
                 require(
-                    !ids.iter().filter_map(message_id).any(|i| i == identity),
+                    !inbound_ids(row).any(|i| i == identity),
                     format!(
                         "Inbound message {identity} is already covered by task {} ({})",
                         s(&row["id"]),
@@ -998,19 +1157,7 @@ impl<'a> Replay<'a> {
         self.control(v)
     }
     fn restart(&mut self, row: &Value, v: &Value, prefix: &str) -> Result<()> {
-        let mut history = array(&row["data"]["execution_history"]).to_vec();
-        history.push(row["data"].clone());
-        self.update(
-            row,
-            "queued",
-            object([
-                ("execution_history", Value::Array(history)),
-                (
-                    "execution_restart",
-                    string(format!("{prefix}{}", &digest(v)?[..16])),
-                ),
-            ]),
-        )?;
+        self.update(row, "queued", restart_data(row, v, prefix)?)?;
         self.control(v)
     }
     fn prompt_requeue(&mut self, v: &Value) -> Result<()> {
@@ -1587,6 +1734,7 @@ impl<'a> Replay<'a> {
                         "request-",
                         "prompt-requeue-",
                         "failed-requeue-",
+                        "staging-requeue-",
                         "owner-draft-close-",
                         "shortnote-reopen-",
                         "firstcontact-rederive-",
@@ -1830,13 +1978,10 @@ pub fn unstarted(row: &Value) -> bool {
     !keys.iter().any(|k| row["data"].get(k).is_some())
 }
 
-/// A cached prompt (including null after a local hold) is not a CMA intent.
+/// Restarts can have a cached prompt, a null one, or none for operator retries.
 pub(crate) fn local_restart(row: &Value) -> bool {
     let data = &row["data"];
-    if row["state"] != "queued"
-        || !truth(&data["execution_restart"])
-        || data.get("prompt").is_none()
-    {
+    if row["state"] != "queued" || !truth(&data["execution_restart"]) {
         return false;
     }
     // Reuse the exact handle set without cloning prompts or execution history.

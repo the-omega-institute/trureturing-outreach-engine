@@ -195,6 +195,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.staging-requeue.v1" {
+        let response = outreach_core::ingest::staging_requeue(
+            &request["row"],
+            request["rows"].as_array().ok_or("Missing line inventory")?,
+            &request["envelope"],
+            outreach_core::s(&request["key"]).as_bytes(),
+            request["seen"] == true,
+            request["delivery_attempted"]
+                .as_bool()
+                .ok_or("Missing delivery attempt flag")?,
+        )
+        .unwrap_or_else(|e| object([("error", e.to_string().into())]));
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }

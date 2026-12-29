@@ -313,7 +313,8 @@ be verified, report `Source staging unavailable:`.
 After 30 minutes the coordinator automatically restarts an output-free hold
 with this prefix and no review or delivery activity, up to three times per task.
 Missing paths, truncated trees, verification errors and other permanent failures
-use `Source staging incomplete:` and require operator attention without a restart.
+use `Source staging incomplete:` and require operator attention. There is no
+automatic restart for this prefix.
 
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each
@@ -840,6 +841,22 @@ class names. It continues after upload errors and exits nonzero after printing
 the JSON if any upload failed or no request was staged. Check the receipts
 and reconcile uncertain uploads before retrying.
 
+After fixing access to the pinned sources, retry a local or remote staging hold with
+
+```sh
+python3 -m managed.control requeue-held-staging --task shortnote-invented-id \
+  --reason "Restored access to the pinned source files."
+```
+
+The command stages a signed request for one `held` task. Its result must have
+outcome `hold` and a report or headline beginning exactly `Source staging incomplete`.
+The writer rechecks the request hash, ledger revision, result and current line
+head. It refuses other holds, including family holds and reviewer HOLDs.
+The old execution moves to `execution_history`. The same task returns to
+`queued` with its original pins, `note_round` and `review_revisions`, even at
+`automation.max_revisions`. Only the ledger row version advances. Replaying
+the same signed request has no effect. A later staging hold needs a fresh request.
+
 Use `shortnote-reopen` to return a PASSed short note for revision or to grant
 one more revision after a BOUNCE exhausts the automatic review budget.
 
@@ -1311,6 +1328,7 @@ staging receipt.
 
 The coordinator retains `Source staging incomplete:` holds for operator
 attention, including verification failures such as a mismatched blob SHA.
+Once the original inputs can be verified, use `requeue-held-staging` above.
 The [legacy short-note pin repair](#legacy-short-note-source-pins) below
 covers one missing-path case. In a split checkout the local pool waits for
 the coordinator to replace a queued legacy short-note request before launch.
@@ -2338,10 +2356,11 @@ Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontac
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
 
 A queued restart with a truthy `execution_restart` runs on the local executor
-when its kind is in `sandbox_pool.local_kinds` and the cached prompt is the
-only remaining execution handle. Earlier handles are archived in
-`execution_history`. Production restart labels are `rate-limit-N`, `network-N`
-and `source-staging-N`. A current result or review still prevents local execution.
+when its kind is in `sandbox_pool.local_kinds` and it has no live execution
+handles except an optional cached prompt. Earlier handles are archived in
+`execution_history`. Restart labels include `rate-limit-N`, `network-N`,
+`source-staging-N` and `operator-staging-<digest16>`. A current result or
+review still prevents local execution.
 
 Existing CMA executions continue through provisioning, collection and cleanup.
 A retry that retains a CMA handle, including an uncertain creation or

@@ -565,7 +565,7 @@ JOURNAL_CLEANUP_SECONDS=30
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','shortnote-reopen-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','staging-requeue-','owner-draft-close-','shortnote-reopen-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -856,6 +856,8 @@ class Ledger:
                     requeue_large_task(self,value)
                 elif name.startswith('failed-requeue-'):
                     requeue_failed_task(self,value,review_secret)
+                elif name.startswith('staging-requeue-'):
+                    requeue_held_staging_task(self,value,review_secret)
                 elif name.startswith('owner-draft-close-'):
                     from .owner_drafts import close, MailboxUnavailable
                     try:close(self.tasks,value,review_secret,mailbox)
@@ -2634,6 +2636,35 @@ def requeue_failed_task(ledger,value,secret):
                 'execution_restart':'operator-'+event[:16]}
         ledger.tasks._update(row['id'],row['revision'],'queued',queued)
         ledger.tasks.db.execute('INSERT INTO control_events VALUES(?,?)',(event,canonical(value)))
+
+
+def staging_requeue_plan(tasks, row, value, secret, *, seen=False):
+    """Pass the current row and physical lineage order to the native recovery gate."""
+    from .note_chain import call_native
+    plan = call_native({
+        'schema': 'outreach.staging-requeue.v1', 'row': row, 'envelope': value, 'key': secret,
+        'seen': seen, 'delivery_attempted': tasks.delivery_attempted(row['id']),
+        'rows': [] if seen else tasks.lane_rows(line_from=row),
+    }, program='outreach-creation-recovery', label='Staging requeue')
+    require('error' not in plan, plan.get('error'))
+    require(plan == {'replay': True} if seen else
+            plan.get('state') == 'queued' and set(plan['data']) == {'execution_history', 'execution_restart'},
+            'Invalid staging requeue plan')
+    return plan
+
+
+def requeue_held_staging_task(ledger, value, secret):
+    require(isinstance(value, dict) and isinstance(value.get('task_id'), str), 'Invalid staging requeue request')
+    tasks = ledger.tasks
+    event = digest(value)
+    with tasks.tx():
+        seen = tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (event,)).fetchone()
+        row = tasks.get(value['task_id'])
+        plan = staging_requeue_plan(tasks, row, value, secret, seen=bool(seen))
+        if plan.get('replay'):
+            return
+        tasks._update(row['id'], row['revision'], plan['state'], plan['data'])
+        tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event, canonical(value)))
 
 
 def runtime_requeue(data):
@@ -5494,6 +5525,7 @@ def _main(argv=None):
     commands.add_parser('mathesis-test')
     p=commands.add_parser('requeue-large');p.add_argument('--task',required=True)
     p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True,action='append');p.add_argument('--reason',required=True)
+    p=commands.add_parser('requeue-held-staging');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('shortnote-reopen');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
     p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
@@ -5590,6 +5622,21 @@ def _main(argv=None):
                     staged.append({'task_id':task_id,**receipt})
                 result=receipt if len(task_ids)==1 and staged else {'staged':staged,'skipped':skipped,'failed':failed}
             finally:ledger.tasks.close()
+        elif args.action=='requeue-held-staging':
+            require(args.reason.strip(), 'Recovery request needs a reason')
+            secret = review_key()
+            def target(tasks):
+                row = tasks.get(args.task)
+                value = sign_review({'schema_version': 1, 'action': args.action, 'task_id': row['id'],
+                                     'revision': row['revision'], 'request_hash': row['request_hash'],
+                                     'result_hash': digest(row['data'].get('result')), 'reason': args.reason}, secret)
+                staging_requeue_plan(tasks, row, value, secret)
+                return value
+            ledger = operator_ledger(releases, folder, target)
+            try:
+                result = stage(target(ledger.tasks), 'staging-requeue', releases, folder)
+            finally:
+                ledger.tasks.close()
         elif args.action=='shortnote-reopen':
             from . import shortnote_reopen
             shortnote_reopen.native('reason', reason=args.reason)

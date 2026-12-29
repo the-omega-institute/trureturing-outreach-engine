@@ -5275,13 +5275,14 @@ def _record_connector_errors(ledger):
 
 def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     ingest_errors = []
+    work_started = False
     try:
         tick.check_work()
+        work_started = True
         _work_phases(ledger, config, folder, tick, oracle_fetcher, ingest_errors)
     except SaveReserveReached:
-        # Preserve any observed failures. A save-only tick must not erase
-        # the last known errors when it did not even check the connectors.
-        if ledger.connector_errors:
+        # Only a save-only tick with no new errors keeps the previous diagnostics.
+        if work_started or ledger.connector_errors:
             _record_connector_errors(ledger)
     return ingest_errors, ledger.connector_errors
 

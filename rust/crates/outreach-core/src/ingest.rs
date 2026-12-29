@@ -33,6 +33,8 @@ pub const INPUT_PREFIXES: [&str; 18] = [
     "prior-work-backfill-",
 ];
 
+const STAGING_RESTART_PREFIX: &str = "operator-staging-";
+
 fn restart_data(row: &Value, v: &Value, prefix: &str) -> Result<Value> {
     let mut history = array(&row["data"]["execution_history"]).to_vec();
     history.push(row["data"].clone());
@@ -174,7 +176,7 @@ pub fn staging_requeue(
     )?;
     Ok(object([
         ("state", string("queued")),
-        ("data", restart_data(row, v, "operator-staging-")?),
+        ("data", restart_data(row, v, STAGING_RESTART_PREFIX)?),
     ]))
 }
 
@@ -1978,11 +1980,15 @@ pub fn unstarted(row: &Value) -> bool {
     !keys.iter().any(|k| row["data"].get(k).is_some())
 }
 
-/// Restarts can have a cached prompt, a null one, or none for operator retries.
+/// Only an operator staging retry can reuse a local session without a prompt.
 pub(crate) fn local_restart(row: &Value) -> bool {
     let data = &row["data"];
-    if row["state"] != "queued" || !truth(&data["execution_restart"]) {
+    let restart = &data["execution_restart"];
+    if row["state"] != "queued" || !truth(restart) {
         return false;
+    }
+    if data.get("prompt").is_none() {
+        return s(restart).starts_with(STAGING_RESTART_PREFIX) && unstarted(row);
     }
     // Reuse the exact handle set without cloning prompts or execution history.
     // Once prompt is removed, unstarted only checks key presence.
@@ -2097,6 +2103,20 @@ pub fn logical_dump(mut tables: Value) -> Result<Value> {
 mod revision_tests {
     use super::*;
     const REDERIVE_KEY: &[u8] = b"synthetic-key";
+
+    #[test]
+    fn local_restart_requires_a_prompt_except_for_operator_staging() -> Result<()> {
+        let cases = outreach_canon::parse(include_str!("../../../parity/local_restart.json"))?;
+        for case in array(&cases) {
+            let row = object([
+                ("kind", string("shortnote")),
+                ("state", string("queued")),
+                ("data", case["data"].clone()),
+            ]);
+            assert_eq!(local_restart(&row), case["expected"], "{row}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_result_accepts_a_prompt_only_restart_once_and_keeps_history() -> Result<()> {

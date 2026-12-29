@@ -121,14 +121,17 @@ def unstarted(row):
 
 
 def local_restart(row):
-    """Queued restarts can have a cached prompt or omit it on operator retry."""
+    """Only an operator staging retry can reuse a local session without a prompt."""
     data = row['data']
-    if row['state'] != 'queued' or not data.get('execution_restart'):
+    restart = data.get('execution_restart')
+    if row['state'] != 'queued' or not restart:
         return False
+    if 'prompt' not in data:
+        return isinstance(restart, str) and restart.startswith('operator-staging-') and unstarted(row)
     # A local hold can leave a null prompt. All other handles still count by
     # presence, including null placeholders for uncertain CMA operations.
     remaining = data.copy()
-    remaining.pop('prompt', None)
+    del remaining['prompt']
     return unstarted({**row, 'data': remaining})
 
 

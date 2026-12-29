@@ -1,0 +1,11 @@
+[
+  {"data": {"execution_restart": "operator-staging-0123456789abcdef"}, "expected": true},
+  {"data": {"execution_restart": "operator-0123456789abcdef"}, "expected": false},
+  {"data": {"execution_restart": "prompt-offload-0123456789abcdef"}, "expected": false},
+  {"data": {"execution_restart": "source-staging-1"}, "expected": false},
+  {"data": {"execution_restart": "operator-staging"}, "expected": false},
+  {"data": {"execution_restart": true}, "expected": false},
+  {"data": {"execution_restart": "source-staging-1", "prompt": null}, "expected": true},
+  {"data": {"execution_restart": "network-1", "prompt": "cached"}, "expected": true},
+  {"data": {"execution_restart": "operator-staging-0123456789abcdef", "agent_id": null}, "expected": false}
+]

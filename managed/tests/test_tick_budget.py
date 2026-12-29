@@ -703,14 +703,73 @@ class TickBudgetTests(unittest.TestCase):
             self.assertFalse(tick.allow('automation', 'second'))
         self.job(900, OUTREACH_SAVE_RESERVE_SECONDS='bad')
         self.assertEqual(Tick(seconds=15, clock=self.clock).deadline, self.clock() + 15)
-        for invalid in ('nan', '-1', 'inf', 'bad'):
-            with self.subTest(value=invalid), patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': invalid}):
-                with self.assertRaises(ValueError):
-                    Tick(clock=self.clock)
         with patch.dict('os.environ', {'OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS': '0',
                                        'OUTREACH_SAVE_RESERVE_SECONDS': '360'}):
             with self.assertRaisesRegex(ValueError, 'coordinator job timeout'):
                 Tick(clock=self.clock)
+
+    def test_save_reserve_bounds_are_inclusive_and_relative_to_job_timeout(self):
+        self.job(90)
+        ledger = Ledger(self.remote, self.folder)
+        self.addCleanup(ledger.tasks.close)
+        for timeout, raw, expected, invalid in [
+            (1000, '60', 60, False), (1000, '360', 360, False), (1000, '500', 500, False),
+            (1000, '59.9', 360, True), (1000, '500.1', 360, True), (600, '990', 300, True),
+            (1000, '-1', 360, True), (1000, 'nan', 360, True), (1000, 'inf', 360, True), (1000, '', 360, True),
+        ]:
+            env = {'OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS': str(timeout), 'OUTREACH_SAVE_RESERVE_SECONDS': raw}
+            with self.subTest(raw=raw, timeout=timeout), patch.dict('os.environ', env):
+                ledger.connector_errors.clear()
+                tick = Tick(clock=self.clock)
+                tick.bind(ledger)
+                self.assertEqual(tick.save_reserve, expected)
+                self.assertEqual(tick.save_deadline - tick.started, timeout - 90 - expected)
+                self.assertEqual(bool(ledger.connector_errors), invalid)
+
+    def test_bad_save_reserve_still_restores_ingests_and_records_one_safe_error(self):
+        self.seed([])
+        self.job(90)
+        for raw in ('invalid-synthetic-value', '990'):
+            with self.subTest(raw=raw), patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': raw}):
+                log, status = self.run_tick()
+                self.assertIn('reserve=360.000s', log)
+                self.assertIn('tick-phase ingest ', log)
+                error, = status['connector_errors']
+                self.assertIn('OUTREACH_SAVE_RESERVE_SECONDS', error['error'])
+                self.assertNotIn(raw, error['error'])
+                self.assertEqual(self.saved_connector_errors(), [error])
+
+    def saved_connector_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Ledger(self.remote, folder)
+            try:
+                row = ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
+                return json.loads(row[0])
+            finally:
+                ledger.tasks.close()
+
+    def test_only_a_tick_that_started_work_clears_previous_connector_errors(self):
+        self.seed([])
+        self.job(720)
+        with patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': 'bad'}):
+            _, status = self.run_tick()
+        previous = status['connector_errors']
+        self.assertTrue(previous)
+        self.assertEqual(self.saved_connector_errors(), previous)
+        self.run_tick()
+        self.assertEqual(self.saved_connector_errors(), previous)
+        self.job(710)
+
+        def slow_ingest(*args, **kwargs):
+            self.clock.advance(10)
+            return []
+
+        with patch.object(Ledger, 'ingest', side_effect=slow_ingest):
+            log, status = self.run_tick()
+        self.assertIn('tick-phase ingest ', log)
+        self.assertNotIn('tick-phase oracle-capacity ', log)
+        self.assertEqual(status['connector_errors'], [])
+        self.assertEqual(self.saved_connector_errors(), [])
 
     def test_only_final_save_if_preparation_or_restore_uses_the_work_window(self):
         self.seed(['invented-late'])

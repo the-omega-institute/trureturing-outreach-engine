@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from managed.control import ROOT, Ledger, advance, committed_workflow_text, workflow, validate_result
 from managed.queue import GateError, canonical, digest
-from managed.tasks import Tasks
+from managed.tasks import Tasks, local_restart
 
 
 def request(name='job-1',owner='scholar-a',kind='research'):
@@ -59,6 +59,14 @@ class TaskTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.tasks=Tasks(self.root/'test.sqlite3')
     def tearDown(self):self.tasks.close();self.temp.cleanup()
+
+    def test_local_restart_requires_a_prompt_except_for_operator_staging(self):
+        cases = Path(__file__).resolve().parents[2] / 'rust/parity/local_restart.json'
+        for case in json.loads(cases.read_text()):
+            with self.subTest(data=case['data']):
+                row = {'kind': 'shortnote', 'state': 'queued', 'data': case['data']}
+                self.assertEqual(local_restart(row), case['expected'])
+
     def test_bulk_reads_use_one_query_and_return_independent_current_rows(self):
         for name, kind in [('first', 'research'), ('second', 'mathesis'), ('third', 'reply')]:
             self.tasks.add(request(name, kind=kind))

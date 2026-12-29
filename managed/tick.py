@@ -38,6 +38,23 @@ class SaveReserveReached(Exception):
     """A new phase would take time reserved for the final checkpoint."""
 
 
+def _configured_save_reserve(timeout):
+    # Bound only the configured minimum. Measured checkpoints can require more.
+    name = 'OUTREACH_SAVE_RESERVE_SECONDS'
+    maximum = timeout / 2
+    default = min(360., maximum)
+    raw = os.environ.get(name)
+    if raw is None:
+        return default, None
+    try:
+        reserve = float(raw)
+    except ValueError:
+        reserve = None
+    if reserve is not None and 60 <= reserve <= maximum:
+        return reserve, None
+    return default, f'Invalid {name}, using {default:g} seconds'
+
+
 class Tick:
     def __init__(self,seconds=None,clock=None):
         self.clock=clock or time.monotonic;self.started=self.clock()
@@ -48,14 +65,14 @@ class Tick:
         self.deadline=self.started+seconds
         self.save_deadline=None
         self._job=None
+        self._reserve_error = None
         self.snapshot_max=0.
         self._last_reserve_log=None
         if job_start is not None:
             require(re.fullmatch(r'[0-9]{1,12}', job_start), 'Invalid coordinator job start time')
             timeout = float(os.environ.get('OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS', '1080'))
-            reserve = float(os.environ.get('OUTREACH_SAVE_RESERVE_SECONDS', '360'))
             require(math.isfinite(timeout) and timeout > 0, 'Invalid coordinator job timeout')
-            require(math.isfinite(reserve) and reserve >= 0, 'Invalid save reserve seconds')
+            reserve, self._reserve_error = _configured_save_reserve(timeout)
             self._job = {
                 'schema': 'outreach.coordinator-budget.v2', 'budget_seconds': seconds,
                 'preparation_seconds': time.time() - int(job_start),
@@ -110,6 +127,8 @@ class Tick:
 
     def bind(self,ledger):
         self.ledger=ledger;ledger.tick=self
+        if self._reserve_error:
+            ledger.connector_errors.append({'connector': 'tick-budget', 'error': self._reserve_error})
         row=ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='tick_deferred'").fetchone()
         saved=json.loads(row[0]) if row else {}
         self.previous=saved.get('units',{});self.pending={k:list(v) for k,v in self.previous.items()}

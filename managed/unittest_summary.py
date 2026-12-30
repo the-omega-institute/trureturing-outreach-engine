@@ -31,7 +31,7 @@ class SummaryRunner(unittest.TextTestRunner):
             is_subtest = False
             try:
                 parent = getattr(test, 'test_case', None)
-                is_subtest = parent is not None
+                is_subtest = isinstance(parent, unittest.TestCase) and parent is not test
                 identifier = safe_id((parent if is_subtest else test).id())
             except Exception:
                 identifier = '<invalid-id>'

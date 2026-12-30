@@ -167,12 +167,10 @@ for n in range(30):
         with self.subTest('{PRIVATE_TEXT_MARKER}', contact='{PRIVATE_SUBTEST_PARAMS}'):
             self.fail('{PRIVATE_TEXT_MARKER}')
 '''
-        raw, report, lines = self.run_summary(source)
+        code, lines = self.run_public(source, private=(PRIVATE_SUBTEST_PARAMS,))
+        self.assertEqual(code, 1)
         for private in (PRIVATE_SUBTEST_PARAMS, 'synthetic.person@example.invalid', 'private spaces', 'contact'):
-            self.assertNotIn(private, raw)
-        self.assertEqual(report, {
-            **dict.fromkeys(summary.COUNTS, 0), 'ran': 1, 'failures': 1,
-            'outcomes': [['FAIL', 'test_synthetic.Synthetic.test_failure', 'subtest']]})
+            self.assertNotIn(private, '\n'.join(lines))
         self.assertEqual(lines, [
             'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
             'FAIL: test_synthetic.Synthetic.test_failure [subtest]'])
@@ -202,6 +200,16 @@ for n in range(30):
         self.assertEqual(lines, [
             'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
             'FAIL: test_synthetic.Synthetic.test_failure'])
+
+    def test_method_named_test_case_exports_own_id_without_subtest_marker(self):
+        _, report, lines = self.run_summary(
+            NOISE + f'\n    def test_case(self): self.fail("{PRIVATE_TEXT_MARKER}")\n')
+        self.assertEqual(report, {
+            **dict.fromkeys(summary.COUNTS, 0), 'ran': 1, 'failures': 1,
+            'outcomes': [['FAIL', 'test_synthetic.Synthetic.test_case']]})
+        self.assertEqual(lines, [
+            'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
+            'FAIL: test_synthetic.Synthetic.test_case'])
 
     def test_old_two_element_summary_still_renders(self):
         report = {

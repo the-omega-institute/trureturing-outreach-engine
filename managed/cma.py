@@ -19,10 +19,32 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from .location import settings
-from .tick import artifact_io_timeout
+from .tick import (artifact_io_timeout, check_health_command, check_health_io,
+                   health_io, health_request, raise_health_timeout)
 
 
 AGENT_CLEANUP_WAIT_SECONDS=24*3600
+
+
+def _cleanup_write(request, path, method, body, key, *, agent=None):
+    """Keep the original handles if an interrupted sweep cannot return its receipts."""
+    health=health_io()
+    if health is None:return request(path,method,body,key)
+    check_health_io()
+    health.write_started=True
+    accepted=False
+    try:
+        result=health_request(request,path,method,body,key)
+        accepted=True
+        return result
+    except Exception as exc:
+        if getattr(exc,'code',None) not in (None,408,502,504):
+            agent=None  # A definitive refusal needs no uncertain write record.
+        raise
+    finally:
+        if agent is not None:
+            health.agent_requests[agent]={'action':'stop' if method=='POST' else 'delete',
+                                          'key':key,'accepted':accepted}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -97,7 +119,8 @@ class CMA:
                 p=Path(temp)/'request.json';p.write_text(json.dumps(body,ensure_ascii=False))
                 args+=['--data','@'+str(p),'--header','Content-Type:application/json']
             if not stream:
-                done=recording.run(args,capture_output=True,text=True,timeout=artifact_io_timeout(35))
+                done=check_health_command(recording.run(
+                    args,capture_output=True,text=True,timeout=artifact_io_timeout(35)))
                 try:result=json.loads(done.stdout) if done.stdout.strip() else {}
                 except ValueError:
                     if not done.returncode:raise
@@ -194,26 +217,28 @@ class CMA:
 
     def _await_status(self, agent_id, done, agent=None):
         deadline=time.time()+getattr(self,'retire_wait',0)
-        agent=agent or self.request('/api/v1/agents/'+agent_id)
+        agent=agent or health_request(self.request,'/api/v1/agents/'+agent_id)
         while agent.get('status') not in done and time.time()<deadline:
-            time.sleep(2)
-            agent=self.request('/api/v1/agents/'+agent_id)
+            time.sleep(artifact_io_timeout(2))
+            agent=health_request(self.request,'/api/v1/agents/'+agent_id)
         return agent
 
     @staticmethod
     def _gone(exc):
         """Whether CMA has already torn down the object we are reconciling."""
+        raise_health_timeout(exc)
         code=getattr(exc,'code',None)
         if code==410:return True
         body=getattr(exc,'body',None)
         if body is None and hasattr(exc,'read'):
             try:
-                raw=exc.read()
+                raw=health_request(exc.read)
                 if raw:
                     body=raw.decode('utf-8',errors='replace') if isinstance(raw,bytes) else raw
                     try:exc.body=json.loads(body)
                     except (TypeError,ValueError):exc.body=body
-            except Exception:
+            except Exception as error:
+                raise_health_timeout(error)
                 body=None
         # A NyxID routing 404 is commonly just {"status": 404}; treating that
         # as a deleted Agent would skip the owned-Sandbox reconciliation. CMA's
@@ -249,12 +274,14 @@ class CMA:
 
     @staticmethod
     def _error(action, exc):
+        raise_health_timeout(exc)
         body=getattr(exc,'body',None)
         if body is None and hasattr(exc,'read'):
             try:
-                raw=exc.read()
+                raw=health_request(exc.read)
                 body=raw.decode('utf-8',errors='replace') if isinstance(raw,bytes) else raw
-            except Exception:
+            except Exception as error:
+                raise_health_timeout(error)
                 body=None
         if body is None:body=str(exc)
         error={'action':action,'status':getattr(exc,'code',None)}
@@ -301,18 +328,22 @@ class CMA:
         was_gone=previous.get('deleted') and previous.get('gone')
         now=time.time() if now is None else now
         result={field:previous[field] for field in
-                ('delete_outcome','delete_requested_at','operator_check') if field in previous}
+                ('delete_outcome','delete_requested_at','operator_check',
+                 'stop_outcome','stop_key','delete_key') if field in previous}
         result.update(agent_id=agent_id,stopped=False,deleted=False,errors=[],
                       cleanup_started_at=previous.get('cleanup_started_at',now))
         observing=(previous.get('delete_outcome')=='accepted' or bool(previous.get('operator_check')))
+        uncertain=previous.get('delete_outcome')=='uncertain'
+        pending_stop=previous.get('stop_outcome')
         try:
             # Inventory can be stale or omit an Agent whose DELETE is pending.
             # An individual GET is required to reconcile that original handle.
             # A listing that says ready/stopped would lead straight to DELETE;
             # confirm that with a fresh GET so a stale listing never deletes an
             # Agent that has started working since.
-            if was_gone or observing or previous.get('not_ready_pending') or not agent or agent.get('status') in {'ready','stopped'}:
-                agent=self.request('/api/v1/agents/'+agent_id)
+            if (was_gone or observing or uncertain or pending_stop or previous.get('not_ready_pending')
+                    or not agent or agent.get('status') in {'ready','stopped'}):
+                agent=health_request(self.request,'/api/v1/agents/'+agent_id)
         except Exception as exc:
             if CMA._gone(exc):
                 result.update(stopped=True,deleted=True,status='gone',gone=True)
@@ -331,7 +362,7 @@ class CMA:
             sid=sandbox_id or previous.get('observation_sandbox_id')
             view=sandbox_view
             if sid and view is None:
-                try:view=self.request('/api/v1/sandboxes/'+sid)
+                try:view=health_request(self.request,'/api/v1/sandboxes/'+sid)
                 except Exception as exc:
                     gone=CMA._gone(exc)
                     if not gone and getattr(exc,'code',None)!=404:raise
@@ -342,11 +373,18 @@ class CMA:
                 return CMA._cleanup_observation(result,now,sandbox_id)
 
         original_status=status
+        # Resume an interrupted sweep by its saved handle. Never replay a
+        # confirmed stop or send another stop to a possibly deleted Agent.
+        if ((pending_stop=='accepted' or uncertain) and
+                status not in {'stopped','failed','terminal','completed','cancelled','canceled'}):
+            return CMA._cleanup_observation(result,now,sandbox_id)
         # Live CMA refuses DELETE of a ready Agent (409 agent_not_stopped), so an
         # idle Agent is stopped first like a working one (2026-11-25).
-        if status not in {'stopped','stopping'}:
+        if status not in {'stopped','stopping'} and pending_stop!='accepted' and not uncertain:
             try:
-                stopped=self.request('/api/v1/agents/'+agent_id+'/stop','POST',{},key+'-stop')
+                stopped=_cleanup_write(self.request,'/api/v1/agents/'+agent_id+'/stop','POST',{},
+                                       previous.get('stop_key',key+'-stop'),agent=agent_id)
+                if pending_stop:result['stop_outcome']='accepted'
                 agent=stopped if isinstance(stopped,dict) and stopped.get('status') else None
             except Exception as exc:
                 if CMA._gone(exc):
@@ -354,6 +392,7 @@ class CMA:
                         agent_id,'Sandbox disappeared while stopping the Agent',sandbox_id)
                     return result
                 if getattr(exc,'code',None) not in {400,409,422}:raise
+                result.pop('stop_outcome',None);result.pop('stop_key',None)
                 # CMA cannot stop an already failed/terminal Agent. Its refusal
                 # does not invalidate DELETE or consume a cleanup attempt.
                 error=CMA._error('stop',exc)
@@ -390,7 +429,8 @@ class CMA:
             return CMA._cleanup_observation(result,now,sandbox_id)
         if status=='deleted':return CMA._cleanup_observation(result,now,sandbox_id)
         try:
-            deleted=self.request('/api/v1/agents/'+agent_id,'DELETE',None,key+'-delete')
+            deleted=_cleanup_write(self.request,'/api/v1/agents/'+agent_id,'DELETE',None,
+                                   previous.get('delete_key',key+'-delete'),agent=agent_id)
             agent=deleted if isinstance(deleted,dict) and deleted.get('status') else None
         except Exception as exc:
             if CMA._gone(exc):
@@ -398,6 +438,7 @@ class CMA:
                 result.pop('operator_check',None)
                 return result
             if getattr(exc,'code',None) not in {400,409,422}:raise
+            result.pop('delete_outcome',None);result.pop('delete_key',None)
             result['errors'].append(CMA._error('delete',exc));return result
         result.update(delete_outcome='accepted',delete_requested_at=now,errors=[])
         try:agent=CMA._await_status(self,agent_id,{'deleted'},agent)
@@ -445,7 +486,7 @@ class CMA:
                        max_agent_deletions=None, sweep_owned=True, task_ids=None, now=None):
         now=time.time() if now is None else now
         result=dict(result or {})
-        try:sandbox=self.request('/api/v1/sandboxes/'+sandbox_id)
+        try:sandbox=health_request(self.request,'/api/v1/sandboxes/'+sandbox_id)
         except Exception as exc:
             if CMA._gone(exc):
                 result.update(sandbox_id=sandbox_id,sandbox_retired=True,
@@ -464,13 +505,13 @@ class CMA:
         query={'sandbox':sandbox_id,'limit':100}
         # CMA may stop listing a retired Sandbox before its checked Agent
         # handles disappear. Those saved handles still require individual GETs.
-        agents={'items':[]} if retired else self.request('/api/v1/agents?'+urlencode(query))
+        agents={'items':[]} if retired else health_request(self.request,'/api/v1/agents?'+urlencode(query))
         items=list(agents['items'])
         # A dead pool Sandbox accumulates hundreds of Agents; read every page
         # (bounded) instead of retaining it forever on the first cursor.
         for _ in range(20 if dead_ok else 0):
             if not agents.get('next'):break
-            agents=self.request('/api/v1/agents?'+urlencode({**query,'cursor':agents['next']}))
+            agents=health_request(self.request,'/api/v1/agents?'+urlencode({**query,'cursor':agents['next']}))
             items+=agents['items']
         owned_ids=set(finished)
         if agent_id:owned_ids.add(agent_id)
@@ -488,7 +529,8 @@ class CMA:
         listed={a.get('id') for a in owned}
         for aid,prior in outcomes_by_id.items():
             if aid not in listed and not prior.get('deleted') and (
-                    prior.get('delete_outcome')=='accepted' or prior.get('not_ready_pending') or
+                    prior.get('delete_outcome') in {'accepted','uncertain'} or prior.get('stop_outcome') or
+                    prior.get('not_ready_pending') or
                     prior.get('operator_check') or aid in checked):
                 owned.append({'id':aid,'status':prior.get('status')})
         pending=[];checks=[];processed=0;processed_ids=set()
@@ -568,23 +610,26 @@ class CMA:
                     'agents':foreign_ids,
                     'reason':'Foreign Agents remain; operator must reconcile them before Sandbox DELETE'}
             return retained
-        workspaces=self.request('/api/v1/sandboxes/'+sandbox_id+'/workspaces')
+        workspaces=health_request(self.request,'/api/v1/sandboxes/'+sandbox_id+'/workspaces')
         if workspaces.get('next') or len(workspaces['items'])>1:
             return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,'reason':'Additional workspaces found; retained Sandbox',
                     '_agent_deletions':processed}
         result.pop('reason',None);result.pop('foreign_agents',None);result.pop('foreign_agents_since',None)
-        if (sandbox.get('status')=='retiring' and result.get('sandbox_delete_requested') and
-                not result.get('sandbox_delete_error')):
-            # A prior DELETE was admitted but its response was lost. Reconcile
-            # the GET state and keep the original key; do not issue a second
-            # DELETE while CMA is already retiring the Sandbox.
+        if (sandbox.get('status')=='retiring' and not result.get('sandbox_delete_error')
+                and (health_io() or result.get('sandbox_delete_requested'))):
+            # A retiring GET could follow a lost reply. Bound that wait without
+            # claiming acceptance. A refusal still needs the next numbered key.
+            started=result.setdefault('sandbox_delete_started_at',now)
+            check=sandbox_lifecycle.native('sandbox-wait-check',sandbox=sandbox_id,
+                                           started=started,now=now)
+            if check:result['operator_check']=check
             return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                     '_agent_deletions':processed}
         sandbox_attempts=int(result.get('sandbox_delete_attempts',0) or 0)
         sandbox_key=key+'-sandbox-delete'
         if sandbox_attempts:sandbox_key+='-retry-'+str(sandbox_attempts)
         try:
-            self.request('/api/v1/sandboxes/'+sandbox_id,'DELETE',None,sandbox_key)
+            _cleanup_write(self.request,'/api/v1/sandboxes/'+sandbox_id,'DELETE',None,sandbox_key)
         except Exception as exc:
             if CMA._gone(exc):
                 return {**result,'sandbox_id':sandbox_id,'sandbox_retired':True,
@@ -596,12 +641,17 @@ class CMA:
                 # failed. Preserve that uncertainty and the original key; a
                 # later GET skips replay while CMA reports `retiring`, but
                 # retries the same key if the Sandbox is still active.
+                result.pop('sandbox_delete_error',None)
+                result.setdefault('sandbox_delete_started_at',now)
                 return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                         'sandbox_delete_requested':True,
                         'sandbox_transport_error':CMA._error('delete',exc),
                         '_agent_deletions':processed}
             if getattr(exc,'code',None) not in {400,409,422}:
                 raise
+            result.pop('sandbox_delete_started_at',None)
+            result.pop('sandbox_delete_outcome',None)
+            result.pop('sandbox_transport_error',None)
             updated={**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                      'sandbox_delete_attempts':sandbox_attempts+1,
                      'sandbox_delete_error':CMA._error('delete',exc),
@@ -610,9 +660,12 @@ class CMA:
                 updated['operator_check']={'kind':'cma-sandbox-cleanup','sandbox_id':sandbox_id,
                     'reason':'Sandbox DELETE was refused after three bounded attempts'}
             return updated
+        result.pop('sandbox_delete_error',None)
+        result.pop('sandbox_transport_error',None)
+        result.setdefault('sandbox_delete_started_at',now)
         result['sandbox_delete_outcome']='accepted'
         try:
-            sandbox=self.request('/api/v1/sandboxes/'+sandbox_id)
+            sandbox=health_request(self.request,'/api/v1/sandboxes/'+sandbox_id)
         except Exception as exc:
             if CMA._gone(exc):
                 return {**result,'sandbox_id':sandbox_id,'sandbox_retired':True,

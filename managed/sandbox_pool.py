@@ -1,11 +1,14 @@
 """Ordered, ledger-backed CMA Sandbox rotation; no per-task inventory calls."""
+from copy import deepcopy
 from functools import lru_cache
 import json
 import math
 import os
 import time
 
-from .tick import group_turns, units, unit
+from .tick import (PoolHealthIO, check_health_io, group_turns, health_checkpoint,
+                   health_io, health_request, raise_health_timeout, units, unit)
+from .run_log import journal_diagnostic
 from .queue import canonical, require
 from .tasks import ACTIVE, KINDS, local_restart, unstarted
 from . import recording, cma_journal
@@ -352,9 +355,8 @@ class SandboxPool:
         caps={g['name']:g['agents_per_sandbox'] for g in config.get('groups',[]) if 'agents_per_sandbox' in g}
         if hosts:self.group_hosts=hosts
         if caps:self.group_caps=caps
-        if 'revive_stall_seconds' in config:
-            sandbox_lifecycle.native('validate', config=config)
-            self.lifecycle_config={'revive_stall_seconds':config['revive_stall_seconds']}
+        if policy:=sandbox_lifecycle.policy_config(config):
+            self.lifecycle_config=policy
         self.idle_seconds=float(os.environ.get('OUTREACH_POOL_IDLE_PAUSE_SECONDS','600'))
         require(math.isfinite(self.idle_seconds) and self.idle_seconds>=0,
                 'Invalid pool idle pause seconds')
@@ -522,14 +524,19 @@ class SandboxPool:
         if entry not in self.failed:self.failed.append(entry)
         self.write('sandbox_pool_cleanup',self.failed)
         self.drop(sandbox_id)
-        self.ledger.save()
+        # Health coalesces replayable progress at the end of the pass. Its
+        # forced pre-retirement barrier below still precedes every CMA write.
+        if not health_io():self.ledger.save()
         return entry
 
-    def observe_live(self, rows):
+    def observe_live(self, rows, *, live_only=False):
         now=self.ledger.tasks.clock()
+        tick=getattr(self.ledger,'tick',None)
+        pending=tick.pending.get('pool-health',[]) if tick else ()
         for entry in self.entries:
             if any(live_reference(r,entry) for r in rows):entry['idle_since']=now
-            else:entry.setdefault('idle_since',now)  # Legacy entries start a full grace period.
+            elif not live_only and entry['sandbox_id'] not in pending:
+                entry.setdefault('idle_since',now)  # Legacy entries start a full grace period.
         self.write('sandbox_pool',self.entries)
 
     @recording.pool_operation
@@ -622,28 +629,37 @@ class SandboxPool:
         # CMA then reports `retiring` while the old Agent inventory is still
         # present. Reconcile that inventory again. `cleanup_error` is a stale
         # read/transport marker, not proof that retirement is in flight.
-        unresolved_agents=any(not a.get('deleted') for a in cleanup.get('agent_cleanup',[]))
+        requests=entry.get('cleanup_intent',{}).get('agent_requests')
+        unresolved_agents=bool(requests) or any(not a.get('deleted') for a in cleanup.get('agent_cleanup',[]))
         dead=((status=='retired' and unresolved_agents) or status=='failed' or (bool(entry.get('corrupt')) and status=='active') or
                ((bool(entry.get('stalled')) or bool(entry.get('rotated'))) and
                 status not in {'retired'}) or
                (entry in self.failed and entry.get('state') in {'failed','retiring'} and
                 status not in {'retired'}))
         if dead and not any(live_reference(r,entry) for r in rows):
-            if entry.get('lifecycle_stall'):
-                if status!='retired' and not entry['lifecycle_stall']['retire_allowed']:return
-                entry.setdefault('cleanup',{})['require_retire_action']=True
+            if entry.get('lifecycle_stall') and status!='retired' and not entry['lifecycle_stall']['retire_allowed']:return
             with unit(self.ledger,'pool-health',sandbox_id) as ready:
-                if not ready:return
+                if not ready:
+                    check_health_io()
+                    return
+                check_health_io()
                 entry.setdefault('cleanup_intent',{'key':'outreach-pool-retire-'+sandbox_id})
                 self.write('sandbox_pool_cleanup',self.failed)
                 key=entry['cleanup_intent']['key']+('-ack-'+entry['operator_check_acknowledged']
                     if entry.get('operator_check_acknowledged') else '')
-                cma_journal.checkpoint(self.ledger,'pool-retire',key,sandbox_id=sandbox_id)
+                health_checkpoint(cma_journal.checkpoint,self.ledger,'pool-retire',key,sandbox_id=sandbox_id)
                 budget=self.agent_cleanup_remaining
-                entry['cleanup']=cma.retire_sandbox(None,sandbox_id,key,
-                    entry.get('cleanup') or {},dead_ok=True,
+                previous=deepcopy(cleanup)
+                if requests:
+                    previous=sandbox_lifecycle.native('resume-agent-requests',cleanup=previous,requests=requests)
+                if entry.get('lifecycle_stall'):previous['require_retire_action']=True
+                result=cma.retire_sandbox(None,sandbox_id,key,
+                    previous,dead_ok=True,
                     finished=ledger_agents(rows),max_agent_deletions=budget,
                     sweep_owned=True,task_ids={r['id'] for r in rows},now=now)
+                check_health_io()
+                entry['cleanup']=result
+                entry['cleanup_intent'].pop('agent_requests',None)
                 if entry['cleanup'].get('sandbox_transport_error'):
                     detail=entry['cleanup']['sandbox_transport_error'].get('error','transport failure')
                     self.errors.append({'sandbox_id':sandbox_id,'error':str(detail)[:300]})
@@ -681,13 +697,16 @@ class SandboxPool:
         self.available.clear();self.observed.clear();self.errors=[]
         self.agent_cleanup_remaining=AGENT_CLEANUP_PER_TICK
         rows=self.ledger.tasks.all() if rows is None else rows
-        self.observe_live(rows)
+        budget=PoolHealthIO(self.ledger,getattr(self,'lifecycle_config',None))
+        old_errors=self.read('sandbox_pool_errors') if budget.tick else []
+        # Local work restarts the idle grace even if the first unit is denied.
+        # A later CMA timeout must roll back only provider-dependent changes.
+        self.observe_live(rows,live_only=budget.tick is not None)
         # Failed entries remain on a cleanup list until their last Agent retires
         # and Sandbox retirement is observed. This also replays a lost DELETE.
         entries={e['sandbox_id']:e for e in [*self.entries,*self.failed]}
         now=self.ledger.tasks.clock()
-        for sandbox_id,entry in units(self.ledger,'pool-health',entries.items(),key=lambda r:r[0]):
-            status=None  # A failed GET must not reuse another Sandbox's observation.
+        for sandbox_id,entry in units(self.ledger,'pool-health',entries.items(),key=lambda r:r[0],timed=False):
             cleanup=entry.get('cleanup') or {}
             if (entry in self.failed and (entry.get('operator_check') or cleanup.get('operator_check'))
                     and now-entry.get('cleanup_checked_at',0)<RETAINED_RECHECK_SECONDS):
@@ -703,59 +722,121 @@ class SandboxPool:
                     and not entry.get('cleanup_error')
                     and now-entry.get('cleanup_checked_at',0)<RETAINED_RECHECK_SECONDS):
                 continue
-            try:
-                sandbox=cma.request('/api/v1/sandboxes/'+sandbox_id)
-                status=sandbox.get('status')
-                observed=sandbox_lifecycle.observe(entry,sandbox,now,getattr(self,'lifecycle_config',{}))
-                if observed is not entry:
-                    entry.clear();entry.update(observed)
-                if entry in self.entries and entry.get('lifecycle_stall',{}).get('broken'):
-                    replacements=sandbox_lifecycle.native('replacement',
-                        replacements=self.read('sandbox_pool_replacements'),entry=entry)
-                    self.write('sandbox_pool_replacements',replacements)
-                    entry=self.failed_entry(sandbox_id,entry.get('workspace_id'),
-                                            stalled=entry['lifecycle_stall']['reason'])
-                elif status in {'retired','retiring','failed'}:
-                    if status=='failed':entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
-                    else:self.drop(sandbox_id)
+            with budget.unit(sandbox_id) as ready:
+                if not ready:continue
+                if budget.tick:
+                    before=deepcopy(entry)
+                    active,failed=self.entries.copy(),self.failed.copy()
+                    replacements=self.ledger.tasks.db.execute(
+                        "SELECT payload FROM pipeline_state WHERE key='sandbox_pool_replacements'").fetchone()
+                self._health_entry(cma,entry,rows,now,bounded=budget.tick is not None)
+            if budget.tick and budget.timed_out:
+                if budget.write_started:
+                    # A keyed effect may already be in flight. Keep its saved
+                    # reservation out of admission and never infer its outcome.
+                    self.agent_cleanup_remaining=0
+                    if budget.agent_requests:
+                        entry['cleanup_intent'].setdefault('agent_requests',{}).update(budget.agent_requests)
+                    # The final snapshot reads SQLite. Persist the handles
+                    # before another unit can abort the pass.
+                    self.write('sandbox_pool',self.entries)
                     self.write('sandbox_pool_cleanup',self.failed)
-                    self.ledger.save()
-                elif entry in self.entries:
-                    self.observed[sandbox_id]=sandbox
-                    intent=entry.get('intent',{})
-                    if ((intent.get('action')=='pause' and status=='paused') or
-                            (intent.get('action')=='revive' and status in {'active','paused'})):
-                        # CMA can auto-pause again before our next tick sees active.
-                        # A paused observation needs a fresh revive key either way.
-                        entry.pop('intent')
-                        intent={}
-                    entry['state']=('pausing' if intent['action']=='pause' else 'reviving') if intent else status
-                    if entry['state'] in HEALTHY:entry.pop('unhealthy_since',None)
-                    else:entry.setdefault('unhealthy_since',now)
-                    if (entry['state'] not in HEALTHY and not intent and
-                            now-entry['unhealthy_since']>=RETIRE_STALLED_SECONDS and
-                            not any(live_reference(r,entry) for r in rows)):
-                        entry['stalled']=status
-                        entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
-                    if entry in self.entries:self.rotate_empty(entry,rows,now)
-                    if entry in self.entries and status=='active' and not intent:
-                        self.available.add(sandbox_id)
-                if entry in self.failed:
-                    self.cleanup_entry(cma,entry,status,rows,now)
-            except Exception as exc:
-                # An unavailable health read cannot justify replacement or reuse.
-                self.available.discard(sandbox_id)
-                if entry in self.failed:
-                    cleanup=entry.get('cleanup')
-                    if not isinstance(cleanup,dict):cleanup={};entry['cleanup']=cleanup
-                    if status=='retiring':cleanup['sandbox_delete_requested']=True
-                    entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
-                self.error(sandbox_id,exc)
+                elif entry!=before or self.entries!=active or self.failed!=failed:
+                    # A stalled read writes nothing. Avoid journalling another
+                    # copy of the entire pool for every unanswered GET.
+                    replacement=entry in self.failed and entry in active and entry.get('lifecycle_stall',{}).get('broken')
+                    entry.clear();entry.update(before)
+                    self.entries[:],self.failed[:]=active,failed
+                    if replacement and replacements:
+                        self.ledger.tasks.db.execute(
+                            "UPDATE pipeline_state SET payload=? WHERE key='sandbox_pool_replacements'",
+                            (replacements[0],))
+                    elif replacement:
+                        self.ledger.tasks.db.execute("DELETE FROM pipeline_state WHERE key='sandbox_pool_replacements'")
+                    self.write('sandbox_pool',self.entries)
+                    self.write('sandbox_pool_cleanup',self.failed)
         self.write('sandbox_pool',self.entries)
         self.write('sandbox_pool_cleanup',self.failed)
+        if budget.tick:
+            # Sample before later pause/revive transitions share this lane.
+            deferred=budget.tick.pending.get('pool-health',[])
+            self.errors.extend(e for e in old_errors if e['sandbox_id'] in deferred)
         self.write('sandbox_pool_errors',self.errors)
-        if self.memory:self.memory.observe(self.entries,cma,rows,self.observed)
-        self.ledger.save()
+        if budget.tick:
+            streaks=self.read('sandbox_pool_health_streaks')
+            if deferred or streaks:
+                checks=self.read('sandbox_pool_operator_checks')
+                update=sandbox_lifecycle.native('health-deferrals',deferred=deferred,
+                                                streaks=streaks,checks=checks)
+                self.write('sandbox_pool_health_streaks',update['streaks'])
+                if update['checks']!=checks:self.write('sandbox_pool_operator_checks',update['checks'])
+                if update['diagnostic']:journal_diagnostic(update['diagnostic'])
+        if self.memory and not budget.tick:self.memory.observe(self.entries,cma,rows,self.observed)
+        # This debounced progress save is optional. The coordinator's forced
+        # final checkpoint runs outside the health I/O window.
+        with budget.unit() as ready:
+            if ready:health_checkpoint(self.ledger.save)
+
+    def _health_entry(self, cma, entry, rows, now, bounded):
+        sandbox_id=entry['sandbox_id']
+        status=None  # A failed GET must not reuse another Sandbox's observation.
+        try:
+            sandbox=health_request(cma.request,'/api/v1/sandboxes/'+sandbox_id)
+            status=sandbox.get('status')
+            observed=sandbox_lifecycle.observe(entry,sandbox,now,getattr(self,'lifecycle_config',{}))
+            check_health_io()
+            if bounded and entry in self.entries:
+                observed.setdefault('idle_since',now)
+            if observed is not entry:
+                entry.clear();entry.update(observed)
+            if entry in self.entries and entry.get('lifecycle_stall',{}).get('broken'):
+                replacements=sandbox_lifecycle.native('replacement',
+                    replacements=self.read('sandbox_pool_replacements'),entry=entry)
+                check_health_io()
+                self.write('sandbox_pool_replacements',replacements)
+                entry=self.failed_entry(sandbox_id,entry.get('workspace_id'),
+                                        stalled=entry['lifecycle_stall']['reason'])
+            elif status in {'retired','retiring','failed'}:
+                if status=='failed':entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
+                else:self.drop(sandbox_id)
+                self.write('sandbox_pool_cleanup',self.failed)
+                if not bounded:self.ledger.save()
+            elif entry in self.entries:
+                self.observed[sandbox_id]=sandbox
+                intent=entry.get('intent',{})
+                if ((intent.get('action')=='pause' and status=='paused') or
+                        (intent.get('action')=='revive' and status in {'active','paused'})):
+                    # CMA can auto-pause again before our next tick sees active.
+                    # A paused observation needs a fresh revive key either way.
+                    entry.pop('intent')
+                    intent={}
+                entry['state']=('pausing' if intent['action']=='pause' else 'reviving') if intent else status
+                if entry['state'] in HEALTHY:entry.pop('unhealthy_since',None)
+                else:entry.setdefault('unhealthy_since',now)
+                if (entry['state'] not in HEALTHY and not intent and
+                        now-entry['unhealthy_since']>=RETIRE_STALLED_SECONDS and
+                        not any(live_reference(r,entry) for r in rows)):
+                    entry['stalled']=status
+                    entry=self.failed_entry(sandbox_id,entry.get('workspace_id'))
+                if entry in self.entries:self.rotate_empty(entry,rows,now)
+                if entry in self.entries and status=='active' and not intent:
+                    self.available.add(sandbox_id)
+            if entry in self.failed:
+                self.cleanup_entry(cma,entry,status,rows,now)
+            elif bounded and self.memory and entry in self.entries:
+                self.memory.observe([entry],cma,rows,{sandbox_id:sandbox})
+        except Exception as exc:
+            # An unavailable health read cannot justify replacement or reuse.
+            self.available.discard(sandbox_id)
+            self.observed.pop(sandbox_id,None)
+            raise_health_timeout(exc)
+            if entry in self.failed:
+                cleanup=entry.get('cleanup')
+                if not isinstance(cleanup,dict):cleanup={};entry['cleanup']=cleanup
+                if status=='retiring' and not cleanup.get('sandbox_delete_error'):
+                    cleanup['sandbox_delete_requested']=True
+                entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
+            self.error(sandbox_id,exc)
 
     @recording.pool_operation
     def transition(self, cma, entry, action):

@@ -11,6 +11,7 @@ fn monotonic() -> std::time::Instant {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let started = monotonic();
     let mut raw = String::new();
     std::io::stdin()
         .take(224 * 1024 * 1024 + 1)
@@ -160,10 +161,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if request["operation"] == "inventory" {
             store.send_journal_assets(&request["release_id"])
         } else if request["operation"] == "cma-checkpoint" {
+            // Leave time for the child to kill and reap gh before the
+            // coordinator's outer process-group timeout.
+            let deadline = if let Some(seconds) = request.get("health_seconds") {
+                use std::time::Duration;
+                let seconds = seconds
+                    .as_f64()
+                    .filter(|s| s.is_finite() && *s > 0.)
+                    .ok_or("Invalid pool health allowance")?;
+                let cap = outreach_core::send_journal::RECEIPT_IO_SECONDS as f64;
+                Some(
+                    started
+                        + Duration::from_secs_f64(seconds.min(cap))
+                            .saturating_sub(Duration::from_millis(100)),
+                )
+            } else {
+                None
+            };
             store
-                .cma_checkpoint(&request["release_id"], &request["receipt"])
+                .cma_checkpoint_until(&request["release_id"], &request["receipt"], deadline)
                 .or_else(|e| {
-                    if e.summary["code"] == "file_count limited" {
+                    if deadline.is_some() && e.is_a("TimeoutError") {
+                        Ok(object([("error", "deadline".into())]))
+                    } else if e.summary["code"] == "file_count limited" {
                         Ok(object([("error", e.summary["code"].clone())]))
                     } else {
                         Err(e)

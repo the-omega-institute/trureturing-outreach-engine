@@ -6,7 +6,8 @@ import time
 
 from .location import ENGINE_ROOT
 from .queue import canonical
-from .tick import artifact_io_budget
+from .tick import (artifact_io_budget, artifact_io_timeout, check_health_io,
+                   health_request, raise_health_timeout)
 
 
 def live_data(row, entry):
@@ -53,7 +54,8 @@ def report_pool_agents(rows, entries):
 def native(config, **payload):
     request = {'schema': 'outreach.sandbox-memory.v1', 'config': config, **payload}
     result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release/outreach-creation-recovery')],
-                            input=canonical(request), text=True, capture_output=True, check=True, timeout=5)
+                            input=canonical(request), text=True, capture_output=True, check=True,
+                            timeout=artifact_io_timeout(5))
     values = json.loads(result.stdout)
     if not isinstance(values, dict):raise ValueError('Invalid native memory response')
     expected = {item['entry']['sandbox_id'] for item in payload.get('sandboxes', [])}
@@ -131,8 +133,11 @@ class MemoryAdmission:
 
     def observe(self, entries, cma, rows, sandboxes):
         pending = []
+        tick = getattr(self.ledger, 'tick', None)
+        deferred = tick.pending.get('pool-health', ()) if tick else ()
         for entry in entries:
             sid = entry['sandbox_id']
+            if sid in deferred:continue
             self.entries[sid] = entry
             if sid in self.states:
                 continue
@@ -151,9 +156,9 @@ class MemoryAdmission:
                 try:
                     # Reuse CMA.request's existing HTTP and proxy timeout path.
                     with artifact_io_budget(time.monotonic, time.monotonic() + 2):
-                        resources = cma.request('/api/v1/agents/' + agent + '/resources')
-                except Exception:
-                    pass
+                        resources = health_request(cma.request, '/api/v1/agents/' + agent + '/resources')
+                except Exception as exc:
+                    raise_health_timeout(exc)
             pending.append({'entry': entry, 'previous': self.saved.get(sid),
                             'resources': resources, 'attempted': attempted,
                             'sandbox': sandboxes.get(sid), 'fixed_limit': self.fixed,
@@ -161,10 +166,12 @@ class MemoryAdmission:
         if pending:
             try:
                 states = native(self.config, operation='observe', now=self.ledger.tasks.clock(), sandboxes=pending)
-            except Exception:
+            except Exception as exc:
                 # An optional observation cannot fail the coordinator tick.
                 # Leave admission on its existing fixed-count path.
+                raise_health_timeout(exc)
                 states = {}
+            check_health_io()
             self.states.update(states)
             self.saved.update(states)
             self.version = None

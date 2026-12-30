@@ -68,9 +68,8 @@ def check_config(config):
         group_config(pool, config['kinds'])
         validate_revive_wait(pool)
         validate_memory(pool)
-        if 'revive_stall_seconds' in pool:
-            from .sandbox_lifecycle import native
-            native('validate',config=pool)
+        from .sandbox_lifecycle import policy_config
+        policy_config(pool)
     review=config.get('independent_review', {})
     if review:
         if (type(review.get('enabled')) is not bool
@@ -162,7 +161,7 @@ def main():
         # The standalone CLI has no workflow setup step.
         if not (ENGINE_ROOT / 'rust/target/release/outreach-creation-recovery').is_file():
             pool = load_config(ROOT).get('sandbox_pool') or {}
-            if 'memory_admission' in pool or 'revive_stall_seconds' in pool:
+            if any(key in pool for key in ('memory_admission', 'revive_stall_seconds', 'health_call_seconds')):
                 recording.run(['cargo', 'build', '--locked', '--release', '--bin', 'outreach-creation-recovery'],
                               cwd=ENGINE_ROOT / 'rust', check=True)
         result = check()

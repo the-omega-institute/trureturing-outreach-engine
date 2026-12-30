@@ -129,7 +129,11 @@ class RetireBudgetTests(PoolFixture, unittest.TestCase):
             cleanup=self.ledger.tasks.get(original['id'])['data']['cleanup']
             self.assertEqual(cleanup.get('cleanup_attempts',0),0)
             self.assertEqual(cleanup['next_at'],self.now+900)
-            self.assertIn('retire-deferred '+original['id']+' sandbox=',log)
+            task=hashlib.sha256(original['id'].encode()).hexdigest()[:10]
+            sandbox=hashlib.sha256(original['data']['sandbox_id'].encode()).hexdigest()[:10]
+            self.assertIn(f'retire-deferred task={task} sandbox={sandbox} retry_at=',log)
+            self.assertNotIn(original['id'],log)
+            self.assertNotIn(original['data']['sandbox_id'][-12:],log)
         self.assertEqual(sum('retire_backoff_seconds' in self.ledger.tasks.get(r['id'])['data']['cleanup']
                              for r in rows),2)
         self.restore();self.timed_tick()

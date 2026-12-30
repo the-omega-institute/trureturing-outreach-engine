@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 from .location import ENGINE_ROOT
+from .process_groups import run_group
 from .queue import GateError, canonical, digest, require
 from . import recording
 from .tick import SaveReserveReached, Tick, units, allowed, phase, artifact_io_budget, artifact_io_timeout
@@ -43,12 +44,13 @@ def result_hash(row):
 
 
 def call_native(request, *args, program='outreach-note-chain', timeout=30,
-                label='Note-chain', input_bound=None):
+                label='Note-chain', input_bound=None, kill_group=False):
     raw = canonical(request)
     require(len(raw.encode()) <= (MAX_JSON if input_bound is None else input_bound),
             label + ' input exceeds bound')
-    result = subprocess.run([str(ENGINE_ROOT / 'rust/target/release' / program), *args],
-                            input=raw, text=True, capture_output=True, timeout=artifact_io_timeout(timeout), check=True)
+    run = run_group if kill_group else subprocess.run
+    result = run([str(ENGINE_ROOT / 'rust/target/release' / program), *args],
+                 input=raw, text=True, capture_output=True, timeout=artifact_io_timeout(timeout), check=True)
     require(len(result.stdout.encode()) <= 32 * 1024 * 1024, label + ' response exceeds bound')
     try:
         return json.loads(result.stdout)

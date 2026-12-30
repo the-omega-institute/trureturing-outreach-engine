@@ -1603,6 +1603,20 @@ and retains dedicated slices and the Sent Items floor. Mathesis runs existing
 pending deliveries, publication, then the second delivery pass with a shared
 attempt set.
 
+Pool health uses the same `sandbox_pool.health_call_seconds` setting and
+consecutive deferral policy as the coordinator. The shadow emits
+`pool-health-slow` and `pool-health-deferred` on stderr. Save time measures
+virtual checkpoints only. The shadow rotates after a denied unit. It has
+no job save reserve, so it does not model the additional rotation triggered
+by an unnamed Python `check_work()` at the save cutoff.
+
+The shadow checks the clock when a health unit returns, so even a success
+at the deadline counts as a timeout. Python checks at I/O boundaries and
+can finish local work after its last check. The shadow's `health_deferred`
+contains only health-pass deferrals. Python's `tick.pending['pool-health']`
+can also contain later pause and revive requests. These requests keep
+retry priority without increasing the health deferral count.
+
 The CLI links all merged adapter crates. Core runs against an owned memory model;
 the original SQLite file is opened through the immutable reader and hashed before
 and after the pass. Virtual forced checkpoints permit only this isolated

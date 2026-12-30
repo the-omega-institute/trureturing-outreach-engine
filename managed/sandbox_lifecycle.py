@@ -1,5 +1,6 @@
 """Wire adapter for Rust lifecycle health and replacement recovery decisions."""
 import json
+import subprocess
 from .note_chain import call_native
 
 
@@ -7,6 +8,17 @@ def native(operation, **values):
     return call_native({'schema': 'outreach.sandbox-lifecycle.v1',
                         'operation': operation, **values},
                        program='outreach-creation-recovery', timeout=5)
+
+
+def policy_config(config):
+    policy = {key: config[key] for key in ('revive_stall_seconds', 'health_call_seconds')
+              if key in config}
+    if policy:
+        try:
+            native('validate', config=policy)
+        except subprocess.CalledProcessError as error:
+            raise ValueError('Invalid sandbox_pool lifecycle setting: ' + ', '.join(policy)) from error
+    return policy
 
 
 def rearm_candidate(cleanup, agent):

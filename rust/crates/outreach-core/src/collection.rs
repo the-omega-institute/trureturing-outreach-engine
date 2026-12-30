@@ -962,7 +962,13 @@ fn retire(
     let outcome = (|| -> StageResult<()> {
         if truth(&r.environment.config["sandbox_pool"]) {
             let mut entries = r.state("sandbox_pool");
-            crate::sandbox_pool::observe_entries(&mut entries, r.rows("tasks"), &r.clock_value);
+            let deferred = pool.map_or(&[][..], |p| array(&p.runtime["health_deferred"]));
+            crate::sandbox_pool::observe_entries(
+                &mut entries,
+                r.rows("tasks"),
+                &r.clock_value,
+                |id| !deferred.contains(id),
+            );
             r.set_state("sandbox_pool", entries)?;
         }
         if let Some(next) = rearm {

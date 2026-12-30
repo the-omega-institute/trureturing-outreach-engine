@@ -39,6 +39,12 @@ pub(crate) enum InputReadError {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+struct ReceiptWindow {
+    deadline: Instant,
+    health: bool,
+}
+
 pub struct Gh<C> {
     pub repository: String,
     pub credentials: C,
@@ -68,8 +74,11 @@ impl<C: Credentials> Gh<C> {
             for name in &pending {
                 args.extend(["--pattern", name]);
             }
-            let deadline = (self.monotonic)() + Duration::from_secs(120);
-            let _ = self.run_receipt(&args, deadline);
+            let window = ReceiptWindow {
+                deadline: (self.monotonic)() + Duration::from_secs(120),
+                health: false,
+            };
+            let _ = self.run_receipt(&args, window);
             pending.retain(|name| {
                 let path = directory.join(name);
                 let mut bytes = Vec::new();
@@ -97,20 +106,33 @@ impl<C: Credentials> Gh<C> {
     /// No Release inventory or mutable pointer is read at a send boundary.
     pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
         let name = outreach_core::send_journal::name(receipt)?;
-        self.checkpoint(release_id, receipt, name)
+        self.checkpoint(release_id, receipt, name, None)
     }
     pub fn cma_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
+        self.cma_checkpoint_until(release_id, receipt, None)
+    }
+    pub fn cma_checkpoint_until(
+        &mut self,
+        release_id: &Value,
+        receipt: &Value,
+        deadline: Option<Instant>,
+    ) -> StageResult<Value> {
         let name = outreach_core::cma_journal::name(receipt)?;
-        self.checkpoint(release_id, receipt, name)
+        self.checkpoint(release_id, receipt, name, deadline)
     }
     fn checkpoint(
         &mut self,
         release_id: &Value,
         receipt: &Value,
         name: String,
+        health_deadline: Option<Instant>,
     ) -> StageResult<Value> {
         let deadline = (self.monotonic)()
             + Duration::from_secs(outreach_core::send_journal::RECEIPT_IO_SECONDS);
+        let window = ReceiptWindow {
+            deadline: health_deadline.map_or(deadline, |limit| limit.min(deadline)),
+            health: health_deadline.is_some(),
+        };
         self.safe("outreach-control", &name)?;
         let id = release_id
             .as_u64()
@@ -119,7 +141,7 @@ impl<C: Credentials> Gh<C> {
         let repo = self.repository.clone();
         let private = self.run_receipt(
             &["api", &format!("repos/{repo}"), "--jq", ".private"],
-            deadline,
+            window,
         )?;
         check(
             private.as_deref() == Some(b"true\n".as_slice()),
@@ -143,7 +165,7 @@ impl<C: Credentials> Gh<C> {
                 "--input",
                 &path.to_string_lossy(),
             ],
-            deadline,
+            window,
         )?;
         let asset = http::json(uploaded.as_deref().unwrap_or_default())?;
         let asset_id = asset["id"]
@@ -170,7 +192,7 @@ impl<C: Credentials> Gh<C> {
                 "--header",
                 "Accept: application/octet-stream",
             ],
-            deadline,
+            window,
         )?;
         let observed = String::from_utf8(observed.unwrap_or_default())
             .map_err(|_| error("GateError", "Journal readback invalid"))?;
@@ -226,8 +248,12 @@ impl<C: Credentials> Gh<C> {
     fn run(&mut self, args: &[&str], missing: bool) -> StageResult<Option<Vec<u8>>> {
         self.run_with(Command::new("gh"), args, missing)
     }
-    fn run_receipt(&mut self, args: &[&str], deadline: Instant) -> StageResult<Option<Vec<u8>>> {
-        self.run_with_deadline(Command::new("gh"), args, false, Some(deadline))
+    fn run_receipt(
+        &mut self,
+        args: &[&str],
+        window: ReceiptWindow,
+    ) -> StageResult<Option<Vec<u8>>> {
+        self.run_with_deadline(Command::new("gh"), args, false, Some(window))
     }
 
     /// Use the same authenticated child and deadline as journal reads. Never
@@ -280,14 +306,28 @@ impl<C: Credentials> Gh<C> {
         command: Command,
         args: &[&str],
         missing: bool,
-        deadline: Option<Instant>,
+        window: Option<ReceiptWindow>,
     ) -> StageResult<Option<Vec<u8>>> {
         use outreach_core::cma_journal::MAX_BYTES;
-        let output = self.capture(command, args, deadline.map(|d| (d, MAX_BYTES, None)))?;
+        let output = self.capture(command, args, window.map(|w| (w.deadline, MAX_BYTES, None)))?;
+        if window.is_some_and(|w| w.health && (self.monotonic)() >= w.deadline) {
+            return Err(error("TimeoutError", "Journal I/O deadline"));
+        }
         if output.status.success() {
             return Ok(Some(output.stdout));
         }
-        if deadline.is_some()
+        // gh can return a transport timeout before the outer timer fires.
+        // Health must defer instead of falling back to another publication.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if window.is_some_and(|w| w.health)
+            && matches(
+                r"(?i)\b(?:http (?:408|504)|timeout|timed out|deadline exceeded)\b",
+                &stderr,
+            )
+        {
+            return Err(error("TimeoutError", "Journal I/O deadline"));
+        }
+        if window.is_some()
             && args.get(2) == Some(&"POST")
             && file_count_limited(&output.stdout, &output.stderr)
         {
@@ -295,10 +335,10 @@ impl<C: Credentials> Gh<C> {
             failure.summary["code"] = string("file_count limited");
             return Err(failure);
         }
-        if missing && String::from_utf8_lossy(&output.stderr).contains("(HTTP 404)") {
+        if missing && stderr.contains("(HTTP 404)") {
             return Ok(None);
         }
-        Err(failure(&String::from_utf8_lossy(&output.stderr), args))
+        Err(failure(&stderr, args))
     }
 
     fn capture(

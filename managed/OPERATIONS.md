@@ -358,13 +358,20 @@ full snapshot and time left before the cutoff. In-flight operations and
 required checkpoints still finish, so a slow upload can exceed the timeout.
 Ticks without the job-start variable retain their ordinary stage budgets.
 
+At the save cutoff, a named stage that has yet to start becomes the next
+tick's first stage. Inside a rotating stage, an unnamed `check_work()` uses
+the same rotation as the first denied unit. For example, a stop just after
+pool health in `advance` resumes at `automation` in the usual order. If the
+current stage was last in the rotation, it goes first next tick.
+
 The retirement budget share also protects queued work in empty groups when a
 slot may create a Sandbox, including a due replacement; the check creates nothing.
 A slow (at least 20 seconds) or timed-out Agent retire on a failed, cleanup-listed
 or lifecycle-stalled Sandbox defers further retires on that Sandbox for the tick.
 Each attempted task retains its original handles and backs off for 15 minutes,
 30 minutes, 1 hour, 2 hours, 4 hours, then at most 6 hours; skipped tasks consume
-no attempt. `retire-deferred` logs give retry times and tick status includes
+no attempt. `retire-deferred` logs give retry times and the first ten hex
+digits of the task and Sandbox SHA-256 hashes. Tick status includes
 `retire_deferred`. Result preservation and observed-retirement reconciliation
 continue through their existing paths; healthy-Sandbox retries keep their delay.
 
@@ -2498,6 +2505,26 @@ retires idle Sandboxes the same way. Running Agents are never stopped or moved.
 The former `rotate_after_agents` and `quota_blocked_max_agents_placed` keys are
 unused; they remain optional and are still validated as positive integers.
 
+Pool health uses a single window of up to 60 seconds per Sandbox, including
+inventory pages, resource probes, checkpoints and cleanup. The remaining
+stage allowance and the final save reserve can shorten it. Each call uses
+the shortest of the remaining window, the provider limit and
+`sandbox_pool.health_call_seconds` (a positive integer, default 15).
+Confirm the default against measured CMA call latencies. DNS resolution
+can delay a Python timeout beyond the requested limit. Late replies
+cannot authorize admission or prove cleanup.
+Local evidence of a running task still restarts that Sandbox's idle grace.
+
+For units lasting at least five seconds, `pool-health-slow` reports a short
+Sandbox hash, elapsed time, CMA time and checkpoint time. For example,
+`pool-health-deferred 3 max_streak=6` means three Sandboxes were deferred and
+the longest run was six consecutive health passes. The ledger stores counts
+by full SHA-256 digest in `sandbox_pool_health_streaks`. The first ten hex
+digits identify the Sandbox in diagnostics and the `cma-sandbox-health`
+operator check raised at six passes. Priority retries continue. The next
+pass that does not defer that Sandbox clears its count and health check.
+Cleanup and replacement checks remain independent.
+
 `sandbox_pool.revive_stall_seconds` is a positive integer (default 7200).
 A Sandbox reporting `reviving`, or `lifecycle.operation.purpose: revive`,
 with `lifecycle.result.state: recoverable_pending` and `continuing: true`
@@ -2533,6 +2560,12 @@ remains usable while replacement creation backs off. Successful replacement
 creation clears its group's replacement checks; cleanup checks remain independent.
 
 ## CMA cleanup observations
+
+A timed-out Agent write leaves its original handle and key in the cleanup
+intent for the next tick, even if a later health unit fails. During pool
+health a Sandbox reporting `retiring` after a lost DELETE reply is observed
+for up to 24 hours before an operator check. A recorded DELETE refusal still
+allows the next numbered retry after the Agent and Workspace checks pass.
 
 Idle `ready` and working Agents must first be observed stopped. A
 `409 agent_not_ready` stop refusal for a terminal Agent

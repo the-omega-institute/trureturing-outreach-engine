@@ -37,6 +37,7 @@ pub struct Clock {
     frozen: bool,
     artifact_deadline: Arc<Mutex<Option<f64>>>,
     artifact_start_deadline: Arc<Mutex<Option<f64>>>,
+    checkpoint_seconds: Arc<Mutex<f64>>,
 }
 impl Clock {
     #[allow(clippy::disallowed_methods)]
@@ -47,6 +48,7 @@ impl Clock {
             frozen,
             artifact_deadline: Arc::new(Mutex::new(None)),
             artifact_start_deadline: Arc::new(Mutex::new(None)),
+            checkpoint_seconds: Arc::default(),
         }
     }
     pub fn elapsed(&self) -> f64 {
@@ -284,15 +286,22 @@ impl<T: ReadTransport> DeliveryServices for MemoryServices<T> {
         "outreach-control"
     }
     fn save_forced(&mut self, tables: &Value) -> StageResult<SavedSnapshot> {
+        let started = self.clock.elapsed();
         self.recorder.checkpoint(tables);
         self.generation += 1;
+        let hash = digest(tables)?;
         self.saves.push(object([
             ("virtual", true.into()),
-            ("logical_sha256", string(digest(tables)?)),
+            ("logical_sha256", string(&hash)),
         ]));
+        *self
+            .clock
+            .checkpoint_seconds
+            .lock()
+            .expect("checkpoint time") += self.clock.elapsed() - started;
         Ok(SavedSnapshot {
             generation: self.generation,
-            digest: digest(tables)?,
+            digest: hash,
         })
     }
     fn save(&mut self, _: &Value) -> StageResult<()> {
@@ -860,7 +869,14 @@ pub fn run<T: ReadTransport + Send>(
                         options.pool_idle_seconds,
                     )?;
                     let rows = replay.rows("tasks").to_vec();
-                    let health = p.health(&mut replay, &mut cma, &mut ports, &rows);
+                    budget.lock().expect("budget").pending.remove("pool-health");
+                    let health = p.health_with_budget(
+                        &mut replay,
+                        &mut cma,
+                        &mut ports,
+                        &rows,
+                        Some(&mut collection_time),
+                    );
                     // Do not clear the pool's boundary when starting task-local
                     // projections. Dependent work requires its read evidence.
                     if recorder.first_effect().is_some() {
@@ -1168,6 +1184,9 @@ pub fn run<T: ReadTransport + Send>(
         (
             "expected_python_differences",
             Value::Array(vec![
+                string(
+                    "Shadow has virtual saves and no job save reserve. It models rotation on unit denial only. Python can also advance the rotation at a nested check_work cutoff.",
+                ),
                 string(
                     "CMA reads enforce 45 MiB JSON/64 KiB header bounds and a 30 MiB aggregate artifact batch; Python has broader/unbounded reads",
                 ),

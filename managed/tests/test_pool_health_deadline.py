@@ -15,6 +15,7 @@ from managed import control, run_log, sandbox_lifecycle
 from managed.cma import CMA, CMARequestError
 from managed.queue import canonical
 from managed.sandbox_pool import SandboxPool
+from managed.tests.fixture_clock import patch_sleep
 from managed.tick import Tick, artifact_io_timeout
 from test_cma_journal import Remote as JournalRemote
 from test_sandbox_pool import PoolCMA
@@ -615,7 +616,7 @@ class HealthDeadlineTests(unittest.TestCase):
             release.release()
         with patch('managed.sandbox_pool.cma_journal.checkpoint', side_effect=checkpoint), \
                 patch('managed.control.recording.run', side_effect=transient), \
-                patch('managed.control.time.sleep', side_effect=self.clock.advance):
+                patch_sleep('managed.control.time', self.clock.advance):
             pool.health(self.cma)
         self.assertEqual(timeouts, [6, 3])
         self.assertEqual(self.clock(), self.tick.deadline)
@@ -781,12 +782,13 @@ class HealthDeadlineTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 pool = self.pool(50)
                 failed = subprocess.CompletedProcess([], 1, b'', b'private ' + reason)
+                # Keep subprocess polling on real time.sleep; only Release backoff is mocked.
                 with patch('managed.sandbox_pool.cma_journal.checkpoint', side_effect=checkpoint), \
                         patch('managed.control.recording.run', return_value=failed) as run, \
-                        patch('managed.control.time.sleep') as sleep:
+                        patch_sleep('managed.control.time') as clock:
                     pool.health(self.cma)
                 self.assertEqual([c.args[0][1:3] for c in run.call_args_list], [['release', 'view']])
-                sleep.assert_not_called()
+                clock.sleep.assert_not_called()
                 self.assertEqual(pool.failed, [entry])
                 self.assertEqual(self.tick.pending['pool-health'], ['sbx_pointer'])
                 self.assertNotIn('private', str(self.public))

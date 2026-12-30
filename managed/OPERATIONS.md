@@ -1415,10 +1415,22 @@ An explicit list must name at least two distinct forms from `he`, `him`,
 replies” and “Do not reproduce the passage where he thanks his advisor”
 leave the check off.
 
+`repair.rs` also leaves the check off for a prohibition naming only one
+pronoun (“Never call a cited author he.”), a list interrupted by other words
+(“Avoid he for one author and she for another.”), or a bare list without a
+prohibition verb (“He, she, his, her.”).
+
 The scanner flags sentence openings such as “His Theorem 3” and “He,
 however, …” even after a formula ending in `.`, `!` or `?`. It treats “He
 and Littlewood” like “She and Wang” because either can name two authors.
-A reviewer must catch a pronoun in that position.
+A reviewer must catch a pronoun in that position. The scanner also treats
+“He et al.”, “She et al.” and “Her et al.” as author names with or without
+the period.
+
+The scanner reports the opening word in “Her proved …” and “He proved the
+bound in [3].” as a pronoun. Neither example places a citation next to the
+name. Reviewers must check whether the word is the Hmong surname Her or
+the surname He.
 
 The scanner skips pronouns in `tabular` cells and in small caps such as
 `\textsc{his}`. A stray opening TeX double quote (``` `` ```) can hide

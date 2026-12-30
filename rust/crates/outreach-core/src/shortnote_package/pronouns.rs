@@ -47,6 +47,7 @@ fn is_pronoun(hit: regex::Match<'_>, sentence: &str, uppercase: bool, cited: boo
             Regex::new(
                 r"(?x)^(?:
                     ['’]s\b | \s*-- | \s*\[[^\]]+\]
+                  | \s+et\s+al\b
                   | \s+and\s+\p{Lu}
                   | \s+\p{Lu}\S*\s+is\s+(?:an?|the)\s+(?:cited\s+)?author(?:\s|[.!?,]|$)
                 )",
@@ -357,11 +358,19 @@ fn project<'a>(
                 } else {
                     nested -= 1;
                 }
-            } else if math_boundary.is_some() && !math_spacing(t) {
-                if command == r"\hspace" {
-                    rest = skip_group(rest, tex);
-                } else {
-                    math_boundary = Some(' ');
+            } else if let Some(boundary) = &mut math_boundary
+                && !math_spacing(t)
+            {
+                match command {
+                    // Equation numbering does not change the last punctuation.
+                    r"\notag" | r"\nonumber" => (),
+                    r"\hspace" | r"\label" | r"\tag" => rest = skip_group(rest, tex),
+                    r"\text" | r"\mathrm" => {
+                        let (mark, tail) = argument(rest, '{', '}', tex).unwrap_or(("", rest));
+                        *boundary = if mark.trim() == "." { '\n' } else { ' ' };
+                        rest = tail;
+                    }
+                    _ => *boundary = ' ',
                 }
             }
         } else if t.ends_with('}')
@@ -571,6 +580,11 @@ mod tests {
         for text in [
             r"Following Li and He~\cite{x}, we bound the sum.",
             r"He and Li~\cite{x} proved the bound.",
+            r"He et al.~\cite{h} proved the bound.",
+            "She et al. [4] proved the bound.",
+            r"Her et al.~\cite{h} proved the bound.",
+            r"\item He et al.~\cite{h} proved the bound.",
+            "He et al proved the bound.",
             "Li and He proved the bound.",
             "Yang-Hui He proved the bound.",
             "He and Littlewood proved the bound.",
@@ -653,6 +667,7 @@ mod tests {
     fn sentence_initial_and_lowercase_pronouns_still_need_repair() {
         for text in [
             "He proved the bound.",
+            "He then proved the bound.",
             "She verified it.",
             "Her proof applies.",
             "His argument works.",
@@ -703,6 +718,15 @@ mod tests {
             \]",
             r"\[ S(n)=2^n.\, \; \quad \]",
             r"\[ S(n)=2^n.\hspace{.8em} \thinspace \]",
+            r"\begin{equation} S(n)=2^n.\label{eq:sum} \end{equation}",
+            r"\[ S(n)=2^n.\tag{1} \]",
+            r"\[ S(n)=2^n.\tag*{\mathrm{A}} \]",
+            r"\begin{align} S(n)&=2^n.\notag \end{align}",
+            r"\begin{align} S(n)&=2^n.\nonumber \end{align}",
+            r"\[ S(n)=2^n\text{.} \]",
+            r"\[ S(n)=2^n\mathrm{.} \]",
+            r"\begin{equation} S(n)=2^n\text{.}\quad\tag{1}\label
+                {eq:sum} \end{equation}",
             r"\begin{equation*} S(n)=2^n!\qquad \end{equation*}",
             r"\[ S(n)=2^n? \: % \] ignored
             \]",
@@ -733,6 +757,9 @@ His argument then uses induction."
         for formula in [
             r"\[ S(n)=2^n \]",
             r"\begin{equation} x=0.5 \end{equation}",
+            r"\begin{equation} x=1,\label{eq:value} \end{equation}",
+            r"\[ x=1\text{,}\tag{A.} \]",
+            r"\[ x=1.\mathrm{kg} \]",
             r"\[ x=1.\alpha \]",
             r"$x\!$",
             r"\[ x=1 % no punctuation here.

@@ -9,14 +9,9 @@ pub const SCHEMA: &str = "outreach.shortnote-presentation.v1";
 pub(crate) fn inputs(kind: &str, result: &Value) -> Result<Value> {
     let mut files = object([]);
     if kind == "shortnote" && result["outcome"] == "completed" {
-        let manifest = regex(r"^note-v[1-9][0-9]*\.json$")?;
         for a in array(&result["artifacts"]) {
             let name = s(&a["name"]);
-            if a["role"] == "note-tex"
-                || matches!(name, "note.tex" | "metadata.json" | "handoff.json")
-                || manifest.is_match(name)
-                || name.ends_with(".log")
-            {
+            if super::repair::selected(a) || name.ends_with(".log") {
                 files[name] = Value::Null;
             }
         }
@@ -288,10 +283,15 @@ pub(crate) fn admit(
 pub fn request(request: &Value) -> Result<Value> {
     let mut files = inputs("shortnote", &request["result"])?;
     if let Some(workflow) = request.get("workflow") {
-        let rules = super::repair::Rules::read(workflow)?;
+        // Policy errors must reach the adapter outside the package repair
+        // channel. These diagnostics contain no quoted workflow text.
+        let rules = match super::repair::Rules::read(workflow) {
+            Ok(rules) => rules,
+            Err(error) => return Ok(object([("policy_error", string(error.to_string()))])),
+        };
         let required = array(&request["result"]["artifacts"])
             .iter()
-            .filter(|a| rules.as_ref().is_some_and(|r| r.selected(a, &files)))
+            .filter(|a| rules.is_some() && super::repair::selected(a))
             .map(|a| a["name"].clone())
             .collect::<Vec<_>>();
         if let Some(readbacks) = request.get("files") {

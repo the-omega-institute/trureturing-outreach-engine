@@ -433,11 +433,9 @@ fn verify(
     // preserved before a failed TeX check could never be rebuilt in place.
     // Stage only pending Agent bytes. Existing Release readbacks are final.
     let mut preview = Vec::new();
-    if let Some(rules) = &rules
-        && !uploads.is_empty()
-    {
+    if rules.is_some() && !uploads.is_empty() {
         remaining.retain(|a| {
-            if rules.selected(a, presentation) {
+            if crate::shortnote_package::repair::selected(a) {
                 preview.push(a.clone());
                 uploads.contains(s(&a["name"]))
             } else {

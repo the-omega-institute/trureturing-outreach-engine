@@ -1,12 +1,14 @@
 //! Final-note contract checks run together, before any immutable upload and
 //! again on verified readback. They share the existing result repair budget.
-use super::{pronouns, provenance};
+use super::{manifest_field, pronouns, provenance};
 use crate::{Result, Value, array, regex, s};
 use outreach_canon::Error;
 
 const PRONOUNS: &str = "Gendered third-person pronouns";
 const BOTH: &str = " and gendered third-person pronouns";
-const REBUILD: &str = "Rebuild the PDF and update the artifact sizes and SHA-256 hashes.";
+const REBUILD: &str = "Rebuild the PDF and update the artifact references, sizes and SHA-256 hashes. \
+    If any files were already uploaded, use new versioned file names for changed artifacts. \
+    Existing task artifacts are immutable.";
 
 /// Only a fixed label can cross the local failure marker boundary.
 pub(crate) fn label(message: &str) -> Option<&str> {
@@ -17,7 +19,7 @@ pub(crate) fn label(message: &str) -> Option<&str> {
     provenance::repair_label(label.strip_suffix(BOTH).unwrap_or(label)).map(|_| label)
 }
 
-pub(crate) fn needs_excerpts(label: &str) -> bool {
+fn needs_excerpts(label: &str) -> bool {
     label == PRONOUNS || label.ends_with(BOTH)
 }
 
@@ -25,18 +27,27 @@ fn note_tex(artifact: &Value) -> bool {
     artifact["role"] == "note-tex" || artifact["name"] == "note.tex"
 }
 
+pub(crate) fn selected(artifact: &Value) -> bool {
+    let name = s(&artifact["name"]);
+    note_tex(artifact) || name == "metadata.json" || manifest_field(name).is_some()
+}
+
 /// Retry markers and arbitrary exception strings are not manuscript evidence.
-/// Recompute excerpts from the selected, checksum-matching repair members.
-pub(crate) fn excerpts(result: &Value, read: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<String> {
+/// Recompute excerpts and declarations from checksum-matching repair members.
+fn retry_evidence(
+    result: &Value,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+    prose: bool,
+) -> (provenance::Findings, Vec<String>) {
     let mut hits = Vec::new();
     let filename = regex(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$").unwrap();
     if result["outcome"] != "completed" || array(&result["artifacts"]).len() > 100 {
-        return hits;
+        return (provenance::Findings::default(), hits);
     }
+    let mut findings = provenance::Findings::for_result(result);
     for artifact in array(&result["artifacts"]) {
         let name = s(&artifact["name"]);
-        let tex = note_tex(artifact);
-        if (!tex && name != "metadata.json") || !filename.is_match(name) {
+        if !selected(artifact) || !filename.is_match(name) || (!prose && note_tex(artifact)) {
             continue;
         }
         let Some(bytes) = artifact["agent_path"].as_str().and_then(&read) else {
@@ -48,64 +59,71 @@ pub(crate) fn excerpts(result: &Value, read: impl Fn(&str) -> Option<Vec<u8>>) -
             continue;
         }
         let raw = String::from_utf8_lossy(&bytes);
-        if tex {
+        if note_tex(artifact) {
             pronouns::tex(name, &raw, &mut hits);
-        } else {
-            let _ = pronouns::metadata(&raw, &mut hits);
+        } else if let Ok(value) = metadata(name, &raw, prose, &mut hits) {
+            findings.declarations(manifest_field(name).map_or(&value, |key| &value[key]));
         }
     }
-    hits
+    (findings, hits)
 }
 
+fn metadata(name: &str, raw: &str, prose: bool, hits: &mut Vec<String>) -> Result<Value> {
+    if prose {
+        pronouns::metadata(name, raw, hits)
+    } else {
+        outreach_canon::parse_unique(raw)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Rules {
     pub(super) provenance: Option<provenance::Rule>,
+    pub(super) pronouns: bool,
+}
+
+fn prohibits_pronouns(note: &Value) -> Result<bool> {
+    let prohibition = regex(r"(?i)\b(?:never|do\s+not|don['’]t|avoid)\b")?;
+    let gendered = regex(r"(?i)\bgendered\s+(?:third[-\s]+person\s+)?pronouns?\b")?;
+    let words = regex(r"(?i)\b(?:he|his|she|her|him|hers)\b")?;
+    // A directive cannot borrow a list of words from another instruction
+    // or from an unrelated sentence in the same instruction.
+    Ok(array(&note["uplift_round"]["required_repairs"])
+        .iter()
+        .chain(array(&note["reader_acceptance"]["checklist"]))
+        .flat_map(|line| s(line).split(['.', '!', '?']))
+        .any(|sentence| {
+            if !prohibition.is_match(sentence) {
+                return false;
+            }
+            let mut listed = words.find_iter(sentence);
+            gendered.is_match(sentence)
+                || listed.next().is_some_and(|first| {
+                    listed.any(|word| !word.as_str().eq_ignore_ascii_case(first.as_str()))
+                })
+        }))
 }
 
 impl Rules {
     pub(crate) fn applies_to(&self, label: &str) -> bool {
-        self.provenance.is_some() || label == PRONOUNS
+        (label == PRONOUNS || self.provenance.is_some())
+            && (!needs_excerpts(label) || self.pronouns)
     }
 
     pub(crate) fn read(workflow: &Value) -> Result<Option<Self>> {
         let provenance = provenance::Rule::read(workflow)?;
-        // In pins without a separate pronoun rule, the quoted provenance
-        // requirement enables both checks. A pronoun-only pin never imposes
-        // a closing sentence. Look only in short-note instructions.
-        if provenance.is_none() {
-            let note = &workflow["short_note"];
-            // Match directives, not a description of the pronouns in a source
-            // or a rule about first-person writing.
-            let prohibition = regex(concat!(
-                r"(?i)\b(?:no|avoid|never|(?:do|must)\s+not|don['’]t|remove|replace|without|",
-                r"instead\s+of|in\s+place\s+of|rather\s+than)\s+",
-                r"(?:[^.!?;]*\b(?:gendered|gender[- ]specific|third[- ]person)\b[^.!?;]*",
-                r"|(?:(?:use|using|the|of|all|any|a|an|personal)\s+)*)\bpronouns?\b",
-                r"|\b(?:gendered|third[- ]person|gender[- ]specific)\b[^.!?;]*\bpronouns?\b",
-                r"[^.!?;]*\b(?:forbidden|prohibited|not allowed|must not)\b",
-            ))?;
-            if !array(&note["uplift_round"]["required_repairs"])
-                .iter()
-                .chain(array(&note["reader_acceptance"]["checklist"]))
-                .any(|line| prohibition.is_match(s(line)))
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(Self { provenance }))
-    }
-
-    pub(crate) fn selected(&self, a: &Value, files: &Value) -> bool {
-        let name = s(&a["name"]);
-        note_tex(a)
-            || name == "metadata.json"
-            || (self.provenance.is_some() && name.ends_with(".json") && files.get(name).is_some())
+        let pronouns = prohibits_pronouns(&workflow["short_note"])?;
+        Ok((provenance.is_some() || pronouns).then_some(Self {
+            provenance,
+            pronouns,
+        }))
     }
 
     pub(crate) fn check(&self, result: &Value, files: &Value) -> Result<()> {
-        let mut provenance = provenance::Findings::default();
+        let mut provenance = provenance::Findings::for_result(result);
         let mut hits = Vec::new();
         for a in array(&result["artifacts"]) {
-            if !self.selected(a, files) {
+            if !selected(a) {
                 continue;
             }
             let name = s(&a["name"]);
@@ -113,45 +131,60 @@ impl Rules {
                 .as_str()
                 .ok_or_else(|| Error::new("Missing short-note repair readback"))?;
             if note_tex(a) {
-                pronouns::tex(name, raw, &mut hits);
+                if self.pronouns {
+                    pronouns::tex(name, raw, &mut hits);
+                }
                 if let Some(rule) = &self.provenance {
                     rule.source(&mut provenance, raw, a["role"] == "note-tex")?;
                 }
             } else {
-                let value = if name == "metadata.json" {
-                    pronouns::metadata(raw, &mut hits)?
-                } else {
-                    outreach_canon::parse_unique(raw)?
-                };
+                let value = metadata(name, raw, self.pronouns, &mut hits)?;
                 if let Some(rule) = &self.provenance {
-                    let fields = match name {
-                        "metadata.json" => &value,
-                        "handoff.json" => &value["source_note"],
-                        _ => &value["metadata"],
-                    };
-                    rule.metadata(&mut provenance, fields)?;
+                    let fields = manifest_field(name).map_or(&value, |key| &value[key]);
+                    rule.metadata(&mut provenance, fields);
                 }
             }
         }
-        let issue = self
-            .provenance
-            .as_ref()
-            .and_then(|rule| rule.issue(provenance));
-        let label = match (issue, hits.is_empty()) {
-            (None, true) => return Ok(()),
-            (Some(label), true) => label,
-            (Some(label), false) => label + BOTH,
-            (None, false) => PRONOUNS.to_owned(),
-        };
-        Err(Error::new(self.prompt(&label, &hits)))
+        let issue = self.provenance.as_ref().and_then(|_| provenance.issue());
+        if issue.is_none() && hits.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(self.prompt(
+            issue,
+            &provenance,
+            !hits.is_empty(),
+            &hits,
+        )))
     }
 
-    pub(crate) fn prompt(&self, label: &str, hits: &[String]) -> String {
-        let mut message = match &self.provenance {
-            Some(rule) if label != PRONOUNS => rule.repair(label),
-            _ => format!("{label}."),
+    pub(crate) fn retry_prompt(
+        &self,
+        label: &str,
+        previous: Option<&Value>,
+        read: impl Fn(&str) -> Option<Vec<u8>>,
+    ) -> String {
+        let prose = needs_excerpts(label);
+        let issue = label.split_once(" (").map(|(issue, _)| issue);
+        let (findings, hits) = previous
+            .map(|r| retry_evidence(r, read, prose))
+            .unwrap_or_default();
+        self.prompt(issue, &findings, prose, &hits)
+    }
+
+    fn prompt(
+        &self,
+        issue: Option<&str>,
+        findings: &provenance::Findings,
+        prose: bool,
+        hits: &[String],
+    ) -> String {
+        let mut message = match (&self.provenance, issue) {
+            (Some(rule), Some(issue)) => {
+                rule.repair(issue, findings, if prose { BOTH } else { "" })
+            }
+            _ => format!("{PRONOUNS}."),
         };
-        if needs_excerpts(label) {
+        if prose {
             message.push_str("\nDo not use gendered pronouns for any person. Replace the pronoun with the person's surname or a citation such as \"[2, §3, p. 3]\".");
             if !hits.is_empty() {
                 message.push_str("\nManuscript excerpts\n");
@@ -172,26 +205,117 @@ mod tests {
 
     #[test]
     fn explicit_pronoun_rules_are_scoped_to_the_note_instructions() -> Result<()> {
-        let mut workflow = object([("delivery", string("No gendered pronouns."))]);
+        let mut workflow = object([("delivery", string("Never use gendered pronouns."))]);
         for (instruction, enabled) in [
             ("Check the source's pronouns.", false),
             ("Avoid first-person pronouns.", false),
+            ("Do not replace pronouns in quotations.", false),
+            ("Do not quote. The sample uses he or she.", false),
             (
-                "No unresolved references. The example discusses pronouns.",
+                "Avoid repetition! Gendered pronouns appear in the source.",
                 false,
             ),
+            ("Avoid the word he here.", false),
+            ("Avoid the form he or HE.", false),
+            ("Avoid shell, there and historical.", false),
+            ("Use names instead of pronouns.", false),
             (
                 "Do not use gendered third-person pronouns for anyone.",
                 true,
             ),
             ("Never refer to an author with a gendered pronoun.", true),
-            ("Use names instead of pronouns.", true),
-            ("Gendered pronouns are forbidden.", true),
+            ("Use the labels. Avoid he or she.", true),
+            ("Use a citation; never write he, his, she or her.", true),
+            ("Don't use ‘him’ or ‘hers’ in the example.", true),
+            ("DON’T refer to the example with HIS or HER.", true),
         ] {
             workflow["short_note"]["reader_acceptance"]["checklist"] =
                 Value::Array(vec![string(instruction)]);
             assert_eq!(Rules::read(&workflow)?.is_some(), enabled, "{instruction}");
         }
+        workflow["short_note"]["reader_acceptance"]["checklist"] = Value::Array(vec![
+            string("Never quote."),
+            string("He and she are examples."),
+        ]);
+        assert!(Rules::read(&workflow)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_rules_also_gate_retry_markers() -> Result<()> {
+        let mut workflow = object([]);
+        workflow["short_note"]["uplift_round"]["required_repairs"] =
+            Value::Array(vec![string("Use one provenance sentence: 'Example.'")]);
+        let rules = Rules::read(&workflow)?.unwrap();
+        let provenance = "Missing provenance sentence (without Lean)";
+        let both = format!("{provenance}{BOTH}");
+        assert!(rules.applies_to(provenance));
+        assert!(!rules.applies_to(PRONOUNS));
+        assert!(!rules.applies_to(&both));
+        workflow["short_note"]["reader_acceptance"]["checklist"] =
+            Value::Array(vec![string("Avoid he or she.")]);
+        let rules = Rules::read(&workflow)?.unwrap();
+        assert!(rules.applies_to(&both));
+        workflow["short_note"]["uplift_round"] = Value::Null;
+        let rules = Rules::read(&workflow)?.unwrap();
+        assert!(rules.applies_to(PRONOUNS));
+        assert!(!rules.applies_to(provenance));
+        assert!(!rules.applies_to(&both));
+        Ok(())
+    }
+
+    #[test]
+    fn pronoun_only_retries_reconstruct_verified_manifest_excerpts() -> Result<()> {
+        let workflow = outreach_canon::parse(
+            r#"{"short_note":{"uplift_round":{"required_repairs":["Avoid he or she."]}}}"#,
+        )?;
+        let mut artifacts = Vec::new();
+        let mut files = object([]);
+        for (name, text) in [
+            ("metadata.json", r#"{"title":"He proved it."}"#),
+            (
+                "handoff.json",
+                "{\n\"source_note\":{\"topic\":\"His method.\"}}",
+            ),
+            (
+                "note-v7.json",
+                "{\n\"metadata\":{\n\"summary\":\"We use her proof.\"}}",
+            ),
+            ("unrelated.json", r#"{"title":"His unrelated title."}"#),
+        ] {
+            files[name] = string(text);
+            artifacts.push(object([
+                ("name", string(name)),
+                ("role", string("evidence")),
+                ("agent_path", string(name)),
+                ("bytes", text.len().into()),
+                ("sha256", string(outreach_canon::sha256(text.as_bytes()))),
+            ]));
+        }
+        let result = object([
+            ("outcome", string("completed")),
+            ("artifacts", Value::Array(artifacts)),
+        ]);
+        let rules = Rules::read(&workflow)?.unwrap();
+        let error = rules.check(&result, &files).unwrap_err().to_string();
+        let read = |name: &str| Some(s(&files[name]).as_bytes().to_vec());
+        let (_, hits) = retry_evidence(&result, read, true);
+        assert_eq!(
+            hits,
+            [
+                "metadata.json:1: title: He proved it.",
+                "handoff.json:2: topic: His method.",
+                "note-v7.json:3: summary: We use her proof.",
+            ]
+        );
+        assert_eq!(error, rules.retry_prompt(PRONOUNS, Some(&result), read));
+        files["handoff.json"] = string("{\n\"source_note\":{\"topic\":\"Her method.\"}}");
+        let (_, checked) = retry_evidence(
+            &result,
+            |name| Some(s(&files[name]).as_bytes().to_vec()),
+            true,
+        );
+        assert_eq!(checked, [hits[0].clone(), hits[2].clone()]);
         Ok(())
     }
 }

@@ -15,11 +15,14 @@ from test_tasks import request, use_fixture_workflow_revisions
 
 LEAN = "The examples' authors supplied the argument and the Lean formalization, then checked the figures."
 WRITTEN = "The examples' authors supplied the argument, then checked the figures."
-WORKFLOW = {'short_note': {'uplift_round': {'required_repairs': [
+PROVENANCE_RULE = {'short_note': {'uplift_round': {'required_repairs': [
     'Verify all the examples.',
     f"Close the verification section with one plain provenance sentence, adapted to the facts: "
     f"'{LEAN}' (drop the Lean clause when there is none). Keep it out of metadata.",
 ]}}}
+WORKFLOW = copy.deepcopy(PROVENANCE_RULE)
+WORKFLOW['short_note']['uplift_round']['required_repairs'].append(
+    'Use labels for the sample authors. Never write he, his, she or her in this example.')
 HEADER = r'\section*{Verification and scope}'
 PROOF = r'The \href{https://example.invalid/Sample.lean#L7}{source} proves the lemma.'
 PRONOUN_RULE = {'short_note': {'uplift_round': {'required_repairs': [
@@ -52,6 +55,10 @@ class PinnedWorkflowTests(unittest.TestCase):
              patch.object(control, 'workflow_inputs', return_value=inputs):
             self.assertEqual(control.shortnote_workflow(req), WORKFLOW)
             inputs['research/review.md'] = 'Changed'
+            with self.assertRaisesRegex(RuntimeError, 'Pinned short-note workflow unavailable'):
+                control.shortnote_workflow(req)
+        with patch.object(control, 'committed_workflow_text', side_effect=ValueError('missing commit')), \
+             patch.object(control, 'workflow_inputs', side_effect=ValueError('unreadable inputs')):
             with self.assertRaisesRegex(RuntimeError, 'Pinned short-note workflow unavailable'):
                 control.shortnote_workflow(req)
 
@@ -141,7 +148,7 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(self.remote.files['outreach-task-note-1', 'note.pdf'], b'%PDF-synthetic:' + fixed.encode())
         return message
 
-    def test_provenance_pin_also_repairs_prose_before_review(self):
+    def test_both_pinned_instructions_repair_prose_before_review(self):
         tex = note(scope='First. We use\nhis graph of omitted pairs. Last.\n'
                          r'\caption{She found this case.}\footnote{A result of hers.}',
                    title='His entry A123456', abstract='We extend her proof.')
@@ -154,6 +161,14 @@ class ProvenanceTests(unittest.TestCase):
         ])
         self.assertNotIn('First.', message)
         self.assertNotIn('Last.', message)
+
+    def test_provenance_alone_never_enables_pronoun_repairs(self):
+        self.live = self.pinned = PROVENANCE_RULE
+        self.start()
+        self.agent(self.result(note(scope='He proved it.'), abstract='She checked it.'))
+        row = self.tick()
+        self.assertEqual(row['state'], 'awaiting-review', row['data'].get('repair_error'))
+        self.assertNotIn('repair_attempts', row['data'])
 
     def test_pronoun_only_pin_needs_no_provenance_sentence(self):
         self.live = self.pinned = PRONOUN_RULE
@@ -176,11 +191,13 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_one_repair_covers_metadata_prose_and_missing_provenance(self):
         message = self.check_repair(note('', scope='Consider her example.'), 'Missing',
-                                    title='His theorem', abstract='We cite him.', summary='She is unrelated.',
+                                    title='His theorem', abstract='We cite him.', summary='She proved it.',
                                     excerpts=['metadata.json:1: title: His theorem',
                                               'metadata.json:1: abstract: We cite him.',
+                                              'metadata.json:1: summary: She proved it.',
                                               'renamed.tex:3: Consider her example.'])
-        self.assertNotIn('She is unrelated.', message)
+        self.assertIn(LEAN, message)
+        self.assertIn(WRITTEN, message)
 
     def test_non_prose_does_not_trigger_a_repair(self):
         self.start()
@@ -217,7 +234,8 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.ledger.tasks.reviews()), 1)
 
     def test_metadata_declaration_requires_lean_with_no_lean_link_in_tex(self):
-        self.check_repair(note(), 'Wrong', correct=LEAN, formal_declarations=['Sample.bound'])
+        message = self.check_repair(note(), 'Wrong', correct=LEAN, formal_declarations=['Sample.bound'])
+        self.assertNotIn(WRITTEN, message)
 
     def test_missing_despite_a_passing_audit_and_comment(self):
         self.check_repair(note('% ' + WRITTEN), 'Missing')
@@ -240,17 +258,30 @@ class ProvenanceTests(unittest.TestCase):
     def test_not_the_final_sentence(self):
         self.check_repair(note(WRITTEN + ' A later sentence.'), 'Misplaced')
 
-    def test_wrong_variant_for_lean(self):
-        self.check_repair(note(WRITTEN, PROOF), 'Wrong', correct=LEAN)
+    def test_citations_adjectives_and_evidence_urls_cannot_choose_the_variant(self):
+        self.start()
+        tex = note(WRITTEN, PROOF + r' Example formalized the classical case in Lean~\cite{s}. '
+                   'We give a lean proof.')
+        self.agent(self.result(tex, evidence_url='https://example.invalid/Example.lean#L2'))
+        row = self.tick()
+        self.assertEqual(row['state'], 'awaiting-review', row['data'].get('repair_error'))
+        self.assertNotIn('repair_attempts', row['data'])
 
-    def test_disclosure_alone_does_not_claim_lean(self):
-        self.check_repair(note(LEAN, 'No Lean formalization is claimed.'), 'Wrong')
+    def test_scope_without_structured_evidence_is_left_to_review(self):
+        self.start()
+        self.agent(self.result(note(LEAN), formal_declarations=[]))
+        row = self.tick()
+        self.assertEqual(row['state'], 'awaiting-review', row['data'].get('repair_error'))
+        self.assertNotIn('repair_attempts', row['data'])
 
     def test_repeated_failure_exhausts_only_the_existing_repairs(self):
         self.start()
         self.agent(self.result(note('')))
-        for _ in range(control.RESULT_REPAIR_LIMIT + 3):
+        self.assertEqual(control.RESULT_REPAIR_LIMIT, 2)
+        for attempt in range(3):
             row = self.tick()
+            self.assertEqual(row['data']['repair_attempts'], attempt)
+            self.assertEqual('automatic repair limit reached' in row['data']['reason'], attempt == 2)
         self.assertEqual(row['state'], 'held')
         self.assertIn('automatic repair limit reached', row['data']['reason'])
         self.assertEqual(len(self.cma.commands), 1 + control.RESULT_REPAIR_LIMIT)
@@ -268,7 +299,7 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_no_rule_is_a_noop(self):
         self.live = self.pinned = {'short_note': {'uplift_round': {'required_repairs': [
-            'Check scope.', 'Avoid first-person pronouns.',
+            'Check scope.', 'Avoid first-person pronouns.', 'Do not replace pronouns in quotations.',
         ]}}}
         self.start()
         self.agent(self.result('His source has no verification section.', title='Her entry'))
@@ -293,6 +324,48 @@ class ProvenanceTests(unittest.TestCase):
         self.assertNotIn('repair_error', row['data'])
         self.assertNotIn('result', row['data'])
         self.assertFalse(self.remote.files)
+
+    def test_nonremovable_clause_is_an_operator_error_before_upload(self):
+        self.live = self.pinned = {'short_note': {'uplift_round': {'required_repairs': [
+            "End with one provenance sentence: 'This is a sample.' (drop the Lean clause).",
+        ]}}}
+        self.start()
+        self.agent(self.result(note('')))
+        row = self.tick()
+        self.assertEqual(row['state'], 'running')
+        self.assertRegex(row['data']['last_error'], 'RuntimeError: .*Lean clause')
+        self.assertIn('completed_response', row['data'])
+        self.assertNotIn('repair_error', row['data'])
+        self.assertNotIn('repair_attempts', row['data'])
+        self.assertFalse(self.remote.files)
+
+    def test_stale_binary_cannot_spend_repair_attempts(self):
+        self.start()
+        self.agent(self.result(note('')))
+        with patch.object(control, 'presentation_native', return_value={'renamed.tex': None}):
+            row = self.tick()
+        self.assertEqual(row['state'], 'running')
+        self.assertIn('RuntimeError: Invalid short-note repair plan', row['data']['last_error'])
+        self.assertIn('completed_response', row['data'])
+        self.assertNotIn('repair_error', row['data'])
+        self.assertNotIn('repair_attempts', row['data'])
+        self.assertFalse(self.remote.calls)
+
+    def test_invalid_native_contract_is_an_operator_error_before_upload(self):
+        self.start()
+        self.agent(self.result(note()))
+        plan = {'files': {'renamed.tex': None}, 'provenance': ['renamed.tex']}
+        for responses in [
+                [{**plan, 'extra': None}],
+                [{'files': {}, 'provenance': ['renamed.tex']}],
+                [plan, {'renamed.tex': None}],
+                [plan, {'repair': True}]]:
+            with self.subTest(responses=responses), \
+                 patch.object(control, 'presentation_native', side_effect=responses), \
+                 self.assertRaisesRegex(RuntimeError, 'Invalid short-note repair'):
+                control.verify_artifacts(copy.deepcopy(self.cma.result), self.remote, self.folder,
+                                         self.cma, 'agt_test', shortnote=True, request=self.row['request'])
+        self.assertFalse(self.remote.calls)
 
     def test_local_writer_and_ingest_use_the_same_gate(self):
         self.start()
@@ -322,8 +395,22 @@ class ProvenanceTests(unittest.TestCase):
         for a in result['artifacts']:
             self.remote.files[a['release_tag'], a['name']] = self.payloads[a['sha256']]
             progress[control.artifact_key(self.remote, a)] = 'verified'
-        with self.assertRaisesRegex(publication.InvalidPackage, 'Missing provenance sentence'):
+        with self.assertRaisesRegex(publication.InvalidPackage, 'Missing provenance sentence') as failure:
             control.verify_artifacts(copy.deepcopy(result), self.remote, self.folder, shortnote=True,
                                      presentation={}, progress=progress, request=self.row['request'])
+        self.assertIn('new versioned file names', str(failure.exception))
         self.assertIn('readback', self.remote.calls)
         self.assertNotIn('preserve', self.remote.calls)
+        old = self.remote.files.copy()
+        repaired = self.result(note())
+        for a in repaired['artifacts']:
+            if a['role'] in {'note-pdf', 'note-tex'}:
+                a['name'] = 'revised-v2.' + a['name'].split('.')[-1]
+                a['agent_path'] = 'deliverables/' + a['name']
+        self.agent(repaired)
+        self.assertTrue(control.verify_artifacts(repaired, self.remote, self.folder, self.cma, 'agt_test',
+                                                shortnote=True, presentation={}, progress=progress,
+                                                request=self.row['request']))
+        for key, value in old.items():
+            self.assertEqual(self.remote.files[key], value)
+        self.assertEqual(self.remote.files['outreach-task-note-1', 'revised-v2.tex'], note().encode())

@@ -18,7 +18,9 @@ sys.path.insert(0, str(ROOT / 'managed/tests'))
 sys.path.insert(0, str(ROOT / 'scenarios'))
 from test_collection import artifact, base, capture, row
 from test_tasks import request
-from test_shortnote_provenance import LEAN, PROOF, PRONOUN_LABEL, PRONOUN_RULE, WORKFLOW, WRITTEN, note
+from test_shortnote_provenance import (
+    LEAN, PROOF, PRONOUN_LABEL, PRONOUN_RULE, PROVENANCE_RULE, WORKFLOW, WRITTEN, note,
+)
 
 METADATA = {'id': 'alpha', 'revision': 1, 'problem_ids': ['alpha'], 'topic': 'Question',
             'title': '  Synthetic theorem: α e\u0301  ', 'creators': [{'name': 'Example Author'}],
@@ -110,8 +112,14 @@ NOTE_CASES = {
     'duplicate': (note(WRITTEN + ' ' + WRITTEN), 'Duplicate'),
     'title': (note('', title=WRITTEN), 'Misplaced'),
     'abstract': (note('', abstract=WRITTEN), 'Misplaced'),
-    'wrong-lean': (note(WRITTEN, PROOF), 'Wrong'),
-    'wrong-written': (note(LEAN), 'Wrong'),
+    'declared-lean': (note(), 'Wrong'),
+    'delivered-lean': (note(), 'Wrong'),
+    'lean-no-declaration': (note(LEAN), None),
+    'cited-lean': (note(WRITTEN, PROOF + r' Example formalized a case in Lean~\cite{x}. A lean proof.'), None),
+    'styled': (note(r'\begin{remark}' + WRITTEN.replace("examples'", r'\emph{examples’}')
+                    + r'\end{remark}\medskip\par\newpage'), None),
+    'hidden': (note(r'\iffalse ' + WRITTEN + r'\fi'), 'Missing'),
+    'names': (note(scope=r"He and Example~\cite{x}. See T.~Her. We use He's method. “His work.”"), None),
     'metadata': (note(), 'Remove'),
     'body-pronoun': (note(scope='First. We use\nhis graph of omitted pairs. Last.'), PRONOUN_LABEL),
     'abstract-pronoun': (note(abstract='Her argument ends here.'), PRONOUN_LABEL),
@@ -129,14 +137,25 @@ NOTE_CASES = {
         r'\end{document}', r'\begin{thebibliography}{1}\bibitem{he} His example.\end{thebibliography}\end{document}'), None),
     'explicit-only': ('She proved this.', PRONOUN_LABEL),
     'explicit-clean': ('Example proved this.', None),
+    'explicit-handoff': ('Example proved this.', PRONOUN_LABEL),
+    'explicit-manifest': ('Example proved this.', PRONOUN_LABEL),
+    'provenance-only': (note(scope='He proved this.'), None),
     'inactive': ('He proved it.', None),
 }
 
 NOTE_METADATA = {
     'metadata': {'summary': WRITTEN},
+    'declared-lean': {'formal_declarations': ['Example.bound']},
+    'cited-lean': {'evidence_url': 'https://example.invalid/Example.lean#L3'},
     'metadata-pronoun': {'title': 'His theorem', 'abstract': 'First.\nWe cite her.'},
     'description-pronoun': {'description': 'She extended the proof.'},
-    'non-prose': {'summary': 'His example.', 'abstract': 'See https://example.invalid/she and $he$.'},
+    'non-prose': {'summary': '“His example.”', 'abstract': 'See https://example.invalid/she and $he$.'},
+}
+
+NOTE_EXTRAS = {
+    'delivered-lean': ('Example.lean', b'example : True := trivial', 'evidence'),
+    'explicit-handoff': ('handoff.json', b'{"source_note":{\n"abstract":"She proved it."}}', 'handoff'),
+    'explicit-manifest': ('note-v2.json', b'{"metadata":{\n"summary":"See his proof."}}', 'evidence'),
 }
 
 
@@ -173,6 +192,8 @@ def compare_notes(inputs, workflow=None):
                      ('note.pdf', b'%PDF-Synthetic', 'note-pdf')]
             if manifest:
                 files.append((manifest, b'{}', 'evidence'))
+            if label in NOTE_EXTRAS:
+                files.append(NOTE_EXTRAS[label])
             result = {'schema_version': 1, 'task_id': row['id'], 'outcome': 'completed',
                 'report': 'Checked synthetic result.', 'packet': None, 'artifacts': [],
                 'formalization_gaps': [], 'value_assessment': {
@@ -235,13 +256,20 @@ def compare_collection():
     subprocess.run(['cargo', 'build', '--locked', '--offline', '-p', 'outreach-core',
                     '--example', 'scenarios'], cwd=ROOT / 'rust', check=True)
     scripts = []
-    for label in ('written', 'missing', 'duplicate', 'wrong-lean', 'abstract',
+    for label in ('written', 'missing', 'duplicate', 'declared-lean', 'delivered-lean', 'abstract',
+                  'lean-no-declaration', 'cited-lean', 'styled', 'hidden', 'names', 'provenance-only',
                   'body-pronoun', 'abstract-pronoun', 'title-pronoun', 'metadata-pronoun', 'both',
                   'non-prose', 'caption-footnote', 'inline-footnote', 'citation-note', 'visible-link',
-                  'explicit-only', 'explicit-clean',
-                  'resumed', 'mixed', 'portable', 'corrupt', 'deferred', 'no-policy'):
+                  'explicit-only', 'explicit-clean', 'explicit-handoff', 'explicit-manifest',
+                  'resumed', 'mixed', 'portable', 'corrupt', 'deferred', 'no-policy', 'invalid-policy'):
         case = base('provenance-' + label)
         workflow = PRONOUN_RULE if label.startswith('explicit-') else WORKFLOW
+        if label == 'provenance-only':
+            workflow = PROVENANCE_RULE
+        if label == 'invalid-policy':
+            workflow = {'short_note': {'uplift_round': {'required_repairs': [
+                "Use one provenance sentence: 'This is a sample.' (omit the Lean clause).",
+            ]}}}
         case.update(shortnote_workflow={} if label == 'no-policy' else workflow,
                     serial_schedule=True, tick_seconds=540)
         task = row(case)
@@ -263,9 +291,12 @@ def compare_collection():
             error = 'Artifact readback failed'
         if label == 'deferred':
             provider['artifact_elapsed'] = 250
-        for name, data, role in [('note.pdf', b'%PDF-Synthetic', 'note-pdf'),
-                                 ('metadata.json', canonical(note_case(label)[1]).encode(), 'evidence'),
-                                 ('other.tex', tex.encode(), 'note-tex')]:
+        files = [('note.pdf', b'%PDF-Synthetic', 'note-pdf'),
+                 ('metadata.json', canonical(note_case(label)[1]).encode(), 'evidence'),
+                 ('other.tex', tex.encode(), 'note-tex')]
+        if label in NOTE_EXTRAS:
+            files.append(NOTE_EXTRAS[label])
+        for name, data, role in files:
             item = artifact(name, data, agent=label != 'portable')
             item['role'] = role
             provider['result']['artifacts'].append(item)
@@ -278,13 +309,19 @@ def compare_collection():
         final = case['expected_final_rows']['tasks']['rows'][0]
         if label == 'deferred':
             assert final['state'] == 'running', label
+        elif label == 'invalid-policy':
+            assert final['state'] == 'running' and 'completed_response' in final['data'], label
+            assert final['data']['last_error'].startswith('RuntimeError: Invalid pinned short-note workflow'), label
+            assert not {'repair_attempts', 'repair_error', 'result', 'review'} & final['data'].keys(), label
         elif error and label != 'no-policy':
             assert final['state'] == 'held' and final['data']['repair_error'].startswith(error), label
             assert 'review' not in final['data'], label
             if error == PRONOUN_LABEL or label == 'both':
                 message = final['data']['repair_error']
                 assert '[2, §3, p. 3]' in message, label
-                assert ('metadata.json:1:' if label == 'metadata-pronoun' else 'other.tex:') in message, label
+                location = {'metadata-pronoun': 'metadata.json:1:', 'explicit-handoff': 'handoff.json:2:',
+                            'explicit-manifest': 'note-v2.json:2:'}.get(label, 'other.tex:')
+                assert location in message, label
                 if label == 'inline-footnote':
                     assert 'other.tex:3: We use her graph.' in message, label
                     assert 'other.tex:4: See his proof.' in message, label
@@ -303,8 +340,9 @@ def main():
     build()
     total, rejected = compare_notes(cases())
     groups = [
-        (WORKFLOW, [k for k in NOTE_CASES if not k.startswith('explicit-') and k != 'inactive']),
-        (PRONOUN_RULE, ['explicit-only', 'explicit-clean']),
+        (WORKFLOW, [k for k in NOTE_CASES if not k.startswith('explicit-') and k not in ('inactive', 'provenance-only')]),
+        (PRONOUN_RULE, [k for k in NOTE_CASES if k.startswith('explicit-')]),
+        (PROVENANCE_RULE, ['provenance-only']),
         ({'short_note': {}}, ['inactive']),
     ]
     for workflow, labels in groups:

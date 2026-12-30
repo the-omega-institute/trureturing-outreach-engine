@@ -1,6 +1,10 @@
 //! Result contract for the closing sentence in a final short note. This runs
 //! before presentation lint, whose BOUNCE would spend a review revision.
+use super::tex::{after_comment, inactive};
 use crate::{Result, Value, array, regex, s, truth};
+use outreach_canon::Error;
+use regex::Regex;
+use std::sync::LazyLock;
 
 const MISSING: &str = "Missing provenance sentence";
 const DUPLICATE: &str = "Duplicate provenance sentence";
@@ -14,7 +18,10 @@ pub(crate) fn repair_label(message: &str) -> Option<&str> {
     let label = message.split('.').next()?;
     let (issue, variant) = label.split_once(" (")?;
     (matches!(issue, MISSING | DUPLICATE | MISPLACED | WRONG | METADATA)
-        && matches!(variant, "with Lean)" | "without Lean)"))
+        && matches!(
+            variant,
+            "with Lean)" | "without Lean)" | "either variant)" | "fixed wording)"
+        ))
     .then_some(label)
 }
 
@@ -24,16 +31,82 @@ pub(crate) struct Rule {
 }
 
 fn normalized(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Remove only braces belonging to font commands. Track groups in one
+    // pass so nesting does not require repeated replacements or recursion.
+    static GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\(?:emph|textit|textbf|texttt|textsf|textrm)\s*\{|\\.|[{}]").unwrap()
+    });
+    let mut fonts = Vec::new();
+    let mut plain = String::new();
+    let mut start = 0;
+    for token in GROUP.find_iter(text) {
+        let strip = match token.as_str() {
+            "}" => fonts.pop().unwrap_or(false),
+            r"\{" | r"\}" => false,
+            group if group.ends_with('{') => {
+                let font = group != "{";
+                fonts.push(font);
+                font
+            }
+            _ => false,
+        };
+        if strip {
+            plain.push_str(&text[start..token.start()]);
+            start = token.end();
+        }
+    }
+    let text = if start == 0 || fonts.contains(&true) {
+        text
+    } else {
+        plain.push_str(&text[start..]);
+        &plain
+    };
+    text.replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Default)]
 pub(super) struct Findings {
-    lean: bool,
+    requires_lean: bool,
     metadata: bool,
     occurrences: usize,
     closes: bool,
     has_lean_sentence: bool,
+}
+
+impl Findings {
+    pub(super) fn for_result(result: &Value) -> Self {
+        // Only a deliverable of this task or its declared formal results can
+        // select the Lean wording. A citation or a URL can name someone else's work.
+        Self {
+            requires_lean: array(&result["artifacts"])
+                .iter()
+                .any(|a| s(&a["name"]).ends_with(".lean")),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn declarations(&mut self, fields: &Value) {
+        self.requires_lean |= truth(&fields["formal_declarations"]);
+    }
+
+    pub(super) fn issue(&self) -> Option<&'static str> {
+        if self.metadata {
+            Some(METADATA)
+        } else if self.occurrences == 0 {
+            Some(MISSING)
+        } else if self.occurrences > 1 {
+            Some(DUPLICATE)
+        } else if self.requires_lean && !self.has_lean_sentence {
+            Some(WRONG)
+        } else if !self.closes {
+            Some(MISPLACED)
+        } else {
+            None
+        }
+    }
 }
 
 impl Rule {
@@ -52,9 +125,15 @@ impl Rule {
             {
                 // Remove the coordinated Lean clause up to the next punctuation
                 // mark. The wording on both sides comes from this same pin.
-                regex(r" and (?:the )?Lean\b[^,;.]*")?
+                let shortened = regex(r" and (?:the )?Lean\b[^,;.]*")?
                     .replace(&lean, "")
-                    .into_owned()
+                    .into_owned();
+                if shortened == lean {
+                    return Err(Error::new(
+                        "Invalid pinned short-note workflow: cannot drop the Lean clause",
+                    ));
+                }
+                shortened
             } else {
                 lean.clone()
             };
@@ -64,7 +143,7 @@ impl Rule {
     }
 
     pub(super) fn source(&self, findings: &mut Findings, raw: &str, note_tex: bool) -> Result<()> {
-        let text = tex(raw)?;
+        let text = tex(raw);
         let count = text.matches(&self.lean).count();
         findings.has_lean_sentence |= count > 0;
         findings.occurrences += count;
@@ -72,54 +151,44 @@ impl Rule {
             findings.occurrences += text.matches(&self.written).count();
         }
         if note_tex {
-            // A provenance claim cannot be its own evidence of Lean coverage.
-            let body = text.replace(&self.lean, " ").replace(&self.written, " ");
-            findings.lean |= claims_lean(&body)?;
             findings.closes |= closes_verification(&text, [&self.lean, &self.written])?;
         }
         Ok(())
     }
 
-    pub(super) fn metadata(&self, findings: &mut Findings, fields: &Value) -> Result<()> {
+    pub(super) fn metadata(&self, findings: &mut Findings, fields: &Value) {
         findings.metadata |= contains_sentence(fields, [&self.lean, &self.written]);
-        findings.lean |= truth(&fields["formal_declarations"])
-            || regex(r"(?i)\.lean(?:$|[?#])")?.is_match(s(&fields["evidence_url"]));
-        Ok(())
+        findings.declarations(fields);
     }
 
-    pub(super) fn issue(&self, findings: Findings) -> Option<String> {
-        let issue = if findings.metadata {
-            METADATA
-        } else if findings.occurrences == 0 {
-            MISSING
-        } else if findings.occurrences > 1 {
-            DUPLICATE
-        } else if self.lean != self.written && findings.has_lean_sentence != findings.lean {
-            WRONG
-        } else if !findings.closes {
-            MISPLACED
+    pub(super) fn repair(&self, issue: &str, findings: &Findings, suffix: &str) -> String {
+        // A retry may have a saved diagnosis from a gate that inferred the
+        // variant from prose. Only current structured evidence selects it.
+        let issue = if issue == WRONG && !findings.requires_lean {
+            "Check the provenance sentence"
         } else {
-            return None;
+            issue
         };
-        let variant = if findings.lean {
+        let variant = if self.lean == self.written {
+            "fixed wording"
+        } else if findings.requires_lean {
             "with Lean"
         } else {
-            "without Lean"
-        };
-        Some(format!("{issue} ({variant})"))
-    }
-
-    pub(crate) fn repair(&self, label: &str) -> String {
-        let sentence = if label.contains("(with Lean)") {
-            &self.lean
-        } else {
-            &self.written
+            "either variant"
         };
         // Put the literal first after the label for the 300-character hold
         // summary. The agent always receives the full error.
+        let wording = if self.lean == self.written || findings.requires_lean {
+            self.lean.clone()
+        } else {
+            format!(
+                "{}\nOR\n{}\nChoose the wording that accurately describes this note.",
+                self.written, self.lean
+            )
+        };
         format!(
-            "{label}.\n{sentence}\n\
-             Use this sentence exactly once to close the Verification and scope section. Keep it out of the \
+            "{issue} ({variant}){suffix}.\n{wording}\n\
+             Use exactly one provenance sentence to close the Verification and scope section. Keep it out of the \
              title, abstract and metadata. The pinned workflow requires this exception to the \
              general rule on process wording."
         )
@@ -138,17 +207,35 @@ fn contains_sentence(value: &Value, variants: [&str; 2]) -> bool {
     }
 }
 
-fn tex(source: &str) -> Result<String> {
-    // Consume escaped control symbols first (\% is text, \\% starts a comment).
-    let comments = regex(r"\\[\\%~]|%[^\r\n]*(?:\r?\n[ \t]*)?|~")?;
-    let visible = comments.replace_all(source, |m: &regex::Captures<'_>| match &m[0] {
-        "~" => " ".to_owned(),
-        comment if comment.starts_with('%') => String::new(),
-        other => other.to_owned(),
+fn tex(mut rest: &str) -> String {
+    // A control symbol consumes its backslash before we consider percent or
+    // tilde. Ignore invisible text before looking for section or document ends.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\begin\s*\{comment\}|\\end\s*\{document\}|\\[a-zA-Z@]+\*?|\\.|[%~]").unwrap()
     });
-    let end = regex(r"\\(?:end\s*\{document\}|endinput\b)")?;
-    let content = &visible[..end.find(&visible).map_or(visible.len(), |m| m.start())];
-    Ok(normalized(content))
+    static END_COMMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\end\s*\{comment\}").unwrap());
+    let mut visible = String::new();
+    while let Some(token) = TOKEN.find(rest) {
+        visible.push_str(&rest[..token.start()]);
+        let command = token.as_str();
+        rest = &rest[token.end()..];
+        match command {
+            "%" => rest = after_comment(rest),
+            "~" => visible.push(' '),
+            r"\endinput" => return normalized(&visible),
+            _ if command.ends_with("{document}") => return normalized(&visible),
+            _ if command.ends_with("{comment}") => {
+                rest = END_COMMENT.find(rest).map_or("", |m| &rest[m.end()..]);
+            }
+            _ => match inactive(command.trim_end_matches('*'), rest, true) {
+                Some(tail) => rest = tail,
+                None => visible.push_str(command),
+            },
+        }
+    }
+    visible.push_str(rest);
+    normalized(&visible)
 }
 
 fn closes_verification(text: &str, variants: [&str; 2]) -> Result<bool> {
@@ -163,6 +250,27 @@ fn closes_verification(text: &str, variants: [&str; 2]) -> Result<bool> {
         r"\\(?:((?:sub){0,2}section)|appendix|bibliography(?:style)?|printbibliography)\b",
         r"|\\begin\s*\{thebibliography\}",
     ))?;
+    // Only non-prose layout and environment closures may trail the sentence.
+    // Anchor the complete suffix so intervening text cannot be skipped.
+    static LAYOUT: LazyLock<Regex> = LazyLock::new(|| {
+        let length = concat!(
+            r"[+-]?(?:(?:[0-9]*\.)?[0-9]+\s*(?:pt|em|ex|cm|mm|in|bp|pc|dd|cc|sp|fil{1,3})",
+            r"|(?:(?:[0-9]*\.)?[0-9]+\s*)?\\(?:(?:small|med|big)skipamount|baselineskip|parskip))"
+        );
+        Regex::new(&format!(
+            concat!(
+                r"(?:\\(?:(?:smallskip|medskip|bigskip|vfill|par|newpage|clearpage|cleardoublepage)\b",
+                r"|(?:no)?break\b|(?:no)?pagebreak\b(?:\s*\[[0-4]\])?",
+                r"|(?:vspace\*?|addvspace)\s*\{{[^{{}}]*\}}",
+                r"|vskip\s*{0}(?:\s*plus\s*{0})?(?:\s*minus\s*{0})?",
+                r"|end\s*\{{[a-zA-Z0-9@*:-]+\}})\s*)+\z"
+            ),
+            length
+        ))
+        .unwrap()
+    });
+    static REMARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\begin\s*\{remark\*?\}\s*\[[^\]]*\]\z").unwrap());
     for section in heading.captures_iter(text) {
         let tail = &text[section.get(0).unwrap().end()..];
         // A subsection inside Verification and scope is part of that section.
@@ -170,34 +278,18 @@ fn closes_verification(text: &str, variants: [&str; 2]) -> Result<bool> {
             .captures_iter(tail)
             .find(|b| b.get(1).is_none_or(|kind| kind.len() <= section[1].len()));
         let body = tail[..next.map_or(tail.len(), |b| b.get(0).unwrap().start())].trim_end();
+        let body = LAYOUT
+            .find(body)
+            .map_or(body, |m| body[..m.start()].trim_end());
         if variants.iter().any(|sentence| {
-            body.strip_suffix(*sentence)
-                .is_some_and(|before| before.is_empty() || before.ends_with([' ', '}']))
+            body.strip_suffix(*sentence).is_some_and(|before| {
+                before.is_empty() || before.ends_with([' ', '}']) || REMARK.is_match(before)
+            })
         }) {
             return Ok(true);
         }
     }
     Ok(false)
-}
-
-fn claims_lean(body: &str) -> Result<bool> {
-    // The workflow requires pinned file links and a statement of scope. A gap
-    // list (even an empty one) is not a declaration of formalization.
-    let body = body.split(r"\begin{thebibliography}").next().unwrap_or("");
-    if regex(r"(?i)https?://[^\s}]+\.lean(?:[?#}\s]|$)")?.is_match(body) {
-        return Ok(true);
-    }
-    let evidence = regex(concat!(
-        r"(?i)\.lean\b|\bLean(?: 4)?[- ](?:to )?(?:formal\w*|proofs?|declarations?|",
-        r"verified|verification|checked|proves?|verifies|verify|checks?|files?|theorems?)\b",
-        r"|\b(?:formali[sz]\w*|verified|checked|proved|proven|proofs?|verification)\b",
-        r"[^,;.]* (?:in|by|with|using) Lean\b",
-    ))?;
-    let negative = regex(r"(?i)\b(?:no|not|without|neither|lacks?|unavailable|absent)\b")?;
-    let clauses = regex(r"(?i)[;,]|\.\s|\b(?:but|while|whereas)\b")?;
-    Ok(clauses
-        .split(body)
-        .any(|claim| evidence.is_match(claim) && !negative.is_match(claim)))
 }
 
 #[cfg(test)]
@@ -242,6 +334,7 @@ mod tests {
         }
         Rules {
             provenance: Some(rule()),
+            ..Rules::default()
         }
         .check(&object([("artifacts", Value::Array(artifacts))]), &files)
     }
@@ -259,6 +352,12 @@ mod tests {
         let rule = Rule::read(&workflow)?.unwrap();
         assert_eq!(rule.written, "The revised wording stands.");
         assert_eq!(rule.lean, rule.written);
+        workflow["short_note"]["uplift_round"]["required_repairs"][0] = string(
+            "Use one provenance sentence: 'The examples are checked.' (drop the Lean clause).",
+        );
+        assert!(
+            matches!(Rules::read(&workflow), Err(error) if error.to_string().contains("Lean clause"))
+        );
         Ok(())
     }
 
@@ -267,11 +366,15 @@ mod tests {
         let sentence = format!("Our example covers {}.", "one case, ".repeat(21));
         let rule = Rule {
             lean: sentence.clone(),
-            written: sentence.clone(),
+            written: WRITTEN.to_owned(),
+        };
+        let findings = Findings {
+            requires_lean: true,
+            ..Findings::default()
         };
         for issue in [MISSING, DUPLICATE, MISPLACED, WRONG, METADATA] {
-            let label = format!("{issue} (without Lean)");
-            let error = rule.repair(&label);
+            let label = format!("{issue} (with Lean)");
+            let error = rule.repair(issue, &findings, "");
             assert_eq!(repair_label(&error), Some(label.as_str()));
             assert!(
                 error
@@ -316,6 +419,70 @@ mod tests {
     }
 
     #[test]
+    fn typography_and_layout_do_not_change_the_closing_sentence() -> Result<()> {
+        let nested = WRITTEN.replace("argument", r"\textbf{\emph{argument}}");
+        check(&format!(r"{HEADING}\textrm{{{nested}}}"), &[])?;
+        assert_eq!(
+            normalized(r"\emph{one \textit{two} \{three\} \cite{x}}"),
+            r"one two \{three\} \cite{x}"
+        );
+        assert!(check(&format!(r"{HEADING}\emph{{{WRITTEN}"), &[]).is_err());
+        for font in ["emph", "textit", "textbf", "texttt", "textsf", "textrm"] {
+            let styled = WRITTEN
+                .replace('\'', "’")
+                .replace("argument", &format!(r"\{font}{{argument}}"));
+            check(
+                &format!(r"{HEADING}\begin{{remark}}{styled}\end{{remark}}"),
+                &[],
+            )?;
+            let metadata = object([("abstract", string(styled))]);
+            let raw = outreach_canon::canonical(&metadata)?;
+            let error =
+                check(&format!("{HEADING}{WRITTEN}"), &[("metadata.json", &raw)]).unwrap_err();
+            assert!(error.to_string().starts_with(METADATA), "{error}");
+        }
+        for tail in [
+            r"\smallskip \medskip \bigskip",
+            r"\vspace{1em}\vspace*{2pt} \vfill",
+            r"\addvspace{1ex}\vskip 3pt\vskip\medskipamount",
+            r"\vskip 2pt plus 1pt minus 1pt\vskip .5\baselineskip\vskip\parskip",
+            r"\nobreak\vfill\break",
+            r"\par\newpage\bibliographystyle{plain}",
+            r"\pagebreak[3]\clearpage",
+            r"\end{remark}\par \section*{Acknowledgements} More.",
+        ] {
+            check(&format!("{HEADING}{WRITTEN}{tail}"), &[])?;
+            let error =
+                check(&format!(r"{HEADING}{WRITTEN}\par Later prose.{tail}"), &[]).unwrap_err();
+            assert!(error.to_string().starts_with(MISPLACED), "{error}");
+        }
+        check(
+            &format!(r"{HEADING}\begin{{remark}}[Scope]{WRITTEN}\end{{remark}}"),
+            &[],
+        )?;
+        check(&format!(r"{HEADING}\iffalse hidden\else {WRITTEN}\fi"), &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn invisible_copies_neither_satisfy_nor_duplicate_the_sentence() -> Result<()> {
+        for hidden in [
+            format!("% {WRITTEN}\n"),
+            format!(r"\begin{{comment}}{WRITTEN}\end{{comment}}"),
+            format!(r"\iffalse {WRITTEN} \fi"),
+            format!(r"\iffalse \iffalse ignored\fi {WRITTEN} \end{{document}} \fi"),
+            format!(r"\iffalse $A \iff B$ {WRITTEN}\fi"),
+            format!(r"\newcommand{{\unused}}{{{WRITTEN}}}"),
+        ] {
+            let error = check(&format!("{HEADING}{hidden}"), &[]).unwrap_err();
+            assert!(error.to_string().starts_with(MISSING), "{hidden}: {error}");
+            check(&format!("{HEADING}{hidden} {WRITTEN}"), &[])?;
+            check(&format!("{HEADING}{WRITTEN} {hidden}"), &[])?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn both_variants_and_all_selected_sources_count() {
         let source = format!("{HEADING}{WRITTEN}");
         for second in [LEAN, WRITTEN] {
@@ -337,7 +504,8 @@ mod tests {
         ]);
         assert!(
             Rules {
-                provenance: Some(rule())
+                provenance: Some(rule()),
+                ..Rules::default()
             }
             .check(&result, &files)
             .unwrap_err()
@@ -366,34 +534,40 @@ mod tests {
                 string("https://example.invalid/Sample.lean#L2"),
             )]));
             check(&format!("{HEADING}{LEAN}"), &[(name, &evidence)])?;
+            check(&format!("{HEADING}{WRITTEN}"), &[(name, &evidence)])?;
+            let declared = wrap(object([(
+                "formal_declarations",
+                Value::Array(vec![string("Example.bound")]),
+            )]));
+            let error = check(&format!("{HEADING}{WRITTEN}"), &[(name, &declared)]).unwrap_err();
+            assert!(error.to_string().starts_with(WRONG), "{error}");
+            check(&format!("{HEADING}{LEAN}"), &[(name, &declared)])?;
         }
         Ok(())
     }
 
     #[test]
-    fn scope_evidence_is_independent_of_the_disclosure() -> Result<()> {
+    fn only_the_tasks_own_structured_evidence_selects_a_variant() -> Result<()> {
         for body in [
-            "We formalized the lemma in Lean 4.",
-            "The endpoint has a Lean-checked proof.",
-            "There is no proof of the extension, but Lean proves the finite case.",
-            r"\href{https://example.invalid/Sample.lean#L2}{Proof}",
-            r"\url{https://example.invalid/Sample.lean} proves the lemma and not its converse.",
-        ] {
-            assert!(claims_lean(body)?, "{body}");
-        }
-        for body in [
+            r"Example formalized the classical case in Lean~\cite{s}.",
+            "We give a lean proof of the lemma.",
+            r"\href{https://example.invalid/Sample.lean#L2}{An earlier proof}.",
             "There is no Lean formalization.",
-            "Lean proofs are not claimed.",
-            "The result has not been formalised in Lean.",
-            "The finite checks use integer arithmetic.",
-            r"\begin{thebibliography}{1} Example. A Lean formalization.",
+            "We formalized the lemma in Lean 4.",
+            "",
         ] {
-            assert!(!claims_lean(body)?, "{body}");
+            for variant in [WRITTEN, LEAN] {
+                check(&format!("{body} {HEADING}{variant}"), &[])?;
+            }
         }
-        let error = check(&format!("{HEADING}{LEAN}"), &[])
+        let missing = check(HEADING, &[]).unwrap_err().to_string();
+        assert!(missing.contains(LEAN) && missing.contains(WRITTEN));
+        let files = [("example.lean", "example : True := trivial")];
+        let wrong = check(&format!("{HEADING}{WRITTEN}"), &files)
             .unwrap_err()
             .to_string();
-        assert!(error.starts_with(WRONG) && error.contains(WRITTEN));
+        assert!(wrong.starts_with(WRONG) && wrong.contains(LEAN) && !wrong.contains(WRITTEN));
+        check(&format!("{HEADING}{LEAN}"), &files)?;
         Ok(())
     }
 }

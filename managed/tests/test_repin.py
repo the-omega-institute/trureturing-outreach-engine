@@ -906,6 +906,22 @@ class SplitWorkflowPinTests(unittest.TestCase):
         self.assertEqual(successor['request']['policy_revision'], table_pin)
         self.assertEqual(successor['state'], 'running')
 
+    def test_shallow_shortnote_read_requires_identical_scoped_inputs(self):
+        request = control.request_binding('shortnote', self.engine_pin, self.policy_pin)
+        expected = control.shortnote_workflow(request)
+        self.write(self.data / 'tables/fixture.json', b'{"rows": []}\n')
+        self.commit(self.data)
+        shallow = self.folder / 'shallow'
+        self.git(self.folder, 'clone', '-q', '--depth=1', self.data.as_uri(), str(shallow))
+        with patch.object(control, 'ROOT', shallow):
+            with self.assertRaisesRegex(ValueError, 'Workflow source unavailable'):
+                control.workflow_text('research/workflow.json', self.engine_pin, self.policy_pin)
+            self.assertEqual(control.shortnote_workflow(request), expected)
+            # Even if the JSON itself matches, a changed rubric invalidates the fallback.
+            self.write(shallow / 'policy/managed/research/review.md', b'Changed fixture rubric\n')
+            with self.assertRaisesRegex(RuntimeError, 'Pinned short-note workflow unavailable'):
+                control.shortnote_workflow(request)
+
     def assert_repin(self, change_engine):
         value = self.request()
         old = self.ledger.tasks.add(value)

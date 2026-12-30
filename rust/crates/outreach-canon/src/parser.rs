@@ -219,7 +219,7 @@ impl Parser<'_> {
 /// Unpaired surrogates and nonfinite floats cannot produce canonical UTF-8 bytes
 /// and are rejected even if a later duplicate key would overwrite them.
 pub fn parse(input: &str) -> Result<Value> {
-    parse_mode(input, false, false, |_, _| {})
+    parse_mode(input, false, false, None, |_, _| {})
 }
 /// Parse reviewed documents without silently replacing duplicate object keys.
 pub fn parse_unique(input: &str) -> Result<Value> {
@@ -229,13 +229,24 @@ pub fn parse_unique(input: &str) -> Result<Value> {
 /// Like parse_unique, also reporting the decoded key and byte offset of each
 /// top-level field's value. Use the locations only after a successful parse.
 pub fn parse_unique_located(input: &str, locate: impl FnMut(&str, usize)) -> Result<Value> {
-    parse_mode(input, false, true, locate)
+    parse_unique_located_in(input, None, locate)
+}
+
+/// Locate fields of the root object or of one named object directly inside it.
+/// Offsets refer to the original document, including the outer wrapper.
+pub fn parse_unique_located_in(
+    input: &str,
+    parent: Option<&str>,
+    locate: impl FnMut(&str, usize),
+) -> Result<Value> {
+    parse_mode(input, false, true, parent, locate)
 }
 
 fn parse_mode(
     input: &str,
     ingestion: bool,
     unique: bool,
+    parent: Option<&str>,
     mut locate: impl FnMut(&str, usize),
 ) -> Result<Value> {
     let mut parser = Parser {
@@ -254,8 +265,14 @@ fn parse_mode(
             Some(value) => value,
             None => {
                 parser.whitespace();
-                if let [Frame::Object(_, key)] = stack.as_slice() {
-                    locate(key, parser.pos);
+                match (parent, stack.as_slice()) {
+                    (None, [Frame::Object(_, key)]) => locate(key, parser.pos),
+                    (Some(name), [Frame::Object(_, outer), Frame::Object(_, key)])
+                        if outer == name =>
+                    {
+                        locate(key, parser.pos)
+                    }
+                    _ => (),
                 }
                 let next = input.as_bytes().get(parser.pos);
                 if matches!(next, Some(b'[' | b'{')) && stack.len() >= MAX_DEPTH {
@@ -335,7 +352,7 @@ pub fn decode_input(raw: &[u8]) -> Result<Value> {
 
 /// Decode a response string as json.loads, preserving its original newline positions.
 pub fn decode_json(text: &str) -> Result<Value> {
-    parse_mode(text, true, false, |_, _| {})
+    parse_mode(text, true, false, None, |_, _| {})
 }
 
 /// Decode UTF-8 with Python's codec diagnostics, without changing JSON text.
@@ -376,6 +393,24 @@ mod unique_tests {
                 ("α".into(), raw.find("{\"title\"").unwrap()),
                 ("title".into(), raw.find("\"Test\"").unwrap()),
                 ("notes".into(), raw.find("[]").unwrap()),
+            ]
+        );
+    }
+
+    #[test]
+    fn locations_are_scoped_to_the_selected_direct_child() {
+        let raw = r#"{"title":"root","m\u0065ta":{"title":"inner","items":[{"title":"other"}]}}"#;
+        let mut seen = Vec::new();
+        let parsed = super::parse_unique_located_in(raw, Some("meta"), |key, offset| {
+            seen.push((key.to_owned(), offset));
+        })
+        .unwrap();
+        assert_eq!(parsed, super::parse_unique(raw).unwrap());
+        assert_eq!(
+            seen,
+            [
+                ("title".into(), raw.find("\"inner\"").unwrap()),
+                ("items".into(), raw.find('[').unwrap()),
             ]
         );
     }

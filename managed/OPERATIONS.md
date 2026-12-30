@@ -1389,8 +1389,32 @@ validator used during artifact preservation. This check precedes uploads, so
 a metadata error cannot leave other selected files occupying immutable Release
 names.
 
+For completed non-draft short notes, the pinned workflow controls the closing
+provenance sentence and the pronoun check independently. When the pin allows
+two versions, a task artifact ending in `.lean` or nonempty
+`formal_declarations` in the note metadata requires the Lean version.
+Otherwise either version passes and the reviewer checks the claim. A citation,
+link or mention of Lean in prose cannot choose the wording.
+
+When either check applies, the coordinator checks selected TeX and metadata
+before uploading any new files, then checks the verified Release bytes. A
+resumed collection reuses existing immutable files by checksum. If an earlier
+run already uploaded a file that needs a correction, rebuild it under a new
+versioned name and update the references, manifest and hashes together.
+
+The coordinator combines these findings in one request to the original
+Agent. They share the existing two result repairs with other validation
+errors. A third failure leaves the task held for the operator without
+spending a review revision. If a shallow checkout lacks the pinned workflow,
+the full set of scoped workflow inputs must match the request digest. A
+mismatch, invalid clause instruction or incompatible helper needs operator
+attention. Collection keeps the completed response and spends no repair turn.
+
 A preserve-stage `InvalidPackage` failure includes a package repair paragraph
-in the next attempt's prompt for the same revision. It directs Codex to reuse
+in the next attempt's prompt for the same revision. For manuscript findings
+the runner reconstructs the instructions from the pin and takes excerpts
+only from selected files whose sizes and checksums match the prior result.
+For structural errors the paragraph directs Codex to reuse
 the completed deliverables, repair the package, use exactly the fields in
 `scripts/short_notes/metadata.example.json`, and put additional information in
 `evidence.md`. The remote runner cleans up its session after transferring

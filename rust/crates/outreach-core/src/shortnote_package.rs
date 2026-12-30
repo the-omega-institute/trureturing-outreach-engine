@@ -7,6 +7,7 @@ pub mod presentation;
 mod pronouns;
 mod provenance;
 pub(crate) mod repair;
+mod tex;
 
 const METADATA_FIELDS: [&str; 10] = [
     "abstract",
@@ -77,11 +78,21 @@ pub fn reviewed_metadata(metadata: &Value) -> Result<(Value, Value)> {
     ))
 }
 
+/// Reviewed manifests store the note's public fields one level below the root.
+fn manifest_field(name: &str) -> Option<&'static str> {
+    static MANIFEST: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^note-v[1-9][0-9]*\.json$").unwrap());
+    match name {
+        "handoff.json" => Some("source_note"),
+        _ if MANIFEST.is_match(name) => Some("metadata"),
+        _ => None,
+    }
+}
+
 pub fn uses_legacy_metadata(result: &Value) -> Result<bool> {
-    let manifest = crate::regex(r"^note-v[1-9][0-9]*\.json$")?;
     Ok(!array(&result["artifacts"])
         .iter()
-        .any(|a| a["name"] == "handoff.json" || manifest.is_match(s(&a["name"]))))
+        .any(|a| manifest_field(s(&a["name"])).is_some()))
 }
 
 fn text(value: &Value) -> Result<()> {

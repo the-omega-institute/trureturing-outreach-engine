@@ -1,5 +1,6 @@
 //! Locate gendered third-person pronouns in public note prose. Diagnostics
 //! refer to physical source lines, even in wrapped sentences and JSON strings.
+use super::tex::{after_comment, argument, inactive, options, skip_group};
 use crate::{Result, Value};
 use regex::Regex;
 use std::{collections::VecDeque, sync::LazyLock};
@@ -18,6 +19,75 @@ struct Prose {
     text: String,
     // Projected byte offset and the corresponding physical source line.
     lines: Vec<(usize, usize)>,
+    // End offsets of words directly followed by a citation. The citation
+    // itself is omitted from excerpts, but can disambiguate a surname.
+    citations: Vec<usize>,
+}
+
+fn is_pronoun(hit: regex::Match<'_>, sentence: &str, uppercase: bool, cited: bool) -> bool {
+    let word = hit.as_str();
+    let before = &sentence[..hit.start()];
+    let after = &sentence[hit.end()..];
+    if word.bytes().all(|c| c.is_ascii_uppercase()) {
+        return uppercase
+            && !(word == "HE" && after.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+    }
+    if matches!(word, "He" | "She" | "Her" | "His" | "Hers") {
+        // In running text prefer a name. At the start, require a separate
+        // lowercase word, excluding name pairs such as "He and Li".
+        // Possessives, dashes, bracketed citations and commas fail this test.
+        if !before.trim().is_empty() || cited || !after.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let mut words = after.split_whitespace();
+        let next = words.next().unwrap_or_default();
+        return next.starts_with(char::is_lowercase)
+            && !(next == "and"
+                && words
+                    .next()
+                    .is_some_and(|s| s.starts_with(char::is_uppercase)));
+    }
+    if word == "her" {
+        let mut previous = before.split_whitespace().rev();
+        if previous.next() == Some("und")
+            && previous.next().is_some_and(|w| {
+                w.trim_start_matches(|c: char| !c.is_alphabetic())
+                    .eq_ignore_ascii_case("hin")
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A nonbreaking space joins an initial to a surname, but may also follow
+// a complete sentence. Keep ordinary locators and titles in the excerpt.
+fn ends_in_abbreviation(sentence: &str) -> bool {
+    let mut words = sentence.split_whitespace().rev();
+    let last = words.next().unwrap_or_default();
+    if matches!(last.as_bytes(), [b'A'..=b'Z', b'.']) {
+        return sentence.trim_end_matches(' ').ends_with('\u{a0}')
+            || words.next().is_none_or(|word| {
+                matches!(
+                    word,
+                    "by" | "of" | "thank" | "cite" | "see" | "See" | "Prof." | "Dr."
+                )
+            });
+    }
+    matches!(
+        last,
+        "p." | "pp."
+            | "Sec."
+            | "Fig."
+            | "Eq."
+            | "Thm."
+            | "Prop."
+            | "Dr."
+            | "Prof."
+            | "e.g."
+            | "i.e."
+    )
 }
 
 impl Prose {
@@ -29,36 +99,17 @@ impl Prose {
             .chain([self.text.len()])
         {
             let sentence = &self.text[start..end];
-            // Keep common mathematical locators and titles in the excerpt.
             if end < self.text.len()
-                && !sentence.ends_with('\n')
-                && matches!(
-                    sentence.split_whitespace().next_back(),
-                    Some(
-                        "p." | "pp."
-                            | "Sec."
-                            | "Fig."
-                            | "Eq."
-                            | "Thm."
-                            | "Prop."
-                            | "Dr."
-                            | "Prof."
-                            | "e.g."
-                            | "i.e."
-                    )
-                )
+                && !sentence.trim_end_matches(' ').ends_with('\n')
+                && ends_in_abbreviation(sentence)
             {
                 continue;
             }
             let mut lines = Vec::new();
+            let uppercase = !sentence.chars().any(char::is_lowercase);
             for hit in WORD.find_iter(sentence) {
-                // Digits and underscores attached to a word already prevent
-                // a boundary. An acronym may also have a separated index.
-                if hit.as_str() == "HE"
-                    && sentence[hit.end()..]
-                        .trim_start()
-                        .starts_with(|c: char| c.is_ascii_digit())
-                {
+                let cited = self.citations.binary_search(&(start + hit.end())).is_ok();
+                if !is_pronoun(hit, sentence, uppercase, cited) {
                     continue;
                 }
                 let line = field.map_or_else(
@@ -94,17 +145,22 @@ pub(super) fn tex(name: &str, source: &str, found: &mut Vec<String>) {
     scan(name, source, None, found);
 }
 
-pub(super) fn metadata(raw: &str, found: &mut Vec<String>) -> Result<Value> {
-    let mut fields = Vec::new();
-    let value = outreach_canon::parse_unique_located(raw, |key, offset| {
-        if matches!(key, "title" | "description" | "abstract") {
-            fields.push((key.to_owned(), offset));
+pub(super) fn metadata(name: &str, raw: &str, found: &mut Vec<String>) -> Result<Value> {
+    let parent = super::manifest_field(name);
+    let mut locations = Vec::new();
+    let value = outreach_canon::parse_unique_located_in(raw, parent, |key, offset| {
+        if matches!(
+            key,
+            "title" | "description" | "abstract" | "summary" | "topic"
+        ) {
+            locations.push((key.to_owned(), offset));
         }
     })?;
-    for (key, offset) in fields {
-        if let Some(text) = value[&key].as_str() {
+    let fields = parent.map_or(&value, |key| &value[key]);
+    for (key, offset) in locations {
+        if let Some(text) = fields[&key].as_str() {
             let line = 1 + raw[..offset].matches('\n').count();
-            scan("metadata.json", text, Some((&key, line)), found);
+            scan(name, text, Some((&key, line)), found);
         }
     }
     Ok(value)
@@ -116,62 +172,10 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\\(?:begin|end)\s*\{[a-zA-Z@*]+\}|\\[a-zA-Z@]+\*?|\\.",
         r"|\b(?i:https?://|s?ftp://|mailto:|www\.)(?:[^\s{}<>\\$]|\\[%_&#~])+",
-        r"|\${1,2}|[%{}~\n]",
+        r"|\${1,2}|[%{}~\n]|``|“",
     ))
     .unwrap()
 });
-
-fn after_comment(source: &str) -> &str {
-    source
-        .split_once('\n')
-        .map_or("", |(_, next)| next.trim_start_matches([' ', '\t']))
-}
-
-/// Split a balanced argument from its suffix, respecting escaped delimiters
-/// and braces in comments. Braced text can contain literal square brackets.
-fn argument(source: &str, open: char, close: char, comments: bool) -> Option<(&str, &str)> {
-    let rest = source.trim_start().strip_prefix(open)?;
-    let mut depth = 1;
-    let mut braces: usize = 0;
-    let mut chars = rest.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            chars.next();
-        } else if comments && c == '%' {
-            chars.find(|&(_, c)| c == '\n');
-        } else if open == '[' && c == '{' {
-            braces += 1;
-        } else if open == '[' && c == '}' {
-            braces = braces.saturating_sub(1);
-        } else if braces == 0 && c == open {
-            depth += 1;
-        } else if braces == 0 && c == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&rest[..i], &rest[i + 1..]));
-            }
-        }
-    }
-    None
-}
-
-fn skip_group(source: &str, comments: bool) -> &str {
-    argument(source, '{', '}', comments).map_or(source, |(_, tail)| tail)
-}
-
-fn options<'a>(mut rest: &'a str, tex: bool, mut visit: impl FnMut(&'a str, &'a str)) -> &'a str {
-    loop {
-        if tex && rest.trim_start().starts_with('%') {
-            rest = after_comment(rest);
-            continue;
-        }
-        let Some((text, next)) = argument(rest, '[', ']', tex) else {
-            return rest;
-        };
-        visit(text, next);
-        rest = next;
-    }
-}
 
 fn target(command: &str) -> bool {
     matches!(
@@ -203,6 +207,10 @@ fn target(command: &str) -> bool {
             | r"\nolinkurl"
             | r"\path"
             | r"\texttt"
+            | r"\textsc"
+            | r"\email"
+            | r"\address"
+            | r"\urladdr"
             | r"\ensuremath"
             | r"\includegraphics"
             | r"\input"
@@ -230,6 +238,30 @@ fn scan(name: &str, source: &str, field: Option<(&str, usize)>, found: &mut Vec<
     found.extend(hits.into_iter().map(|(_, text)| text));
 }
 
+fn quote_boundary(quoted: &str) -> char {
+    if quoted.trim_end().ends_with(['.', '!', '?']) {
+        '\n'
+    } else {
+        ' '
+    }
+}
+
+// Emphasis normally contains the author's own prose. Require an explicit
+// title cue as well as an adjacent citation before treating it as a title.
+fn cited_title<'a>(before: &str, rest: &'a str, tex: bool) -> Option<&'a str> {
+    let cue = before.split_whitespace().next_back()?;
+    if !matches!(
+        cue,
+        "book" | "article" | "paper" | "work" | "monograph" | "titled" | "entitled"
+    ) {
+        return None;
+    }
+    let (_, tail) = argument(rest, '{', '}', tex)?;
+    let next = tail.trim_start_matches(|c: char| c == '~' || c.is_whitespace());
+    let command = next.split(['{', '[', '*', ' ', '\t', '\n']).next()?;
+    (command.contains("cite") && command != r"\nocite" && target(command)).then_some(tail)
+}
+
 fn project<'a>(
     mut rest: &'a str,
     mut line: usize,
@@ -239,8 +271,10 @@ fn project<'a>(
     let mut out = Prose {
         text: String::new(),
         lines: vec![(0, line)],
+        citations: Vec::new(),
     };
     let mut hidden = None;
+    let mut nested = 0;
     let mut references = false;
     while let Some(token) = TOKEN.find(rest) {
         if hidden.is_none() && !references {
@@ -261,11 +295,19 @@ fn project<'a>(
                 break;
             }
         } else if let Some(end) = &hidden {
-            if t == end
+            if t.strip_prefix(r"\begin")
+                .is_some_and(|suffix| suffix.trim_start() == end)
+            {
+                nested += 1;
+            } else if t == end
                 || t.strip_prefix(r"\end")
                     .is_some_and(|suffix| suffix.trim_start() == end)
             {
-                hidden = None;
+                if nested == 0 {
+                    hidden = None;
+                } else {
+                    nested -= 1;
+                }
             }
         } else if t.ends_with('}')
             && let Some((kind, env)) = t.split_once('{')
@@ -283,6 +325,11 @@ fn project<'a>(
                     rest = rest.split_once(&end).map_or("", |(_, tail)| tail);
                     out.text.push('\n');
                 }
+                "quote" | "quotation" | "tikzpicture" | "otherlanguage" | "tabular"
+                | "tabularx" => {
+                    hidden = Some(format!("{{{env}}}"));
+                    out.text.push('\n');
+                }
                 "math" | "displaymath" | "equation" | "align" | "alignat" | "gather"
                 | "multline" | "flalign" | "eqnarray" | "xalignat" | "xxalignat" | "aligned"
                 | "alignedat" | "gathered" | "split" | "thebibliography" | "bibliography" => {
@@ -291,6 +338,8 @@ fn project<'a>(
                 }
                 _ => out.text.push('\n'),
             }
+        } else if let Some(tail) = inactive(command, rest, tex) {
+            rest = tail;
         } else {
             let mut visible = |text: &'a str, tail: &'a str| {
                 // The closing delimiter immediately precedes the suffix.
@@ -331,29 +380,48 @@ fn project<'a>(
                     }
                     out.text.push(' ');
                 }
-                r"\newcommand"
-                | r"\renewcommand"
-                | r"\providecommand"
-                | r"\DeclareMathOperator" => {
-                    let name = match rest.trim_start().strip_prefix('\\') {
-                        Some(name) => {
-                            name.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '@')
-                        }
-                        None => skip_group(rest, tex),
-                    };
-                    rest = skip_group(options(name, tex, |_, _| {}), tex);
+                "``" | "“" => {
+                    let close = if t == "“" { "”" } else { "''" };
+                    if let Some((quoted, tail)) = rest.split_once(close) {
+                        rest = tail;
+                        out.text.push(quote_boundary(quoted));
+                    } else {
+                        out.text.push_str(t);
+                    }
+                }
+                r"\enquote" | r"\textquote" => {
+                    rest = options(rest, tex, |_, _| {});
+                    if let Some((quoted, tail)) = argument(rest, '{', '}', tex) {
+                        rest = tail;
+                        out.text.push(quote_boundary(quoted));
+                    }
+                }
+                r"\foreignlanguage" => {
+                    rest = options(rest, tex, |_, _| {});
+                    rest = skip_group(skip_group(rest, tex), tex);
+                    out.text.push(' ');
+                }
+                r"\emph" | r"\textit" => {
+                    if let Some(tail) = cited_title(&out.text, rest, tex) {
+                        rest = tail;
+                        out.text.push(' ');
+                    }
                 }
                 r"\bibitem" => references = true,
                 _ if target(command) => {
                     // Citation pre/postnotes are visible. For href, leave the
                     // second (visible) argument in the surrounding sentence.
                     rest = if command.contains("cite") && command != r"\nocite" {
+                        out.citations.push(out.text.trim_end().len());
                         options(rest, tex, visible)
                     } else {
                         options(rest, tex, |_, _| {})
                     };
                     // Literal percent escapes in URL targets are not comments.
-                    let url = matches!(command, r"\href" | r"\url" | r"\nolinkurl" | r"\path");
+                    let url = matches!(
+                        command,
+                        r"\href" | r"\url" | r"\urladdr" | r"\nolinkurl" | r"\path" | r"\email"
+                    );
                     rest = skip_group(rest, tex && !url);
                     out.text.push(' ');
                 }
@@ -383,7 +451,8 @@ fn project<'a>(
                     out.text.push('\n')
                 }
                 r"\par" | r"\item" | r"\maketitle" | r"\appendix" => out.text.push('\n'),
-                "\n" | "~" | r"\ " | r"\\" => out.text.push(' '),
+                "~" | r"\ " => out.text.push('\u{a0}'),
+                "\n" | r"\\" => out.text.push(' '),
                 r"\_" | r"\%" | r"\$" | r"\&" => out.text.push_str(&t[1..]),
                 "%" => out.text.push('%'),
                 _ if !t.starts_with('\\') && t.len() > 1 => {
@@ -422,10 +491,11 @@ mod tests {
     #[test]
     fn each_word_requires_its_own_boundary() {
         for word in [
-            "He", "HIM", "His", "HimSelf", "she", "HER", "hers", "herself",
+            "he", "him", "his", "himself", "she", "her", "hers", "herself",
         ] {
-            let sentence = format!("Consider “{word}” here.");
+            let sentence = format!("Consider {word} here.");
             assert_eq!(findings(&sentence), [format!("sample.tex:1: {sentence}")]);
+            assert!(findings(&format!("Consider “{word}” here.")).is_empty());
         }
         assert!(
             findings(
@@ -435,7 +505,98 @@ mod tests {
             )
             .is_empty()
         );
-        assert_eq!(findings("HE wrote it."), ["sample.tex:1: HE wrote it."]);
+    }
+
+    #[test]
+    fn surnames_acronyms_and_foreign_phrases_must_not_bounce() {
+        for text in [
+            r"Following Li and He~\cite{x}, we bound the sum.",
+            r"He and Li~\cite{x} proved the bound.",
+            "This answers a question of Alpha-Beta He.",
+            r"We use He's variational iteration method.",
+            r"He's variational iteration method converges.",
+            "He’s construction works.",
+            "He--Li conjecture",
+            r"She and Wang~\cite{x} proved the bound.",
+            r"We thank T.~Her for the data.",
+            "We cite T. Her for the construction.",
+            "T. Her studied the question.",
+            "The estimates of He improve the bound.",
+            "The bounds of She and Her suffice.",
+            "The work of His and Hers applies.",
+            r"He~\cite{x} proved this.",
+            r"She\cite{x} proved this.",
+            "Her [2] proved the claim.",
+            "He, Li and Example settled this.",
+            "His Example is the cited author.",
+            "The HER algorithm terminates.",
+            "HE wrote it. We cite HIM and HIS method.",
+            "Die Folge springt hin und her.",
+            "The order alternates (hin und her).",
+        ] {
+            assert!(findings(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn sentence_initial_and_lowercase_pronouns_still_need_repair() {
+        for text in [
+            "He proved the bound.",
+            "She verified it.",
+            "Her proof applies.",
+            "His argument works.",
+            "Hers is shorter.",
+            "He and the team agree.",
+            "HE PROVED IT.",
+            "SHE WROTE HER PROOF.",
+            "We use her lemma.",
+            "Following He, we use his construction.",
+        ] {
+            assert_eq!(findings(text), [format!("sample.tex:1: {text}")]);
+        }
+        assert_eq!(
+            findings(r"He~\cite{x} used his construction."),
+            ["sample.tex:1: He used his construction."]
+        );
+    }
+
+    #[test]
+    fn visible_sentences_resume_after_quotes_and_initials() {
+        assert_eq!(
+            findings("We cite Example.~He proved the bound."),
+            ["sample.tex:1: He proved the bound."]
+        );
+        for prefix in [
+            "Case A.",
+            "Example wrote “His result.”",
+            "Example wrote ``His result.''",
+            r"Example wrote \enquote{His result.}",
+            r"Example wrote \textquote[Source]{His result.}",
+            r"An extract\begin{quote}His work.\begin{quote}Her work.\end{quote}Another of his.\end{quote}",
+        ] {
+            assert_eq!(
+                findings(&format!("{prefix}\nHe proved the bound.")),
+                ["sample.tex:2: He proved the bound."],
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn cited_titles_are_distinct_from_emphasized_prose() {
+        for font in ["emph", "textit"] {
+            assert!(
+                findings(&format!(r"See the book \{font}{{On his Work}}~\cite{{x}}.")).is_empty()
+            );
+            assert_eq!(
+                findings(&format!(r"We use \{font}{{his result}}~\cite{{x}}.")),
+                ["sample.tex:1: We use his result."]
+            );
+            assert_eq!(
+                findings(&format!(r"The paper \{font}{{uses his result}}.")),
+                ["sample.tex:1: The paper uses his result."]
+            );
+        }
     }
 
     #[test]
@@ -481,6 +642,22 @@ See \href{https://example.invalid/her}{his result}. More. It was hers!
             r"\begin{thebibliography}{9}\bibitem{his} His paper. \end{thebibliography}",
             r"\begin{bibliography} Her paper. \end{bibliography}",
             r"\bibliography{her} \bibliographystyle{his} \includegraphics[width=2cm]{he}",
+            r"\begin{quote}He proved this.\end{quote}",
+            r"\begin{quotation}We cite her proof.\end{quotation}",
+            r"\enquote{She wrote \emph{her} proof.} \textquote{He proved it.}",
+            r"``his method failed.'' “her other method succeeded.”",
+            "\\iffalse his % \\fi\n\\iffalse her\\fi him\\fi",
+            r"\iffalse $A \iff B$ \ifthenelse{a}{her}{his} \fi",
+            r"\begin{tikzpicture}\node {her};\end{tikzpicture}",
+            r"\begin{tabular}{c}he\end{tabular}",
+            r"\email{her@example.invalid}\address{her address}\urladdr{his site}",
+            r"\def\foo#1{his {#1} method} \def\bar{her}",
+            r"\newcommand{\foo}[2][his]{her #1} \renewcommand\foo[1]{hers #1}",
+            r"\NewDocumentCommand{\foo}{m O{his}}{her {#1}}",
+            "\\newcommand% brace in comment {\n{\\foo}[1]{his {#1}}",
+            "\\NewDocumentCommand{\\foo}% comment\n{m}{her {#1}}",
+            r"\foreignlanguage{german}{her} \begin{otherlanguage}{german}her\end{otherlanguage}",
+            r"\textsc{He} \textsc{her title}",
             "% his \\end{document}\n\\\\% her\n",
         ] {
             let line = hidden.matches('\n').count() + 2;
@@ -599,6 +776,7 @@ She checked it. \bibitem{his} Her article."
     fn metadata_uses_decoded_top_level_values_and_physical_lines() -> Result<()> {
         let mut found = Vec::new();
         metadata(
+            "metadata.json",
             r#"{
           "creators":[{"title":"His", "name":"Hers"}],
           "title": "H\u0069s entry A123456",
@@ -606,6 +784,7 @@ She checked it. \bibitem{his} Her article."
             "First.\nShe proved it.",
           "abstract": "At 5% we use her proof. See https://example.invalid/him.",
           "summary": "Her paper.", "evidence_url": "https://he.invalid/his",
+          "topic": "His finite construction.",
           "other": {"abstract":"He proved it."}
         }"#,
             &mut found,
@@ -616,8 +795,45 @@ She checked it. \bibitem{his} Her article."
                 "metadata.json:3: title: His entry A123456",
                 "metadata.json:5: description: She proved it.",
                 "metadata.json:6: abstract: At 5% we use her proof.",
+                "metadata.json:7: summary: Her paper.",
+                "metadata.json:8: topic: His finite construction.",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_excerpts_use_only_the_public_fields_with_original_locations() -> Result<()> {
+        for (name, key) in [
+            ("handoff.json", "source_note"),
+            ("note-v12.json", "metadata"),
+        ] {
+            let mut found = Vec::new();
+            let raw = format!(
+                r#"{{
+                "title": "His unrelated data.",
+                "{key}": {{
+                    "creators": [{{"name":"her", "title":"His name."}}],
+                    "title": "He and Example",
+                    "summary": "She proved it.",
+                    "abstract": "See h\u0069s proof.",
+                    "topic": "Her example.",
+                    "description": "We cite him."
+                }},
+                "other": {{"title": "His unrelated title."}}
+            }}"#
+            );
+            metadata(name, &raw, &mut found)?;
+            assert_eq!(
+                found,
+                [
+                    format!("{name}:6: summary: She proved it."),
+                    format!("{name}:7: abstract: See his proof."),
+                    format!("{name}:8: topic: Her example."),
+                    format!("{name}:9: description: We cite him."),
+                ]
+            );
+        }
         Ok(())
     }
 }

@@ -2236,10 +2236,13 @@ def artifact_key(releases,a):
 
 def presentation_native(result, **args):
     from .note_chain import call_native
-    return call_native({'schema': 'outreach.shortnote-presentation.v1',
-                        'result': {k: result[k] for k in ('outcome', 'report', 'artifacts')}, **args},
-                       program='outreach-creation-recovery', label='Short-note presentation',
-                       input_bound=224 * 1024 * 1024)
+    response = call_native({'schema': 'outreach.shortnote-presentation.v1',
+                            'result': {k: result[k] for k in ('outcome', 'report', 'artifacts')}, **args},
+                           program='outreach-creation-recovery', label='Short-note presentation',
+                           input_bound=224 * 1024 * 1024)
+    if 'workflow' in args and isinstance(response, dict) and set(response) == {'policy_error'}:
+        raise RuntimeError(response['policy_error'])
+    return response
 
 
 def shortnote_workflow(request):
@@ -2249,10 +2252,13 @@ def shortnote_workflow(request):
         raw = workflow_text(path, request['source_revision'], request.get('policy_revision'))
     except (FileNotFoundError, ValueError):
         # A shallow checkout can still prove the exact workflow by digest.
-        files = workflow_inputs('shortnote')
-        if digest(files) != request['workflow_hash']:
+        try:
+            files = workflow_inputs('shortnote')
+            if digest(files) != request['workflow_hash']:
+                raise RuntimeError('Pinned short-note workflow unavailable')
+            raw = files[path]
+        except (OSError, ValueError, KeyError, TypeError):
             raise RuntimeError('Pinned short-note workflow unavailable') from None
-        raw = files[path]
     try:
         return json.loads(raw)
     except json.JSONDecodeError as error:
@@ -2326,7 +2332,12 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
         if request is not None and request['inputs'].get('note_round') != 'draft':
             policy = shortnote_workflow(request)
             plan = presentation_native(result, workflow=policy)
-            # The existing native plan covers both final-note repair checks.
+            # The older helper returned just the files. A GateError or a
+            # missing key here would charge the Agent a repair attempt.
+            if (not isinstance(plan, dict) or set(plan) != {'files', 'provenance'}
+                    or not isinstance(plan['files'], dict) or not isinstance(plan['provenance'], list)
+                    or not all(isinstance(n, str) and n in plan['files'] for n in plan['provenance'])):
+                raise RuntimeError('Invalid short-note repair plan. Rebuild outreach-creation-recovery.')
             repair_inputs = set(plan['provenance'])
             selected = plan['files'] if presentation is not None else dict.fromkeys(repair_inputs)
         elif presentation is not None:
@@ -2335,7 +2346,11 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
     def check_note():
         from .publication import InvalidPackage
         files = {name: selected[name] for name in repair_inputs}
-        error = presentation_native(result, workflow=policy, files=files)['repair']
+        decision = presentation_native(result, workflow=policy, files=files)
+        if (not isinstance(decision, dict) or set(decision) != {'repair'}
+                or decision['repair'] is not None and not isinstance(decision['repair'], str)):
+            raise RuntimeError('Invalid short-note repair response. Rebuild outreach-creation-recovery.')
+        error = decision['repair']
         if error is not None:
             raise InvalidPackage(error)
 

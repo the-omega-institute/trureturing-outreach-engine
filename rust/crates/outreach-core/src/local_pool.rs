@@ -57,16 +57,9 @@ pub fn package_repair_prompt(
         && let Ok(Some(rules)) = repair::Rules::read(workflow)
         && rules.applies_to(label)
     {
-        let hits = if repair::needs_excerpts(label)
-            && let Some(result) = previous()
-        {
-            repair::excerpts(&result, read)
-        } else {
-            Vec::new()
-        };
         return format!(
             "{}\nUpdate result.json and reuse the existing research.",
-            rules.prompt(label, &hits)
+            rules.retry_prompt(label, previous().as_ref(), read)
         );
     }
     let reason = package_reason(message)
@@ -520,6 +513,7 @@ mod tests {
             package_repair_prompt(&untrusted, &policy, || None, |_| None)
         );
         assert!(prompt.contains("We wrote the proof, then checked it."));
+        assert!(prompt.contains("We wrote the proof and the Lean code, then checked it."));
         assert!(prompt.contains("Rebuild the PDF"));
         assert!(!prompt.contains("Untrusted"));
         assert_eq!(
@@ -530,6 +524,47 @@ mod tests {
             ),
             PRESERVE_FAILURE
         );
+    }
+
+    #[test]
+    fn a_saved_variant_is_not_evidence_for_the_next_attempt() {
+        let mut policy = object([]);
+        policy["short_note"]["uplift_round"]["required_repairs"] = Value::Array(vec![string(
+            "Use one provenance sentence: 'We supplied examples and Lean code.' (omit the Lean clause when absent).",
+        )]);
+        let stale = "Wrong provenance sentence variant (with Lean)";
+        let prompt = package_repair_prompt(stale, &policy, || None, |_| None);
+        assert!(prompt.contains("We supplied examples."));
+        assert!(prompt.contains("We supplied examples and Lean code."));
+        assert!(!prompt.contains("Wrong provenance"));
+
+        let declared = br#"{"metadata":{"formal_declarations":["Example.bound"]}}"#;
+        let result = object([
+            ("outcome", string("completed")),
+            (
+                "artifacts",
+                Value::Array(vec![object([
+                    ("name", string("note-v2.json")),
+                    ("agent_path", string("deliverables/note-v2.json")),
+                    ("bytes", declared.len().into()),
+                    ("sha256", string(outreach_canon::sha256(declared))),
+                ])]),
+            ),
+        ]);
+        let retry = |bytes: &[u8]| {
+            package_repair_prompt(
+                "Missing provenance sentence (without Lean)",
+                &policy,
+                || Some(result.clone()),
+                |_| Some(bytes.to_vec()),
+            )
+        };
+        let prompt = retry(declared);
+        assert!(prompt.contains("Missing provenance sentence (with Lean)"));
+        assert!(!prompt.contains("We supplied examples."));
+        let altered = br#"{"metadata":{"formal_declarations":["Example.other"]}}"#;
+        assert_eq!(altered.len(), declared.len());
+        assert!(retry(altered).contains("We supplied examples."));
     }
 
     #[test]

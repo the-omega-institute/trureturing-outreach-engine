@@ -1147,7 +1147,7 @@ mod tests {
         let runs = temp.path();
         let (task, dir) = package_fixture(runs);
         let policy = outreach_canon::parse(
-            r#"{"short_note":{"reader_acceptance":{"checklist":["No gendered pronouns."]}}}"#,
+            r#"{"short_note":{"reader_acceptance":{"checklist":["Avoid gendered pronouns."]}}}"#,
         )
         .unwrap();
         let source = "An example.\nShe proved it.";

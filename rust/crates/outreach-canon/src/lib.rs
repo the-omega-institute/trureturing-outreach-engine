@@ -14,6 +14,7 @@ mod workflow;
 pub use identity::*;
 pub use parser::{
     decode_input, decode_json, decode_utf8, parse, parse_unique, parse_unique_located,
+    parse_unique_located_in,
 };
 pub use serde_json::Value;
 pub use serializer::{SerializeOptions, canonical, dumps};

@@ -28,11 +28,17 @@ class SummaryRunner(unittest.TextTestRunner):
         failed = chain((('FAIL', test) for test, _ in result.failures),
                        (('ERROR', test) for test, _ in result.errors))
         for kind, test in islice(failed, MAX_TEST_IDS):
+            is_subtest = False
             try:
-                identifier = safe_id(test.id())
+                parent = getattr(test, 'test_case', None)
+                is_subtest = isinstance(parent, unittest.TestCase) and parent is not test
+                identifier = safe_id((parent if is_subtest else test).id())
             except Exception:
                 identifier = '<invalid-id>'
-            outcomes.append([kind, identifier])
+            outcome = [kind, identifier]
+            if is_subtest:
+                outcome.append('subtest')
+            outcomes.append(outcome)
         summary = dict(zip(COUNTS, (result.testsRun, len(result.failures), len(result.errors),
                                    len(result.skipped), len(result.expectedFailures),
                                    len(result.unexpectedSuccesses))))
@@ -59,10 +65,12 @@ def public_lines(path):
             return []
         lines = ['unittest ' + ' '.join(f'{key}={summary[key]}' for key in COUNTS)]
         for outcome in outcomes:
-            if (not isinstance(outcome, list) or len(outcome) != 2
-                    or outcome[0] not in ('FAIL', 'ERROR')):
+            if (not isinstance(outcome, list) or len(outcome) not in (2, 3)
+                    or outcome[0] not in ('FAIL', 'ERROR')
+                    or (len(outcome) == 3 and outcome[2] != 'subtest')):
                 return []
-            lines.append(f'{outcome[0]}: {safe_id(outcome[1])}')
+            suffix = ' [subtest]' if len(outcome) == 3 else ''
+            lines.append(f'{outcome[0]}: {safe_id(outcome[1])}{suffix}')
         return lines
     except (OSError, ValueError):
         return []

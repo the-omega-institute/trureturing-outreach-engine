@@ -11,6 +11,7 @@ from managed import unittest_summary as summary
 
 
 PRIVATE_TEXT_MARKER = 'synthetic-private-text-marker-4b93d8e17c25'
+PRIVATE_SUBTEST_PARAMS = 'synthetic.person@example.invalid private spaces'
 DRIVER = '''
 import json
 import subprocess
@@ -59,6 +60,20 @@ class Synthetic(unittest.TestCase):
 
 
 class HostedUnittestSummaryTests(unittest.TestCase):
+    def run_summary(self, source):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'test_synthetic.py').write_text(source, encoding='utf-8')
+            path = Path(directory, 'summary.json')
+            result = subprocess.run(
+                [sys.executable, '-m', 'managed.unittest_summary', str(path),
+                 'discover', '-s', directory],
+                cwd=Path(__file__).resolve().parents[2],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            raw = path.read_text(encoding='utf-8')
+            self.assertNotIn(PRIVATE_TEXT_MARKER, raw)
+            return raw, json.loads(raw), summary.public_lines(path)
+
     def run_public(self, source, action='foundation', private=()):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'test_synthetic.py').write_text(source, encoding='utf-8')
@@ -144,7 +159,68 @@ for n in range(30):
         self.assertEqual(code, 1)
         self.assertEqual(lines, [
             'unittest ran=3 failures=2 errors=1 skipped=0 expected_failures=0 unexpected_successes=0',
-            'FAIL: <invalid-id>', 'FAIL: <invalid-id>', 'ERROR: <invalid-id>'])
+            'FAIL: <invalid-id>', 'FAIL: <invalid-id> [subtest]', 'ERROR: <invalid-id>'])
+
+    def test_failing_subtest_exports_parent_id_without_private_parameters(self):
+        source = NOISE + f'''
+    def test_failure(self):
+        with self.subTest('{PRIVATE_TEXT_MARKER}', contact='{PRIVATE_SUBTEST_PARAMS}'):
+            self.fail('{PRIVATE_TEXT_MARKER}')
+'''
+        code, lines = self.run_public(source, private=(PRIVATE_SUBTEST_PARAMS,))
+        self.assertEqual(code, 1)
+        for private in (PRIVATE_SUBTEST_PARAMS, 'synthetic.person@example.invalid', 'private spaces', 'contact'):
+            self.assertNotIn(private, '\n'.join(lines))
+        self.assertEqual(lines, [
+            'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
+            'FAIL: test_synthetic.Synthetic.test_failure [subtest]'])
+
+    def test_erroring_subtest_exports_parent_id_without_private_parameters(self):
+        source = NOISE + f'''
+    def test_error(self):
+        with self.subTest('{PRIVATE_TEXT_MARKER}', contact='{PRIVATE_SUBTEST_PARAMS}'):
+            raise RuntimeError('{PRIVATE_TEXT_MARKER}')
+'''
+        raw, report, lines = self.run_summary(source)
+        for private in (PRIVATE_SUBTEST_PARAMS, 'synthetic.person@example.invalid', 'private spaces', 'contact'):
+            self.assertNotIn(private, raw)
+        self.assertEqual(report, {
+            **dict.fromkeys(summary.COUNTS, 0), 'ran': 1, 'errors': 1,
+            'outcomes': [['ERROR', 'test_synthetic.Synthetic.test_error', 'subtest']]})
+        self.assertEqual(lines, [
+            'unittest ran=1 failures=0 errors=1 skipped=0 expected_failures=0 unexpected_successes=0',
+            'ERROR: test_synthetic.Synthetic.test_error [subtest]'])
+
+    def test_normal_failure_keeps_two_element_outcome(self):
+        _, report, lines = self.run_summary(
+            NOISE + f'\n    def test_failure(self): self.fail("{PRIVATE_TEXT_MARKER}")\n')
+        self.assertEqual(report, {
+            **dict.fromkeys(summary.COUNTS, 0), 'ran': 1, 'failures': 1,
+            'outcomes': [['FAIL', 'test_synthetic.Synthetic.test_failure']]})
+        self.assertEqual(lines, [
+            'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
+            'FAIL: test_synthetic.Synthetic.test_failure'])
+
+    def test_method_named_test_case_exports_own_id_without_subtest_marker(self):
+        _, report, lines = self.run_summary(
+            NOISE + f'\n    def test_case(self): self.fail("{PRIVATE_TEXT_MARKER}")\n')
+        self.assertEqual(report, {
+            **dict.fromkeys(summary.COUNTS, 0), 'ran': 1, 'failures': 1,
+            'outcomes': [['FAIL', 'test_synthetic.Synthetic.test_case']]})
+        self.assertEqual(lines, [
+            'unittest ran=1 failures=1 errors=0 skipped=0 expected_failures=0 unexpected_successes=0',
+            'FAIL: test_synthetic.Synthetic.test_case'])
+
+    def test_old_two_element_summary_still_renders(self):
+        report = {
+            **dict.fromkeys(summary.COUNTS, 0), 'ran': 2, 'failures': 1, 'errors': 1,
+            'outcomes': [['FAIL', 'module.Class.failure'], ['ERROR', 'module.Class.error']]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'summary.json')
+            path.write_text(json.dumps(report), encoding='utf-8')
+            self.assertEqual(summary.public_lines(path), [
+                'unittest ran=2 failures=1 errors=1 skipped=0 expected_failures=0 unexpected_successes=0',
+                'FAIL: module.Class.failure', 'ERROR: module.Class.error'])
 
     def test_unittest_exit_codes_for_empty_skipped_and_unexpected_success_runs(self):
         for source, code, counts in (
@@ -178,6 +254,9 @@ for n in range(30):
             for invalid in ([], {**valid, 'ran': True}, {**valid, 'errors': -1},
                             {**valid, 'ran': PRIVATE_TEXT_MARKER}, {**valid, 'outcomes': [['FAIL', 'a']] * 51},
                             {**valid, 'outcomes': [['FAIL\n' + PRIVATE_TEXT_MARKER, 'a']]},
+                            {**valid, 'outcomes': [['FAIL', 'a', PRIVATE_TEXT_MARKER]]},
+                            {**valid, 'outcomes': [['FAIL', 'a', None]]},
+                            {**valid, 'outcomes': [['FAIL', 'a', 'subtest', PRIVATE_TEXT_MARKER]]},
                             {**valid, 'outcomes': [None]},
                             {**valid, 'private': PRIVATE_TEXT_MARKER * summary.MAX_SUMMARY_BYTES}):
                 path.write_text(json.dumps(invalid))

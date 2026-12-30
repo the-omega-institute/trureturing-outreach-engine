@@ -106,7 +106,13 @@ impl<C: Credentials> Gh<C> {
     /// No Release inventory or mutable pointer is read at a send boundary.
     pub fn send_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
         let name = outreach_core::send_journal::name(receipt)?;
-        self.checkpoint(release_id, receipt, name, None)
+        self.checkpoint(
+            release_id,
+            receipt,
+            name,
+            outreach_core::send_journal::RECEIPT_IO_SECONDS,
+            None,
+        )
     }
     pub fn cma_checkpoint(&mut self, release_id: &Value, receipt: &Value) -> StageResult<Value> {
         self.cma_checkpoint_until(release_id, receipt, None)
@@ -118,17 +124,20 @@ impl<C: Credentials> Gh<C> {
         deadline: Option<Instant>,
     ) -> StageResult<Value> {
         let name = outreach_core::cma_journal::name(receipt)?;
-        self.checkpoint(release_id, receipt, name, deadline)
+        let io_seconds = outreach_core::send_journal::journal_receipt_io_seconds(
+            outreach_canon::canonical(receipt)?.len(),
+        );
+        self.checkpoint(release_id, receipt, name, io_seconds, deadline)
     }
     fn checkpoint(
         &mut self,
         release_id: &Value,
         receipt: &Value,
         name: String,
+        io_seconds: u64,
         health_deadline: Option<Instant>,
     ) -> StageResult<Value> {
-        let deadline = (self.monotonic)()
-            + Duration::from_secs(outreach_core::send_journal::RECEIPT_IO_SECONDS);
+        let deadline = (self.monotonic)() + Duration::from_secs(io_seconds);
         let window = ReceiptWindow {
             deadline: health_deadline.map_or(deadline, |limit| limit.min(deadline)),
             health: health_deadline.is_some(),

@@ -379,7 +379,12 @@ impl SnapshotStore for DirectoryStore {
         }
     }
     fn read(&mut self, name: &str) -> Result<Vec<u8>> {
-        Ok(fs::read(self.path(name)?)?)
+        let path = self.path(name)?;
+        if outreach_model::cma_journal::asset_hash(name).is_some() {
+            crate::cma_journal::read_bounded(File::open(path)?)
+        } else {
+            Ok(fs::read(path)?)
+        }
     }
     fn upload_retained(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
         ensure(

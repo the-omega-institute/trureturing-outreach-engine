@@ -309,14 +309,15 @@ class Releases:
 
     def cma_checkpoint(self, receipt):
         from .note_chain import call_native
-        from .send_journal import RECEIPT_IO_SECONDS
+        from .send_journal import journal_receipt_io_seconds
+        io_seconds=journal_receipt_io_seconds(len(canonical(receipt).encode()))
         request={'schema':'outreach.send-journal-io.v1', 'operation':'cma-checkpoint',
                  'repository':self.repo, 'release_id':self._journal_release_id, 'receipt':receipt}
         def upload():
             # The child owns three gh calls. Give it the remaining allowance
             # on each attempt, including the explicit capacity retry.
             bounded=health_io() is not None
-            timeout=artifact_io_timeout(RECEIPT_IO_SECONDS)
+            timeout=artifact_io_timeout(io_seconds)
             payload={**request,'health_seconds':timeout} if bounded else request
             result=call_native(payload,program='outreach-creation-recovery',timeout=timeout,
                                kill_group=bounded)
@@ -1628,7 +1629,9 @@ service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local i
 is never a reason to HOLD. Unselected author order/license is a needs-decision question,
 not a HOLD. A shortnote task must deliver rebuildable
 LaTeX, a readable PDF, exact claim/source/verification evidence and checked references.
-For scientific PDFs, use the verified staged managed/runtime.py. From the task
+For scientific PDFs, use the verified staged managed/runtime.py on Linux x86_64/aarch64
+or macOS (Darwin) arm64/x86_64, including local lanes and the Mac Studio pool.
+A supported macOS host is sufficient for the required PDF build. From the task
 workspace run python3 "$engine/managed/runtime.py" --runtime .runtime/tex --source deliverables/note.tex
 --output deliverables (substitute the actual main source). This installs the
 checksum-pinned official Tectonic engine in the task only. Never retain the

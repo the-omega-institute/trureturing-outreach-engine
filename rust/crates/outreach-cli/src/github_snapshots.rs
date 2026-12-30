@@ -414,7 +414,11 @@ impl<T: GhTransport, C: Credential, B: Backoff> SnapshotStore for GitHubSnapshot
                 ],
                 false,
             )?;
-            Ok(fs::read(folder.join(name))?)
+            if outreach_core::cma_journal::asset_hash(name).is_some() {
+                outreach_ledger::cma_journal::read_bounded(fs::File::open(folder.join(name))?)
+            } else {
+                Ok(fs::read(folder.join(name))?)
+            }
         })();
         let _ = fs::remove_dir_all(folder);
         result

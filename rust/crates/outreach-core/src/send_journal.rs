@@ -13,6 +13,11 @@ const INPUT_PRUNE_LIMIT: usize = 300;
 pub const JOURNAL_UPLOAD_GRACE_SECONDS: f64 = 30.0 * 60.0;
 pub const RECEIPT_LIMIT: u64 = 64;
 
+/// Journal uploads and read-backs share the base plus one second per started MiB.
+pub fn journal_receipt_io_seconds(receipt_bytes: usize) -> u64 {
+    RECEIPT_IO_SECONDS + receipt_bytes.div_ceil(1024 * 1024) as u64
+}
+
 /// Ancillary saves cannot consume the as-yet-unused automatic-send base slot.
 pub fn capacity(used: u64, needed: u64, reserve: u64) -> bool {
     used.saturating_add(needed).saturating_add(reserve) <= FORCE_LIMIT
@@ -811,6 +816,17 @@ pub(crate) fn fixture() -> (Value, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn journal_receipt_io_window_scales_by_started_mib() {
+        let mib = 1024 * 1024;
+        for (bytes, seconds) in [(0, 5), (mib, 6), (mib + 1, 7), (8 * mib, 13)] {
+            assert_eq!(journal_receipt_io_seconds(bytes), seconds, "bytes={bytes}");
+        }
+    }
+    #[test]
+    fn send_receipt_io_window_stays_five_seconds() {
+        assert_eq!(RECEIPT_IO_SECONDS, 5);
+    }
     #[test]
     fn input_prune_becomes_mandatory_and_bounded_at_threshold() {
         let limit = |count: u64| {

@@ -13,6 +13,11 @@ from .queue import canonical, require
 RECEIPT_IO_SECONDS = 5  # Mirrored by Rust; includes upload and independent GET.
 
 
+def journal_receipt_io_seconds(receipt_bytes):
+    mib = 1024 * 1024
+    return RECEIPT_IO_SECONDS + (receipt_bytes + mib - 1) // mib
+
+
 def native(operation, *, _timeout=30, **values):
     return call_native({'schema': 'outreach.send-journal.v1', 'operation': operation, **values},
                        program='outreach-creation-recovery', timeout=_timeout)

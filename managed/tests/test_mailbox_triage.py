@@ -2,12 +2,13 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
-from managed import automation, mailbox, pipeline, thread_staging
+from managed import automation, cma_journal, mailbox, pipeline, thread_staging
 from managed.control import Ledger
 from managed.mailbox_triage import SENT_SUBJECT_WINDOW, normalized_subject, sent_subject_match
 from managed.queue import canonical, digest
@@ -117,6 +118,60 @@ class TriageTests(unittest.TestCase):
     def retain(self, *messages):
         self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
                                      ('mailbox', canonical({'unmapped': list(messages)})))
+
+    def test_cursor_only_tick_journals_large_unchanged_inventory_and_restores_exactly(self):
+        # Quote-heavy synthetic fields expose the second JSON encoding of a
+        # TEXT payload in a journal row. No provider or snapshot upload is used.
+        retained = [{**message('retained-' + str(i), AUTHOR, '"' * 32768 + 'x' * 65536),
+                     'receivedDateTime': '2026-10-28T09:00:00Z',
+                     'intake_reason': mailbox.AGED, 'checked_at': NOW.timestamp(),
+                     'category': 'known-contact', 'category_reason': 'Synthetic retained row'}
+                    for i in range(32)]
+        self.retain(*retained)
+        self.ledger.tasks.clock = lambda: NOW.timestamp()
+        with patch.object(self.ledger, 'save', return_value=False):
+            self.tick()
+            journal = cma_journal.Journal(self.ledger, None)
+            journal.mark(self.ledger, {'schema_version': 1, 'generation': 1,
+                                      'snapshot': {'sha256': '0' * 64}})
+            before = self.ledger.tasks.db.execute(
+                "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0]
+            base = self.root / 'replay'
+            base.mkdir()
+            with sqlite3.connect(base / 'state.sqlite3') as snapshot:
+                self.ledger.tasks.db.backup(snapshot)
+            self.tick(now=NOW + timedelta(minutes=1))
+
+        changes = self.ledger.tasks.db.execute(
+            'SELECT kind,prior,value FROM temp.cma_changes ORDER BY rowid').fetchall()
+        self.assertEqual(len(changes), 1)
+        table, old, new = changes[0]
+        # INSERT OR REPLACE captures an insert; SQLite's implicit delete does
+        # not fire the delete trigger with recursive_triggers disabled.
+        self.assertEqual((table, old), ('pipeline_state', None))
+        key, after = json.loads(new)
+        self.assertEqual(key, 'mailbox')
+        prior, current = json.loads(before), json.loads(after)
+        self.assertNotEqual(prior.pop('through'), current.pop('through'))
+        self.assertEqual(prior, current)
+        self.assertGreater(len(after.encode()), 4_200_000)
+        self.assertLess(len(after.encode()), 4_250_000)
+        self.assertGreater(len(new.encode()), 4 * 1024 * 1024)
+        receipt = journal.prepare(self.ledger, self.ledger.version(), None)
+        self.assertIsInstance(receipt, dict)
+        raw = canonical(receipt)
+        self.assertLess(len(raw.encode()), 8 * 1024 * 1024)
+        name = 'cma-journal-' + digest(receipt) + '.json'
+        pointer = cma_journal.native('commit', journal.pointer, receipt=receipt,
+                                     asset={'id':1,'name':name}, readback=raw)
+        (base / name).write_text(raw)
+        for _ in range(2):
+            self.assertTrue(cma_journal.native('restore', pointer, str(base)))
+            with sqlite3.connect(base / 'state.sqlite3') as restored:
+                self.assertEqual(restored.execute(
+                    "SELECT payload FROM pipeline_state WHERE key='mailbox'").fetchone()[0].encode(),
+                    after.encode())
+        self.box.research_thread.assert_not_called()
 
     def assert_covered(self, incoming, task_id):
         work = self.inventory()

@@ -40,7 +40,8 @@ from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_
 from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
-from .tick import SaveReserveReached, Tick, allowed, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
+from .tick import (SaveReserveReached, Tick, allowed, artifact_io_budget, artifact_io_timeout,
+                   check_health_command, health_io, measure, phase, raise_health_timeout, unit, units)
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
 from .sandbox_pool import kind_routes, local_kind, local_queued
 from . import note_closure, note_revisions, recheck, sandbox_lifecycle
@@ -256,11 +257,19 @@ class Releases:
         return True
 
     def run(self,*args,missing=False):
-        done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
+        def attempt():
+            health=health_io()
+            started=health.tick.clock() if health else None
+            timeout=artifact_io_timeout()
+            result=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=timeout)
+            if health and health.tick.clock()-started>=timeout:
+                raise TimeoutError('Late pool health Release response')
+            return check_health_command(result)
+        done=attempt()
         for delay in (self.RETRY_DELAYS if self._read_only(args) else ()):
             if not done.returncode or not self.TRANSIENT_FAILURE.search(done.stderr):break
             time.sleep(artifact_io_timeout(delay))
-            done=recording.run(['gh',*args],record_adapter='releases',capture_output=True,timeout=artifact_io_timeout())
+            done=attempt()
         if done.returncode:
             if missing and b'(HTTP 404)' in done.stderr:return None
             stderr = done.stderr.decode(errors='replace')
@@ -304,7 +313,14 @@ class Releases:
         request={'schema':'outreach.send-journal-io.v1', 'operation':'cma-checkpoint',
                  'repository':self.repo, 'release_id':self._journal_release_id, 'receipt':receipt}
         def upload():
-            result=call_native(request,program='outreach-creation-recovery',timeout=RECEIPT_IO_SECONDS)
+            # The child owns three gh calls. Give it the remaining allowance
+            # on each attempt, including the explicit capacity retry.
+            bounded=health_io() is not None
+            timeout=artifact_io_timeout(RECEIPT_IO_SECONDS)
+            payload={**request,'health_seconds':timeout} if bounded else request
+            result=call_native(payload,program='outreach-creation-recovery',timeout=timeout,
+                               kill_group=bounded)
+            if result.get('error')=='deadline':raise TimeoutError('Pool health journal deadline')
             if result.get('error')=='file_count limited':raise RuntimeError('file_count limited')
             return result
         return _upload_with_retention(self,upload,'cma-journal')
@@ -542,7 +558,9 @@ class Releases:
         def read_body():
             return json.loads(self.run('release','view',self.tag,'--repo',self.repo,'--json','body'))['body']
         try:previous=read_body()
-        except Exception:previous=None
+        except Exception as exc:
+            raise_health_timeout(exc)
+            previous=None
         original=None
         for attempt in range(len(self.RETRY_DELAYS)+1):
             try:
@@ -554,7 +572,9 @@ class Releases:
             # A failed response can hide a successful write. Only the exact
             # known previous body permits another edit under the coordinator fence.
             try:observed=read_body()
-            except Exception as exc:raise original from exc
+            except Exception as exc:
+                raise_health_timeout(exc)
+                raise original from exc
             if observed==body:return
             if previous is None or observed!=previous or attempt==len(self.RETRY_DELAYS):raise original
             time.sleep(artifact_io_timeout(self.RETRY_DELAYS[attempt]))
@@ -769,8 +789,10 @@ class Ledger:
             # Part of publication, outside the optional maintenance deadline.
             try:self.releases.prune_snapshots(SNAPSHOTS_KEPT,{self.current})
             except Exception as exc:
-                # The pointer is already live. Maintenance cannot turn a
-                # durable intent into a failed save and skip the following call.
+                # The pointer is already live. A health timeout still ends the
+                # unit before any new CMA action. Other prune failures remain
+                # advisory and never invalidate the durable checkpoint.
+                raise_health_timeout(exc)
                 try:
                     self.connector_errors.append({'connector':'snapshot-prune','error':str(exc)[:300]})
                     self.tasks.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',
@@ -3816,6 +3838,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
     with phase(ledger,'execution-recovery'):recover_execution_failures(ledger,cma,config,rows=current_rows())
     with phase(ledger,'pool-health'):
         if failure_pool:failure_pool.health(cma,rows=current_rows())
+    # Health is nested inside advance. Its last checkpoint can move the
+    # job cutoff before the next named phase (approved) is even reached.
+    if tick:tick.check_work()
     retire_entries=getattr(failure_pool,'entries',None)
     retire_failed=getattr(failure_pool,'failed',None)
     retire_entries=retire_entries if isinstance(retire_entries,list) else []

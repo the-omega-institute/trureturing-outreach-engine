@@ -141,6 +141,44 @@ pub fn retry_suffix(c: &Value) -> String {
     suffix
 }
 
+/// A sweep can time out after an Agent write but before its observation, or
+/// while moving on to another Agent. An empty inventory cannot close those
+/// handles. Rebuild only the pending observations, preserving refusal counts.
+pub fn resume_agent_requests(previous: &Value, requests: &Value) -> Result<Value> {
+    let mut result = previous.clone();
+    let mut agents = array(&result["agent_cleanup"]).to_vec();
+    let requests = requests
+        .as_object()
+        .ok_or_else(|| outreach_canon::Error::new("Invalid pending Agent requests"))?;
+    for (id, request) in requests {
+        let action = s(&request["action"]);
+        crate::validation::require(
+            !id.is_empty()
+                && matches!(action, "stop" | "delete")
+                && !s(&request["key"]).is_empty()
+                && request["accepted"].is_boolean(),
+            "Invalid pending Agent cleanup request",
+        )?;
+        let agent = if let Some(index) = agents.iter().position(|v| v["agent_id"] == *id) {
+            &mut agents[index]
+        } else {
+            agents.push(object([("agent_id", string(id))]));
+            agents.last_mut().expect("new observation")
+        };
+        agent["deleted"] = false.into();
+        remove(agent, "gone");
+        remove(agent, "status");
+        agent[&format!("{action}_key")] = request["key"].clone();
+        agent[&format!("{action}_outcome")] = if request["accepted"] == true {
+            "accepted".into()
+        } else {
+            "uncertain".into()
+        };
+    }
+    result["agent_cleanup"] = Value::Array(agents);
+    Ok(result)
+}
+
 pub fn terminal(status: &Value) -> bool {
     matches!(
         s(status),

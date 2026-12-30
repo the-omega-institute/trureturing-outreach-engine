@@ -860,7 +860,14 @@ pub fn run<T: ReadTransport + Send>(
                         options.pool_idle_seconds,
                     )?;
                     let rows = replay.rows("tasks").to_vec();
-                    let health = p.health(&mut replay, &mut cma, &mut ports, &rows);
+                    budget.lock().expect("budget").pending.remove("pool-health");
+                    let health = p.health_with_budget(
+                        &mut replay,
+                        &mut cma,
+                        &mut ports,
+                        &rows,
+                        Some(&mut collection_time),
+                    );
                     // Do not clear the pool's boundary when starting task-local
                     // projections. Dependent work requires its read evidence.
                     if recorder.first_effect().is_some() {

@@ -6,7 +6,7 @@ import time
 from . import run_log
 from .note_chain import call_native
 from .queue import canonical, require
-from .tick import measure
+from .tick import measure, raise_health_timeout
 
 
 def valid_pointer(pointer):
@@ -115,7 +115,8 @@ class Journal:
         """Return None after durable publication, otherwise the full-save reason."""
         try:
             receipt = self.prepare(ledger, end, cma)
-        except Exception:
+        except Exception as exc:
+            raise_health_timeout(exc)
             if cma:  # Native intent validation errors must stop the effect.
                 raise
             return 'publication-failure prepare'
@@ -135,7 +136,8 @@ class Journal:
                 ledger.receipt_input(observed['asset'])
                 self.mark(ledger, pointer)
             return None
-        except Exception:
+        except Exception as exc:
+            raise_health_timeout(exc)
             # A lost acknowledgement may have published this very chain.
             # Replace it with the same local state before allowing the call.
             return 'publication-failure ' + stage

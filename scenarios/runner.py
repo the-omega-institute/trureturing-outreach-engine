@@ -202,7 +202,8 @@ def execute(case, *, capture=False):
                     return native_run(args, *a, **kw)
                 if (case['stage'] in {'admission', 'collection', 'pool'}
                         and request.get('schema') == 'outreach.sandbox-lifecycle.v1'
-                        and request.get('operation') in {'group-config', 'local-probe', 'local-checks'}):
+                        and request.get('operation') in {'group-config', 'local-probe', 'local-checks',
+                                                         'health-window', 'resume-agent-requests'}):
                     return native_run(args, *a, **kw)
                 if case['stage'] == 'collection' and request.get('schema') in {
                         'outreach.turn-recovery.v1', 'outreach.turn-admission.v1',

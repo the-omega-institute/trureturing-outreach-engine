@@ -260,7 +260,15 @@ impl<T: outreach_github::transport::Transport> ReadTransport for LiveReads<T> {
                 max_response_bytes: r.limit,
                 follow_download_redirects: r.redirects,
             })
-            .map_err(|_| error("ShadowReadFailed"))?;
+            .map_err(|failure| {
+                if r.provider == "cma"
+                    && matches!(failure, outreach_github::transport::Failure::Timeout)
+                {
+                    error("TimeoutError")
+                } else {
+                    error("ShadowReadFailed")
+                }
+            })?;
         Ok(WireResponse {
             status: v.status,
             headers: v.headers,
@@ -433,7 +441,13 @@ impl<T: ReadTransport + Send> outreach_cma::transport::Transport for Wire<T> {
                 limit: Some(outreach_cma::transport::MAX_JSON_BYTES),
                 redirects: false,
             })
-            .map_err(|_| cma_error())?;
+            .map_err(|e| {
+                let mut error = cma_error();
+                if e.is_a("TimeoutError") || e.is_a("TimeoutExpired") {
+                    error.kind = outreach_cma::ProblemKind::Deadline;
+                }
+                error
+            })?;
         Ok(outreach_cma::transport::Response {
             status: v.status,
             headers: v.headers,
@@ -466,6 +480,38 @@ mod tests {
                 body: vec![],
             })
         }
+    }
+    #[test]
+    fn cma_connect_timeout_survives_the_shadow_read_boundary() {
+        use outreach_cma::transport::{Request, Route, Transport};
+        use outreach_github::transport::{self, Failure};
+        struct TimedOut;
+        impl transport::Transport for TimedOut {
+            fn execute(&mut self, _: &transport::Request) -> Result<transport::Response, Failure> {
+                Err(Failure::Timeout)
+            }
+        }
+        let reader = LiveReads {
+            http: TimedOut,
+            file_contents: false,
+        };
+        let wire = Wire(Guard {
+            reader: Arc::new(Mutex::new(reader)),
+            recorder: Recorder::default(),
+        });
+        let result = wire.execute(Request {
+            route: Route::Direct {
+                base: "https://example.invalid".into(),
+                token: "synthetic".into(),
+            },
+            path: "/api/v1/sandboxes/sbx_timeout".into(),
+            method: "GET",
+            body: None,
+            stream: false,
+            key: None,
+            timeout: std::time::Duration::from_secs(15),
+        });
+        assert!(matches!(result, Err(e) if e.kind == outreach_cma::ProblemKind::Deadline));
     }
     #[test]
     fn live_file_content_reads_require_explicit_opt_in() {

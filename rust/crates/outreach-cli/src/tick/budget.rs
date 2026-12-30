@@ -236,10 +236,7 @@ impl Budget {
                     );
                 }
             }
-            let pending = self.pending.entry(lane.into()).or_default();
-            if !pending.iter().any(|v| v == key) {
-                pending.push(key.into());
-            }
+            self.defer(lane, key);
             false
         } else {
             self.pending
@@ -247,6 +244,12 @@ impl Budget {
                 .or_default()
                 .retain(|v| v != key);
             true
+        }
+    }
+    pub fn defer(&mut self, lane: &str, key: &str) {
+        let pending = self.pending.entry(lane.into()).or_default();
+        if !pending.iter().any(|v| v == key) {
+            pending.push(key.into());
         }
     }
     pub fn deferred(&self) -> Value {

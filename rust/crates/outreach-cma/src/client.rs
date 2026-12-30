@@ -9,8 +9,11 @@ use outreach_core::{
     object,
     persistence::Persisted,
     s,
-    sandbox_pool::{AgentResources, CmaPool, LifecycleIntent, RetirementIntent},
+    sandbox_pool::{AgentResources, CmaPool, HealthOutcome, LifecycleIntent, RetirementIntent},
+    tick_budget::PoolHealthWindow,
 };
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 pub struct Config {
     pub token_base_url: String,
@@ -61,7 +64,20 @@ impl Config {
         Ok(())
     }
 }
+// A complete sweep borrows the client mutably. Its individual request helpers
+// use &self and are shared with concurrent artifact reads outside health.
+pub(crate) struct HealthIo {
+    window: PoolHealthWindow,
+    outcome: Mutex<HealthOutcome>,
+}
+impl HealthIo {
+    fn outcome(&self) -> MutexGuard<'_, HealthOutcome> {
+        self.outcome.lock().expect("health outcome")
+    }
+}
+
 pub struct Cma<T, C, P> {
+    pub(crate) health: Option<HealthIo>,
     pub(crate) transport: T,
     pub(crate) credentials: C,
     pub(crate) time: P,
@@ -86,6 +102,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             time,
             config,
             artifact_reads: std::sync::Mutex::new(()),
+            health: None,
         })
     }
     pub(crate) fn request(
@@ -154,40 +171,55 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 .map(String::into_bytes)
             })
             .transpose()?;
-        let response = self
-            .transport
-            .execute(Request {
-                route,
-                path: path.into(),
-                method,
-                key: key.map(str::to_owned),
-                body,
-                stream,
-                timeout: {
-                    let normal = timeout(
-                        &self.time,
-                        if method == "GET" && path.ends_with("/resources") {
-                            2
-                        } else if stream {
-                            25
-                        } else if direct {
-                            30
-                        } else {
-                            35
-                        },
-                    )?;
-                    let bounded = cap.map_or(normal, |cap| {
-                        normal.min(cap.saturating_sub(std::time::Duration::from_secs_f64(
-                            (self.time.monotonic() - started).max(0.),
-                        )))
-                    });
-                    if bounded.is_zero() {
-                        return Err(Error::deadline());
-                    }
-                    bounded
-                },
-            })
-            .map_err(|e| e.for_method(method).sanitized(token.as_deref()))?;
+        let normal = timeout(
+            &self.time,
+            if method == "GET" && path.ends_with("/resources") {
+                2
+            } else if stream {
+                25
+            } else if direct {
+                30
+            } else {
+                35
+            },
+        )?;
+        let now = self.time.monotonic();
+        let mut bounded = cap.map_or(normal, |cap| {
+            normal.min(cap.saturating_sub(Duration::from_secs_f64((now - started).max(0.))))
+        });
+        if let Some(health) = &self.health {
+            if health.outcome().timed_out {
+                return Err(Error::deadline());
+            }
+            bounded = bounded.min(Duration::from_secs_f64(health.window.timeout(now)));
+        }
+        if bounded.is_zero() {
+            return Err(Error::deadline());
+        }
+        if method != "GET"
+            && let Some(health) = &self.health
+        {
+            health.outcome().write_started = true;
+        }
+        let response = self.transport.execute(Request {
+            route,
+            path: path.into(),
+            method,
+            key: key.map(str::to_owned),
+            body,
+            stream,
+            timeout: bounded,
+        });
+        if let Some(health) = &self.health
+            && (self.time.monotonic() - now >= bounded.as_secs_f64()
+                || matches!(&response, Ok(v) if matches!(v.status, 408 | 504))
+                || matches!(&response, Err(e) if e.kind == crate::ProblemKind::Deadline
+                    || matches!(e.status, Some(408 | 504))))
+        {
+            health.outcome().timed_out = true;
+            return Err(Error::deadline().after_send());
+        }
+        let response = response.map_err(|e| e.for_method(method).sanitized(token.as_deref()))?;
         if (300..400).contains(&response.status) {
             return Err(Error::invalid("CMA credentials cannot follow redirects").after_send());
         }
@@ -230,6 +262,12 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             .and_then(|s| u16::try_from(s).ok())
             .filter(|s| *s >= 400)
         {
+            if let Some(health) = &self.health
+                && matches!(status, 408 | 504)
+            {
+                health.outcome().timed_out = true;
+                return Err(Error::deadline().after_send());
+            }
             return Err(Error::refused(status, value)
                 .for_method(method)
                 .sanitized(token.as_deref()));
@@ -252,7 +290,24 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         body: Option<&Value>,
         key: &str,
     ) -> Result<Value> {
-        self.request(path, method, body, Some(key), false)
+        let result = self.request(path, method, body, Some(key), false);
+        if let Some(health) = &self.health
+            && let Some(handle) = path.strip_prefix("/api/v1/agents/")
+            && (result.is_ok() || result.as_ref().is_err_and(|e| e.uncertain_write()))
+        {
+            let (id, action) = handle
+                .strip_suffix("/stop")
+                .map_or((handle, "delete"), |id| (id, "stop"));
+            health.outcome().agent_requests.insert(
+                id.into(),
+                object([
+                    ("action", action.into()),
+                    ("key", key.into()),
+                    ("accepted", result.is_ok().into()),
+                ]),
+            );
+        }
+        result
     }
     pub fn sandbox_of(&self, agent: &str) -> Result<String> {
         let agent = self.get(&format!("/api/v1/agents/{}", id(agent)?))?;
@@ -291,6 +346,20 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
     }
 }
 impl<T: Transport, C: Credentials, P: TimePort> CmaPool for Cma<T, C, P> {
+    fn begin_health(&mut self, window: PoolHealthWindow) {
+        self.health = Some(HealthIo {
+            window,
+            outcome: Mutex::default(),
+        });
+    }
+    fn end_health(&mut self) -> HealthOutcome {
+        let Some(health) = self.health.take() else {
+            return HealthOutcome::default();
+        };
+        let mut outcome = health.outcome.into_inner().expect("health outcome");
+        outcome.timed_out |= self.time.monotonic() >= health.window.deadline;
+        outcome
+    }
     fn poll_time(&mut self) -> StageResult<(f64, Option<f64>)> {
         Ok((
             self.time.monotonic(),

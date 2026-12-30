@@ -4,6 +4,7 @@
 use crate::mathesis_delivery::{DeliveryPorts, StageError, StageResult};
 use crate::persistence::Persisted;
 use crate::sandbox_lifecycle;
+use crate::tick_budget::PoolHealthWindow;
 use crate::{array, ingest::Replay, object, s, string, truth, validation::require};
 use outreach_canon::Value;
 use outreach_model::TaskKind;
@@ -61,10 +62,30 @@ pub struct RetirementIntent {
     pub max_agent_deletions: i64,
     pub now: Value,
 }
+
+/// The shadow coordinator has a monotonic clock. Recorded stage replays
+/// instead supply their original admission decisions through DeliveryPorts.
+pub trait HealthRuntime {
+    fn time_and_limit(&self) -> (f64, f64);
+    fn defer_health(&mut self, id: &str);
+}
+
+#[derive(Default)]
+pub struct HealthOutcome {
+    pub timed_out: bool,
+    pub write_started: bool,
+    pub agent_requests: std::collections::BTreeMap<String, Value>,
+}
+
 /// Retirement implementations must stop Agents before deleting them, reconcile
 /// accepted deletes by their original IDs, retain foreign work, and return
 /// bounded ownership sweeps/operator checks.
 pub trait CmaPool {
+    /// Bind all nested requests, including inventory pages, to this window.
+    fn begin_health(&mut self, _window: PoolHealthWindow) {}
+    fn end_health(&mut self) -> HealthOutcome {
+        HealthOutcome::default()
+    }
     fn sandbox(&mut self, id: &str) -> StageResult<Value>;
     /// Monotonic seconds and the remaining tick allowance, if bounded.
     fn poll_time(&mut self) -> StageResult<(f64, Option<f64>)>;
@@ -251,11 +272,21 @@ pub fn summary(entries: &[Value], rows: &[Value], config: &Value) -> Value {
             .collect(),
     )
 }
-pub(crate) fn observe_entries(entries: &mut Value, rows: &[Value], now: &Value) {
+pub(crate) fn observe_entries(
+    entries: &mut Value,
+    rows: &[Value],
+    now: &Value,
+    deferred: &[Value],
+) {
     for e in entries.as_array_mut().into_iter().flatten() {
-        if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
-            e["idle_since"] = now.clone();
+        if !deferred.contains(&e["sandbox_id"]) {
+            observe_idle(e, rows, now);
         }
+    }
+}
+fn observe_idle(e: &mut Value, rows: &[Value], now: &Value) {
+    if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
+        e["idle_since"] = now.clone();
     }
 }
 pub fn placements(rows: &[Value], entry: &Value) -> i64 {
@@ -428,7 +459,7 @@ impl SandboxPool {
             ("observed", object([])),
             ("attempted", Value::Array(vec![])),
             ("errors", Value::Array(vec![])),
-            ("agent_cleanup_remaining", 8.into()),
+            ("agent_cleanup_remaining", AGENT_CLEANUP_PER_TICK.into()),
         ] {
             pool.runtime[k] = v;
         }
@@ -829,7 +860,13 @@ impl SandboxPool {
         Ok(e)
     }
     fn observe_live(&mut self, r: &mut Replay<'_>, rows: &[Value]) -> StageResult<()> {
-        observe_entries(&mut self.runtime["entries"], rows, &r.clock_value);
+        let deferred = self.runtime["health_deferred"].clone();
+        observe_entries(
+            &mut self.runtime["entries"],
+            rows,
+            &r.clock_value,
+            array(&deferred),
+        );
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         Ok(())
     }
@@ -994,9 +1031,10 @@ impl SandboxPool {
     ) -> StageResult<()> {
         let mut e = self.entry(id);
         let c = &e["cleanup"];
-        let unresolved = array(&c["agent_cleanup"])
-            .iter()
-            .any(|a| !truth(&a["deleted"]));
+        let unresolved = truth(&e["cleanup_intent"]["agent_requests"])
+            || array(&c["agent_cleanup"])
+                .iter()
+                .any(|a| !truth(&a["deleted"]));
         let dead = (status == "retired" && unresolved)
             || status == "failed"
             || (truth(&e["corrupt"]) && status == "active")
@@ -1005,14 +1043,11 @@ impl SandboxPool {
                 && ["failed", "retiring"].contains(&s(&e["state"]))
                 && status != "retired");
         if dead && !rows.iter().any(|row| live_reference(row, &e)) {
-            if truth(&e["lifecycle_stall"]) {
-                if status != "retired" && e["lifecycle_stall"]["retire_allowed"] != true {
-                    return Ok(());
-                }
-                if !e["cleanup"].is_object() {
-                    e["cleanup"] = object([]);
-                }
-                e["cleanup"]["require_retire_action"] = true.into();
+            if truth(&e["lifecycle_stall"])
+                && status != "retired"
+                && e["lifecycle_stall"]["retire_allowed"] != true
+            {
+                return Ok(());
             }
             if !ports.allow("pool-health", id) {
                 return Ok(());
@@ -1033,20 +1068,28 @@ impl SandboxPool {
                     String::new()
                 }
             );
+            let mut previous = if truth(&e["cleanup"]) {
+                e["cleanup"].clone()
+            } else {
+                object([])
+            };
+            if let Some(requests) = e["cleanup_intent"].get("agent_requests") {
+                previous = sandbox_lifecycle::cleanup::resume_agent_requests(&previous, requests)?;
+            }
+            if truth(&e["lifecycle_stall"]) {
+                previous["require_retire_action"] = true.into();
+            }
             let intent = RetirementIntent {
                 sandbox: id.into(),
                 key,
-                previous: if truth(&e["cleanup"]) {
-                    e["cleanup"].clone()
-                } else {
-                    object([])
-                },
+                previous,
                 finished: ledger_agents(rows),
                 task_ids: rows.iter().map(|r| s(&r["id"]).into()).collect(),
                 max_agent_deletions: budget,
                 now: r.clock_value.clone(),
             };
             e["cleanup"] = cma.retire_sandbox(Persisted::save(intent, ports, &r.tables)?)?;
+            remove(&mut e["cleanup_intent"], "agent_requests");
             if truth(&e["cleanup"]["sandbox_transport_error"]) {
                 let detail = default(
                     &e["cleanup"]["sandbox_transport_error"],
@@ -1110,11 +1153,26 @@ impl SandboxPool {
         ports: &mut impl DeliveryPorts,
         rows: &[Value],
     ) -> StageResult<()> {
+        self.health_with_budget(r, cma, ports, rows, None)
+    }
+    pub fn health_with_budget(
+        &mut self,
+        r: &mut Replay<'_>,
+        cma: &mut impl CmaPool,
+        ports: &mut impl DeliveryPorts,
+        rows: &[Value],
+        mut budget: Option<&mut dyn HealthRuntime>,
+    ) -> StageResult<()> {
         self.runtime["available"] = Value::Array(vec![]);
         self.runtime["observed"] = object([]);
         self.runtime["errors"] = Value::Array(vec![]);
-        self.runtime["agent_cleanup_remaining"] = 8.into();
-        self.observe_live(r, rows)?;
+        self.runtime["agent_cleanup_remaining"] = AGENT_CLEANUP_PER_TICK.into();
+        remove(&mut self.runtime, "health_deferred");
+        let mut deferred = vec![];
+        let old_errors = r.state("sandbox_pool_errors");
+        if budget.is_none() {
+            self.observe_live(r, rows)?;
+        }
         let mut ids: Vec<String> = vec![];
         for e in self.entries().iter().chain(self.failed()) {
             let id = s(&e["sandbox_id"]).to_owned();
@@ -1122,8 +1180,16 @@ impl SandboxPool {
                 ids.push(id);
             }
         }
+        let previous = ports.previous("pool-health");
+        ids.sort_by_key(|id| {
+            previous
+                .iter()
+                .position(|v| v == id)
+                .unwrap_or(previous.len())
+        });
         for id in ids {
             if !ports.allow("pool-health", &id) {
+                deferred.push(string(&id));
                 continue;
             }
             let e = self.entry(&id);
@@ -1147,16 +1213,43 @@ impl SandboxPool {
             {
                 continue;
             }
+            // The second admission inside cleanup never restarts this clock.
+            // Keep the pool projection and only the affected auxiliary state.
+            let before = if let Some(runtime) = budget.as_deref_mut() {
+                let (now, limit) = runtime.time_and_limit();
+                let Some(window) = PoolHealthWindow::plan(now, limit) else {
+                    runtime.defer_health(&id);
+                    deferred.push(string(&id));
+                    continue;
+                };
+                cma.begin_health(window);
+                let keys = [
+                    "sandbox_pool_memory".to_owned(),
+                    "sandbox_pool_replacements".to_owned(),
+                    "sandbox_pool_operator_checks".to_owned(),
+                    format!("sandbox_retired_{id}"),
+                ];
+                Some((
+                    self.runtime.clone(),
+                    keys.map(|key| (r.state(&key), key)),
+                    window,
+                ))
+            } else {
+                None
+            };
             let mut status = Value::Null;
             let result = (|| -> StageResult<()> {
                 let sandbox = cma.sandbox(&id)?;
                 status = sandbox["status"].clone();
-                let e = sandbox_lifecycle::observe(
+                let mut e = sandbox_lifecycle::observe(
                     &self.entry(&id),
                     &sandbox,
                     r.now,
                     sandbox_lifecycle::stall_seconds(&self.runtime["lifecycle_config"])?,
                 )?;
+                if budget.is_some() && self.in_pool(&id) {
+                    observe_idle(&mut e, rows, &r.clock_value);
+                }
                 self.put(e.clone());
                 if self.in_pool(&id) && e["lifecycle_stall"]["broken"] == true {
                     r.set_state(
@@ -1254,9 +1347,55 @@ impl SandboxPool {
                 }
                 if self.in_failed(&id) {
                     self.cleanup_entry(r, cma, ports, &id, &status, rows)?;
+                } else if budget.is_some() && self.in_pool(&id) {
+                    self.observe_memory(r, cma, rows, Some(&id))?;
                 }
                 Ok(())
             })();
+            if let (Some(runtime), Some((pool, states, window))) = (budget.as_deref_mut(), before) {
+                let outcome = cma.end_health();
+                let (now, limit) = runtime.time_and_limit();
+                let timed_out = outcome.timed_out
+                    || now >= limit.min(window.deadline)
+                    || result.as_ref().is_err_and(|error| {
+                        error.is_a("TimeoutError")
+                            || error.is_a("TimeoutExpired")
+                            || matches!(error.status(), Some(408 | 504))
+                    });
+                if timed_out && !result.as_ref().is_err_and(StageError::is_interruption) {
+                    if outcome.write_started {
+                        // cleanup_entry wrote the reservation to the ledger
+                        // before the effect. Its result is still staged in
+                        // runtime, even if the last response claimed "gone".
+                        self.runtime["failed"] = r.state("sandbox_pool_cleanup");
+                        self.runtime["errors"] = pool["errors"].clone();
+                        self.runtime["agent_cleanup_remaining"] = 0.into();
+                        if !outcome.agent_requests.is_empty() {
+                            let mut entry = self.entry(&id);
+                            for (agent, request) in outcome.agent_requests {
+                                entry["cleanup_intent"]["agent_requests"][&agent] = request;
+                            }
+                            self.put(entry);
+                        }
+                    } else {
+                        self.runtime = pool;
+                    }
+                    for (value, key) in states {
+                        if outcome.write_started && key == "sandbox_pool_replacements" {
+                            continue; // Part of the pre-effect reservation.
+                        }
+                        if value.is_null() {
+                            r.clear_state(&key)?;
+                        } else {
+                            r.set_state(&key, value)?;
+                        }
+                    }
+                    self.write(r)?;
+                    runtime.defer_health(&id);
+                    deferred.push(string(&id));
+                    continue;
+                }
+            }
             if let Err(error) = result {
                 if error.is_interruption() {
                     return Err(error);
@@ -1283,9 +1422,21 @@ impl SandboxPool {
                 self.error(r, &id, &error)?;
             }
         }
+        if budget.is_some() && !deferred.is_empty() {
+            let errors = self.runtime["errors"].as_array_mut().expect("errors");
+            errors.extend(
+                array(&old_errors)
+                    .iter()
+                    .filter(|e| deferred.contains(&e["sandbox_id"]))
+                    .cloned(),
+            );
+            self.runtime["health_deferred"] = Value::Array(deferred);
+        }
         self.write(r)?;
         r.set_state("sandbox_pool_errors", self.runtime["errors"].clone())?;
-        self.observe_memory(r, cma, rows)?;
+        if budget.is_none() {
+            self.observe_memory(r, cma, rows, None)?;
+        }
         ports.save(&r.tables)?;
         Ok(())
     }
@@ -1466,6 +1617,7 @@ impl SandboxPool {
         r: &mut Replay<'_>,
         cma: &mut impl CmaPool,
         rows: &[Value],
+        only: Option<&str>,
     ) -> StageResult<()> {
         let Some(config) = self.runtime.get("memory_config") else {
             return Ok(());
@@ -1474,6 +1626,11 @@ impl SandboxPool {
         let mut saved = self.memory_saved(r);
         for entry in self.entries().to_vec() {
             let id = s(&entry["sandbox_id"]);
+            if only.is_some_and(|target| target != id)
+                || array(&self.runtime["health_deferred"]).contains(&entry["sandbox_id"])
+            {
+                continue;
+            }
             if self.runtime["memory_states"].get(id).is_some() {
                 crate::sandbox_memory::release_empty(
                     &mut self.runtime["memory_states"][id]["decision"],
@@ -1525,6 +1682,9 @@ impl SandboxPool {
         let mut saved = self.memory_saved(r);
         for entry in self.entries().to_vec() {
             let id = s(&entry["sandbox_id"]);
+            if array(&self.runtime["health_deferred"]).contains(&entry["sandbox_id"]) {
+                continue;
+            }
             let current = memory_live_agents(rows, &entry);
             if self.runtime["memory_states"].get(id).is_none() {
                 let state = crate::sandbox_memory::observe(
@@ -1601,7 +1761,7 @@ impl SandboxPool {
             return Ok(Value::Array(vec![false.into(), Value::Null]));
         }
         if let Some(cma) = cma.as_deref_mut() {
-            self.observe_memory(r, cma, rows)?;
+            self.observe_memory(r, cma, rows, None)?;
         }
         let group = self.group(row);
         if self.grouped() && self.runtime["group_limits"].get(s(&group)).is_none() {

@@ -204,6 +204,20 @@ pub fn clear(records: &Value, checks: &Value, group: &Value) -> Value {
 pub fn request(input: &Value) -> Result<Value> {
     let now = input["now"].as_f64().unwrap_or(0.);
     match s(&input["operation"]) {
+        "health-window" => {
+            use crate::tick_budget::PoolHealthWindow;
+            let limit = input["limit"]
+                .as_f64()
+                .ok_or_else(|| Error::new("Missing pool health deadline"))?;
+            Ok(match PoolHealthWindow::plan(now, limit) {
+                Some(window) => object([
+                    ("deadline", float(window.deadline)?),
+                    ("call_seconds", float(window.call_seconds)?),
+                    ("slow_seconds", float(PoolHealthWindow::SLOW_SECONDS)?),
+                ]),
+                None => Value::Null,
+            })
+        }
         "local-checks" => {
             let checks: Vec<_> = array(&input["keys"])
                 .iter()
@@ -257,6 +271,9 @@ pub fn request(input: &Value) -> Result<Value> {
             cleanup::probe(c, next, &input["view"], &input["sandbox"], now)
         }
         "retire-suffix" => Ok(string(cleanup::retry_suffix(&input["cleanup"]))),
+        "resume-agent-requests" => {
+            cleanup::resume_agent_requests(&input["cleanup"], &input["requests"])
+        }
         "retire-not-ready" => Ok(cleanup::not_ready(&input["error"]).into()),
         "retire-wait" => Ok(cleanup::wait(&input["agent"], &input["sandbox"]).into()),
         "retire-wait-error" => cleanup::wait_error(

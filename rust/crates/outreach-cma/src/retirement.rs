@@ -160,6 +160,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         let agent = if fresh {
             match self.get(&format!("/api/v1/agents/{agent_id}")) {
                 Ok(v) => v,
+                Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => {
+                    return Err(e);
+                }
                 Err(e) if e.kind == ProblemKind::Gone => {
                     mark_gone(&mut result);
                     return Ok(result);
@@ -266,6 +269,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                         return Ok(observation(result, now, sandbox, None));
                     }
                 }
+                Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => {
+                    return Err(e);
+                }
                 Err(e) if e.uncertain_write() => {
                     result["stop_outcome"] = "uncertain".into();
                     result["stop_key"] = previous
@@ -311,6 +317,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                     .expect("errors")
                     .push(e.observation("delete"));
             }
+            Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => return Err(e),
             Err(e) if e.uncertain_write() => {
                 result["delete_outcome"] = "uncertain".into();
                 result["delete_key"] = previous
@@ -556,6 +563,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
                 i.now,
             ) {
                 Ok(v) => v,
+                Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => {
+                    return Err(e);
+                }
                 Err(e) => {
                     let mut v = prior.clone();
                     v["agent_id"] = aid.into();
@@ -701,8 +711,9 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             return Ok(result);
         }
         if sandbox["status"] == "retiring"
-            && truth(&result["sandbox_delete_requested"])
-            && !truth(&result["sandbox_delete_error"])
+            && (self.health.is_some()
+                || (truth(&result["sandbox_delete_requested"])
+                    && !truth(&result["sandbox_delete_error"])))
         {
             return Ok(result);
         }
@@ -739,6 +750,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             Err(e) if e.kind == ProblemKind::Gone => {
                 sandbox_gone(&mut result, i.sandbox);
             }
+            Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => return Err(e),
             Err(e) if e.uncertain_write() => {
                 result["sandbox_delete_outcome"] = "uncertain".into();
                 result["sandbox_delete_requested"] = true.into();

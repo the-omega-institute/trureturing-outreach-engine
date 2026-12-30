@@ -279,6 +279,76 @@ reads.append(dict(provider='cma',method='GET',endpoint=config['cma']['token_base
     }
 }
 #[test]
+fn pool_timeout_survives_idle_and_is_requeued_in_the_final_save() {
+    let temp = Temp::new();
+    fixture(&temp.0);
+    let setup = Command::new("python3.12")
+        .args([
+            "-c",
+            r#"
+import sys,json
+from pathlib import Path
+from managed.tasks import Tasks
+root=Path(sys.argv[1]); config=json.loads((root/'config.json').read_text())
+config['sandbox_pool']=dict(max_sandboxes=2,agents_per_sandbox=6)
+(root/'config.json').write_text(json.dumps(config))
+p=Tasks(root/'snapshot.sqlite3',clock=lambda:1999999900.0)
+p.db.execute('DELETE FROM tasks');p.db.execute('DELETE FROM task_events')
+ids=['sbx_first','sbx_due']
+for key,value in [('sandbox_pool',[dict(sandbox_id=i,state='active',agents_placed=0) for i in ids]),
+                  ('tick_deferred',{'units':{'pool-health':['sbx_due','sbx_stale']}})]:
+    p.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',(key,json.dumps(value)))
+p.close()
+base=config['cma']['token_base_url'].rstrip('/')
+(root/'reads.json').write_text(json.dumps([dict(provider='cma',method='GET',
+    endpoint=base+'/api/v1/sandboxes/'+i,status=504,json=dict(status='retired')) for i in ids]))
+"#,
+        ])
+        .arg(&temp.0)
+        .current_dir(engine())
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let snapshot = temp.0.join("snapshot.sqlite3");
+    let before = fs::read(&snapshot).unwrap();
+    let result = tick(&temp.0, &[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    let reads: Vec<_> = report["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| {
+            r["endpoint"]
+                .as_str()?
+                .split_once("/api/v1/sandboxes/")
+                .map(|(_, id)| id)
+        })
+        .collect();
+    assert_eq!(reads, ["sbx_due", "sbx_first"]);
+    let changes = report["transitions"].as_array().unwrap();
+    assert!(!changes.iter().any(|v| v["key"] == "[\"sandbox_pool\"]"));
+    let queue = changes
+        .iter()
+        .find(|v| v["stage"] == "final-save" && v["key"] == "[\"tick_deferred\"]")
+        .unwrap();
+    let expected = parse(r#"{"key":"tick_deferred","payload":{"units":{"pool-health":["sbx_due","sbx_first"]},"resume":null}}"#).unwrap();
+    assert_eq!(
+        queue["after_sha256"],
+        outreach_canon::digest(&expected).unwrap()
+    );
+    assert_eq!(fs::read(snapshot).unwrap(), before);
+}
+
+#[test]
 fn inbox_read_failure_clears_only_intake_deferrals() {
     let temp = Temp::new();
     fixture(&temp.0);

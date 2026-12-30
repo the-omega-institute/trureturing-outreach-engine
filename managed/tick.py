@@ -1,12 +1,14 @@
-"""Cooperative tick deadline and content-free progress; never cancel an operation."""
+"""Cooperative tick deadlines, scoped I/O limits and content-free progress."""
 from contextlib import contextmanager, nullcontext
 from .run_log import journal_diagnostic, phase_timing
 from .recording import decision
 from contextvars import ContextVar
+import hashlib
 import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -17,6 +19,7 @@ RESERVE_GRACE=float(os.environ.get('OUTREACH_RESERVE_GRACE_SECONDS','30'))
 
 
 _artifact_time_left=ContextVar('artifact_time_left',default=None)
+_health_io=ContextVar('pool_health_io',default=None)
 
 
 @contextmanager
@@ -27,11 +30,143 @@ def artifact_io_budget(clock,deadline):
 
 
 def artifact_io_timeout(default=None):
+    # A nested resource probe or journal helper can shorten the health
+    # window. It cannot replace it with a fresh deadline.
+    health=_health_io.get()
+    if health is not None:
+        remaining=health.deadline-health.tick.clock()
+        if remaining<=0:raise TimeoutError('Pool health deadline reached')
+        default=min(remaining,health.call_seconds,default if default is not None else math.inf)
     time_left=_artifact_time_left.get()
     if time_left is None:return default
     remaining=time_left()
     if remaining<=0:raise TimeoutError('Artifact collection deadline reached')
     return remaining if default is None else min(remaining,default)
+
+
+def health_io():
+    return _health_io.get()
+
+
+def check_health_command(result):
+    """A CLI can report a transport timeout before its child timer expires."""
+    if health_io() is not None and result.returncode:
+        error=result.stderr or ''
+        if isinstance(error,bytes):error=error.decode(errors='replace')
+        if re.search(r'\b(?:http (?:408|504)|timeout|timed out|deadline exceeded)\b',error,re.I):
+            raise TimeoutError('Pool health provider timed out')
+    return result
+
+
+def raise_health_timeout(error):
+    """Keep nested cleanup handlers from treating a timeout as CMA evidence."""
+    if health_io() is not None:
+        if (isinstance(error,(TimeoutError,subprocess.TimeoutExpired)) or
+                isinstance(getattr(error,'reason',None),TimeoutError) or
+                getattr(error,'code',None) in (408,504)):
+            raise TimeoutError('Pool health I/O timed out') from error
+        check_health_io()
+
+
+def check_health_io():
+    health=_health_io.get()
+    if health is not None:
+        # A full checkpoint can increase the reserve. Replan outside the
+        # timeout callback, since the native planner itself uses that callback.
+        health.deadline=min(health.deadline,health.tick.limit())
+        artifact_io_timeout()
+
+
+def health_request(request, *args):
+    """Bound the whole CMA exchange, including DNS and trickling HTTP bodies."""
+    health=health_io()
+    if health is None:
+        return request(*args)
+    from scripts.short_notes.workflow import io_timeout
+    check_health_io()
+    started=health.tick.clock()
+    timeout=artifact_io_timeout()
+    try:
+        with io_timeout(timeout):
+            result=request(*args)
+    except Exception as exc:
+        if health.tick.clock()-started>=timeout:
+            raise TimeoutError('Late pool health error') from exc
+        raise
+    finally:
+        elapsed=health.tick.clock()-started
+        health.cma_seconds+=elapsed
+    if elapsed>=timeout:raise TimeoutError('Late pool health response')
+    # A proxy can return a provider error envelope over a successful HTTP
+    # exchange. A numeric timeout status is never a Sandbox lifecycle state.
+    if isinstance(result,dict) and result.get('status') in (408,504):
+        raise TimeoutError('Pool health provider timed out')
+    check_health_io()
+    return result
+
+
+def health_checkpoint(save, *args, **kwargs):
+    health=health_io()
+    if health is None:return save(*args,**kwargs)
+    check_health_io()
+    started=health.tick.clock()
+    try:
+        result=save(*args,**kwargs)
+    finally:
+        health.save_seconds+=health.tick.clock()-started
+    check_health_io()
+    return result
+
+
+class PoolHealthIO:
+    """Bind the native window to the existing CMA, Release and helper ports."""
+    def __init__(self, ledger):
+        tick=getattr(ledger,'tick',None)
+        # Recorded scenarios supply admission decisions without a live clock.
+        self.tick=tick if hasattr(tick,'limit') else None
+        self.stopped=False
+
+    @contextmanager
+    def unit(self, sandbox_id=None):
+        tick=self.tick
+        if tick is None:
+            yield True
+            return
+        from .sandbox_lifecycle import native
+        limit=tick.limit()
+        started=tick.clock()
+        window=None
+        if not self.stopped and started<limit:
+            try:
+                with artifact_io_budget(tick.clock,limit):
+                    window=native('health-window',now=started,limit=limit)
+            except (TimeoutError,subprocess.TimeoutExpired):
+                pass
+        if window is None:
+            self.stopped=True
+            if sandbox_id is not None:tick.defer('pool-health',sandbox_id)
+            yield False
+            return
+        self.deadline=window['deadline']
+        self.call_seconds=window['call_seconds']
+        self.cma_seconds=self.save_seconds=0.
+        self.write_started=self.timed_out=False
+        self.agent_requests={}
+        token=_health_io.set(self)
+        try:
+            try:
+                yield True
+            except (TimeoutError,subprocess.TimeoutExpired):
+                self.timed_out=True
+                if sandbox_id is not None:tick.defer('pool-health',sandbox_id)
+        finally:
+            _health_io.reset(token)
+            elapsed=tick.clock()-started
+            if elapsed>=window['slow_seconds']:
+                unit=('sandbox='+hashlib.sha256(sandbox_id.encode()).hexdigest()[:10]
+                      if sandbox_id is not None else 'checkpoint')
+                journal_diagnostic(f'pool-health-slow {unit} {elapsed:.3f}s '
+                                   f'cma={self.cma_seconds:.3f}s save={self.save_seconds:.3f}s')
 
 
 class SaveReserveReached(Exception):
@@ -119,7 +254,7 @@ class Tick:
             return
         self._refresh_window()
         if self.clock() >= self.save_deadline:
-            self.exhausted = True
+            self._exhaust()
             if name in self.stages:
                 self.resume = name
             self._log_reserve()
@@ -178,6 +313,15 @@ class Tick:
             limit=max(limit,min(stage_limit,self.deadline+RESERVE_GRACE))
         return limit
 
+    def _exhaust(self):
+        if self.exhausted:return
+        self.exhausted=True
+        # Stop inside a stage on the same rotation as a denied unit. A stage
+        # running last got only leftover time, so let it start the next tick.
+        if self.current in self.stages:
+            index=self.stages.index(self.current)
+            self.resume=self.stages[min(index+1,len(self.stages)-1)]
+
     @decision
     def allow(self,lane,key):
         if self._job is not None:
@@ -185,22 +329,17 @@ class Tick:
             # Keep the original first-unit clock order for independent slices.
             self._refresh_window()
         if self.clock()>=self.limit():
-            if not self.exhausted:
-                self.exhausted=True
-                # Give later phases a turn before another large result batch.
-                # A stage exhausted while running last only got leftover time;
-                # start the next tick with it so it cannot stay last forever.
-                if self.current in self.stages:
-                    index=self.stages.index(self.current)
-                    self.resume=(self.current if index==len(self.stages)-1 else
-                                 self.stages[(index+1)%len(self.stages)])
-            pending=self.pending.setdefault(lane,[])
-            if key not in pending:pending.append(key)
+            self._exhaust()
+            self.defer(lane,key)
             return False
         pending=self.pending.get(lane,[])
         if key in pending:pending.remove(key)
         self.count+=1
         return True
+
+    def defer(self,lane,key):
+        pending=self.pending.setdefault(lane,[])
+        if key not in pending:pending.append(key)
 
     @contextmanager
     def phase(self,name):

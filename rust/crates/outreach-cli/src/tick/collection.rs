@@ -112,6 +112,14 @@ pub(super) struct Boundary {
     history_remaining: usize,
     last_save: Option<f64>,
 }
+impl outreach_core::sandbox_pool::HealthRuntime for Time {
+    fn time_and_limit(&self) -> (f64, f64) {
+        (self.now(), self.limit())
+    }
+    fn defer_health(&mut self, id: &str) {
+        self.budget.lock().expect("budget").defer("pool-health", id);
+    }
+}
 impl Runtime for Time {
     fn now(&self) -> f64 {
         self.clock.elapsed()
@@ -151,10 +159,7 @@ impl Runtime for Time {
             b.allow("advance", key, now);
             return;
         }
-        let pending = b.pending.entry("advance".into()).or_default();
-        if !pending.iter().any(|v| v == key) {
-            pending.push(key.into());
-        }
+        b.defer("advance", key);
     }
     fn begin_task(&mut self, row: &Value, tables: &Value) {
         let task_id = row.get("history_task").unwrap_or(&row["id"]);

@@ -75,6 +75,9 @@ jobs:
       - name: Check mailbox intake against the native adapter
         working-directory: .
         run: python3 -m unittest discover -s managed/tests -p 'test_mailbox*.py'
+      - name: Check HTML mail rendering and quote matching
+        working-directory: .
+        run: python3.12 -m unittest discover -s managed/tests -p 'test_mail_html.py'
       - name: Check workspace boundaries
         run: python3 check_architecture.py
       - name: Check vectors against Python

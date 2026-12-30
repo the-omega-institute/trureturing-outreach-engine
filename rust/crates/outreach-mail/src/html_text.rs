@@ -62,11 +62,22 @@ fn whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-fn data(out: &mut String, text: &str) {
+fn data(
+    out: &mut String,
+    text: &str,
+    pending_bullet: &mut bool,
+    bullets: &mut Vec<(usize, String)>,
+) {
     static SPACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[ \t\r\n\x0c]+").expect("constant regex"));
     let text = SPACE.replace_all(text, " ");
-    if text.chars().any(|c| !whitespace(c)) || !out.is_empty() && !out.ends_with('\n') {
+    let visible = text.chars().any(|c| !whitespace(c));
+    // A leading <p> can add line breaks before the first visible character.
+    if *pending_bullet && visible {
+        bullets.push((out.len(), "* ".to_owned()));
+        *pending_bullet = false;
+    }
+    if visible || !out.is_empty() && !out.ends_with('\n') {
         out.push_str(&text);
     }
 }
@@ -75,7 +86,7 @@ pub fn html_text(content: &str) -> String {
     project(content, None).0
 }
 
-/// Construct complete linked projections at rendered anchor boundaries.
+/// Construct complete projections at rendered anchor and list item boundaries.
 pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>) {
     static WEB_URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\A(?i-u:https?)://[^\s\x1c-\x1f<>]+\z").expect("constant regex")
@@ -91,6 +102,12 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
     let mut empty_anchor = None;
     let mut attached = Vec::new();
     let mut prefixed = Vec::new();
+    // Mark only <ul> items whose first visible text is in the item itself.
+    // Leave <ol> numbering and other list shapes out until we have live evidence.
+    // Follow HTMLParser for <li/>: the empty pair leaves no pending marker.
+    let mut lists = Vec::new();
+    let mut pending_bullet = false;
+    let mut bullets = Vec::new();
     let mut has_prefix = false;
     let mut previous = 0;
     let mut hidden: Option<String> = None;
@@ -103,7 +120,7 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
             if rule.is_some() && text == "\u{a0}" && out.ends_with('\n') {
                 prefixed.push((out.len(), "\n".to_owned()));
             }
-            data(&mut out, &text);
+            data(&mut out, &text, &mut pending_bullet, &mut bullets);
         }
         previous = token.end();
         let Some(tag) = c.get(2) else {
@@ -119,6 +136,13 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
             hidden = Some(tag);
         } else if !closing && tag == "br" {
             out.push('\n');
+        } else if rule.is_some() && matches!(tag.as_str(), "ul" | "ol") {
+            pending_bullet = false;
+            if presentation::opens_element(token.as_str()) {
+                lists.push(tag);
+            } else if closing && lists.last() == Some(&tag) {
+                lists.pop();
+            }
         } else if tag == "a" && rule.is_some() {
             if !closing {
                 let prior = empty_anchor.take();
@@ -158,10 +182,19 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
             line_break(&mut out, 2);
         } else if ["div", "li", "tr", "table", "blockquote"].contains(&tag.as_str()) {
             line_break(&mut out, 1);
+            if tag == "li" {
+                pending_bullet = lists.last().is_some_and(|kind| kind == "ul")
+                    && presentation::opens_element(token.as_str());
+            }
         }
     }
     if hidden.is_none() {
-        data(&mut out, &unescape(&content[previous..]));
+        data(
+            &mut out,
+            &unescape(&content[previous..]),
+            &mut pending_bullet,
+            &mut bullets,
+        );
     }
     let finish = |text: &str| {
         text.replace("\r\n", "\n")
@@ -169,7 +202,16 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
             .trim_end_matches('\n')
             .to_owned()
     };
-    let project = |insertions: &[(usize, String)]| {
+    let project = |insertions: &mut [(usize, String)]| {
+        // At a shared position, put the spacer before the marker, then the split-link prefix.
+        insertions.sort_by_key(|(offset, text)| {
+            let category = match text.as_str() {
+                "\n" => 0,
+                "* " => 1,
+                _ => 2,
+            };
+            (*offset, category)
+        });
         let mut linked = String::new();
         let mut copied = 0;
         for (offset, target) in insertions {
@@ -183,10 +225,21 @@ pub(crate) fn project(content: &str, rule: Option<&str>) -> (String, Vec<String>
     };
     let mut projected = Vec::new();
     if !attached.is_empty() {
-        projected.push(project(&attached));
+        projected.push(project(&mut attached));
     }
     if has_prefix {
-        projected.push(project(&prefixed));
+        projected.push(project(&mut prefixed));
+    }
+    // Keep each marked projection complete, including every attached target.
+    if !bullets.is_empty() {
+        if has_prefix {
+            prefixed.extend(bullets.clone());
+        }
+        attached.extend(bullets);
+        projected.push(project(&mut attached));
+        if has_prefix {
+            projected.push(project(&mut prefixed));
+        }
     }
     (finish(&out), projected)
 }

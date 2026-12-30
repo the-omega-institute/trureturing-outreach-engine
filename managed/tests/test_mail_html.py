@@ -389,6 +389,71 @@ class MailHTMLTests(unittest.TestCase):
                 draft['body']['content'] = text.replace(original, change, 1)
                 self.assertFalse(fresh.matches(draft, self.packet))
 
+    def test_exchange_list_and_link_at_creation_and_recovery(self):
+        letter = 'The garden plan is ready.\n\nRegards,\nMira and Lane'
+        self.packet['body'] = letter
+        self.graph.inbound_html = (
+            '<table><tr><td>Planting notes</td></tr></table>'
+            '<ul><li><p>Water the beds.</p></li><li><p>Check the soil.</p></li></ul>'
+            '<div><a href="https://example.invalid/map">Map</a></div>')
+        projected = ('Planting notes\n\n  *   Water the beds.\n\n  *   Check the soil.\n\n'
+                     'Map<https://example.invalid/map>')
+        self.graph.inbound['body']['content'] = projected
+        quote = (QUOTE_SEPARATOR + '\nFrom: author@example.invalid'
+                 '\nSent: Sunday, November 1, 2026 1:00 PM\nTo: sender@example.invalid'
+                 '\nSubject: Original topic\n\n' + projected)
+        text = letter + '\n' + quote
+        with patch('test_reply_threading.exchange_text', return_value=text):
+            draft = self.box.create_draft(self.packet, 'list-and-link', quote_source=True)
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertEqual(fresh._quote_suffixes(draft, self.packet)[0], '\n\n' + quote)
+        for boundary in ('\n', '\n\n', '\r\n', '\r\n\r\n'):
+            with self.subTest(boundary=boundary):
+                draft['body']['content'] = letter + boundary + quote
+                self.assertTrue(fresh.matches(draft, self.packet))
+        for changed in (letter, letter + quote, letter + '\nExtra line.\n' + quote,
+                        text.replace('ready', 'late'), text.replace('\n\nRegards', '\nRegards'),
+                        text.replace(QUOTE_SEPARATOR, '___'), text.replace('Planting', '* Planting'),
+                        text.replace('*   Water', 'Water'), text.replace('soil', 'seeds'),
+                        text.replace('<https://example.invalid/map>', ''),
+                        text.replace('/map', '/other'), text.replace('Map<', 'Map <')):
+            with self.subTest(changed=changed):
+                draft['body']['content'] = changed
+                self.assertFalse(fresh.matches(draft, self.packet))
+
+    def test_list_markers_follow_spacers_and_precede_split_link_prefixes(self):
+        target = 'https://example.invalid/seed'
+        url = 'https://example.invalid/iris'
+        fragment = ('<div>Guide</div><ul><li>&nbsp;<span>X</span></li>'
+                    f'<li>&nbsp;<a href="{target}"></a><a href="{url}">{url}</a></li>'
+                    '<li><a href="https://example.invalid/map">Map</a></li></ul>')
+        prefix = f'<{target}> {url}'
+        attached = 'Map<https://example.invalid/map>'
+        marked = f'Guide\n* X\n* {prefix}\n* {attached}'
+        self.assertTrue(plain_quote_matches(fragment, marked))
+        self.assertFalse(plain_quote_matches(fragment, marked.replace(f'* <{target}>', f'<{target}> *')))
+        # Matching ignores blank lines, so check the exact insertion and candidate order too.
+        suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, marked)
+        self.assertEqual([s.partition('Guide\n')[2] for s in suffixes[1:]], [
+            f'X\n{url}\nMap', f'X\n{url}\n{attached}', f'\nX\n\n{prefix}\n{attached}',
+            f'* X\n* {url}\n* {attached}', f'\n* X\n\n* {prefix}\n* {attached}'])
+
+    def test_list_markers_without_links_or_plain_markers(self):
+        fragment = '<ul><li>White iris</li><li>Blue sage</li></ul>'
+        plain = 'White iris\nBlue sage'
+        suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, plain)
+        self.assertEqual(len(suffixes), 3)
+        marked = 'Letter' + suffixes[0].replace(plain, '* White iris\n* Blue sage')
+        self.assertTrue(letter_matches(marked, 'Letter', html_letter=True, quote_suffixes=suffixes))
+        self.assertFalse(letter_matches(marked.replace('* Blue', 'Blue'), 'Letter',
+                                        html_letter=True, quote_suffixes=suffixes))
+
+    def test_hidden_list_tags_leave_pending_markers_alone(self):
+        # Exercise the parser directly, before the normal fragment filter removes the head.
+        html = '<head><ul><li></head>Outside<ul><li><head></li></ul></head>Water</li><li>Soil'
+        with patch('managed.mail_html.reply_bodies', return_value=('', html)):
+            self.assertEqual(quote_suffixes({}, ''), ('', 'Outside\nWater\nSoil', 'Outside\n* Water\n* Soil'))
+
     def test_exchange_target_before_visible_url_at_creation_and_recovery(self):
         self.packet['body'] = 'The seed order is ready.'
         target = 'https://www.example.org/Seeds/'
@@ -502,8 +567,9 @@ class MailHTMLTests(unittest.TestCase):
         self.assertTrue(plain_quote_matches(bare, 'Doc<file> here'))
         self.assertFalse(plain_quote_matches(bare, 'Doc<file2> here'))
         self.assertFalse(plain_quote_matches('vector&lt;int&gt; Doc here', 'vector<int> Doc<file> here'))
-        self.assertFalse(plain_quote_matches('<ul><li>Doc&lt;https://example.org&gt;</li></ul>',
-                                             '* Doc<https://example.org>'))
+        visible = '<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>'
+        self.assertTrue(plain_quote_matches(visible, '* Doc<https://example.invalid/guide>'))
+        self.assertFalse(plain_quote_matches(visible, '* Doc<https://example.invalid/other>'))
         link = '<a href="../Papers/Doc%20One.pdf">Doc</a> here'
         target = '<../Papers/Doc%20One.pdf>'
         self.assertTrue(plain_quote_matches(link, f'Doc{target} here'))

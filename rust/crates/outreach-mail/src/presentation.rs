@@ -427,6 +427,12 @@ struct FragmentTag<'a> {
     attrs: Vec<FragmentAttribute<'a>>,
 }
 
+/// Match HTMLParser's start tags. A trailing slash can belong to an unquoted value.
+pub(crate) fn opens_element(token: &str) -> bool {
+    fragment_tag(token, 0)
+        .is_some_and(|tag| !tag.closing && !tag.self_closing && tag.end == token.len())
+}
+
 /// Read the actual, filtered attribute with the fragment tokenizer. Decode
 /// entities once and preserve case throughout the URL, including its path.
 pub(crate) fn anchor_href(token: &str) -> Option<String> {
@@ -738,11 +744,12 @@ pub fn quote_suffixes(
 ) -> StageResult<Vec<String>> {
     let (plain, html) =
         reply_bodies_bounded("", source, source_text, style, display_timezone, limit)?;
-    // The plain alternative is first. Both visible projections come from
-    // the actual bounded HTML, including the escaped-text fallback.
-    let (visible, linked) = crate::html_text::project(&html, Some(QUOTE_SEPARATOR));
+    // Without links or scheme-like visible targets, Exchange's list formatting
+    // normally relies on the plain-text candidate. All other candidates come
+    // from the bounded HTML, including the escaped-text fallback.
+    let (visible, projections) = crate::html_text::project(&html, Some(QUOTE_SEPARATOR));
     let mut suffixes = vec![plain, visible];
-    suffixes.extend(linked);
+    suffixes.extend(projections);
     Ok(suffixes)
 }
 pub fn reply_bodies_bounded(

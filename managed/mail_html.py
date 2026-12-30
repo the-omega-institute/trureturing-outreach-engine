@@ -432,20 +432,30 @@ def _anchor_href(token):
 def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
                    display_timezone=DEFAULT_DISPLAY_TIMEZONE,
                    max_quoted_html_bytes=DEFAULT_MAX_QUOTED_HTML_BYTES):
-    """Plain first, then visible text, attached targets and split links from the bounded HTML."""
+    """Plain first, then complete visible, linked and list projections of the bounded HTML."""
     from .firstcontact_history import _HTMLBody, _body_text
     plain, html = reply_bodies('', source, source_text, style, display_timezone, max_quoted_html_bytes)
-    attached, prefixed = [], []
+    attached, prefixed, bullets = [], [], []
+    # Mark only <ul> items whose first visible text is in the item itself.
+    # Leave <ol> numbering and other list shapes out until we have live evidence.
+    # HTMLParser treats <li/> as an empty pair, so no marker survives it.
+    lists = []
 
     class QuoteBody(_HTMLBody):
         anchor = None
         empty_anchor = None
         has_prefix = False
+        pending_bullet = False
 
         def handle_data(self, data):
             # A character reference can decode to empty text without advancing the visible position.
             if not data:
                 return
+            # Wait for the first visible text: an item can start with a <p>
+            # whose opening line breaks must precede the marker.
+            if self.pending_bullet and not self.hidden and data.strip():
+                bullets.append((len(self.parts), '* '))
+                self.pending_bullet = False
             # Preserve Outlook's standalone &nbsp; spacer only for byte-identical
             # projection output. Blank lines are ignored by HTML quote matching.
             if not self.hidden and data == '\xa0' and self.parts and self.parts[-1].endswith('\n'):
@@ -461,7 +471,14 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
 
         def handle_starttag(self, tag, attrs):
             super().handle_starttag(tag, attrs)
-            if tag == 'a' and not self.hidden:
+            if self.hidden:
+                return
+            if tag in ('ul', 'ol'):
+                lists.append(tag)
+                self.pending_bullet = False
+            elif tag == 'li':
+                self.pending_bullet = bool(lists and lists[-1] == 'ul')
+            elif tag == 'a':
                 href = _anchor_href(self.get_starttag_text())
                 self.anchor = (len(self.parts), href, self.empty_anchor) if href else None
                 self.empty_anchor = None
@@ -473,6 +490,10 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
             return not start or self.parts[start - 1][-1].isspace()
 
         def handle_endtag(self, tag):
+            if not self.hidden and tag in ('ul', 'ol', 'li'):
+                self.pending_bullet = False
+                if lists and tag == lists[-1]:
+                    lists.pop()
             if tag == 'a' and self.anchor and not self.hidden:
                 start, href, previous = self.anchor
                 self.anchor = None
@@ -496,9 +517,12 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
     parser.feed(html)
     parser.close()
 
+    # At a shared position, put the spacer before the marker, then the split-link prefix.
+    priority = {'\n': 0, '* ': 1}
+
     def project(insertions):
         parts = ['', *parser.parts]
-        for offset, target in insertions:
+        for offset, target in sorted(insertions, key=lambda item: (item[0], priority.get(item[1], 2))):
             parts[offset] += target
         return _body_text(''.join(parts), False)
 
@@ -507,6 +531,13 @@ def quote_suffixes(source, source_text, style=DEFAULT_HTML_STYLE,
         suffixes.append(project(attached))
     if parser.has_prefix:
         suffixes.append(project(prefixed))
+    # Without links or scheme-like visible targets, Exchange's list formatting
+    # normally relies on the plain-text candidate. Keep each HTML projection
+    # complete, including every attached target even when markers are present.
+    if bullets:
+        suffixes.append(project(attached + bullets))
+        if parser.has_prefix:
+            suffixes.append(project(prefixed + bullets))
     return tuple(suffixes)
 
 

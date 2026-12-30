@@ -2490,6 +2490,102 @@ fn plain_quote_matches(fragment: &str, plain: &str) -> bool {
 }
 
 #[test]
+fn exchange_list_markers_and_link_targets_are_bound_to_the_quoted_html() {
+    use crate::presentation::letter_matches;
+    let fragment = concat!(
+        "<ul><li><p>Water the beds.</p></li><li><p>Check the soil.</p></li></ul>",
+        r#"<div><a href="https://example.invalid/map">Map</a></div>"#,
+    );
+    let projected =
+        "  *   Water the beds.\n\n  *   Check the soil.\nMap<https://example.invalid/map>";
+    let suffixes = link_suffixes(fragment, projected);
+    let letter = "The garden plan is ready.\n\nRegards,\nMira and Lane";
+    let quote = suffixes[0].trim_start_matches('\n');
+    let matches = |text: &str| letter_matches(text, letter, true, &suffixes);
+    let text = format!("{letter}\n{quote}");
+    assert!(matches(&text));
+    assert!(matches(&format!("{letter}\n\n{quote}")));
+    assert!(!matches(letter));
+    assert!(!matches(&format!("{letter}{quote}")));
+    assert!(!matches(&format!("{letter}\nExtra line.\n{quote}")));
+    assert!(!matches(&text.replace("ready", "late")));
+    assert!(!matches(&text.replace("\n\nRegards", "\nRegards")));
+    assert!(!matches(&text.replace("*   Water", "Water")));
+    assert!(!matches(&text.replace("<https://example.invalid/map>", "")));
+    assert!(!matches(&text.replace("/map", "/other")));
+    // Even a matching plain source cannot supply a target or a list marker.
+    assert!(!plain_quote_matches(
+        fragment,
+        &projected.replace("/map", "/other")
+    ));
+    assert!(!plain_quote_matches(
+        &fragment.replace("ul>", "ol>"),
+        projected
+    ));
+}
+
+#[test]
+fn list_markers_follow_spacers_and_precede_split_link_prefixes() {
+    let target = "https://example.invalid/seed";
+    let url = "https://example.invalid/iris";
+    let fragment = format!(
+        r#"<div>Guide</div><ul><li>&nbsp;<span>X</span></li><li>&nbsp;<a href="{target}"></a><a href="{url}">{url}</a></li><li><a href="https://example.invalid/map">Map</a></li></ul>"#
+    );
+    let prefix = format!("<{target}> {url}");
+    let attached = "Map<https://example.invalid/map>";
+    let marked = format!("Guide\n* X\n* {prefix}\n* {attached}");
+    assert!(plain_quote_matches(&fragment, &marked));
+    assert!(!plain_quote_matches(
+        &fragment,
+        &marked.replace(&format!("* <{target}>"), &format!("<{target}> *"))
+    ));
+    // Matching ignores blank lines, so check the exact insertion and candidate order too.
+    let suffixes = link_suffixes(&fragment, &marked);
+    let bodies: Vec<_> = suffixes[1..]
+        .iter()
+        .map(|s| s.split_once("Guide\n").unwrap().1)
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            format!("X\n{url}\nMap"),
+            format!("X\n{url}\n{attached}"),
+            format!("\nX\n\n{prefix}\n{attached}"),
+            format!("* X\n* {url}\n* {attached}"),
+            format!("\n* X\n\n* {prefix}\n* {attached}"),
+        ]
+    );
+}
+
+#[test]
+fn list_markers_without_links_or_plain_markers() {
+    use crate::presentation::letter_matches;
+    let plain = "White iris\nBlue sage";
+    let suffixes = link_suffixes("<ul><li>White iris</li><li>Blue sage</li></ul>", plain);
+    assert_eq!(suffixes.len(), 3);
+    let marked = format!(
+        "Letter{}",
+        suffixes[0].replace(plain, "* White iris\n* Blue sage")
+    );
+    assert!(letter_matches(&marked, "Letter", true, &suffixes));
+    assert!(!letter_matches(
+        &marked.replace("* Blue", "Blue"),
+        "Letter",
+        true,
+        &suffixes
+    ));
+}
+
+#[test]
+fn hidden_list_tags_and_trailing_text_respect_pending_markers() {
+    let html = "<head><ul><li></head>Outside<ul><li><head></li></ul></head>Water</li><li>Soil";
+    let (visible, marked) =
+        crate::html_text::project(html, Some(crate::presentation::QUOTE_SEPARATOR));
+    assert_eq!(visible, "Outside\nWater\nSoil");
+    assert_eq!(marked, ["Outside\n* Water\n* Soil"]);
+}
+
+#[test]
 fn visible_angle_brackets_preserve_the_plain_list_projection() {
     for prose in ["vector<int>", "(<g>)", "<1/2>", "<www.example.org>"] {
         let escaped = prose.replace('<', "&lt;").replace('>', "&gt;");
@@ -2510,9 +2606,14 @@ fn relative_targets_require_html_even_when_the_plain_source_agrees() {
         "vector&lt;int&gt; Doc here",
         "vector<int> Doc<file> here"
     ));
+    let visible = "<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>";
+    assert!(plain_quote_matches(
+        visible,
+        "* Doc<https://example.invalid/guide>"
+    ));
     assert!(!plain_quote_matches(
-        "<ul><li>Doc&lt;https://example.org&gt;</li></ul>",
-        "* Doc<https://example.org>",
+        visible,
+        "* Doc<https://example.invalid/other>"
     ));
     let link = r#"<a href="../Papers/Doc%20One.pdf">Doc</a> here"#;
     let target = "<../Papers/Doc%20One.pdf>";
